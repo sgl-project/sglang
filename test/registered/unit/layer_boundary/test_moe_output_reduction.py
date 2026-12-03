@@ -21,7 +21,7 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def a2a(name=None):
-    names = ("flashinfer", "pplx", "flashinfer_megamoe")
+    names = ("flashinfer", "flashinfer_rdma", "pplx", "flashinfer_megamoe")
     return types.SimpleNamespace(
         **{f"is_{n}": (lambda n=n: n == name) for n in names},
         is_none=lambda: name is None,
@@ -87,6 +87,12 @@ class TestReduceMoeOutput(CustomTestCase):
                 self.assertEqual(self.all_reduces(**flags)[0], 0)
                 # Who runs the sum does not change whether one is owed.
                 self.assertFalse(post_experts_output_is_complete(is_tp_path=True))
+
+    def test_rdma_output_is_already_complete(self):
+        with moe_config(backend="flashinfer_rdma"):
+            self.assertEqual(self.all_reduces()[0], 0)
+            self.assertTrue(post_experts_output_is_complete(is_tp_path=True))
+            self.assertTrue(post_experts_output_is_complete(is_tp_path=False))
 
     def test_fp4_allgather_also_completes_the_ep_sum(self):
         # Its combine reduce-scatters over _TP, which spans the EP group.
