@@ -69,6 +69,16 @@ class TestPeekLpmRegistration(CustomTestCase):
 
 @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
 class TestPendingQueueTree(CustomTestCase):
+    def test_unrepresentable_request_is_matched_not_raised(self):
+        # A token id outside [0, 2^32) must not raise in the scheduler: the
+        # request is matched per request while it waits.
+        t = pending_tree_mod.PendingQueueTree()
+        ok = _make_req("ok", [1, 2])
+        t.sync([ok, _make_req("bad", [1, -5, 3])])
+        self.assertEqual(t._unwalkable, {"bad"})
+        t.sync([ok])
+        self.assertFalse(t._unwalkable)
+
     def test_insert_and_remove(self):
         t = pending_tree_mod.PendingQueueTree()
         a, b = _make_req("a", [1, 2, 3]), _make_req("b", [1, 2, 4])
@@ -230,6 +240,14 @@ class TestCacheMirrorObserver(CustomTestCase):
         root, obs = self._mirror()
         obs.on_add(root, _node(1, [1, 2], limit=1))
         self.assertIsNotNone(obs.broken())
+        # A token id outside u32 breaks the mirror rather than raising inside
+        # the cache, from int64 buffers and from lists alike.
+        for tokens in (array("q", [1, -1]), [1, 1 << 40]):
+            root, obs = self._mirror()
+            node = _node(1, [0])
+            node.key.token_ids = tokens
+            obs.on_add(root, node)
+            self.assertIsNotNone(obs.broken())
 
 
 @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")

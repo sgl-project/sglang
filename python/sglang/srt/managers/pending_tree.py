@@ -20,6 +20,7 @@ Reference: PEEK (Xie et al., 2026), https://github.com/xiexbing/peek
 
 from __future__ import annotations
 
+import logging
 from array import array
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
@@ -34,6 +35,8 @@ except ImportError:  # pragma: no cover - peek is an optional extra
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+
+logger = logging.getLogger(__name__)
 
 
 class PendingQueueTree:
@@ -61,6 +64,7 @@ class PendingQueueTree:
         self._tree_cache: Optional[BasePrefixCache] = None
         self._mirror: Optional[_CacheMirrorObserver] = None
         self._walk_memo: Tuple[Optional[Tuple[int, int]], Dict[int, int]] = (None, {})
+        self._logged_break: Optional[str] = None
 
     def sync(self, waiting_queue: List[Req]) -> None:
         # Keyed by output length too: a retracted request returns under its rid
@@ -94,18 +98,22 @@ class PendingQueueTree:
         ):
             self._unwalkable.add(req.rid)
         origin, output = req.origin_input_ids, req.output_ids
-        if (
-            type(origin) is array
-            and origin.typecode == "q"
-            and (not output or (type(output) is array and output.typecode == "q"))
-        ):
-            # Hand the int64 buffers to Rust (one copy each) rather than build a
-            # Python list of every prompt token.
-            self.tree.insert_i64_bytes(
-                rid_int, origin.tobytes(), output.tobytes() if output else b""
-            )
-        else:
-            self.tree.insert(rid_int, list(origin) + list(output or ()))
+        try:
+            if (
+                type(origin) is array
+                and origin.typecode == "q"
+                and (not output or (type(output) is array and output.typecode == "q"))
+            ):
+                # Hand the int64 buffers to Rust (one copy each) rather than build
+                # a Python list of every prompt token.
+                self.tree.insert_i64_bytes(
+                    rid_int, origin.tobytes(), output.tobytes() if output else b""
+                )
+            else:
+                self.tree.insert(rid_int, list(origin) + list(output or ()))
+        except (ValueError, OverflowError, TypeError):
+            # A token id outside [0, 2^32): match this request per request.
+            self._unwalkable.add(req.rid)
 
     # ---- Scope of the walk ----------------------------------------------
     #
@@ -169,10 +177,20 @@ class PendingQueueTree:
         """Whether the held queue can be ranked by the walk (see Scope above).
         O(1): per-request checks happen once, on insert."""
         mirror = self._mirror
+        if mirror is None:
+            return False
+        broken = mirror.broken()
+        if broken is not None:
+            if broken != self._logged_break:
+                self._logged_break = broken
+                logger.warning(
+                    "peek-lpm: cache mirror out of sync (%s); ranking as lpm "
+                    "until the cache is reset",
+                    broken,
+                )
+            return False
         return not (
-            mirror is None
-            or self._unwalkable
-            or mirror.broken() is not None
+            self._unwalkable
             or self._tree_cache.linker is not None
             or envs.SGLANG_RADIX_FORCE_MISS.get()
         )
@@ -240,7 +258,10 @@ class _CacheMirrorObserver:
         if type(tokens) is array and tokens.typecode == "q":
             self.mirror.add(int(parent.id), int(node.id), tokens.tobytes())
         else:
-            self.mirror.add_list(int(parent.id), int(node.id), list(tokens))
+            try:
+                self.mirror.add_list(int(parent.id), int(node.id), list(tokens))
+            except (OverflowError, TypeError):
+                self.mirror.mark_broken(f"unmirrorable token at node {node.id}")
 
     def on_split(self, child: Any, new_parent: Any, split_len: int) -> None:
         if not _namespaced(child.key):
