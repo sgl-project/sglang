@@ -258,5 +258,44 @@ class TestTryDcpPack(CustomTestCase):
         self.assertEqual(pack_view.numel(), src.size * item_len)
 
 
+class TestDcpPackPlatformGate(CustomTestCase):
+    """The pack gather is CUDA-only; every other device takes per-token RDMA.
+
+    copy_mla_rows_into_pack carries kv_data_ptrs as int64, which cannot hold an
+    XPU device address with bit 63 set. Returning no buffers is what routes the
+    sender to the per-token path, so it is the whole XPU PD DCP contract.
+    """
+
+    KV_ARGS = SimpleNamespace(
+        kv_item_lens=[64 * 16],
+        num_draft_entries=0,
+        page_size=64,
+        gpu_id=0,
+        dsa_index_k_token_bytes=None,
+    )
+
+    def test_non_cuda_allocates_no_pack_buffer(self):
+        from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
+
+        # "xpu:0" is what get_device().device hands the caller; the index must
+        # not defeat the gate.
+        for device_type in ("xpu", "xpu:0", "cpu"):
+            with self.subTest(device_type=device_type):
+                register_fn = Mock()
+                buffers = init_dcp_pack_buffers(
+                    register_fn, self.KV_ARGS, 2, 2, 512, device_type=device_type
+                )
+                self.assertEqual(buffers, [])
+                register_fn.assert_not_called()
+
+    def test_the_geometry_itself_is_packable(self):
+        """So the empty return above is the platform gate, not a sizing failure."""
+        from sglang.srt.disaggregation.common.dcp_pack import dcp_pack_buffer_bytes
+
+        self.assertGreater(
+            dcp_pack_buffer_bytes(self.KV_ARGS.kv_item_lens, 64, 512, 2), 0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
