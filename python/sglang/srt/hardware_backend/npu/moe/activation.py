@@ -294,6 +294,8 @@ class NPUSwigluStepAndMul(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
         if self._clamp_limit is not None:
             return self._swiglustep_and_mul(hidden_states, self._clamp_limit), None
+        if npu_activation_ops is None:
+            raise RuntimeError("NPU MoE activation requires sgl_kernel_npu on Ascend")
         return npu_activation_ops.swiglu(hidden_states), None
 
     @staticmethod
