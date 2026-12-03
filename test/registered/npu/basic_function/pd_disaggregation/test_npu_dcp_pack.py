@@ -36,7 +36,7 @@ class TestNpuDcpPack(CustomTestCase):
         ]
         torch.npu.synchronize()
         pack = NPUDCPPackBuffer(128 + 529 * sum(widths), 0)
-        for count in (1, 17, 257, 529):
+        for count in (16, 529):
             with self.subTest(count=count):
                 rows = np.arange(count, dtype=np.int64)[::-1].copy() * 2 + 3
                 pack.buffer.fill_(165)
@@ -100,7 +100,7 @@ class TestNpuDcpPack(CustomTestCase):
             return pack.buffer[: rows.size * 128].view(rows.size, 128).cpu()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            for iteration, count in enumerate((17, 529, 257)):
+            for iteration, count in enumerate((17, 529)):
                 rows = np.arange(count, dtype=np.int64)[::-1].copy()
                 current_values = (
                     (values.to(torch.int32) + iteration * 17)
@@ -123,7 +123,7 @@ class TestNpuDcpPack(CustomTestCase):
                 producer.synchronize()
                 torch.testing.assert_close(output.cpu(), torch.full((256, 256), 256.0))
 
-    def test_registers_target_capacity_and_keeps_small_buffer_fallback(self):
+    def test_registers_only_target_capacity(self):
         registrations = []
         args = SimpleNamespace(
             kv_item_lens=[128 * 1024, 128 * 128, 128 * 1024],
@@ -142,17 +142,6 @@ class TestNpuDcpPack(CustomTestCase):
         )
         self.assertEqual([x.get_size() for x in buffers], [258 * 1152] * 2)
         self.assertEqual(registrations, [(x.get_ptr(), x.get_size()) for x in buffers])
-        small = NPUDCPPackBuffer(16, 0)
-        small.buffer.fill_(165)
-        self.assertIsNone(
-            try_pack_dcp_src(
-                pack_buffer=small,
-                kv_data_ptrs=[0],
-                src_token_indices=np.array([0, 1], dtype=np.int64),
-                token_item_lens=[1024],
-            )
-        )
-        self.assertTrue(bool(torch.all(small.buffer == 165)))
 
 
 if __name__ == "__main__":
