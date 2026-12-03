@@ -205,6 +205,7 @@ DEFAULT_BCG_TEXT_BUCKETS = (64, 128, 256, 512, 1024)
 BCG_VALIDATED_CHECKPOINTS: dict[str, tuple[str, ...] | None] = {
     "AnimaPipelineConfig": ("anima-base-v1.0-diffusers",),
     "Flux2KleinPipelineConfig": ("flux.2-klein-4b", "flux.2-klein-9b"),
+    "Flux2PipelineConfig": ("flux.2-dev", "flux.2-dev-nvfp4"),
     "Flux3ImagePipelineConfig": None,
     "FluxPipelineConfig": ("flux.1-dev",),
     "GlmImagePipelineConfig": ("glm-image",),
@@ -226,6 +227,12 @@ BCG_VALIDATED_CHECKPOINTS: dict[str, tuple[str, ...] | None] = {
     "SanaPipelineConfig": ("sana1.5_1.6b_1024px_diffusers",),
     "SanaVideo2PipelineConfig": ("sana-video_2.0_5b_720p",),
     "SanaVideoPipelineConfig": ("sana-video_2b_480p_diffusers",),
+    "Wan2_2_I2V_A14B_Config": ("wan2.2-i2v-a14b-diffusers",),
+    "Wan2_2_T2V_A14B_Config": ("wan2.2-t2v-a14b-diffusers",),
+    "Wan2_2_TI2V_5B_Config": ("wan2.2-ti2v-5b-diffusers",),
+    "WanT2V720PConfig": ("wan2.1-t2v-14b-diffusers",),
+    "WanI2V720PConfig": ("wan2.1-i2v-14b-720p-diffusers",),
+    "WanT2V480PConfig": ("wan2.1-t2v-1.3b-diffusers",),
     "ZImagePipelineConfig": ("z-image", "z-image-turbo"),
 }
 # A checkpoint is matched by name alone, under whichever config resolves it.
