@@ -1061,27 +1061,27 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
             assert not attn._can_use_qkvr_fast_path()
         finally:
             handle.remove()
-        assert attn._can_slice_qkvr_prefill(
+        assert attn._can_slice_qkvr(
             sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
         )
-        assert not attn._can_slice_qkvr_prefill(
+        assert not attn._can_slice_qkvr(
             sources=src_below, weight=w_cuda, bias=None, v_lo=4, q_lo=8
         )
-        assert not attn._can_slice_qkvr_prefill(
+        assert not attn._can_slice_qkvr(
             sources=src_min,
             weight=w_cuda,
             bias=torch.zeros(w_cuda.shape[0], device="cuda", dtype=torch.bfloat16),
             v_lo=4,
             q_lo=8,
         )
-        assert not attn._can_slice_qkvr_prefill(
+        assert not attn._can_slice_qkvr(
             sources=AttentionSources(xq_c.t().contiguous().t(), xk_c, xv_c),
             weight=w_cuda,
             bias=None,
             v_lo=4,
             q_lo=8,
         )
-        assert not attn._can_slice_qkvr_prefill(
+        assert not attn._can_slice_qkvr(
             sources=AttentionSources(xq_c[:1].expand(m_min, 16), xk_c, xv_c),
             weight=w_cuda,
             bias=None,
@@ -1089,7 +1089,7 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
             q_lo=8,
         )
         with torch.autocast("cuda", dtype=torch.float16):
-            assert not attn._can_slice_qkvr_prefill(
+            assert not attn._can_slice_qkvr(
                 sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
             )
         with override_platform(is_sm120=True), monkeypatch.context() as mp:
@@ -1112,7 +1112,7 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
         for got, want in zip(actual, expected, strict=True):
             assert torch.equal(got, want)
     with torch.enable_grad():
-        assert not attn._can_slice_qkvr_prefill(
+        assert not attn._can_slice_qkvr(
             sources=AttentionSources(xq_c.clone().requires_grad_(True), xk_c, xv_c),
             weight=w_cuda,
             bias=None,
@@ -1154,7 +1154,7 @@ def test_qkvr_3slice_prefill_parity_and_guards(monkeypatch):
             torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
             torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
         )
-        assert not attn._can_slice_qkvr_prefill(
+        assert not attn._can_slice_qkvr(
             sources=cpu_src,
             weight=attn.kvqr.weight.to(torch.bfloat16),
             bias=None,

@@ -52,6 +52,25 @@ class TestRemapKvMapping(CustomTestCase):
         self.assertTrue(torch.equal(new_map, before[parent_idx, 4:7]))
 
 
+class TestConvStateForks(CustomTestCase):
+    def test_siblings_get_independent_state_across_multiple_selections(self):
+        from sglang.srt.beam_search.fork import plan_state_forks
+
+        slots = torch.tensor([3, 5, 6, 8])
+        states = torch.arange(9)
+        expected = states[slots]
+        for parents in (torch.tensor([2, 2, 0, 2]), torch.tensor([3, 1, 3, 0])):
+            slots, src, dst = plan_state_forks(slots=slots, parents=parents)
+            copies = src != dst
+            self.assertFalse(torch.isin(src[copies], dst[copies]).any())
+            states[dst[copies]] = states[src[copies]]
+            expected = expected[parents]
+            torch.testing.assert_close(states[slots], expected)
+            self.assertEqual(slots.unique().numel(), 4)
+            states[slots] += torch.arange(4)
+            expected += torch.arange(4)
+
+
 class TestCollectOrphanSlots(CustomTestCase):
     def test_returns_slots_nobody_inherits(self):
         req_to_token = torch.arange(30, dtype=torch.int64).reshape(3, 10)
@@ -91,6 +110,7 @@ class _FakeReqToTokenPool:
 class _FakeAllocator:
     # A pool built without unified memory has no KV storage of its own.
     storage = None
+    state = None
 
     def __init__(self):
         self.freed = []
@@ -126,6 +146,7 @@ class TestFreeMemberRows(CustomTestCase):
             member_rows=torch.tensor([1, 2], dtype=torch.int64),
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
             all_rows=torch.tensor([0, 1, 2], dtype=torch.int64),
+            retained_kv_columns=None,
         )
 
     def test_frees_suffix_slots_and_rows(self):
@@ -153,6 +174,24 @@ class TestFreeMemberRows(CustomTestCase):
         # Idempotent: a second free is a no-op.
         free_member_rows(group, _FakeStorage(pool, allocator))
         self.assertEqual(sorted(pool.freed), [1, 2])
+
+    def test_retained_columns_release_original_slots_after_reparent(self):
+        req_to_token = torch.arange(36, dtype=torch.int64).reshape(3, 12)
+        originals = req_to_token[:, 5:8].flatten().tolist()
+        group = self._make_group(req_to_token, allocated_len=8)
+        group.retained_kv_columns = []
+        for end, parents in ((6, [1, 1, 0]), (7, [2, 0, 0])):
+            before, _ = remap_kv_mapping(
+                req_to_token, group.all_rows, torch.tensor(parents), 5, end
+            )
+            group.retained_kv_columns.append(before[:, -1])
+
+        pool = _FakeReqToTokenPool(req_to_token)
+        allocator = _FakeAllocator()
+        free_member_rows(group, _FakeStorage(pool, allocator))
+        free_member_rows(group, _FakeStorage(pool, allocator))
+        self.assertCountEqual(allocator.freed, originals)
+        self.assertEqual(group.leader.kv.kv_allocated_len, 5)
 
     def test_empty_suffix_frees_rows_only(self):
         # Dead leader right after spawn: allocated == prompt, no KV to free.
@@ -212,6 +251,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
             member_rows_cpu=torch.tensor([1, 2], dtype=torch.int64),
             all_rows=rows,
             pending_orphans=[StagedOrphans(7, old_map, new_map)],
+            retained_kv_columns=None,
             slots_freed=0,
             retired=False,
             clear_staged=lambda: None,

@@ -92,8 +92,19 @@ def free_member_rows(group, storage) -> None:
     if end > start:
         # The rewind below is required: without it the leader's own per-Req
         # release frees this decode region a second time.
-        slots = storage.requests.req_to_token[group.all_rows, start:end]
-        storage.free_tokens(slots.flatten().unique())
+        retained = group.retained_kv_columns
+        if retained is None:
+            slots = storage.requests.req_to_token[group.all_rows, start:end]
+            storage.free_tokens(slots.flatten().unique())
+        else:
+            unremapped = start + len(retained)
+            assert unremapped <= end
+            parts = retained
+            if unremapped < end:
+                slots = storage.requests.req_to_token[group.all_rows, unremapped:end]
+                parts = [*retained, slots.flatten()]
+            storage.free_tokens(torch.cat(parts) if len(parts) > 1 else parts[0])
+            retained.clear()
         leader.kv.set_row_len(start)
     storage.release_rows(group.member_rows_cpu.tolist())
     group.member_rows = None
@@ -112,11 +123,35 @@ def remap_kv_mapping(
     surviving row references any more."""
     # Rows are length-synchronized, so a survivor's history is exactly its
     # parent's window, including the token just computed at seq_len-1.
-    window = req_to_token[rows, prefix_len:seq_len]
-    old_mapping = window.clone()
+    old_mapping = req_to_token[rows, prefix_len:seq_len]
     new_mapping = old_mapping[parent_idx]
     req_to_token[rows, prefix_len:seq_len] = new_mapping
     return old_mapping, new_mapping
+
+
+def plan_state_forks(
+    *, slots: torch.Tensor, parents: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Keep one child in each live parent slot and clone into dead slots."""
+    width = slots.numel()
+    rows = torch.arange(width, dtype=parents.dtype, device=parents.device)
+    first_child = torch.full_like(rows, width).scatter_reduce_(
+        0, parents, rows, reduce="amin"
+    )
+    inherits = first_child[parents] == rows
+    dead = first_child == width
+    # Fixed-size copy pairs avoid a host sync for the number of duplicated parents.
+    dead_rank = dead.cumsum(0) - 1
+    dead_rows = rows.new_zeros(width + 1)
+    dead_rows.scatter_(0, torch.where(dead, dead_rank, width), rows)
+    clone_rank = (~inherits).cumsum(0) - 1
+    src = slots[parents]
+    dst = slots[dead_rows[clone_rank.clamp_min(0)]]
+    return (
+        torch.where(inherits, src, dst),
+        torch.where(inherits, 0, src),
+        torch.where(inherits, 0, dst),
+    )
 
 
 def collect_orphan_slots(old_mapping: torch.Tensor, new_mapping: torch.Tensor):

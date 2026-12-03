@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -2490,6 +2491,32 @@ class FlashAttentionBackend(AttentionBackend):
                         k,
                         k_rope,
                     )
+
+        if (
+            layer.beam_shared_relative_bias
+            and rel_bias_compact_decode
+            and q.dtype == self.kv_cache_dtype
+            and shared_context_attention.has_shared_context(forward_batch)
+            and shared_context_attention.matches_hopper_paged_attention(
+                layer,
+                rows=q.shape[0],
+                page_table_width=self.forward_metadata.page_table.shape[1],
+            )
+        ):
+            assert rel_bias is not None and not self.use_mla and score_mod is None
+            assert q_descale is None and not self.use_sliding_window_kv_pool
+            if rel_bias_event is not None:
+                rel_bias_event.wait()
+            output, stat, total = shared_context_attention.forward_relative_bias(
+                q,
+                layer,
+                forward_batch,
+                self.kv_layers,
+                rel_bias,
+            )
+            return rel_bias_decode_epilogue(
+                output[None, :, None], stat[None, :, None], total[None, :, None]
+            )
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata

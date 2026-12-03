@@ -95,6 +95,10 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 **Batch-size-1 decode.** Decode at batch size 1 takes about as long per token as on Inkling-2-Small, because both models make 48 layer visits per token.
 
+**Beam search on Hopper.** Use FA4 with `--page-size 1 --disable-radix-cache --disable-hybrid-swa-memory`, without DSpark or unified-memory allocation. Size both `--max-running-requests` and `--max-mamba-cache-size` for at least one row and convolution state slot per beam. Set `SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1` to reuse the prompt's K/V during wide beam decode; shapes that need a different FA4 reduction keep ordinary attention. For a fixed-width workload, enable `SGLANG_ENABLE_BEAM_DECODE_GRAPH=1`, set `SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH` and `SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY`, and include the beam width in `--cuda-graph-bs-decode`. A TP1 model that bundles a trie output head can also set `SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH=1`; the stock checkpoint does not bundle a trie.
+
+The Hopper beam path with `--bf16-gemm-backend torch` computes only the Q, K, and V projection columns used by each source on later loop passes. It preserves the configured pass count and keeps a separate logical cache for each pass unless the model's loop cache sharing is explicitly enabled.
+
 **Parsers.** Pass `--reasoning-parser inkling` and `--tool-call-parser inkling2` (`inkling` on sglang-torchtpu) explicitly; the recipes do.
 
 **Speculative decoding.** DSpark proposes from the bundled MTP draft head.

@@ -1420,6 +1420,17 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
+    def copy_beam_conv_slots(self, *, src: torch.Tensor, dst: torch.Tensor) -> None:
+        """Clone conv-only state across all visits, skipping the no-op pairs."""
+        assert self.mamba_cache.temporal.numel() == 0 and not self._slot_siblings
+        if self._should_fuse_slot_ops():
+            from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
+
+            fused_copy_conv_slots(self._conv_slot_desc, src, dst, skip_identical=True)
+        else:
+            copy = src != dst
+            self.copy_from(src[copy], dst[copy])
+
     def get_cpu_copy(self, indices):
         current_platform.synchronize()
         conv_cpu = [

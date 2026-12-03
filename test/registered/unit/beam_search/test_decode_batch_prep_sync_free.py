@@ -34,8 +34,8 @@ def _decode_batch():
         group = BeamGroup(
             beam_width=BEAM, max_new_tokens=3, device="cuda", device_history=True
         )
-        group.prompt_len = PROMPT_LEN
-        group.num_generated = DECODE_LEN
+        group.prompt_len = PROMPT_LEN + g
+        group.num_generated = DECODE_LEN - g
         rows = list(
             range(NUM_GROUPS + g * (BEAM - 1), NUM_GROUPS + (g + 1) * (BEAM - 1))
         )
@@ -107,13 +107,33 @@ class TestBeamDecodeBatchPrep(CustomTestCase):
                 torch.cuda.set_sync_debug_mode("default")
         rows = NUM_GROUPS * BEAM
         self.assertEqual(batch.seq_lens.tolist(), [PROMPT_LEN + DECODE_LEN] * rows)
-        self.assertEqual(levels.tolist(), [DECODE_LEN] * rows)
+        expected_indices = [
+            [g, *range(NUM_GROUPS + g * (BEAM - 1), NUM_GROUPS + (g + 1) * (BEAM - 1))]
+            for g in range(NUM_GROUPS)
+        ]
+        expected_levels = [None] * rows
+        for g, group_rows in enumerate(expected_indices):
+            for row in group_rows:
+                expected_levels[row] = DECODE_LEN - g
+        self.assertEqual(levels.tolist(), expected_levels)
         self.assertEqual(len(metadata.buckets), 1)
         bucket = metadata.buckets[0]
-        self.assertEqual(bucket.decode_lens.tolist(), [DECODE_LEN] * NUM_GROUPS)
+        self.assertEqual(bucket.row_indices.tolist(), expected_indices)
+        self.assertEqual(bucket.decode_lens.tolist(), [2, 1])
         self.assertEqual(
-            bucket.context_cu_seqlens.tolist(), [0, PROMPT_LEN, 2 * PROMPT_LEN]
+            bucket.context_cu_seqlens.tolist(), [0, PROMPT_LEN, 2 * PROMPT_LEN + 1]
         )
+        table = model_runner.req_to_token_pool.req_to_token.cpu()
+        self.assertEqual(
+            bucket.context_slots.tolist(),
+            torch.cat([table[g, : PROMPT_LEN + g] for g in range(NUM_GROUPS)]).tolist(),
+        )
+        expected_decode = []
+        for g, group_rows in enumerate(expected_indices):
+            start = PROMPT_LEN + g
+            private = table[group_rows, start : start + DECODE_LEN - g].T.flatten()
+            expected_decode.append(private.tolist() + [0] * (g * BEAM))
+        self.assertEqual(bucket.decode_slots.tolist(), expected_decode)
 
 
 if __name__ == "__main__":

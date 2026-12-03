@@ -51,6 +51,7 @@ from sglang.srt.beam_search.fork import (
     collect_orphan_slots,
     free_member_rows,
     neutral_member_sampling_params,
+    plan_state_forks,
     remap_kv_mapping,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
@@ -66,6 +67,7 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -167,8 +169,21 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search is not supported with hierarchical cache."
         if self.model_config.is_encoder_decoder:
             return "Beam search is not supported with encoder-decoder models."
-        if self.tree_cache.supports_swa() or self.tree_cache.supports_mamba():
-            return "Beam search is not supported with SWA/mamba hybrid caches."
+        if self.tree_cache.supports_swa():
+            return "Beam search requires --disable-hybrid-swa-memory for sliding-window models."
+        state = self.token_to_kv_pool_allocator.state
+        if state is not None and (
+            self.token_to_kv_pool_allocator.storage is not None
+            or not isinstance(self.req_to_token_pool, HybridReqToTokenPool)
+            or state.own_state is not None
+            or not get_memory().disable_radix_cache
+            or state.pool.mamba_cache.temporal.numel() != 0
+            or state.short_conv_pool.enabled
+            or state.ngram_pool.enabled
+        ):
+            return "Beam search supports conv-only state in static pools with radix caching disabled."
+        if state is None and self.tree_cache.supports_mamba():
+            return "Beam search requires slot-backed state for recurrent models."
 
         if req.session_id is not None or recv_req.session_params is not None:
             return "Beam search is not supported for session requests."
@@ -227,25 +242,40 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         stop_token_ids = self._collect_stop_token_ids(
             req, user_params, vocab_size=self.model_config.vocab_size
         )
+        member_state_slots = 0
+        if state is not None:
+            member_state_slots = beam_width - 1 if max_new_tokens > 1 else 0
+            needed = member_state_slots + state.fresh_request_slots(
+                self.req_to_token_pool
+            )
+            if needed > state.slots.size:
+                return (
+                    f"beam_width ({beam_width}) needs {needed} conv state slots, "
+                    f"but the pool holds only {state.slots.size}."
+                )
+        # A short, fixed-length suffix is already budgeted in full, so keeping
+        # its original allocations avoids synchronizing for orphan compaction.
+        defer_kv_reclaim = (
+            1 < max_new_tokens <= 4
+            and not stop_token_ids
+            and get_memory().disable_radix_cache
+            and self.token_to_kv_pool_allocator.storage is None
+        )
+        if self.trie_constraint is not None or state is not None or defer_kv_reclaim:
+            required_kv_slots = prompt_len + beam_width * (max_new_tokens - 1)
+            if required_kv_slots + 1 >= self.token_to_kv_pool_allocator.size:
+                return (
+                    f"beam_width ({beam_width}) with prompt length {prompt_len} and "
+                    f"max_new_tokens {max_new_tokens} needs up to {required_kv_slots} "
+                    f"KV slots, but the pool holds only "
+                    f"{self.token_to_kv_pool_allocator.size}."
+                )
         if self.trie_constraint is not None:
             config = self.trie_constraint.config
             if max_new_tokens != config.num_codebooks:
                 return (
                     "Trie-conditioned beam output requires max_new_tokens == "
                     f"{config.num_codebooks}; got {max_new_tokens}."
-                )
-            # Trie groups always decode max_new_tokens steps, so this bound is exact.
-            required_kv_slots = (
-                prompt_len
-                + beam_width * max(max_new_tokens - 1, 0)
-                + self.token_to_kv_pool_allocator.page_size
-            )
-            if required_kv_slots >= self.token_to_kv_pool_allocator.size:
-                return (
-                    f"beam_width ({beam_width}) with prompt length {prompt_len} and "
-                    f"max_new_tokens {max_new_tokens} needs up to {required_kv_slots} "
-                    f"KV slots, but the pool holds only "
-                    f"{self.token_to_kv_pool_allocator.size}."
                 )
             expandable_capacity = min(self.trie_constraint.level_cardinalities[1:])
             if beam_width > expandable_capacity:
@@ -270,6 +300,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # tensors in place; only k-sized results ever reach the host.
             device=self.req_to_token_pool.device,
             device_history=self.trie_constraint is not None,
+            defer_kv_reclaim=defer_kv_reclaim,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -287,6 +318,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         neutral.no_stop_trim = user_params.no_stop_trim
         req.sampling_params = neutral
         req.beam_group = group
+        req.kv.beam_mamba_slot_count = member_state_slots
         # The leader's decode suffix is a beam path, never a tree entry; this
         # also skips the prefill-time unfinished insert.
         req.skip_radix_cache_insert = True
@@ -435,6 +467,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             [leader.kv.req_pool_idx], dtype=torch.int64, device=device
         )
         group.all_rows = torch.cat([leader_row, member_rows])
+        state = self.token_to_kv_pool_allocator.state
+        if state is not None:
+            pool = self.req_to_token_pool
+            assert isinstance(pool, HybridReqToTokenPool)
+            src, dst = leader.kv.mamba_pool_idx, leader.kv.beam_mamba_slots
+            assert src is not None and dst is not None
+            state.pool.copy_beam_conv_slots(
+                src=src.expand_as(dst).contiguous(), dst=dst
+            )
+            pool.req_index_to_mamba_index_mapping[member_rows] = dst.to(torch.int32)
 
     def select_and_relay_decode(
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
@@ -582,7 +624,22 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 # covers the KV computed through this step.
                 seq_len=group.leader.kv.kv_committed_len,
             )
-            group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            retained = group.retained_kv_columns
+            if retained is None:
+                group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            else:
+                assert len(retained) + 1 == old_map.shape[1]
+                retained.append(old_map[:, -1])
+            state = self.token_to_kv_pool_allocator.state
+            if state is not None:
+                pool = self.req_to_token_pool
+                assert isinstance(pool, HybridReqToTokenPool)
+                mapping = pool.req_index_to_mamba_index_mapping
+                slots, src, dst = plan_state_forks(
+                    slots=mapping[rows], parents=parent_idx
+                )
+                state.pool.copy_beam_conv_slots(src=src, dst=dst)
+                mapping[rows] = slots
             # Length placeholder only; the DAG owns history and member rows
             # have no host state.
             group.leader.output_ids.append(0)

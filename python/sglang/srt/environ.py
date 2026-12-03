@@ -794,9 +794,9 @@ class Envs:
     # ===================================================================
     # Beam search
     # ===================================================================
-    # Shared-prompt decode attention for wide beam batches (FlashInfer MHA only).
+    # Shared-prompt beam decode attention (FlashInfer MHA and looped Inkling FA4).
     SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
-    # Run shared-context attention with the split-KV kernel (prompt split across CTAs).
+    # Split the FlashInfer shared context across CTAs.
     SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV = EnvBool(False)
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)

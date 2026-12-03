@@ -23,9 +23,11 @@ from sglang.kernels.ops.gemm.inkling2_linear import (
     uses_k_groups,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.beam_search.shared_context_attention import has_shared_context
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.quantization.unquant import (
+    Bf16GemmBackend,
     UnquantizedLinearMethod,
     get_bf16_gemm_backend,
 )
@@ -328,6 +330,7 @@ class Inkling2Attention(nn.Module):
                 num_splits=1,
                 pack_gqa=False,
                 strided_lse=True,
+                beam_shared_relative_bias=config.loop_config is not None,
             )
             for cache_layer_id in cache_layer_ids
         ]
@@ -567,16 +570,17 @@ class Inkling2Attention(nn.Module):
             or torch.compiler.is_compiling()
             or is_batch_invariant_mode_enabled()
             or get_exec().deterministic.enable_deterministic_inference
-            or not get_bf16_gemm_backend().is_auto()
         )
 
-    def _can_slice_qkvr_prefill(self, *, sources, weight, bias, v_lo, q_lo) -> bool:
+    def _can_slice_qkvr(
+        self, *, sources, weight, bias, v_lo, q_lo, min_tokens=SLICED_QKVR_MIN_TOKENS
+    ) -> bool:
         q, k, v = sources.q, sources.k, sources.v
         return (
             bias is None
             and q.is_cuda
             and q.ndim == 2
-            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and q.shape[0] >= min_tokens
             and k.shape == q.shape
             and v.shape == q.shape
             and weight.ndim == 2
@@ -612,21 +616,32 @@ class Inkling2Attention(nn.Module):
             torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
         return projected
 
-    def _project_sources(self, sources, forward_mode=None):
+    def _project_sources(self, sources, forward_mode=None, *, beam_decode=False):
         if (
             sources.q.shape[0] > 0
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            backend = get_bf16_gemm_backend()
+            sm120 = get_platform().is_sm120 and backend.is_auto()
+            hopper_beams = (
+                beam_decode
+                and get_platform().is_sm90
+                and backend is Bf16GemmBackend.TORCH
+            )
+            if (sm120 or hopper_beams) and self._can_use_qkvr_fast_path():
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
-                if get_is_capture_mode() and (
-                    forward_mode is None
-                    or forward_mode.is_decode()
-                    or forward_mode.is_target_verify()
+                if (
+                    sm120
+                    and get_is_capture_mode()
+                    and (
+                        forward_mode is None
+                        or forward_mode.is_decode()
+                        or forward_mode.is_target_verify()
+                    )
                 ):
                     from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
                         sm12x_bf16_gemv_3src,
@@ -648,12 +663,13 @@ class Inkling2Attention(nn.Module):
                             **gemv_kwargs, use_pdl=current_arch().is_sm(12, 0)
                         )
                         return self._split_qkvr(projected)
-                if self._can_slice_qkvr_prefill(
+                if self._can_slice_qkvr(
                     sources=sources,
                     weight=weight,
                     bias=bias,
                     v_lo=v_lo,
                     q_lo=q_lo,
+                    min_tokens=64 if hopper_beams else SLICED_QKVR_MIN_TOKENS,
                 ):
                     projected = self._project_qkvr_3src_sliced(
                         sources=sources,
@@ -709,7 +725,10 @@ class Inkling2Attention(nn.Module):
             else hidden_states
         )
         mode = forward_batch.forward_mode
-        q, k, v, r, gate, sinks = self._project_sources(sources, mode)
+        beam_decode = mode.is_decode() and has_shared_context(forward_batch)
+        q, k, v, r, gate, sinks = self._project_sources(
+            sources, mode, beam_decode=beam_decode
+        )
         tokens = q.shape[0]
         if self.hip:
             from sglang.srt.models.inkling_common.inkling2_attn_hip import forward
@@ -739,9 +758,28 @@ class Inkling2Attention(nn.Module):
             and (mode.is_decode() or verify)
         )
         presheared = False
+        kv_pool = None
         if compact:
+            if beam_decode and get_platform().is_sm90 and self.num_tp_kv_heads > 2:
+                kv_pool = get_attn_backend().get_fused_kv_write_buffers(
+                    attn, forward_batch
+                )
+                if kv_pool is not None and (
+                    kv_pool[0].dtype != k.dtype
+                    or kv_pool[0].stride(0) != kv_pool[1].stride(0)
+                ):
+                    kv_pool = None
             q, k, v, rel_bias = self._decode_prologue(
-                q, k, v, r, sources, positions, forward_batch, False, verify=verify
+                q,
+                k,
+                v,
+                r,
+                sources,
+                positions,
+                forward_batch,
+                False,
+                verify=verify,
+                kv_pool=kv_pool,
             )
         elif padded and verify and self.fused_decode_prologue:
             fa_meta = get_attn_backend().forward_metadata
@@ -797,9 +835,10 @@ class Inkling2Attention(nn.Module):
         if compact:
             output = attn(
                 q,
-                k,
-                v,
+                k if kv_pool is None else None,
+                v if kv_pool is None else None,
                 forward_batch,
+                save_kv_cache=kv_pool is None,
                 rel_bias=rel_bias,
                 rel_bias_compact_decode=True,
                 rel_bias_decode_epilogue=partial(

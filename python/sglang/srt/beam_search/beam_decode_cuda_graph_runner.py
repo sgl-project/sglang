@@ -97,15 +97,14 @@ class FixedWidthSharedContextInput:
     and a batch replays only the graph of exactly its own row count.
 
     All sizes share two buffers, sized for the largest graph. _packed_buffer holds
-    four tensors back to back so that one torch.cat loads them; their offsets
-    depend on the graph's number of groups.
+    four tensors back to back; their offsets depend on the graph's group count.
     """
 
     def __init__(self, *, max_rows: int, device, config: FixedWidthGraphConfig):
         self.config = config
         max_groups = max_rows // config.beam_width
         int32 = {"dtype": torch.int32, "device": device}
-        self._packed_buffer = torch.zeros(sum(self._packed_sizes(max_groups)), **int32)
+        self._packed_buffer = torch.zeros(self._packed_capacity(max_groups), **int32)
         self._decode_slots_buffer = torch.zeros(
             (max_groups, config.beam_width * config.max_decode_len), **int32
         )
@@ -169,29 +168,16 @@ class FixedWidthSharedContextInput:
             )
         return new_token_capacity
 
-    def _packed_sizes(self, num_groups: int) -> tuple[int, int, int, int]:
-        """Element counts of row_indices, context_cu_seqlens, decode_lens and
-        context_slots, in buffer order."""
+    def _packed_capacity(self, num_groups: int) -> int:
         return (
-            num_groups * self.config.beam_width,
-            num_groups + 1,
-            num_groups,
-            num_groups * self.config.max_context_len,
+            num_groups * (self.config.beam_width + 2 + self.config.max_context_len) + 1
         )
 
     def _graph_bucket(self, num_groups: int) -> BeamAttentionBucket:
-        sizes = self._packed_sizes(num_groups)
-        packed = self._packed_buffer[: sum(sizes)]
-        row_indices, context_cu_seqlens, decode_lens, context_slots = packed.split(
-            sizes
-        )
-        return BeamAttentionBucket(
-            row_indices=row_indices.view(num_groups, self.config.beam_width),
-            context_slots=context_slots,
-            context_cu_seqlens=context_cu_seqlens,
-            decode_slots=self._decode_slots_buffer[:num_groups],
+        return BeamAttentionBucket.from_packed(
+            self._packed_buffer[: self._packed_capacity(num_groups)],
+            self._decode_slots_buffer[:num_groups],
             beam_width=self.config.beam_width,
-            decode_lens=decode_lens,
         )
 
     def can_capture(self, graph_size: int) -> bool:
@@ -221,6 +207,8 @@ class FixedWidthSharedContextInput:
         return (
             batch_bucket.beam_width == self.config.beam_width
             and metadata.num_rows == graph_size
+            and batch_bucket.packed.numel()
+            <= self._packed_capacity(graph_size // self.config.beam_width)
             and decode_width <= self.config.beam_width * self.config.max_decode_len
         )
 
@@ -228,15 +216,8 @@ class FixedWidthSharedContextInput:
         # Slots past the batch's lengths keep an earlier batch's values; the kernel
         # reads no slot past a length.
         batch_bucket = metadata.buckets[0]
-        # The order of _packed_sizes.
-        packed = (
-            batch_bucket.row_indices.reshape(-1),
-            batch_bucket.context_cu_seqlens,
-            batch_bucket.decode_lens,
-            batch_bucket.context_slots,
-        )
-        packed_len = sum(tensor.numel() for tensor in packed)
-        torch.cat(packed, out=self._packed_buffer[:packed_len])
+        packed = batch_bucket.packed
+        self._packed_buffer[: packed.numel()].copy_(packed)
         num_groups, decode_width = batch_bucket.decode_slots.shape
         self._decode_slots_buffer[:num_groups, :decode_width].copy_(
             batch_bucket.decode_slots
@@ -439,7 +420,10 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
     def _init_replay_attn_metadata(self, forward_batch: ForwardBatch, **kwargs):
         # A shared-context beam graph reads the loaded beam metadata and needs no
         # FlashInfer plan.
-        if shared_context_attention.has_shared_context(forward_batch):
+        if (
+            self.model_runner.decode_attention_backend_str == "flashinfer"
+            and shared_context_attention.has_shared_context(forward_batch)
+        ):
             return
         super()._init_replay_attn_metadata(forward_batch, **kwargs)
 

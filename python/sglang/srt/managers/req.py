@@ -157,6 +157,9 @@ class ReqKvInfo:
 
     # Mamba state: an independent resource; whether it is held is `holds_mamba`.
     mamba_pool_idx: Optional[torch.Tensor] = None  # shape (1)
+    # Additional owned slots for a recurrent beam group, reserved with the leader.
+    beam_mamba_slot_count: int = 0
+    beam_mamba_slots: Optional[torch.Tensor] = None
     mamba_ping_pong_track_buffer: Optional[torch.Tensor] = None  # shape (2)
     # Per entry of the ping-pong buffer: True where it holds no slot (-1).
     mamba_ping_pong_empty: Optional[list[bool]] = None

@@ -75,6 +75,7 @@ class BeamGroup:
         num_return: Optional[int] = None,
         device: torch.device | str = "cpu",
         device_history: bool = False,
+        defer_kv_reclaim: bool = False,
     ):
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
@@ -94,7 +95,7 @@ class BeamGroup:
         self.num_committed = 0
         self.completed: List[CompletedBeam] = []
         self.state = BeamGroupState.DECODING
-        self.device_history = device_history
+        self.device_history = device_history or defer_kv_reclaim
         self._device_tokens: List[torch.Tensor] = []
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
@@ -118,6 +119,10 @@ class BeamGroup:
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
         self.pending_orphans: List[StagedOrphans] = []
+        # A retained column owns the original allocations, not the reparented rows.
+        self.retained_kv_columns: Optional[List[torch.Tensor]] = (
+            [] if defer_kv_reclaim else None
+        )
         # Running total the GC has returned, so held KV is a host-side
         # arithmetic (allocated - freed) rather than a tensor read.
         self.slots_freed = 0
@@ -149,10 +154,8 @@ class BeamGroup:
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated decode slots needed to finish, for fixed-length (trie)
-        groups that never stop early; None defers to the generic estimate,
-        also once the group has retired."""
-        if not self.device_history or self.retired:
+        """Unallocated suffix slots for groups that reserve a fixed-length decode."""
+        if self.retired or not self.device_history:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
@@ -256,8 +259,9 @@ class BeamGroup:
     def _commit_final(self, sel: FinalSelect) -> bool:
         new_len = self.num_committed + 1
         if self.device_history:
-            parent_idx = sel.parent_idx
-            reversed_tokens = [sel.tokens]
+            # Final selection is already sorted and every beam has the same length.
+            parent_idx = sel.parent_idx[: self.num_return]
+            reversed_tokens = [sel.tokens[: self.num_return]]
             for tokens, parents in zip(
                 reversed(self._device_tokens),
                 reversed(self._device_parents),
@@ -268,7 +272,7 @@ class BeamGroup:
                 list(reversed(reversed_tokens)),
                 dim=1,
             )
-            self._device_final_cum_logprobs = sel.cum_logprobs
+            self._device_final_cum_logprobs = sel.cum_logprobs[: self.num_return]
             self._device_tokens.clear()
             self._device_parents.clear()
             self.num_committed = new_len

@@ -16,7 +16,6 @@
 import itertools
 import unittest
 
-import msgspec
 import torch
 
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
@@ -54,20 +53,25 @@ def _metadata(prompt_lens, decode_lens, width=2) -> BeamAttentionMetadata:
     return BeamAttentionMetadata(
         num_rows=groups * width,
         buckets=[
-            BeamAttentionBucket(
-                row_indices=torch.arange(groups * width, dtype=torch.int32)
-                .view(groups, width)
-                .flip(1),
-                context_slots=100 + torch.arange(sum(prompt_lens), dtype=torch.int32),
-                context_cu_seqlens=torch.tensor(
-                    [0, *itertools.accumulate(prompt_lens)], dtype=torch.int32
+            BeamAttentionBucket.from_packed(
+                torch.cat(
+                    (
+                        torch.arange(groups * width, dtype=torch.int32)
+                        .reshape(groups, width)
+                        .flip(1)
+                        .flatten(),
+                        torch.tensor(
+                            [0, *itertools.accumulate(prompt_lens)], dtype=torch.int32
+                        ),
+                        torch.tensor(decode_lens, dtype=torch.int32),
+                        100 + torch.arange(sum(prompt_lens), dtype=torch.int32),
+                    )
                 ),
-                decode_slots=200
+                200
                 + torch.arange(groups * width * steps, dtype=torch.int32).view(
                     groups, width * steps
                 ),
                 beam_width=width,
-                decode_lens=torch.tensor(decode_lens, dtype=torch.int32),
             )
         ],
     )
@@ -90,17 +94,20 @@ class TestBeamGraphInputs(CustomTestCase):
                     self.assertEqual(captured.trie_levels.tolist(), [1, 2, 1, 2])
                 captured_bucket = captured.attention_metadata.buckets[0]
                 batch_bucket = batch.attention_metadata.buckets[0]
-                tensors = 0
-                for field in msgspec.structs.fields(BeamAttentionBucket):
-                    value = getattr(batch_bucket, field.name)
-                    if not isinstance(value, torch.Tensor):
-                        continue
-                    tensors += 1
-                    loaded = getattr(captured_bucket, field.name)[
-                        tuple(map(slice, value.shape))
-                    ]
-                    self.assertEqual(loaded.tolist(), value.tolist(), field.name)
-                self.assertEqual(tensors, 5)
+                self.assertTrue(
+                    torch.equal(
+                        captured_bucket.packed[: batch_bucket.packed.numel()],
+                        batch_bucket.packed,
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        captured_bucket.decode_slots[
+                            :, : batch_bucket.decode_slots.size(1)
+                        ],
+                        batch_bucket.decode_slots,
+                    )
+                )
 
     def test_only_a_batch_that_fits_the_graph_replays(self):
         inputs = _inputs(8)
@@ -125,6 +132,13 @@ class TestBeamGraphInputs(CustomTestCase):
                 levels,
                 _metadata(
                     prompt_lens=[1, 1], decode_lens=[CONFIG.max_decode_len + 1, 1]
+                ),
+                4,
+            ),
+            "prompt slots past the capacity": (
+                levels,
+                _metadata(
+                    prompt_lens=[CONFIG.max_context_len + 1] * 2, decode_lens=[1, 1]
                 ),
                 4,
             ),
