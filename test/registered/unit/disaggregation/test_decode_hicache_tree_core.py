@@ -292,8 +292,10 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
                         "sglang.srt.disaggregation.decode_hicache_mixin._req_radix_key",
                         return_value="key",
                     ):
-                        queued = DecodeHiCacheTransferMixin._try_hicache_queue_load_back(
-                            harness, decode_req
+                        queued = (
+                            DecodeHiCacheTransferMixin._try_hicache_queue_load_back(
+                                harness, decode_req
+                            )
                         )
 
                     self.assertFalse(queued)
