@@ -188,9 +188,18 @@ class Schedule(msgspec.Struct):
         ),
     ] = "length"
     schedule_conservativeness: A[
-        float,
-        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently.",
-    ] = 1.0
+        Optional[float],
+        Arg(
+            help=(
+                "How conservative the schedule policy is. A larger value means more "
+                "conservative scheduling. Use a larger value if you see requests being "
+                "retracted frequently. Defaults to 1.0 (0.3 when DP attention is "
+                "enabled). Explicit values are used as-is."
+            ),
+            resolvable=True,
+            fallback=1.0,
+        ),
+    ] = None
     page_size: A[
         Optional[int], Arg(help="The number of tokens in a page.", resolvable=True)
     ] = None

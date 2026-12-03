@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import (
     _hisparse_validation,
     declare_resolution,
+    resolution_result,
     run_post_process_pass,
 )
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
@@ -519,7 +520,7 @@ def check_server_args(server_args: Any):
 
     run_post_process_pass(server_args, _hisparse_validation)
 
-    assert cfg.schedule_conservativeness >= 0, (
+    assert resolution_result(server_args, "schedule_conservativeness") >= 0, (
         "schedule_conservativeness must be non-negative"
     )
 
