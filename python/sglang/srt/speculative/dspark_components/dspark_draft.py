@@ -777,7 +777,13 @@ class DraftBlockProposer:
             draft_forward_batch
         )
         if draft_sampler is not None:
-            draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
+            draft_sampler.prepare_step(
+                bs=bs,
+                sampling_info=sampling_info,
+                # The replay reads its rows' sampling params, resolved from these.
+                slots=batch.req_pool_indices if runs_graph else None,
+                slots_cpu=batch.req_pool_indices_cpu,
+            )
         if before_forward is not None:
             before_forward(
                 graph_bs=(

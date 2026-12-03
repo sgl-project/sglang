@@ -112,7 +112,8 @@ class DsparkDraftSampler:
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
-        # Written by the graph from the batch's slots; the proposer reads them after.
+        # Resolved from the batch's slots before the replay (prepare_step); the graph
+        # and the proposer read them.
         self.params = DraftParams(
             temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
             greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
@@ -120,6 +121,14 @@ class DsparkDraftSampler:
                 (self.max_bs,), dtype=torch.float32, device=device
             ),
         )
+        # The slots params were last resolved from; rows past the batch read the
+        # padding slot 0, as a padded replay's rows do.
+        self._params_slots = torch.zeros(
+            (self.max_bs,), dtype=torch.int64, device=device
+        )
+        # (slots, table version, all greedy) of the last resolve; None resolves again.
+        self._params_key: Optional[tuple] = None
+        self._logged_params_reuse = False
         # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
         # sizes it on first use; a bound specialized path may allocate it now.
         bound_strategy = bind_dspark_draft_strategy(
@@ -183,17 +192,51 @@ class DsparkDraftSampler:
             )
         return self.step_logits
 
-    def prepare_step(self, *, bs: int, sampling_info) -> None:
-        self._force_greedy.set(sampling_info.facts.all_greedy)
-
-    def __call__(self, hidden_states, input_ids, req_pool_indices):
-        bs = hidden_states.shape[0] // self.query_token_num
+    def prepare_step(
+        self,
+        *,
+        bs: int,
+        sampling_info,
+        slots: Optional[torch.Tensor] = None,
+        slots_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
+        """``slots``: the batch's ``req_pool_indices``, given when the draft graph
+        replays. Its rows' params are resolved into the buffers the graph reads, on
+        this stream ahead of the replay, and kept while the slots (``slots_cpu``),
+        the sampling table's version and the greedy switch stay the same: a decode
+        step of an unchanged batch launches none of the resolve's kernels."""
+        all_greedy = sampling_info.facts.all_greedy
+        self._force_greedy.set(all_greedy)
+        if slots is None:
+            return
+        key = None
+        if slots_cpu is not None:
+            key = (
+                tuple(slots_cpu[:bs].tolist()),
+                self.sampling_params_table.version,
+                all_greedy,
+            )
+            if key == self._params_key:
+                if not self._logged_params_reuse:
+                    self._logged_params_reuse = True
+                    logger.info(
+                        "DSpark draft params kept from the last step (first reuse, "
+                        "bs=%d).",
+                        bs,
+                    )
+                return
+        self._params_slots[:bs].copy_(slots[:bs])
+        self._params_slots[bs:].zero_()
         resolve_draft_params_by_slot(
             self.sampling_params_table,
-            req_pool_indices[:bs],
+            self._params_slots,
             force_greedy=self._force_greedy.flag,
             out=self.params,
         )
+        self._params_key = key
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        bs = hidden_states.shape[0] // self.query_token_num
         if self.sample_from_anchor:
             model_hidden = hidden_states
             sample_hidden = hidden_states.view(bs, self.gamma, -1)

@@ -179,6 +179,10 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
         with torch.cuda.graph(graph):
             sampler(hidden, input_ids, slots)
         noise.offset.zero_()
+        # The step resolves the params the replay reads.
+        sampler.prepare_step(
+            bs=BS, sampling_info=sampling_info, slots=slots, slots_cpu=slots.cpu()
+        )
         graph.replay()
         torch.cuda.synchronize()
 

@@ -13,12 +13,16 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_params_pool import (
     SamplingParamsPool,
 )
+from sglang.srt.speculative.dspark_components import dspark_draft_sampler
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftNoise,
     DraftParams,
     ForceGreedy,
     resolve_draft_params_by_slot,
     sample_draft_block,
+)
+from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+    DsparkDraftSampler,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -287,6 +291,81 @@ class TestDraftParamsBySlot(CustomTestCase):
         self.assertEqual(drafted(), [[1.0, 1.0], [True, True], [0.0, 0.0]])
         force_greedy.set(False)
         self.assertEqual(drafted(), [[f32(0.9), 0.5], [False, True], [f32(0.9), 0.0]])
+
+    def test_a_graph_step_resolves_the_params_only_when_its_batch_changes(self):
+        """The sampler resolves a graph step's params before the replay, equal to
+        what the replay read by slot (padded rows from slot 0), and keeps them while
+        the slots, the table's writes and the greedy switch stay the same."""
+        with patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            pool = SamplingParamsPool(num_rows=8, vocab_size=1, device="cpu")
+        _admit(pool, 1, temperature=0.7, top_k=50)
+        _admit(pool, 2, temperature=0.5, top_k=1)
+        sampler = DsparkDraftSampler(
+            model=SimpleNamespace(
+                markov_head=VanillaMarkov(vocab_size=VOCAB, markov_rank=RANK),
+                confidence_head=None,
+                sample_from_anchor=True,
+            ),
+            gamma=GAMMA,
+            max_bs=BS,
+            device="cpu",
+            noise=DraftNoise(key=3, offset=torch.zeros(1, dtype=torch.int64)),
+            tp_sync=SimpleNamespace(sync=lambda site, tokens: tokens),
+            greedy_draft=False,
+            sampling_params_table=pool.table,
+        )
+        sampled = SimpleNamespace(facts=SamplingFacts())
+        greedy = SimpleNamespace(facts=SamplingFacts(all_greedy=True))
+
+        def replayed(slots, all_greedy):
+            padded = torch.zeros(BS, dtype=torch.int64)
+            padded[: len(slots)] = torch.tensor(slots)
+            force_greedy = ForceGreedy("cpu")
+            force_greedy.set(all_greedy)
+            params = DraftParams(
+                temperatures=torch.empty(BS),
+                greedy_mask=torch.empty(BS, dtype=torch.bool),
+                step_temperatures=torch.empty(BS),
+            )
+            resolve_draft_params_by_slot(
+                pool.table, padded, force_greedy=force_greedy.flag, out=params
+            )
+            return params
+
+        def step(slots, sampling_info=sampled, graph=True):
+            """The number of resolves the step ran."""
+            slots_cpu = torch.tensor(slots, dtype=torch.int64)
+            before = [buf.clone() for buf in sampler.params]
+            with patch.object(
+                dspark_draft_sampler,
+                "resolve_draft_params_by_slot",
+                wraps=resolve_draft_params_by_slot,
+            ) as resolve:
+                sampler.prepare_step(
+                    bs=len(slots),
+                    sampling_info=sampling_info,
+                    slots=slots_cpu.clone() if graph else None,
+                    slots_cpu=slots_cpu,
+                )
+            want = replayed(slots, sampling_info.facts.all_greedy) if graph else before
+            for got, ref in zip(sampler.params, want):
+                self.assertTrue(torch.equal(got, ref))
+            return resolve.call_count
+
+        self.assertEqual(step([1, 2]), 1)
+        self.assertEqual(step([1, 2]), 0)
+        # Slot 1's request retires; another is admitted into it: the same slots.
+        _admit(pool, 1, temperature=0.3, top_k=20)
+        self.assertEqual(step([1, 2]), 1)
+        # The batch shrinks: its last row reads the padding slot.
+        self.assertEqual(step([2]), 1)
+        self.assertEqual(step([2, 1]), 1)
+        self.assertEqual(step([2, 1], greedy), 1)
+        self.assertEqual(step([2, 1], greedy), 0)
+        # An eager step leaves the buffers, and what they were resolved from.
+        self.assertEqual(step([2, 1, 3], graph=False), 0)
+        self.assertEqual(step([2, 1], greedy), 0)
+        self.assertEqual(step([2, 1]), 1)
 
 
 if __name__ == "__main__":
