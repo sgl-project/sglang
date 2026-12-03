@@ -146,9 +146,11 @@ class CustomSpecAlgo:
         """(own runner, own all-to-all): whether this algorithm's worker builds
         its draft with the draft's own MoE runner and all-to-all backend.
 
-        The draft's shared-expert layout is resolved under this answer, and a
-        build that differs fails. Default: the EAGLE-family rule applied to this
-        class's ``is_*()`` answers; override for a worker that builds otherwise.
+        The draft's MoE choices and shared-expert layout are resolved from this
+        answer, and a draft built in ``draft_model_scope()`` (or its runner's
+        model scope) builds with them. Default: the EAGLE-family rule applied to
+        this class's ``is_*()`` answers; override for a worker that builds
+        otherwise.
         """
         from sglang.srt.speculative.spec_info import eagle_family_draft_moe_backends
 
