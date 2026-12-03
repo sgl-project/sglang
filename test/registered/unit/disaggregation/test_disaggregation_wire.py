@@ -1555,6 +1555,9 @@ class TestStagingWatermark(unittest.TestCase):
         # Freeing middle allocations out-of-order keeps watermark pinned at a0.
         allocator.free(a1)
         self.assertEqual(allocator.get_watermark(), (0, 0))
+        allocator.free(a1)
+        allocator.free(999)
+        self.assertEqual(allocator.get_watermark(), (0, 0))
         allocator.free(a2)
         self.assertEqual(allocator.get_watermark(), (0, 0))
 
