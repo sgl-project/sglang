@@ -550,6 +550,33 @@ class TestKtRoutedScaling(CustomTestCase):
                 )
                 self.assertIs(quant_info.apply_routed_scaling_factor, not fused_in_topk)
 
+    def test_ct_nvfp4_cutlass_folds_the_scale_into_topk(self):
+        """Like ModelOpt NVFP4 on the same CUTLASS kernel, compressed-tensors
+        NVFP4 scales the top-k weights. A2A model epilogues read that from the
+        top-k config, so a runner-side multiply would be applied twice."""
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors import (
+            compressed_tensors as ct,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w4a4_nvfp4_moe as ct_nvfp4,
+        )
+
+        backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+        # Skip __init__: it requires a Blackwell GPU.
+        scheme = object.__new__(ct_nvfp4.CompressedTensorsW4A4Nvfp4MoE)
+        scheme.use_flashinfer_trtllm = False
+        layer = SimpleNamespace(scheme=scheme)
+        method = ct.CompressedTensorsFusedMoEMethod(quantization_config=None)
+        with patch.object(ct_nvfp4, "MoeRunner"):
+            method.create_moe_runner(layer, MoeRunnerConfig())
+        self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
+        with self._cpu_tp1():
+            wrapped = self._wrap(method)
+        self.assertTrue(_fuses_routed_scaling_factor_in_topk(wrapped, backend))
+
     def test_cutlass_runner_honors_the_flag_for_every_quant_type(self):
         """The runner used to apply the hook for bf16 and fp8 only, so an fp4
         caller's apply_routed_scaling_factor=True had no effect."""
