@@ -159,9 +159,8 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only, in the draft's scope: its own MoE
-        # runner and the target's all-to-all backend, as every later draft
-        # phase runs with.
+        # Load draft model weights only, in the draft's scope (its own MoE
+        # runner, the target's all-to-all backend), as every draft phase runs.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),

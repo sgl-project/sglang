@@ -250,7 +250,6 @@ class Xing4_0DecoderLayer(nn.Module):
         alt_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.hidden_size = config.hidden_size
         self.config = config

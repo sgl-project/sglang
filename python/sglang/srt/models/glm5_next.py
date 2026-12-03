@@ -1436,7 +1436,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config

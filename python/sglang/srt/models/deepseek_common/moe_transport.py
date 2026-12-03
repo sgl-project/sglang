@@ -121,7 +121,6 @@ class MoeRowTransport(ComputeTransport):
         moe_gather=None,
         attn_scatter=None,
     ):
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
         _use_tp_moe_gather = (

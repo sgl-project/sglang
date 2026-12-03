@@ -498,7 +498,6 @@ class Ernie5_5Moe(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.alt_stream = alt_stream
         self.layer_id = layer_id
@@ -706,7 +705,6 @@ class Ernie5_5DecoderLayer(nn.Module):
         alt_streams: Optional[list] = None,
     ):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.self_attn = self._build_self_attn(

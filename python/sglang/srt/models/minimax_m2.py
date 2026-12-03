@@ -518,7 +518,6 @@ class MiniMaxM2MoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         if self.tp_size > config.num_local_experts:

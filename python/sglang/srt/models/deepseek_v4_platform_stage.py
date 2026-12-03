@@ -105,7 +105,6 @@ class NonCudaDecoderMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self._next_layer = None
         self.local_boundary = None

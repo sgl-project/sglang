@@ -259,11 +259,9 @@ def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
 
 @contextlib.contextmanager
 def model_role_scope(role: ModelRole):
-    """Select ``role``'s installed entry for code that builds or runs that
-    model without a runner in hand (a speculative worker building its draft,
-    or running draft work between the draft runner's forwards). Restores the
-    previous values on exit, including on exceptions. Selects nothing when no
-    entry was resolved (tools and tests without a scheduler)."""
+    """Select ``role``'s installed entry for work on that model outside its
+    runner, restoring the previous values on exit (including on exceptions).
+    Selects nothing when no entry was resolved."""
     from sglang.srt.runtime_context import get_model
 
     entry = model_execution_config(role)
@@ -280,12 +278,8 @@ def draft_model_scope():
 
 
 def in_draft_model_scope(fn):
-    """Run ``fn`` in ``draft_model_scope()``.
-
-    For a function that only works on the speculative draft (it calls into the
-    draft model) and runs outside the draft runner's forward: a worker helper,
-    or a hook the target runner calls.
-    """
+    """Run ``fn`` in ``draft_model_scope()``: for draft-only work outside the
+    draft runner's forward (a worker helper, or a hook the target calls)."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):

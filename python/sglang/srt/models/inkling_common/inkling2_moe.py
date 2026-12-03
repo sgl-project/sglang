@@ -158,7 +158,6 @@ class Inkling2Gate(nn.Module):
 class Inkling2Experts(nn.Module):
     def __init__(self, config, num_experts, checkpoint_prefix, quant_config):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         parallel = get_parallel()
         self.tp_rank, self.tp_size = parallel.moe_tp_rank, parallel.moe_tp_size

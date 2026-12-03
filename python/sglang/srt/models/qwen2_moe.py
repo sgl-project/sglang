@@ -294,9 +294,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         reduce_results: bool = True,
     ):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
-        # The MoE runner this block is built for; its forward paths read this.
         self.moe_runner_backend = get_moe_runner_backend()
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results

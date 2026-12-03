@@ -693,13 +693,11 @@ class DeepseekV2MoE(nn.Module):
         reduce_results: bool = True,
     ):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
         self.moe_ep_size = get_parallel().moe_ep_size
-        # The MoE runner this block is built for; its forward paths read this.
         self.moe_runner_backend = get_moe_runner_backend()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_shared_experts = config.n_shared_experts
@@ -2774,7 +2772,6 @@ class DeepseekV2DecoderLayer(nn.Module):
         build_stages: bool = True,
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.hidden_size = config.hidden_size
         self.config = config

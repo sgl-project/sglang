@@ -616,7 +616,6 @@ class KimiK3MoE(nn.Module):
         kda_dwdp: Optional[KdaDwdp] = None,
     ):
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         # K3 allocates one weight slot per logical expert, so EPLB relocates
         # experts but cannot add replicas.

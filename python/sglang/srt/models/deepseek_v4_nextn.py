@@ -63,7 +63,6 @@ class DeepseekV4ModelNextN(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.vocab_size = config.vocab_size

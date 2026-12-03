@@ -148,7 +148,6 @@ class DecoderReplayTail:
         row_step: int,
         max_rows: int,
     ) -> None:
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self._model = model
         self._layer_ids = layer_ids

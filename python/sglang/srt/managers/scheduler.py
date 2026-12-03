@@ -1248,10 +1248,8 @@ class Scheduler(
         """Capture cuda graphs for all workers."""
         self.tp_worker.init_cuda_graphs()
         if model_execution_config(ModelRole.DRAFT) is not None:
-            # The target's graphs took memory the draft's capture would see.
-            # Every rank refreshes the shared DeepGEMM layout budget here,
-            # including pipeline stages that build no draft; a draft never
-            # reduces over WORLD itself.
+            # The target's graphs took memory: every rank, including stages
+            # without a draft, refreshes the shared DeepGEMM budget here.
             from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
                 refresh_deep_gemm_layout_memory_budget,
             )

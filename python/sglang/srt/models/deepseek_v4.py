@@ -3248,7 +3248,6 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         boundary_mhc_fusions: bool = True,
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.hc_stats_stream = hc_stats_stream
         self.config = config
@@ -3927,7 +3926,6 @@ class DeepseekV4Model(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.pp_group = get_parallel().pp_group

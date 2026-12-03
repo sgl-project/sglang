@@ -246,7 +246,6 @@ class NemotronHMoE(nn.Module):
         is_nextn: bool = False,
     ) -> None:
         super().__init__()
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
 
         self.layer_id = layer_idx

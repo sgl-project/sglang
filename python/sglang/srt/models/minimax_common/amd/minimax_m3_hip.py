@@ -193,7 +193,6 @@ class Gfx950NormQuant:
     (the dense gate_up in dense layers)."""
 
     def __init__(self, layer):
-        # The all-to-all backend this module is built for; its methods read this.
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer = layer
 

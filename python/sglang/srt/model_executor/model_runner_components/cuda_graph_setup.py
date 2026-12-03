@@ -345,11 +345,9 @@ def refresh_deep_gemm_layout_memory_budget(
                 _deep_gemm_layout_memory_budget_initialized
                 or model_execution_configs_installed()
             ):
-                # The target sets the shared budget with every rank before its
-                # own capture, for every model the process resolved; the
-                # scheduler refreshes it with every rank after the target's
-                # capture and again after startup. A draft may live on the last
-                # pipeline stage only, so it never reduces over WORLD by itself.
+                # A draft may live on the last pipeline stage only, so it never
+                # reduces over WORLD itself; the target and the scheduler set
+                # and refresh the shared budget with every rank.
                 return
             uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
                 *draft_moe_backend_names(), model_runner.model_config.quantization
@@ -366,8 +364,7 @@ def refresh_deep_gemm_layout_memory_budget(
                 and draft is not None
                 and draft.moe_backends is not None
             ):
-                # Every rank resolved the draft, including the pipeline stages
-                # that do not build it, so this decision is rank-uniform.
+                # Every rank resolved the draft, so this decision is rank-uniform.
                 uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
                     draft.moe_backends.runner_backend.value,
                     draft.moe_backends.a2a_backend.value,
