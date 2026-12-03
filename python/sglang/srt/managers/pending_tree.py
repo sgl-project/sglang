@@ -8,6 +8,11 @@ per-prefix questions about the queue (how many waiting requests will read this
 prefix, how far does each waiting request match the KV cache) are answered once
 per shared prefix rather than once per request.
 
+With the Python tree core, the tree also ranks the queue without matching
+every request against the KV cache: a native mirror of the cache tree's token
+structure (kept current through ``UnifiedTreeCore.structure_observer``) is
+co-walked with the pending tree once, so each shared prefix is compared once.
+
 The tree lives in the optional ``peek`` package (Rust core); install it with
 ``pip install "sglang[peek]"``.
 
@@ -17,15 +22,19 @@ Reference: PEEK (Xie et al., 2026), https://github.com/xiexbing/peek
 from __future__ import annotations
 
 from array import array
-from typing import TYPE_CHECKING, Dict, Iterable, Set
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from sglang.srt.environ import envs
 
 try:
+    from peek._core import CacheMirror as _CacheMirror
     from peek._core import PendingTree as _PendingTree
 except ImportError:  # pragma: no cover - peek is an optional extra
-    _PendingTree = None
+    _CacheMirror = _PendingTree = None
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
 def peek_available() -> bool:
@@ -56,6 +65,9 @@ class PendingQueueTree:
         self._rid_to_int: Dict[str, int] = {}
         self._next_int = 0
         self._held: Set[str] = set()
+        self._tree_cache: Optional[BasePrefixCache] = None
+        self._mirror: Optional[_CacheMirrorObserver] = None
+        self._walk_memo: Tuple[Optional[Tuple[int, int]], Dict[int, int]] = (None, {})
 
     def __len__(self) -> int:
         return len(self._held)
@@ -98,3 +110,124 @@ class PendingQueueTree:
             )
         else:
             self.tree.insert(rid_int, list(origin) + list(output or ()))
+
+    # ---- Ranking without per-request matching ---------------------------
+
+    def attach_cache(self, tree_cache: BasePrefixCache) -> Optional[str]:
+        """Mirror ``tree_cache``'s structure so ``device_hits`` can walk it.
+
+        Returns why the cache cannot be mirrored, or None once attached.
+        """
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            UnifiedTreeCore,
+        )
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        if not isinstance(tree_cache, UnifiedRadixCache):
+            return f"{type(tree_cache).__name__} is not a unified radix cache"
+        core = tree_cache.tree_core
+        if type(core) is not UnifiedTreeCore:
+            return (
+                f"the {type(core).__name__} tree core cannot be mirrored; "
+                "use the Python tree core "
+                "(SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python)"
+            )
+        if core.page_size != 1:
+            return f"page_size={core.page_size}"
+        self._tree_cache = tree_cache
+        self._mirror = _CacheMirrorObserver(core)
+        core.structure_observer = self._mirror
+        return None
+
+    def device_hits(self, waiting_queue: List[Req]) -> Optional[Dict[str, int]]:
+        """Each waiting request's device prefix length in the KV cache: the
+        ``prefix_len`` that ``match_kv_cache`` would set, found by one co-walk
+        of the pending tree and the cache mirror instead of a match per request.
+
+        Returns None (the caller matches per request) whenever the walk is not
+        provably equal to matching: a cache with tiers or components beyond the
+        device FULL tree, keys in namespaces, or a mirror that lost track.
+        """
+        cache, mirror = self._tree_cache, self._mirror
+        if cache is None or mirror is None or mirror.broken() is not None:
+            return None
+        core = cache.tree_core
+        if (
+            core.component_types != (_full_component_type(),)
+            or core.is_eagle
+            or cache.cache_controller is not None
+            or getattr(cache, "enable_storage", False)
+            or cache.enable_session_radix_cache
+            or cache.linker is not None
+            or envs.SGLANG_RADIX_FORCE_MISS.get()
+        ):
+            return None
+        for r in waiting_queue:
+            if (
+                r.extra_key is not None
+                or r.cache_salt is not None
+                or r.positional_embed_overrides is not None
+                or r.is_dllm()
+            ):
+                return None
+        key = (self.tree.version(), mirror.version())
+        memo_key, hits = self._walk_memo
+        if memo_key != key:
+            hits = self.tree.compute_main_hits_mirror(mirror.mirror)
+            self._walk_memo = (key, hits)
+        to_int = self._rid_to_int
+        return {r.rid: hits.get(to_int[r.rid], 0) for r in waiting_queue}
+
+
+def _full_component_type():
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    return ComponentType.FULL
+
+
+class _CacheMirrorObserver:
+    """A native copy of a UnifiedTreeCore's token structure (TreeStructureObserver).
+
+    Anything the copy cannot represent exactly (keys in a namespace, bigram
+    keys, limited keys) marks it broken; the scheduler then matches per request.
+    """
+
+    def __init__(self, core: Any) -> None:
+        self.mirror = _CacheMirror(int(core.root_node.id))
+        stack = [core.root_node]
+        while stack:
+            node = stack.pop()
+            for child in node.children.values():
+                self.on_add(node, child)
+                stack.append(child)
+
+    def broken(self) -> Optional[str]:
+        return self.mirror.broken()
+
+    def version(self) -> int:
+        return self.mirror.version()
+
+    def on_add(self, parent: Any, node: Any) -> None:
+        key = node.key
+        if (
+            key.extra_key is not None
+            or key.cache_salt is not None
+            or key.is_bigram
+            or key.limit is not None
+        ):
+            self.mirror.mark_broken(f"unmirrorable key at node {node.id}")
+            return
+        tokens = key.token_ids
+        if type(tokens) is array and tokens.typecode == "q":
+            self.mirror.add(int(parent.id), int(node.id), tokens.tobytes())
+        else:
+            self.mirror.add_list(int(parent.id), int(node.id), list(tokens))
+
+    def on_split(self, child: Any, new_parent: Any, split_len: int) -> None:
+        self.mirror.split(int(child.id), int(new_parent.id), int(split_len))
+
+    def on_remove(self, node: Any) -> None:
+        self.mirror.remove(int(node.id))
+
+    def on_reset(self, root: Any) -> None:
+        self.mirror.reset(int(root.id))

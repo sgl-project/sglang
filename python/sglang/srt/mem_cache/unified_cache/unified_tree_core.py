@@ -22,7 +22,15 @@ import sys
 from array import array
 from collections import defaultdict
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Sequence,
+)
 
 import msgspec
 import torch
@@ -478,6 +486,29 @@ class _InsertWalkState(msgspec.Struct):
     backup_chain_tail: Optional[NodeId] = None
 
 
+class TreeStructureObserver(Protocol):
+    """Told of every change to a UnifiedTreeCore's token structure, after it.
+
+    Lets a component outside the cache keep its own copy of the tree's shape
+    (e.g. the scheduler's mirror for ranking the waiting queue) without walking
+    the tree. Value moves between tiers are not structural and are not reported.
+    """
+
+    def on_add(self, parent: UnifiedTreeNode, node: UnifiedTreeNode) -> None:
+        """``node`` was attached under ``parent``."""
+
+    def on_split(
+        self, child: UnifiedTreeNode, new_parent: UnifiedTreeNode, split_len: int
+    ) -> None:
+        """``child``'s first ``split_len`` tokens moved into ``new_parent``."""
+
+    def on_remove(self, node: UnifiedTreeNode) -> None:
+        """Leaf ``node`` was detached."""
+
+    def on_reset(self, root: UnifiedTreeNode) -> None:
+        """The tree was cleared down to ``root``."""
+
+
 class UnifiedTreeCore(UnifiedTreeCoreInterface):
     """The radix tree mechanism: owns the tree structure, per-node values, the
     per-component LRUs, the size/leaf bookkeeping, and the component drivers,
@@ -491,6 +522,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         components: dict[ComponentType, TreeComponent],
     ):
         self.page_size = params.page_size
+        # Optional listener for changes to the tree's token structure (a child
+        # added, a node split, a leaf removed, the tree reset); see
+        # TreeStructureObserver. Set it before nodes are added, or rebuild.
+        self.structure_observer: Optional[TreeStructureObserver] = None
         # Each family's slot id: the tree names a slot by its family, never by
         # a kind (one slot per family; several windows would list more).
         self._family_slot_ids: dict[str, ComponentType] = {}
@@ -623,6 +658,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             best_match_node=self.root_node.id,
             cache_actions=[],
         )
+        if self.structure_observer is not None:
+            self.structure_observer.on_reset(self.root_node)
 
     def node_by_id(self, node_id: NodeId) -> UnifiedTreeNode:
         """Resolve a NodeId back to its tree node.
@@ -1725,6 +1762,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_evictable_leaf_sets(child)
         # Only the new fragment needs qualifying; the child keeps its id.
         self._update_duplicate_tracking(new_node)
+        if self.structure_observer is not None:
+            self.structure_observer.on_split(child, new_node, split_len)
         return new_node, action
 
     def _add_new_node(
@@ -1757,6 +1796,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(parent)
         self.kv_events.record_store(new_node, session_id=session_id)
+        if self.structure_observer is not None:
+            self.structure_observer.on_add(parent, new_node)
         return new_node
 
     def _unevict_node_on_insert(
@@ -2542,6 +2583,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Deleted nodes must not linger in duplicate tracking as ghosts.
         self.full_host_duplicates.pop(node.id, None)
         self._unregister_node(node)
+        if self.structure_observer is not None:
+            self.structure_observer.on_remove(node)
 
     def _evict_component_and_detach_lru(
         self,
@@ -2867,6 +2910,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node.children[child_key] = new_node
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(node)
+        if self.structure_observer is not None:
+            self.structure_observer.on_add(node, new_node)
         result.inserted_host_node = new_node.id
         self.kv_events.record_store(new_node, medium=StorageMedium.CPU)
         return result

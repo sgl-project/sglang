@@ -7,18 +7,23 @@ CPU-only, no model. Tests that need the optional ``peek`` package
 import random
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import torch
 
 from sglang.srt.managers import pending_tree as pending_tree_mod
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
-from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
+from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 _HAS_PEEK = pending_tree_mod.peek_available()
 
@@ -155,6 +160,133 @@ class TestPeekLpmMatchesLpm(CustomTestCase):
             ]
             lpm, peek = self._orders(cached, reqs)
             self.assertEqual(peek, lpm)
+
+
+def _node(nid, tokens, **key_kw):
+    return SimpleNamespace(
+        id=nid, key=RadixKey(array("q", tokens), **key_kw), children={}
+    )
+
+
+@unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+class TestCacheMirrorObserver(CustomTestCase):
+    """The mirror follows structural events and the walk reads it."""
+
+    def _mirror(self):
+        root = _node(0, [])
+        return root, pending_tree_mod._CacheMirrorObserver(
+            SimpleNamespace(root_node=root)
+        )
+
+    def _hits(self, obs, reqs):
+        t = pending_tree_mod.PendingQueueTree()
+        t.sync(reqs)
+        hits = t.tree.compute_main_hits_mirror(obs.mirror)
+        return [hits.get(t.rid_int(r.rid), 0) for r in reqs]
+
+    def test_add_split_remove(self):
+        root, obs = self._mirror()
+        a = _node(1, [1, 2, 3, 4])
+        obs.on_add(root, a)
+        q = [_make_req("x", [1, 2, 3, 4, 5]), _make_req("y", [1, 2, 9])]
+        self.assertEqual(self._hits(obs, q), [4, 2])
+        # Split [1,2,3,4] into [1,2] -> [3,4] and hang [9] under [1,2].
+        p = _node(2, [1, 2])
+        obs.on_split(a, p, 2)
+        obs.on_add(p, _node(3, [9]))
+        self.assertEqual(self._hits(obs, q), [4, 3])
+        obs.on_remove(a)
+        self.assertEqual(self._hits(obs, q), [2, 3])
+        obs.on_reset(root)
+        self.assertEqual(self._hits(obs, q), [0, 0])
+
+    def test_bootstraps_existing_tree(self):
+        root = _node(0, [])
+        child = _node(1, [5, 6, 7])
+        root.children[5] = child
+        obs = pending_tree_mod._CacheMirrorObserver(SimpleNamespace(root_node=root))
+        self.assertEqual(self._hits(obs, [_make_req("x", [5, 6, 8])]), [2])
+
+    def test_namespaced_key_breaks_mirror(self):
+        root, obs = self._mirror()
+        obs.on_add(root, _node(1, [1, 2], extra_key="lora-a"))
+        self.assertIsNotNone(obs.broken())
+
+
+@unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
+class TestPendingTreeWalkMatchesMatching(CustomTestCase):
+    """On the Python tree core, the walk's hits and peek-lpm's order equal
+    per-request matching and lpm's order, through inserts, splits, evictions."""
+
+    def setUp(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        self.kit = UnifiedRadixCacheFixtures()
+        self.kit.cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
+        self.cache, self.allocator, self.pool = build_fixture(
+            self.kit.cfg, tree_core_backend="python"
+        )
+
+    def _insert(self, tokens):
+        self.kit._insert(self.cache, self.allocator, self.pool, tokens)
+
+    def _req(self, rid, tokens):
+        r = _make_req(rid, tokens)
+        return r
+
+    def test_walk_equals_matching(self):
+        rng = random.Random(1)
+        sp = _policy("peek-lpm", self.cache)
+        self.assertIsNotNone(sp.pending_tree._mirror, "mirror was not attached")
+        groups = [
+            [rng.randrange(1, 30000) for _ in range(rng.randrange(8, 120))]
+            for _ in range(8)
+        ]
+        for step in range(30):
+            g = rng.choice(groups)
+            self._insert(g[: rng.randrange(1, len(g) + 1)])
+            if step % 7 == 6:
+                self.cache.evict(EvictParams(num_tokens=rng.randrange(1, 200)))
+            q = [
+                self._req(
+                    f"s{step}r{i}", rng.choice(groups) + [rng.randrange(1, 30000)]
+                )
+                for i in range(rng.randrange(1, 24))
+            ]
+            sp.pending_tree.sync(q)
+            hits = sp.pending_tree.device_hits(q)
+            self.assertIsNotNone(hits)
+            for r in q:
+                match_kv_cache(r, self.cache)
+                self.assertEqual(hits[r.rid], r.prefix_len, r.rid)
+
+    def test_order_equals_lpm(self):
+        rng = random.Random(2)
+        peek_sp = _policy("peek-lpm", self.cache)
+        lpm_sp = _policy("lpm", self.cache)
+        shared = list(range(20000, 20040))
+        for p in ([1] * 50, list(range(100, 160)), shared[:10]):
+            self._insert(p)
+        for _ in range(20):
+            ids = [
+                rng.choice([[1] * 50, list(range(100, 160)), shared, [7]])
+                + [rng.randrange(1, 30000)]
+                for _ in range(rng.randrange(1, 30))
+            ]
+            peek_q = [self._req(f"r{i}", t) for i, t in enumerate(ids)]
+            lpm_q = [self._req(f"r{i}", t) for i, t in enumerate(ids)]
+            peek_order = [r.rid for r in peek_sp.calc_priority(peek_q)]
+            lpm_order = [r.rid for r in lpm_sp.calc_priority(lpm_q)]
+            self.assertEqual(peek_order, lpm_order)
+            self.assertEqual(
+                [r.num_matched_prefix_tokens for r in peek_q],
+                [r.num_matched_prefix_tokens for r in lpm_q],
+            )
 
 
 if __name__ == "__main__":
