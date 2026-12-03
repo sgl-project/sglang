@@ -5239,6 +5239,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
+    _backed_view_rows: Optional[int] = None
 
     def __init__(
         self,
@@ -5458,19 +5459,48 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
         if self.store_dtype != self.dtype:
-            return self.kv_buffer[layer_id - self.start_layer].view(self.dtype)
+            return self._read_buffer(layer_id).view(self.dtype)
 
-        return self.kv_buffer[layer_id - self.start_layer]
+        return self._read_buffer(layer_id)
 
     def get_value_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
         if self.store_dtype != self.dtype:
-            return self.kv_buffer[layer_id - self.start_layer][
-                ..., : self.kv_lora_rank
-            ].view(self.dtype)
-        return self.kv_buffer[layer_id - self.start_layer][..., : self.kv_lora_rank]
+            return self._read_buffer(layer_id)[..., : self.kv_lora_rank].view(
+                self.dtype
+            )
+        return self._read_buffer(layer_id)[..., : self.kv_lora_rank]
+
+    def _read_buffer(self, layer_id: int) -> torch.Tensor:
+        buffer = self.kv_buffer[layer_id - self.start_layer]
+        if self._backed_view_rows is None:
+            return buffer
+        return buffer[: self._backed_view_rows]
+
+    @contextmanager
+    def backed_prefix_view(self, num_tokens: int):
+        """Back the first ``num_tokens`` slots (page-aligned) and expose only them
+        to reads. Kernels that draw page ids over the whole buffer (FlashInfer's
+        MLA decode autotuning: ``random_(0, num_pages)``) then stay inside backed
+        memory before post-capture finalize. The slots are the head of the final
+        pool, so backing them early leaves the post-capture KV budget unchanged
+        (``post_capture_backed_bytes`` is added back to it)."""
+        if not self.post_capture_active:
+            yield
+            return
+        rows = min(
+            (int(num_tokens) + self.page_size - 1) // self.page_size * self.page_size,
+            self.size,
+        )
+        for owner in self._post_capture_owners:
+            owner.ensure_prefix(rows)
+        self._backed_view_rows = rows
+        try:
+            yield
+        finally:
+            self._backed_view_rows = None
 
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
