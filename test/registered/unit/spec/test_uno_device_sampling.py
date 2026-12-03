@@ -7,6 +7,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.arg_groups.speculative_hook import _handle_uno
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.uno_cuda_graph_runner import UnoDecodeCudaGraphRunner
 from sglang.srt.speculative.uno_utils import (
     _build_sparse_target_support_tensors,
@@ -128,9 +129,7 @@ class TestUnoDeviceSampling(CustomTestCase):
                         temperatures=torch.ones(2, 1),
                         top_ks=torch.full((2,), top_k, dtype=torch.int32),
                         top_ps=torch.ones(2),
-                        need_top_k_sampling=True,
-                        need_top_p_sampling=False,
-                        need_min_p_sampling=False,
+                        facts=SamplingFacts(need_top_k=True, max_top_k=top_k),
                     )
                     frontiers = torch.tensor([124, 252], dtype=torch.int32)
                     with (
