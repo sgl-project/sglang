@@ -146,6 +146,13 @@ def _keep_scheduler_splits() -> bool:
     return _KEEP_SCHEDULER_SPLITS
 
 
+def _v_tokens_last(batch: int) -> bool:
+    # Measured on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for one request,
+    # slower for batches. Other GPUs keep the default form until they are measured.
+    arch = current_arch()
+    return batch == 1 and (arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(10, 3))
+
+
 def _grouped_head_tiles(head_num: int, kv_group_num: int) -> int:
     """Stage-1's grid extent along heads: a whole number of tiles per KV head."""
     kv_head_num = triton.cdiv(head_num, kv_group_num)
@@ -1008,8 +1015,7 @@ def _decode_grouped_att_m_fwd(
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
         SPLIT_STRIDE=split_stride,
-        # Measured on H200, B200 and B300: faster for one request, slower for batches.
-        V_TOKENS_LAST=batch == 1 and not _is_hip,
+        V_TOKENS_LAST=_v_tokens_last(batch),
         **extra_kargs,
     )
 
