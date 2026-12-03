@@ -1,10 +1,12 @@
 """Kimi-K3.1 ROCm DSA indexer hooks (dsa_indexer_hip) against their plain paths."""
 
 import contextlib
+import importlib
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import Optional
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -19,6 +21,8 @@ from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
     store_fp4_index_k,
 )
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -345,6 +349,98 @@ class TestFp4IndexKHip(CustomTestCase):
             tol = dict(rtol=1e-5, atol=1e-5 * float(ref.abs().max()))
             torch.testing.assert_close(logits[r, :end], ref, **tol)
             torch.testing.assert_close(prefill[r, start : start + end], ref, **tol)
+
+
+class TestPrefillLogitsKernelChoiceHip(CustomTestCase):
+    """On gfx950, SGLANG_USE_GLUON_DSA_PREFILL_LOGITS unset calls FlyDSL, or Triton if FlyDSL is missing;
+    enabled (=1), it calls aiter's Triton fp8_mqa_logits."""
+
+    def _logits(self, q, kv, scale, weights, ks, ke, *, use_gluon: Optional[bool]):
+        # Patch the sys.modules entry, which production's from-import reads;
+        # a dotted import can return a stale attribute once the legacy alias loaded.
+        triton_mod = importlib.import_module(
+            "aiter.ops.triton.attention.fp8_mqa_logits"
+        )
+
+        spies = {"triton": Mock(wraps=triton_mod.fp8_mqa_logits)}
+        patches = [
+            patch.object(
+                target=triton_mod, attribute="fp8_mqa_logits", new=spies["triton"]
+            )
+        ]
+        try:
+            # The same probe as production: a missing export falls back to Triton.
+            from aiter.ops.flydsl import flydsl_fp8_mqa_logits
+        except ImportError:
+            pass
+        else:
+            import aiter.ops.flydsl as flydsl_mod
+
+            spies["flydsl"] = Mock(wraps=flydsl_fp8_mqa_logits)
+            patches.append(
+                patch.object(
+                    target=flydsl_mod,
+                    attribute="flydsl_fp8_mqa_logits",
+                    new=spies["flydsl"],
+                )
+            )
+        dsa_indexer_hip._prefill_mqa_logits_fn.cache_clear()
+        try:
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                flag = envs.SGLANG_USE_GLUON_DSA_PREFILL_LOGITS
+                stack.enter_context(flag.override(bool(use_gluon)))
+                if use_gluon is None:
+                    # Unset inside the override, which restores the caller's value.
+                    flag.clear()
+                indexer = SimpleNamespace(fp4_index_k=False)
+                out = dsa_indexer_hip.ragged_mqa_logits(
+                    indexer=indexer,
+                    q=q,
+                    weights=weights,
+                    kv_fp8=(kv, scale),
+                    ks=ks,
+                    ke=ke,
+                )
+        finally:
+            dsa_indexer_hip._prefill_mqa_logits_fn.cache_clear()
+        called = [name for name, spy in spies.items() if spy.call_count]
+        self.assertEqual(first=len(called), second=1, msg=called)
+        return called[0], "flydsl" in spies, out
+
+    def test_gluon_kernel_matches_flydsl_on_a_tail_block(self):
+        """For rows % 4 != 0, the opt-in backend must match FlyDSL on valid logits."""
+        if not dsa_indexer_hip._is_gfx95:
+            self.skipTest("gfx950 picks between the two kernels")
+        torch.manual_seed(0)
+        rows, seq_kv, heads, dim = 23, 4096, HEADS, HEAD_DIM
+        kv = torch.randn(seq_kv, dim, device="cuda")
+        scale = (kv.abs().amax(dim=1) / 448.0).clamp(min=1e-4)
+        kv_fp8 = (kv / scale[:, None]).to(torch.float8_e4m3fn)
+        q = torch.randn(rows, heads, dim, device="cuda").to(torch.float8_e4m3fn)
+        weights = torch.randn(rows, heads, device="cuda")
+        # Every row's window starts far from column 0, as for a later request.
+        ks = torch.full(size=(rows,), fill_value=3000, dtype=torch.int32, device="cuda")
+        ke = 3500 + torch.arange(rows, dtype=torch.int32, device="cuda")
+        inputs = dict(q=q, kv=kv_fp8, scale=scale, weights=weights, ks=ks, ke=ke)
+        fly_kernel, has_flydsl, fly = self._logits(**inputs, use_gluon=None)
+        tri_kernel, _, tri = self._logits(**inputs, use_gluon=True)
+        self.assertEqual(first=fly_kernel, second="flydsl" if has_flydsl else "triton")
+        self.assertEqual(first=tri_kernel, second="triton")
+        col = torch.arange(seq_kv, device="cuda")
+        window = (col >= ks[:, None]) & (col < ke[:, None])
+        if has_flydsl:
+            torch.testing.assert_close(
+                actual=tri[window], expected=fly[window], rtol=1e-5, atol=1e-3
+            )
+        else:
+            k_deq = kv_fp8.float() * scale[:, None]
+            scores = torch.einsum("rhd,kd->rhk", q.float(), k_deq)
+            ref = (torch.relu(scores) * weights[:, :, None]).sum(dim=1)
+            torch.testing.assert_close(
+                actual=tri[window], expected=ref[window], rtol=1e-3, atol=1e-2
+            )
 
 
 if __name__ == "__main__":
