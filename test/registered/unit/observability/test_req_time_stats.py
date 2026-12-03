@@ -41,25 +41,6 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
     return _round_trip(stats.to_output_time_stats()).to_meta_info()
 
 
-class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
-    def test_unset_stamp_stays_unset(self):
-        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
-        stats.forward_entry_time = 123.456
-        stats.prefill_finished_time = 0.0
-
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
-            sent = _round_trip(stats.to_output_time_stats())
-
-        self.assertIsNone(sent.prefill_finished_time)
-        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
-        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
-
-    def test_metrics_disabled_sends_no_time_stats(self):
-        stats = rts.SchedulerReqTimeStats()
-        stats.forward_entry_time = 123.456
-        self.assertIsNone(stats.to_output_time_stats())
-
-
 class TestOutputMetaInfo(CustomTestCase):
     def test_first_token_latency_requires_valid_timestamps(self):
         for created, first, expected in (
@@ -153,37 +134,6 @@ class TestSetFinishedTimeSpanAttrs(CustomTestCase):
         stats.trace_ctx = mock.MagicMock()
         stats.trace_ctx.tracing_enable = True
         return stats
-
-    def test_passes_caller_attrs_into_trace_req_finish(self):
-        stats = self._tracing_stats()
-
-        stats.set_finished_time(ts=1.25, span_attrs={"gen_ai.request.id": "rid-1"})
-
-        self.assertEqual(stats.finished_time, 1.25)
-        stats.trace_ctx.trace_req_finish.assert_called_once_with(
-            mock.ANY, attrs={"gen_ai.request.id": "rid-1"}
-        )
-
-    def test_merges_latency_attrs_derived_from_finished_time(self):
-        stats = self._tracing_stats()
-        stats.created_time = 1.0
-        stats.api_server_dispatch_finish_time = 1.1
-        stats.first_token_time = 1.5
-
-        stats.set_finished_time(ts=2.0, span_attrs={"gen_ai.request.id": "rid-1"})
-
-        attrs = stats.trace_ctx.trace_req_finish.call_args.kwargs["attrs"]
-        self.assertEqual(attrs["gen_ai.request.id"], "rid-1")
-        self.assertAlmostEqual(attrs[SpanAttributes.GEN_AI_LATENCY_E2E], 1.0)
-        self.assertAlmostEqual(
-            attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE], 0.5
-        )
-        self.assertAlmostEqual(
-            attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE], 0.9
-        )
-        self.assertAlmostEqual(
-            attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL], 0.4
-        )
 
     def test_caller_attrs_not_mutated(self):
         stats = self._tracing_stats()

@@ -10,7 +10,7 @@ from sglang.srt.layers.attention import trtllm_mha_backend
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
-from sglang.srt.utils.common import (
+from sglang.srt.utils.device import (
     is_sm90_supported,
     is_sm100_supported,
     is_sm120_supported,
@@ -515,7 +515,7 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
         backend = types.SimpleNamespace(
             q_data_type=torch.bfloat16,
             workspace_buffer=None,
-            max_context_len=4096,
+            max_kv_len=4096,
             _multi_ctas_kv_counter_buffer=None,
             decode_seq_len_splits=4,
             decode_split_hoist=hoist,

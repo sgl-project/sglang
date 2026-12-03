@@ -11,11 +11,13 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.ops.gemm.fp8_gfx1250 import (
     gfx1250_fp8_scaled_mm,
     gfx1250_fp8_scaled_mm_supported,
-    per_token_quant_fp8_gfx1250,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     per_token_group_quant_fp8,
+)
+from sglang.kernels.ops.quantization.per_token_quant_fp8_gfx1250 import (
+    per_token_quant_fp8_gfx1250,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
@@ -65,7 +67,7 @@ from sglang.srt.layers.quantization.utils import (
     is_layer_skipped,
     requantize_with_max_scale,
 )
-from sglang.srt.utils.common import is_gfx1250_supported
+from sglang.srt.utils.device import is_gfx1250_supported
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.layers.quantization.rowwise_fp8 import (
@@ -75,7 +77,6 @@ if TYPE_CHECKING:
 
 _is_hip = current_platform.is_hip()
 _is_cuda = current_platform.is_cuda()
-_is_npu = current_platform.is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = current_platform.is_cpu()
 _is_fp8_fnuz = is_fp8_fnuz()
@@ -130,6 +131,17 @@ def _quantize_block_fp8_activation(x, block_size=(128, 128), scale_min=1e-4):
     block_m, block_k = block_size
     if k % block_k:
         raise ValueError("FP8 activation channels must align to the block size")
+    if (
+        _is_cuda
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and (block_m, block_k) == (128, 128)
+        and x.numel() > 0
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    ):
+        from sglang.kernels.ops.diffusion import quantize_block_fp8_activation
+
+        return quantize_block_fp8_activation(x, scale_min)
     blocks = (
         F.pad(x, (0, 0, 0, (-m) % block_m))
         .float()
@@ -658,9 +670,7 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
         if not torch.isfinite(scales).all() or not (scales > 0).all():
             raise ValueError("FP8 scales must be finite and positive")
 
-    def apply(self, layer, x, bias=None):
-        from sglang.kernels import KernelBackend, get_kernel
-
+    def prepare_input(self, layer, x):
         if layer.training or torch.is_grad_enabled():
             raise RuntimeError("Block FP8 requires eval and no_grad inference")
         if x.shape[-1] != layer.input_size_per_partition:
@@ -676,12 +686,24 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
                 )
             x = x.to(layer.orig_dtype)
         if x.numel() == 0:
-            return x.new_empty((*x.shape[:-1], layer.output_size_per_partition))
-        quantized, scales = _quantize_block_fp8_activation(
+            return None
+        return _quantize_block_fp8_activation(
             x.reshape(-1, layer.input_size_per_partition),
             self.activation_block_size,
             self.quant_config.activation_scale_min,
         )
+
+    def apply(self, layer, x, bias=None):
+        return self.apply_prepared(layer, x, self.prepare_input(layer, x), bias)
+
+    def apply_prepared(self, layer, x, prepared, bias=None):
+        from sglang.kernels import KernelBackend, get_kernel
+
+        if prepared is None:
+            return x.new_empty(
+                (*x.shape[:-1], layer.output_size_per_partition), dtype=layer.orig_dtype
+            )
+        quantized, scales = prepared
         output = get_kernel("gemm.w8a8_block_fp8_matmul_triton", KernelBackend.TRITON)(
             quantized,
             layer.weight,
