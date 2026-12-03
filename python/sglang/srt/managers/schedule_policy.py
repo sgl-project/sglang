@@ -278,21 +278,22 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
-        # peek-lpm: the waiting queue as an incrementally-maintained radix tree.
+        # peek-lpm: the waiting queue as an incrementally-maintained radix tree,
+        # walked against the cache. Outside the walk's scope (see
+        # PendingQueueTree.attach_cache) no tree is kept: peek-lpm is lpm.
         self.pending_tree: Optional[PendingQueueTree] = None
         if self.policy == CacheAwarePolicy.PEEK_LPM:
-            self.pending_tree = PendingQueueTree()
-            # With a host tier LPM's in-batch check reads device-only hits
-            # while the tree holds host nodes too, so match per request.
-            why = (
-                "hierarchical cache is enabled"
-                if enable_hierarchical_cache
-                else self.pending_tree.attach_cache(tree_cache)
-            )
+            pending_tree = PendingQueueTree()
+            why = pending_tree.attach_cache(tree_cache, enable_hierarchical_cache)
             if why is None:
+                self.pending_tree = pending_tree
                 logger.info("peek-lpm: ranking by the pending-tree walk")
             else:
-                logger.info("peek-lpm: matching each request (%s)", why)
+                logger.info(
+                    "peek-lpm: outside the walk's scope (%s); "
+                    "matching each request as lpm does",
+                    why,
+                )
 
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
@@ -407,9 +408,10 @@ class SchedulePolicy:
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
+            # peek_walk is only ever True for peek-lpm inside the walk's scope.
             device_hits = (
-                self.pending_tree.device_hits(waiting_queue, peek_walk)
-                if policy == CacheAwarePolicy.PEEK_LPM
+                self.pending_tree.device_hits(waiting_queue, walkable=True)
+                if peek_walk and policy == CacheAwarePolicy.PEEK_LPM
                 else None
             )
             if device_hits is not None:

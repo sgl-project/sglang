@@ -106,18 +106,19 @@ class TestPendingQueueTree(CustomTestCase):
         t.sync([r])
         self.assertEqual(t.tree.tokens(t.rid_int("a")), [1, 2, 3, 4, 5])
 
-    def test_policy_keeps_tree_in_sync_with_queue(self):
+    def test_out_of_scope_cache_keeps_no_tree(self):
+        # A non-unified cache is outside the walk's scope: peek-lpm keeps no
+        # pending tree and matches per request, as lpm does.
         sp = _policy("peek-lpm", _cache_with([1, 2, 3]))
+        self.assertIsNone(sp.pending_tree)
         q = [_make_req("a", [1, 2, 3, 4]), _make_req("b", [9, 9])]
-        sp.calc_priority(q)
-        self.assertEqual(len(sp.pending_tree), 2)
-        sp.calc_priority(q[1:])
-        self.assertEqual(len(sp.pending_tree), 1)
+        self.assertEqual([r.rid for r in sp.calc_priority(q)], ["a", "b"])
 
 
 @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
 class TestPeekLpmMatchesLpm(CustomTestCase):
-    """peek-lpm must admit in exactly lpm's order."""
+    """Outside the walk's scope (simulated caches) peek-lpm matches per request
+    and must admit in exactly lpm's order."""
 
     def _orders(self, prefixes, reqs_ids):
         orders = []
@@ -238,6 +239,25 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
     def _req(self, rid, tokens):
         r = _make_req(rid, tokens)
         return r
+
+    def test_policy_keeps_tree_in_sync_with_queue(self):
+        sp = _policy("peek-lpm", self.cache)
+        q = [self._req("a", [1, 2, 3, 4]), self._req("b", [9, 9])]
+        sp.calc_priority(q)
+        self.assertEqual(len(sp.pending_tree), 2)
+        sp.calc_priority(q[1:])
+        self.assertEqual(len(sp.pending_tree), 1)
+
+    def test_hierarchical_cache_is_out_of_scope(self):
+        sp = SchedulePolicy(
+            policy="peek-lpm",
+            tree_cache=self.cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        self.assertIsNone(sp.pending_tree)
+        self.assertIsNone(self.cache.tree_core.structure_observer)
 
     def test_walk_equals_matching(self):
         rng = random.Random(1)

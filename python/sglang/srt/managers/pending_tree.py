@@ -13,6 +13,11 @@ every request against the KV cache: a native mirror of the cache tree's token
 structure (kept current through ``UnifiedTreeCore.structure_observer``) is
 co-walked with the pending tree once, so each shared prefix is compared once.
 
+Scope: the walk covers a device-only, page_size 1, FULL-attention cache on the
+Python tree core, for requests without a cache namespace. The boundary is
+checked in ``PendingQueueTree.attach_cache`` (once per deployment) and
+``PendingQueueTree.walkable`` (each pass); outside it peek-lpm is lpm.
+
 The tree lives in the optional ``peek`` package (Rust core); install it with
 ``pip install "sglang[peek]"``.
 
@@ -111,12 +116,29 @@ class PendingQueueTree:
         else:
             self.tree.insert(rid_int, list(origin) + list(output or ()))
 
-    # ---- Ranking without per-request matching ---------------------------
+    # ---- Scope of the walk ----------------------------------------------
+    #
+    # The walk equals per-request matching only where the mirror models the
+    # cache completely. That boundary is checked in two places:
+    #
+    #   deployment, once (attach_cache): a UnifiedRadixCache on the Python
+    #     UnifiedTreeCore with page_size 1, FULL attention only, no EAGLE
+    #     bigram keys, device-only (no host tier, no storage), no session
+    #     cache. Outside it, peek-lpm builds no pending tree and is lpm.
+    #
+    #   each pass (walkable): the mirror is intact, no external linker is
+    #     attached (it attaches at runtime), SGLANG_RADIX_FORCE_MISS is off,
+    #     and no waiting request has a cache namespace (LoRA extra_key,
+    #     cache_salt), positional-embedding overrides, or is a dLLM request.
+    #     Such a pass matches per request, exactly as lpm does.
 
-    def attach_cache(self, tree_cache: BasePrefixCache) -> Optional[str]:
+    def attach_cache(
+        self, tree_cache: BasePrefixCache, enable_hierarchical_cache: bool = False
+    ) -> Optional[str]:
         """Mirror ``tree_cache``'s structure so ``device_hits`` can walk it.
 
-        Returns why the cache cannot be mirrored, or None once attached.
+        Returns why the deployment is outside the walk's scope, or None once
+        attached.
         """
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
             UnifiedTreeCore,
@@ -134,27 +156,31 @@ class PendingQueueTree:
             )
         if core.page_size != 1:
             return f"page_size={core.page_size}"
+        if core.component_types != (_full_component_type(),):
+            return "the cache holds components beyond FULL attention"
+        if core.is_eagle:
+            return "EAGLE bigram keys"
+        if (
+            enable_hierarchical_cache
+            or tree_cache.cache_controller is not None
+            or getattr(tree_cache, "enable_storage", False)
+        ):
+            return "the cache has a host tier or storage"
+        if tree_cache.enable_session_radix_cache:
+            return "session radix cache"
         self._tree_cache = tree_cache
         self._mirror = _CacheMirrorObserver(core)
         core.structure_observer = self._mirror
         return None
 
     def walkable(self, waiting_queue: List[Req]) -> bool:
-        """Whether ``device_hits`` can rank this queue by the walk: False for a
-        cache with tiers or components beyond the device FULL tree, keys in
-        namespaces, or a mirror that lost track. O(N) attribute checks; no walk.
-        """
-        cache, mirror = self._tree_cache, self._mirror
-        if cache is None or mirror is None or mirror.broken() is not None:
-            return False
-        core = cache.tree_core
+        """Whether this pass can be ranked by the walk (see Scope above).
+        O(N) attribute checks; no walk."""
+        mirror = self._mirror
         if (
-            core.component_types != (_full_component_type(),)
-            or core.is_eagle
-            or cache.cache_controller is not None
-            or getattr(cache, "enable_storage", False)
-            or cache.enable_session_radix_cache
-            or cache.linker is not None
+            mirror is None
+            or mirror.broken() is not None
+            or self._tree_cache.linker is not None
             or envs.SGLANG_RADIX_FORCE_MISS.get()
         ):
             return False
