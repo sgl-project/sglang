@@ -177,7 +177,7 @@ def run_expert_backup_manager_process(
             get_disagg().disaggregation_ib_device or get_exec().moe.mooncake_ib_device
         ),
     )
-    manager = ExpertBackupManager(server_args, port_args)
+    ExpertBackupManager(server_args, port_args)
 
 
 def run_expert_backup_manager(
