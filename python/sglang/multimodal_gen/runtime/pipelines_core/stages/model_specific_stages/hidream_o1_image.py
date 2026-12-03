@@ -374,13 +374,6 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
                 if text_len != input_ids.size(-1):
                     runner.capture(**self._graph_inputs_for_length(inputs, text_len))
 
-        entry = runner.entries.get(runner._signature(inputs))
-        if entry is not None:
-            # Replaying a different prompt of this length only changes token
-            # ids, timestep and latents. Point the runner at its own immutable
-            # buffers so copy_ is a no-op for the O(S^2) mask and position ids.
-            for name in ("attention_mask", "position_ids"):
-                inputs[name] = entry.static_kwargs[name]
         return runner(**inputs)
 
     @staticmethod
