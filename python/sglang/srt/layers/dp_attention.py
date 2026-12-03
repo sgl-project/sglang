@@ -37,7 +37,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu, is_xpu
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -793,10 +793,20 @@ def _dp_gather_via_all_gather(
             get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
+    attn_tp_size = get_parallel().attn_tp_size
+    if (
+        local_tokens.shape[0] % attn_tp_size != 0
+        or global_tokens.shape[0] != get_parallel().num_dp_ranks * local_tokens.shape[0]
+    ):
+        _dp_gather_via_all_reduce(
+            global_tokens, local_tokens, forward_batch, is_partial
+        )
+        return
+
     if not is_partial:
         if get_parallel().attn_tp_rank != 0:
             local_tokens.fill_(0)
-    scattered_local_tokens = local_tokens.tensor_split(get_parallel().attn_tp_size)[
+    scattered_local_tokens = local_tokens.tensor_split(attn_tp_size)[
         get_parallel().attn_tp_rank
     ]
     get_parallel().attn_tp_group.reduce_scatter_tensor(
@@ -956,6 +966,16 @@ def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     rows, topk = topk_ids.shape
     if max_len <= 0 or rows != counts.shape[0] * max_len:
         # Layout mismatch (e.g. non-DP or logits-path caller): do nothing.
+        return
+    if is_npu() or topk_ids.is_cpu:
+        counts_dev = (
+            counts if counts.device == topk_ids.device else counts.to(topk_ids.device)
+        )
+        pos = torch.arange(
+            max_len, dtype=counts_dev.dtype, device=topk_ids.device
+        ).unsqueeze(0)
+        pad_mask = (pos >= counts_dev.reshape(-1, 1)).reshape(rows, 1)
+        topk_ids.masked_fill_(pad_mask, -1)
         return
     _mask_dp_pad_topk_ids_kernel[(rows,)](
         topk_ids,
@@ -1295,9 +1315,16 @@ def can_use_dp_reduce_scatter() -> bool:
 def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
     _note_dp_gather_in_prefill_graph()
     parallel = get_parallel()
-    if parallel.attn_cp_size > 1 and input.shape[0] % parallel.tp_size:
-        # MAX_LEN padding aligns each DP slot to attention TP, not CP x TP.
-        # Small decode batches cannot be equally split over the full TP group.
+    if (parallel.attn_cp_size > 1 and input.shape[0] % parallel.tp_size) or (
+        parallel.attn_tp_size > 1
+        and (
+            input.shape[0] % parallel.tp_size != 0
+            or output.shape[0] % parallel.attn_tp_size != 0
+        )
+    ):
+        # MAX_LEN padding aligns decode batches, while eager / logits-gather
+        # callers under partial attention TP or CP can pass odd row counts that
+        # cannot be split evenly over the full TP group.
         reduced = parallel.tp_group.all_reduce(input)
         output.copy_(
             reduced.narrow(0, parallel.attn_dp_rank * output.shape[0], output.shape[0])

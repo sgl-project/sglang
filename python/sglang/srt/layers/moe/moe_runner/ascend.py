@@ -26,6 +26,9 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
 from sglang.srt.hardware_backend.npu.moe.mega_moe import run_mega_moe
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
+    MXFP8_QUANT_MODE,
+    compact_ep_routed_tokens,
+    mask_dp_max_len_pad_rows,
     npu_moe_finalize_routing,
     npu_moe_init_routing,
     npu_moe_token_unpermute,
@@ -384,6 +387,23 @@ def _routing_layer(runner_config: MoeRunnerConfig):
     return layer
 
 
+_EP_PREFILL_COMPACT_MIN_EXPANDED = 32768
+
+
+def _resolve_layer_ep_placement(
+    layer: torch.nn.Module, runner_config: MoeRunnerConfig
+) -> tuple[int, int]:
+    ep_size = getattr(layer, "moe_ep_size", None)
+    ep_rank = getattr(layer, "moe_ep_rank", None)
+    if ep_size is None or ep_rank is None:
+        parallel = get_parallel()
+        if ep_size is None:
+            ep_size = parallel.moe_ep_size
+        if ep_rank is None:
+            ep_rank = parallel.moe_ep_rank
+    return int(ep_size), int(ep_rank)
+
+
 @register_pre_permute("standard", "ascend")
 def pre_permute_standard_to_ascend(
     dispatch_output: StandardDispatchOutput,
@@ -391,11 +411,23 @@ def pre_permute_standard_to_ascend(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> AscendRunnerInput:
-    """Sort tokens by expert and (optionally) quantize them in the same op."""
+    """Sort tokens by expert and (optionally) quantize them in the same op.
+
+    Supports both non-EP (``moe_ep_size == 1``) and native no-A2A Expert
+    Parallelism (``moe_ep_size > 1``, e.g. with DP-Attention) by filtering local
+    experts via ``active_expert_range`` in ``npu_moe_init_routing_v2`` and
+    masking ``MAX_LEN`` DP padding rows so they never stampede onto ``ep_rank=0``.
+    """
     # Imported here, not at module scope: ``topk`` pulls in eplb/observability/
     # disaggregation, which imports ``configs.model_config`` while it is still
     # initializing (model_config -> quantization -> ... -> this module).
+    from sglang.srt.layers.dp_attention import (
+        _DpGatheredBufferWrapper,
+        get_local_dp_buffer_len,
+        is_dp_max_padding,
+    )
     from sglang.srt.layers.moe.topk import TopKOutputChecker
+    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 
     topk_output = dispatch_output.topk_output
     if not TopKOutputChecker.format_is_standard(topk_output):
@@ -415,20 +447,114 @@ def pre_permute_standard_to_ascend(
     topk_ids = topk_output.topk_ids.to(torch.int32)
 
     quant_mode, tp_all_gather, group_list_type = ascend_dispatch.get_routing(layer)
-
-    routed = npu_moe_init_routing(
-        hidden_states,
-        topk_ids,
-        runner_config.num_experts,
-        quant_mode=quant_mode,
-        active_num=topk_ids.numel(),
+    ep_size, ep_rank = _resolve_layer_ep_placement(layer, runner_config)
+    use_ep_unpermute = ep_size > 1
+    num_tokens = int(hidden_states.shape[0])
+    num_local_experts = runner_config.num_local_experts or (
+        runner_config.num_experts // max(ep_size, 1)
     )
+
+    if num_tokens == 0:
+        empty_dtype = (
+            quant_mode_dtype(quant_mode) if quant_mode != -1 else hidden_states.dtype
+        )
+        empty_hs = torch.empty(
+            (0, hidden_states.shape[-1]),
+            dtype=empty_dtype,
+            device=hidden_states.device,
+        )
+        if quant_mode == INT8_QUANT_MODE:
+            empty_scale = torch.empty(
+                (0,), dtype=torch.float32, device=hidden_states.device
+            )
+        elif quant_mode == MXFP8_QUANT_MODE:
+            empty_scale = torch.empty(
+                (0, hidden_states.shape[-1] // 64, 2),
+                dtype=torch.uint8,
+                device=hidden_states.device,
+            )
+        else:
+            empty_scale = None
+        empty_idx = torch.empty((0,), dtype=torch.int32, device=hidden_states.device)
+        empty_cnt = torch.zeros(
+            (num_local_experts,), dtype=torch.int64, device=hidden_states.device
+        )
+        running_state["ascend_routing"] = {
+            "expanded_row_idx": empty_idx,
+            "topk_ids": topk_ids,
+            "topk_weights": topk_weights,
+            "tp_all_gather": tp_all_gather,
+            "use_ep_unpermute": use_ep_unpermute,
+            "num_tokens": 0,
+        }
+        return AscendRunnerInput(
+            hidden_states=empty_hs,
+            hidden_states_scale=empty_scale,
+            expert_tokens=empty_cnt,
+            group_list_type=group_list_type,
+        )
+
+    max_padding = bool(is_dp_max_padding())
+    should_mask_dp_pad = (
+        (
+            not envs.SGLANG_OPT_MASK_DP_PAD_MOE.is_set()
+            or envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+        )
+        if use_ep_unpermute
+        else envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+    )
+    if max_padding and should_mask_dp_pad:
+        topk_ids, topk_weights = mask_dp_max_len_pad_rows(
+            topk_ids,
+            topk_weights,
+            global_num_tokens_gpu=_DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu(),
+            local_dp_buffer_len=get_local_dp_buffer_len(),
+        )
+
+    if use_ep_unpermute:
+        has_fused_shared = bool(runner_config.num_fused_shared_experts)
+        if has_fused_shared:
+            # StandardDispatcher mapped local routed + fused shared experts to
+            # [0, num_local_experts) and remote experts to -1.
+            first_expert = 0
+            last_expert = num_local_experts
+            expert_num = num_local_experts
+        else:
+            first_expert = ep_rank * num_local_experts
+            last_expert = first_expert + num_local_experts
+            expert_num = runner_config.num_experts
+
+        is_local = (topk_ids >= first_expert) & (topk_ids < last_expert)
+        topk_weights = topk_weights.masked_fill(~is_local, 0)
+
+        routed = npu_moe_init_routing(
+            hidden_states,
+            topk_ids,
+            expert_num,
+            quant_mode=quant_mode,
+            active_num=topk_ids.numel(),
+            active_expert_range=[first_expert, last_expert],
+        )
+        if not max_padding and not get_is_capture_mode():
+            routed = compact_ep_routed_tokens(
+                routed, min_expanded_rows=_EP_PREFILL_COMPACT_MIN_EXPANDED
+            )
+    else:
+        routed = npu_moe_init_routing(
+            hidden_states,
+            topk_ids,
+            runner_config.num_experts,
+            quant_mode=quant_mode,
+            active_num=topk_ids.numel(),
+        )
 
     running_state["ascend_routing"] = {
         "expanded_row_idx": routed.expanded_row_idx,
         "topk_ids": topk_ids,
         "topk_weights": topk_weights,
         "tp_all_gather": tp_all_gather,
+        "use_ep_unpermute": use_ep_unpermute,
+        "num_tokens": num_tokens,
     }
 
     return AscendRunnerInput(
@@ -646,12 +772,23 @@ def post_permute_ascend_to_standard(
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
     state = running_state.pop("ascend_routing")
-    final_hidden_states = npu_moe_finalize_routing(
-        runner_output.hidden_states,
-        state["expanded_row_idx"],
-        topk_weights=state["topk_weights"],
-        topk_ids=state["topk_ids"],
-    )
+    if state.get("num_tokens", -1) == 0:
+        final_hidden_states = runner_output.hidden_states.new_zeros(
+            (0, runner_output.hidden_states.shape[-1])
+        )
+    elif state.get("use_ep_unpermute", False):
+        final_hidden_states = npu_moe_token_unpermute(
+            runner_output.hidden_states,
+            state["expanded_row_idx"],
+            topk_weights=state["topk_weights"],
+        )
+    else:
+        final_hidden_states = npu_moe_finalize_routing(
+            runner_output.hidden_states,
+            state["expanded_row_idx"],
+            topk_weights=state["topk_weights"],
+            topk_ids=state["topk_ids"],
+        )
     if state["tp_all_gather"] and get_parallel().tp_size > 1:
         # GGUF keeps full, non-intermediate-sharded expert weights, so the
         # hidden dim must be gathered back after finalize.

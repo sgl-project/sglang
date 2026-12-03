@@ -102,7 +102,10 @@ def _map_topk_ids_to_local_experts(
     )
 
 
-def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
+def _keeps_global_expert_ids(
+    backend: Optional[MoeRunnerBackendLike],
+    num_fused_shared_experts: int = 0,
+) -> bool:
     return backend is not None and (
         backend.is_flashinfer_cutlass()
         or backend.is_flashinfer_cutedsl()
@@ -111,6 +114,7 @@ def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
         or backend.is_hpc_ops()
         or backend.is_flashinfer_megamoe()
         or backend.is_flashinfer_mxfp4()
+        or (backend.is_ascend() and num_fused_shared_experts == 0)
     )
 
 
@@ -124,11 +128,14 @@ class StandardDispatcher(BaseDispatcher):
             backend is not None and backend.is_flashinfer_cutlass()
         )
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
-        self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
+        num_fused_shared = moe_runner_config.num_fused_shared_experts or 0
+        self.skip_local_expert_mapping = _keeps_global_expert_ids(
+            backend, num_fused_shared
+        )
         if (
             self.moe_ep_size > 1
             and (
-                _keeps_global_expert_ids(get_moe_runner_backend())
+                _keeps_global_expert_ids(get_moe_runner_backend(), num_fused_shared)
                 != self.skip_local_expert_mapping
             )
             and (get_lora().enable_lora or get_lora().lora_paths)
@@ -139,7 +146,7 @@ class StandardDispatcher(BaseDispatcher):
             )
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
-        self.num_local_shared_experts = moe_runner_config.num_fused_shared_experts
+        self.num_local_shared_experts = num_fused_shared
         self.num_local_routed_experts = (
             self.num_local_experts - self.num_local_shared_experts
         )
