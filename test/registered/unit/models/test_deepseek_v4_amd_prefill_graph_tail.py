@@ -235,6 +235,16 @@ class TestHipPrefillGraphTail(CustomTestCase):
         self.assertEqual(result, "shared")
         shared.assert_called_once_with(backend, batch)
 
+    def test_attention_dp_captures_no_prefill_graph(self):
+        backend = self._backend()
+        for attn_dp_size, disabled in ((2, True), (1, False)):
+            with patch.object(
+                self.hip,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_size=attn_dp_size),
+            ):
+                self.assertIs(backend.disables_prefill_cuda_graph, disabled)
+
 
 class _State:
     def __init__(self, tag, calls):

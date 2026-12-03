@@ -333,6 +333,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             device="cuda",
             is_draft_worker=False,
             lora_manager=None,
+            attn_backend=SimpleNamespace(disables_prefill_cuda_graph=False),
             spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
             server_args=SimpleNamespace(),
             model=SimpleNamespace(),
@@ -345,6 +346,36 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             patch.object(graph_setup, "check_cuda_graph_backend", return_value=False),
             patch.object(
                 graph_setup, "resolve_language_model", return_value=SimpleNamespace()
+            ),
+        ):
+            capture = capture_prefill_graph(
+                model_runner=model_runner,
+                eager_runner=eager_runner,
+            )
+
+        self.assertIs(capture.runner, eager_runner)
+        self.assertEqual(capture.memory_usage, {"prefill": 0})
+
+    def test_backend_refusing_prefill_graphs_captures_none(self):
+        """Prefill graphs that were captured and never replayed broke DeepSeek-V4
+        attention-DP serving on ROCm: a backend that refuses every prefill graph
+        must get the eager runner and no capture."""
+        eager_runner = object()
+        model_runner = SimpleNamespace(
+            device="cuda",
+            is_draft_worker=False,
+            lora_manager=None,
+            model=object(),
+            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+            attn_backend=SimpleNamespace(disables_prefill_cuda_graph=True),
+        )
+
+        with (
+            patch.object(graph_setup, "check_cuda_graph_backend", return_value=False),
+            patch.object(
+                graph_setup,
+                "resolve_language_model",
+                side_effect=RuntimeError("reached graph construction"),
             ),
         ):
             capture = capture_prefill_graph(

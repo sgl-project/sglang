@@ -919,13 +919,17 @@ class DeepseekV4HipRadixBackend(
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
     def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
-        if (
+        if self.disables_prefill_cuda_graph:
+            return False
+        return DeepseekV4AttnBackend.can_run_prefill_cuda_graph(self, forward_batch)
+
+    @property
+    def disables_prefill_cuda_graph(self) -> bool:
+        return (
             self.enable_hip_prefill_graph_tail
             and self.enable_decoder_swa_bounded_replay
             and get_parallel().attn_dp_size > 1
-        ):
-            return False
-        return DeepseekV4AttnBackend.can_run_prefill_cuda_graph(self, forward_batch)
+        )
 
     _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
     _prefill_graph_fits_late_tail = DeepseekV4AttnBackend._prefill_graph_fits_late_tail

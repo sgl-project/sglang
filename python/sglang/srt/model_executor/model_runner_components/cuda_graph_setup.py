@@ -594,6 +594,13 @@ def capture_prefill_graph(
         )
         return result(eager_runner)
 
+    if model_runner.attn_backend.disables_prefill_cuda_graph:
+        logger.info(
+            "Disable prefill CUDA graph because the attention backend refuses "
+            "every prefill graph in this configuration."
+        )
+        return result(eager_runner)
+
     # Resolve the decoder once. Some VLM wrappers (for example Kimi-VL)
     # expose it as ``language_model`` rather than ``model``.
     try:
