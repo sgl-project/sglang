@@ -232,7 +232,7 @@ pub struct InsertResult {
     pub swa_branch_inserted: bool,
     /// The deepest host-backed node an insert_host attached or matched.
     pub inserted_host_node: Option<NodeId>,
-    /// Whether write-through rejected a host suffix below an unbacked parent.
+    /// Whether a conflicting rotation or an unbacked parent rejected host pages.
     pub host_insert_dropped: bool,
     /// Incoming ranges retained by each component, in key-relative atom offsets.
     pub adopted_ranges: Option<HashMap<ComponentType, Vec<(usize, usize)>>>,
@@ -1117,13 +1117,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         creation_counter: Option<i64>,
         extra_key: Option<&str>,
     ) -> NodeIdx_ {
+        let parent = self.arena.node(parent_id);
+        let namespace = if parent.is_root() {
+            KeyNamespace::new(extra_key, None)
+        } else {
+            parent.namespace.clone()
+        };
         self.new_node_in_namespace_(
             key,
             parent_id,
             priority,
             hit_count,
             creation_counter,
-            KeyNamespaceRef::new(extra_key, /* cache_salt = */ None),
+            namespace.as_ref(),
         )
     }
 
@@ -1137,11 +1143,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         namespace: KeyNamespaceRef<'_>,
     ) -> NodeIdx_ {
         let new_node_id = self.arena.alloc_detached(priority);
-        // Root children adopt the op namespace; deeper nodes inherit the parent's.
-        let ns = if self.arena.node(parent_id).is_root() {
+        // New nodes retain the inserter's metadata; existing nodes keep theirs.
+        let parent = self.arena.node(parent_id);
+        let ns = if parent.is_root() {
             namespace.to_owned()
         } else {
-            self.arena.node(parent_id).namespace.clone()
+            parent
+                .namespace
+                .with_request_cache_salt(namespace.request_cache_salt())
         };
         let new_node = self.arena.node_mut(new_node_id);
         new_node.key = key;
@@ -2616,12 +2625,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         priority: i64,
         extra_key: Option<&str>,
     ) -> NodeIdx_ {
+        let parent = self.arena.node(parent_id);
+        let namespace = if parent.is_root() {
+            KeyNamespace::new(extra_key, None)
+        } else {
+            parent.namespace.clone()
+        };
         self.add_new_node_in_namespace_(
             parent_id,
             key,
             value,
             priority,
-            KeyNamespaceRef::new(extra_key, /* cache_salt = */ None),
+            namespace.as_ref(),
             /* session_id = */ None,
         )
     }
@@ -3986,9 +4001,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     token_ids: tail_token_ids,
                     block_size: tail_block_size,
                     medium: tail_medium,
-                    cache_salt: tail_cache_salt,
+                    namespace: tail_namespace,
+                    has_request_cache_salt: tail_has_request_cache_salt,
                     session_id: tail_session_id,
-                    extra_key: tail_extra_key,
                     ..
                 }),
                 KvCacheEvent::BlockStored {
@@ -3997,15 +4012,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     mut token_ids,
                     block_size,
                     medium,
-                    cache_salt,
+                    namespace,
+                    has_request_cache_salt,
                     session_id,
-                    extra_key,
                 },
             ) if *tail_medium == medium
                 && *tail_block_size == block_size
-                && *tail_cache_salt == cache_salt
+                && *tail_namespace == namespace
+                && *tail_has_request_cache_salt == has_request_cache_salt
+                && (!has_request_cache_salt
+                    || tail_namespace.ptr_eq(&namespace)
+                    || tail_namespace.as_ref().request_cache_salt()
+                        == namespace.as_ref().request_cache_salt())
                 && *tail_session_id == session_id
-                && *tail_extra_key == extra_key
                 && !tail_hashes.is_empty()
                 && parent_block_hash == tail_hashes.last().copied() =>
             {
@@ -4085,8 +4104,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
             self.arena.node_mut(node_id).hash_value = Some(hash_values);
         }
-        let cache_salt = self.arena.node(node_id).namespace.cache_salt_arc();
-        let extra_key = self.arena.node(node_id).namespace.extra_key_arc();
+        let namespace = self.arena.node(node_id).namespace.clone();
+        let has_request_cache_salt = self.dynamo_kv_event_format
+            && namespace.as_ref().request_cache_salt() != namespace.cache_salt();
         let session_id: Option<Arc<str>> = session_id.map(Arc::from);
         let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
         if namespaced {
@@ -4121,9 +4141,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     token_ids: page.to_vec(),
                     block_size: page.len(),
                     medium,
-                    cache_salt: cache_salt.clone(),
+                    namespace: namespace.clone(),
+                    has_request_cache_salt,
                     session_id: session_id.clone(),
-                    extra_key: extra_key.clone(),
                 });
                 parent_block_hash = Some(block_hash);
             };
@@ -4236,6 +4256,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             key,
             host_value,
             hash_value,
+            None,
         )
     }
 
@@ -4246,6 +4267,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         key: K,
         host_value: Tensor,
         hash_value: Vec<String>,
+        rotation_base: Option<i64>,
     ) -> Result<InsertResult, TreeCoreRuntimeError> {
         let total_len = key.atom_len();
         let mut node_id = self.arena.resolve(node_id)?;
@@ -4266,6 +4288,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 swa_branch_inserted: false,
                 adopted_ranges: None,
                 cache_actions: Vec::new(),
+            });
+        }
+
+        if let Some(rotation_base) = rotation_base
+            && let Some(child_id) = self.arena.child_on_page_in_namespace(
+                node_id,
+                namespace,
+                key.page_at(0, self.page_size),
+            )
+            && self.arena.node(child_id).rotation_base != Some(rotation_base)
+        {
+            return Ok(InsertResult {
+                total_len,
+                host_insert_dropped: true,
+                ..Default::default()
             });
         }
 
@@ -4388,6 +4425,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             namespace,
         );
         self.set_tlru_lens_and_raise_history_(new_node_id, node_id);
+        self.arena.node_mut(new_node_id).rotation_base = rotation_base;
         {
             // The suffix moves into a right-sized list; the matched head drops.
             let mut hash_value = hash_value;
@@ -4779,6 +4817,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     pub fn rotation_base_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         Ok(self.arena.node(node_id).rotation_base)
+    }
+
+    /// The rotation of the child that the key's first page would extend.
+    pub fn rotation_base_below(
+        &self,
+        node_id: NodeId,
+        namespace: KeyNamespaceRef<'_>,
+        key: &K,
+    ) -> Result<Option<i64>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        if key.atom_len() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .arena
+            .child_on_page_in_namespace(node_id, namespace, key.page_at(0, self.page_size))
+            .and_then(|child_id| self.arena.node(child_id).rotation_base))
     }
 
     /// The rotation base plus the node's first position-page: the shard owner
@@ -6714,7 +6769,7 @@ pub(crate) fn namespaced_block_hash(seed: Option<&HashDigest>, block_hash: i64) 
 }
 
 /// A KV placement event; one stored event may carry multiple same-sized pages.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub enum KvCacheEvent<A> {
     BlockStored {
         block_hashes: Vec<i64>,
@@ -6722,10 +6777,10 @@ pub enum KvCacheEvent<A> {
         token_ids: Vec<A>,
         block_size: usize,
         medium: StorageMedium,
-        cache_salt: Option<Arc<str>>,
+        namespace: KeyNamespace,
+        /// Emit the namespace's request salt, including explicit null.
+        has_request_cache_salt: bool,
         session_id: Option<Arc<str>>,
-        /// Not published; Python maps it to the LoRA name that namespaces the hashes.
-        extra_key: Option<Arc<str>>,
     },
     BlockRemoved {
         block_hashes: Vec<i64>,
@@ -6734,6 +6789,65 @@ pub enum KvCacheEvent<A> {
     },
     AllBlocksCleared,
 }
+
+impl<A: PartialEq> PartialEq for KvCacheEvent<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::BlockStored {
+                    block_hashes: left_hashes,
+                    parent_block_hash: left_parent,
+                    token_ids: left_tokens,
+                    block_size: left_size,
+                    medium: left_medium,
+                    namespace: left_namespace,
+                    has_request_cache_salt: left_has_salt,
+                    session_id: left_session,
+                },
+                Self::BlockStored {
+                    block_hashes: right_hashes,
+                    parent_block_hash: right_parent,
+                    token_ids: right_tokens,
+                    block_size: right_size,
+                    medium: right_medium,
+                    namespace: right_namespace,
+                    has_request_cache_salt: right_has_salt,
+                    session_id: right_session,
+                },
+            ) => {
+                left_hashes == right_hashes
+                    && left_parent == right_parent
+                    && left_tokens == right_tokens
+                    && left_size == right_size
+                    && left_medium == right_medium
+                    && left_namespace == right_namespace
+                    && left_has_salt == right_has_salt
+                    && (!left_has_salt
+                        || left_namespace.as_ref().request_cache_salt()
+                            == right_namespace.as_ref().request_cache_salt())
+                    && left_session == right_session
+            }
+            (
+                Self::BlockRemoved {
+                    block_hashes: left_hashes,
+                    medium: left_medium,
+                    extra_key: left_key,
+                },
+                Self::BlockRemoved {
+                    block_hashes: right_hashes,
+                    medium: right_medium,
+                    extra_key: right_key,
+                },
+            ) => {
+                left_hashes == right_hashes && left_medium == right_medium && left_key == right_key
+            }
+            (Self::AllBlocksCleared, Self::AllBlocksCleared) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Eq> Eq for KvCacheEvent<A> {}
 #[cfg(test)]
 #[path = "tests/unified_tree_core.rs"]
 mod tests;

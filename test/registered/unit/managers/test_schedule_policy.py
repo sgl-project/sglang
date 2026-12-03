@@ -3,6 +3,7 @@ from array import array
 from unittest.mock import patch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.mm_cache_proof import MM_PAGE_PROOF_NAMESPACE, MediaCacheProof
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
@@ -69,6 +70,39 @@ class TestInBatchPrefixMatching(CustomTestCase):
                 policy._compute_prefix_matches(reqs, CacheAwarePolicy.LPM),
                 {r.rid for r in reqs},
             )
+
+    def test_media_prefixes_require_a_full_page_and_matching_identity(self):
+        """Identical model tokens cannot stand in for a complete media cache proof."""
+        policy = SchedulePolicy(
+            "lpm", RadixCache.create_simulated(page_size=8), False, False, False
+        )
+        reqs = []
+        for rid, length, identity in (
+            ("short", 5, 101),
+            ("leader", 8, 101),
+            ("other-image", 8, 102),
+            ("follower", 8, 101),
+        ):
+            req = _make_req(rid, "", [1] * length)
+            req.cache_salt = MM_PAGE_PROOF_NAMESPACE + "tenant"
+            req.mm_cache_proof = MediaCacheProof(((0, (11, 12, 13, 14, identity)),))
+            reqs.append(req)
+        reqs.extend(
+            [
+                _make_req("text-leader", "", [9, 9, 9, 1]),
+                _make_req("text-follower", "", [9, 9, 9, 2]),
+            ]
+        )
+        with patch(
+            "sglang.srt.managers.schedule_policy."
+            "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+            3,
+        ):
+            self.assertEqual(
+                policy._compute_prefix_matches(reqs, CacheAwarePolicy.LPM),
+                {"follower", "text-follower"},
+            )
+        self.assertEqual(list(reqs[1].origin_input_ids), [1] * 8)
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):

@@ -61,6 +61,7 @@ from typing import (
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
@@ -82,6 +83,7 @@ from sglang.srt.mem_cache.common import (
 from sglang.srt.mem_cache.radix_cache import RadixCache, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
@@ -593,11 +595,17 @@ class SchedulePolicy:
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
-            if (
-                r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
-                and len(prefix_ids) >= threshold
-            ):
-                candidates.append((r, prefix_ids[: max(0, threshold)]))
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                request_threshold = threshold
+                is_media = is_mm_page_proof_namespace(r.cache_salt)
+                if is_media:
+                    # Media identity words must be compared as a complete page.
+                    request_threshold = ceil_align(threshold, self.tree_cache.page_size)
+                if len(prefix_ids) >= request_threshold:
+                    key_ids = prefix_ids[: max(0, request_threshold)]
+                    if is_media:
+                        key_ids = r.cache_key_token_ids(key_ids)
+                    candidates.append((r, key_ids))
 
         # A zero-length match satisfies a nonpositive threshold, even on a forced miss.
         if threshold <= 0:
@@ -627,6 +635,7 @@ class SchedulePolicy:
                 temporary_deprioritized.add(r.rid)
             else:
                 seen.add(key)
+
         return temporary_deprioritized
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
