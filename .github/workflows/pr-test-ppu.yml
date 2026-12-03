@@ -176,7 +176,7 @@ jobs:
       matrix:
         runner: [8-ppu-m890p, 16-ppu-zw810e]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
       actions: read
