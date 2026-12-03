@@ -116,17 +116,23 @@ class Int8CheckpointStore:
     # ---- (de)quant math (also usable standalone for probes/tests) ----
 
     @classmethod
-    def quantize(cls, state: torch.Tensor):
+    def quantize(
+        cls, state: torch.Tensor, scale_dtype: Optional[torch.dtype] = None
+    ):
         """state [..., H, d_v, d_k] -> (qint8, scale[..., H, 1, d_k]).
 
         amax / scale / round are computed in float32 so quantizing a low-precision
         state doesn't lose precision in the intermediate (symmetric with
-        ``dequantize``, which is already float32). The scale is rounded to the
-        state dtype (its storage precision) BEFORE the division, so quantize and
-        dequantize use the identical scale."""
+        ``dequantize``, which is already float32). The scale is rounded to its
+        storage dtype BEFORE the division, so quantize and dequantize use the
+        identical scale, and clamped to at least the dtype's smallest subnormal
+        so ``float16`` scales cannot underflow to zero."""
+        target_dtype = state.dtype if scale_dtype is None else scale_dtype
         state_fp32 = state.to(torch.float32)
-        amax = state_fp32.abs().amax(dim=-2, keepdim=True).clamp(min=1e-8)
-        scale = (amax / cls.QMAX).to(state.dtype)
+        finfo = torch.finfo(target_dtype)
+        min_scale = max(1e-8 / cls.QMAX, finfo.tiny * finfo.eps)
+        amax = state_fp32.abs().amax(dim=-2, keepdim=True)
+        scale = (amax / cls.QMAX).clamp(min=min_scale).to(target_dtype)
         q = (
             torch.round(state_fp32 / scale.to(torch.float32))
             .clamp(-cls.QMAX, cls.QMAX)
@@ -145,9 +151,9 @@ class Int8CheckpointStore:
         (or [L, H, d_v, d_k] when slots is a scalar/len-1)."""
         if state.dim() == 4:
             state = state.unsqueeze(1)
-        q, scale = self.quantize(state)
+        q, scale = self.quantize(state, scale_dtype=self.scale.dtype)
         self.qdata[:, slots] = q
-        self.scale[:, slots] = scale.to(self.scale.dtype)
+        self.scale[:, slots] = scale
 
     def load(self, slots: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         """Dequantize states at slots -> [L, N, H, d_v, d_k] in out_dtype."""

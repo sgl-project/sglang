@@ -58,10 +58,8 @@ class TestInt8CheckpointCodec(unittest.TestCase):
         store.store(slots, s)
         out = store.load(slots, torch.float32)
         # load == dequant of stored
-        q, scale = Int8CheckpointStore.quantize(s)
-        ref = Int8CheckpointStore.dequantize(
-            q, scale.to(store.scale.dtype), torch.float32
-        )
+        q, scale = Int8CheckpointStore.quantize(s, scale_dtype=store.scale.dtype)
+        ref = Int8CheckpointStore.dequantize(q, scale, torch.float32)
         self.assertLess((out - ref).abs().max().item(), 1e-3)
 
     def test_cow_helpers(self):
@@ -81,6 +79,41 @@ class TestInt8CheckpointCodec(unittest.TestCase):
         store.copy_to_pool(active, torch.tensor([4]), torch.tensor([6]))
         rel = (active[:, 6] - active[:, 2]).norm() / active[:, 2].norm()
         self.assertLess(rel.item(), 1e-2)
+
+    def test_float16_small_and_zero_states_no_scale_underflow(self):
+        """float16 scales must not underflow to zero on small or all-zero states."""
+        zeros = torch.zeros(L, 2, H, V, K, dtype=torch.float16)
+        q_zero, s_zero = Int8CheckpointStore.quantize(zeros)
+        self.assertTrue((s_zero > 0).all())
+        self.assertTrue((q_zero == 0).all())
+        deq_zero = Int8CheckpointStore.dequantize(q_zero, s_zero, torch.float16)
+        self.assertTrue(torch.equal(deq_zero, zeros))
+
+        # Values around 2e-6 previously underflowed (amax / 127) to 0.0 in float16,
+        # producing inf before clamp and zeroing the entire channel on dequantize.
+        small = torch.full((L, 2, H, V, K), 2e-6, dtype=torch.float16)
+        q_small, s_small = Int8CheckpointStore.quantize(small)
+        self.assertTrue((s_small > 0).all())
+        deq_small = Int8CheckpointStore.dequantize(q_small, s_small, torch.float16)
+        rel = (deq_small.float() - small.float()).norm() / small.float().norm()
+        self.assertLess(rel.item(), 5e-2)
+
+        # Storing fp32 into an fp16-scaled store must also avoid scale underflow.
+        store = Int8CheckpointStore(
+            num_layers=L,
+            num_slots=4,
+            num_heads=H,
+            head_v_dim=V,
+            head_k_dim=K,
+            device="cpu",
+            scale_dtype=torch.float16,
+        )
+        slots = torch.tensor([1, 2])
+        store.store(slots, small.float())
+        self.assertTrue((store.scale[:, slots] > 0).all())
+        loaded = store.load(slots, torch.float16)
+        rel_store = (loaded.float() - small.float()).norm() / small.float().norm()
+        self.assertLess(rel_store.item(), 5e-2)
 
     def test_estimate_matches_actual_mem(self):
         # the pre-allocation estimate (used to fit-check HBM before building the
