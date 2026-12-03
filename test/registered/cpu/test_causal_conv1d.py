@@ -258,7 +258,11 @@ class TestCausalConv1d(CustomTestCase):
         # Slice out of a wider projection (as torch.split does in
         # MambaMixer2.forward), then repack contiguously like the CPU branch.
         proj = torch.randn(num_tokens, dim + 32, dtype=dtype)
-        x = proj[:, :dim].contiguous().transpose(0, 1)
+        proj_slice = proj[:, :dim]
+        x = torch.empty_like(proj_slice, memory_format=torch.contiguous_format).copy_(
+            proj_slice
+        )
+        x = x.contiguous().transpose(0, 1)
 
         weight = torch.randn(dim, width, dtype=dtype)
         conv_states = torch.zeros(2, dim, width - 1, dtype=dtype)
