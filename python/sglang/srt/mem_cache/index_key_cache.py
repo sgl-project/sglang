@@ -22,6 +22,17 @@ class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
         num_pages = (index_buf_size + pool.page_size + 1) // pool.page_size
+        if pool.post_capture_active:
+            # One row per page of pool.page_size token slots, backed after capture.
+            self.buffer = pool._create_post_capture_owner_buffers(
+                [
+                    self._buffer_shape(self._layer_num_pages(i, num_pages))
+                    for i in range(pool.layer_num)
+                ],
+                pool.index_k_with_scale_buffer_dtype,
+                tokens_per_row=pool.page_size,
+            )
+            return
         with pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(pool.custom_mem_pool)
