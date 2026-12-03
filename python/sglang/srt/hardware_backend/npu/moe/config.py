@@ -8,6 +8,7 @@ import logging
 from dataclasses import dataclass, fields, replace
 from typing import Any, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_disagg, get_flags, get_platform, get_spec
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,8 @@ class AscendOpsConfig:
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
       gmm -> combine_v2).
     - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
+    - ``fused_op_provider``: ``cann`` by default, or the experimental
+      ``deepgemm`` provider on a dedicated Ascend 950 Prefill worker.
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
@@ -36,6 +39,7 @@ class AscendOpsConfig:
     decode: str = "low_latency"
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
+    fused_op_provider: str = "cann"
 
     def __post_init__(self) -> None:
         if self.prefill not in self.PREFILL_CHOICES:
@@ -47,6 +51,16 @@ class AscendOpsConfig:
             raise ValueError(
                 f"invalid moe-ascend-ops-config decode mode {self.decode!r}; "
                 f"expected one of {self.DECODE_CHOICES}"
+            )
+        if self.fused_op_provider not in ("cann", "deepgemm"):
+            raise ValueError(
+                f"invalid AscendOps fused_op provider {self.fused_op_provider!r}"
+            )
+        if self.fused_op_provider == "deepgemm" and (
+            self.prefill != "fused_op" or self.decode != "low_latency"
+        ):
+            raise ValueError(
+                "AscendOps DeepGEMM requires prefill=fused_op and decode=low_latency"
             )
 
     @property
@@ -177,6 +191,54 @@ def _validate_dspark_mega_moe_geometry(
     )
 
 
+def _validate_deepgemm_prefill(view: Any) -> None:
+    if view.disaggregation_mode != "prefill" or view.enable_pd_role_switch:
+        raise ValueError("AscendOps DeepGEMM requires a fixed PD Prefill worker")
+    if view.speculative_algorithm is not None:
+        raise ValueError("AscendOps DeepGEMM Prefill requires speculative decoding off")
+    prefill_graph_disabled = (
+        view.disable_prefill_cuda_graph or view.cuda_graph_backend_prefill == "disabled"
+    )
+    if (
+        not prefill_graph_disabled
+        or not view.disable_overlap_schedule
+        or view.enable_single_batch_overlap
+        or view.enable_two_batch_overlap
+    ):
+        raise ValueError(
+            "AscendOps DeepGEMM Prefill requires eager execution and a synchronous scheduler"
+        )
+    if (
+        view.enable_eplb
+        or view.ep_dispatch_algorithm != "static"
+        or view.enable_deterministic_inference
+        or view.enable_memory_saver
+        or view.weight_cache_mode != "off"
+    ):
+        raise ValueError(
+            "AscendOps DeepGEMM Prefill requires static expert placement, "
+            "with EPLB, deterministic inference, memory saver and weight cache disabled"
+        )
+    if (view.nnodes, view.pp_size, view.attn_cp_size) != (1, 1, 1) or (
+        view.tp_size,
+        view.attn_dp_size,
+        view.ep_size,
+    ) != (8, 8, 8):
+        raise ValueError("AscendOps DeepGEMM Prefill requires single-node TP8/DP8/EP8")
+
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+
+    model = model_config_of(view)
+    architectures = model.hf_config.architectures
+    if not architectures or "DeepseekV4ForCausalLM" not in architectures:
+        raise ValueError("AscendOps DeepGEMM Prefill requires a DeepSeek V4 model")
+    if not model.is_fp4_experts or envs.SGLANG_DSV4_FP4_DEQUANT.get():
+        raise ValueError(
+            "AscendOps DeepGEMM Prefill requires packed MXFP4 routed experts. "
+            "Use an MXFP4 checkpoint and leave SGLANG_DSV4_FP4_DEQUANT disabled."
+        )
+
+
 def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     """Validate AscendOps modes after speculative checkpoint resolution."""
     uses_ascend_ops = view.moe_a2a_backend == "ascend_ops"
@@ -203,6 +265,10 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
         draft_json,
         prefill_only=_is_fixed_dspark_prefill(view, view.speculative_algorithm),
     )
+    if target.fused_op_provider == "deepgemm":
+        _validate_deepgemm_prefill(view)
+    if has_draft and draft.fused_op_provider == "deepgemm":
+        raise ValueError("AscendOps DeepGEMM does not support draft workers")
     if (
         view.speculative_algorithm == "DSPARK"
         and target.uses_fused_op

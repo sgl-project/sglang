@@ -1092,7 +1092,8 @@ class ExecMoe(msgspec.Struct):
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use MegaMoE."
+            "Either phase can select fused_op to use MegaMoE. On a fixed Ascend 950 "
+            "Prefill worker, fused_op_provider can opt into deepgemm for prefill."
         ),
     ] = None
     elastic_ep_backend: A[

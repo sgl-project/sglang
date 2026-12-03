@@ -21,6 +21,7 @@ class _BufferRegistration(NamedTuple):
     handle: Any
     geometry: dict
     capacity: int
+    provider: str = "cann"
 
 
 def _mega_moe_ops():
@@ -74,14 +75,30 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
         rank = torch.distributed.get_rank(state.group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        _, create_buffer = _mega_moe_ops()
-        buffer = create_buffer(
-            state.group,
-            num_max_tokens_per_rank=capacity,
-            max_recv_token_num=0,
-            **geometry,
+        if state.provider == "deepgemm":
+            from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+                get_deepgemm_ascend,
+            )
+
+            buffer = get_deepgemm_ascend().SymmBuffer(
+                state.group,
+                num_max_tokens_per_rank=capacity,
+                num_experts=geometry["num_experts"],
+                num_topk=geometry["num_topk"],
+                hidden=geometry["hidden"],
+                intermediate_hidden=geometry["intermediate_hidden"],
+            )
+        else:
+            _, create_buffer = _mega_moe_ops()
+            buffer = create_buffer(
+                state.group,
+                num_max_tokens_per_rank=capacity,
+                max_recv_token_num=0,
+                **geometry,
+            )
+        buffers[state.group] = _BufferRegistration(
+            buffer, geometry, capacity, state.provider
         )
-        buffers[state.group] = _BufferRegistration(buffer, geometry, capacity)
     else:
         buffer = registered.handle
         capacity_fits = (
@@ -90,11 +107,16 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
             else capacity == registered.capacity
         )
         # Arch35 accepts live row counts. Arch22 pads inputs to the registered capacity.
-        if registered.geometry != geometry or not capacity_fits:
+        if (
+            registered.provider != state.provider
+            or registered.geometry != geometry
+            or not capacity_fits
+        ):
             raise ValueError(
                 "Incompatible MegaMoE buffer on the same EP group: "
                 f"registered {registered.geometry} (capacity {registered.capacity}), "
                 f"requested {geometry} (capacity {capacity}). "
+                f"Providers: {registered.provider!r} and {state.provider!r}. "
                 "For a speculative draft, select compatible phases with "
                 "--speculative-moe-ascend-ops-config."
             )
@@ -322,6 +344,23 @@ def _prepare_inputs(x, ids, weights, capacity, is_arch35):
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.provider == "deepgemm":
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+            run_deepgemm_prefill,
+        )
+
+        if (
+            not getattr(config.layer, "_deepgemm_prefill_weights_ready", False)
+            or config.activation != "silu"
+            or config.gemm1_alpha is not None
+            or config.gemm1_clamp_limit is not None
+        ):
+            raise ValueError("DeepGEMM Prefill requires packed FP4 weights and SwiGLU")
+        buffer = _get_symm_buffer(
+            config.layer, x, config, state, 4, torch.float8_e4m3fn, True
+        )
+        return run_deepgemm_prefill(x, config, state, buffer)
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (

@@ -150,6 +150,7 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    provider: str = "cann"
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -215,6 +216,21 @@ class AscendOpsDispatcher(BaseDispatcher):
             raise ValueError("ascend_ops fused_op requires a gated expert FFN")
 
         is_arch35 = is_npu_arch35()
+        self._fused_group = self.ep_group
+        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
+            if (
+                not is_arch35
+                or self.ep_size != 8
+                or (
+                    dist.get_process_group_ranks(self.tp_group)
+                    != dist.get_process_group_ranks(self.ep_group)
+                )
+            ):
+                raise ValueError(
+                    "AscendOps DeepGEMM requires Ascend 950 with identical TP/EP rank order"
+                )
+            # Reuse the existing communicator and its HCCL resources.
+            self._fused_group = self.tp_group
         if self.moe_ascend_ops_config.prefill == "fused_op":
             prefill_capacity = (
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
@@ -253,6 +269,11 @@ class AscendOpsDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> DispatchOutput:
         topk_weights, topk_ids, _ = topk_output
+        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
+            # This is a fixed Prefill worker, including ranks idle in a batch.
+            return self._dispatch_fused_op(
+                hidden_states, topk_weights, topk_ids, is_prefill=True
+            )
         # Capture forces is_extend_in_batch False; the scope term keeps a
         # prefill graph on the prefill path instead of the decode MC2 path.
         is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
@@ -299,6 +320,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         )
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
+        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm" and (
+            dp_rows is None or len(dp_rows) != self.ep_size
+        ):
+            raise RuntimeError("AscendOps DeepGEMM requires the full DP row counts")
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
@@ -315,10 +340,11 @@ class AscendOpsDispatcher(BaseDispatcher):
             group_list_type=1,
             exec_mode="fused_op",
             forward_state=_MegaMoEState(
-                self.ep_group,
+                self._fused_group,
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
+                provider=self.moe_ascend_ops_config.fused_op_provider,
             ),
         )
 

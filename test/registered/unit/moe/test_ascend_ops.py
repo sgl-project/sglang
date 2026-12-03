@@ -55,6 +55,45 @@ class TestAscendOpsConfig(CustomTestCase):
 
 
 class TestAscendOpsDispatcherContracts(CustomTestCase):
+    def test_deepgemm_reuses_the_ordered_tp_group_on_idle_ranks(self):
+        module = "sglang.srt.layers.moe.token_dispatcher.ascend_ops"
+        tp_group, ep_group = object(), object()
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(device_group=tp_group),
+            moe_ep_group=SimpleNamespace(
+                device_group=ep_group, world_size=8, rank_in_group=0
+            ),
+        )
+        runner = MoeRunnerConfig(
+            num_experts=16, num_local_experts=2, top_k=2, hidden_size=32
+        )
+        ops = AscendOpsConfig(prefill="fused_op", fused_op_provider="deepgemm")
+        ranks = {tp_group: list(range(8)), ep_group: list(range(8))}
+        with (
+            patch(f"{module}.get_parallel", return_value=parallel),
+            patch(f"{module}.max_prefill_buffer_tokens", return_value=4),
+            patch(
+                f"{module}.dist.get_process_group_ranks", side_effect=ranks.__getitem__
+            ),
+            patch(f"{module}.is_dp_attention_enabled", return_value=True),
+            patch(f"{module}.get_dp_global_num_tokens", return_value=[0, 4] * 4),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
+            ),
+        ):
+            dispatcher = AscendOpsDispatcher(runner, ops)
+            result = dispatcher.dispatch(
+                torch.empty(0, 32),
+                (torch.empty(0, 2), torch.empty(0, 2, dtype=torch.int32), None),
+            )
+            state = result.forward_state
+            self.assertIs(state.group, tp_group)
+            self.assertEqual(state.provider, "deepgemm")
+            self.assertEqual(state.buffer_capacity, 4)
+            ranks[ep_group].reverse()
+            with self.assertRaisesRegex(ValueError, "identical TP/EP rank order"):
+                AscendOpsDispatcher(runner, ops)
+
     def _dispatcher_for_quant_mode(self, quant_config=None):
         dispatcher = AscendOpsDispatcher.__new__(AscendOpsDispatcher)
         dispatcher.quant_config = quant_config or {}

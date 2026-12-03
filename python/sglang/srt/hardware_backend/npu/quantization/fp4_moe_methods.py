@@ -164,6 +164,19 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 "not match w2_weight_scale_inv."
             )
 
+        dispatcher = getattr(layer, "dispatcher", None)
+        config = getattr(dispatcher, "moe_ascend_ops_config", None)
+        if config is not None and config.fused_op_provider == "deepgemm":
+            from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+                prepare_deepgemm_prefill_weights,
+            )
+
+            prepare_deepgemm_prefill_weights(
+                layer,
+                up_first=getattr(self, "load_up_proj_weight_first", False),
+            )
+            return
+
         nz_format = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
         process_npu_fp4_expert_weights(layer, npu_format=nz_format)
         layer.w13_weight_scale_inv = torch.nn.Parameter(

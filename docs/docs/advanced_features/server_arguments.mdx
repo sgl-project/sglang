@@ -2063,7 +2063,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-ascend-ops-config`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON configuration for the experimental `ascend_ops` MoE backend on the main or speculative draft model. `prefill` accepts `allgather`, `alltoallv` (default), or `fused_op`. `decode` accepts `low_latency` (default) or `fused_op`. The `fused_op` mode uses MegaMoE through `sgl-kernel-npu` with a CANN 9.2 provider. Requires both the main and speculative backends to be `ascend_ops` when a speculative draft model is enabled; the backend is supported on an Ascend NPU. Example: `--moe-a2a-backend ascend_ops --speculative-moe-a2a-backend ascend_ops --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON configuration for the experimental `ascend_ops` MoE backend on the main or speculative draft model. `prefill` accepts `allgather`, `alltoallv` (default), or `fused_op`. `decode` accepts `low_latency` (default) or `fused_op`. The `fused_op` mode uses MegaMoE. See [DeepGEMM-Ascend MegaMoE for Prefill](#deepgemm-ascend-megamoe-for-prefill) for provider selection. Requires both the main and speculative backends to be `ascend_ops` when a speculative draft model is enabled; the backend is supported on an Ascend NPU. Example: `--moe-a2a-backend ascend_ops --speculative-moe-a2a-backend ascend_ops --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON str</td>
     </tr>
@@ -2123,6 +2123,26 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
 </tbody>
 </table>
+
+### DeepGEMM-Ascend MegaMoE for Prefill
+
+Set `fused_op_provider` to `deepgemm` to use [DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend) for fused dispatch, expert computation and combine. Install a DeepGEMM-Ascend build for the worker's CANN runtime. The default `cann` provider uses the standard `sgl-kernel-npu` path.
+
+The DeepGEMM provider is experimental. It requires a dedicated Prefill worker on one Ascend 950 node with TP8, attention DP8 and EP8, a DeepSeek V4 checkpoint with packed MXFP4 routed experts, and static expert placement. Disable speculative decoding, overlap scheduling, Prefill graph capture and dynamic EPLB. Online weight updates require restarting the worker because it packs the weights for DeepGEMM at load time.
+
+The example below uses the benchmark layout of 384 routed experts and 32 static replicas. Add these options to your DeepSeek-V4.1-Flash Prefill launch.
+
+```bash
+--disaggregation-mode prefill \
+--tp-size 8 --attn-dp-size 8 --ep-size 8 \
+--chunked-prefill-size 32768 \
+--disable-overlap-schedule --disable-prefill-cuda-graph \
+--ep-num-redundant-experts 32 --ep-dispatch-algorithm static --init-expert-location trivial \
+--moe-a2a-backend ascend_ops \
+--moe-ascend-ops-config '{"prefill":"fused_op","fused_op_provider":"deepgemm"}'
+```
+
+With attention DP8, the chunk budget of 32,768 resolves to 4,096 tokens per rank. This per-rank budget sizes the symmetric MegaMoE workspace. To compare with AllGather, keep the expert count, placement, chunk budget and model settings fixed across runs and change only the AscendOps JSON to `{"prefill":"allgather"}`.
 
 ## Mamba Cache
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
