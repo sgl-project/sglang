@@ -8,6 +8,7 @@ derived from.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from einops import rearrange
@@ -23,6 +24,9 @@ from sglang.multimodal_gen.configs.sample.hidream_o1_image import (
 )
 from sglang.multimodal_gen.registry import _get_config_info, get_model_info
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
+from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.dits import hidream_o1_image as hidream_dit
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
@@ -106,6 +110,97 @@ class TestHiDreamO1AttentionMask(unittest.TestCase):
         text_len = 6
         visible = self._visible(text_len=text_len, image_len=4)
         self.assertFalse(bool(visible[text_len - 2, text_len - 1 :].any()))
+
+
+class TestHiDreamO1MaskedGQA(unittest.TestCase):
+    def test_native_sdpa_keeps_kv_heads_and_mask(self):
+        attention = LocalAttention.__new__(LocalAttention)
+        torch.nn.Module.__init__(attention)
+        attention.is_cross_attention = False
+        attention.allow_cudnn_sdp = False
+        attention.softmax_scale = 8**-0.5
+
+        q = torch.randn(1, 9, 8, 8, dtype=torch.float64)
+        k = torch.randn(1, 9, 2, 8, dtype=q.dtype)
+        v = torch.randn_like(k)
+        mask = build_hidream_o1_attention_mask(
+            text_len=4,
+            image_len=5,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        real_sdpa = torch.nn.functional.scaled_dot_product_attention
+        with (
+            set_forward_context(0, None),
+            patch(
+                "torch.nn.functional.scaled_dot_product_attention", wraps=real_sdpa
+            ) as sdpa,
+        ):
+            reference = attention(q, k, v, attn_mask=mask)
+            legacy = sdpa.call_args
+            actual = attention(q, k, v, attn_mask=mask, native_masked_gqa=True)
+            native = sdpa.call_args
+        self.assertEqual(legacy.args[1].shape[1], 8)
+        self.assertEqual(native.args[1].shape[1], 2)
+        self.assertEqual(native.args[2].shape[1], 2)
+        self.assertTrue(native.kwargs["enable_gqa"])
+        self.assertIs(native.kwargs["attn_mask"], mask)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=1e-12)
+        static = attention._new_bcg_output(
+            q, k, v, attn_mask=mask, native_masked_gqa=True
+        )
+        self.assertEqual(static.shape, actual.shape)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
+        "requires SM100",
+    )
+    def test_explicit_backend_and_other_requests_keep_the_original_path(self):
+        module = hidream_dit.HiDreamO1Attention.__new__(hidream_dit.HiDreamO1Attention)
+        torch.nn.Module.__init__(module)
+        module._native_masked_gqa_heads = True
+        module.attn = Mock(side_effect=lambda q, k, v, **unused: q)
+        module.attn.allow_cudnn_sdp = False
+        q = torch.zeros(1, 64, 32, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.empty(1, 64, 8, 128, device="cuda", dtype=q.dtype)
+        mask = torch.zeros(1, 1, 64, 64, device="cuda", dtype=q.dtype)
+        gate = hidream_dit.BitExactFusionGate("test grouped SDPA", per_signature=True)
+        for quality, override, skip, batch, native in [
+            ("lossless", None, None, 1, True),
+            ("exact", None, None, 1, False),
+            ("high", None, None, 1, False),
+            ("lossless", "torch_sdpa", None, 1, False),
+            ("lossless", None, object(), 1, False),
+            ("lossless", None, None, 2, False),
+        ]:
+            with self.subTest(
+                quality=quality, override=override, skip=skip, batch=batch
+            ):
+                module.attn.reset_mock()
+                params = SimpleNamespace(
+                    quality=quality,
+                    attention_backend_override=override,
+                    skip_softmax_params=skip,
+                )
+                with (
+                    set_forward_context(
+                        0, None, SimpleNamespace(sampling_params=params)
+                    ),
+                    patch.object(hidream_dit, "_HIDREAM_MASKED_GQA", gate),
+                    torch.nn.attention.sdpa_kernel(
+                        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION
+                    ),
+                ):
+                    x = q.expand(batch, -1, -1, -1)
+                    kv = k.expand(batch, -1, -1, -1)
+                    module._masked_attention(x, kv, kv, mask)
+                self.assertEqual(
+                    any(
+                        call.kwargs.get("native_masked_gqa", False)
+                        for call in module.attn.call_args_list
+                    ),
+                    native,
+                )
 
 
 class TestHiDreamO1Patchify(unittest.TestCase):
