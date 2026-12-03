@@ -344,13 +344,20 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
     assert runner._replay_graph_key == runner_mod.ShapeKey(size=4)
 
 
-def test_uno_replay_uses_final_host_lengths_without_adding_width():
-    backend, runner, _ = make_backend(uno=True, width=8)
+@pytest.mark.parametrize("has_host_mirror", [True, False])
+def test_uno_replay_uses_final_lengths_and_pads_to_the_graph_bucket(has_host_mirror):
+    backend, _, _ = make_backend(uno=True, width=8)
+    device_lengths = mock.Mock() if has_host_mirror else torch.tensor([24, 56])
     batch = SimpleNamespace(
         forward_mode=SimpleNamespace(is_target_verify=lambda: True),
-        seq_lens_cpu=torch.tensor([32, 64], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([32, 64], dtype=torch.int32)
+        if has_host_mirror
+        else None,
+        seq_lens=device_lengths,
     )
     assert backend._decode_update_lengths(batch) == [32, 64, 0, 0]
+    if has_host_mirror:
+        device_lengths.cpu.assert_not_called()
 
 
 @pytest.mark.parametrize("variant", ["lora", "nolora"])

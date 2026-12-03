@@ -10,9 +10,11 @@ from sglang.srt.speculative.uno_lora import (
     UnoCudaGraphLoRAState,
     uno_lora_backend_for_device,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_npu_ci(est_time=15, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=15, suite="nightly-test-1-npu-a3", nightly=True)
 
 
 class TestUnoAscendLoRA(unittest.TestCase):
