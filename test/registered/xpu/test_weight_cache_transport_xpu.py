@@ -39,6 +39,7 @@ from sglang.srt.weight_cache.vmm_fd_xpu import (
     XpuVmmFdTransportBackend,
     allocation_granularity,
 )
+from sglang.test import xpu_vmm_test_utils as vmmtest
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -173,7 +174,7 @@ def _daemon_identities(backend):
     for physical in backend._handles:
         fd = physical.export_dma_buf()
         try:
-            identity = vmm.dma_buf_identity(fd)
+            identity = vmmtest.dma_buf_identity(fd)
             identities.append((identity.st_dev, identity.st_ino))
         finally:
             os.close(fd)
@@ -203,7 +204,7 @@ class _Engine:
         def _map_imported(self, fds, sizes):
             self.identities = [
                 (identity.st_dev, identity.st_ino)
-                for identity in (vmm.dma_buf_identity(fd) for fd in fds)
+                for identity in (vmmtest.dma_buf_identity(fd) for fd in fds)
             ]
             super()._map_imported(fds, sizes)
 

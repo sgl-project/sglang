@@ -28,6 +28,7 @@ import unittest
 
 from sglang.srt.utils import xpu_vmm_utils as vmm
 from sglang.srt.weight_cache.transport import recv_fds, send_fds
+from sglang.test import xpu_vmm_test_utils as vmmtest
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -81,7 +82,7 @@ def _importer(path: str, size: int, out, mapped, late_written) -> None:
     physical = None
     reservation = None
     try:
-        identity = vmm.dma_buf_identity(fd)
+        identity = vmmtest.dma_buf_identity(fd)
         out["identity"] = (identity.st_dev, identity.st_ino, identity.size)
 
         physical = vmm.PhysicalMemory.from_dma_buf(fd, size)
@@ -89,16 +90,17 @@ def _importer(path: str, size: int, out, mapped, late_written) -> None:
         address = reservation.map(physical)
 
         out["va"] = address
-        out["access"] = reservation.access_at()[0]
+        out["access"] = vmmtest.access_at(reservation)[0]
         out["sees_exporter_pattern"] = (
-            vmm.copy_from_device(address, len(_EXPORTER_PATTERN)) == _EXPORTER_PATTERN
+            vmmtest.copy_from_device(address, len(_EXPORTER_PATTERN))
+            == _EXPORTER_PATTERN
         )
-        vmm.copy_to_device(address, _IMPORTER_PATTERN)
+        vmmtest.copy_to_device(address, _IMPORTER_PATTERN)
         mapped.set()
 
         if late_written.wait(timeout=_JOIN_TIMEOUT_S):
             out["sees_late_pattern"] = (
-                vmm.copy_from_device(address, len(_LATE_PATTERN)) == _LATE_PATTERN
+                vmmtest.copy_from_device(address, len(_LATE_PATTERN)) == _LATE_PATTERN
             )
     finally:
         if reservation is not None:
@@ -120,7 +122,8 @@ def _importer_once(path: str, size: int, out) -> None:
         reservation = vmm.VirtualReservation(size)
         address = reservation.map(physical)
         out["sees_exporter_pattern"] = (
-            vmm.copy_from_device(address, len(_EXPORTER_PATTERN)) == _EXPORTER_PATTERN
+            vmmtest.copy_from_device(address, len(_EXPORTER_PATTERN))
+            == _EXPORTER_PATTERN
         )
         out["error"] = None
     except Exception as exc:
@@ -144,9 +147,9 @@ class _Exporter:
         self.physical = vmm.PhysicalMemory.create(size)
         self.reservation = vmm.VirtualReservation(size)
         self.address = self.reservation.map(self.physical)
-        vmm.copy_to_device(self.address, _EXPORTER_PATTERN)
+        vmmtest.copy_to_device(self.address, _EXPORTER_PATTERN)
         self.fd = self.physical.export_dma_buf()
-        self.identity = vmm.dma_buf_identity(self.fd)
+        self.identity = vmmtest.dma_buf_identity(self.fd)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(self.path)
         self.server.settimeout(_CONNECT_TIMEOUT_S)
@@ -227,14 +230,14 @@ class TestXpuVmmTwoProcessRoundTrip(CustomTestCase):
             self.assertTrue(out["sees_exporter_pattern"])
             self.assertEqual(out["access"], vmm.ACCESS_READWRITE)
             self.assertEqual(
-                vmm.copy_from_device(exporter.address, len(_IMPORTER_PATTERN)),
+                vmmtest.copy_from_device(exporter.address, len(_IMPORTER_PATTERN)),
                 _IMPORTER_PATTERN,
                 "the importer's write is not visible to the exporter",
             )
 
             # Written after the importer mapped, so a one-time copy at import
             # time cannot account for the importer seeing it.
-            vmm.copy_to_device(exporter.address, _LATE_PATTERN)
+            vmmtest.copy_to_device(exporter.address, _LATE_PATTERN)
             late_written.set()
 
             proc.join(_JOIN_TIMEOUT_S)
@@ -331,7 +334,7 @@ class TestXpuVmmLocalContracts(CustomTestCase):
         page = vmm.query_page_size(_SIZE)
         with vmm.PhysicalMemory.create(page + 1) as physical:
             self.assertEqual(physical.size, 2 * page)
-            self.assertEqual(physical.reported_size(), 2 * page)
+            self.assertEqual(vmmtest.reported_size(physical), 2 * page)
 
     def test_a_non_exportable_allocation_refuses_to_export(self):
         with vmm.PhysicalMemory.create(_SIZE, exportable=False) as physical:
@@ -345,7 +348,7 @@ class TestXpuVmmLocalContracts(CustomTestCase):
             try:
                 self.assertNotEqual(first, second)
                 self.assertEqual(
-                    vmm.dma_buf_identity(first), vmm.dma_buf_identity(second)
+                    vmmtest.dma_buf_identity(first), vmmtest.dma_buf_identity(second)
                 )
             finally:
                 os.close(first)
@@ -355,11 +358,15 @@ class TestXpuVmmLocalContracts(CustomTestCase):
         with vmm.PhysicalMemory.create(_SIZE) as physical:
             with vmm.VirtualReservation(_SIZE) as reservation:
                 reservation.map(physical, access=vmm.ACCESS_READWRITE)
-                self.assertEqual(reservation.access_at()[0], vmm.ACCESS_READWRITE)
-                reservation.set_access(vmm.ACCESS_READONLY)
-                self.assertEqual(reservation.access_at()[0], vmm.ACCESS_READONLY)
-                reservation.set_access(vmm.ACCESS_READWRITE)
-                self.assertEqual(reservation.access_at()[0], vmm.ACCESS_READWRITE)
+                self.assertEqual(
+                    vmmtest.access_at(reservation)[0], vmm.ACCESS_READWRITE
+                )
+                vmmtest.set_access(reservation, vmm.ACCESS_READONLY)
+                self.assertEqual(vmmtest.access_at(reservation)[0], vmm.ACCESS_READONLY)
+                vmmtest.set_access(reservation, vmm.ACCESS_READWRITE)
+                self.assertEqual(
+                    vmmtest.access_at(reservation)[0], vmm.ACCESS_READWRITE
+                )
 
     def test_several_allocations_map_into_one_reservation(self):
         page = vmm.query_page_size(_SIZE)
@@ -370,8 +377,10 @@ class TestXpuVmmLocalContracts(CustomTestCase):
                 reservation.map(part, offset=index * page, size=page)
             self.assertEqual(reservation.num_mappings, 4)
             payload = bytes((i * 7 + 1) & 0xFF for i in range(4 * page))
-            vmm.copy_to_device(reservation.ptr, payload)
-            self.assertEqual(vmm.copy_from_device(reservation.ptr, 4 * page), payload)
+            vmmtest.copy_to_device(reservation.ptr, payload)
+            self.assertEqual(
+                vmmtest.copy_from_device(reservation.ptr, 4 * page), payload
+            )
         finally:
             reservation.close()
             for part in parts:
@@ -403,10 +412,10 @@ class TestXpuVmmLocalContracts(CustomTestCase):
         with vmm.PhysicalMemory.create(_SIZE) as physical:
             fd = physical.export_dma_buf()
             try:
-                identity = vmm.dma_buf_identity(fd)
+                identity = vmmtest.dma_buf_identity(fd)
                 imported = vmm.PhysicalMemory.from_dma_buf(fd, _SIZE)
                 imported.close()
-                self.assertEqual(vmm.dma_buf_identity(fd), identity)
+                self.assertEqual(vmmtest.dma_buf_identity(fd), identity)
             finally:
                 os.close(fd)
 
@@ -447,7 +456,7 @@ class TestXpuVmmLocalContracts(CustomTestCase):
         exporter = vmm.PhysicalMemory.create(_SIZE)
         exporter_reservation = vmm.VirtualReservation(_SIZE)
         exporter_address = exporter_reservation.map(exporter)
-        vmm.copy_to_device(exporter_address, _EXPORTER_PATTERN)
+        vmmtest.copy_to_device(exporter_address, _EXPORTER_PATTERN)
         fd = exporter.export_dma_buf()
 
         imported = vmm.PhysicalMemory.from_dma_buf(fd, _SIZE)
@@ -458,7 +467,7 @@ class TestXpuVmmLocalContracts(CustomTestCase):
             exporter.close()
             os.close(fd)
             self.assertEqual(
-                vmm.copy_from_device(imported_address, len(_EXPORTER_PATTERN)),
+                vmmtest.copy_from_device(imported_address, len(_EXPORTER_PATTERN)),
                 _EXPORTER_PATTERN,
                 "the dma-buf reference did not keep the allocation alive",
             )
@@ -496,7 +505,7 @@ class TestXpuVmmLocalContracts(CustomTestCase):
         try:
             first_address = first.map(physical)
             self.assertEqual(physical.mapped_count, 1)
-            vmm.copy_to_device(first_address, _EXPORTER_PATTERN)
+            vmmtest.copy_to_device(first_address, _EXPORTER_PATTERN)
 
             first.close()
             self.assertEqual(physical.mapped_count, 0)
@@ -506,7 +515,7 @@ class TestXpuVmmLocalContracts(CustomTestCase):
                 second_address = second.map(physical)
                 self.assertEqual(physical.mapped_count, 1)
                 self.assertEqual(
-                    vmm.copy_from_device(second_address, len(_EXPORTER_PATTERN)),
+                    vmmtest.copy_from_device(second_address, len(_EXPORTER_PATTERN)),
                     _EXPORTER_PATTERN,
                     "remapping lost the allocation's contents",
                 )
@@ -523,9 +532,9 @@ class TestXpuVmmLocalContracts(CustomTestCase):
         reservation = vmm.VirtualReservation(page)
         try:
             address = reservation.map(physical, size=page, physical_offset=page)
-            vmm.copy_to_device(address, _EXPORTER_PATTERN)
+            vmmtest.copy_to_device(address, _EXPORTER_PATTERN)
             self.assertEqual(
-                vmm.copy_from_device(address, len(_EXPORTER_PATTERN)),
+                vmmtest.copy_from_device(address, len(_EXPORTER_PATTERN)),
                 _EXPORTER_PATTERN,
             )
             self.assertEqual(physical.mapped_count, 1)
@@ -541,9 +550,9 @@ class TestXpuVmmLocalContracts(CustomTestCase):
             imported = vmm.PhysicalMemory.from_dma_buf(fd, _SIZE)
             reservation = vmm.VirtualReservation(_SIZE)
             address = reservation.map(imported)
-            vmm.copy_to_device(address, _EXPORTER_PATTERN)
+            vmmtest.copy_to_device(address, _EXPORTER_PATTERN)
             self.assertEqual(
-                vmm.copy_from_device(address, len(_EXPORTER_PATTERN)),
+                vmmtest.copy_from_device(address, len(_EXPORTER_PATTERN)),
                 _EXPORTER_PATTERN,
             )
             reservation.close()

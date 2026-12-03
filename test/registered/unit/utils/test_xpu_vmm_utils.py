@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from sglang.srt.utils import xpu_vmm_utils as vmm
+from sglang.test import xpu_vmm_test_utils as vmmtest
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -69,7 +70,7 @@ class TestDmaBufIdentity(CustomTestCase):
     def test_identity_reads_dev_inode_and_size_from_the_fd(self):
         read_fd, write_fd = os.pipe()
         try:
-            identity = vmm.dma_buf_identity(read_fd)
+            identity = vmmtest.dma_buf_identity(read_fd)
             expected = os.fstat(read_fd)
             self.assertEqual(identity.st_ino, expected.st_ino)
             self.assertEqual(identity.st_dev, expected.st_dev)
@@ -82,7 +83,7 @@ class TestDmaBufIdentity(CustomTestCase):
         duplicate = os.dup(read_fd)
         try:
             self.assertEqual(
-                vmm.dma_buf_identity(read_fd), vmm.dma_buf_identity(duplicate)
+                vmmtest.dma_buf_identity(read_fd), vmmtest.dma_buf_identity(duplicate)
             )
         finally:
             for fd in (read_fd, write_fd, duplicate):
@@ -90,7 +91,7 @@ class TestDmaBufIdentity(CustomTestCase):
 
     def test_identity_rejects_a_negative_fd(self):
         with self.assertRaises(ValueError):
-            vmm.dma_buf_identity(-1)
+            vmmtest.dma_buf_identity(-1)
 
 
 class TestValidationBeforeTheDriverIsTouched(CustomTestCase):
@@ -143,7 +144,7 @@ class TestCapabilityProbe(CustomTestCase):
             reason = vmm.vmm_unsupported_reason()
             self.assertIsNotNone(reason)
             self.assertIn("libze_loader", reason)
-            self.assertFalse(vmm.is_vmm_supported())
+            self.assertFalse(vmmtest.is_vmm_supported())
 
     def test_a_driver_without_vmm_is_reported_not_raised(self):
         unsupported = vmm.ZeVmmError(
@@ -154,7 +155,7 @@ class TestCapabilityProbe(CustomTestCase):
             reason = vmm.vmm_unsupported_reason()
             self.assertIsNotNone(reason)
             self.assertIn("ERROR_UNSUPPORTED_FEATURE", reason)
-            self.assertFalse(vmm.is_vmm_supported())
+            self.assertFalse(vmmtest.is_vmm_supported())
 
 
 class TestCopyValidation(CustomTestCase):
@@ -167,15 +168,15 @@ class TestCopyValidation(CustomTestCase):
 
     def test_copy_rejects_a_null_pointer(self):
         with self.assertRaises(ValueError):
-            vmm.copy_to_device(0, b"abcd")
+            vmmtest.copy_to_device(0, b"abcd")
 
     def test_copy_rejects_an_empty_payload(self):
         with self.assertRaises(ValueError):
-            vmm.copy_to_device(0x1000, b"")
+            vmmtest.copy_to_device(0x1000, b"")
 
     def test_copy_from_device_rejects_a_zero_length(self):
         with self.assertRaises(ValueError):
-            vmm.copy_from_device(0x1000, 0)
+            vmmtest.copy_from_device(0x1000, 0)
 
 
 if __name__ == "__main__":

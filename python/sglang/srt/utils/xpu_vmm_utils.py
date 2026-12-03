@@ -13,11 +13,17 @@ Three objects, in the order a caller uses them:
   it exportable happens here, at creation, so no later call can make the memory
   unexportable.
 - ``VirtualReservation`` reserves a virtual range and maps physical allocations
-  into it, then sets page access attributes.
+  into it, with the page access attribute applied at map time.
 - ``PhysicalMemory.export_dma_buf`` hands out a dma-buf fd that ``SCM_RIGHTS``
   carries over a unix socket; ``PhysicalMemory.from_dma_buf`` rebuilds a physical
   allocation from an fd a peer received. No ``pidfd_getfd``, so no ptrace
   permission is needed.
+
+The surface stops at what the ``vmm_fd`` transport consumes. Reading or writing
+a mapping, naming a dma-buf and querying page access are how a test proves the
+mapping works, not how the transport uses it, so they live in
+``sglang.test.xpu_vmm_test_utils`` with the ``zeCommandList*`` bindings they
+need.
 
 ctypes over ``libze_loader.so.1`` rather than a build-time extension, matching
 ``cuda_vmm_utils`` and ``hip_vmm_utils``: no new compiled dependency and no
@@ -30,9 +36,9 @@ Measured on 8x Intel Arc Pro B60 (device 0xE211, driver 1.15.39122+11, L0 loader
 promised by the spec, shape the code:
 
 - ``zePhysicalMemGetProperties`` reports ``id == 0`` for every allocation, so the
-  id cannot identify an allocation. ``dma_buf_identity`` reads the dma-buf's
-  ``(st_dev, st_ino)`` instead, which is the kernel's own identity for the
-  buffer and equal in two processes exactly when they hold the same one.
+  id cannot identify an allocation. The dma-buf's ``(st_dev, st_ino)`` serves
+  instead, being the kernel's own identity for the buffer and equal in two
+  processes exactly when they hold the same one.
 - Device page size is 64 KiB, not the 4 KiB host page size, and reserve, map and
   unmap all reject an unaligned size. Callers go through ``query_page_size``.
 - ``zePhysicalMemDestroy`` succeeds on an allocation that is still mapped,
@@ -68,7 +74,6 @@ _LEVEL_ZERO_LOADER = "libze_loader.so.1"
 ZE_RESULT_SUCCESS = 0
 
 ZE_STRUCTURE_TYPE_CONTEXT_DESC = 0x0D
-ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC = 0x0E
 ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC = 0x18
 ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMPORT_FD = 0x19
 ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD = 0x1A
@@ -85,9 +90,6 @@ ACCESS_NONE = 0
 ACCESS_READWRITE = 1
 ACCESS_READONLY = 2
 
-ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS = 1
-
-_UINT64_MAX = (1 << 64) - 1
 
 _VP = ctypes.c_void_p
 _SZ = ctypes.c_size_t
@@ -142,18 +144,6 @@ def check(name: str, rc: int) -> None:
 
 class _ContextDesc(ctypes.Structure):
     _fields_ = [("stype", ctypes.c_int), ("pNext", _VP), ("flags", ctypes.c_uint32)]
-
-
-class _CommandQueueDesc(ctypes.Structure):
-    _fields_ = [
-        ("stype", ctypes.c_int),
-        ("pNext", _VP),
-        ("ordinal", ctypes.c_uint32),
-        ("index", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("mode", ctypes.c_int),
-        ("priority", ctypes.c_int),
-    ]
 
 
 class _PhysicalMemDesc(ctypes.Structure):
@@ -237,24 +227,6 @@ def _bind(lib: ctypes.CDLL) -> None:
         _VP,
         ctypes.POINTER(_PhysicalMemProperties),
     ]
-
-    lib.zeCommandListCreateImmediate.argtypes = [
-        _VP,
-        _VP,
-        ctypes.POINTER(_CommandQueueDesc),
-        ctypes.POINTER(_VP),
-    ]
-    lib.zeCommandListAppendMemoryCopy.argtypes = [
-        _VP,
-        _VP,
-        _VP,
-        _SZ,
-        _VP,
-        ctypes.c_uint32,
-        ctypes.POINTER(_VP),
-    ]
-    lib.zeCommandListHostSynchronize.argtypes = [_VP, ctypes.c_uint64]
-    lib.zeCommandListDestroy.argtypes = [_VP]
 
 
 class _Driver:
@@ -396,30 +368,6 @@ def query_page_size(size: int, *, device_index: int = 0) -> int:
 def aligned_size(size: int, *, device_index: int = 0) -> int:
     """``size`` rounded up to the device page size."""
     return align_up(size, query_page_size(size, device_index=device_index))
-
-
-# -------------------------------------------------------------- dma-buf identity
-
-
-class DmaBufIdentity(msgspec.Struct, frozen=True):
-    """The kernel's identity for a dma-buf, as seen through one fd.
-
-    Equal in exporter and importer exactly when both hold the same buffer, which
-    is what makes a zero-copy claim checkable rather than inferred from matching
-    bytes. ``zePhysicalMemGetProperties`` cannot serve here: on Arc Pro B60 it
-    reports ``id == 0`` for every allocation.
-    """
-
-    st_dev: int
-    st_ino: int
-    size: int
-
-
-def dma_buf_identity(fd: int) -> DmaBufIdentity:
-    if fd < 0:
-        raise ValueError(f"fd must be non-negative, got {fd}")
-    st = os.fstat(fd)
-    return DmaBufIdentity(st_dev=st.st_dev, st_ino=st.st_ino, size=st.st_size)
 
 
 # ----------------------------------------------------------- physical memory
@@ -645,20 +593,6 @@ class PhysicalMemory:
             )
         return int(export_fd.fd)
 
-    def reported_size(self) -> int:
-        """``size`` as the driver reports it, which should match ``self.size``."""
-        lib = _driver.lib
-        props = _PhysicalMemProperties(
-            ZE_STRUCTURE_TYPE_PHYSICAL_MEM_PROPERTIES, None, 0, 0
-        )
-        check(
-            "zePhysicalMemGetProperties",
-            lib.zePhysicalMemGetProperties(
-                _driver.context, self.handle, ctypes.byref(props)
-            ),
-        )
-        return int(props.size)
-
     def close(self) -> None:
         """Destroy the allocation and reclaim the fd the driver would leak.
 
@@ -817,38 +751,6 @@ class VirtualReservation:
                 f"{self._size}"
             )
 
-    def set_access(
-        self, access: int, *, offset: int = 0, size: Optional[int] = None
-    ) -> None:
-        span = self._size - offset if size is None else size
-        self._validate_span(offset=offset, size=span, physical_offset=0)
-        check(
-            "zeVirtualMemSetAccessAttribute",
-            _driver.lib.zeVirtualMemSetAccessAttribute(
-                _driver.context, _VP(self._ptr + offset), _SZ(span), access
-            ),
-        )
-
-    def access_at(
-        self, *, offset: int = 0, size: Optional[int] = None
-    ) -> Tuple[int, int]:
-        """``(access, span)`` -- the attribute at ``offset`` and how far it holds."""
-        span = self._size - offset if size is None else size
-        self._validate_span(offset=offset, size=span, physical_offset=0)
-        access = ctypes.c_int(-1)
-        out_size = _SZ(0)
-        check(
-            "zeVirtualMemGetAccessAttribute",
-            _driver.lib.zeVirtualMemGetAccessAttribute(
-                _driver.context,
-                _VP(self._ptr + offset),
-                _SZ(span),
-                ctypes.byref(access),
-                ctypes.byref(out_size),
-            ),
-        )
-        return int(access.value), int(out_size.value)
-
     def close(self) -> None:
         """Unmap every mapping, then free the reservation.
 
@@ -902,17 +804,12 @@ class VirtualReservation:
 # ----------------------------------------------------------------- capability
 
 
-def is_vmm_supported(*, device_index: int = 0) -> bool:
-    """Whether this driver can create, map and dma-buf export physical memory.
+def vmm_unsupported_reason(*, device_index: int = 0) -> Optional[str]:
+    """``None`` when VMM works, otherwise why it does not.
 
     Probes rather than inspecting versions, because the loader exports every VMM
     symbol whether or not the driver behind it implements them.
     """
-    return vmm_unsupported_reason(device_index=device_index) is None
-
-
-def vmm_unsupported_reason(*, device_index: int = 0) -> Optional[str]:
-    """``None`` when VMM works, otherwise why it does not."""
     try:
         page_size = query_page_size(1 << 20, device_index=device_index)
         physical = PhysicalMemory.create(
@@ -934,66 +831,3 @@ def vmm_unsupported_reason(*, device_index: int = 0) -> Optional[str]:
             physical.close()
         except ZeVmmError as exc:
             logger.debug("probe cleanup failed: %s", exc)
-
-
-# -------------------------------------------------------- verification copies
-
-
-def copy_to_device(ptr: int, data: bytes, *, device_index: int = 0) -> None:
-    """Blocking host-to-device copy, for checking a mapping end to end."""
-    _copy(ptr, bytearray(data), to_device=True, device_index=device_index)
-
-
-def copy_from_device(ptr: int, size: int, *, device_index: int = 0) -> bytes:
-    """Blocking device-to-host copy, for checking a mapping end to end."""
-    buf = bytearray(size)
-    _copy(ptr, buf, to_device=False, device_index=device_index)
-    return bytes(buf)
-
-
-def _copy(ptr: int, host: bytearray, *, to_device: bool, device_index: int) -> None:
-    if ptr == 0:
-        raise ValueError("ptr must be non-zero")
-    if not host:
-        raise ValueError("copy length must be positive")
-    lib = _driver.lib
-    desc = _CommandQueueDesc(
-        ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
-        None,
-        0,
-        0,
-        0,
-        ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS,
-        0,
-    )
-    cmdlist = _VP()
-    check(
-        "zeCommandListCreateImmediate",
-        lib.zeCommandListCreateImmediate(
-            _driver.context,
-            _driver.device(device_index),
-            ctypes.byref(desc),
-            ctypes.byref(cmdlist),
-        ),
-    )
-    try:
-        staging = (ctypes.c_ubyte * len(host)).from_buffer_copy(bytes(host))
-        source, target = (
-            (ctypes.cast(staging, _VP), _VP(ptr))
-            if to_device
-            else (_VP(ptr), ctypes.cast(staging, _VP))
-        )
-        check(
-            "zeCommandListAppendMemoryCopy",
-            lib.zeCommandListAppendMemoryCopy(
-                cmdlist, target, source, _SZ(len(host)), None, 0, None
-            ),
-        )
-        check(
-            "zeCommandListHostSynchronize",
-            lib.zeCommandListHostSynchronize(cmdlist, ctypes.c_uint64(_UINT64_MAX)),
-        )
-        if not to_device:
-            host[:] = bytes(bytearray(staging))
-    finally:
-        lib.zeCommandListDestroy(cmdlist)
