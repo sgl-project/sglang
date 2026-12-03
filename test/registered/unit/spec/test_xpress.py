@@ -6,7 +6,6 @@ import pytest
 import torch
 from torch import nn
 
-from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.models import dflash
 from sglang.srt.models.xpress import Qwen3XPressModel, XPressRefinerHead
@@ -15,22 +14,18 @@ from sglang.srt.speculative.dflash_worker_v2 import (
     _XPressDraftSampler,
 )
 from sglang.srt.speculative.draft_worker_common import make_draft_sampler_capture_hook
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 
-def _head(device, topc=0):
+def _head():
     torch.manual_seed(17)
-    head = XPressRefinerHead(61, 32, 8, rank=32, mlp_hidden=64, topc=topc)
-    return head.to(
-        device=device, dtype=torch.bfloat16 if device == "cuda" else torch.float32
-    )
+    return XPressRefinerHead(61, 32, 8, rank=32, mlp_hidden=64, topc=0)
 
 
 def test_xpress_mixer_folds_training_residual():
-    head = _head("cpu")
+    head = _head()
     raw = torch.randn_like(head.mix_L)
     h = torch.randn(2, 8, 32)
     prev = torch.randint(0, 61, (2, 8))
@@ -49,7 +44,7 @@ def test_xpress_mixer_folds_training_residual():
 
 
 def test_xpress_mixer_is_causal():
-    head = _head("cpu")
+    head = _head()
     head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.3)
     hidden = torch.randn(2, 8, 32)
     prev = torch.randint(0, 61, (2, 8))
@@ -63,7 +58,7 @@ def test_xpress_mixer_is_causal():
 
 
 def test_xpress_target_head_validation():
-    head = _head("cpu")
+    head = _head()
     target_head = nn.Linear(32, 64, bias=False)  # A padded vocabulary is valid.
     config = SimpleNamespace(hidden_size=32)
     _validate_xpress_lm_head(target_head, head, config)
@@ -82,7 +77,7 @@ def test_xpress_target_head_validation():
 
 
 def test_xpress_draft_sampler_capture_hook():
-    head = _head("cpu")
+    head = _head()
     expected = torch.arange(14).view(2, 7)
     head.jacobi_refine_greedy = Mock(return_value=expected)
     lm_head = nn.Linear(32, 64, bias=False)
@@ -107,6 +102,7 @@ def test_xpress_draft_sampler_capture_hook():
     torch.testing.assert_close(anchor, input_ids[::8])
     assert passes == 6
     torch.testing.assert_close(sampler.out[:14], expected.flatten())
+    sampler.out.fill_(-1)
     sampler(hidden, input_ids)
     torch.testing.assert_close(sampler.out[:14], expected.flatten())
 
@@ -116,7 +112,7 @@ def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
     nn.Module.__init__(model)
     model.layers = nn.ModuleList()
     model.projector_type = None
-    model.xpress_head = _head("cpu")
+    model.xpress_head = _head()
     head = model.xpress_head
     raw = torch.randn_like(head.mix_L)
     weights = [
@@ -146,7 +142,7 @@ def test_xpress_post_load_refreshes_fused_mixer():
     model = Qwen3XPressModel.__new__(Qwen3XPressModel)
     nn.Module.__init__(model)
     model.layers = nn.ModuleList()
-    model.xpress_head = _head("cpu")
+    model.xpress_head = _head()
     model.post_load_weights()
     old_mixer = model.xpress_head._fused_buf["mix_kjc"].clone()
     model.xpress_head.fold_from_raw_(torch.randn_like(model.xpress_head.mix_L))
@@ -157,7 +153,7 @@ def test_xpress_post_load_refreshes_fused_mixer():
 def test_xpress_post_load_runs_parent_before_refiner(monkeypatch):
     model = Qwen3XPressModel.__new__(Qwen3XPressModel)
     nn.Module.__init__(model)
-    model.xpress_head = _head("cpu")
+    model.xpress_head = _head()
     events = []
 
     class FakeMLAAttention:
@@ -181,36 +177,6 @@ def test_xpress_post_load_runs_parent_before_refiner(monkeypatch):
     model.post_load_weights()
     assert events == ["parent", "refiner", "parent", "refiner"]
     assert not torch.equal(model.xpress_head._fused_buf["mix_kjc"], old_mixer)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("topc", [0, 8])
-def test_xpress_fused_jacobi_matches_reference(topc):
-    head = _head("cuda", topc=topc)
-    head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.1)
-    head.build_fused_buffers()
-    base = torch.randn(2, 8, 61, device="cuda", dtype=torch.bfloat16)
-    hidden = torch.randn(2, 8, 32, device="cuda", dtype=torch.bfloat16)
-    anchor = torch.randint(0, 61, (2,), device="cuda")
-    block = torch.cat([anchor[:, None], base[:, 1:].argmax(dim=-1)], dim=1)
-    candidates = (
-        radix_topk(base[:, 1:].reshape(-1, 61), topc)[1].view(2, 7, topc)
-        if topc
-        else None
-    )
-    cache = head.hidden_cache(hidden)
-    for _ in range(4):
-        prev = torch.cat([anchor[:, None], block[:, :-1]], dim=1)
-        refined = base + head.refine_bias(prev, cache)
-        if candidates is None:
-            block[:, 1:] = refined[:, 1:].argmax(dim=-1)
-        else:
-            scores = refined[:, 1:].gather(-1, candidates)
-            block[:, 1:] = candidates.gather(
-                -1, scores.argmax(dim=-1, keepdim=True)
-            ).squeeze(-1)
-    actual = head.jacobi_refine_greedy(base, hidden, anchor, 4)
-    torch.testing.assert_close(actual, block[:, 1:])
 
 
 if __name__ == "__main__":

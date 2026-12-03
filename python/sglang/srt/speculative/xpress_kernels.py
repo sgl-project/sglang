@@ -72,7 +72,7 @@ def _xpress_add_argmax_partial_kernel(
 @triton.jit
 def _xpress_latent_kernel(
     blk_ptr,
-    am1_ptr,
+    anchor_ptr,
     xh_ptr,
     lat_out_ptr,
     w1_ptr,
@@ -81,6 +81,7 @@ def _xpress_latent_kernel(
     wg_ptr,
     wu_ptr,
     wd_ptr,
+    anchor_stride,
     B: tl.constexpr,
     R: tl.constexpr,
     H: tl.constexpr,
@@ -91,7 +92,7 @@ def _xpress_latent_kernel(
     """The latent stage of one Jacobi pass for one block, fused end to end.
 
     Grid: (N,), one program per block. For every slot b it gathers the previous
-    slot's token embedding (slot 0 reads the anchor's predecessor ``am1``),
+    slot's token embedding (slot 0 also reads the anchor),
     adds the pass-invariant hidden cache, applies the folded causal mixer
     ``u[b] = sum_{j <= b} L[b, j, :] * x[j]``, then a SwiGLU MLP with a
     residual, and writes the latent for slots 1..B-1 (slot 0 is the anchor and
@@ -100,7 +101,8 @@ def _xpress_latent_kernel(
     Args:
         blk_ptr (tl.tensor): [N, B] int64 current block tokens; slot b reads
             ``blk[b - 1]``.
-        am1_ptr (tl.tensor): [N] int64 token preceding each block's anchor.
+        anchor_ptr (tl.tensor): [N] int64 anchor tokens.
+        anchor_stride (int): element stride between consecutive anchors.
         xh_ptr (tl.tensor): [N, B, R] hidden cache, ``down_h(h) ++ down_g(mean h)``
             projected to R, constant across passes.
         lat_out_ptr (tl.tensor): [N, B - 1, R] latent output (written).
@@ -134,8 +136,8 @@ def _xpress_latent_kernel(
     wlat = tl.load(wlat_ptr + offs_r[:, None] * R + offs_r[None, :])
 
     prev = tl.load(blk_ptr + n * B + offs_b - 1, mask=mask_b & (offs_b >= 1), other=0)
-    am1 = tl.load(am1_ptr + n)
-    prev = tl.where(offs_b == 0, am1, prev)
+    anchor = tl.load(anchor_ptr + n * anchor_stride)
+    prev = tl.where(offs_b == 0, anchor, prev)
 
     lat = tl.load(
         w1_ptr + prev[:, None] * R + offs_r[None, :],
@@ -188,7 +190,7 @@ def _xpress_latent_kernel(
 
 def xpress_latent_pass(
     blk,
-    tok_am1,
+    anchor,
     xh,
     lat_out,
     w1_weight,
@@ -209,7 +211,7 @@ def xpress_latent_pass(
     H = wg_t.shape[-1]
     _xpress_latent_kernel[(N,)](
         blk,
-        tok_am1,
+        anchor,
         xh,
         lat_out,
         w1_weight,
@@ -218,6 +220,7 @@ def xpress_latent_pass(
         wg_t,
         wu_t,
         wd_t,
+        anchor.stride(0),
         B=B,
         R=R,
         H=H,
