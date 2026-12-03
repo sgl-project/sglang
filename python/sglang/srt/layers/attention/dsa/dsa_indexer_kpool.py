@@ -921,7 +921,7 @@ class IndexerKPool(MultiPlatformOp):
         n_real: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """AITER paged-MQA inputs that score each request's draft rows as one
-        ``next_n`` query, so every split of a request runs on one XCD.
+        ``next_n`` query instead of one query per row.
 
         A request's draft rows share one page table, so row ``b * next_n`` read
         ``next_n`` rows wide is that request's table; blocks past its width
@@ -2154,7 +2154,7 @@ class IndexerKPool(MultiPlatformOp):
         dynamic_scale: torch.Tensor = None,
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
-        """BF16 compression and request-level pooled-key selection on A3/A5."""
+        """BF16/INT8/FP8 compression and request-level pooled-key selection on A3/A5."""
 
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         if metadata is None:
@@ -2205,7 +2205,7 @@ class IndexerKPool(MultiPlatformOp):
         # --- Read Phase ---
         # Get model weights. Here only apply 1/sqrt(H). PoolKeyIndexer will apply 1/sqrt(D)
         weights, _ = self.weights_proj(x.float())  # [T,H]
-        weights = (weights * self.n_heads**-0.5).to(torch.bfloat16).contiguous()
+        weights = (weights * self.n_heads**-0.5).contiguous()  # Keep FP32 here
         return _get_topk_npu(
             layer_id=layer_id,
             query=query,
