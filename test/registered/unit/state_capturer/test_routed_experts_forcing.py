@@ -153,6 +153,7 @@ class TestRoutedExpertsForcing(CustomTestCase):
                 "held_tokens": 6,
                 "forced_tokens": 6,
                 "unforced_tokens": 0,
+                "supplied_tokens": 0,
                 "retract_snapshots": 0,
             },
         )
@@ -203,6 +204,46 @@ class TestRoutedExpertsForcing(CustomTestCase):
         self.assertEqual(self.cache.num_pinned_rows, 0)
         req = self._req("turn-3", tokens + [5, 6], start_len=6)
         self.assertIsNotNone(self.forcing.admit(req, key="s"))
+
+    def test_supplied_rows_fill_what_the_engine_no_longer_holds(self):
+        """After an eviction the client sends the rows back, and the session keeps them."""
+        tokens = self._first_turn()
+        self.forcing.store.invalidate("s")
+        supplied = torch.full((6, NUM_LAYERS, TOPK), 1, dtype=torch.int32).numpy()
+
+        req = self._req("turn-2", tokens + [5, 6], start_len=6, req_pool_idx=2)
+        self.assertIsNone(self.forcing.admit(req, key="s", supplied_rows=supplied))
+        self.assertEqual(self._values(req.routed_experts_replay_row_ids), [1] * 6)
+        state = req.routed_experts_forcing_state
+        self.assertEqual(state.meta_info(retractions=0)["supplied_tokens"], 6)
+
+        self._compute(req, slots=[20, 21, 22, 23, 24, 25], first_position=0, value=9)
+        self._compute(req, slots=[26, 27, 28, 29], first_position=6, value=2)
+        self._finish(req)
+        tokens = req.origin_input_ids + req.output_ids
+        held = self.forcing.store.admit("s", token_ids=tokens, force_len=10).row_ids
+        self.assertEqual(self._values(held), [1] * 6 + [2] * 4)
+        self.assertEqual(self.cache.num_pinned_rows, 10)
+
+    def test_supplied_rows_fill_only_the_rows_past_the_held_ones(self):
+        tokens = self._first_turn()
+        # The client forces two rows more than the session's last commit holds.
+        supplied = torch.full((8, NUM_LAYERS, TOPK), 7, dtype=torch.int32).numpy()
+        req = self._req("turn-2", tokens + [5, 6], start_len=8, req_pool_idx=2)
+        self.assertIsNone(self.forcing.admit(req, key="s", supplied_rows=supplied))
+        self.assertEqual(
+            self._values(req.routed_experts_replay_row_ids), [1] * 6 + [7] * 2
+        )
+        self.assertEqual(req.routed_experts_forcing_state.supplied_tokens, 2)
+
+    def test_supplied_rows_of_another_layout_do_not_admit(self):
+        tokens = self._first_turn()
+        self.forcing.store.invalidate("s")
+        supplied = torch.zeros((6, NUM_LAYERS + 1, TOPK), dtype=torch.int32).numpy()
+        req = self._req("turn-2", tokens + [5, 6], start_len=6, req_pool_idx=2)
+        message = self.forcing.admit(req, key="s", supplied_rows=supplied)
+        self.assertTrue(message.startswith(forcing_mod.REFUSED_ROUTES_MISSING))
+        self.assertEqual(self.cache.num_pinned_rows, 0)
 
     def test_keyed_request_is_refused_when_forcing_is_off(self):
         with mock.patch.object(

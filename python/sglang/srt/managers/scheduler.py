@@ -3754,7 +3754,9 @@ class Scheduler(
 
         if recv_req.routed_experts_session_key is not None:
             error_msg = admit_forcing_request(
-                req, key=recv_req.routed_experts_session_key
+                req,
+                key=recv_req.routed_experts_session_key,
+                supplied_rows=recv_req.routed_experts_input,
             )
             if error_msg is not None:
                 self._abort_unadmitted_request(req, error_msg)

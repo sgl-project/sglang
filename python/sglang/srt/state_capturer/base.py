@@ -178,6 +178,23 @@ class PinnableHostCache(BaseHostCache):
         self.num_pinned_rows += num_newly_pinned
         return row_ids
 
+    def store(self, rows: torch.Tensor) -> Optional[torch.Tensor]:
+        """Keep `rows`, which no slot wrote, pinned under the returned row ids for
+        `unpin`, or return None, keeping nothing, when that would pin more than
+        `num_spare_rows` distinct rows."""
+        num_rows = rows.shape[0]
+        if self.num_pinned_rows + num_rows > self.num_spare_rows:
+            return None
+        row_ids = self._free_rows[
+            self._num_free_rows - num_rows : self._num_free_rows
+        ].clone()
+        self._num_free_rows -= num_rows
+        self.buffer[row_ids] = rows
+        self._pins[row_ids] = 1
+        self._orphaned[row_ids] = True
+        self.num_pinned_rows += num_rows
+        return row_ids
+
     def pin_rows(self, row_ids: torch.Tensor) -> None:
         """Add a pin on each of the distinct, already pinned `row_ids`; `unpin` undoes it."""
         self._pins[row_ids] += 1

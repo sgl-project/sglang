@@ -152,6 +152,19 @@ class TestPinnableHostCache(CustomTestCase):
             2 * NUM_SLOTS,
         )
 
+    def test_stored_rows_stay_under_their_ids_until_unpinned(self):
+        cache = self._cache(num_spare_rows=4)
+        rows = _rows(self.generator, 3)
+        row_ids = cache.store(rows)
+        self.assertEqual(cache.num_pinned_rows, 3)
+        cache.write(torch.arange(NUM_SLOTS), _rows(self.generator, NUM_SLOTS))
+        self.assertTrue(torch.equal(cache.buffer[row_ids], rows))
+
+        self.assertIsNone(cache.store(_rows(self.generator, 2)))
+        cache.unpin(row_ids)
+        self.assertEqual(cache.num_pinned_rows, 0)
+        self.assertEqual(cache._num_free_rows, 4)
+
     def test_capture_output_writes_through_the_cache(self):
         cache = self._cache(num_spare_rows=4)
         slots = torch.tensor([4, 9])

@@ -336,6 +336,9 @@ class GenerateReqInput:
     # Routed-experts forcing: the session whose held routed experts are reused for
     # recomputed positions below routed_experts_start_len.
     routed_experts_session_key: Optional[str] = None
+    # Rows [0, routed_experts_start_len) for the engine to use where it no longer
+    # holds the session's; segments as state_capturer.routed_experts_input reads them.
+    routed_experts_input: Optional[List[Dict[str, Any]]] = None
 
     # The modalities of the image data [image, multi-images, video]
     modalities: Optional[List[str]] = None
@@ -522,6 +525,13 @@ class GenerateReqInput:
             raise ValueError(
                 "routed_experts_session_key is not supported with batch requests "
                 "or n > 1."
+            )
+        if (
+            self.routed_experts_input is not None
+            and self.routed_experts_session_key is None
+        ):
+            raise ValueError(
+                "routed_experts_input requires routed_experts_session_key."
             )
 
         if self.is_single:
@@ -1199,6 +1209,7 @@ class GenerateReqInput:
             return_outputs_via_store=self.return_outputs_via_store,
             replay_layer_splits=self.replay_layer_splits,
             routed_experts_session_key=self.routed_experts_session_key,
+            routed_experts_input=self.routed_experts_input,
             modalities=self.modalities[i] if self.modalities else None,
             session_params=self.session_params,
             lora_path=self.lora_path[i] if self.lora_path is not None else None,
@@ -1383,6 +1394,10 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # See GenerateReqInput.routed_experts_session_key; a defaulted tail field for
     # the same reason.
     routed_experts_session_key: Optional[str] = None
+    # GenerateReqInput.routed_experts_input decoded by the tokenizer manager:
+    # an np.ndarray [routed_experts_start_len, layers, top_k]. Typed as Any for the
+    # IPC, which pickles it.
+    routed_experts_input: Any = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1390,6 +1405,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
             self.positional_embed_overrides
         )
         self.time_stats = wrap_as_pickle(self.time_stats)
+        self.routed_experts_input = wrap_as_pickle(self.routed_experts_input)
 
     def unwrap_pickle_fields(self):
         self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
@@ -1397,6 +1413,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
             self.positional_embed_overrides
         )
         self.time_stats = unwrap_from_pickle(self.time_stats)
+        self.routed_experts_input = unwrap_from_pickle(self.routed_experts_input)
 
 
 class BatchTokenizedGenerateReqInput(BaseBatchReq, kw_only=True):

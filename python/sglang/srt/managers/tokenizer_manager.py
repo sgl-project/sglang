@@ -226,6 +226,7 @@ from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
 from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
+from sglang.srt.state_capturer.routed_experts_input import decode_routed_experts_input
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -1508,8 +1509,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             mm_inputs = None
 
         self._validate_one_request(obj, input_ids)
-        return self._create_tokenized_object(
+        tokenized_obj = self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+        )
+        if getattr(obj, "routed_experts_input", None) is not None:
+            # Decoding decompresses, and a stored segment reads the output store.
+            tokenized_obj.routed_experts_input = await asyncio.to_thread(
+                self._decode_routed_experts_input, obj
+            )
+        return tokenized_obj
+
+    def _decode_routed_experts_input(self, obj: GenerateReqInput) -> np.ndarray:
+        hf_text_config = self.model_config.hf_text_config
+        return decode_routed_experts_input(
+            obj.routed_experts_input,
+            num_rows=obj.routed_experts_start_len,
+            num_layers=hf_text_config.num_hidden_layers,
+            top_k=hf_text_config.num_experts_per_tok,
+            output_store=self.output_store,
         )
 
     @staticmethod

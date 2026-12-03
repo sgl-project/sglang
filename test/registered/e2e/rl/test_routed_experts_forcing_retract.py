@@ -140,6 +140,7 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
                 "held_tokens": held,
                 "forced_tokens": held,
                 "unforced_tokens": 0,
+                "supplied_tokens": 0,
                 "retract_snapshots": 0,
             },
         )
@@ -153,6 +154,60 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
         np.testing.assert_array_equal(
             np.sort(forced_routes, axis=-1), np.sort(held_routes, axis=-1)
         )
+        control = self._routes(self._generate(turn2_ids, 1))[:held]
+        flips = _differing_row_frac(control, held_routes)
+        self.assertGreater(flips, MIN_CONTROL_FLIP_FRAC, "perturbation too small")
+
+    def test_client_supplies_rows_the_engine_lost(self):
+        prompt = self._tokenize(PROMPT)
+        turn1 = self._generate(prompt, 64, key=f"session-{time.time_ns()}")
+        tokens = prompt + turn1["output_ids"]
+        held = len(tokens) - 1
+        held_routes = self._routes(turn1)
+        self.assertEqual(held_routes.shape[0], held)
+
+        # Another key stands for an engine that lost the session: it holds no rows.
+        self._post("/update_weights_from_disk", {"model_path": str(self.perturbed[0])})
+        key = f"session-{time.time_ns()}"
+        turn2_ids = tokens + self._tokenize(TOOL_REPLY, add_special_tokens=False)
+        refused = self._generate(turn2_ids, 8, key=key, force_len=held)["meta_info"]
+        self.assertEqual(
+            refused["finish_reason"]["message"],
+            f"routed_experts_missing: held=0 requested={held}",
+        )
+
+        # The client resends the turn with the rows turn 1 returned, split in two
+        # segments as rows of two earlier turns would be.
+        payload = self._payload(turn2_ids, 8, key=key, force_len=held)
+        rows = turn1["meta_info"]["routed_experts"]
+        payload["routed_experts_input"] = [
+            {"rows": rows, "end": len(prompt)},
+            {"rows": rows, "start": len(prompt)},
+        ]
+        turn2 = self._post("/generate", payload)
+        self.assertEqual(turn2["meta_info"]["cached_tokens"], 0)
+        self.assertEqual(
+            turn2["meta_info"]["routed_experts_forcing"],
+            {
+                "held_tokens": 0,
+                "forced_tokens": held,
+                "unforced_tokens": 0,
+                "supplied_tokens": held,
+                "retract_snapshots": 0,
+            },
+        )
+
+        # The session now holds the supplied rows, so its next turn needs none.
+        probe = self._generate(turn2_ids, 1, key=key)
+        self.assertGreaterEqual(probe["meta_info"]["cached_tokens"], held)
+        np.testing.assert_array_equal(
+            np.sort(self._routes(probe)[:held], axis=-1), np.sort(held_routes, axis=-1)
+        )
+        turn3_ids = turn2_ids + turn2["output_ids"]
+        turn3 = self._generate(turn3_ids, 1, key=key, force_len=held)
+        stats = turn3["meta_info"]["routed_experts_forcing"]
+        self.assertEqual(stats["supplied_tokens"], 0, stats)
+        self.assertGreaterEqual(stats["held_tokens"], held, stats)
         control = self._routes(self._generate(turn2_ids, 1))[:held]
         flips = _differing_row_frac(control, held_routes)
         self.assertGreater(flips, MIN_CONTROL_FLIP_FRAC, "perturbation too small")
