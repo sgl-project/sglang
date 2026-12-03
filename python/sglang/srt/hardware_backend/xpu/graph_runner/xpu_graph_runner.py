@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -27,20 +27,22 @@ from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
 )
 from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import register_xpu_device_properties_for_dynamo
+from sglang.srt.utils import is_xpu, register_xpu_device_properties_for_dynamo
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+__all__ = ["XPUGraphRunner", "init_xpu_graph_runtime", "register_fake_ops"]
 
 logger = logging.getLogger(__name__)
 
 _fake_ops_registered = False
 
 
-def register_fake_ops():
-    """Register fake/abstract implementations for XPU sgl_kernel ops so that
-    torch.compile (Dynamo) can trace through them using FakeTensors for shape
-    and dtype propagation, without executing the real GPU kernels.
+def register_fake_ops() -> None:
+    """Register fake/abstract implementations for XPU ``sgl_kernel`` ops so that
+    ``torch.compile`` (Dynamo) can trace through them using FakeTensors for
+    shape and dtype propagation, without executing real GPU kernels.
     """
     global _fake_ops_registered
     if _fake_ops_registered:
@@ -54,7 +56,7 @@ def register_fake_ops():
 
     all_op_names = set(torch._C._dispatch_get_all_op_names())
 
-    def register_fake(op_name, fake_impl):
+    def register_fake(op_name: str, fake_impl) -> None:
         qual_name = f"sgl_kernel::{op_name}"
         if qual_name not in all_op_names and not hasattr(
             getattr(torch.ops, "sgl_kernel", None), op_name
@@ -216,6 +218,23 @@ def register_fake_ops():
     )
 
 
+def init_xpu_graph_runtime(owner: Optional[object] = None) -> None:
+    """Idempotently initialize XPU Dynamo/FakeTensor hooks and scratchpads.
+
+    Shared across ``XPUGraphRunner``, ``FullXPUGraphBackend``, and
+    ``BreakableXPUGraphBackend`` so prefill-first or prefill-only graph capture
+    gets the same runtime setup as decode graph capture without mutating global
+    Dynamo state on non-XPU devices.
+    """
+    if is_xpu():
+        register_fake_ops()
+        XPUGraphRunner._apply_xpu_compile_config()
+        register_xpu_device_properties_for_dynamo()
+    patch_sgl_kernel_scratchpad_buffers()
+    if owner is not None:
+        register_graph_scratchpad_owner(owner)
+
+
 class XPUGraphRunner(DecodeCudaGraphRunner):
     """A XPUGraphRunner runs the forward pass of a model with xpu graph and torch.compile."""
 
@@ -223,13 +242,13 @@ class XPUGraphRunner(DecodeCudaGraphRunner):
     def _apply_xpu_compile_config() -> None:
         """Apply XPU-specific torch.compile / dynamo settings.
 
-        Called unconditionally before super().__init__() so that the settings
-        are in place regardless of whether --enable-torch-compile is passed.
-        The critical flag is suppress_errors: when the Intel IGC compiler
-        crashes with SIGFPE on certain reduction kernels (ocloc -device bmg
-        returns exit code 245), dynamo falls back to eager for that subgraph
-        instead of propagating the crash.
+        Gated on ``is_xpu()`` so CPU-only tests never mutate ``torch._dynamo``.
+        When the Intel IGC compiler exits with code 245 on certain reduction
+        kernels, ``suppress_errors = True`` lets Dynamo fall back to eager for
+        that subgraph instead of aborting startup.
         """
+        if not is_xpu():
+            return
         import torch._dynamo.config
 
         torch._dynamo.config.suppress_errors = True
@@ -241,11 +260,7 @@ class XPUGraphRunner(DecodeCudaGraphRunner):
                 "weights and KV cache memory saving is supported, but XPU graph "
                 "allocations themselves cannot be paused on Intel XPU."
             )
-        register_fake_ops()
-        self._apply_xpu_compile_config()
-        register_xpu_device_properties_for_dynamo()
-        patch_sgl_kernel_scratchpad_buffers()
-        register_graph_scratchpad_owner(self)
+        init_xpu_graph_runtime(self)
         super().__init__(model_runner)
 
         assert not self.enable_two_batch_overlap, (

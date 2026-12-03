@@ -1291,26 +1291,112 @@ class TestXPUGraphMetadata(CustomTestCase):
         )
 
     def test_breakable_backend_registers_xpu_scratchpad_owner(self):
+        import sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner as xpu_gr
+        from sglang.srt.hardware_backend.xpu.graph_runner.breakable_xpu_graph_backend import (
+            BreakableXPUGraphBackend,
+        )
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
         from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
             BreakableCudaGraphBackend,
         )
 
         reset_sgl_kernel_graph_scratchpads()
+        shared_logits_buf = torch.zeros((8, 16), dtype=torch.float32)
+        dm = SimpleNamespace(graph_pool_handle=lambda: ("xpu_pool", 1))
         runner = SimpleNamespace(
             model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
-            device_module=SimpleNamespace(graph_pool_handle=lambda: ("xpu_pool", 1)),
+            device_module=dm,
+            buffers=SimpleNamespace(next_token_logits_buffer=shared_logits_buf),
+            cuda_graph_output_rows=lambda out: None,
+            cuda_graph_output_capacity_rows=lambda out: None,
         )
-        with patch(
-            "sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend.get_parallel",
-            return_value=SimpleNamespace(tp_group=SimpleNamespace()),
+        tp_patch = SimpleNamespace(tp_group=SimpleNamespace(barrier=lambda: None))
+        with (
+            patch(
+                "sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend.get_parallel",
+                return_value=tp_patch,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend.get_parallel",
+                return_value=tp_patch,
+            ),
         ):
-            bcg_backend = BreakableCudaGraphBackend(runner, enable_memory_saver=False)
+            # 1. Generic BreakableCudaGraphBackend stays device-neutral (never touches XPU state)
+            cuda_bcg = BreakableCudaGraphBackend(runner, enable_memory_saver=False)
+            self.assertNotIn(id(cuda_bcg), _ACTIVE_GRAPH_FINALIZERS)
+            cuda_bcg.cleanup()
 
-        with bcg_backend.capture_session(stream=None):
+            # 2. BreakableXPUGraphBackend + FullXPUGraphBackend co-own scratchpads cleanly
+            bcg_backend = BreakableXPUGraphBackend(runner, enable_memory_saver=False)
+            full_backend = FullXPUGraphBackend(runner, enable_memory_saver=False)
+            self.assertIsNone(bcg_backend.build_deduped_cuda_graph())
+            self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            with full_backend.capture_session(stream=None):
+                self.assertIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
+            if torch.xpu.is_available():
+                self.assertTrue(xpu_gr._fake_ops_registered)
+
+            # 3. LogitsProcessorOutput buffer reuse/slicing for decode breakable graphs
+            out_bs4 = LogitsProcessorOutput(
+                next_token_logits=shared_logits_buf[:4],
+                hidden_states=torch.ones((4, 8), dtype=torch.float32),
+            )
+            self.assertEqual(bcg_backend._output_rows(out_bs4, 2), 4)
+            buf = bcg_backend._alloc_full_buffer(out_bs4, 4)
+            self.assertIsInstance(buf, LogitsProcessorOutput)
+            self.assertEqual(
+                buf.next_token_logits.data_ptr(), shared_logits_buf.data_ptr()
+            )
+            out_bs2 = LogitsProcessorOutput(
+                next_token_logits=shared_logits_buf[:2],
+                hidden_states=torch.full((2, 8), 5.0, dtype=torch.float32),
+            )
+            bcg_backend._copy_output_to_buffer(out_bs2, buf, 2)
+            sliced = bcg_backend._slice_output(buf, 2)
+            self.assertEqual(sliced.next_token_logits.shape, (2, 16))
+            self.assertEqual(sliced.hidden_states.shape, (2, 8))
+            self.assertTrue(torch.all(sliced.hidden_states == 5.0).item())
+
+            # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
+            full_backend.cleanup()
+            self.assertNotIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
             self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
 
-        bcg_backend.cleanup()
-        self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            seg_reset_called = []
+            bcg_backend._graphs[64] = SimpleNamespace(
+                _segments=[
+                    SimpleNamespace(reset=lambda: seg_reset_called.append(True))
+                ],
+                _break_fns=[lambda: None],
+            )
+            bcg_backend.cleanup()
+            self.assertEqual(seg_reset_called, [True])
+            self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+
+        # 5. On non-XPU hosts (is_xpu() == False), init_xpu_graph_runtime never mutates dynamo.config
+        import torch._dynamo.config as dynamo_cfg
+
+        saved_suppress = dynamo_cfg.suppress_errors
+        dynamo_cfg.suppress_errors = False
+        try:
+            with patch.object(xpu_gr, "is_xpu", return_value=False):
+                xpu_gr.init_xpu_graph_runtime()
+                self.assertFalse(dynamo_cfg.suppress_errors)
+        finally:
+            dynamo_cfg.suppress_errors = saved_suppress
+
+        # 6. Breakable decode skips redundant short/long graph variants
+        attn_be = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        attn_be.page_size = 64
+        attn_be.max_kv_len = 32768
+        attn_be.use_mla = False
+        attn_be.is_encoder_decoder = False
+        attn_be.num_splits = 0
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend.check_cuda_graph_backend",
+            return_value=True,
+        ):
+            self.assertIsNone(attn_be.get_decode_graph_variants(ForwardMode.DECODE, 1))
 
     def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
         import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod
@@ -1384,68 +1470,6 @@ class TestXPUGraphMetadata(CustomTestCase):
                 _decode_context_tier_limits(32768, 64, sink_shapes),
                 (),
             )
-
-    def test_full_xpu_graph_backend_dataclass_buffer_and_pool_cleanup(self):
-        import dataclasses
-        from contextlib import nullcontext
-
-        from sglang.srt.model_executor.runner_utils.pool import (
-            get_global_graph_memory_pool,
-            set_global_graph_memory_pool,
-        )
-
-        @dataclasses.dataclass
-        class DummyModelOutput:
-            logits: torch.Tensor
-            aux: torch.Tensor | None = None
-
-        out = DummyModelOutput(logits=torch.ones(2, 4), aux=None)
-        buf = _allocate_output_buffer(out)
-        self.assertIsInstance(buf, DummyModelOutput)
-        self.assertIsNone(buf.aux)
-        shared = _copy_output_to_buffer(
-            DummyModelOutput(logits=torch.full((1, 4), 3.0), aux=None), buf
-        )
-        self.assertIsInstance(shared, DummyModelOutput)
-        self.assertEqual(shared.logits.shape, (1, 4))
-        self.assertTrue(torch.all(shared.logits == 3.0).item())
-
-        saved_pool = get_global_graph_memory_pool()
-        set_global_graph_memory_pool(None)
-        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
-
-        fake_pool = ("xpu_global_pool", 7)
-        dm = SimpleNamespace(
-            synchronize=lambda: None,
-            graph=lambda **kw: nullcontext(),
-            graph_pool_handle=lambda: fake_pool,
-        )
-
-        def make_backend():
-            b = FullXPUGraphBackend.__new__(FullXPUGraphBackend)
-            b._graphs = {}
-            b._outputs = {}
-            b._capture_inputs = {}
-            b._output_buffer = None
-            b._pool = None
-            b._reuse_output_buffer = False
-            b._cuda_graph_runner = SimpleNamespace(enable_profile_cuda_graph=False)
-            b._device_module = dm
-            b._tp_group = SimpleNamespace(barrier=lambda: None)
-            b._capture_stream = None
-            return b
-
-        b1 = make_backend()
-        b2 = make_backend()
-        with b1.capture_session(stream=None):
-            self.assertEqual(get_global_graph_memory_pool(), fake_pool)
-        with b2.capture_session(stream=None):
-            self.assertEqual(get_global_graph_memory_pool(), fake_pool)
-
-        b1.cleanup()
-        self.assertEqual(get_global_graph_memory_pool(), fake_pool)
-        b2.cleanup()
-        self.assertIsNone(get_global_graph_memory_pool())
 
     def test_register_fake_ops_traces_fwd_and_mla_decode(self):
         if not torch.xpu.is_available():

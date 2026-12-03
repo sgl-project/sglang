@@ -25,6 +25,11 @@ from sglang.srt.layers.dcp import cp_lse_ag_out_rs_mha, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -1822,11 +1827,13 @@ class XPUAttentionBackend(AttentionBackend):
     ) -> Optional[SeqLenBucketGraphVariants]:
         """XPU context-aware decode graph variants aligned with FlashAttention split rules."""
         # MLA decode currently pins num_kv_splits=1 (matching eager),
+        # breakable decode runs attention eagerly outside captured segments,
         # encoder-decoder graphs are disabled, and non-zero num_splits bypasses
         # kernel split heuristics; in all these cases multi-tier graphs are skipped.
         if (
             capture_forward_mode != ForwardMode.DECODE
             or captured_req_width != 1
+            or check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE)
             or getattr(self, "is_encoder_decoder", False)
             or getattr(self, "use_mla", False)
             or getattr(self, "num_splits", 0) != 0
