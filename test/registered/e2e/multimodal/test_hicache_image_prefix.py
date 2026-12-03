@@ -61,12 +61,14 @@ class TestHiCacheImagePrefix(DefaultServerBase):
         answer, first = self.chat([red], salt)
         self.assertIn("red", answer.lower())
         _, replay = self.chat([red], salt)
-        blue_answer, append = self.chat(
-            [red, {"role": "assistant", "content": answer}, blue], salt
-        )
+        history = [red, {"role": "assistant", "content": answer}, blue]
+        cold_answer, cold_append = self.chat(history, uuid.uuid4().hex)
+        warm_answer, append = self.chat(history, salt)
+        self.assertEqual(cold_append["prompt_tokens_details"]["cached_tokens"], 0)
+        self.assertEqual(warm_answer, cold_answer)
         replaced, change = self.chat([blue], salt)
         isolated, cold = self.chat([blue], uuid.uuid4().hex)
-        for value in (blue_answer, replaced, isolated):
+        for value in (replaced, isolated):
             self.assertIn("blue", value.lower())
 
         image_tokens = first["prompt_tokens_details"]["image_tokens"]
@@ -75,6 +77,10 @@ class TestHiCacheImagePrefix(DefaultServerBase):
         hit = replay["prompt_tokens_details"]["cached_tokens"]
         self.assertGreaterEqual(hit, image_tokens)
         self.assertGreaterEqual(append["prompt_tokens_details"]["cached_tokens"], hit)
+        self.assertLessEqual(
+            append["prompt_tokens_details"]["cached_tokens"],
+            append["prompt_tokens"] - image_tokens,
+        )
         self.assertLessEqual(
             change["prompt_tokens_details"]["cached_tokens"], text_tokens
         )

@@ -67,7 +67,9 @@ that collisions are impossible.
   unsupported cache geometry retain the full-request namespace. Deployments
   using HiCache or PD must use the same model, processor, page geometry and
   settings across participating workers. This feature does not project model
-  token IDs onto the storage or transfer wire. Set
+  token IDs onto the storage or transfer wire. DCP may group physical pages;
+  the proof must fit the smallest participating page. DFLASH uses ordinary
+  target tokens; bigram-based speculative cache keys do not use this path. Set
   `SGLANG_FORCE_MM_KV_NAMESPACE=1` to name every media of every request in the
   namespace, which removes prefix sharing across different media lists.
 - Pin model revisions when sharing encoder caches. Clear caches or restart when

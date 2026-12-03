@@ -3389,10 +3389,20 @@ class Scheduler(
             not self.model_config.is_multimodal
             or type(tree) not in (RadixCache, UnifiedRadixCache)
             or tree.disable
-            or tree.page_size != self.page_size
-            or tree.logical_page_size != self.page_size
-            or self.logical_page_size != self.page_size
-            or not self.spec_algorithm.is_none()
+            or self.page_size < 4
+            # DCP may group physical pages into a larger logical radix page.
+            # Prove the cycle against the *smallest* aligned unit, including
+            # the case where a storage reader is using a physical page.
+            or any(
+                size < self.page_size or size % self.page_size
+                for size in (
+                    tree.page_size,
+                    tree.logical_page_size,
+                    self.logical_page_size,
+                )
+            )
+            # DFLASH uses ordinary target token IDs; EAGLE compares bigrams.
+            or not (self.spec_algorithm.is_none() or self.spec_algorithm.is_dflash())
             or get_resolved_model_impl(self.model_config) != ModelImpl.SGLANG
         ):
             return 0
@@ -3403,7 +3413,7 @@ class Scheduler(
             or tree.enable_session_radix_cache
         ):
             return 0
-        return tree.page_size
+        return self.page_size
 
     def _mm_cache_proof_page_size(self) -> int:
         """Only opt in where both reads and writes use the same local whole-page key."""
