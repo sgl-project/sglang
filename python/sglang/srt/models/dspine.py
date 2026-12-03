@@ -125,7 +125,7 @@ class DSpineDraftModel(DFlashDraftModel):
             raise ValueError("DSPINE requires explicit causal attention")
         if getattr(config, "use_gemma_norm", False):
             raise ValueError("DSPINE requires Qwen3 RMSNorm")
-        super().__init__(config, quant_config=None, prefix=prefix)
+        super().__init__(config, quant_config=quant_config, prefix=prefix)
         if (
             self.draft_config.is_mla
             or self.draft_config.conv_kernel_size
