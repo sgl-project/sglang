@@ -27,7 +27,6 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
-    get_resources,
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
@@ -224,16 +223,6 @@ class BaseGrammarBackend:
         self._cache_entry_bytes: Dict[Tuple[str, str], int] = {}
         self.cache_size_bytes = 0
 
-    def initialize_vocab_mask_buffer(
-        self,
-        name: str,
-        vocab_size: int,
-        max_rows: int,
-        device,
-    ) -> Optional[torch.Tensor]:
-        """Initialize a reusable mask buffer when supported by the backend."""
-        return None
-
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
         logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
         return InvalidGrammarObject()
@@ -376,38 +365,6 @@ class BaseGrammarBackend:
         self.cache.clear()
         self._cache_entry_bytes.clear()
         self.cache_size_bytes = 0
-
-
-def register_vocab_mask_buffer(
-    name: str, vocab_mask: torch.Tensor, max_rows: int
-) -> torch.Tensor:
-    """Register a fixed-capacity mask buffer, preserving an equivalent one."""
-    if max_rows <= 0:
-        raise ValueError(f"Grammar mask max_rows must be positive, got {max_rows}")
-    if vocab_mask.ndim == 0 or vocab_mask.shape[0] != max_rows:
-        raise ValueError(
-            f"Grammar mask buffer {name!r} must have {max_rows} rows, "
-            f"got shape {tuple(vocab_mask.shape)}"
-        )
-
-    buffers = get_resources().buffers
-    existing = buffers.get(name)
-    if existing is not None:
-        if (
-            existing.shape != vocab_mask.shape
-            or existing.dtype != vocab_mask.dtype
-            or existing.device != vocab_mask.device
-        ):
-            raise RuntimeError(
-                f"Grammar mask buffer {name!r} was already initialized as "
-                f"{tuple(existing.shape)}, {existing.dtype}, {existing.device}; "
-                f"new buffer is {tuple(vocab_mask.shape)}, {vocab_mask.dtype}, "
-                f"{vocab_mask.device}"
-            )
-        return existing
-
-    buffers[name] = vocab_mask
-    return vocab_mask
 
 
 def register_grammar_backend(name, init_func):
