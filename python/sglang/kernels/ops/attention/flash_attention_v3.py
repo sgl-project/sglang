@@ -112,20 +112,22 @@ def _flash_attn_varlen_func_musa_fp32(
     sinks,
     out,
 ):
-    if any(
-        value is not None
-        for value in (
-            seqused_q,
-            seqused_k,
-            page_table,
-            qv,
-            q_descale,
-            k_descale,
-            v_descale,
-            attention_chunk,
-            softcap,
-            sinks,
+    if (
+        any(
+            value is not None
+            for value in (
+                seqused_q,
+                seqused_k,
+                page_table,
+                qv,
+                q_descale,
+                k_descale,
+                v_descale,
+                sinks,
+            )
         )
+        or attention_chunk not in (None, 0)
+        or softcap not in (None, 0.0)
     ):
         raise NotImplementedError(
             "MUSA float32 FlashAttention fallback does not support paged or "
