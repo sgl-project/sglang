@@ -2,8 +2,6 @@
 
 import unittest
 
-import requests
-
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
@@ -14,10 +12,11 @@ from sglang.test.kits.spec_server_kits import (
     SpecHiddenStatesKit,
     SpecLogprobKit,
     SpecPenaltyKit,
+    SpecSampledVerifyKit,
 )
 from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base, EagleLlama2Base
 
-register_xpu_ci(est_time=1800, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=2000, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
 
 class TestEagle3IntelXPU(
@@ -27,6 +26,7 @@ class TestEagle3IntelXPU(
     SpecLogprobKit,
     SpecPenaltyKit,
     SpecFeatureKit,
+    SpecSampledVerifyKit,
 ):
     """EAGLE3 spec v2 on the intel_xpu attention backend (kits listed in bases)."""
 
@@ -56,7 +56,7 @@ class TestEagleLlama2IntelXPU(
     extra_args = ("--max-total-tokens", "16384", "--disable-decode-cuda-graph")
 
 
-class TestEagle3RejectionSamplingIntelXPU(Eagle3Base, GSM8KMixin):
+class TestEagle3RejectionSamplingIntelXPU(Eagle3Base, GSM8KMixin, SpecSampledVerifyKit):
     """EAGLE3 with --speculative-use-rejection-sampling on intel_xpu."""
 
     attention_backend = "intel_xpu"
@@ -72,28 +72,6 @@ class TestEagle3RejectionSamplingIntelXPU(Eagle3Base, GSM8KMixin):
     gsm8k_num_threads = 8
     gsm8k_score_threshold = 0.70
     gsm8k_accept_length_thres = 2.3
-
-    def _sample(self, seed):
-        response = requests.post(
-            self.base_url + "/generate",
-            json={
-                "text": "Once upon a time",
-                "sampling_params": {
-                    "temperature": 1.0,
-                    "max_new_tokens": 32,
-                    "sampling_seed": seed,
-                },
-            },
-            timeout=300,
-        )
-        response.raise_for_status()
-        return response.json()["text"]
-
-    def test_sampled_request_is_not_argmax(self):
-        """A temperature > 0 request must sample; an argmax verify answers every seed alike."""
-        # At least 3 of 4, not 2: bf16 near-ties can split an argmax run in two.
-        texts = {self._sample(seed) for seed in range(4)}
-        self.assertGreaterEqual(len(texts), 3, texts)
 
 
 if __name__ == "__main__":
