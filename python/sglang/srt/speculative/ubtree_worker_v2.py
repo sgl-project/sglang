@@ -15,6 +15,7 @@ import torch
 from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
 from sglang.kernels.ops.speculative.dflash import _prepare_dflash_draft_block_unchecked
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -237,7 +238,10 @@ class UBTreeWorkerV2(DFlashWorkerV2):
         self._draft_segment_graph_runner.attach_capture_tail(
             self._capture_proposal_tail
         )
-        self.draft_model.attach_segment_graph_runner(self._draft_segment_graph_runner)
+        with draft_model_scope():
+            self.draft_model.attach_segment_graph_runner(
+                self._draft_segment_graph_runner
+            )
         logger.info(
             "UBTREE capturing full draft CUDA Graph with proposal and TP collectives"
         )
