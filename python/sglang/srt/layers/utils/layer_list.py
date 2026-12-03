@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, Optional, Protocol, Sequence, Tuple
 import torch
 
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.looped_layers import StackLoop, build_layer_list
+from sglang.srt.layers.utils.looped_layers import StackLoop, with_loop_windows
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -95,7 +95,7 @@ def make_layers(
         next_layers=[neighbour(idx) for idx in range(end_layer, num_hidden_layers)],
         final_read=final_read,
     ) as stack:
-        modules = build_layer_list(
+        modules = torch.nn.ModuleList(
             [PPMissingLayer(return_tuple=return_tuple) for _ in range(start_layer)]
             + get_offloader().wrap_modules(
                 (build(stack, idx) for idx in range(start_layer, end_layer)),
@@ -104,8 +104,12 @@ def make_layers(
             + [
                 PPMissingLayer(return_tuple=return_tuple)
                 for _ in range(end_layer, num_hidden_layers)
-            ],
-            loop=loop,
+            ]
+        )
+    if loop is not None:
+        modules = with_loop_windows(
+            modules,
+            loop,
             num_hidden_layers=num_hidden_layers,
             start_layer=start_layer,
             end_layer=end_layer,
