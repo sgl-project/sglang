@@ -53,6 +53,7 @@ from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -4899,12 +4900,16 @@ class DeepseekV4ForCausalLM(
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
+                vp_group = get_lm_head_vp_group()
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
                     quant_config=quant_config,
                     prefix=add_prefix("lm_head", prefix),
-                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                    use_attn_tp_group=(
+                        get_parallel().enable_dp_lm_head if vp_group is None else False
+                    ),
+                    tp_group=vp_group,
                 )
         else:
             self.lm_head = PPMissingLayer()
