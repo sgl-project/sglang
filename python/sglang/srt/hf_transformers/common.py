@@ -240,6 +240,13 @@ try:
     class _DeepseekV32ConfigAlias(_HFDeepseekV3Config):
         model_type = "deepseek_v32"
 
+    # Xing4_1Flash is a DeepSeek-V3.2 (DSA) checkpoint under a private
+    # architecture name. Defining the config outside ``transformers`` also
+    # makes AutoConfig prefer this native class over the checkpoint's
+    # ``auto_map`` remote code.
+    class Xing4_1FlashConfig(_HFDeepseekV3Config):
+        model_type = "xing4_1_flash"
+
     class _DeepseekV4ConfigAlias(_HFDeepseekV3Config):
         model_type = "deepseek_v4"
         hc_pre_from_prev_sublayer = False
@@ -260,6 +267,7 @@ try:
         engram_compressed_vocab_size = 0
 
     _CONFIG_REGISTRY["deepseek_v32"] = _DeepseekV32ConfigAlias
+    _CONFIG_REGISTRY["xing4_1_flash"] = Xing4_1FlashConfig
     _CONFIG_REGISTRY["deepseek_v4"] = _DeepseekV4ConfigAlias
     _CONFIG_REGISTRY.update(
         {cls.model_type: cls for cls in DEEPSEEK_V41_CONFIG_CLASSES}

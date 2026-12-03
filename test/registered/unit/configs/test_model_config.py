@@ -19,6 +19,7 @@ from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
+    is_deepseek_dsa,
     is_embedding_gemma,
     is_hybrid_swa_model,
     is_layer_types_hybrid_swa_model,
@@ -34,6 +35,7 @@ from sglang.srt.configs.unlimited_ocr_v2 import (
     UocrDocumentConfig,
 )
 from sglang.srt.hf_transformers import get_config
+from sglang.srt.hf_transformers.common import Xing4_1FlashConfig
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -214,6 +216,45 @@ class TestDraftModelConfig(CustomTestCase):
                     config.hf_config.quantization_config,
                     None if native else {"quant_method": "fp8"},
                 )
+
+
+class TestVendorArchNormalization(CustomTestCase):
+    """A vendor checkpoint that only renames a supported architecture must reuse
+    the existing implementation. ModelConfig normalizes the name once, instead
+    of every architecture-keyed list carrying the vendor name."""
+
+    def test_xing4_1_flash_reuses_deepseek_v32(self):
+        with TemporaryDirectory() as checkpoint:
+            Xing4_1FlashConfig(
+                architectures=["Xing4_1FlashForCausalLM"],
+                hidden_size=4096,
+                intermediate_size=18432,
+                moe_intermediate_size=2048,
+                num_attention_heads=128,
+                num_key_value_heads=128,
+                num_hidden_layers=4,
+                first_k_dense_replace=1,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                vocab_size=131072,
+                kv_lora_rank=512,
+                qk_nope_head_dim=128,
+                qk_rope_head_dim=64,
+                v_head_dim=128,
+                index_head_dim=128,
+                index_n_heads=64,
+                index_topk=2048,
+                num_nextn_predict_layers=1,
+                max_position_embeddings=4096,
+            ).save_pretrained(checkpoint)
+            config = ModelConfig(model_path=checkpoint)
+            draft = ModelConfig(model_path=checkpoint, is_draft_model=True)
+
+        self.assertEqual(config.hf_config.architectures, ["DeepseekV32ForCausalLM"])
+        self.assertTrue(is_deepseek_dsa(config.hf_config))
+        self.assertEqual(config.head_dim, 256)
+        # The bundled MTP head is served through the existing V3 draft path.
+        self.assertEqual(draft.hf_config.architectures, ["DeepseekV3ForCausalLMNextN"])
 
 
 class TestExternalModelConfig(CustomTestCase):
