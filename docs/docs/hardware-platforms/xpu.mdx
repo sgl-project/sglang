@@ -378,12 +378,18 @@ log-sum-exp instead of a finished output. Prefill uses the chunked prefix cache,
 which is what gathers the sharded prefix latent so each rank attends the whole
 sequence for its own Q heads; DCP turns it on for you.
 
-Sparse-attention (DSA) MLA models such as DeepSeek-V3.2 and GLM-5 are refused:
-their sparse decode returns no softmax LSE, so the merge has nothing to weight
-its partials with. Other MLA architectures such as MiniCPM3 are refused too, as
-their attention has no DCP path. A quantized KV cache is refused for DCP on this backend
-whatever the attention architecture, so `--kv-cache-dtype` has to resolve to
-fp16 or bf16.
+Sparse-attention (DSA) DeepSeek-V3.2 and GLM-5 (`GlmMoeDsaForCausalLM`) models
+work with a bf16 KV cache; other DSA architectures are refused, as are dense MLA
+architectures such as MiniCPM3 whose attention has no DCP path. A DSA model
+resolves to the `dsa` attention backend with `--dsa-prefill-backend` and
+`--dsa-decode-backend intel_xpu`, so leave `--attention-backend` unset. The
+index-K cache is replicated, so every rank selects the same top-k; each rank
+then attends the selected slots it owns, in prefill as well as decode, and the
+model merges the partials by their LSE. Speculative decoding is refused with DCP.
+
+A quantized KV cache is refused for DCP on this backend whatever the attention
+architecture, so `--kv-cache-dtype` has to resolve to fp16 or bf16 (bf16 for
+DSA).
 
 DCP needs XPU graph capture off, which is its default. `all_to_all_single`, used
 by the default `--dcp-comm-backend a2a`, fails capture with "Graph nodes cannot

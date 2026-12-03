@@ -402,6 +402,10 @@ class TestMlaDCPMatchesFullAttention(CustomTestCase):
         )
 
 
+# kv_lora_rank 512 and qk_rope_head_dim 64, the one MLA shape the XPU sparse kernel takes.
+DSA_MODEL_PATH = "yujiepan/glm-moe-dsa-tiny-random"
+
+
 class TestXPUDCPStartupChecks(CustomTestCase):
     @staticmethod
     def _build(model_path=DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST, **kwargs):
@@ -454,6 +458,67 @@ class TestXPUDCPStartupChecks(CustomTestCase):
             model_path=DEFAULT_MLA_MODEL_NAME_FOR_TEST,
             speculative_algorithm="EAGLE",
         )
+
+    def test_dsa_model_admitted_on_intel_xpu_dsa_backends(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        view = resolved_view(
+            self._build(model_path=DSA_MODEL_PATH, attention_backend=None)
+        )
+        self.assertEqual(view.attention_backend, "dsa")
+        self.assertEqual(
+            (view.dsa_prefill_backend, view.dsa_decode_backend),
+            ("intel_xpu", "intel_xpu"),
+        )
+
+    def test_dsa_quantized_kv_cache_rejected(self):
+        self._assert_rejected(
+            "bfloat16 KV",
+            model_path=DSA_MODEL_PATH,
+            attention_backend=None,
+            kv_cache_dtype="fp8_e4m3",
+        )
+
+    def test_dsa_other_split_backend_rejected(self):
+        self._assert_rejected(
+            "--dsa-decode-backend intel_xpu",
+            model_path=DSA_MODEL_PATH,
+            attention_backend=None,
+            dsa_decode_backend="triton",
+        )
+
+    def test_dsa_architecture_allowlist(self):
+        from sglang.srt.arg_groups.attention_hook import (
+            XPU_DCP_DSA_ARCHS,
+            _check_xpu_dcp_dsa,
+        )
+
+        view = SimpleNamespace(
+            dsa_prefill_backend="intel_xpu",
+            dsa_decode_backend="intel_xpu",
+            kv_cache_dtype="auto",
+        )
+
+        def check(arch):
+            hf_config = SimpleNamespace(architectures=[arch])
+            _check_xpu_dcp_dsa(view, SimpleNamespace(hf_config=hf_config))
+
+        for arch in XPU_DCP_DSA_ARCHS:
+            with self.subTest(admitted=arch):
+                check(arch)
+        # Own attention class, own decoder layer, hybrid layers, sharded index-K.
+        for arch in (
+            "Dots3NoteForCausalLM",
+            "Xing4_0ForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "LongcatFlashForCausalLM",
+            "GigaChat4ForCausalLM",
+            "MistralLarge3ForCausalLM",
+            "KimiK31ForConditionalGeneration",
+        ):
+            with self.subTest(rejected=arch):
+                with self.assertRaisesRegex(ValueError, arch):
+                    check(arch)
 
     def test_unshared_kv_heads_rejected(self):
         self._assert_rejected(

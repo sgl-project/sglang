@@ -60,6 +60,13 @@ XPU_MLA_DECODE_MAX_HEADS = 128
 # Dense architectures served by DeepseekV2AttentionMLA.
 XPU_DCP_MLA_ARCHS = ("DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM")
 
+# DSA architectures that run DeepseekV2ForCausalLM's decoder layers unmodified.
+XPU_DCP_DSA_ARCHS = (
+    "DeepseekV3ForCausalLM",
+    "DeepseekV32ForCausalLM",
+    "GlmMoeDsaForCausalLM",
+)
+
 
 def _check_xpu_dcp_mla(
     view: Any, model_config: Any, attn_tp_size: int, dcp_size: int
@@ -69,15 +76,6 @@ def _check_xpu_dcp_mla(
     The KV-head checks above do not apply: MLA has one latent KV head, which TP
     replicates on every rank, so a DCP group never spans distinct KV heads.
     """
-    from sglang.srt.configs.model_config import is_deepseek_dsa
-
-    if is_deepseek_dsa(model_config.hf_config):
-        raise ValueError(
-            "--dcp-size > 1 is not supported for sparse-attention (DSA) MLA "
-            "models on Intel XPU: the sparse decode path returns no softmax "
-            "LSE, so the cross-rank merge has nothing to weight its partials "
-            "with. Dense MLA models are supported."
-        )
     # Only DeepseekV2AttentionMLA gathers Q and the prefix latent across the DCP
     # group; other MLA attention classes would attend one rank's shard alone.
     arch = model_config.hf_config.architectures[0]
@@ -103,6 +101,36 @@ def _check_xpu_dcp_mla(
             f"{gathered_heads} all-gathered query heads, above the "
             f"{XPU_MLA_DECODE_MAX_HEADS} it is built for. Use a smaller "
             "--dcp-size or a larger --tp-size."
+        )
+
+
+def _check_xpu_dcp_dsa(view: Any, model_config: Any) -> None:
+    """DCP admission for a sparse-attention (DSA) MLA model on Intel XPU.
+
+    Prefill and decode both merge per-rank partials over owned top-k slots, so
+    neither the chunked prefix cache nor the dense decode head limit applies.
+    """
+    # Only DeepseekV2AttentionMLA gathers Q across the DCP group and merges the
+    # partials; DSA models with their own attention or decoder layers do not,
+    # and Kimi-K3.1 shards the index-K cache these partials need replicated.
+    arch = model_config.hf_config.architectures[0]
+    if arch not in XPU_DCP_DSA_ARCHS:
+        raise ValueError(
+            f"--dcp-size > 1 is not supported for {arch} on Intel XPU: its sparse "
+            "attention has no decode-context-parallel path."
+        )
+    dsa_backends = {view.dsa_prefill_backend, view.dsa_decode_backend}
+    if dsa_backends != {"intel_xpu"}:
+        raise ValueError(
+            "--dcp-size > 1 with a DSA model on Intel XPU needs "
+            "--dsa-prefill-backend and --dsa-decode-backend intel_xpu, got "
+            f"{view.dsa_prefill_backend} and {view.dsa_decode_backend}."
+        )
+    if view.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        raise ValueError(
+            "--dcp-size > 1 with a DSA model on Intel XPU needs a bfloat16 KV "
+            f"cache, got --kv-cache-dtype {view.kv_cache_dtype}: the sparse MLA "
+            "kernel reads bfloat16 only."
         )
 
 
@@ -142,11 +170,17 @@ def _check_xpu_dcp_mha(
 
 
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
     view = resolved_view(server_args)
     tp_size, dcp_size = view.tp_size, view.dcp_size
-    if set(attention_backends_of(view)) != {"intel_xpu"}:
+    # A DSA model resolves to the dsa backend, which runs intel_xpu kernels
+    # behind --dsa-prefill-backend / --dsa-decode-backend.
+    is_dsa = is_deepseek_dsa(model_config.hf_config)
+    backend = "dsa" if is_dsa else "intel_xpu"
+    if set(attention_backends_of(view)) != {backend}:
         raise ValueError(
-            "--dcp-size > 1 on Intel XPU needs --attention-backend intel_xpu."
+            f"--dcp-size > 1 on Intel XPU needs --attention-backend {backend}."
         )
     if tp_size % dcp_size != 0:
         raise ValueError(f"--dcp-size {dcp_size} must divide --tp-size {tp_size}.")
@@ -168,7 +202,9 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         )
 
     attn_tp_size = tp_size // view.attn_cp_size
-    if use_mla_backend(server_args):
+    if is_dsa:
+        _check_xpu_dcp_dsa(view, model_config)
+    elif use_mla_backend(server_args):
         _check_xpu_dcp_mla(view, model_config, attn_tp_size, dcp_size)
     else:
         _check_xpu_dcp_mha(view, model_config, tp_size, dcp_size, attn_tp_size)
