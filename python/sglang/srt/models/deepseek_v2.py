@@ -3031,6 +3031,12 @@ class DeepseekV2DecoderLayer(nn.Module):
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
+            # FFN prepare can leave the layer input backing the live residual.
+            residual = residual_batch.written_residual(forward_batch)
+            if residual is not None and torch._C._overlaps(
+                hidden_states_orig, residual
+            ):
+                hidden_states_orig = None
             _mlp_ctx = moe_output_buffer_ctx(hidden_states_orig)
         else:
             _mlp_ctx = nullcontext()
