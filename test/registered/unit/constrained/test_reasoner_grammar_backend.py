@@ -28,7 +28,11 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
+from sglang.srt.function_call.kimik3_format import (
+    RESPONSE_OPEN,
+    THINK_CLOSE,
+    TOOLS_OPEN,
+)
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_MODEL_END_SAMPLING,
@@ -255,6 +259,34 @@ class TestReasonerGrammarBackend(CustomTestCase):
             for token_id in ids:
                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
         self.assertEqual(set(think_end_ids) & set(excluded), set())
+
+    def test_kimi_k3_response_opener_is_registered_as_implicit_end(self):
+        """Kimi K3 exits thinking on <|open|>response<|sep|> as well as
+        <|open|>tools<|sep|>, so ReasonerGrammarObject must watch for both."""
+        backend = _DummyGrammarBackend()
+        backend._dispatch_result = _RecordingGrammar()
+        tokenizer = _DummyTokenizer(
+            {
+                THINK_CLOSE: [7, 8],
+                TOOLS_OPEN: [3, 4],
+                RESPONSE_OPEN: [5, 6],
+            }
+        )
+        reasoner = ReasonerGrammarBackend(
+            backend,
+            SimpleNamespace(detector=KimiK3ReasoningDetector()),
+            tokenizer,
+        )
+        obj = reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps({"type": "test"})), reasoning=True
+        )
+        for token in (10, 5, 6, 20):
+            obj.accept_token(token)
+        self.assertTrue(obj._is_generation())
+        self.assertEqual(obj.grammar.tokens, [5, 6, 20])
+        obj.rollback(2)
+        self.assertTrue(obj._is_thinking())
+        self.assertEqual(obj.grammar.tokens, [])
 
     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
         backend = _DummyGrammarBackend(support_token_filter=True)
@@ -1120,6 +1152,108 @@ class TestImplicitToolReasoningBoundary(CustomTestCase):
     def test_unencodable_tool_start_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "tool_start_token"):
             self._make_object(())
+
+
+class TestRespelledImplicitEnd(CustomTestCase):
+    """The reasoning parser reads text, so it ends the thinking at an implicit
+    end however the model tokenizes it; the grammar must take over there too."""
+
+    _OPEN, _TOOLS, _RESPONSE, _SEP, _CLOSE, _THINK = 3, 4, 5, 6, 7, 8
+    _RES, _PONSE, _OTHER = 11, 12, 20
+    _PIECES = {
+        3: "<|open|>",
+        4: "tools",
+        5: "response",
+        6: "<|sep|>",
+        7: "<|close|>",
+        8: "think",
+        11: "res",
+        12: "ponse",
+        20: "x",
+    }
+
+    class _Tokenizer(_DummyTokenizer):
+        def __init__(self, token_map, pieces):
+            super().__init__(token_map)
+            self._pieces = pieces
+
+        def decode(self, token_ids, **_):
+            return "".join(self._pieces[token] for token in token_ids)
+
+    def _make_object(self, reasoning=True):
+        backend = _DummyGrammarBackend()
+        backend._dispatch_result = _RecordingGrammar()
+        tokenizer = self._Tokenizer(
+            {
+                THINK_CLOSE: [self._CLOSE, self._THINK, self._SEP],
+                TOOLS_OPEN: [self._OPEN, self._TOOLS, self._SEP],
+                RESPONSE_OPEN: [self._OPEN, self._RESPONSE, self._SEP],
+            },
+            self._PIECES,
+        )
+        reasoner = ReasonerGrammarBackend(
+            backend, SimpleNamespace(detector=KimiK3ReasoningDetector()), tokenizer
+        )
+        return reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps({"type": "test"})), reasoning
+        )
+
+    def test_split_channel_name_ends_thinking(self):
+        respelled = [self._OPEN, self._RES, self._PONSE, self._SEP]
+        obj = self._make_object()
+        for token in [self._OTHER, *respelled]:
+            obj.accept_token(token)
+        self.assertTrue(obj._is_generation())
+        self.assertEqual(obj.grammar.tokens, respelled)
+        obj.accept_token(self._OTHER)
+        self.assertEqual(obj.grammar.tokens, [*respelled, self._OTHER])
+
+    def test_other_text_between_the_same_tokens_stays_thinking(self):
+        for middle in ([self._RES], [self._RES, self._OTHER], [self._PONSE]):
+            with self.subTest(middle=middle):
+                obj = self._make_object()
+                for token in [self._OPEN, *middle, self._SEP]:
+                    obj.accept_token(token)
+                self.assertTrue(obj._is_thinking())
+                self.assertEqual(obj.grammar.tokens, [])
+
+    def test_respelling_rejected_by_inner_grammar_stays_thinking(self):
+        obj = self._make_object()
+        obj.grammar.rejected_token = self._RES
+        for token in (self._OPEN, self._RES, self._PONSE, self._SEP):
+            obj.accept_token(token)
+        self.assertTrue(obj._is_thinking())
+        self.assertEqual(obj.grammar.tokens, [])
+
+    def test_rollback_matches_fresh_replay(self):
+        """Every sequence over the marker tokens, rolled back by any amount,
+        leaves the state a fresh replay of the kept tokens reaches."""
+        alphabet = (self._OPEN, self._RESPONSE, self._RES, self._PONSE, self._SEP)
+        fields = (
+            "tokens_in_think",
+            "tokens_after_end",
+            "_matched_think_end_tokens",
+            "_implicit_end_state",
+            "_tool_start_prefix_len",
+        )
+
+        def snapshot(obj):
+            return obj.grammar.tokens, [getattr(obj, field) for field in fields]
+
+        for tokens in itertools.product(alphabet, repeat=5):
+            obj = self._make_object()
+            for token in tokens:
+                obj.accept_token(token)
+            for k in range(1, len(tokens) + 1):
+                rolled = obj.copy()
+                rolled.rollback(k)
+                fresh = self._make_object()
+                for token in tokens[:-k]:
+                    fresh.accept_token(token)
+                self.assertEqual(snapshot(rolled), snapshot(fresh), (tokens, k))
+                for token in tokens[-k:]:
+                    rolled.accept_token(token)
+                self.assertEqual(snapshot(rolled), snapshot(obj), (tokens, k))
 
 
 class TestImplicitToolStartOnRealBackends(CustomTestCase):
