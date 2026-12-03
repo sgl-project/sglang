@@ -72,18 +72,24 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
+  silu_and_mul_clamp = 3,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
-// takes precedence; the name is still validated, so it cannot pass silently.
-inline CPUActMethod act_method_from_string(const std::optional<std::string>& activation, bool has_swiglu_params) {
+// takes precedence; limit alone selects clamped silu_and_mul.
+inline CPUActMethod
+act_method_from_string(const std::optional<std::string>& activation, bool has_alpha, bool has_limit) {
   const bool unnamed_or_silu = !activation.has_value() || activation.value() == "silu";
-  if (has_swiglu_params) {
+  if (has_alpha && has_limit) {
     TORCH_CHECK(
         unnamed_or_silu || activation.value() == "swiglu",
         "Unsupported activation with clamped swiglu parameters: ",
         activation.value());
     return CPUActMethod::swiglu;
+  }
+  if (!has_alpha && has_limit) {
+    TORCH_CHECK(unnamed_or_silu, "Unsupported activation with clamp limit: ", activation.value());
+    return CPUActMethod::silu_and_mul_clamp;
   }
   if (unnamed_or_silu) {
     return CPUActMethod::silu_and_mul;

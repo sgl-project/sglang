@@ -3537,7 +3537,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 None,  # w1 bias
                 None,  # w3 bias
                 None,  # alpha
-                None,  # limit
+                moe_runner_config.swiglu_limit,  # limit
                 True,  # is_vnni
                 moe_runner_config.activation,  # activation
             )

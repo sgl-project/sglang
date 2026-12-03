@@ -611,6 +611,114 @@ class TestFusedExperts:
         ]
         torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
 
+    @pytest.mark.parametrize(
+        "quant", [CPUQuantMethod.FP8_W8A16, CPUQuantMethod.UNQUANT]
+    )
+    @pytest.mark.parametrize("M", [2, 35])
+    def test_moe_swiglu_limit(self, quant, M):
+        N, K, E, topk = 64, 128, 4, 2
+        swiglu_limit = 10.0
+        # Scale a so ic0 = a @ w1^T spans beyond [-10, 10] while w2 keeps output O(1).
+        a = torch.randn(M, K, dtype=dtype) * 1.5
+        topk_weight, topk_ids = make_routing(M, E, topk, dtype=dtype)
+
+        if quant == CPUQuantMethod.FP8_W8A16:
+            w1, w1s, w1_ref = make_fp8_weights(E, 2 * N, K)
+            w2, w2s, w2_ref = make_fp8_weights(E, K, N)
+            # Keep w2 small so final output magnitude stays within bfloat16 precision.
+            w2s = w2s * 0.05
+            w2_ref = w2_ref * 0.05
+            w1 = kernel.convert_weight_packed(w1)
+            w2 = kernel.convert_weight_packed(w2)
+            block_size = [BLOCK_N, BLOCK_K]
+        else:
+            w1_ref = torch.randn((E, 2 * N, K), dtype=dtype)
+            w2_ref = make_bf16_weights(E, K, N) * 0.2
+            w1 = kernel.convert_weight_packed(w1_ref)
+            w2 = kernel.convert_weight_packed(w2_ref)
+            w1s = w2s = block_size = None
+
+        a_rep = a.view(M, 1, K).repeat(1, topk, 1).reshape(-1, K).float()
+        ref_out = torch.zeros(M * topk, K, dtype=torch.float32)
+        flat_ids = topk_ids.view(-1)
+        for i in range(E):
+            mask = flat_ids == i
+            if mask.sum():
+                ic0 = a_rep[mask] @ w1_ref[i].float().t()
+                gate, up = ic0[..., :N], ic0[..., N:]
+                ic1 = (
+                    (
+                        torch.nn.functional.silu(gate.clamp(max=swiglu_limit))
+                        * up.clamp(min=-swiglu_limit, max=swiglu_limit)
+                    )
+                    .to(dtype)
+                    .float()
+                )
+                ref_out[mask] = ic1 @ w2_ref[i].float().t()
+        ref_out = (
+            (ref_out.view(M, topk, K) * topk_weight.view(M, topk, 1).float())
+            .sum(dim=1)
+            .to(dtype)
+        )
+
+        out = run_fused_experts(
+            a,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            quant=quant,
+            w1_scale=w1s,
+            w2_scale=w2s,
+            block_size=block_size,
+            limit=swiglu_limit,
+            is_vnni=True,
+            activation="silu",
+            inplace=False,
+        )
+
+        atol = rtol = 0.02 if quant == CPUQuantMethod.UNQUANT else precision[dtype]
+        torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
+
+    def test_fp8_moe_forwards_swiglu_limit_to_cpu_kernel(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+        from sglang.srt.layers.quantization import fp8 as fp8_mod
+
+        quant_config = fp8_mod.Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=[BLOCK_N, BLOCK_K],
+            activation_scheme="dynamic",
+        )
+        method = fp8_mod.Fp8MoEMethod(quant_config)
+        method.moe_runner_config = MoeRunnerConfig(activation="silu", swiglu_limit=10.0)
+
+        monkeypatch.setattr(fp8_mod, "use_intel_amx_backend", lambda layer: True)
+        spy = MagicMock(return_value=torch.zeros(2, 16, dtype=torch.bfloat16))
+        monkeypatch.setattr(torch.ops.sgl_kernel, "fused_experts_cpu", spy)
+
+        layer = SimpleNamespace(
+            w13_weight=torch.empty(0),
+            w2_weight=torch.empty(0),
+            w13_weight_scale_inv=torch.empty(0),
+            w2_weight_scale_inv=torch.empty(0),
+        )
+        dispatch_output = SimpleNamespace(
+            hidden_states=torch.zeros(2, 16, dtype=torch.bfloat16),
+            topk_output=(
+                torch.ones(2, 2, dtype=torch.float32),
+                torch.zeros(2, 2, dtype=torch.int32),
+                None,
+            ),
+        )
+        method.apply(layer, dispatch_output)
+
+        spy.assert_called_once()
+        assert spy.call_args.args[14] is None
+        assert spy.call_args.args[15] == 10.0
+
 
 if __name__ == "__main__":
     import sys
