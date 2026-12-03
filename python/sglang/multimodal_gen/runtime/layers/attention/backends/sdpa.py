@@ -45,6 +45,12 @@ _PYTORCH_DEFAULT_CUDA_SDP_BACKENDS = [
     SDPBackend.EFFICIENT_ATTENTION,
     SDPBackend.MATH,
 ]
+_FLASH_FIRST_CUDA_SDP_BACKENDS = [
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.CUDNN_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.MATH,
+]
 
 _MPS_VARLEN_QUERY_CHUNK_SIZE = 128
 
@@ -156,6 +162,11 @@ class SDPAImpl(AttentionImpl):
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
         self.allow_cudnn_sdp = bool(extra_impl_args.get("allow_cudnn_sdp", False))
+        self._cuda_sdp_backends = (
+            _FLASH_FIRST_CUDA_SDP_BACKENDS
+            if extra_impl_args.get("prefer_flash_sdp", False)
+            else _PYTORCH_DEFAULT_CUDA_SDP_BACKENDS
+        )
         # Heads of the unsharded layer; set when TP or Ulysses shards them.
         self.global_num_heads = extra_impl_args.get("global_num_heads")
         # The per-impl half of _unsplit_query_len's eligibility, resolved once.
@@ -233,7 +244,7 @@ class SDPAImpl(AttentionImpl):
 
     def _sdpa_context(self, query: torch.Tensor):
         if self.allow_cudnn_sdp and query.device.type == "cuda":
-            return sdpa_kernel(_PYTORCH_DEFAULT_CUDA_SDP_BACKENDS, set_priority=True)
+            return sdpa_kernel(self._cuda_sdp_backends, set_priority=True)
         return nullcontext()
 
     def forward(

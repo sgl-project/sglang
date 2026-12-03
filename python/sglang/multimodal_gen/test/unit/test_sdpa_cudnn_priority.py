@@ -52,13 +52,14 @@ def _kernel_under(context, q, k, v) -> str:
     pytest.fail(f"SDPA backend operator not observed: {sorted(operators)}")
 
 
-def _impl(allow_cudnn_sdp: bool) -> SDPAImpl:
+def _impl(allow_cudnn_sdp: bool, *, prefer_flash_sdp: bool = False) -> SDPAImpl:
     return SDPAImpl(
         num_heads=NUM_HEADS,
         head_size=HEAD_DIM,
         causal=False,
         softmax_scale=HEAD_DIM**-0.5,
         allow_cudnn_sdp=allow_cudnn_sdp,
+        prefer_flash_sdp=prefer_flash_sdp,
     )
 
 
@@ -85,6 +86,16 @@ def test_allow_cudnn_sdp_beats_the_backend_torch_would_pick():
 def test_opting_out_leaves_backend_selection_alone():
     q, _, _ = _qkv()
     assert isinstance(_impl(False)._sdpa_context(q), type(nullcontext()))
+
+
+def test_flash_preference_overrides_the_cudnn_first_context():
+    q, k, v = _qkv()
+    with torch_default_sdpa_backends():
+        params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)
+        if not torch.backends.cuda.can_use_flash_attention(params):
+            pytest.skip("no flash attention kernel for this shape on this GPU")
+        context = _impl(True, prefer_flash_sdp=True)._sdpa_context(q)
+        assert _kernel_under(context, q, k, v) == "flash"
 
 
 def test_cpu_tensors_do_not_get_a_cuda_context():

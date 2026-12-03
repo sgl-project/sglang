@@ -764,6 +764,66 @@ def test_prepare_denoise_layout_matches_per_step_construction():
     assert torch.equal(full_attention_positions, expected_positions)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pi0.5 compacts CUDA K/V")
+def test_compacted_prefix_visibility_separates_action_graph_signatures():
+    model = Pi05PolicyModel.__new__(Pi05PolicyModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(parallel_layout_version="single")
+    signatures = []
+    model.graph_runner = SimpleNamespace(
+        capture_or_run=lambda signature, *_args: signatures.append(signature)
+    )
+    model.core_model = Pi05CoreModel.__new__(Pi05CoreModel)
+    nn.Module.__init__(model.core_model)
+
+    camera_order = ("first", "second", "third")
+    camera_tokens = (128, 128, 128)
+    observation = SimpleNamespace(
+        metadata={"camera_order": camera_order},
+        image_masks={
+            "first": torch.tensor([True, True]),
+            "second": torch.tensor([True, True]),
+            "third": torch.tensor([False, False]),
+        },
+        token_masks=torch.tensor([[True, True, False], [True, True, False]]),
+    )
+    prefix_len = sum(camera_tokens) + 2
+    keys = torch.zeros(2, 1, prefix_len, 8, device="cuda")
+    x_t = torch.zeros(2, 4, 7, device="cuda")
+    timestep = torch.ones(2, device="cuda")
+
+    for masked in (None, "prompt", "first", None):
+        observation.token_masks[1, 1] = masked != "prompt"
+        observation.image_masks["first"][1] = masked != "first"
+        prefix_mask = torch.cat(
+            [
+                observation.image_masks[name][:, None].expand(-1, count)
+                for name, count in zip(camera_order, camera_tokens, strict=True)
+            ]
+            + [observation.token_masks[:, :2]],
+            dim=1,
+        ).cuda()
+        prefix = PrefixContext(
+            past_key_values=VLADensePrefixCache(((keys, keys, None),)),
+            prefix_pad_masks=prefix_mask,
+            prefix_len=prefix_len,
+            layout={"camera_token_counts": camera_tokens, "full_attention": False},
+        )
+        compacted = model._compact_action_prefix(observation, prefix)
+        assert compacted.prefix_len == 258
+        assert compacted.layout["full_attention"] == (masked is None)
+        assert prefix.layout["full_attention"] is False
+        attention_mask, _ = model.core_model.prepare_denoise_layout(
+            compacted.prefix_pad_masks, x_t, compacted.layout["full_attention"]
+        )
+        assert (attention_mask is None) == (masked is None)
+        model.denoise_step(compacted, x_t, timestep)
+
+    assert signatures[0] == signatures[3]
+    assert signatures[1] == signatures[2]
+    assert signatures[0] != signatures[1]
+
+
 def test_sample_actions_only_hoists_denoise_layout_for_eager():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     nn.Module.__init__(model)

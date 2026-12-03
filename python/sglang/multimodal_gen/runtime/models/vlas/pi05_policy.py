@@ -1199,8 +1199,8 @@ class Pi05PolicyModel(nn.Module):
         ):
             return context
 
-        third_camera = observation.metadata["camera_order"][2]
-        third_camera_mask = observation.image_masks[third_camera]
+        camera_order = observation.metadata["camera_order"]
+        third_camera_mask = observation.image_masks[camera_order[2]]
         if not third_camera_mask.is_cpu or third_camera_mask.any().item():
             return context
 
@@ -1221,9 +1221,30 @@ class Pi05PolicyModel(nn.Module):
                 dim=dim,
             )
 
+        removed = end - start
+        remaining_camera_tokens = (
+            *camera_tokens[:2],
+            camera_tokens[2] - removed,
+            *camera_tokens[3:],
+        )
+        # Determine visibility from the host observation before Action graph capture.
+        # Prompt buckets can extend the prefix beyond the original token mask.
+        prompt_len = length - sum(camera_tokens)
+        token_masks = observation.token_masks
+        remaining_camera_masks = (
+            observation.image_masks[camera]
+            for camera, count in zip(camera_order, remaining_camera_tokens, strict=True)
+            if count
+        )
+        full_attention = (
+            token_masks.is_cpu
+            and prompt_len <= token_masks.shape[1]
+            and bool(token_masks[:, :prompt_len].all())
+            and all(mask.is_cpu and bool(mask.all()) for mask in remaining_camera_masks)
+        )
+
         # Only false entries are removed, so action positions still start
         # after the same number of visible prefix tokens.
-        removed = end - start
         return replace(
             context,
             past_key_values=VLADensePrefixCache(
@@ -1234,11 +1255,8 @@ class Pi05PolicyModel(nn.Module):
             prefix_len=length - removed,
             layout={
                 **context.layout,
-                "camera_token_counts": (
-                    *camera_tokens[:2],
-                    camera_tokens[2] - removed,
-                    *camera_tokens[3:],
-                ),
+                "camera_token_counts": remaining_camera_tokens,
+                "full_attention": full_attention,
             },
         )
 

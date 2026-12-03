@@ -307,6 +307,7 @@ class PiGemmaAttention(nn.Module):
             self.k_proj = None
             self.v_proj = None
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
+        is_action_expert = getattr(config, "use_adarms", False)
         self.attn = LocalAttention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -321,9 +322,8 @@ class PiGemmaAttention(nn.Module):
             },
             compute_dtype=config_compute_dtype(config),
             allow_cudnn_sdp=True,
-            use_native_masked_gqa=(
-                getattr(config, "use_adarms", False) and current_platform.is_cuda()
-            ),
+            prefer_flash_sdp=is_action_expert,
+            use_native_masked_gqa=is_action_expert and current_platform.is_cuda(),
         )
         self.sp_attn = (
             USPAttention(
