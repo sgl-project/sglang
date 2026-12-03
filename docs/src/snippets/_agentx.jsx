@@ -288,7 +288,10 @@ export const AgentX = ({ data: input }) => {
     }
     if (b.kind === "dynamo-sidecar") {
       const n = b.workers || 1;
-      const parts = [`Run one per ${b.role} worker${n > 1 ? ` (${n})` : ""}, on the worker's first node, next to it: it waits for the worker's gRPC port, then registers the worker with Dynamo through etcd and serves its requests.`];
+      const nodes = b.nodes_per_worker || 1;
+      const parts = [nodes > 1
+        ? `Run one on every node of each ${b.role} worker${n > 1 ? ` (${n} workers × ${nodes} nodes)` : ` (${nodes} nodes)`}, next to that node's process: each waits for its node's gRPC port, then registers that node's ranks with Dynamo through etcd and serves their requests.`
+        : `Run one per ${b.role} worker${n > 1 ? ` (${n})` : ""}, on the worker's first node, next to it: it waits for the worker's gRPC port, then registers the worker with Dynamo through etcd and serves its requests.`];
       if (b.local_ranks) parts.push(`Set LOCAL_WORKER_RANK to its worker's (${b.local_ranks.map((r, i) => `worker ${i}: ${r}`).join(" · ")}).`);
       return parts.join(" ");
     }

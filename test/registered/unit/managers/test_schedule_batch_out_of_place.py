@@ -13,8 +13,8 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import schedule_batch  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
@@ -326,7 +326,6 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
             sampling_info=MagicMock(),
             return_logprob=False,
             forward_mode=ForwardMode.EXTEND,
-            enable_overlap=False,
             is_prefill_only=True,
             out_cache_loc=torch.arange(6, dtype=torch.int64),
             prefix_lens=[0, 0],

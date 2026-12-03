@@ -91,6 +91,12 @@ class CustomSpecAlgo:
     def is_dflash_family(self) -> bool:
         return False
 
+    def is_dfly(self) -> bool:
+        return False
+
+    def uses_block_verify(self) -> bool:
+        return False
+
     def is_standalone(self) -> bool:
         return False
 
@@ -107,9 +113,7 @@ class CustomSpecAlgo:
     def supports_ragged_verify(self) -> bool:
         return False
 
-    def supports_grammar_overlap(self) -> bool:
-        # Whether the worker advances the grammar FSM inside verify() (via the
-        # scheduler's grammar barrier), letting spec + grammar decode overlap.
+    def supports_sampling_barrier(self) -> bool:
         return False
 
     def has_draft_kv(self) -> bool:

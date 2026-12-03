@@ -29,7 +29,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
     from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
         PoolBeliefPolicy,
