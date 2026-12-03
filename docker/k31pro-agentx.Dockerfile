@@ -15,7 +15,7 @@ ARG K31PRO_RUN=consolidated
 ARG SGLANG_REPO=https://github.com/sgl-project/sglang.git
 ARG SGLANG_BRANCH=k31pro-agentx/consolidated
 # The code commit: this branch's code commit (the parent of the commit that last set these pins).
-ARG SGLANG_COMMIT=94cf5c9ed0c62b4dc17d5a1b838eae0aced8748b
+ARG SGLANG_COMMIT=254df0282bf375c5186cc905eef1f51d48485b90
 ARG MEGA_REPO=https://github.com/sgl-project/sgl-nvidia-mega.git
 ARG MEGA_BRANCH=k31pro-agentx/consolidated
 ARG MEGA_COMMIT=2439cee03076ed8a78390ed0c879c12c5d2f15d1
@@ -68,7 +68,7 @@ RUN set -eux; \
 
 ENV K31PRO_AGENTX_RUN=consolidated
 LABEL ai.k31pro-agentx.run="consolidated" \
-      ai.k31pro-agentx.sglang.commit="94cf5c9ed0c62b4dc17d5a1b838eae0aced8748b" \
+      ai.k31pro-agentx.sglang.commit="254df0282bf375c5186cc905eef1f51d48485b90" \
       ai.k31pro-agentx.mega.commit="2439cee03076ed8a78390ed0c879c12c5d2f15d1" \
       ai.k31pro-agentx.dynamo.latebind="da2eed82ace2033b19775d092de6ba3831011b72"
 WORKDIR /sgl-workspace/sglang

@@ -56,6 +56,13 @@ docker buildx build --platform linux/arm64 -f docker/k31pro-agentx.Dockerfile -t
   `DYN_SGLANG_LATE_BIND_DECODE=1` and `SGLANG_PD_LATE_BIND=1` on prefill enable late binding.
 - Min latency: `--enable-nvidia-megakernel` at DCP1 binds the DCP1 DFlash runtime;
   `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1`.
+- Prefill admission (disaggregated prefill workers, all off by default): with
+  `--schedule-policy shortest-prefill-first`, `--shortest-prefill-small-bypass-tokens`,
+  `--shortest-prefill-age-cap-s` (and `--shortest-prefill-hard-age-cap-s`, default twice the age cap) bound
+  how long a long uncached prompt can be passed over while keeping short requests first, and
+  `--prefill-chunk-share-min-tokens` sets the floor a prompt being prefilled in chunks keeps of each pass
+  while small requests share it. With other policies, `--prefill-chunk-share-min-tokens` alone lets
+  requests that fit share each pass with a prompt being prefilled in chunks.
 
 Third-party notices: `docker/THIRD_PARTY_NOTICES.md` in this branch and `NOTICE` in sgl-nvidia-mega;
 each adapted file names its origin (vLLM, DeepGEMM, FlashInfer, ai-dynamo) in its header.
