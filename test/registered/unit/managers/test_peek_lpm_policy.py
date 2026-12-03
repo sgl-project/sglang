@@ -446,5 +446,117 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
             )
 
 
+@unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
+class TestPeekLpmRandomizedAgainstLpm(CustomTestCase):
+    """Random scheduler lifecycles on one cache: after every pass peek-lpm's
+    order and num_matched_prefix_tokens must equal lpm's on the same queue.
+
+    Events: arrivals (some LoRA / cache_salt), admission (tokens cached),
+    aborts, decoding and retraction (sometimes with no pass between, as when
+    the queue empties), namespaced cache entries, eviction and cache flush.
+    A tiny vocabulary makes prefixes collide, so nodes split constantly.
+    """
+
+    def test_random_lifecycles_match_lpm(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        for seed in range(6):
+            rng = random.Random(seed)
+            # Even seeds: no namespaced request ever waits, so every pass must
+            # be the walk's. Odd seeds mix them in (those passes are lpm's).
+            ns_rate = 0.05 if seed % 2 else 0.0
+            kit = UnifiedRadixCacheFixtures()
+            kit.cfg = CacheConfig(page_size=1, kv_size=1 << 15, max_context_len=1024)
+            cache, alloc, pool = build_fixture(kit.cfg, tree_core_backend="python")
+            peek_sp = _policy("peek-lpm", cache)
+            lpm_sp = _policy("lpm", cache)
+            self.assertIsNotNone(peek_sp.pending_tree)
+
+            def tokens(n):
+                return [rng.randrange(1, 6) for _ in range(n)]
+
+            prefixes = [tokens(rng.randrange(8, 48)) for _ in range(6)]
+            queue, running, passes, walked, nid = [], [], 0, 0, 0
+            for step in range(250):
+                op = rng.random()
+                if op < 0.30:  # arrivals
+                    for _ in range(rng.randrange(1, 5)):
+                        nid += 1
+                        r = _make_req(
+                            f"s{seed}r{nid}",
+                            rng.choice(prefixes)[: rng.randrange(1, 48)]
+                            + tokens(rng.randrange(1, 12)),
+                        )
+                        if rng.random() < ns_rate:
+                            r.cache_salt = "tenant"
+                        elif rng.random() < ns_rate:
+                            r.extra_key = "lora-a"
+                        queue.append(r)
+                elif op < 0.45 and queue:  # admit the front: its tokens get cached
+                    for r in queue[: rng.randrange(1, 4)]:
+                        queue.remove(r)
+                        kit._insert(
+                            cache,
+                            alloc,
+                            pool,
+                            list(r.origin_input_ids) + list(r.output_ids),
+                            extra_key=r.extra_key,
+                            cache_salt=r.cache_salt,
+                        )
+                        running.append(r)
+                elif op < 0.52 and queue:  # abort
+                    queue.remove(rng.choice(queue))
+                elif op < 0.62 and running:  # decode, then maybe retract
+                    r = rng.choice(running)
+                    r.output_ids = array("q", list(r.output_ids) + tokens(3))
+                    if rng.random() < 0.5:
+                        # Retraction caches what was computed (prompt + output).
+                        kit._insert(
+                            cache,
+                            alloc,
+                            pool,
+                            list(r.origin_input_ids) + list(r.output_ids),
+                            extra_key=r.extra_key,
+                            cache_salt=r.cache_salt,
+                        )
+                        running.remove(r)
+                        queue.append(r)
+                        if rng.random() < 0.5:
+                            continue  # no pass saw it leave and return
+                elif op < 0.70:  # a namespaced entry lands in the cache
+                    kit._insert(
+                        cache,
+                        alloc,
+                        pool,
+                        rng.choice(prefixes) + tokens(4),
+                        cache_salt=rng.choice(["tenant", None]),
+                        extra_key=rng.choice(["lora-a", None]),
+                    )
+                elif op < 0.80:
+                    cache.evict(EvictParams(num_tokens=rng.randrange(1, 64)))
+                elif op < 0.82:
+                    cache.reset()
+                    running.clear()
+                if not queue:
+                    continue
+                peek_q = peek_sp.calc_priority(list(queue))
+                peek = [(r.rid, r.num_matched_prefix_tokens) for r in peek_q]
+                passes += 1
+                walked += peek_sp.pending_tree.walkable()
+                lpm_q = lpm_sp.calc_priority(list(queue))
+                lpm = [(r.rid, r.num_matched_prefix_tokens) for r in lpm_q]
+                self.assertEqual(peek, lpm, f"seed {seed} step {step}")
+                queue = peek_q
+            if not ns_rate:
+                self.assertEqual(walked, passes, f"seed {seed}")
+            del peek_sp, lpm_sp, cache, alloc, pool
+            torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
     unittest.main()
