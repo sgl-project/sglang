@@ -172,12 +172,12 @@ class NgramEmbeddingManager:
         *,
         verify_ids_2d: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         if self.engram_hasher is None:
             return
         self.engram_hasher.commit_after_verify(
-            verify_ids_2d, req_pool_indices, commit_lens
+            verify_ids_2d, req_pool_indices, accept_lens
         )
 
     def prepare_for_forward(
