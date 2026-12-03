@@ -22,7 +22,7 @@ import threading
 import time
 from array import array
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import msgspec
 import orjson
@@ -65,9 +65,10 @@ from sglang.srt.rust_server.config import (
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
+    RustMmAnySpec,
+    RustMmDeepseekV41Spec,
     RustMmModelDirSpec,
     RustMmProcessor,
-    RustMmSpec,
     RustMmVideoSpec,
     settle_shm_buffers,
 )
@@ -227,7 +228,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[Union[RustMmSpec, RustMmModelDirSpec]] = None,
+        mm_spec: Optional[RustMmAnySpec] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -325,9 +326,7 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(
-        cls, scheduler: Scheduler
-    ) -> Optional[Union[RustMmSpec, RustMmModelDirSpec]]:
+    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmAnySpec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, or
         ``None`` to serve it with the Python processor (no pipeline, or
         ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``), and refuse a model it cannot
@@ -1426,17 +1425,29 @@ class RustServer:
             return b""
 
     @classmethod
-    def _build_mm_spec(cls, spec: Union[RustMmSpec, RustMmModelDirSpec]) -> MmSpec:
+    def _build_mm_spec(cls, spec: RustMmAnySpec) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
+        if isinstance(spec, RustMmDeepseekV41Spec):
+            return ext.MmSpec.deepseek_v41(
+                feature_shm=spec.feature_shm,
+                image_token_id=spec.image_token_id,
+                vision_patch_size=spec.vision_patch_size,
+                vision_downsample_ratio=spec.vision_downsample_ratio,
+                vision_min_pixels=spec.vision_min_pixels,
+                vision_max_n_token=spec.vision_max_n_token,
+                vision_max_wh_ratio=spec.vision_max_wh_ratio,
+            )
         family = {
             "qwen_vl": ext.MmFamily.QwenVl,
             "glm5_next": ext.MmFamily.Glm5Next,
             "nemotron_vl": ext.MmFamily.NemotronVl,
+            "inkling": ext.MmFamily.Inkling,
+            "muse_spark": ext.MmFamily.MuseSpark,
         }[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample

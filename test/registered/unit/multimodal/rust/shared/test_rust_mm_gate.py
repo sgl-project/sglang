@@ -2,17 +2,17 @@
 
 ``RUST_MM_FAMILIES`` decides which models the Rust pipeline serves;
 for everything else ``rust_mm_family_for`` must return ``None``, which
-``RustServer.launch`` turns into a hard launch error. Pins that non-Qwen
-multimodal models — Inkling being the in-tree case — keep their Python
-processor and never match a Rust family, so growing the registry cannot
-silently reroute them.
+``RustServer.launch`` turns into a hard launch error.
 """
 
 import unittest
 from types import SimpleNamespace
 
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 from transformers import (
     Glm5NextImageProcessor,
+    PreTrainedTokenizerFast,
     Qwen2VLImageProcessor,
     Qwen3VLVideoProcessor,
 )
@@ -28,6 +28,7 @@ from sglang.srt.managers.multimodal_processor import (  # noqa: E402
 )
 from sglang.srt.runtime_context import publish
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
+    RustMmDeepseekV41Spec,
     RustMmModelDirSpec,
     RustMmNemotronSpec,
     RustMmProcessor,
@@ -51,6 +52,13 @@ class TestRustMmGate(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         import_processors("sglang.srt.multimodal.processors")
+
+    def test_inkling_resolves_its_family(self):
+        from sglang.srt.multimodal.processors.inkling import InklingMultimodalProcessor
+
+        cls = processor_cls_for("InklingForConditionalGeneration", "inkling_mm_model")
+        self.assertIs(cls, InklingMultimodalProcessor)
+        self.assertEqual(rust_mm_family_for(cls, "inkling_mm_model").name, "inkling")
 
     def test_family_requires_both_processor_and_model_type(self):
         qwen = processor_cls_for("Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl")
@@ -246,6 +254,172 @@ class TestRustMmGate(CustomTestCase):
                     ),
                 ),
             )
+
+    def deepseek_v41_host(self):
+        publish(ServerArgs(model_path="dummy", model_impl="sglang"), role="tokenizer")
+        host = RustMmProcessor.__new__(RustMmProcessor)
+        host.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV4ForCausalLM"],
+                model_type="deepseek_v41",
+                image_token_id=129264,
+                vision_patch_size=14,
+                vision_downsample_ratio=3,
+                vision_min_pixels=295936,
+                vision_max_n_token=1024,
+                vision_max_wh_ratio=None,
+            )
+        )
+        # The checkpoint's processor is its tokenizer, with no image processor.
+        host._processor = SimpleNamespace()
+        return host
+
+    def test_deepseek_v41_spec_comes_from_hf_config(self):
+        """DeepseekV41ImageProcessor loads no HF image processor: it reads the
+        vision values from hf_config, so the spec must carry them from there."""
+        self.assertEqual(
+            self.deepseek_v41_host().resolve_spec(),
+            RustMmDeepseekV41Spec(
+                feature_shm=False,
+                image_token_id=129264,
+                vision_patch_size=14,
+                vision_downsample_ratio=3,
+                vision_min_pixels=295936,
+                vision_max_n_token=1024,
+                vision_max_wh_ratio=None,
+            ),
+        )
+
+    def inkling_host(self, **server_args):
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                tokenizer_path="dummy",
+                model_impl="sglang",
+                **server_args,
+            ),
+            role="tokenizer",
+        )
+        host = RustMmProcessor.__new__(RustMmProcessor)
+        host.model_config = SimpleNamespace(
+            model_path="thinkingmachines/Inkling-Small",
+            hf_config=SimpleNamespace(
+                architectures=["InklingForConditionalGeneration"],
+                model_type="inkling_mm_model",
+                vision_config=SimpleNamespace(decoder_dmodel=4096),
+                audio_config=SimpleNamespace(decoder_dmodel=None),
+            ),
+        )
+        host.server_args = SimpleNamespace(revision="r1")
+        host._processor = SimpleNamespace()
+        return host
+
+    def test_inkling_spec_takes_the_python_processor_placeholder(self):
+        """InklingMultimodalProcessor expands config.json's image_token_id, else
+        the renderer's -101; the Inkling checkpoints set none."""
+        spec = self.inkling_host().resolve_spec()
+        self.assertEqual(
+            spec,
+            RustMmModelDirSpec(
+                family="inkling",
+                feature_shm=False,
+                model_path="thinkingmachines/Inkling-Small",
+                revision="r1",
+                resample="pil",
+                image_token_id=-101,
+                video_token_id=None,
+            ),
+        )
+        host = self.inkling_host()
+        host.model_config.hf_config.image_token_id = 200054
+        self.assertEqual(host.resolve_spec().image_token_id, 200054)
+
+    def test_inkling_refuses_processor_overrides(self):
+        """Rust reads vision_config and image_token_id from config.json next to
+        --model-path, so an override of either must fail the launch."""
+        for server_args in (
+            {"json_model_override_args": '{"vision_config": {"patch_size": 16}}'},
+            {"json_model_override_args": '{"image_token_id": 5}'},
+        ):
+            host = self.inkling_host(**server_args)
+            self.assertIsNone(host.resolve_spec(), server_args)
+
+    def test_inkling_without_a_vision_tower_takes_the_python_processor(self):
+        """InklingMultimodalProcessor serves an Inkling checkpoint with no
+        vision tower as text; dynamo-multimodal refuses to build its spec."""
+        host = self.inkling_host()
+        host.model_config.hf_config.vision_config.decoder_dmodel = None
+        self.assertIsNone(host.resolve_spec())
+
+    def muse_spark_host(self, tokenizer_path="dummy", **server_args):
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                tokenizer_path=tokenizer_path,
+                model_impl="sglang",
+                **server_args,
+            ),
+            role="tokenizer",
+        )
+        host = RustMmProcessor.__new__(RustMmProcessor)
+        host.model_config = SimpleNamespace(
+            model_path="amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
+            hf_config=SimpleNamespace(
+                architectures=["MuseSparkForConditionalGeneration"],
+                model_type="muse_spark",
+                image_token_id=1,
+                video_token_id=2,
+            ),
+        )
+        host.server_args = SimpleNamespace(revision="r1")
+        # The checkpoint's ids; SGLang loads only this tokenizer, with no image processor.
+        vocab = {
+            "[UNK]": 0,
+            "<|image_start|>": 200080,
+            "<|image_end|>": 200081,
+            "<|video|>": 200091,
+            "<|patch|>": 200092,
+        }
+        host._processor = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+            unk_token="[UNK]",
+        )
+        return host
+
+    def test_muse_spark_spec_takes_the_tokenizer_ids(self):
+        """SGLang holds only the tokenizer for Muse Spark (Transformers has no
+        MuseSparkProcessor), and MuseSpark1xOmniMultimodalProcessor hands the
+        scheduler the ids of <|patch|>, <|image_start|>, <|image_end|> and
+        <|video|> from it, not hf_config's."""
+        self.assertEqual(
+            self.muse_spark_host().resolve_spec(),
+            RustMmModelDirSpec(
+                family="muse_spark",
+                feature_shm=False,
+                model_path="amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
+                revision="r1",
+                resample="pil",
+                image_token_id=200092,
+                video_token_id=200091,
+                vision_start_token_id=200080,
+                vision_end_token_id=200081,
+            ),
+        )
+
+    def test_muse_spark_refuses_processor_overrides(self):
+        """Rust reads the cell size from config.json next to --model-path, so an
+        override of it must fail the launch."""
+        for server_args in (
+            {"mm_process_config": {"image": {"max_pixels": 4096}}},
+            {"tokenizer_path": "other"},
+            {"json_model_override_args": '{"vision_config": {"merge_size": 1}}'},
+        ):
+            host = self.muse_spark_host(**server_args)
+            self.assertIsNone(host.resolve_spec(), server_args)
+        # Neither side reads config.json's image_token_id: both take <|patch|>.
+        for overrides in ('{"rope_theta": 1.0}', '{"image_token_id": 5}'):
+            host = self.muse_spark_host(json_model_override_args=overrides)
+            self.assertIsNotNone(host.resolve_spec(), overrides)
 
 
 if __name__ == "__main__":

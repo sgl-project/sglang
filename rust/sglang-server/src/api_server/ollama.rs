@@ -114,6 +114,7 @@ impl Ollama<'_> {
             formatter,
             &chat_request,
             &self.server_args.default_chat_template_kwargs,
+            false,
         )
         .map_err(|error| {
             CoreError::InvalidArgument(format!("chat template render failed: {error}"))

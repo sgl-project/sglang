@@ -130,6 +130,7 @@ fn vlm_warmup(
                     formatter,
                     &request,
                     &server_args.default_chat_template_kwargs,
+                    true,
                 )
             })
             .map(|rendered| VlmWarmupPrompt::Rendered(Box::new(rendered))),
@@ -639,5 +640,84 @@ mod tests {
             warmup.await.unwrap();
             assert!(core.is_ready(), "{case}");
         }
+    }
+
+    /// A DeepSeek-V4.1 VLM warms up from recipe's rendering of Python's
+    /// warmup message, with the image token its MM spec expands.
+    #[test]
+    fn deepseek_vlm_warmup_renders_its_image() {
+        use super::openai::test_utils::{DEEPSEEK_V41_IMAGE_TOKEN_ID, deepseek_v41};
+        let Some((formatter, tokenizer)) = deepseek_v41() else {
+            return;
+        };
+        let server_args = ServerArgs {
+            vlm_warmup_image_base64: Some("UE5H".into()),
+            ..Default::default()
+        };
+        let Some(Ok(VlmWarmup {
+            prompt: VlmWarmupPrompt::Rendered(chat),
+            image,
+        })) = vlm_warmup(&server_args, Some(&formatter))
+        else {
+            panic!("the warmup message must render");
+        };
+        assert_eq!(image, MmItem::Source("data:image/png;base64,UE5H".into()));
+        let prompt = "<｜begin▁of▁sentence｜><｜User｜><｜deepseek_image｜>\n\nDescribe the image.\
+            <｜Assistant｜></think>";
+        assert_eq!(chat.prompt.as_str(), prompt);
+        let ids = chat.ids.unwrap();
+        assert_eq!(ids, tokenizer.encode(prompt).unwrap().token_ids());
+        assert_eq!(
+            ids.iter()
+                .filter(|&&id| id == DEEPSEEK_V41_IMAGE_TOKEN_ID)
+                .count(),
+            1
+        );
+    }
+
+    /// An Inkling VLM warms up with Python's ids less the -101 after its image's
+    /// `<|content_image|>`, which the Inkling MM processor adds.
+    #[test]
+    fn inkling_vlm_warmup_renders_its_image() {
+        use super::openai::test_utils::{INKLING_VOCAB, VocabTokenizer, inkling};
+        let server_args = ServerArgs {
+            vlm_warmup_image_base64: Some("UE5H".into()),
+            ..Default::default()
+        };
+        let Some(Ok(VlmWarmup {
+            prompt: VlmWarmupPrompt::Rendered(chat),
+            ..
+        })) = vlm_warmup(&server_args, Some(&inkling()))
+        else {
+            panic!("the warmup message must render");
+        };
+        // Dynamo writes the assistant header (200001) that Python leaves to the model.
+        let ids = [
+            200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200005,
+            200010, 200000, 200004, 61443, 290, 3621, 13, 200010, 200001,
+        ];
+        assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
+    }
+
+    /// A Muse Spark VLM warms up with one `<|patch|>` for its image.
+    #[test]
+    fn muse_spark_vlm_warmup_renders_its_image() {
+        let server_args = ServerArgs {
+            vlm_warmup_image_base64: Some("UE5H".into()),
+            ..Default::default()
+        };
+        let formatter = super::openai::test_utils::muse_spark();
+        let Some(Ok(VlmWarmup {
+            prompt: VlmWarmupPrompt::Rendered(chat),
+            ..
+        })) = vlm_warmup(&server_args, Some(&formatter))
+        else {
+            panic!("the warmup message must render");
+        };
+        assert_eq!(
+            chat.prompt.as_str(),
+            "<|header_start|>user<|header_end|><|patch|>Describe the image.<|eot|>\
+             <|header_start|>assistant<|header_end|>"
+        );
     }
 }

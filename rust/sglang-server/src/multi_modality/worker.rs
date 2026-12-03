@@ -7,6 +7,7 @@ use std::sync::Arc;
 use sglang_mm::pipeline::{Tensor, TensorData};
 use sglang_processor::MmOutput;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
+use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
 
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
@@ -197,6 +198,9 @@ pub trait MmProcessor: Send + Sync {
     }
 }
 
+/// Inkling's `<|content_image|>` (Python's `INKLING_SPECIAL_TOKEN_IDS`).
+const INKLING_CONTENT_IMAGE: i32 = 200_005;
+
 /// The built-in path: SGLang's pipeline (`sglang_processor::mm`) over the
 /// request's resolved media bytes.
 struct BuiltinMmProcessor {
@@ -204,6 +208,22 @@ struct BuiltinMmProcessor {
     /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
     /// `skip_tokenizer_init`) refuses video.
     text: Option<TimestampText>,
+    /// Inkling's image placeholder, which Python's renderer writes after each
+    /// `<|content_image|>` and no chat text can spell.
+    image_placeholder: Option<i32>,
+}
+
+/// `ids` with `placeholder` after each `<|content_image|>` not already followed by it.
+fn seed_image_placeholders(ids: Vec<i32>, placeholder: i32) -> Vec<i32> {
+    let mut seeded = Vec::with_capacity(ids.len());
+    let mut ids = ids.into_iter().peekable();
+    while let Some(id) = ids.next() {
+        seeded.push(id);
+        if id == INKLING_CONTENT_IMAGE && ids.peek() != Some(&placeholder) {
+            seeded.push(placeholder);
+        }
+    }
+    seeded
 }
 
 /// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
@@ -261,6 +281,10 @@ impl MmProcessor for BuiltinMmProcessor {
                     .map_err(|_| MediaError::Server(format!("mm: token id {id} out of range")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let input_ids = match self.image_placeholder {
+            Some(placeholder) => seed_image_placeholders(input_ids, placeholder),
+            None => input_ids,
+        };
         let input_ids = match &self.text {
             Some(text) if !media.videos.is_empty() => (self.pipeline)
                 .rewrite_prompt(&input_ids, (media.images.len(), media.videos.len()), text)
@@ -403,12 +427,17 @@ impl MmContext {
         tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     ) -> Result<Self, String> {
         let takes_video = spec.video.is_some();
+        let image_placeholder = match &spec.pipeline {
+            ProcessorSpec::Inkling(inkling) => Some(inkling.image_token_id),
+            _ => None,
+        };
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
                 text: tokenizer.filter(|_| takes_video).map(TimestampText),
+                image_placeholder,
             }),
             feature_shm: spec.feature_shm,
             limits: None,
@@ -558,6 +587,13 @@ impl Processed {
             .map_err(Error::Internal)?;
         Ok((self.input_ids, buffers))
     }
+
+    /// Each item's inclusive feature spans in `input_ids`.
+    fn feature_spans(&self) -> Vec<(u32, u32)> {
+        (self.result.items.iter())
+            .flat_map(|item| item.offsets.iter().copied())
+            .collect()
+    }
 }
 
 /// Run the processor for one request, up to its buffers
@@ -615,12 +651,16 @@ fn process(
 /// PreSendValidating); else `Error` -> Failed, which intake rejects to the
 /// client with the error's class.
 fn complete(ctx: &MmContext, req: &mut Request, processed: Result<Processed, Error>) {
+    let spans = processed
+        .as_ref()
+        .map_or_else(|_| Vec::new(), Processed::feature_spans);
     let outcome = processed.and_then(|processed| processed.into_buffers(ctx));
     let event = match (outcome, &mut req.kind) {
         (Ok((input_ids, buffers)), RequestKind::Generate(g)) => {
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
             g.input_ids = Some(input_ids);
             g.mm_buffers = buffers;
+            g.mm_feature_spans = spans;
             Event::EncodeDone
         }
         // Only a generate request gets processed.
@@ -1005,25 +1045,7 @@ mod tests {
     /// `MediaRef` hint it does not read, or no video on this spec or server.
     #[test]
     fn builtin_check_media_refuses_unhonored_video() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
-                image_token_id: 1,
-                patch_size: 2,
-                merge_size: 2,
-                temporal_patch_size: 2,
-                min_pixels: 4,
-                max_pixels: 1 << 20,
-                image_mean: [0.5; 3],
-                image_std: [0.5; 3],
-                resample: Resampler::AtenU8,
-                video: None,
-            }),
-            video: None,
-        };
-        let ctx = MmContext::new(spec, None).unwrap();
+        let ctx = MmContext::new(qwen_spec(), None).unwrap();
         let video = |hints| MmData {
             video_data: vec![MmItem::Ref {
                 url: "v".into(),
@@ -1056,6 +1078,69 @@ mod tests {
             ..Default::default()
         };
         assert!(ctx.processor.check_media(&images).is_ok());
+    }
+
+    /// A Qwen image spec whose placeholder is 1.
+    fn qwen_spec() -> MmSpec {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
+        MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+                image_token_id: 1,
+                patch_size: 2,
+                merge_size: 2,
+                temporal_patch_size: 2,
+                min_pixels: 4,
+                max_pixels: 1 << 20,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                resample: Resampler::AtenU8,
+                video: None,
+            }),
+            video: None,
+        }
+    }
+
+    /// An Inkling spec's pipeline gets the placeholder after each
+    /// `<|content_image|>`, once, as Python's renderer writes it; no other spec's does.
+    #[test]
+    fn inkling_processor_seeds_its_image_placeholder() {
+        use sglang_processor::dynamo_multimodal::models::inkling::InklingSpec;
+        assert_eq!(
+            seed_image_placeholders(vec![9, 200005, 13, 200005, -101, 13], -101),
+            [9, 200005, -101, 13, 200005, -101, 13]
+        );
+        let image = || MmData {
+            image_data: vec![MmItem::Source("/tiny_10x10.png".into())],
+            prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../sglang-processor/tests/fixtures/mm_parity/images/tiny_10x10.png"
+            )))],
+            ..Default::default()
+        };
+        let inkling = MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::Inkling(InklingSpec {
+                image_token_id: -101,
+                patch_size: 40,
+                rescale_image_frac: Some(2.0),
+                rescale_image_max_upscaled_long_edge: Some(2048),
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+            }),
+            video: None,
+        };
+        let inkling = MmContext::new(inkling, None).unwrap();
+        for ids in [vec![200005, 13], vec![200005, -101, 13]] {
+            let output = inkling.processor.process(ids, image()).unwrap();
+            assert_eq!(output.input_ids, [200005, -101, 13]);
+        }
+        let qwen = MmContext::new(qwen_spec(), None).unwrap();
+        let output = qwen
+            .processor
+            .process(vec![200005, 1, 13], image())
+            .unwrap();
+        assert_eq!(output.input_ids, [200005, 1, 1, 1, 1, 13]);
     }
 
     /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
@@ -1611,6 +1696,7 @@ mod tests {
         assert_eq!(g.input_ids.as_deref(), Some(&[1, 2][..]));
         assert!(find(&g.mm_buffers, "mm.feature.0").is_some());
         assert!(find(&g.mm_buffers, "mm.meta").is_some());
+        assert_eq!(g.mm_feature_spans, [(1, 1)]);
 
         // The processor's own failure and a malformed result (span past the
         // prompt) fail the request in place as the server's fault; a refusal,

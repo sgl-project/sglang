@@ -15,6 +15,10 @@ use crate::ProcessorError;
 pub enum MmDirFamily {
     /// GLM-5.3-Flash (`glm5_next`), which `Glm4vImageProcessor` serves.
     Glm5Next,
+    /// Inkling and Inkling-Small (`inkling_mm_model`), which
+    /// `InklingMultimodalProcessor` serves; it resizes with PIL Lanczos whatever
+    /// image processor SGLang loaded, and takes no video.
+    Inkling,
     /// Nemotron 3.5 Super VL (`nemotron_h_omni`), which
     /// `NanoNemotronVLImageProcessor` serves with these server and config values.
     NemotronVl {
@@ -27,6 +31,9 @@ pub enum MmDirFamily {
         /// `hf_config.video_pruning_rate`, which `--json-model-override-args` can set.
         video_pruning_rate: f64,
     },
+    /// Muse Spark Omni (`muse_spark`) images, which
+    /// `MuseSpark1xOmniMultimodalProcessor` serves.
+    MuseSpark,
 }
 
 /// `family`'s spec for the checkpoint in `dir`, with the image `resample` of
@@ -78,6 +85,16 @@ pub fn spec_from_model_dir(
             let video = spec.video.as_ref().map(|_| VideoPolicy::Nemotron);
             Ok((ProcessorSpec::NemotronVl(spec), video))
         }
+        MmDirFamily::Inkling => match registry::spec_from_model_dir(dir).map_err(mm_error)? {
+            spec @ ProcessorSpec::Inkling(_) => Ok((spec, None)),
+            _ => Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
+        },
+        // Python resizes with Lanczos (Pillow's, or sglang-mm's copy of it) under every
+        // `--image-processor-backend`, so `resample` does not apply.
+        MmDirFamily::MuseSpark => match registry::spec_from_model_dir(dir).map_err(mm_error)? {
+            spec @ ProcessorSpec::MuseSpark(_) => Ok((spec, None)),
+            _ => Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
+        },
     }
 }
 

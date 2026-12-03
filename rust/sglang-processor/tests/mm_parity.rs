@@ -1,6 +1,7 @@
 //! Every `tests/fixtures/mm_parity/*.json` preprocesses as SGLang's Python CPU
 //! path does, bit for bit. Fixtures come from
-//! `tests/scripts/generate_mm_parity.py` (images) and
+//! `tests/scripts/generate_mm_parity.py` (images),
+//! `tests/scripts/generate_mm_dsv41_parity.py` (DeepSeek-V4.1 images) and
 //! `tests/scripts/generate_mm_video_parity.py` (video, every stage).
 
 #![cfg(feature = "mm")]
@@ -91,6 +92,10 @@ fn check_case(case: &Value, filter: Option<Resample>) -> Result<(), String> {
         return check_video_case(case, filter.expect("a video fixture records its dispatch"));
     }
     let spec: ProcessorSpec = serde_json::from_value(case["spec"].clone()).unwrap();
+    let summarize: fn(&MmOutput) -> Value = match spec {
+        ProcessorSpec::DeepseekV41(_) => rope1d_summary,
+        _ => summary,
+    };
     let images = fixture_bytes("images", &case["images"]);
     let images: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
     let input_ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
@@ -100,7 +105,7 @@ fn check_case(case: &Value, filter: Option<Resample>) -> Result<(), String> {
     let output = MmProcessor::from_spec(spec, None)
         .and_then(|processor| processor.process(&input_ids, &images));
     match (output, case.get("error")) {
-        (Ok(output), None) => compare(&summary(&output), &case["expected"]),
+        (Ok(output), None) => compare(&summarize(&output), &case["expected"]),
         (Err(_), Some(_)) => Ok(()),
         (Ok(_), Some(error)) => Err(format!("SGLang rejects this case: {error}")),
         (Err(error), None) => Err(error.to_string()),
@@ -738,6 +743,58 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
     );
 }
 
+/// Inkling-Small's spec from its checkpoint files: Python's bfloat16 patches
+/// for a JPEG, every feature position keeping the -101 placeholder.
+#[test]
+fn inkling_checkpoint_matches_python() {
+    let dir = fixtures().join("inkling-small");
+    let (spec, video) = spec_from_model_dir(MmDirFamily::Inkling, &dir, Resampler::AtenU8).unwrap();
+    assert_eq!(video, None);
+    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
+    let output = (MmProcessor::from_spec(spec, None).unwrap())
+        .process(&[200005, -101, 61443, 13], &[&image])
+        .unwrap();
+    assert_eq!(
+        rope1d_summary(&output),
+        json!({
+            "input_ids_sha256": "44b700498d4c7a08a74338ec492426dfd15c733f70f7cfcd4d1ff0f1c563ef23",
+            "num_input_ids": 224,
+            "offsets": [[[1, 221]]],
+            "feature_shapes": [[221, 2, 40, 40, 3]],
+            "feature_sha256": ["a6d3380beac609e0b8e2e00cd8fbf6b7add752712da443f5b0fe93de96ce4fef"],
+            "model_kwargs": [{}],
+        })
+    );
+}
+
+/// Muse Spark Omni's spec from its checkpoint files: Python's float32 pixels
+/// for a JPEG, its `<|patch|>` run between `<|image_start|>` and `<|image_end|>`.
+#[test]
+fn muse_spark_checkpoint_matches_python() {
+    let dir = fixtures().join("muse-spark");
+    let (spec, video) =
+        spec_from_model_dir(MmDirFamily::MuseSpark, &dir, Resampler::AtenU8).unwrap();
+    assert_eq!(video, None);
+    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
+    let ids = [
+        200022, 1556, 200023, 200092, 51212, 544, 26, 200008, 200022, 140680, 200023,
+    ];
+    let output = (MmProcessor::from_spec(spec, None).unwrap())
+        .process(&ids, &[&image])
+        .unwrap();
+    assert_eq!(
+        rope1d_summary(&output),
+        json!({
+            "input_ids_sha256": "b1f144e2f7f5fe9447b7b510e87315bfde1f27efe2220aa539573ac7808b6712",
+            "num_input_ids": 120,
+            "offsets": [[[4, 111]]],
+            "feature_shapes": [[3, 252, 336]],
+            "feature_sha256": ["9c990885e89ed3dbf994d74ee195cc815e503d0882080acb97c052fe9be9a4f1"],
+            "model_kwargs": [{}],
+        })
+    );
+}
+
 /// Every field a video case compares, from one output.
 fn case_summary(output: &MmOutput) -> Value {
     let mut actual = summary(output);
@@ -762,6 +819,33 @@ fn case_summary(output: &MmOutput) -> Value {
             .collect::<Vec<_>>()
     );
     actual
+}
+
+/// The fields of a family with 1-D positions, as `generate_mm_dsv41_parity.py`
+/// records them: each feature in Python's dtype, and the scalar model kwargs.
+fn rope1d_summary(output: &MmOutput) -> Value {
+    assert!(matches!(output.positions, PositionOutput::Rope1D));
+    let features = output.items.iter().map(|item| match &item.feature.data {
+        TensorData::Bf16(bits) => sha256(bits.iter().flat_map(|bit| bit.to_le_bytes())),
+        TensorData::F32(values) => sha256(values.iter().flat_map(|v| v.to_le_bytes())),
+        _ => panic!("features are bfloat16 or float32"),
+    });
+    let model_kwargs = output.items.iter().map(|item| {
+        (item.aux.iter())
+            .map(|(name, tensor)| match (&tensor.data, &tensor.shape[..]) {
+                (TensorData::I64(values), []) => (name.clone(), json!(values[0])),
+                _ => panic!("{name} is a scalar i64"),
+            })
+            .collect::<serde_json::Map<_, _>>()
+    });
+    json!({
+        "input_ids_sha256": sha256(output.input_ids.iter().flat_map(|id| id.to_le_bytes())),
+        "num_input_ids": output.input_ids.len(),
+        "offsets": output.items.iter().map(|item| &item.offsets).collect::<Vec<_>>(),
+        "feature_shapes": output.items.iter().map(|item| &item.feature.shape).collect::<Vec<_>>(),
+        "feature_sha256": features.collect::<Vec<_>>(),
+        "model_kwargs": model_kwargs.collect::<Vec<_>>(),
+    })
 }
 
 /// The fields `generate_mm_parity.py` records, computed from the Rust output.

@@ -160,6 +160,33 @@ class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode(self).decode()
 
 
+class RustMmDeepseekV41Spec(msgspec.Struct, frozen=True, kw_only=True):
+    """The ``hf_config`` values ``DeepseekV41ImageProcessor`` reads, which
+    ``--json-model-override-args`` can change; the checkpoint ships no processor
+    file for ``dynamo_multimodal`` to resolve them from."""
+
+    family: str = "deepseek_v41"
+    feature_shm: bool
+    image_token_id: int
+    vision_patch_size: int
+    vision_downsample_ratio: int
+    vision_min_pixels: int
+    vision_max_n_token: int
+    vision_max_wh_ratio: Optional[float]
+
+    # The Python processor hands the scheduler only the image token.
+    vision_start_token_id = None
+    vision_end_token_id = None
+    video_token_id = None
+
+    def rust_json(self) -> str:
+        """``dynamo_multimodal``'s ``DeepseekV41Spec``."""
+        return msgspec.json.encode(self).decode()
+
+
+RustMmAnySpec = Union[RustMmSpec, RustMmModelDirSpec, RustMmDeepseekV41Spec]
+
+
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     """The Python half of one Rust MM family (an arm of
     `sglang_mm::registry::pipeline_from_spec`): which models it serves.
@@ -175,7 +202,10 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     model_types: FrozenSet[str]
     # HF image processors the Rust resize reproduces bit-exactly, each mapped
     # to the `resample` the Rust pipeline must use (see `RustMmSpec.resample`).
-    image_processors: Dict[str, str]
+    image_processors: Dict[str, str] = {}
+    # True: the family's Python processor resizes images itself, whatever HF
+    # image processor SGLang loaded (if any); the launch skips the class lookup.
+    own_resize: bool = False
     # Resolved by ``dynamo_multimodal`` from the checkpoint directory
     # (:class:`RustMmModelDirSpec`) instead of from the HF processor's attributes.
     from_model_dir: bool = False
@@ -185,6 +215,9 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     # ``hf_config`` keys the family's Python processor reads and Rust re-reads
     # from config.json, so --json-model-override-args must not change them.
     config_keys: FrozenSet[str] = frozenset()
+    # False: the family's Python processor hands the scheduler 1-D positions and
+    # no ``*_grid_thw``; True: M-RoPE positions and a grid per item.
+    mrope: bool = True
 
     def serves(self, mm_processor_cls: Any, model_type: Optional[str]) -> bool:
         module_name, _, class_name = self.mm_processor.partition(":")
@@ -240,6 +273,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         # The Python processor resizes with PIL itself; the HF one goes unused.
         image_processors={"NemotronH_Omni_Reasoning_V3ImageProcessor": "pil"},
         from_model_dir=True,
+        mrope=False,
         # Rust takes the video frame size and the EVS pruning rate from Python
         # (RustMmNemotronSpec), not from this list.
         config_keys=frozenset(
@@ -259,7 +293,38 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
             )
         ),
     ),
+    RustMmFamily(
+        name="deepseek_v41",
+        mm_processor="sglang.srt.multimodal.processors.deepseek_v41:DeepseekV41ImageProcessor",
+        model_types=frozenset(("deepseek_v41",)),
+        # The Python processor resizes with PIL itself and loads no image processor.
+        own_resize=True,
+        mrope=False,
+    ),
+    RustMmFamily(
+        name="inkling",
+        mm_processor="sglang.srt.multimodal.processors.inkling:InklingMultimodalProcessor",
+        model_types=frozenset(("inkling_mm_model",)),
+        # The Python processor builds its own image processor, which resizes
+        # with PIL Lanczos; the HF one goes unused.
+        own_resize=True,
+        from_model_dir=True,
+        mrope=False,
+        config_keys=frozenset(("image_token_id", "vision_config")),
+    ),
+    RustMmFamily(
+        name="muse_spark",
+        mm_processor="sglang.srt.multimodal.processors.muse_spark_omni:MuseSpark1xOmniMultimodalProcessor",
+        model_types=frozenset(("muse_spark",)),
+        # The Python processor resizes with Pillow's Lanczos itself.
+        own_resize=True,
+        from_model_dir=True,
+        mrope=False,
+        config_keys=frozenset(("vision_config",)),
+    ),
 )
+
+_RUST_MM_FAMILY_BY_NAME = {family.name: family for family in RUST_MM_FAMILIES}
 
 
 # Qwen3-VL's video rule, which Qwen3.5 and qwen4_exp inherit: Qwen2-VL and
@@ -480,7 +545,7 @@ class RustMmProcessor:
             import_processors(mm_process_pkg, overwrite=True)
         self._processor = processor or get_processor_wrapper()
 
-    def resolve_spec(self) -> Optional[Union[RustMmSpec, RustMmModelDirSpec]]:
+    def resolve_spec(self) -> Optional[RustMmAnySpec]:
         """The :class:`RustMmSpec` for this model, or ``None`` when it has no
         Rust pipeline.
 
@@ -500,9 +565,14 @@ class RustMmProcessor:
         if family is None:
             return None
         image_processor = getattr(self._processor, "image_processor", None)
-        resample = family.image_processors.get(type(image_processor).__name__)
-        if resample is None:
-            return None
+        if family.own_resize:
+            resample = "pil"  # Unused: Rust resizes as the Python processor does.
+        else:
+            resample = family.image_processors.get(type(image_processor).__name__)
+            if resample is None:
+                return None
+        if family.name == "deepseek_v41":
+            return self._resolve_deepseek_v41_spec(hf_config)
         if family.from_model_dir:
             return self._resolve_model_dir_spec(family, hf_config, resample)
         # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
@@ -579,6 +649,19 @@ class RustMmProcessor:
                 family.name,
             )
             return None
+        if family.name == "inkling":
+            # InklingMMConfig always builds vision_config; with no decoder_dmodel,
+            # InklingMultimodalProcessor serves the checkpoint as text only.
+            if hf_config.vision_config.decoder_dmodel is None:
+                logger.warning(
+                    "rust server: inkling has no vision tower "
+                    "(vision_config.decoder_dmodel is unset)"
+                )
+                return None
+            if hf_config.audio_config.decoder_dmodel is not None:
+                logger.warning(
+                    "rust server: inkling serves images only; audio is refused"
+                )
         if family.name == "nemotron_vl" and not hf_config.dynamic_resolution:
             # ``--json-model-override-args`` can select Python's tile path; the
             # checkpoint files Rust reads still say dynamic resolution.
@@ -587,13 +670,19 @@ class RustMmProcessor:
         logger.info("rust server: Rust MM pipeline enabled (family=%s)", family.name)
         if family.name == "nemotron_vl":
             return self._resolve_nemotron_spec(hf_config, resample)
+        if family.name == "muse_spark":
+            return self._resolve_muse_spark_spec(resample)
         return RustMmModelDirSpec(
             family=family.name,
             feature_shm=self._use_feature_shm(),
             model_path=self.model_config.model_path,
             revision=self.server_args.revision,
             resample=resample,
-            image_token_id=hf_config.image_token_id,
+            image_token_id=(
+                _inkling_image_token_id(hf_config)
+                if family.name == "inkling"
+                else hf_config.image_token_id
+            ),
             video_token_id=(
                 getattr(hf_config, family.video_token_attr)
                 if family.video_token_attr is not None
@@ -628,6 +717,37 @@ class RustMmProcessor:
                 patch_size=hf_config.patch_size,
                 downsample_factor=int(1 / hf_config.downsample_ratio),
             ),
+        )
+
+    def _resolve_deepseek_v41_spec(self, hf_config) -> RustMmDeepseekV41Spec:
+        """Rust serves ``DeepseekV41ImageProcessor``'s PIL path, the CPU reference."""
+        logger.info("rust server: Rust MM pipeline enabled (family=deepseek_v41)")
+        return RustMmDeepseekV41Spec(
+            feature_shm=self._use_feature_shm(),
+            image_token_id=hf_config.image_token_id,
+            vision_patch_size=hf_config.vision_patch_size,
+            vision_downsample_ratio=hf_config.vision_downsample_ratio,
+            vision_min_pixels=hf_config.vision_min_pixels,
+            vision_max_n_token=hf_config.vision_max_n_token,
+            vision_max_wh_ratio=hf_config.vision_max_wh_ratio,
+        )
+
+    def _resolve_muse_spark_spec(self, resample: str) -> RustMmModelDirSpec:
+        """The ids ``MuseSpark1xOmniMultimodalProcessor`` reads from its tokenizer
+        and hands the scheduler."""
+        from sglang.srt.hf_transformers import get_tokenizer_from_processor
+
+        token_id = get_tokenizer_from_processor(self._processor).convert_tokens_to_ids
+        return RustMmModelDirSpec(
+            family="muse_spark",
+            feature_shm=self._use_feature_shm(),
+            model_path=self.model_config.model_path,
+            revision=self.server_args.revision,
+            resample=resample,
+            image_token_id=token_id("<|patch|>"),
+            video_token_id=token_id("<|video|>"),
+            vision_start_token_id=token_id("<|image_start|>"),
+            vision_end_token_id=token_id("<|image_end|>"),
         )
 
     def _resolve_video_spec(self, hf_config) -> Optional[RustMmVideoSpec]:
@@ -679,7 +799,7 @@ class RustMmProcessor:
         )
 
     @staticmethod
-    def wrap_encoded(spec: Union[RustMmSpec, RustMmModelDirSpec], buffers):
+    def wrap_encoded(spec: RustMmAnySpec, buffers):
         """Drain-time adapter: wrap one request's ``mm.*`` buffers (a
         ``{name: numpy array | ShmBuffer}`` mapping from ``recv_requests``) into
         the scheduler's ``MultimodalProcessorOutput``. Wrapping only -- load,
@@ -714,13 +834,14 @@ class RustMmProcessor:
             # Rust-owned bytes), not from a `.tobytes()` copy of it.
             meta = msgspec.msgpack.decode(memoryview(buffers["mm.meta"]))
             nemotron = spec.nemotron if isinstance(spec, RustMmModelDirSpec) else None
+            mrope = _RUST_MM_FAMILY_BY_NAME[spec.family].mrope
             items = [
                 RustMmProcessor._wrap_item(
                     index=index,
                     item=item,
                     buffers=buffers,
                     stubs=stubs,
-                    has_grid=nemotron is None,
+                    has_grid=mrope,
                 )
                 for index, item in enumerate(meta["items"])
             ]
@@ -735,22 +856,28 @@ class RustMmProcessor:
                             input_ids=buffers["input_ids"],
                         )
                     )
+            if isinstance(spec, RustMmDeepseekV41Spec):
+                for item, item_meta in zip(items, meta["items"]):
+                    counts = item_meta["model_specific_data"]
+                    item.model_specific_data.update(
+                        n_vit_h=counts["n_vit_h"], n_vit_w=counts["n_vit_w"]
+                    )
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 for item in items:
                     item.set_pad_value()
-            # Nemotron has 1-D positions and no grid; every other family sends both.
-            mrope = buffers["mm.mrope"] if nemotron is None else None
             output = MultimodalProcessorOutput(
                 mm_items=items,
                 im_token_id=spec.image_token_id,
                 im_start_id=spec.vision_start_token_id,
                 im_end_id=spec.vision_end_token_id,
                 video_token_id=spec.video_token_id,
-                mrope_positions=None if mrope is None else torch.from_numpy(mrope),
+                mrope_positions=(
+                    torch.from_numpy(buffers["mm.mrope"]) if mrope else None
+                ),
                 mrope_position_delta=(
-                    None
-                    if mrope is None
-                    else torch.tensor([[meta["mrope_delta"]]], dtype=torch.long)
+                    torch.tensor([[meta["mrope_delta"]]], dtype=torch.long)
+                    if mrope
+                    else None
                 ),
             )
         except BaseException:
@@ -806,6 +933,16 @@ class RustMmProcessor:
             offsets=[tuple(span) for span in item["offsets"]],
             model_specific_data=model_specific_data,
         )
+
+
+def _inkling_image_token_id(hf_config) -> int:
+    """``InklingMultimodalProcessor``'s placeholder: config.json's
+    ``image_token_id``, else the Inkling renderer's ``IMAGE_TOKEN_ID``."""
+    from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+
+    # InklingMMConfig declares no image_token_id; only config.json can set it.
+    image_token_id = getattr(hf_config, "image_token_id", None)
+    return IMAGE_TOKEN_ID if image_token_id is None else image_token_id
 
 
 def _nemotron_model_kwargs(

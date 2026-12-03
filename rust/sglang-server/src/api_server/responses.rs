@@ -1136,6 +1136,7 @@ impl Responses<'_> {
             body,
             &mut chat_request,
             &self.server_args.default_chat_template_kwargs,
+            None,
         )
         .map_err(|message| ResponsesFailure::invalid(format!("{message} None")))?;
 

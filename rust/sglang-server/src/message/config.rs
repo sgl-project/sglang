@@ -1297,7 +1297,7 @@ impl MmSpec {
                 resample: resample.into(),
                 video: video.as_ref().map(|v| v.family.clone()),
             }),
-            MmFamily::Glm5Next | MmFamily::NemotronVl => {
+            MmFamily::Glm5Next | MmFamily::NemotronVl | MmFamily::Inkling | MmFamily::MuseSpark => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "{family:?} specs come from MmSpec.from_model_dir"
                 )));
@@ -1348,6 +1348,10 @@ impl MmSpec {
             video_pruning_rate,
         ) {
             (MmFamily::Glm5Next, None, None, None, None) => sglang_processor::MmDirFamily::Glm5Next,
+            (MmFamily::Inkling, None, None, None, None) => sglang_processor::MmDirFamily::Inkling,
+            (MmFamily::MuseSpark, None, None, None, None) => {
+                sglang_processor::MmDirFamily::MuseSpark
+            }
             (
                 MmFamily::NemotronVl,
                 Some(max_model_len),
@@ -1384,6 +1388,47 @@ impl MmSpec {
         })
     }
 
+    /// DeepSeek-V4.1, from the `hf_config` values `DeepseekV41ImageProcessor`
+    /// reads (`RustMmDeepseekV41Spec`): the checkpoint ships no processor file.
+    #[staticmethod]
+    #[pyo3(signature = (*,
+        feature_shm,
+        image_token_id,
+        vision_patch_size,
+        vision_downsample_ratio,
+        vision_min_pixels,
+        vision_max_n_token,
+        vision_max_wh_ratio,
+    ))]
+    fn deepseek_v41(
+        feature_shm: bool,
+        image_token_id: i32,
+        vision_patch_size: u32,
+        vision_downsample_ratio: u32,
+        vision_min_pixels: u32,
+        vision_max_n_token: u32,
+        vision_max_wh_ratio: Option<f64>,
+    ) -> Self {
+        use sglang_processor::dynamo_multimodal::models::deepseek_v41::{
+            DeepseekV41GeometrySpec, DeepseekV41Spec,
+        };
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        Self {
+            feature_shm,
+            pipeline: ProcessorSpec::DeepseekV41(DeepseekV41Spec {
+                image_token_id,
+                geometry: DeepseekV41GeometrySpec {
+                    vision_patch_size,
+                    vision_downsample_ratio,
+                    vision_min_pixels,
+                    vision_max_n_token,
+                    vision_max_wh_ratio,
+                },
+            }),
+            video: None,
+        }
+    }
+
     /// Whether the spec serves video; the server refuses a video request otherwise.
     #[getter]
     fn takes_video(&self) -> bool {
@@ -1405,6 +1450,8 @@ pub enum MmFamily {
     QwenVl,
     Glm5Next,
     NemotronVl,
+    Inkling,
+    MuseSpark,
 }
 
 /// The HF image processor the Rust resize must reproduce bit-exactly (see

@@ -1053,6 +1053,13 @@ fn multimodal_sentinel_is_validated_after_expansion() {
     assert!(validate_input_ids(g, test_limits().vocab_size).is_err());
     g.input_ids = Some(vec![1, 103, 2]);
     assert!(validate_input_ids(g, test_limits().vocab_size).is_ok());
+    // A family whose feature run keeps its placeholder (Inkling's -101): the
+    // scheduler pads the run, so only an id outside it is refused.
+    g.input_ids = Some(vec![1, -103, -103, 2]);
+    g.mm_feature_spans = vec![(1, 2)];
+    assert!(validate_input_ids(g, test_limits().vocab_size).is_ok());
+    g.input_ids = Some(vec![-103, -103, -103, 2]);
+    assert!(validate_input_ids(g, test_limits().vocab_size).is_err());
 }
 
 /// A valid request is registered and handed onward — never deregistered.

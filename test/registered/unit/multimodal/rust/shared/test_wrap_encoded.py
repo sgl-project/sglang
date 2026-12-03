@@ -21,6 +21,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
+    RustMmDeepseekV41Spec,
     RustMmModelDirSpec,
     RustMmNemotronSpec,
     RustMmProcessor,
@@ -283,6 +284,127 @@ class TestWrapEncodedNemotron(CustomTestCase):
         }
         (video,) = RustMmProcessor.wrap_encoded(spec, buffers).mm_items
         self.assertEqual(video.model_specific_data, {"frames_per_video": [2]})
+
+
+class TestWrapEncodedDeepseekV41(CustomTestCase):
+    """An item reaches the scheduler as ``DeepseekV41ImageProcessor``'s does: the
+    ViT grid as ``n_vit_h`` / ``n_vit_w``, which the model reads, and only the
+    image token."""
+
+    SPEC = RustMmDeepseekV41Spec(
+        feature_shm=False,
+        image_token_id=7,
+        vision_patch_size=1,
+        vision_downsample_ratio=1,
+        vision_min_pixels=0,
+        vision_max_n_token=1024,
+        vision_max_wh_ratio=None,
+    )
+
+    def test_items_carry_the_vit_grid(self):
+        counts = {"n_vit_h": 1, "n_vit_w": 2, "feature_tokens": 4}
+        buffers = {
+            "input_ids": np.array([3, 7, 7, 7, 7, 9], dtype=np.int64),
+            "mm.feature.0": np.zeros((2, 3, 1, 1), dtype=np.uint16),
+            "mm.meta": TestWrapEncodedNemotron.meta(
+                [TestWrapEncodedNemotron.item("image", [[1, 4]], counts)]
+            ),
+        }
+        output = RustMmProcessor.wrap_encoded(self.SPEC, buffers)
+        (image,) = output.mm_items
+        self.assertEqual(image.model_specific_data, {"n_vit_h": 1, "n_vit_w": 2})
+        self.assertEqual(
+            (
+                output.im_token_id,
+                output.im_start_id,
+                output.im_end_id,
+                output.video_token_id,
+            ),
+            (7, None, None, None),
+        )
+
+
+class TestWrapEncodedMuseSpark(CustomTestCase):
+    def test_image_has_no_grid_and_no_mrope(self):
+        """A float32 [3, H, W] image with 1-D positions: the worker sends no
+        ``mm.mrope`` and only its token count, and the item reaches the scheduler
+        as ``MuseSpark1xOmniMultimodalProcessor`` builds it, with no model kwargs
+        and Python's ids."""
+        spec = RustMmModelDirSpec(
+            family="muse_spark",
+            feature_shm=False,
+            model_path="m",
+            revision=None,
+            resample="pil",
+            image_token_id=200092,
+            video_token_id=200091,
+            vision_start_token_id=200080,
+            vision_end_token_id=200081,
+        )
+        meta = {
+            "items": [
+                {
+                    "modality": "image",
+                    "hash": 5,
+                    "identity": [5] * 32,
+                    "offsets": [[2, 3]],
+                    "model_specific_data": {"feature_tokens": 2},
+                }
+            ],
+            "token_ids": None,
+            "mrope_delta": None,
+        }
+        buffers = {
+            "mm.feature.0": np.arange(12, dtype=np.float32).reshape(3, 2, 2),
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+        }
+        output = RustMmProcessor.wrap_encoded(spec, buffers)
+        (image,) = output.mm_items
+        self.assertEqual(image.modality, Modality.IMAGE)
+        self.assertEqual(tuple(image.feature.shape), (3, 2, 2))
+        self.assertEqual(image.offsets, [(2, 3)])
+        self.assertEqual(image.model_specific_data, {})
+        self.assertIsNone(output.mrope_positions)
+        self.assertIsNone(output.mrope_position_delta)
+        self.assertEqual(
+            (
+                output.im_token_id,
+                output.im_start_id,
+                output.im_end_id,
+                output.video_token_id,
+            ),
+            (200092, 200080, 200081, 200091),
+        )
+
+
+class TestWrapEncodedInkling(CustomTestCase):
+    """bfloat16 patches with 1-D positions, no grid and no model kwargs, as
+    ``InklingMultimodalProcessor`` hands them to the scheduler."""
+
+    SPEC = RustMmModelDirSpec(
+        family="inkling",
+        feature_shm=False,
+        model_path="m",
+        revision=None,
+        resample="pil",
+        image_token_id=-101,
+        video_token_id=None,
+    )
+
+    def test_items_carry_no_grid_and_no_mrope(self):
+        bits = np.array([0x3F80, 0xBF80, 0x4000, 0x0000] * 3, dtype=np.uint16)
+        buffers = {
+            "input_ids": np.array([200005, -101, -101, 7], dtype=np.int64),
+            "mm.feature.0": bits.reshape(2, 2, 1, 1, 3),
+            "mm.meta": TestWrapEncodedNemotron.meta(
+                [TestWrapEncodedNemotron.item("image", [[1, 2]], {"feature_tokens": 2})]
+            ),
+        }
+        output = RustMmProcessor.wrap_encoded(self.SPEC, buffers)
+        (image,) = output.mm_items
+        self.assertEqual(image.model_specific_data, {})
+        self.assertIsNone(output.mrope_positions)
+        self.assertIsNone(output.mrope_position_delta)
 
 
 class FakeShmBuffer:

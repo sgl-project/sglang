@@ -547,6 +547,7 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
+                mm_feature_spans: Vec::new(),
                 dispatch_finish_time: DispatchFinishTime::default(),
             }
         },
@@ -792,6 +793,11 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
+    /// The inclusive span of each feature run in `input_ids`, set with
+    /// `mm_buffers`. The final id check skips them, because a family may keep a
+    /// placeholder outside the vocabulary there (Inkling's -101) that its model
+    /// pads by offset.
+    pub mm_feature_spans: Vec<(u32, u32)>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
