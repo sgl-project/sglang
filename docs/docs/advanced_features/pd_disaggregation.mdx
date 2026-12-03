@@ -106,6 +106,31 @@ sgl-router \
 
 `--worker-urls` lists the prefill and decode servers together: the router reads each server's role and the prefill bootstrap port from the server itself. `--model-id` must match the servers' model name, which is their `--served-model-name`, or their `--model-path` when that flag is not set. `--no-tokenizer` leaves tokenization to the servers. Wait for `curl http://127.0.0.1:8000/readiness` to return HTTP 200, which means both servers are registered. For routing policies, Kubernetes service discovery, and the other flags, see `sgl-router --help` and the [sgl-router README](https://github.com/sgl-project/sglang/blob/main/sgl-router/README.md).
 
+### Warm a Mooncake worker pair before admitting traffic
+
+The worker's built-in warmup uses a simulated peer. Run a real handoff once when
+you start or replace either worker in a fixed Mooncake pair. For example, on
+Linux with NVIDIA GPUs, start both workers with `--dp-size 1` and
+`--attn-dp-size 1`. Wait for both `/health` endpoints to return HTTP 200 before
+running the command.
+
+```bash Command
+python -m sglang.srt.disaggregation.warmup \
+  --prefill-url http://127.0.0.1:30000 \
+  --decode-url http://127.0.0.1:30001
+```
+
+Use the direct worker URLs, with a prefill hostname the decode worker can reach.
+The probe requests one output token using the prefill worker's advertised
+bootstrap port. Its input length is the KV page size times the prefill
+context-parallel size. It uses a unique cache salt and succeeds only when both
+workers complete the request. Gate admission on its exit status. The probe
+deadline defaults to 30 seconds. If generation fails or times out, the probe
+allows up to five more seconds to request cancellation from both workers before
+returning a nonzero exit status. For authenticated workers, pass the shared
+`--api-key`. If the workers require an admin key for aborts, set
+`SGLANG_ADMIN_API_KEY` or pass `--admin-api-key` as well.
+
 ### Responses API under HTTP PD
 
 HTTP PD supports foreground generation through `POST /v1/responses`, including streaming generation with `stream=true` through the HTTP PD router. This requires both the router's Responses dispatch support and serving workers that accept Responses PD routing metadata.
