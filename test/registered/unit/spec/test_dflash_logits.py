@@ -485,7 +485,6 @@ def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
         candidate_topk(torch.randn(2, 4, dtype=torch.bfloat16), lm_head, 4)
 
 
-@pytest.mark.parametrize("head_tp_size", [1, 3])
 def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
     from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 
@@ -507,6 +506,9 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
         lilicorr=None,
         corrector=object(),
         domino_candidate_pool_size=2048,
+        draft_model_runner=SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=None)
+        ),
         _build_corrector_sampler=lambda max_bs: ("corrector sampler", max_bs),
         _target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(
