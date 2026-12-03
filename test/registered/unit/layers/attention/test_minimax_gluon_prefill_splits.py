@@ -14,10 +14,21 @@ def _exec(deterministic):
     )
 
 
+def _runtime(deterministic):
+    """Publish the deterministic flag the way the server does, with the cached value reset."""
+    from sglang.kernels.ops.attention.minimax_sparse.common import utils
+
+    return (
+        mock.patch.object(utils, "_deterministic_inference", None),
+        mock.patch(
+            "sglang.srt.runtime_context.get_exec", return_value=_exec(deterministic)
+        ),
+    )
+
+
 class TestMinimaxGluonPrefillSplits(CustomTestCase):
-    """The recommended split count of the Gluon sparse prefill follows the number of
-    query tokens in the forward, so deterministic inference must keep one partition;
-    the gfx950 pair kernel is chosen by the forward's token count too.
+    """The Gluon sparse prefill's split count and its gfx950 pair kernel both follow the
+    forward's token count, so deterministic inference must fix both.
     """
 
     def _part_nums(self, deterministic):
@@ -26,42 +37,42 @@ class TestMinimaxGluonPrefillSplits(CustomTestCase):
         def recommended(num_seqs, _):
             return min(-(-1024 // num_seqs), 8)
 
+        published, get_exec = _runtime(deterministic)
         with (
-            mock.patch.object(gluon_prefill, "_deterministic_inference", None),
+            published,
+            get_exec,
             mock.patch.object(gluon_prefill, "get_recommended_splits", recommended),
-            mock.patch(
-                "sglang.srt.runtime_context.get_exec", return_value=_exec(deterministic)
-            ),
         ):
             return [gluon_prefill._max_part_num(n) for n in (1, 200, 772, 4096)]
 
     def test_normal_mode_uses_the_recommended_splits(self):
+        """Normal mode keeps the token-count-based split count."""
         self.assertEqual(self._part_nums(deterministic=False), [8, 6, 2, 1])
 
     def test_deterministic_mode_uses_one_partition(self):
+        """Deterministic inference uses one partition at every token count (main: 8, 6, 2, 1)."""
         self.assertEqual(self._part_nums(deterministic=True), [1, 1, 1, 1])
 
     def _pair_module(self, deterministic):
         from sglang.kernels.ops.attention.minimax_sparse.prefill import gluon_prefill
 
         pair = SimpleNamespace(can_use_pair_prefill=lambda q, fp8_pool: True)
+        published, get_exec = _runtime(deterministic)
         with (
-            mock.patch.object(gluon_prefill, "_deterministic_inference", None),
+            published,
+            get_exec,
             mock.patch.object(gluon_prefill, "gluon_prefill_pair_gfx950", pair),
-            mock.patch(
-                "sglang.srt.runtime_context.get_exec", return_value=_exec(deterministic)
-            ),
         ):
             k_cache = SimpleNamespace(dtype=gluon_prefill._FP8_KV_DTYPE)
             return pair, gluon_prefill._pair_prefill_module(object(), k_cache)
 
     def test_normal_mode_uses_the_pair_kernel(self):
-        # The pair kernel serves forwards from a token count on, and a query's result
-        # depends on its neighbour; only normal mode may use it.
+        """Normal mode keeps the gfx950 pair kernel when it serves the forward."""
         pair, module = self._pair_module(deterministic=False)
         self.assertIs(module, pair)
 
     def test_deterministic_mode_skips_the_pair_kernel(self):
+        """Deterministic inference never uses the pair kernel (main returns it)."""
         _, module = self._pair_module(deterministic=True)
         self.assertIsNone(module)
 

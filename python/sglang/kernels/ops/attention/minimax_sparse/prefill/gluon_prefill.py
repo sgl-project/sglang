@@ -27,6 +27,9 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+    batch_invariant_prefill,
+)
 from sglang.kernels.ops.attention.minimax_sparse.prefill.nvfp4_prefill import (
     gather_nvfp4_to_shuffle,
 )
@@ -57,31 +60,15 @@ _PAGE_ELEMS = HEAD_DIM * GLUON_PAGE_SIZE
 _MAX_SCRATCH_PAGES = (512 * 1024 * 1024) // (_PAGE_ELEMS * 2)
 
 
-_DETERMINISTIC_PART_NUM = 1
-_deterministic_inference = None
-
-
-def _is_deterministic_inference() -> bool:
-    global _deterministic_inference
-    if _deterministic_inference is None:
-        from sglang.srt.runtime_context import get_exec
-
-        try:
-            exec_cfg = get_exec()
-        except ValueError:
-            return False  # not published yet, ask again on the next call
-        _deterministic_inference = bool(
-            exec_cfg.deterministic.enable_deterministic_inference
-        )
-    return _deterministic_inference
+# One partition keeps a request's reduction order the same in every forward.
+_BATCH_INVARIANT_PART_NUM = 1
 
 
 def _max_part_num(num_seqs: int) -> int:
     # The recommended split count follows the number of query tokens in the forward,
-    # so a request's reduction order would depend on its batch and its cached
-    # prefix; deterministic inference uses one partition for every forward.
-    if _is_deterministic_inference():
-        return _DETERMINISTIC_PART_NUM
+    # so a request's reduction order would depend on its batch and its cached prefix.
+    if batch_invariant_prefill():
+        return _BATCH_INVARIANT_PART_NUM
     return get_recommended_splits(num_seqs, 1)
 
 
@@ -497,7 +484,7 @@ def _pair_prefill_module(
     on, and walks the union of two neighbouring queries' blocks, so a query's
     result would depend on its batch.
     """
-    if gluon_prefill_pair_gfx950 is None or _is_deterministic_inference():
+    if gluon_prefill_pair_gfx950 is None or batch_invariant_prefill():
         return None
     fp8_pool = not isinstance(k_cache, Nvfp4Cache) and k_cache.dtype == _FP8_KV_DTYPE
     return (
