@@ -38,7 +38,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
+    ABORT_REASON_PEER,
     CustomizedInfoError,
     KVClassType,
     MetadataBuffers,
@@ -60,6 +61,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
+    is_abort_failure_reason,
     is_aborted,
     is_mla_backend,
     is_unadmitted_reject,
@@ -67,6 +69,8 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_prefill_pp,
     poll_and_all_reduce_prefill_pp_sections,
+    poll_and_all_reduce_transfer_release,
+    poll_and_all_reduce_transfer_release_pp,
     prepare_abort,
     record_network_transfer,
     setup_page_row_kv_args,
@@ -113,6 +117,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
@@ -584,14 +589,17 @@ class PrefillBootstrapQueue:
             return False
 
         req.time_stats.set_bootstrap_done_time()
-        decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
+        self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
+        req.pending_bootstrap = False
+        return True
+
+    def init_sender(self, req: Req, decode_prefix_len: int) -> None:
+        """Size the sender for the KV past the prefix decode already holds."""
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
         req.disagg_decode_prefix_len = decode_prefix_len
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
-        req.pending_bootstrap = False
-        return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
         return kv_to_page_num(
@@ -1420,6 +1428,8 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
+                    if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
+                        self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv(req)
@@ -1465,7 +1475,7 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if self.enable_overlap and not req.pending_bootstrap:
+                if get_schedule().launches_before_result and not req.pending_bootstrap:
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
@@ -1527,9 +1537,9 @@ class SchedulerDisaggregationPrefillMixin:
                 return []
         senders = [req.disagg_kv_sender for req in transfer_queue]
         if parallel.pp_size > 1:
-            # PP0 decides from every stage's status and forwards the decision,
-            # so every stage releases the same requests the same way.
-            polls = poll_and_all_reduce_prefill_pp(
+            # PP0 decides from every stage's status; each stage applies the
+            # decision so all stages release the same requests the same way.
+            polls, requested_aborts = poll_and_all_reduce_transfer_release_pp(
                 senders,
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
@@ -1538,7 +1548,6 @@ class SchedulerDisaggregationPrefillMixin:
                 parallel.pp_size,
                 self.pp_transfer_poll_send_window,
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
-                release=True,
             )
             if parallel.pp_rank > 0:
                 for sender, poll in zip(senders, polls):
@@ -1547,14 +1556,22 @@ class SchedulerDisaggregationPrefillMixin:
                         # end, transfer latency); PP0 made the decision.
                         sender.poll()
         else:
-            polls = poll_and_all_reduce_attn_cp_tp_group(
+            polls, requested_aborts = poll_and_all_reduce_transfer_release(
                 senders,
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
             )
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
-        for req, poll in zip(transfer_queue, polls):
+        for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
+            if (
+                req.pending_bootstrap
+                and req.kv_sent_on_transfer_info
+                and poll != KVPoll.Bootstrapping
+            ):
+                # The event queued its send: the request is handled below as
+                # one in transfer, a failure included.
+                self.finish_bootstrap_after_send(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1619,7 +1636,9 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                self.handle_inflight_transfer_failure(req)
+                self.handle_inflight_transfer_failure(
+                    req, requested_abort=i in requested_aborts
+                )
                 done_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -1663,30 +1682,44 @@ class SchedulerDisaggregationPrefillMixin:
 
         return done_reqs
 
-    def handle_inflight_transfer_failure(self: Scheduler, req: Req) -> None:
+    def handle_inflight_transfer_failure(
+        self: Scheduler, req: Req, requested_abort: bool = False
+    ) -> None:
         """Conclude an inflight request whose KV transfer failed."""
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
         )
-        exc: Optional[Exception] = None
+        # requested_abort is agreed across ranks; this rank's own exception is
+        # only logged, since a rank that succeeded locally has none.
+        already_aborted = isinstance(req.finished_reason, FINISH_ABORT)
+        aborted = already_aborted or requested_abort
+        exc: Optional[KVTransferError] = None
         try:
             req.disagg_kv_sender.failure_exception()
         except Exception as e:
-            exc = e
             error_message += f" with exception {e}"
-        # Mute error message for propagated exceptions to avoid duplicate logging
-        if getattr(exc, "is_from_another_rank", False):
+            if isinstance(e, KVTransferError):
+                exc = e
+        propagated = exc is not None and exc.is_from_another_rank
+        if propagated or aborted:
             logger.debug(error_message)
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
-        if not isinstance(req.finished_reason, FINISH_ABORT):
+        if not aborted:
             prepare_abort(
                 req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
             )
+        elif not already_aborted:
+            # This rank's own reason when it recorded one; a rank that
+            # succeeded locally only knows a peer recorded an abort.
+            reason = exc.failure_reason if exc is not None else None
+            prepare_abort(
+                req, reason if is_abort_failure_reason(reason) else ABORT_REASON_PEER
+            )
         self.request_retirer.release(req, checkpoint=False)
-        if self.metrics_reporter.enable_metrics:
+        if self.metrics_reporter.enable_metrics and not aborted:
             self.metrics_collector.increment_transfer_failed_reqs()
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
@@ -1748,6 +1781,32 @@ class SchedulerDisaggregationPrefillMixin:
             raise RuntimeError(
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
             )
+
+    def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
+        """PP resolves parked requests on a cross-stage poll, unified memory may
+        move the rows a held send pins, and a DCP relayout bounds each send by
+        the pack buffer, which only decode's transfer info tells."""
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        return (
+            get_parallel().pp_size == 1
+            and not get_memory().enable_unified_memory
+            and kv_manager._dcp_pack_max_tokens is None
+        )
+
+    def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
+        """Build a parked request's last send now, on the scheduler thread; the
+        KV manager holds it and queues it when decode's transfer info arrives.
+        Under prefill_complete decode holds no prefix, and no prefill cache is
+        write-through, so finalize's second checkpoint is not needed."""
+        self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
+        self.send_kv(req)
+        req.kv_sent_on_transfer_info = True
+
+    def finish_bootstrap_after_send(self: Scheduler, req: Req) -> None:
+        """The room left Bootstrapping with the held send queued, or failed; only
+        the bookkeeping is left."""
+        req.time_stats.set_bootstrap_done_time()
+        req.pending_bootstrap = False
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:
         """Check bootstrap status for an optimistic prefilled request.
@@ -1860,13 +1919,18 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.inflight_steps == 0:
                         self.optimistic_release_and_requeue(req)
                 # else: still bootstrapping, keep computing without sending
-            elif computed and self.enable_overlap:
+            elif computed and get_schedule().launches_before_result:
                 # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
                 req.end_send_idx = min(
                     req.extend_end,
                     len(req.origin_input_ids),
                 )
             elif computed:
+                if get_parallel().pp_size > 1:
+                    # The loop processes this chunk's microbatch result later,
+                    # so its forward may still be writing the KV: the transfer
+                    # worker waits on the loop's event for its newest launch.
+                    req.disagg_kv_sender._next_send_wait_event = self.launch_event
                 self.send_kv(req)
 
             if self.chunked_req is not None:
@@ -1915,13 +1979,14 @@ class SchedulerDisaggregationPrefillMixin:
             return
         # Early-send issues the KV read before this step's forward is enqueued,
         # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
-        if self.enable_overlap:
+        # be writing these prefix pages on forward_stream: the transfer worker
+        # waits on an event recorded behind it. (Under PP this runs inside
+        # forward_stream_ctx, so the send's own index copy already follows
+        # every earlier forward.)
+        if get_schedule().launches_before_result:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
-            req.disagg_kv_sender._early_send_wait_event = ev
+            req.disagg_kv_sender._next_send_wait_event = ev
         self.send_kv(req, end_idx=cached_end)
 
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:

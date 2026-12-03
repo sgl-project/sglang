@@ -20,8 +20,8 @@ logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
-# custom_params key set on each speculative verify row: the draft tokens between
-# the request's committed output and that row.
+# custom_params key on each speculative verify row: the tokens after
+# req.output_ids (committed ones not appended yet under overlap, then the drafts).
 ROW_PREFIX_KEY = "__row_prefix__"
 
 
@@ -47,10 +47,10 @@ class CustomLogitProcessor(ABC):
     """Abstract base class for callable functions."""
 
     # Whether the processor is right on every speculative verify row: it reads a
-    # row's tokens as req.output_ids followed by params[ROW_PREFIX_KEY], or reads
-    # no history at all. Otherwise verify runs it on each request's first row
-    # only and commits one token per round for that request. Each row gets its
-    # own copy of the request's params.
+    # row's tokens as req.output_ids + params[ROW_PREFIX_KEY], or no history.
+    # Otherwise verify runs it on each request's first row only, after a sync,
+    # and commits one token per round for that request. Each row gets its own
+    # copy of the request's params.
     supports_row_prefix: bool = False
 
     @abstractmethod
@@ -574,15 +574,17 @@ def apply_custom_logit_processor(
         else torch.arange(rows_per_request, device=sampling_info.device)
     )
     params = sampling_info.custom_params
-    for entry in sampling_info.custom_logit_processor.values():
-        rows, indices = entry.rows, entry.indices
+    for entry in sampling_info.custom_logit_processors:
+        rows_host, logit_rows = entry.rows_host, entry.rows
         first_row_only = (
             row_prefixes is not None and not entry.processor.supports_row_prefix
         )
         if first_row_only:
-            custom_params = [params[i] for i in rows]
+            custom_params = [params[i] for i in rows_host]
         elif row_prefixes is None:
-            custom_params = [params[i] for i in rows for _ in range(rows_per_request)]
+            custom_params = [
+                params[i] for i in rows_host for _ in range(rows_per_request)
+            ]
         else:
             custom_params = [
                 None
@@ -591,7 +593,7 @@ def apply_custom_logit_processor(
                     **params[i],
                     ROW_PREFIX_KEY: row_prefixes[i * rows_per_request + offset],
                 }
-                for i in rows
+                for i in rows_host
                 for offset in range(rows_per_request)
             ]
         if len(custom_params) == logits.shape[0]:
@@ -604,26 +606,26 @@ def apply_custom_logit_processor(
                 logits.copy_(result)
         else:
             if first_row_only:
-                indices = indices * rows_per_request
+                logit_rows = logit_rows * rows_per_request
             elif token_offsets is not None:
-                indices = (
-                    indices[:, None] * rows_per_request + token_offsets
+                logit_rows = (
+                    logit_rows[:, None] * rows_per_request + token_offsets
                 ).flatten()
-            selected = logits.index_select(0, indices)
+            selected = logits.index_select(0, logit_rows)
             result = entry.processor(selected, custom_params)
-            logits.index_copy_(0, indices, result.to(logits.dtype))
+            logits.index_copy_(0, logit_rows, result.to(logits.dtype))
 
         logger.debug(
             f"Custom logit processor {entry.processor.__class__.__name__} is applied."
         )
 
 
-def first_row_only_indices(
+def first_row_only_batch_indices(
     sampling_info: "SamplingBatchInfo",
 ) -> Optional[torch.Tensor]:
-    indices = [
-        entry.indices
-        for entry in sampling_info.custom_logit_processor.values()
+    batch_indices = [
+        entry.rows
+        for entry in sampling_info.custom_logit_processors
         if not entry.processor.supports_row_prefix
     ]
-    return torch.cat(indices) if indices else None
+    return torch.cat(batch_indices) if batch_indices else None

@@ -16,6 +16,8 @@ class TokenSpaceServingSpec:
     models: tuple[str, ...] = ()
     # Media IO threads when neither --mm-io-worker-num nor SGLANG_IO_WORKERS is set.
     auto_mm_io_worker_num: int = 4
+    # Whether locally computed image positions preserve text-prefix cache sharing.
+    supports_causal_image_positions: bool = False
     # Device every medium of a video request preprocesses and decodes on, unless
     # mm_process_config sets video_preprocessing_device; None keeps the defaults.
     video_preprocessing_device: Optional[str] = None

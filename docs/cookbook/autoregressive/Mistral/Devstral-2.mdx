@@ -2,6 +2,7 @@
 title: Devstral 2 (Mistral)
 metatags:
     description: "Deploy Devstral 2 agentic coding models with SGLang - optimized for tool use, codebase exploration, and multi-file edits with 256K context."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

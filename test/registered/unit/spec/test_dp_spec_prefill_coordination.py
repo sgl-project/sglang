@@ -228,7 +228,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 batch.decoding_reqs = None
                 batch.req_to_token_pool = batch.token_to_kv_pool_allocator = None
                 batch.tree_cache = batch.model_config = None
-                batch.enable_overlap = True
                 batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
                 batch.spec_info = (
                     None if is_prefill or not plan.counts[rank] else object()
@@ -270,7 +269,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("target", current)
                     if not is_prefill:
                         self.assertIs(current.spec_info, verify_input)
-                        self.assertEqual(kwargs["grammar_barrier"], "grammar")
                     return result
 
                 def extend(current, *args, **kwargs):
@@ -339,7 +337,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                         batch,
                         plan,
                         lambda value: events.append("publish"),
-                        "grammar",
                         None,
                     )
                 self.assertIs(actual, result)
