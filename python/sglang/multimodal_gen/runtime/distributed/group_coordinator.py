@@ -45,12 +45,11 @@ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 _DIFFUSION_CUSTOM_AR_MAX_SIZE = 32 * 1024 * 1024
 
 
-def _srt_custom_allreduce_supported() -> bool:
-    # The ROCm custom all-reduce returns wrong sums on gfx1250 (MI450), which
-    # corrupts TP text-encoder outputs; RCCL is used there until it is fixed.
-    if current_platform.is_rocm() and is_gfx1250_supported():
-        return False
-    return current_platform.is_cuda_alike()
+def _requires_custom_all_reduce_v2() -> bool:
+    # The legacy ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
+    # which corrupts TP text-encoder outputs. v2 is the one tuned and validated
+    # there, so gfx1250 takes it without the ROCm opt-in.
+    return current_platform.is_rocm() and is_gfx1250_supported()
 
 
 _group_name_counter: dict[str, int] = {}
@@ -265,7 +264,7 @@ class GroupCoordinator:
         self.srt_custom_allreduce = None
         if (
             use_srt_custom_allreduce
-            and _srt_custom_allreduce_supported()
+            and current_platform.is_cuda_alike()
             and self.world_size > 1
         ):
             # srt owns topology, dtype, contiguity, and size dispatch for custom ar
@@ -290,6 +289,25 @@ class GroupCoordinator:
             )
             if custom_allreduce_cls is CustomAllReduceV2:
                 custom_allreduce_kwargs["max_size"] = _DIFFUSION_CUSTOM_AR_MAX_SIZE
+        elif _requires_custom_all_reduce_v2():
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+                CustomAllReduceV2,
+                can_use_custom_all_reduce_v2,
+            )
+
+            if not can_use_custom_all_reduce_v2(
+                group=self.cpu_group, device=self.device
+            ):
+                # Never the legacy class here: the group reduces over RCCL.
+                logger.warning(
+                    "%s: CustomAllReduceV2 is unavailable on this gfx1250 group; "
+                    "reducing over RCCL",
+                    self.unique_name,
+                )
+                return
+            # No max_size: the gfx1250 table sizes its own workspaces and
+            # covers the large diffusion tensors with ring_simple.
+            custom_allreduce_cls = CustomAllReduceV2
         else:
             # Preserve the existing ROCm and MUSA implementation selection.
             from sglang.srt.distributed.device_communicators.custom_all_reduce import (
@@ -299,6 +317,9 @@ class GroupCoordinator:
             custom_allreduce_cls = CustomAllreduce
 
         self.srt_custom_allreduce = custom_allreduce_cls(**custom_allreduce_kwargs)
+        logger.info(
+            "%s: custom all-reduce %s", self.unique_name, custom_allreduce_cls.__name__
+        )
 
     @property
     def first_rank(self):

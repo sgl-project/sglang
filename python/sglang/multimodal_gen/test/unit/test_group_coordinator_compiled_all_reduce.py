@@ -1,5 +1,6 @@
-"""TP all-reduce: compiled path stays one graph; custom all-reduce gating."""
+"""TP all-reduce: compiled path stays one graph; custom all-reduce selection."""
 
+import sys
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -88,26 +89,67 @@ class TestCompiledAllReduce(CustomTestCase):
         torch.testing.assert_close(x, torch.ones(4))
 
 
-def _custom_ar_supported(*, rocm: bool, gfx1250: bool) -> bool:
-    platform = SimpleNamespace(is_rocm=lambda: rocm, is_cuda_alike=lambda: True)
+_SRT_COMMUNICATORS = "sglang.srt.distributed.device_communicators"
+
+
+def _init_rocm_custom_ar(*, gfx1250: bool, v2_usable: bool = True):
+    """The custom all-reduce a ROCm TP group builds, as (class name, kwargs)."""
+    built = []
+
+    def recorder(name):
+        return lambda **kwargs: built.append((name, kwargs)) or name
+
+    # Stand-ins: the real modules load the JIT and AOT kernel libraries.
+    v2 = SimpleNamespace(
+        CustomAllReduceV2=recorder("CustomAllReduceV2"),
+        can_use_custom_all_reduce_v2=lambda group, device: v2_usable,
+    )
+    legacy = SimpleNamespace(CustomAllreduce=recorder("CustomAllreduce"))
+    platform = SimpleNamespace(is_cuda=lambda: False, is_rocm=lambda: True)
+    group = SimpleNamespace(
+        cpu_group="cpu", device="cuda:0", unique_name="tp", srt_custom_allreduce=None
+    )
     with (
         patch.object(group_coordinator, "current_platform", platform),
         patch.object(group_coordinator, "is_gfx1250_supported", lambda: gfx1250),
+        patch.dict(
+            sys.modules,
+            {
+                f"{_SRT_COMMUNICATORS}.custom_all_reduce_v2": v2,
+                f"{_SRT_COMMUNICATORS}.custom_all_reduce": legacy,
+            },
+        ),
     ):
-        return group_coordinator._srt_custom_allreduce_supported()
+        GroupCoordinator._init_srt_custom_allreduce(group)
+    return group.srt_custom_allreduce, built
 
 
-class TestCustomAllReduceGate(CustomTestCase):
-    def test_gfx1250_reduces_over_rccl(self):
-        """The ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
-        which corrupted TP2 FLUX.2 text-encoder outputs; it must stay off there."""
-        self.assertFalse(_custom_ar_supported(rocm=True, gfx1250=True))
+class TestRocmCustomAllReduceSelection(CustomTestCase):
+    def test_gfx1250_uses_custom_all_reduce_v2(self):
+        """The legacy ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
+        which corrupted TP2 FLUX.2 text-encoder outputs; v2 replaces it there.
+        The gfx1250 table sizes its own workspaces, so no max_size is passed."""
+        custom_ar, built = _init_rocm_custom_ar(gfx1250=True)
 
-    def test_other_rocm_archs_keep_custom_all_reduce(self):
-        self.assertTrue(_custom_ar_supported(rocm=True, gfx1250=False))
+        self.assertEqual(custom_ar, "CustomAllReduceV2")
+        self.assertEqual(
+            built, [("CustomAllReduceV2", {"group": "cpu", "device": "cuda:0"})]
+        )
 
-    def test_cuda_keeps_custom_all_reduce(self):
-        self.assertTrue(_custom_ar_supported(rocm=False, gfx1250=False))
+    def test_gfx1250_without_v2_reduces_over_rccl(self):
+        """Never the legacy class on gfx1250, also where v2 cannot run."""
+        custom_ar, built = _init_rocm_custom_ar(gfx1250=True, v2_usable=False)
+
+        self.assertIsNone(custom_ar)
+        self.assertEqual(built, [])
+
+    def test_other_rocm_archs_keep_the_legacy_custom_all_reduce(self):
+        custom_ar, built = _init_rocm_custom_ar(gfx1250=False)
+
+        self.assertEqual(custom_ar, "CustomAllreduce")
+        self.assertEqual(
+            built, [("CustomAllreduce", {"group": "cpu", "device": "cuda:0"})]
+        )
 
 
 if __name__ == "__main__":
