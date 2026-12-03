@@ -14,11 +14,10 @@ class MingImageSamplingParams(SamplingParams):
     negative_prompt: str = ""
     generator_device: str = "cpu"
 
-    def __post_init__(self):
-        super().__post_init__()
-        # The image APIs default to a CUDA generator; the official noise stream
-        # is CPU RNG, so keep HTTP and offline requests on the same samples.
-        self.generator_device = "cpu"
+    @classmethod
+    def default_image_generator_device(cls):
+        # The official noise stream is CPU RNG; the image API otherwise uses CUDA.
+        return "cpu"
 
     @classmethod
     def default_image_output_format(cls):

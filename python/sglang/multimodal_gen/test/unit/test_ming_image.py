@@ -133,8 +133,10 @@ def test_layer_count_request_and_output_contract(prompt, count):
 
 
 @pytest.mark.parametrize("cls", [MingImageSamplingParams, MingImageLayerSamplingParams])
-def test_http_cuda_generator_default_keeps_official_cpu_noise(cls):
-    assert cls(generator_device="cuda").generator_device == "cpu"
+def test_cpu_generator_is_a_default_not_an_override(cls):
+    assert cls().generator_device == "cpu"
+    assert cls.default_image_generator_device() == "cpu"
+    assert cls(generator_device="cuda").generator_device == "cuda"
 
 
 @pytest.mark.parametrize("count", [0, -1, True, 1.5, "2"])
