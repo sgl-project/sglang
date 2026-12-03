@@ -278,6 +278,8 @@ class SWAKVPool(BaseSWAKVPool):
         # `start_layer`, not 0, so pipeline parallelism (start_layer > 0) works,
         # and because layer 0 need not be a full-attention layer.
         lead = self.full_kv_pool if self.full_layer_nums > 0 else self.swa_kv_pool
+        if getattr(lead, "layer_num", None) == 0 and hasattr(lead, "get_v_head_dim"):
+            return lead.get_v_head_dim()
         return lead.get_value_buffer(lead.start_layer).shape[-1]
 
     def get_kv_buffer(self, layer_id: int):

@@ -157,6 +157,8 @@ class RoutedKVCache(KVCache):
 
     def get_v_head_dim(self):
         view = self._owner_view
+        if getattr(view, "layer_num", None) == 0 and hasattr(view, "get_v_head_dim"):
+            return view.get_v_head_dim()
         return view.get_value_buffer(view.start_layer).shape[-1]
 
     # -- per-layer reads and writes, through the layer's route --
