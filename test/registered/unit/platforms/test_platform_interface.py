@@ -6,6 +6,7 @@ and the platform discovery / lazy initialization mechanism.
 """
 
 import os
+from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, patch
 
@@ -1021,6 +1022,81 @@ class TestWeightCacheMemoryAccounting(CustomTestCase):
         ):
             with self.assertRaises(RuntimeError):
                 DeviceMixin().memory_reserved(0)
+
+
+class TestWeightCacheMemorySnapshot(CustomTestCase):
+    """``memory_snapshot`` dispatches on ``device_type``, unlike its sibling.
+
+    ``memory_reserved`` goes through ``torch.accelerator``, which has no
+    ``memory_snapshot``, so this one has to pick the module itself. These tests
+    pin that it picks the *device's* allocator and never falls back to CUDA's,
+    which would report another device's blocks as owning an address.
+    """
+
+    SEGMENTS = [{"address": 4096, "total_size": 2048, "blocks": []}]
+
+    def test_each_platform_reads_its_own_allocator(self):
+        for platform_cls in _TRANSPORT_PLATFORMS:
+            platform = platform_cls()
+            module = getattr(torch, platform.device_type, None)
+            if getattr(module, "memory", None) is None:
+                continue
+            with self.subTest(platform=platform_cls.__name__):
+                # The CUDA sentinel only means anything for a device whose
+                # allocator is not CUDA's; for the cuda-alike platforms
+                # ``device_type`` *is* "cuda", and patching it twice would just
+                # overwrite the first patch.
+                sentinel = (
+                    patch(
+                        "torch.cuda.memory.memory_snapshot",
+                        return_value=[{"address": 999}],
+                    )
+                    if platform.device_type != "cuda"
+                    else nullcontext()
+                )
+                with (
+                    patch.object(
+                        module.memory, "memory_snapshot", return_value=self.SEGMENTS
+                    ) as mock_own,
+                    sentinel,
+                ):
+                    self.assertEqual(platform.memory_snapshot(), self.SEGMENTS)
+                mock_own.assert_called_once_with()
+
+    def test_xpu_reads_the_xpu_allocator_and_not_cuda(self):
+        with (
+            patch(
+                "torch.xpu.memory.memory_snapshot", return_value=self.SEGMENTS
+            ) as mock_xpu,
+            patch(
+                "torch.cuda.memory.memory_snapshot", return_value=[{"address": 999}]
+            ) as mock_cuda,
+        ):
+            self.assertEqual(XpuSRTPlatform().memory_snapshot(), self.SEGMENTS)
+        mock_xpu.assert_called_once_with()
+        mock_cuda.assert_not_called()
+
+    def test_a_device_without_such_an_allocator_reports_nothing_owned(self):
+        """Empty, not an exception: "nothing is allocator-owned" is an answer.
+
+        A caller asking which allocation owns a pointer can act on an empty
+        snapshot -- it refuses the registration. An exception here would instead
+        turn an ordinary CPU-only platform into a crash.
+        """
+
+        class NoAllocator(DeviceMixin):
+            device_type = "definitely_not_a_torch_module"
+
+        self.assertEqual(NoAllocator().memory_snapshot(), [])
+
+    def test_the_result_is_a_list_the_caller_may_keep(self):
+        """The snapshot is copied, so a caller iterating it is not aliasing
+        allocator-owned state that the next allocation could mutate."""
+        source = [{"address": 1, "total_size": 2, "blocks": []}]
+        with patch("torch.xpu.memory.memory_snapshot", return_value=source):
+            out = XpuSRTPlatform().memory_snapshot()
+        self.assertEqual(out, source)
+        self.assertIsNot(out, source)
 
 
 class TestXpuWeightCacheEnvStamp(CustomTestCase):
