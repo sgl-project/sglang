@@ -2140,6 +2140,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             self.softmax_attn = LocalAttention(
                 num_heads=heads,
                 head_size=head_dim,
+                capture_dense_attention=True,
             )
         self._triton_rope_tables_cache: Optional[
             Tuple[Tuple, Tuple[torch.Tensor, torch.Tensor]]
