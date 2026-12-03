@@ -604,6 +604,14 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_npu:
+            from sgl_kernel_npu.operators.norm import (
+                can_use_grouped_gemma_rmsnorm,
+                grouped_gemma_rmsnorm,
+            )
+
+            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
+                return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
             and x.is_cuda
