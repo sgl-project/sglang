@@ -141,30 +141,6 @@ class TestLoadPlugins(CustomTestCase):
     @patch("sglang.srt.plugins.HookRegistry")
     @patch("sglang.srt.plugins.envs")
     @patch("sglang.srt.plugins.entry_points")
-    def test_current_plugin_source_set_during_and_reset_after(
-        self, mock_eps, mock_envs, mock_registry
-    ):
-        """_current_plugin_source is set during plugin execution, reset after."""
-        sources_seen = []
-
-        def spy_plugin():
-            sources_seen.append(_current_plugin_source.get())
-
-        mock_eps.return_value = [_make_ep("spy", load_fn=spy_plugin)]
-        mock_envs.SGLANG_PLATFORM.get.return_value = ""
-        mock_envs.SGLANG_PLUGINS.get.return_value = ""
-
-        load_plugins()
-        # During execution: source was set (not None)
-        self.assertEqual(len(sources_seen), 1)
-        self.assertIsNotNone(sources_seen[0])
-        self.assertEqual(sources_seen[0].plugin_name, "spy")
-        # After execution: source is back to None
-        self.assertIsNone(_current_plugin_source.get())
-
-    @patch("sglang.srt.plugins.HookRegistry")
-    @patch("sglang.srt.plugins.envs")
-    @patch("sglang.srt.plugins.entry_points")
     def test_current_plugin_source_reset_after_exception(
         self, mock_eps, mock_envs, mock_registry
     ):

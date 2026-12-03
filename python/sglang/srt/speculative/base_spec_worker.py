@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
     )
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
+logger = logging.getLogger(__name__)
+
 
 class HiCacheDraftMode(str, Enum):
     NONE = "none"
@@ -47,6 +50,8 @@ class HiCacheDraftPlan:
 def _can_pack_hicache_mtp(
     spec_algorithm: SpeculativeAlgorithm,
     draft_runners: tuple[ModelRunner, ...],
+    *,
+    target_pool,
 ) -> bool:
     is_nextn_mtp = (
         spec_algorithm.is_eagle()
@@ -59,7 +64,46 @@ def _can_pack_hicache_mtp(
         spec_algorithm.is_dspark()
         and uses_compressed_kv_attention(draft_runners[0].model_config.hf_config)
     )
-    return is_nextn_mtp or is_dspark_compressed_kv
+    if not (is_nextn_mtp or is_dspark_compressed_kv):
+        return False
+    memory = get_memory()
+    uses_host_pool = memory.enable_hierarchical_cache or (
+        not memory.enable_unified_cache_external_linker
+        and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+    )
+    if not uses_host_pool:
+        return True
+    draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+    if _packed_swa_rows_match_target(target_pool, draft_pools):
+        return True
+    logger.info("HiCache draft SWA page size differs from target; using DRAFT_SWA.")
+    return False
+
+
+def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
+    """Whether every packed draft SWA row fits the target SWA host pages.
+
+    A DSpark draft keeps its own architecture: a V4 draft under a V4.1 target
+    has 608 B rows against the target's 544 B pages, so it needs a DRAFT_SWA
+    sidecar instead of the target's packed SWA rows.
+    """
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if not isinstance(target_pool, DeepSeekV4TokenToKVPool):
+        return True
+    target_swa = target_pool.swa_kv_pool
+    if target_swa is None:
+        return True
+    target_row_bytes = target_swa.paged_buffer_info().page_bytes
+    for draft in draft_pools:
+        if not isinstance(draft, DeepSeekV4TokenToKVPool):
+            continue
+        draft_swa = draft.swa_kv_pool
+        if draft_swa is None:
+            continue
+        if draft_swa.paged_buffer_info().page_bytes != target_row_bytes:
+            return False
+    return True
 
 
 def _check_hicache_draft_dcp_layout(
@@ -326,7 +370,11 @@ class BaseSpecWorker(ABC):
             return HiCacheDraftPlan(
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
-        if _can_pack_hicache_mtp(spec_algorithm, draft_runners):
+        if _can_pack_hicache_mtp(
+            spec_algorithm,
+            draft_runners,
+            target_pool=target_model_runner.token_to_kv_pool,
+        ):
             _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
             target_model_runner.mtp_draft_device_pools = draft_pools
             target_mamba_pool = (
@@ -387,12 +435,14 @@ class BaseSpecWorker(ABC):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if self.draft_worker is not None:
             self.draft_worker.alloc_memory_pool(
                 memory_pool_config=memory_pool_config,
                 req_to_token_pool=req_to_token_pool,
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
             )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
