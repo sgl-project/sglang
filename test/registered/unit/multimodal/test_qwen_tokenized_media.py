@@ -413,6 +413,44 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     )
                     self.assertEqual(actual, expected)
 
+    def test_legacy_token_ids_preserve_literal_image_text(self):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        tokenizer = hf_processor.tokenizer
+        tokenizer.add_tokens(["<", "image", ">"])
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        reset_context()
+        publish(server_args, role="test")
+        config = _qwen3_vl_config()
+        config.model_type = "qwen3_5"
+        processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(processor.shutdown)
+        images = [Image.new("RGB", (64, 64))]
+        literal = tokenizer.encode("<image>", add_special_tokens=False)
+        vision = [START, IMAGE, END]
+        for ids in (literal + vision, vision + literal):
+            with self.subTest(ids=ids):
+                output = asyncio.run(
+                    processor.process_mm_data_async(
+                        images, ids, GenerateReqInput(input_ids=ids, image_data=images)
+                    )
+                )
+                self.assertEqual(len(output.mm_items), 1)
+                start, end = output.mm_items[0].offsets[0]
+                self.assertEqual(
+                    output.input_ids[start : end + 1], [IMAGE] * (end - start + 1)
+                )
+                collapsed = (
+                    output.input_ids[:start] + [IMAGE] + output.input_ids[end + 1 :]
+                )
+                self.assertEqual(collapsed, ids)
+
     def test_serving_output_matches_legacy_processor(self):
         """A model moved to token space must hand the scheduler the legacy output.
 
