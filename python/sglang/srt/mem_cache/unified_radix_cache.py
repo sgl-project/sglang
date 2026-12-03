@@ -2290,6 +2290,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self._finish_restore(req.kv)
 
     def discard_kv_cache_backup(self, backup: RetractionBackup) -> None:
+        """Release once; retry failures only while release progress is retained.
+
+        Success removes progress, so callers must not submit that backup again.
+        """
         key = id(backup)
         progress = self._backup_release_progress.get(key)
         if progress is None:
