@@ -885,7 +885,9 @@ jobs:
 
       # Bucket the recommended tests for both blocks in one invocation. The
       # script parses test/registered once and splits it into the per-commit
-      # (key path) and nightly=True (extra block) pools.
+      # (key path) and nightly=True (extra block) pools. extra-a is listed as an
+      # always-full suite: it is not bucketed, but its recommended/changed tests
+      # are reported as run by that job instead of "not run by this workflow".
       # Downstream jobs consume:
       #   only_tests_<suite>  union of both blocks' recommended files; each
       #                       pass filters its own registry pool against it
@@ -909,6 +911,7 @@ jobs:
             --changed-files pr_changed_files.txt \
             --suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3,extra-b-test-8-npu-a3,extra-b-test-16-npu-a3,extra-c-acc-test-2-npu-a3,extra-c-acc-test-16-npu-a3,extra-c-perf-test-2-npu-a3,extra-c-perf-test-16-npu-a3" \
             --key-path-suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3" \
+            --always-full-suites "extra-a-test-npu" \
             --extra-enabled "${{ needs.pr-gate-extra.outputs.opted-in == 'true' }}" \
             --diffusion-suites "multimodal-gen-test-1-npu-a3:1-npu,multimodal-gen-test-4-npu-a3:2-npu" \
             --case-map "$PWD/test_case_map.json" \

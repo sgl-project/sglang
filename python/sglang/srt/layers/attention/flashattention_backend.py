@@ -2190,6 +2190,10 @@ class FlashAttentionBackend(AttentionBackend):
                 )
             else:
                 q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                # Only the SM120 FA4 verify policy plans on max_seqlen_k; the FA3
+                # wrapper does not take the argument.
+                if forward_max_seqlen_k is not None:
+                    kwargs["max_seqlen_k"] = forward_max_seqlen_k
                 result = self.flash_attn_with_kvcache(
                     q=q,
                     k_cache=key_cache,
@@ -2199,7 +2203,6 @@ class FlashAttentionBackend(AttentionBackend):
                     cu_seqlens_q=cu_seqlens_q,
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
                     max_seqlen_q=max_seqlen_q,
-                    max_seqlen_k=forward_max_seqlen_k,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
                     window_size=window_size,
