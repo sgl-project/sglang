@@ -11,12 +11,14 @@ import os
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 from typing import Any, Dict, Type
 
 import torch
 from huggingface_hub import (
     hf_hub_download,
+    model_info,
     parse_local_safetensors_file_metadata,
     parse_safetensors_file_metadata,
     snapshot_download,
@@ -32,6 +34,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.weights.source import (
     filter_duplicate_precision_variant_safetensors,
+    is_metadata_only_component,
 )
 from sglang.srt.environ import envs
 
@@ -432,6 +435,14 @@ def _index_shard_names(index_path: str) -> list[str]:
         return sorted(set(json.load(f)["weight_map"].values()))
 
 
+def _header_parameter_counts(metadata) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for name, info in metadata.tensors.items():
+        if not name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+            counts[info.dtype] += info.parameter_count
+    return counts
+
+
 def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
     # the same files _list_safetensors_files loads, without its shard repair
     index_path = _select_safetensors_index_file(folder, _DEFAULT_SAFETENSORS_INDEX)
@@ -445,10 +456,9 @@ def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
         return None
     counts: Counter[str] = Counter()
     for shard in shards:
-        tensors = parse_local_safetensors_file_metadata(shard).tensors
-        for name, info in tensors.items():
-            if not name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
-                counts[info.dtype] += info.parameter_count
+        counts.update(
+            _header_parameter_counts(parse_local_safetensors_file_metadata(shard))
+        )
     return counts
 
 
@@ -474,7 +484,6 @@ def _hub_dit_parameter_counts(
         return Counter(shard_counts(shards[0]))
 
     # Overlap independent Hub range requests, not the checkpoint downloads.
-    from concurrent.futures import ThreadPoolExecutor
 
     counts: Counter[str] = Counter()
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -525,59 +534,131 @@ def dit_parameter_count(
     return sum(counts.values())
 
 
+def _component_shards(index, list_files, read_index):
+    """Select each component's serving shards; a partial snapshot is not a size estimate."""
+    shards = {}
+    for name, spec in index.items():
+        if not (
+            isinstance(spec, list)
+            and len(spec) >= 2
+            and isinstance(spec[0], str)
+            and isinstance(spec[1], str)
+        ):
+            continue
+        files = list_files(name)
+        selected = filter_duplicate_precision_variant_safetensors(
+            sorted(f for f in files if f.endswith(".safetensors"))
+        )
+        index_name = (
+            _DEFAULT_SAFETENSORS_INDEX
+            if _DEFAULT_SAFETENSORS_INDEX in files
+            else _unique_safetensors_index(
+                f for f in files if f.endswith(".safetensors.index.json")
+            )
+        )
+        if index_name:
+            selected = read_index(f"{name}/{index_name}")
+            if not selected or not set(selected).issubset(files):
+                raise FileNotFoundError(f"Incomplete shards for {name}")
+        else:
+            # An interrupted download may contain numbered shards but no index yet.
+            families = Counter(
+                match.groups()
+                for f in selected
+                if (match := re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.safetensors", f))
+            )
+            if any(count != int(total) for (_, total), count in families.items()):
+                raise FileNotFoundError(f"Incomplete shards for {name}")
+        if not selected:
+            if any(f.endswith(_UNSIZED_WEIGHT_SUFFIXES) for f in files):
+                raise ValueError(f"Cannot size non-safetensors weights for {name}")
+            if not is_metadata_only_component(name):
+                raise FileNotFoundError(f"No weights available for {name}")
+            continue
+        shards[name] = [f"{name}/{f}" for f in selected]
+    return shards
+
+
+def _component_sizes(shards, read_headers):
+    sizes = {}
+    for name, paths in shards.items():
+        counts = Counter()
+        for header in read_headers(paths):
+            counts.update(_header_parameter_counts(header))
+        if not counts or not counts.keys() <= _FLOAT_DTYPES:
+            return None
+        sizes[name] = (
+            sum(counts.values()),
+            sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
+        )
+    return sizes or None
+
+
+def _cached_component_sizes(root):
+    with open(os.path.join(root, "model_index.json")) as f:
+        shards = _component_shards(
+            json.load(f),
+            lambda name: os.listdir(os.path.join(root, name)),
+            lambda path: _index_shard_names(os.path.join(root, path)),
+        )
+    return _component_sizes(
+        shards,
+        lambda paths: (
+            parse_local_safetensors_file_metadata(os.path.join(root, p)) for p in paths
+        ),
+    )
+
+
+def _hub_component_sizes(repo_id, subfolder, revision):
+    # Pin the listing, indexes and header range requests to the same commit.
+    info = model_info(repo_id, revision=revision)
+    prefix = f"{subfolder}/" if subfolder else ""
+    files = defaultdict(set)
+    for sibling in info.siblings:
+        if sibling.rfilename.startswith(prefix):
+            folder, _, name = sibling.rfilename[len(prefix) :].rpartition("/")
+            files[folder].add(name)
+    if not info.sha or "model_index.json" not in files[""]:
+        return None
+
+    def local_json(path):
+        return hf_hub_download(repo_id, f"{prefix}{path}", revision=info.sha)
+
+    def header(path):
+        return parse_safetensors_file_metadata(
+            repo_id=repo_id, filename=f"{prefix}{path}", revision=info.sha
+        )
+
+    with open(local_json("model_index.json")) as f:
+        shards = _component_shards(
+            json.load(f),
+            files.__getitem__,
+            lambda path: _index_shard_names(local_json(path)),
+        )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return _component_sizes(shards, lambda paths: pool.map(header, paths))
+
+
 def checkpoint_component_sizes(
     model_path: str, *, subfolder: str | None, revision: str | None
 ) -> dict[str, tuple[int, int]] | None:
-    """(parameter count, stored bytes) of each model_index.json component of a
-    locally cached Diffusers checkpoint, from safetensors headers.
-
-    Weightless components (tokenizers, schedulers) are left out. None when any
-    component cannot be sized from local float safetensors (not cached, missing
-    shards, other formats, quantized weights).
-    """
+    """Count parameters and stored bytes per component without loading weights."""
     try:
         model_path = os.path.expanduser(model_path)
         if os.path.isdir(model_path):
-            root = model_path
-        elif os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
+            return _cached_component_sizes(os.path.join(model_path, subfolder or ""))
+        if os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
             return None
-        else:
+        try:
             root = snapshot_download(
                 repo_id=model_path,
                 revision=revision,
                 allow_patterns=["*model_index.json"],
                 local_files_only=True,
             )
-        if subfolder:
-            root = os.path.join(root, subfolder)
-        with open(os.path.join(root, "model_index.json")) as f:
-            # a component is a [library, class] pair; other lists, such as
-            # Qwen-Image-2.1-Turbo's sample_sigmas, are pipeline settings
-            components = [
-                name
-                for name, spec in json.load(f).items()
-                if isinstance(spec, list)
-                and len(spec) >= 2
-                and isinstance(spec[0], str)
-                and isinstance(spec[1], str)
-            ]
-        sizes = {}
-        for name in components:
-            folder = os.path.join(root, name)
-            # a component folder not yet downloaded raises here
-            files = os.listdir(folder)
-            if not any(file.endswith(".safetensors") for file in files):
-                if any(file.endswith(_UNSIZED_WEIGHT_SUFFIXES) for file in files):
-                    return None
-                continue
-            counts = _local_dit_parameter_counts(folder)
-            if not counts or not counts.keys() <= _FLOAT_DTYPES:
-                return None
-            sizes[name] = (
-                sum(counts.values()),
-                sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
-            )
-        return sizes
+            return _cached_component_sizes(os.path.join(root, subfolder or ""))
+        except (LocalEntryNotFoundError, FileNotFoundError):
+            return _hub_component_sizes(model_path, subfolder, revision)
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
         return None
@@ -618,15 +699,18 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     return True
 
 
+def _unique_safetensors_index(paths: Iterable[str]) -> str | None:
+    candidates = filter_duplicate_precision_variant_safetensors(sorted(paths))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _select_safetensors_index_file(model_path: str, preferred_name: str) -> str | None:
     preferred_path = os.path.join(str(model_path), preferred_name)
     if os.path.exists(preferred_path):
         return preferred_path
-
-    candidates = filter_duplicate_precision_variant_safetensors(
-        sorted(glob.glob(os.path.join(str(model_path), "*.safetensors.index.json")))
+    return _unique_safetensors_index(
+        glob.iglob(os.path.join(str(model_path), "*.safetensors.index.json"))
     )
-    return candidates[0] if len(candidates) == 1 else None
 
 
 def _list_safetensors_files(

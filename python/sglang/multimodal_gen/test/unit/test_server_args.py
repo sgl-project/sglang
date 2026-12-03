@@ -2515,6 +2515,21 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertFalse(args.text_encoder_cpu_offload)
         self.assertEqual(set(self._residency(args).values()), {RESIDENT})
 
+    def test_auto_tier_preserves_explicit_encoder_placement(self):
+        for kwargs, expected in (
+            ({"text_encoder_cpu_offload": True}, COMPONENT_OFFLOAD),
+            (
+                {"component_residency": ["text_encoder=layerwise-offload"]},
+                LAYERWISE_OFFLOAD,
+            ),
+        ):
+            with self.subTest(kwargs=kwargs):
+                args = self._zimage_turbo(
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, **kwargs
+                )
+                self.assertEqual(args.residency_mode("text_encoder"), expected)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
     def test_auto_tier_sizes_weights_in_their_serving_precision(self):
         # fits twice in 45 GiB at bf16; the fp32-stored bytes would not
         args = self._zimage_turbo(
