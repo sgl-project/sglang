@@ -1,6 +1,7 @@
 """CPU contracts of the monokernel registry, checks, routing, coverage and copies."""
 
 import inspect
+import os
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -100,6 +101,23 @@ UNCHECKED = replace(
 )
 # a DSpark draft at 2 draft tokens with anchor sampling: 1-token blocks
 ONE_TOKEN_DRAFT = replace(SPEC, tokens_per_request=lambda model: 1)
+# the 51 captured verify batch sizes of a DSpark serving recipe
+RECIPE_BS = [*range(1, 9), *range(10, 33, 2), *range(40, 65, 4), *range(72, 257, 8)]
+# a monokernel up to 48 rows and wide layers up to 256 for 6- and 4-row verify steps
+WIDE_WIDTHS = tuple(
+    sorted(
+        {*range(1, 49)}
+        | {t * bs for t in (4, 6) for bs in RECIPE_BS if 48 < t * bs <= 256}
+    )
+)
+BUILT_WIDTHS = []
+WIDE_SPEC = replace(
+    SPEC,
+    devices={
+        "gfx950": DeviceLimits(widths=WIDE_WIDTHS, tp_sizes=(2, 4), resident_blocks=256)
+    },
+    build=lambda model, hf, ctx: BUILT_WIDTHS.append(ctx.widths) or FakeBuilt(),
+)
 
 
 def server_args(**kw):
@@ -130,7 +148,9 @@ def batch(mode, bs, rows):
     )
 
 
-def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
+def install(
+    *, archs, lookups=None, is_load_observed=False, model_type="fake", hooks=None
+):
     """install_monokernel_forward on an Lm, as rank 0 of two whose gathered lookups
     are lookups, or as the only rank."""
     lm = Lm()
@@ -149,7 +169,7 @@ def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
         binding.install_monokernel_forward(
             model=lm,
             hf_config=SimpleNamespace(architectures=archs, model_type=model_type),
-            capture_tail_hooks=[],
+            capture_tail_hooks=[] if hooks is None else hooks,
         )
     return lm
 
@@ -456,7 +476,7 @@ class TestMonokernelFramework(CustomTestCase):
         with capturing:
             for bs in (2, 4):  # the check waits for every captured size
                 check(runner(capture_bs=[2, 4]), None, batch("decode", bs, bs), bs)
-        self.assertTrue(check.is_done)
+        self.assertEqual(check.done, {1})
         # a step pads up to a captured graph that holds it: only a served key past
         # the largest graph of its mode runs eagerly
         eager = binding._eager_keys(served=served, captured=check.captured.values())
@@ -473,7 +493,7 @@ class TestMonokernelFramework(CustomTestCase):
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
             for draft_step in (batch("decode", 1, 1), batch("draft_extend_v2", 1, 4)):
                 check(runner(capture_bs=[1], is_draft_worker=True), None, draft_step, 1)
-            self.assertFalse(check.is_done)
+            self.assertEqual(check.done, set())
             self.assertEqual(check.captured, {})
             # the target's own runner is still checked
             with self.assertRaisesRegex(ValueError, "none of the 1 captured decode"):
@@ -506,6 +526,139 @@ class TestMonokernelFramework(CustomTestCase):
                 ("target_verify", 8, 48),
             ],
         )
+
+    def _install_dspark(self, env, *, graphs=True):
+        """Install WIDE_SPEC on a DSpark target at 6 tokens a request, the recipe's
+        capture sizes, and ``env``; return the served keys, built widths and hooks."""
+        registry.register(
+            backend=BACKEND, architecture="Wide", path=f"{__name__}:WIDE_SPEC"
+        )
+        config = with_phase(default_cuda_graph_config(), Phase.DECODE, bs=RECIPE_BS)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="DSPARK",
+                speculative_num_draft_tokens=6,
+                **(
+                    {"cuda_graph_config": config}
+                    if graphs
+                    else {"disable_cuda_graph": True}
+                ),
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        names = ("SGLANG_DSPARK_VERIFY_WIDTHS", "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS")
+        hooks = []
+        with patch.dict(os.environ, env):
+            for name in names:
+                if name not in env:
+                    os.environ.pop(name, None)
+            lm = install(archs=["Wide"], is_load_observed=True, hooks=hooks)
+        served, _ = lm._monokernel_unread_metadata
+        return served, BUILT_WIDTHS.pop(), hooks
+
+    def test_an_extra_verify_width_routes_its_own_keys(self):
+        served, widths, hooks = self._install_dspark({})
+        # off: the full width's keys only, as before the extra widths existed
+        full_bs = [bs for bs in RECIPE_BS if 6 * bs in WIDE_WIDTHS]
+        self.assertEqual(
+            served,
+            {
+                ShapeKey(
+                    forward_mode="target_verify", batch_size=bs, tokens_per_request=6
+                )
+                for bs in full_bs
+            },
+        )
+        self.assertEqual(widths, tuple(6 * bs for bs in full_bs))
+        self.assertEqual(len(hooks), 1)
+        on = {"SGLANG_DSPARK_VERIFY_WIDTHS": "4"}
+        served_on, widths_on, _ = self._install_dspark(on)
+        narrow_bs = [bs for bs in RECIPE_BS if bs <= 64]
+        self.assertEqual(len(narrow_bs), 27)
+        narrow = {
+            ShapeKey(forward_mode="target_verify", batch_size=bs, tokens_per_request=4)
+            for bs in narrow_bs
+        }
+        self.assertEqual(served_on, served | narrow)
+        self.assertEqual(
+            widths_on, tuple(sorted({*widths, *(4 * b for b in narrow_bs)}))
+        )
+        # the bs limit bounds the narrow keys
+        served_16, _, _ = self._install_dspark(
+            {**on, "SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS": "16"}
+        )
+        self.assertEqual(
+            sorted(k.batch_size for k in served_16 - served),
+            [bs for bs in RECIPE_BS if bs <= 16],
+        )
+        # eager: every width of whole requests, the narrow ones up to the bs limit
+        served_eager, _, _ = self._install_dspark(on, graphs=False)
+        narrow_eager = {k for k in served_eager if k.tokens_per_request == 4}
+        self.assertEqual(
+            sorted(k.batch_size for k in narrow_eager),
+            sorted({w // 4 for w in WIDE_WIDTHS if w % 4 == 0 and w // 4 <= 64}),
+        )
+
+    def test_a_draft_keeps_its_own_tokens(self):
+        draft = replace(WIDE_SPEC, tokens_per_request=lambda model: 5)
+        with patch.object(binding, "find_spec", return_value=(draft, "")):
+            served, _, _ = self._install_dspark({"SGLANG_DSPARK_VERIFY_WIDTHS": "4"})
+        self.assertEqual({k.tokens_per_request for k in served}, {5})
+
+    def test_each_verify_width_has_its_capture_check(self):
+        def keys(tokens, sizes):
+            return {
+                ShapeKey(
+                    forward_mode="target_verify",
+                    batch_size=bs,
+                    tokens_per_request=tokens,
+                )
+                for bs in sizes
+            }
+
+        served = frozenset(keys(6, [1, 2]) | keys(4, [1, 2, 4]))
+        check = binding._CaptureCheck(spec=SPEC, isa="gfx950", served=served)
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            self.assertLogs(binding.logger, level="INFO") as logs,
+        ):
+            for bs in (1, 2):
+                check(
+                    runner(capture_bs=[1, 2]),
+                    None,
+                    batch("target_verify", bs, 6 * bs),
+                    6 * bs,
+                )
+            self.assertEqual(check.done, {6})
+            # the narrow runner captures its own sizes after the full width's
+            for bs in (1, 2, 4):
+                check(
+                    runner(capture_bs=[1, 2, 4]),
+                    None,
+                    batch("target_verify", bs, 4 * bs),
+                    4 * bs,
+                )
+            self.assertEqual(check.done, {6, 4})
+            # a recapture of a finished width is not checked again
+            check(runner(capture_bs=[1]), None, batch("target_verify", 1, 4), 4)
+        lines = [r.getMessage() for r in logs.records]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("target_verify steps of batch size [1, 2] x 6 tokens", lines[0])
+        self.assertIn("(2 of 2 captured decode graphs)", lines[0])
+        self.assertIn(
+            "target_verify steps of batch size [1, 2, 4] x 4 tokens", lines[1]
+        )
+        # a width none of whose graphs runs the monokernels is refused
+        check = binding._CaptureCheck(
+            spec=SPEC, isa="gfx950", served=frozenset(keys(6, [1]))
+        )
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            check(runner(capture_bs=[1]), None, batch("target_verify", 1, 6), 6)
+            with self.assertRaisesRegex(ValueError, "none of the 1 captured decode"):
+                check(runner(capture_bs=[8]), None, batch("target_verify", 8, 32), 32)
 
     def test_the_nvidia_megakernel_flag_selects_the_msa_backend(self):
         for field, backend in (
