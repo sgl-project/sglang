@@ -147,6 +147,61 @@ class TestMemoryBounds(CustomTestCase):
         self.assertGreaterEqual(search.min_kv_capacity(part), floor)
         self.assertGreater(value, free_value)
 
+    def test_linear_state_is_charged_at_the_largest_stage_on_every_rank(self):
+        m = _example()
+        speed = [1.0, 0.9, 1.1, 1.0]
+
+        def capacity(part):
+            stages = [
+                HYBRID[sum(part[:s]) : sum(part[: s + 1])]
+                for s in range(len(part))
+            ]
+            # Match main's fixed --max-mamba-cache-size pool: even a stage with
+            # fewer linear layers pays for the largest stage's state.
+            state = max(k.count("linear_attention") for k in stages) * 1e9
+            return min(
+                (80e9 - len(k) * 4e9 - state - (6e9 if s == 3 else 0))
+                / (k.count("full_attention") * 20000)
+                for s, k in enumerate(stages)
+            )
+
+        floor = capacity(ppa.default_partition(48, 4))
+        self.assertAlmostEqual(floor, 283333.3333333333)
+        # Previously selected: its last stage falls 5.9% below the floor.
+        self.assertAlmostEqual(capacity((13, 13, 10, 12)), 266666.6666666667)
+        part, report = ppa.resolve(
+            kinds=HYBRID,
+            pp_rank=0,
+            pp_size=4,
+            all_gather=lambda row: [_row(s, f) for s, f in enumerate(speed)],
+            measure=lambda: (1.0, 0),
+            pre_model_load_bytes=100e9,
+            mem_fraction_static=0.8,
+            m=m,
+            proxy_tokens=0,
+        )
+        self.assertGreaterEqual(capacity(part), floor)
+        self.assertEqual(report["kv_floor_tokens"], int(floor))
+        self.assertEqual(report["kv_tokens_min"], int(capacity(part)))
+
+        # Check the objective across different linear-layer caps, including ties.
+        search = ppa._Search(HYBRID, m, 4, None, 0)
+
+        def key(p):
+            costs = [round(c, 6) for c in _costs(search, p, speed)]
+            return max(costs), round(sum(c * c for c in costs), 6), p
+
+        feasible = [
+            p
+            for p in _splits(48, 4)
+            if all(
+                set(HYBRID[sum(p[:s]) : sum(p[: s + 1])]) == set(HYBRID)
+                for s in range(4)
+            )
+            and capacity(p) >= floor
+        ]
+        self.assertEqual(part, min(feasible, key=key))
+
     def test_activation_headroom_bounds_the_stage_that_sends_the_largest_proxy(self):
         """A stage's activations grow with its end layer here; its headroom outside
         the static pools must stay non-negative."""
@@ -360,6 +415,30 @@ class TestMaybeApply(CustomTestCase):
             ):
                 self._run("1.0,1.3", weight_cache_mode=mode)
             resolve.assert_not_called()
+
+    def test_hicache_storage_requires_layer_aware_keys_before_measuring(self):
+        with (
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+            patch.object(ppa, "resolve") as resolve,
+            self.assertRaisesRegex(
+                RuntimeError, "rank 0: .*hicache-storage-key-scheme unified.*wrong layers"
+            ),
+        ):
+            self._run("1.0,1.3", hicache_storage_backend="file")
+        resolve.assert_not_called()
+        for backend, scheme in (("file", "unified"), (None, "rank-suffix")):
+            with (
+                self.subTest(backend=backend, scheme=scheme),
+                envs.SGLANG_PP_LAYER_PARTITION.override(None),
+            ):
+                self.assertEqual(
+                    self._run(
+                        "1.0,1.3",
+                        hicache_storage_backend=backend,
+                        hicache_storage_key_scheme=scheme,
+                    ),
+                    ("5,3", (0, 5)),
+                )
 
     def test_proxy_tokens_use_the_prefill_limit_and_keep_headroom_binding(self):
         m = ppa.PPPartitionCostModel(proxy_bytes_per_token=[0.0] + [1e6] * 7 + [0.0])

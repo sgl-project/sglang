@@ -50,6 +50,8 @@ class PPPartitionCostModel(
     # KV capacity bound, on when kv_bytes_per_token is set: a stage's KV token
     # capacity is what its static memory holds after weights and per-layer state.
     layer_weight_bytes: Dict[str, float] = {}
+    # Models a fixed --max-mamba-cache-size pool, not the ratio-based default.
+    # Every stage pays for the largest stage's linear-attention layer count.
     layer_state_bytes: Dict[str, float] = {}
     kv_bytes_per_token: Dict[str, float] = {}
     first_stage_weight_bytes: float = 0.0
@@ -174,6 +176,7 @@ class _Search:
         pp_size: int,
         memory: Optional[StageMemory],
         proxy_tokens: int,
+        max_linear_layers: Optional[int] = None,
     ) -> None:
         self.num_layers = len(kinds)
         self.m = m
@@ -183,9 +186,14 @@ class _Search:
         # Prefix sums over the layers, so any stage's totals cost O(1).
         self._cost = _prefix([m.layer_cost.get(k, 1.0) for k in kinds])
         self._kv = _prefix([m.kv_bytes_per_token.get(k, 0.0) for k in kinds])
+        self._linear = _prefix([k == "linear_attention" for k in kinds])
+        self.max_linear_layers = (
+            int(self._linear[-1]) if max_linear_layers is None else max_linear_layers
+        )
         self._used = _prefix(
             [
-                m.layer_weight_bytes.get(k, 0.0) + m.layer_state_bytes.get(k, 0.0)
+                m.layer_weight_bytes.get(k, 0.0)
+                + (m.layer_state_bytes.get(k, 0.0) if k != "linear_attention" else 0.0)
                 for k in kinds
             ]
         )
@@ -213,12 +221,13 @@ class _Search:
             cost += self.m.last_stage_cost
         return cost
 
-    def kv_capacity(self, s: int, start: int, n: int) -> float:
+    def kv_capacity(self, s: int, start: int, n: int, max_linear_layers: int) -> float:
         """Tokens of KV the stage holds; inf without a KV model or KV layers."""
         per_token = self._kv[start + n] - self._kv[start]
         if self.memory is None or per_token <= 0:
             return math.inf
         used = self._used[start + n] - self._used[start]
+        used += max_linear_layers * self.m.layer_state_bytes.get("linear_attention", 0.0)
         if s == 0:
             used += self.m.first_stage_weight_bytes
         if s == self.pp_size - 1:
@@ -227,7 +236,13 @@ class _Search:
 
     def min_kv_capacity(self, part: Sequence[int]) -> float:
         starts = [sum(part[:s]) for s in range(len(part))]
-        return min(self.kv_capacity(s, starts[s], n) for s, n in enumerate(part))
+        max_linear_layers = int(
+            max(self._linear[start + n] - self._linear[start] for start, n in zip(starts, part))
+        )
+        return min(
+            self.kv_capacity(s, starts[s], n, max_linear_layers)
+            for s, n in enumerate(part)
+        )
 
     def headroom(self, s: int, start: int, n: int) -> float:
         """Bytes left outside the static pools after the stage's activations."""
@@ -243,6 +258,8 @@ class _Search:
         return self.memory.free_bytes[s] - used
 
     def feasible(self, s: int, start: int, n: int, kv_floor_tokens: float) -> bool:
+        if self._linear[start + n] - self._linear[start] > self.max_linear_layers:
+            return False
         if any(count[start + n] == count[start] for count in self._required):
             return False
         # A negative first/last-stage intercept fits stages of many layers only.
@@ -250,7 +267,9 @@ class _Search:
             return False
         if self.headroom(s, start, n) < 0:
             return False
-        return kv_floor_tokens <= 0 or self.kv_capacity(s, start, n) >= kv_floor_tokens
+        return kv_floor_tokens <= 0 or (
+            self.kv_capacity(s, start, n, self.max_linear_layers) >= kv_floor_tokens
+        )
 
     def best(
         self,
@@ -302,8 +321,22 @@ def best_partition(
     >= kv_floor_tokens KV tokens and a non-negative activation headroom (when the
     cost model defines them).
     Returns the split and its slowest stage's cost."""
-    search = _Search(kinds, m, len(speed), memory, proxy_tokens)
-    value, part = search.best(speed, kv_floor_tokens=kv_floor_tokens)
+    total_linear = kinds.count("linear_attention")
+    # Main charges every rank for the largest stage's linear-state pool. For a
+    # fixed cap that charge is constant, so the stage-local DP remains valid.
+    # Enumerating all possible maxima includes the optimum at its exact charge.
+    caps = (total_linear,)
+    if memory is not None and kv_floor_tokens > 0 and m.layer_state_bytes.get("linear_attention", 0.0):
+        caps = range(math.ceil(total_linear / len(speed)), total_linear + 1)
+    best = (math.inf, math.inf, ())
+    for max_linear_layers in caps:
+        search = _Search(kinds, m, len(speed), memory, proxy_tokens, max_linear_layers)
+        value, part = search.best(speed, kv_floor_tokens=kv_floor_tokens)
+        if not part or value > best[0]:
+            continue
+        squares, part = search.best(speed, kv_floor_tokens=kv_floor_tokens, cap=value)
+        best = min(best, (value, squares, part))
+    value, _, part = best
     if not part:
         raise RuntimeError(
             f"no PP split of {len(kinds)} layers over {len(speed)} stages keeps "
@@ -314,7 +347,6 @@ def best_partition(
             )
             + " on every stage"
         )
-    _, part = search.best(speed, kv_floor_tokens=kv_floor_tokens, cap=value)
     return part, value
 
 
@@ -531,7 +563,7 @@ def maybe_apply(
 
     from sglang.srt.distributed.parallel_state import get_world_group
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_model, get_parallel, get_schedule
+    from sglang.srt.runtime_context import get_memory, get_model, get_parallel, get_schedule
 
     par = get_parallel()
     if (
@@ -558,6 +590,15 @@ def maybe_apply(
             "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
             "--weight-cache-mode daemon or client: weight-cache daemons load the "
             "default split in separate processes and do not receive the auto split"
+        )
+    elif (
+        get_memory().hicache_storage_backend is not None
+        and get_memory().hicache_storage_key_scheme != "unified"
+    ):
+        preflight = (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO with --hicache-storage-backend requires "
+            "--hicache-storage-key-scheme unified: rank-suffix keys omit layer ranges, "
+            "so different auto splits can silently load KV for the wrong layers"
         )
     elif not torch.cuda.is_available():
         preflight = "SGLANG_ENABLE_PP_PARTITION_AUTO needs CUDA GPUs"
