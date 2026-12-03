@@ -12,6 +12,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.models.dflash import candidate_topk
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.speculative.bench_drafter import override_draft_sampling
 from sglang.srt.speculative.dflash_utils import _get_dflash_config
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
@@ -231,6 +232,8 @@ def propose_lilicorr_block(
         if sampling_enabled
         else torch.ones(bs, dtype=torch.bool, device=device)
     )
+    if sampling_enabled:
+        override_draft_sampling(temperatures=temperatures, greedy_mask=greedy_mask)
     selected, q_rows = head.select_with_proposal(
         uniforms=torch.rand(bs, slots, dtype=torch.float32, device=device),
         temperatures=temperatures,
@@ -335,6 +338,9 @@ class LiLiCorrDraftSampler:
                 force_greedy=self._force_greedy.flag,
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
+            )
+            override_draft_sampling(
+                temperatures=self.temperatures[:bs], greedy_mask=self.greedy_mask[:bs]
             )
         hidden_size = hidden_states.shape[-1]
         pass_hidden = hidden_states.view(bs, self.block_size, hidden_size)[:, 1:, :]
