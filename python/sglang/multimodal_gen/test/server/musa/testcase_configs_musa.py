@@ -132,7 +132,6 @@ TWO_GPU_MUSA_CASES: list[DiffusionTestCase] = [
             modality="video",
             custom_validator="video",
             num_gpus=2,
-            extras=["--disable-conditioning-cache"],
         ),
         TI2V_sampling_params,
         run_consistency_check=False,
