@@ -2,16 +2,10 @@
 
 ``--schedule-policy peek-lpm`` keeps one radix tree whose leaves are the
 requests in the waiting queue, maintained incrementally (a request is inserted
-when it joins the queue and removed when it leaves) instead of rebuilt per
-scheduling pass. Requests that share a prefix share the tree's path for it, so
-per-prefix questions about the queue (how many waiting requests will read this
-prefix, how far does each waiting request match the KV cache) are answered once
-per shared prefix rather than once per request.
-
-With the Python tree core, the tree also ranks the queue without matching
-every request against the KV cache: a native mirror of the cache tree's token
-structure (kept current through ``UnifiedTreeCore.structure_observer``) is
-co-walked with the pending tree once, so each shared prefix is compared once.
+when it joins the queue and removed when it leaves). Instead of matching every
+request against the KV cache, the scheduler co-walks this tree once with a
+native mirror of the cache tree's token structure (kept current through
+``UnifiedTreeCore.structure_observer``), so each shared prefix is compared once.
 
 Scope: the walk covers a device-only, page_size 1, FULL-attention cache on the
 Python tree core, for requests without a cache namespace. The boundary is
@@ -42,61 +36,48 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
-def peek_available() -> bool:
-    return _PendingTree is not None
-
-
-def _require_peek(what: str) -> None:
-    if _PendingTree is None:
-        raise ImportError(
-            f"{what} requires the 'peek' package; install it with "
-            '`pip install "sglang[peek]"`.'
-        )
-
-
 class PendingQueueTree:
     """The waiting queue as a radix tree, kept in sync by diffing membership.
 
     ``sync`` reconciles the tree with the queue it is given: new requests are
     inserted, departed ones removed. Reconciling observed membership (instead of
     hooking every queue mutation) tolerates every path that changes the queue:
-    arrivals, admission, aborts and retraction. A retracted request that comes
-    back is a departure followed by a new arrival, so its tokens are re-read.
+    arrivals, admission, aborts and retraction.
     """
 
     def __init__(self) -> None:
-        _require_peek("--schedule-policy peek-lpm")
+        if _PendingTree is None:
+            raise ImportError(
+                "--schedule-policy peek-lpm requires the 'peek' package; "
+                'install it with `pip install "sglang[peek]"`.'
+            )
         self.tree = _PendingTree()
         self._rid_to_int: Dict[str, int] = {}
         self._next_int = 0
-        self._held: Set[str] = set()
+        # rid -> output length when inserted (see sync).
+        self._held: Dict[str, int] = {}
         # Held requests the walk cannot rank (see Scope); fixed per request.
         self._unwalkable: Set[str] = set()
         self._tree_cache: Optional[BasePrefixCache] = None
         self._mirror: Optional[_CacheMirrorObserver] = None
         self._walk_memo: Tuple[Optional[Tuple[int, int]], Dict[int, int]] = (None, {})
 
-    def __len__(self) -> int:
-        return len(self._held)
-
-    def rid_int(self, rid: str) -> int:
-        """The tree's integer id for a request currently held."""
-        return self._rid_to_int[rid]
-
     def sync(self, waiting_queue: List[Req]) -> None:
-        current = {r.rid for r in waiting_queue}
+        # Keyed by output length too: a retracted request returns under its rid
+        # with more output, possibly with no pass between that saw it leave (the
+        # scheduler skips ranking an empty queue). Waiting requests never grow.
+        current = {r.rid: len(r.output_ids) for r in waiting_queue}
         held = self._held
         if current == held:
             return
-        for rid in held - current:
-            self.tree.discard(self._rid_to_int.pop(rid))
-            self._unwalkable.discard(rid)
-        arrived = current - held
-        if arrived:
-            for r in waiting_queue:
-                if r.rid in arrived:
-                    arrived.discard(r.rid)
-                    self._insert(r)
+        to_int = self._rid_to_int
+        for rid, n in held.items():
+            if current.get(rid) != n:
+                self.tree.discard(to_int.pop(rid))
+                self._unwalkable.discard(rid)
+        for r in waiting_queue:
+            if r.rid not in to_int:
+                self._insert(r)
         self._held = current
 
     def _insert(self, req: Req) -> None:

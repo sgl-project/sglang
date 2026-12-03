@@ -25,7 +25,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
-_HAS_PEEK = pending_tree_mod.peek_available()
+_HAS_PEEK = pending_tree_mod._PendingTree is not None
 
 
 def _make_req(rid, ids):
@@ -76,7 +76,7 @@ class TestPendingQueueTree(CustomTestCase):
         self.assertEqual(t.tree.pending_demand([1, 2]), 2)
         self.assertEqual(t.tree.pending_demand([1, 2, 3]), 1)
         t.sync([b])
-        self.assertEqual(len(t), 1)
+        self.assertEqual(len(t._held), 1)
         self.assertEqual(t.tree.pending_demand([1, 2]), 1)
         self.assertEqual(t.tree.pending_demand([1, 2, 3]), 0)
 
@@ -93,18 +93,23 @@ class TestPendingQueueTree(CustomTestCase):
         t = pending_tree_mod.PendingQueueTree()
         t.sync([_make_req("a", [1, 2, 3])])
         t.sync([_make_req("b", [7, 8, 9])])
-        self.assertEqual(len(t), 1)
+        self.assertEqual(len(t._held), 1)
         self.assertEqual(t.tree.pending_demand([1, 2, 3]), 0)
         self.assertEqual(t.tree.pending_demand([7, 8, 9]), 1)
 
     def test_retracted_request_is_reinserted_with_its_output(self):
-        t = pending_tree_mod.PendingQueueTree()
-        r = _make_req("a", [1, 2, 3])
-        t.sync([r])
-        t.sync([])
-        r.output_ids = array("q", [4, 5])
-        t.sync([r])
-        self.assertEqual(t.tree.tokens(t.rid_int("a")), [1, 2, 3, 4, 5])
+        # With or without a pass that saw the request leave (the scheduler does
+        # not rank an empty queue), it comes back with the output it generated.
+        for seen_leaving in (True, False):
+            t = pending_tree_mod.PendingQueueTree()
+            r = _make_req("a", [1, 2, 3])
+            t.sync([r])
+            if seen_leaving:
+                t.sync([])
+            r.output_ids = array("q", [4, 5])
+            t.sync([r])
+            self.assertEqual(t.tree.tokens(t._rid_to_int["a"]), [1, 2, 3, 4, 5])
+            self.assertEqual(len(t._held), 1)
 
     def test_out_of_scope_cache_keeps_no_tree(self):
         # A non-unified cache is outside the walk's scope: peek-lpm keeps no
@@ -184,7 +189,7 @@ class TestCacheMirrorObserver(CustomTestCase):
         t = pending_tree_mod.PendingQueueTree()
         t.sync(reqs)
         hits = t.tree.compute_main_hits_mirror(obs.mirror)
-        return [hits.get(t.rid_int(r.rid), 0) for r in reqs]
+        return [hits.get(t._rid_to_int[r.rid], 0) for r in reqs]
 
     def test_add_split_remove(self):
         root, obs = self._mirror()
@@ -257,9 +262,9 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         sp = _policy("peek-lpm", self.cache)
         q = [self._req("a", [1, 2, 3, 4]), self._req("b", [9, 9])]
         sp.calc_priority(q)
-        self.assertEqual(len(sp.pending_tree), 2)
+        self.assertEqual(len(sp.pending_tree._held), 2)
         sp.calc_priority(q[1:])
-        self.assertEqual(len(sp.pending_tree), 1)
+        self.assertEqual(len(sp.pending_tree._held), 1)
 
     def test_namespaced_request_blocks_walk_only_while_waiting(self):
         sp = _policy("peek-lpm", self.cache)
