@@ -58,32 +58,54 @@ def _text(value):
 
 
 class TestDeepseekV41ImageResize(CustomTestCase):
+    # The public Flash-1017 vision configuration permits these aspect ratios.
+    config = SimpleNamespace(
+        vision_patch_size=14,
+        vision_downsample_ratio=3,
+        vision_max_n_token=1024,
+        vision_min_pixels=295936,
+        vision_max_wh_ratio=None,
+    )
+
     def test_narrow_image_retains_one_pixel_of_content(self):
-        # The public Flash-1017 vision configuration permits these aspect ratios.
-        config = SimpleNamespace(
-            vision_patch_size=14,
-            vision_downsample_ratio=3,
-            vision_max_n_token=1024,
-            vision_min_pixels=295936,
-            vision_max_wh_ratio=None,
-        )
         for size in ((1, 50_000), (100_000, 1)):
             with self.subTest(size=size):
                 image = Image.new("RGB", size, "white")
-                pixels, plan, lh, lw = prepare_image_gpu(image, config)
+                pixels, plan, lh, lw = prepare_image_gpu(image, self.config)
                 self.assertEqual(
                     min(plan["resize_h"], plan["resize_w"]),
                     1,
                     "The resize would discard the source image",
                 )
-                pil_patches, _, _, pil_lh, pil_lw = patchify_image(image, config)
+                pil_patches, _, _, pil_lh, pil_lw = patchify_image(image, self.config)
                 self.assertEqual((lh, lw), (pil_lh, pil_lw))
                 self.assertEqual(
                     (pil_patches[:, 0] == 1).sum().item(),
                     max(plan["resize_h"], plan["resize_w"]),
                 )
+                # CPU and CUDA normalization can differ by one BF16 step
+                # at the gray padding value.
                 torch.testing.assert_close(
-                    materialize_image_gpu(pixels, plan), pil_patches, rtol=0, atol=0
+                    materialize_image_gpu(pixels, plan),
+                    pil_patches,
+                    rtol=0,
+                    atol=2**-15,
+                )
+
+    def test_one_pixel_wide_image_resize_preserves_pixel_values(self):
+        """Resize a varying column to detect errors hidden by constant colors."""
+        rng = torch.Generator().manual_seed(2026)
+        for height in (20_000, 50_000):
+            with self.subTest(height=height):
+                rgb = torch.randint(
+                    256, (height, 1, 3), generator=rng, dtype=torch.uint8
+                )
+                image = Image.fromarray(rgb.numpy())
+                pixels, plan, _, _ = prepare_image_gpu(image, self.config)
+                expected, *_ = patchify_image(image, self.config)
+                # Allow one uint8 level after interpolation and BF16 rounding.
+                torch.testing.assert_close(
+                    materialize_image_gpu(pixels, plan), expected, rtol=0, atol=3 / 256
                 )
 
 

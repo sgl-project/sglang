@@ -186,6 +186,10 @@ def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
     # fusing the two passes into one float resize diverges on high-contrast images.
     for size in ((x.shape[-2], target[1]), target):
         if x.shape[-2:] != size:
+            # The contiguous antialiased resize can read incorrect values
+            # when resizing a single column. Use the channels-last path there.
+            if x.shape[-1] == 1:
+                x = x.to(memory_format=torch.channels_last)
             x = (
                 F.interpolate(
                     x, size=size, mode="bicubic", align_corners=False, antialias=True
