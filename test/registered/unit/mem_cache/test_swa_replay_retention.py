@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sglang.srt.mem_cache.kv.advance import retire_window_rows
+from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -85,6 +86,29 @@ class TestReplayRetention(unittest.TestCase):
         self.assertEqual(retire(32576, retain_floor=30000), 29952)
         # Freed rows stay freed.
         self.assertEqual(retire(32576, previous=32256), 32256)
+
+
+class TestComponentPassesReplayTail(unittest.TestCase):
+    """SWAComponent's retirement calls must hand the replay tail to the storage."""
+
+    def make(self, replay):
+        component = object.__new__(SWAComponent)
+        cache = Mock()
+        cache.window_reprefill_tail_tokens.return_value = replay
+        component.cache = cache
+        component.sliding_window_size = 128
+        component._window_sub_pool = "swa"
+        return component, cache.kv_storage.return_value.advance
+
+    def test_free_out_of_window_slots(self):
+        for replay in (0, 128):
+            component, advance = self.make(replay)
+            req = Mock()
+            component.free_out_of_window_slots(req, 32575, Mock())
+            advance.assert_called_once()
+            self.assertEqual(advance.call_args.args, (req, 32575))
+            self.assertEqual(advance.call_args.kwargs["reprefill_tail_tokens"], replay)
+            component.cache.window_reprefill_tail_tokens.assert_called_with(req)
 
 
 if __name__ == "__main__":
