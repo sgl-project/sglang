@@ -141,7 +141,7 @@ impl ChatHistory {
     }
 }
 
-pub(super) fn forwarded_ids_field(raw: &Value) -> Result<Option<&Value>, &'static str> {
+fn forwarded_ids_field(raw: &Value) -> Result<Option<&Value>, &'static str> {
     match &raw["kv_transfer_params"] {
         Value::Null => Ok(None),
         Value::Object(params) => Ok(params.get("prompt_token_ids").filter(|ids| !ids.is_null())),
@@ -149,10 +149,10 @@ pub(super) fn forwarded_ids_field(raw: &Value) -> Result<Option<&Value>, &'stati
     }
 }
 
-fn parse_forwarded_prompt_token_ids(
+pub(super) fn parse_forwarded_prompt_token_ids(
     raw: &Value,
     vocab_size: u64,
-) -> Result<Option<TokenIds>, &'static str> {
+) -> Result<Option<Vec<u32>>, &'static str> {
     let Some(ids) = forwarded_ids_field(raw)? else {
         return Ok(None);
     };
@@ -170,10 +170,9 @@ fn parse_forwarded_prompt_token_ids(
             item.as_u64()
                 .filter(|&id| id < vocab_size)
                 .and_then(|id| u32::try_from(id).ok())
-                .map(i64::from)
                 .ok_or(INVALID_IDS)
         })
-        .collect::<Result<TokenIds, _>>()?;
+        .collect::<Result<Vec<u32>, _>>()?;
     if contains_media(&raw["messages"]) {
         return Err("forwarded prompt_token_ids cannot be combined with media content");
     }
@@ -192,6 +191,7 @@ impl ChatBody {
                 parse_forwarded_prompt_token_ids(&raw, args.model_config.vocab_size)
                     .map_err(serde::de::Error::custom)?
         {
+            let forwarded = forwarded.into_iter().map(i64::from).collect::<TokenIds>();
             if input_ids
                 .as_ref()
                 .is_some_and(|existing| existing != &forwarded)

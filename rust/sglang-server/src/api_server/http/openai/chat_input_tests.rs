@@ -35,6 +35,12 @@ struct Intake {
     stops: Vec<String>,
     stop_token_ids: Option<Vec<i64>>,
     ignore_eos: bool,
+    rid: String,
+    cache_salt: Option<String>,
+    extra_key: Option<String>,
+    top_k: i64,
+    max_new_tokens: Option<i64>,
+    bootstrap_room: Option<i64>,
 }
 
 struct NoMedia;
@@ -173,6 +179,12 @@ fn app_with_tokenizer(
                             stops: generate.sampling_params.stop_strs.clone(),
                             stop_token_ids: generate.sampling_params.stop_token_ids.clone(),
                             ignore_eos: generate.sampling_params.ignore_eos,
+                            rid: request.rid.client_facing().to_owned(),
+                            cache_salt: generate.cache_salt.clone(),
+                            extra_key: generate.extra_key.clone(),
+                            top_k: generate.sampling_params.top_k,
+                            max_new_tokens: generate.sampling_params.max_new_tokens,
+                            bootstrap_room: generate.bootstrap_room,
                         })
                         .unwrap();
                     chunk(request.rid.as_str(), "ok", true)
@@ -411,6 +423,7 @@ async fn forwarded_prompt_ids_reach_generation_without_rendering() {
                 args.model_config.is_multimodal = multimodal;
             });
             for (mut body, supplied) in [
+                (json!({}), false),
                 (json!({"kv_transfer_params": null}), false),
                 (json!({"kv_transfer_params": {}}), false),
                 (
@@ -447,6 +460,65 @@ async fn forwarded_prompt_ids_reach_generation_without_rendering() {
 }
 
 #[tokio::test]
+async fn lowered_forwarded_prompt_preserves_generation_and_routing_fields() {
+    let fixture = reference::fixture("shared-jinja");
+    let (app, intake, encodes) = forwarding_app(&fixture, true, |args| {
+        args.enable_request_header_overrides = true;
+    });
+    let forwarded = json!({
+        "messages": [{"role": "user", "content": "red"}],
+        "kv_transfer_params": {"prompt_token_ids": [2, 3]},
+    });
+    let mut body = forwarded.clone();
+    body["rid"] = "forwarded-rid".into();
+    body["cache_salt"] = "tenant-a".into();
+    body["extra_key"] = "prefix-a".into();
+    body["top_k"] = 4.into();
+    body["stop_token_ids"] = json!([5, 6]);
+    body["max_tokens"] = 0.into();
+    body["bootstrap_room"] = 700.into();
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("x-override-bootstrap-room", "900")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = oneshot(app.clone(), req).await;
+    assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
+    let observed = intake.try_recv().unwrap();
+    assert_eq!(observed.ids, [2, 3]);
+    assert!(observed.pretokenized);
+    assert_eq!(observed.rid, "forwarded-rid");
+    assert_eq!(observed.cache_salt.as_deref(), Some("tenant-a"));
+    assert_eq!(observed.extra_key.as_deref(), Some("prefix-a"));
+    assert_eq!(observed.top_k, 4);
+    assert_eq!(observed.stop_token_ids, Some(vec![5, 6]));
+    assert_eq!(observed.max_new_tokens, Some(0));
+    assert_eq!(observed.bootstrap_room, Some(900));
+
+    let mut unloaded = forwarded.clone();
+    unloaded["lora_path"] = "finance".into();
+    assert_chat_rejected(&app, &unloaded, "LoRA adapter 'finance' is not loaded").await;
+    assert!(intake.is_empty());
+
+    let mut parallel = forwarded;
+    parallel["n"] = 2.into();
+    parallel["bootstrap_host"] = "127.0.0.1".into();
+    parallel["bootstrap_port"] = 8998.into();
+    parallel["bootstrap_room"] = 700.into();
+    let resp = post_json(app, "/v1/chat/completions", parallel).await;
+    assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
+    let mut rooms = Vec::new();
+    for choice in intake.try_iter() {
+        assert_eq!(choice.ids, [2, 3]);
+        assert!(choice.pretokenized);
+        rooms.push(choice.bootstrap_room.unwrap());
+    }
+    rooms.sort_unstable();
+    assert_eq!(rooms, [700, 701]);
+    assert_eq!(encodes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn forwarded_prompt_ids_survive_continuation_and_tool_choice() {
     let fixture = reference::fixture("shared-jinja");
     let continuation = &reference::case(&fixture, "text_parts_continuation")["request"];
@@ -477,7 +549,9 @@ async fn assert_chat_rejected(app: &Router, body: &impl std::fmt::Display, expec
     assert_eq!(resp.status(), 400, "{body}");
     let err = body_json(resp).await;
     assert!(
-        err["error"]["message"].as_str().unwrap().contains(expected),
+        err.get("error").unwrap_or(&err)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(expected)),
         "{body}: {err}"
     );
 }
@@ -511,6 +585,11 @@ async fn forwarding_preserves_request_validation_and_rejects_invalid_ids() {
         }
         body["kv_transfer_params"] = json!({"prompt_token_ids": [3]});
         for (field, value, expected) in [
+            (
+                "input_ids",
+                json!(false),
+                "input_ids must be an array of integers",
+            ),
             ("input_ids", json!([]), "input_ids cannot be empty"),
             (
                 "input_ids",
@@ -524,21 +603,42 @@ async fn forwarding_preserves_request_validation_and_rejects_invalid_ids() {
                 "reasoning_effort must be one of",
             ),
             (
+                "model",
+                json!("model:adapter"),
+                if lowering {
+                    "LoRA adapter 'adapter' is not loaded"
+                } else {
+                    "asks for LoRA adapter"
+                },
+            ),
+            ("n", json!(0), "n must be at least 1"),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            assert_chat_rejected(&app, &invalid, expected).await;
+        }
+        assert!(intake.is_empty());
+        for (field, value, typed_error) in [
+            (
                 "tools",
                 json!([{"type": "function", "function": {"name": "ping"}}]),
                 "tool calls require --tool-call-parser",
             ),
-            ("model", json!("model:adapter"), "asks for LoRA adapter"),
-            ("n", json!(0), "n must be at least 1"),
             (
                 "max_tokens",
                 json!(0),
                 "max_completion_tokens must be positive",
             ),
         ] {
-            let mut invalid = body.clone();
-            invalid[field] = value;
-            assert_chat_rejected(&app, &invalid, expected).await;
+            let mut request = body.clone();
+            request[field] = value;
+            if lowering {
+                let resp = post_json(app.clone(), "/v1/chat/completions", request).await;
+                assert_eq!(resp.status(), 200, "{field}: {}", body_json(resp).await);
+                assert_eq!(intake.try_recv().unwrap().ids, [3]);
+            } else {
+                assert_chat_rejected(&app, &request, typed_error).await;
+            }
         }
         assert!(intake.is_empty());
     }
@@ -547,15 +647,17 @@ async fn forwarding_preserves_request_validation_and_rejects_invalid_ids() {
         (u64::MAX, "4294967296", invalid_ids),
         (u64::MAX, "18446744073709551616", invalid_ids),
     ] {
-        let (app, intake, _) = forwarding_app(&fixture, false, |args| {
-            args.model_config.vocab_size = vocab;
-        });
         // Keep the integer literal intact through HTTP, including values above u64::MAX.
         let body = r#"{"model":"model","messages":[{"role":"user","content":"red"}],
             "kv_transfer_params":{"prompt_token_ids":[TOKEN_ID]}}"#
             .replace("TOKEN_ID", id);
-        assert_chat_rejected(&app, &body, expected).await;
-        assert!(intake.is_empty());
+        for lowering in [false, true] {
+            let (app, intake, _) = forwarding_app(&fixture, lowering, |args| {
+                args.model_config.vocab_size = vocab;
+            });
+            assert_chat_rejected(&app, &body, expected).await;
+            assert!(intake.is_empty());
+        }
     }
 }
 

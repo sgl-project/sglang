@@ -765,8 +765,15 @@ impl ChatFormatter {
     /// text-ID reuse. Callers also check the architecture (MossVL) and lossy round trips.
     #[cfg(feature = "tokenizer")]
     pub fn can_reuse_multimodal_text_ids(&self, tokenizer: &dyn crate::TextTokenizer) -> bool {
-        matches!(self, Self::HuggingFace { jinja: Some(_), .. })
-            && tokenizer.encode("", true).is_ok_and(|ids| ids.is_empty())
+        matches!(
+            self,
+            Self::HuggingFace { jinja: Some(_), .. }
+                | Self::KimiK25 { .. }
+                | Self::Glm53(..)
+                | Self::Qwen38 { .. }
+                | Self::Step3p5 { .. }
+                | Self::MiniMaxM3 { .. }
+        ) && tokenizer.encode("", true).is_ok_and(|ids| ids.is_empty())
     }
 
     /// Render and encode the request through one set of SGLang prompt rules.
@@ -1199,6 +1206,17 @@ mod multimodal_text_ids_tests {
         assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Err(
             ProcessorError::Tokenize("probe failed".into())
         ))));
+    }
+
+    #[test]
+    fn qwen38_reuses_text_ids_when_empty_encoding_has_no_special_tokens() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/parity/qwen3.8-27b.json"))
+                .unwrap();
+        let formatter = ChatFormatter::from_tokenizer_config(&fixture).unwrap();
+        assert!(matches!(formatter, ChatFormatter::Qwen38 { .. }));
+        assert!(formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![]))));
+        assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![1]))));
     }
 
     #[test]

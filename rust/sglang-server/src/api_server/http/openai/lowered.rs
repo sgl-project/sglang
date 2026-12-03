@@ -328,12 +328,30 @@ fn lower_value(
         // The typed handler combines the conversation delimiters with request stops.
         return None;
     }
-    if state.server_args.accept_forwarded_prompt_token_ids
-        && !matches!(super::chat::forwarded_ids_field(raw), Ok(None))
-    {
-        // Typed `chat.rs` validates and maps forwarded `prompt_token_ids`.
-        return None;
-    }
+    let forwarded_ids = if state.server_args.accept_forwarded_prompt_token_ids {
+        let ids = super::chat::parse_forwarded_prompt_token_ids(
+            raw,
+            state.server_args.model_config.vocab_size,
+        )
+        .ok()?;
+        if ids.is_some()
+            && (raw.get("input_ids").is_some_and(|value| !value.is_null())
+                || ChatFormatter::validate_pretokenized_chat(
+                    Some(formatter),
+                    raw,
+                    state.server_args.model_config.model_type.as_deref(),
+                    &state.server_args.default_chat_template_kwargs,
+                    false,
+                )
+                .is_err())
+        {
+            // Typed `chat.rs` handles top-level `input_ids` checks and validation errors.
+            return None;
+        }
+        ids
+    } else {
+        None
+    };
     let headers = OpenAiHeaders {
         routing_key,
         custom_labels: None,
@@ -344,13 +362,14 @@ fn lower_value(
         &headers,
         &openai.settings,
         &openai.model,
-        |request| {
-            openai.render(
+        |request| match forwarded_ids {
+            Some(ids) => Some(ids),
+            None => openai.render(
                 formatter,
                 request,
                 &state.server_args.default_chat_template_kwargs,
                 render_declined,
-            )
+            ),
         },
         Some(openai.pieces.clone()),
     )
