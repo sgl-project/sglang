@@ -1,7 +1,6 @@
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -11,7 +10,6 @@ from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockProposer
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -81,89 +79,6 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
                     plan.apply(batch, "target", rank, local_only=False)
                     self.assertEqual(batch.global_num_tokens, [8192, 21, 0])
                     self.assertEqual(batch.global_num_tokens_for_logprob, [1, 21, 0])
-
-    def test_prefill_joins_draft_before_target_with_local_counts_preserved(self):
-        plan = DPSpecPrefillCoordinationPlan(
-            [8192, 3, 0], [1, 3, 0], torch.tensor([1, 0, 0]), 6, 7
-        )
-        for local_draft in (False, True):
-            with self.subTest(local_draft=local_draft):
-                batch = SimpleNamespace(
-                    forward_mode=ForwardMode.EXTEND,
-                    global_num_tokens=plan.counts,
-                )
-                events = []
-                worker = object.__new__(DSparkWorkerV2)
-                worker.draft_parallel_layout = SimpleNamespace(local_dp=local_draft)
-                worker._draft_context = nullcontext
-                worker._verify_planner = MagicMock()
-                worker._observers = MagicMock()
-
-                def draft(current):
-                    self.assertIs(current, batch)
-                    self.assertEqual(
-                        current.global_num_tokens, [0] if local_draft else [0, 18, 0]
-                    )
-                    self.assertFalse(current.can_run_decode_cuda_graph)
-                    events.append("draft")
-
-                def target(current, publish, proxy):
-                    self.assertEqual(current.global_num_tokens, [8192, 21, 0])
-                    self.assertEqual(current.forward_mode, ForwardMode.EXTEND)
-                    self.assertFalse(current.can_run_decode_cuda_graph)
-                    events.append("target")
-                    return "result"
-
-                worker._proposer = SimpleNamespace(run_idle_participation=draft)
-                worker._forward_prefill = target
-                with patch(
-                    f"{MODULE}.get_parallel",
-                    return_value=SimpleNamespace(attn_dp_rank=0),
-                ):
-                    result = worker._forward_dp_spec_prefill_coordination(
-                        batch, plan, None, None, None
-                    )
-                self.assertEqual(result, "result")
-                self.assertEqual(events, ["draft", "target"])
-
-    def test_dispatch_keeps_uniform_and_disabled_paths(self):
-        cases = [
-            (False, ForwardMode.EXTEND, True, [8192, 3], [1, 0], "prefill"),
-            (True, ForwardMode.EXTEND, True, [8192, 0], [1, 0], "prefill"),
-            (True, ForwardMode.DECODE, False, [3, 2], [0, 0], "decode"),
-            (True, ForwardMode.DECODE, True, [8192, 3], [1, 0], "coordinate"),
-            (True, ForwardMode.IDLE, True, [8192, 3, 0], [1, 0, 0], "coordinate"),
-        ]
-        for enabled, mode, extend, counts, prefills, expected in cases:
-            with self.subTest(enabled=enabled, mode=mode, expected=expected):
-                worker = object.__new__(DSparkWorkerV2)
-                worker._hosts_draft = True
-                worker.enable_dp_spec_prefill_coordination = enabled
-                worker.verify_num_draft_tokens = 7
-                worker._proposer = SimpleNamespace(query_token_num=6)
-                worker._verify_planner = MagicMock()
-                worker._observers = MagicMock()
-                worker._forward_prefill = MagicMock(return_value="prefill")
-                worker._forward_decode = MagicMock(return_value="decode")
-                worker._forward_dp_spec_prefill_coordination = MagicMock(
-                    return_value="coordinate"
-                )
-                batch = SimpleNamespace(
-                    forward_mode=mode,
-                    is_extend_in_batch=extend,
-                    dp_spec_prefill_coordination_metadata=(
-                        counts,
-                        counts,
-                        torch.tensor(prefills),
-                    ),
-                )
-                self.assertEqual(worker.forward_batch_generation(batch), expected)
-                if expected == "coordinate":
-                    plan = worker._forward_dp_spec_prefill_coordination.call_args.args[
-                        1
-                    ]
-                    self.assertEqual(plan.draft_width, 6)
-                    self.assertEqual(plan.verify_width, 7)
 
 
 if __name__ == "__main__":

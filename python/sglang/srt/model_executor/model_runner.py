@@ -117,6 +117,7 @@ from sglang.srt.layers.cp.utils import (
     is_cp_active,
     is_mla_cp_enabled,
 )
+from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
@@ -128,7 +129,7 @@ from sglang.srt.layers.offloader import (
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
+from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -148,6 +149,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
+    resolve_moe_skips_dp_pad_rows,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -254,6 +256,7 @@ from sglang.srt.runtime_context import (
     set_global_dwdp_manager,
 )
 from sglang.srt.sampling.sampling_observer import SamplingObserver
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.watermarking.interface import WatermarkEngine
 from sglang.srt.sampling.watermarking.runtime import make_watermark_engine
@@ -448,6 +451,9 @@ class ModelRunner:
         self.capture_head_hooks = []
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
+        # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
+        # target's.
+        self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.mtp_draft_device_pools = ()
         self.mtp_draft_mamba_pools = ()
@@ -783,6 +789,7 @@ class ModelRunner:
             layer_info=self.layer_info,
             forward_stream=self.forward_stream,
             req_to_token_pool=self.req_to_token_pool,
+            sampling_params_pool=self.sampling_params_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             memory_pool_config=self.memory_pool_config,
             draft_model_idx=self.draft_model_idx,
@@ -1116,6 +1123,7 @@ class ModelRunner:
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool
+        self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
@@ -1254,6 +1262,13 @@ class ModelRunner:
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+        if get_parallel().dcp_enabled:
+            # The owned route reads the replicated buffers prepared above.
+            init_dcp_prefill_crossover(
+                model=self.model,
+                attn_backend=self.attn_backend,
+                partial_dtype=self.dtype,
+            )
 
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of
@@ -1496,6 +1511,7 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
@@ -1768,6 +1784,13 @@ class ModelRunner:
 
             return UnoDecodeCudaGraphRunner
 
+        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+            BeamDecodeCudaGraphRunner,
+        )
+
+        if BeamDecodeCudaGraphRunner.enabled(self.spec_algorithm):
+            return BeamDecodeCudaGraphRunner
+
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
             DecodeCudaGraphRunner,
         )
@@ -1958,7 +1981,7 @@ class ModelRunner:
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
+            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
         if (
             forward_batch.replace_embeds is not None
             and forward_batch.replace_positions is not None
@@ -2047,7 +2070,6 @@ class ModelRunner:
         ):
             placement.on_forward_end(forward_batch)
 
-        no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
             not self.is_draft_worker
             and (experts_capturer := get_global_experts_capturer()) is not None
@@ -2056,7 +2078,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
@@ -2064,7 +2085,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         output.kv_weight_version_record = KvWeightVersionRecord.maybe_capture(
@@ -2764,6 +2784,7 @@ class ModelRunner:
         load_config: LoadConfig,
     ) -> None:
         self.model = new_model
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(new_model)
         # The record says what model this PROCESS serves; a draft's weight
         # update is not that (its own state is on the runner).
         if not self.is_draft_worker:

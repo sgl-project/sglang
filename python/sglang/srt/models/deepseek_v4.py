@@ -90,7 +90,9 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_reduce,
+    dp_attn_tp_shard,
     dp_gather_replicate,
+    dp_shard_sizes,
     dp_slot_in,
     get_global_dp_buffer_len,
     is_allocation_symmetric,
@@ -231,10 +233,10 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
-# NPU-only: bind torch_npu here so _compute_q_b / _forward_prepare can call
-# torch_npu.npu_rms_norm directly (imports elsewhere aren't visible in this module).
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 
 class MhcOps(NamedTuple):
@@ -393,31 +395,6 @@ def _flashinfer_hc_pre(
 
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-
-
-def _tbo_collective_sizes(
-    rank_sizes: List[int], attn_tp_size: int
-) -> Tuple[List[int], List[int]]:
-    # Collapse attention-TP replicas into DP counts and split each count into TP shards.
-    if attn_tp_size < 1 or len(rank_sizes) % attn_tp_size != 0:
-        raise ValueError(f"Invalid TBO topology: {len(rank_sizes)=}, {attn_tp_size=}")
-
-    dp_sizes = []
-    tp_sizes = []
-    for start in range(0, len(rank_sizes), attn_tp_size):
-        replicas = rank_sizes[start : start + attn_tp_size]
-        if any(size != replicas[0] for size in replicas):
-            raise ValueError(f"TBO token counts differ within attention TP: {replicas}")
-        if replicas[0] % attn_tp_size != 0:
-            raise ValueError(
-                f"TBO token count {replicas[0]} is not divisible by "
-                f"attention TP size {attn_tp_size}"
-            )
-        dp_sizes.append(replicas[0])
-        tp_sizes.extend([replicas[0] // attn_tp_size] * attn_tp_size)
-    return dp_sizes, tp_sizes
-
-
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -2139,7 +2116,7 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2510,7 +2487,7 @@ class MQALayer(MqaAttentionBase):
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
             if self.q_head_norm:
-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
@@ -3110,10 +3087,10 @@ class MQALayer(MqaAttentionBase):
                 )
                 o = Mxfp8SwizzledInput(*out) if fuse_mxfp8_quant else out[0]
             elif self.use_npu_arch35_mxfp8_wo_a:
-                o, o_scale = torch_npu.npu_dynamic_mx_quant(
+                o, o_scale = npu_quant_ops.dynamic_mx_quant(
                     o, dst_type=torch.float8_e4m3fn
                 )
-                o = torch_npu.npu_transpose_quant_batchmatmul(
+                o = npu_matmul_ops.transpose_quant_batchmatmul(
                     o,
                     self.wo_a.weight,
                     dtype=torch.bfloat16,
@@ -3221,6 +3198,10 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
+        if _is_gfx95_supported and not defer_all_reduce:
+            fused_o = _hip.fused_wo_b(self, o)
+            if fused_o is not None:
+                return fused_o
         o, _ = self.wo_b(
             o.flatten(1) if isinstance(o, torch.Tensor) else o,
             skip_all_reduce=defer_all_reduce,
@@ -4541,12 +4522,11 @@ class DeepseekV4Model(nn.Module):
             tp_group.all_gather_into_tensor(gathered, local_lens)
             gathered_cpu = gathered.tolist()
             dp_rank = get_parallel().attn_dp_rank
-            attn_tp_rank = get_parallel().attn_tp_rank
             parent_sizes = forward_batch.global_num_tokens_cpu
             parent_dp_offset = sum(parent_sizes[: dp_slot_in(parent_sizes)])
             for idx, child in enumerate(children):
                 rank_sizes = [gathered_cpu[r][idx] for r in range(world)]
-                dp_sizes, tp_sizes = _tbo_collective_sizes(rank_sizes, attn_tp_size)
+                dp_sizes, tp_sizes = dp_shard_sizes(rank_sizes, attn_tp_size)
                 child.global_num_tokens_cpu = dp_sizes
                 child.global_num_tokens_gpu = gathered[::attn_tp_size, idx].contiguous()
                 child.global_dp_buffer_len = sum(dp_sizes)
@@ -4566,15 +4546,14 @@ class DeepseekV4Model(nn.Module):
                     padded_ids = local_ids[:rows]
                 else:
                     padded_ids = local_ids
-                local_ids_shard = padded_ids.tensor_split(attn_tp_size)[
-                    attn_tp_rank
-                ].contiguous()
                 gids = torch.empty(
                     (sum(dp_sizes),),
                     dtype=local_ids.dtype,
                     device=local_ids.device,
                 )
-                tp_group.all_gatherv(local_ids_shard, sizes=tp_sizes, output=gids)
+                tp_group.all_gatherv(
+                    dp_attn_tp_shard(padded_ids, tp_sizes), sizes=tp_sizes, output=gids
+                )
                 child._tbo_global_input_ids = gids
 
         try:
@@ -5466,6 +5445,12 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+
+        if _is_gfx95_supported:
+            # only MQALayer routes wo_b through _hip.fused_wo_b
+            _hip.prepare_fused_wo_b(
+                [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
+            )
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(

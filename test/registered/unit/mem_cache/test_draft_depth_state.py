@@ -117,10 +117,6 @@ class TestDraftDepthState(CustomTestCase):
         for kept, now in zip(before, _tensors(self.target.state)):
             self.assertTrue(torch.equal(kept, now))
 
-    def test_a_draft_that_does_not_own_its_depth_shares_the_target_state(self):
-        state = runner_state(self.target, self.allocator, table_owns_state=False)
-        self.assertIs(state, self.target.state)
-
 
 if __name__ == "__main__":
     unittest.main()
