@@ -209,6 +209,94 @@ class TestMediaArtifactProcessor(CustomTestCase):
         finally:
             processor.close()
 
+    def test_lazy_pil_envelope_is_unwrapped_before_admission(self):
+        for key in ("image", "url"):
+            with self.subTest(key=key):
+                lazy_buffer = io.BytesIO()
+                Image.new("RGB", (9, 9), "navy").save(lazy_buffer, format="PNG")
+                lazy_image = Image.open(io.BytesIO(lazy_buffer.getvalue()))
+                processor = _Processor()
+
+                async def reject_cached():
+                    with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                        with (
+                            media_budget(),
+                            patch.object(
+                                PngImagePlugin.PngImageFile,
+                                "copy",
+                                side_effect=AssertionError(
+                                    "copied before pixel admission"
+                                ),
+                            ),
+                            patch.object(
+                                processor.mm_preprocess_cache,
+                                "lookup_or_claim_many",
+                                side_effect=AssertionError(
+                                    "claimed work before admission"
+                                ),
+                            ),
+                        ):
+                            with self.assertRaisesRegex(
+                                ValueError, "request pixel budget"
+                            ):
+                                await processor.prepare_media_artifacts(
+                                    [{key: lazy_image}]
+                                )
+
+                async def reject_uncached():
+                    with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                        with (
+                            media_budget(),
+                            patch.object(
+                                PngImagePlugin.PngImageFile,
+                                "copy",
+                                side_effect=AssertionError(
+                                    "copied before pixel admission"
+                                ),
+                            ),
+                        ):
+                            with self.assertRaisesRegex(
+                                ValueError, "request pixel budget"
+                            ):
+                                await processor.prepare_media_artifacts_without_cache(
+                                    [{key: lazy_image}]
+                                )
+
+                try:
+                    asyncio.run(reject_cached())
+                    asyncio.run(reject_uncached())
+                finally:
+                    processor.close()
+
+        valid_buffer = io.BytesIO()
+        Image.new("RGB", (8, 8), "olive").save(valid_buffer, format="PNG")
+        valid_image = Image.open(io.BytesIO(valid_buffer.getvalue()))
+        processor = _Processor()
+
+        async def valid_controls():
+            with media_budget():
+                cached = await processor.prepare_media_artifacts(
+                    [{"image": valid_image}]
+                )
+                self.assertEqual(cached[0].feature.size, (8, 8))
+                warm = await processor.prepare_media_artifacts([{"image": valid_image}])
+                self.assertEqual(warm[0].feature.size, (8, 8))
+                self.assertEqual(len(processor.batches), 1)
+                uncached = await processor.prepare_media_artifacts_without_cache(
+                    [{"url": valid_image}]
+                )
+                self.assertEqual(uncached[0].feature.size, (8, 8))
+                other = await processor.prepare_media_artifacts_without_cache(
+                    [{"image": valid_image}]
+                )
+                self.assertEqual(other[0].feature.size, (8, 8))
+
+        try:
+            asyncio.run(valid_controls())
+        finally:
+            processor.close()
+        self.assertEqual(len(processor.batches), 3)
+
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
         malformed_png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLJSwAAAABJRU5ErkJggg=="

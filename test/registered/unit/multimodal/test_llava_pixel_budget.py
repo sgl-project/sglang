@@ -1,6 +1,8 @@
 import asyncio
 import io
+import os
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -153,6 +155,37 @@ class TestLlavaPixelBudget(CustomTestCase):
         finally:
             processor.cpu_executor.shutdown()
             processor.io_executor.shutdown()
+
+    def test_admission_timeout_does_not_replace_or_submit_pool(self):
+        for timeout in ("0", "1"):
+            with self.subTest(timeout=timeout):
+                processor = _processor()
+                processor._replace_broken_cpu_executor = unittest.mock.Mock()
+
+                def slow_header(data):
+                    time.sleep(2)
+                    return real_image_size_from_header(data)
+
+                async def exercise():
+                    with unittest.mock.patch.dict(
+                        os.environ, {"REQUEST_TIMEOUT": timeout}
+                    ):
+                        with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64), media_budget():
+                            with self.assertRaises(asyncio.TimeoutError):
+                                await processor._process_single_image(
+                                    _png("navy"), None, None
+                                )
+
+                try:
+                    with unittest.mock.patch.object(
+                        llava_module, "image_size_from_header", side_effect=slow_header
+                    ):
+                        asyncio.run(exercise())
+                finally:
+                    processor.cpu_executor.shutdown()
+                    processor.io_executor.shutdown()
+                processor._replace_broken_cpu_executor.assert_not_called()
+                self.assertEqual(processor.cpu_executor.calls, 0)
 
 
 if __name__ == "__main__":

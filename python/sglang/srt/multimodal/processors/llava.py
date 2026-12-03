@@ -156,31 +156,36 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
             executor = self.cpu_executor
             timeout = int(os.environ.get("REQUEST_TIMEOUT", "10"))
             deadline = loop.time() + timeout
+            # Admit aggregate pixels in the parent before independent CPU
+            # processes receive a fresh request-local budget. Do not open
+            # encoded images on the event loop or when limits are disabled.
+            pixel_budget = get_image_pixel_budget()
+            if pixel_budget is not None:
+                try:
+                    remaining = max(0.0, deadline - loop.time())
+                    if isinstance(image_input, Image.Image):
+                        pixel_budget.charge(image_input.size)
+                    else:
+                        image_size = await asyncio.wait_for(
+                            asyncio.get_running_loop().run_in_executor(
+                                self.io_executor,
+                                image_size_from_header,
+                                image_input,
+                            ),
+                            timeout=remaining,
+                        )
+                        pixel_budget.charge(image_size)
+                except CLIENT_MEDIA_EXCEPTIONS as error:
+                    raise ValueError(
+                        f"Error while processing image: {error}"
+                    ) from error
+            # ProcessPoolExecutor.submit() can itself block after a worker
+            # exits. Keep submission off the request event loop so the
+            # timeout can still replace the failed pool.
+            remaining = max(0.0, deadline - loop.time())
+            if remaining <= 0:
+                raise asyncio.TimeoutError
             try:
-                # Admit aggregate pixels in the parent before independent CPU
-                # processes receive a fresh request-local budget. Do not open
-                # encoded images on the event loop or when limits are disabled.
-                pixel_budget = get_image_pixel_budget()
-                if pixel_budget is not None:
-                    try:
-                        if isinstance(image_input, Image.Image):
-                            pixel_budget.charge(image_input.size)
-                        else:
-                            image_size = (
-                                await asyncio.get_running_loop().run_in_executor(
-                                    self.io_executor,
-                                    image_size_from_header,
-                                    image_input,
-                                )
-                            )
-                            pixel_budget.charge(image_size)
-                    except CLIENT_MEDIA_EXCEPTIONS as error:
-                        raise ValueError(
-                            f"Error while processing image: {error}"
-                        ) from error
-                # ProcessPoolExecutor.submit() can itself block after a worker
-                # exits. Keep submission off the request event loop so the
-                # timeout can still replace the failed pool.
                 process_future = await asyncio.wait_for(
                     asyncio.to_thread(
                         executor.submit,
@@ -191,7 +196,7 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
                         grid_pinpoints,
                         self._processor,
                     ),
-                    timeout=timeout,
+                    timeout=remaining,
                 )
                 remaining = max(0.0, deadline - loop.time())
                 return await asyncio.wait_for(

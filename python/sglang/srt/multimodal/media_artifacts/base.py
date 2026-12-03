@@ -188,9 +188,15 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        if isinstance(source, Image.Image):
+        admission_source = source
+        if isinstance(source, Mapping) and "format" not in source:
+            if "url" in source:
+                admission_source = source["url"]
+            elif "image" in source:
+                admission_source = source["image"]
+        if isinstance(admission_source, Image.Image):
             # Lazy PIL inputs can allocate their pixels during snapshot/copy.
-            admit_image_pixels(source.size)
+            admit_image_pixels(admission_source.size)
         return snapshot_media(source)
 
     def _snapshot_media_with_image_size(
