@@ -371,6 +371,16 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # Storage read time per page over recent fully read batches and the
+    # time.monotonic() of the newest one, written by the prefetch reader;
+    # None until a batch has been read from the attached backend.
+    prefetch_seconds_per_page: Optional[float] = None
+    prefetch_read_observed_at: float = 0.0
+    # EWMAs of the pages and of the seconds of a read batch.
+    _prefetch_read_ewma: Optional[tuple[float, float]] = None
+    # False for KV-sharded File I/O: a rank reads only the pages it owns and
+    # still reports the whole batch, so its time is not the batch's read time.
+    _samples_prefetch_read: bool = True
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
 
@@ -841,6 +851,7 @@ class HiCacheController:
                 self.page_get_func = self._page_get_zero_copy
                 self.page_set_func = self._page_set_zero_copy
             elif kv_sharded_store:
+                self._samples_prefetch_read = False
                 self.page_get_func = self._kv_sharded_page_get
                 self.page_set_func = self._kv_sharded_page_set
 
@@ -914,6 +925,10 @@ class HiCacheController:
         self.storage_backend = None
         self.storage_backend_type = None
         self.enable_storage = False
+        # The next backend is measured from its own reads.
+        self._prefetch_read_ewma = None
+        self.prefetch_seconds_per_page = None
+        self._samples_prefetch_read = True
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.
@@ -1415,6 +1430,20 @@ class HiCacheController:
             count += 1
         return count
 
+    def _observe_prefetch_read(self, num_pages: int, seconds: float) -> None:
+        # A short last batch pays the per-call cost for few pages; averaging
+        # pages and seconds separately keeps it from standing for a full batch.
+        previous = self._prefetch_read_ewma
+        if previous is None:
+            pages, total = float(num_pages), seconds
+        else:
+            # Weight of the newest batch: arbitrary.
+            pages = 0.7 * previous[0] + 0.3 * num_pages
+            total = 0.7 * previous[1] + 0.3 * seconds
+        self._prefetch_read_ewma = (pages, total)
+        self.prefetch_seconds_per_page = total / pages
+        self.prefetch_read_observed_at = time.monotonic()
+
     def _kv_sharded_page_get(
         self, operation, hash_values, host_indices, extra_info=None
     ) -> int:
@@ -1458,6 +1487,7 @@ class HiCacheController:
                 # Get one batch token, and update the completed_tokens if succeed
                 extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
 
+                read_start = time.monotonic()
                 try:
                     hit_pages = self._page_transfer_kv_batch(
                         operation,
@@ -1466,6 +1496,10 @@ class HiCacheController:
                         extra_info,
                         kv_derived_transfers,
                     )
+                    if self._samples_prefetch_read and hit_pages == len(batch_hashes):
+                        self._observe_prefetch_read(
+                            hit_pages, time.monotonic() - read_start
+                        )
                 except Exception:
                     logger.exception(
                         "HiCache prefetch transfer failed for request %s",

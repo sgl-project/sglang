@@ -486,6 +486,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         None  # metrics collector for the cache
     )
     cache_controller: Optional[HiCacheController] = None
+
     buffer_pipeline: Optional[BufferModePipeline] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches with an L3 storage backend and storage metrics enabled.
@@ -848,6 +849,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         Caches without deferred backups have nothing to flush.
         """
         pass
+
+    def observe_prefill_tokens(self, num_tokens: int) -> None:
+        """Called once per prefill batch with its input tokens."""
 
     def take_events(self):
         return [] if self.kv_events is None else self.kv_events.take()
