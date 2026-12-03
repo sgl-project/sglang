@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -48,6 +49,10 @@ def resolve_hbm_segment_bytes(
 
 
 def _fabric_supported(device: int) -> bool:
+    # Follow Mooncake's NVLink transport: MC_USE_NVLINK_IPC other than "0"
+    # selects CUDA IPC, which needs cudaMalloc memory, e.g. on nodes without IMEX.
+    if os.environ.get("MC_USE_NVLINK_IPC", "0") != "0":
+        return False
     from cuda.bindings import driver
 
     err, supported = driver.cuDeviceGetAttribute(
