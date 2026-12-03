@@ -31,6 +31,7 @@
 #include <iterator>
 
 #ifdef USE_ROCM
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -55,6 +56,23 @@ enum class TopKMode {
 using Register2 = impl::TopKRegister<2>;  // <= 8192, register-resident, 1 read
 using Register4 = impl::TopKRegister<4>;  // <= 16384, register-resident, 1 read
 using Streaming = impl::TopKStreaming;
+#if SGL_TOPK_GFX950
+using LongStreaming = impl::TopKStreamingOnePass;  // one read of the row (topk_main_kernel only)
+#else
+using LongStreaming = impl::TopKStreaming;
+#endif
+#ifdef USE_ROCM
+// <= 32768, register-resident (topk_main_kernel only): one threshold round per row
+// instead of the one-pass path's one per 16k-score segment.
+using Register8 = impl::TopKRegister<8>;
+using Register12 = impl::TopKRegister<12>;  // <= 49152
+// TopKRegister's loops are unrolled over every slot, so a row far below its path's
+// capacity pays for the empty ones: intermediate tiers where captured prefill rows
+// sit (16k-24k, 32k-40k). A tier per 4096 columns measured slower on every path.
+using Register6 = impl::TopKRegister<6>;
+using Register9 = impl::TopKRegister<9>;
+using Register10 = impl::TopKRegister<10>;
+#endif
 
 constexpr uint32_t kBlockSize = impl::TopKConfig::kBlockSize;
 constexpr uint32_t kOccupancy = impl::TopKConfig::kOccupancy;
@@ -76,10 +94,21 @@ inline constexpr uint32_t kWavesPerBlock = kBlockSize / kWavefrontSize;
 inline constexpr uint32_t kMinWavesPerSimd = kWavesPerBlock / kSimdsPerCu;
 static_assert(kMinWavesPerSimd > 0, "kBlockSize must cover at least one wave per SIMD");
 #define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kMinWavesPerSimd)
+// topk_main_kernel is the exception: its grid is the batch, which for prefill is
+// thousands of rows, so a second resident block per CU is reachable there and the
+// streaming passes are memory-latency bound with one. Two blocks per CU caps the
+// allocator at 64 VGPRs; the spill that costs measured cheaper than the idle CU
+// half (16k-row prefill chunk at ~29k columns: 764 -> 555 us on MI355X).
+#if SGL_TOPK_GFX950
+#define TOPK_MAIN_KERNEL __global__ __launch_bounds__(kBlockSize, 2 * kMinWavesPerSimd)
+#else
+#define TOPK_MAIN_KERNEL TOPK_KERNEL
+#endif
 #else
 // topk_small_batch_cluster_kernel shadows kOccupancy with its own template
 // parameter and CLUSTER_TOPK_KERNEL relies on that, so leave the CUDA spelling.
 #define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kOccupancy)
+#define TOPK_MAIN_KERNEL TOPK_KERNEL
 #endif
 
 /// Metadata tensor rows (each 8 B / 2 int32). Row 0 is the global plan result;
@@ -583,7 +612,7 @@ TOPK_KERNEL void topk_packed_kernel(const __grid_constant__ TopKPackedParams par
  * - Level 3: max_seq_len > cluster_floor   -> + epilogue process of cluster path
  */
 template <bool kPDL, int kLevel, TopKMode kMode>
-TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params) {
+TOPK_MAIN_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params) {
   device::enable_smem_spilling();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   constexpr bool kHandleCluster = (kLevel == 3);
@@ -593,10 +622,17 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
   // persistent pool retires -- that would serialize the short items behind it.
   constexpr bool kPDLEarly = kPDL && !kHandleCluster;
   constexpr bool kPDLFinal = kPDL && kHandleCluster;
-  __shared__ impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Smem> smem;
+  __shared__ impl::MaxSmem<Register2::Smem, Register4::Smem, LongStreaming::Smem> smem;
   __shared__ int32_t s_topk_indices[kMaxTopK];
 
+#if SGL_TOPK_GFX950
+  // Prefill rows are causal: lengths grow along the batch, and the longest
+  // request often comes last. Blocks dispatch roughly in index order, so walk
+  // the batch backwards to start the longest rows first (shorter tail).
+  const auto bx = gridDim.x - 1 - blockIdx.x;
+#else
   const auto bx = blockIdx.x;
+#endif
   auto problem = params.problem(bx);
   if (problem.seq_len <= problem.topk) {
     return trivial_transform<kPDLEarly, kMode>(problem, params.get_transform<kMode>(bx));
@@ -617,8 +653,20 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
     static_assert(kLevel == 2 || kLevel == 3, "we only support level = 0,1,2,3 now");
     if (problem.seq_len <= kReg4MaxSeqLen) {
       Register4::forward<kPDLEarly>(problem, &smem);
+#if SGL_TOPK_GFX950
+    } else if (problem.seq_len <= Register6::kMaxSeqLen && problem.seq_len <= cluster_threshold) {
+      Register6::forward<kPDLEarly>(problem, &smem);
+    } else if (problem.seq_len <= Register8::kMaxSeqLen && problem.seq_len <= cluster_threshold) {
+      Register8::forward<kPDLEarly>(problem, &smem);
+    } else if (problem.seq_len <= Register9::kMaxSeqLen && problem.seq_len <= cluster_threshold) {
+      Register9::forward<kPDLEarly>(problem, &smem);
+    } else if (problem.seq_len <= Register10::kMaxSeqLen && problem.seq_len <= cluster_threshold) {
+      Register10::forward<kPDLEarly>(problem, &smem);
+    } else if (problem.seq_len <= Register12::kMaxSeqLen && problem.seq_len <= cluster_threshold) {
+      Register12::forward<kPDLEarly>(problem, &smem);
+#endif
     } else if (problem.seq_len <= cluster_threshold) {
-      Streaming::forward<kPDLEarly>(problem, &smem);
+      LongStreaming::forward<kPDLEarly>(problem, &smem);
     } else [[unlikely]] {
       // Cluster path: the pool already selected into our output row; the only
       // work left is the epilogue, so this is the one path that waits for it.
@@ -971,13 +1019,22 @@ CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_const
 constexpr uint32_t kSplitMax = 32;  ///< most blocks one row may take
 constexpr uint32_t kSplitMin = 4;   ///< fewest that pays for the second launch
 
-/// Blocks a launch may spread its rows over: the cross-block cost grows with
-/// rows * split, while the scan it buys back only shrinks as L / split.
+/// gfx950: columns one block of a split row should scan: the split grows with the
+/// longest row until each rank holds about this many, and stops there, since
+/// past it the cross-block epilogue costs more than the shorter scan buys back.
+constexpr uint32_t kSplitChunk = 40960;
+
+/// Other ROCm targets: blocks a launch may spread its rows over: the cross-block
+/// cost grows with rows * split, while the scan it buys back only shrinks as L / split.
 constexpr uint32_t kSplitBlocks = 64;
 
 /// Shortest row worth splitting: the second launch and the once-per-row
-/// epilogue have to be covered, and their cost tracks the batch, not the spread.
-inline constexpr uint32_t split_floor(uint32_t batch_size) {
+/// epilogue have to be covered. Measured on MI355X (gfx950) at 30-48 rows x
+/// 25k-670k columns (DeepSeek-V4 decode indexer): rows above 48k are better split
+/// than left whole on rank 0, where they would set the launch's critical path.
+/// Other targets keep a floor that tracks the batch.
+inline constexpr uint32_t split_floor(uint32_t batch_size, bool gfx950) {
+  if (gfx950) return batch_size <= 8 ? 40960 : 49152;
   return batch_size <= 8 ? 40960 : batch_size <= 16 ? 49152 : batch_size <= 32 ? 65536 : 114688;
 }
 
@@ -991,13 +1048,84 @@ struct alignas(128) SplitCounters {
   uint32_t tie_nonzero;
 };
 
+/// Longest column count one block of the uniform split may be left with: past
+/// it the longest row's blocks set the launch's critical path while the shorter
+/// rows' blocks idle, and the per-row split (split_assign) is faster. Measured on
+/// MI355X at 30-48 rows: uniform wins up to ~56k columns a block (rows of 160k-280k),
+/// per-row wins from ~80k (rows of 560k-670k: 42 -> 35 us, 37 -> 29 us).
+constexpr uint32_t kSplitPerRowChunk = 65536;
+
 struct SplitWorkspace {
   uint32_t* __restrict__ hist;        ///< [rows][kHistSize], accumulated, left zeroed
   SplitCounters* __restrict__ ctr;    ///< [rows]
   impl::TieValue* __restrict__ ties;  ///< [rows][kMaxNumTie]
-  uint32_t split;
-  uint32_t floor;  ///< same value the host dispatched on
+  uint32_t split;                     ///< uniform split over a {rows, split} grid; 0 = per-row split over a flat grid
+  uint32_t floor;                     ///< same value the host dispatched on
 };
+
+/// One block's share of a split grid. split 0: idle; 1: the row runs whole.
+struct SplitSlot {
+  uint32_t row, rank, split;
+};
+
+/// Uniform split: every row above the floor takes all `split` blocks of its
+/// grid column; shorter rows run whole on rank 0.
+///
+/// Per-row split: rows are not equally long (a decode batch mixes 25k- and
+/// 670k-column rows), so one split for every row leaves the longest row's
+/// blocks on the critical path. Every row gets one block, and the rest of the
+/// flat grid goes to the rows above the floor in proportion to their length,
+/// capped at kSplitMax and at kSplitChunk columns a block. Both split kernels
+/// derive the same assignment from seq_lens; the host only sizes the grid.
+/// One wavefront does it, so the host keeps batch_size <= its width.
+/// Two instantiations, so the uniform kernels carry none of the per-row code.
+template <bool kPerRow>
+SGL_DEVICE SplitSlot split_assign(const TopKPagedParams& params, const SplitWorkspace& ws) {
+  if constexpr (!kPerRow) {
+    const uint32_t row = blockIdx.x, rank = blockIdx.y;
+    const auto len = static_cast<uint32_t>(params.seq_lens[row]);
+    return {row, rank, len > ws.floor ? ws.split : (rank == 0 ? 1u : 0u)};
+  }
+  __shared__ SplitSlot s_slot;
+  constexpr uint32_t kWave = device::warp::kFullWidth;
+  const auto tx = threadIdx.x;
+  if (tx < kWave) {
+    const uint32_t rows = params.batch_size;
+    const bool active = tx < rows;
+    const uint32_t len = active ? static_cast<uint32_t>(params.seq_lens[tx]) : 0u;
+    const bool big = len > ws.floor;
+    const uint32_t big_len = device::warp::reduce_sum<kWave>(big ? len : 0u);
+    const uint32_t spare = gridDim.x > rows ? gridDim.x - rows : 0u;
+    uint32_t split = active ? 1u : 0u;
+    if (big) {
+      const auto extra = static_cast<uint32_t>(static_cast<uint64_t>(len) * spare / big_len);
+      const uint32_t by_len = (len + kSplitChunk - 1) / kSplitChunk;
+      split = min(min(1u + extra, kSplitMax), by_len);  // by_len >= 2: len > floor >= kSplitChunk
+    }
+    // Rank-major order: every row's rank 0 first, then every rank 1, ... so a
+    // long row's blocks spread over the whole dispatch order instead of a run.
+    const uint32_t b = blockIdx.x;
+    const uint64_t below = (tx == 0) ? 0ull : (~0ull >> (64 - tx));
+    SplitSlot slot{0u, 0u, 0u};
+    uint32_t base = 0;
+    for (uint32_t r = 0; r < kSplitMax; ++r) {
+      const uint64_t m = __ballot(split > r);
+      const auto n = static_cast<uint32_t>(__popcll(m));
+      if (n == 0) break;
+      if (b < base + n) {
+        const uint32_t k = b - base;
+        const uint64_t hit = __ballot(split > r && static_cast<uint32_t>(__popcll(m & below)) == k);
+        const auto row = static_cast<uint32_t>(__ffsll(static_cast<long long>(hit)) - 1);
+        slot = SplitSlot{row, r, static_cast<uint32_t>(__shfl(split, row))};
+        break;
+      }
+      base += n;
+    }
+    if (tx == 0) s_slot = slot;
+  }
+  __syncthreads();
+  return s_slot;
+}
 
 /// 12 histogram bits, the width TopKStreaming uses: a 10-bit threshold bin overflows
 /// kMaxNumTie far more often, and each overflowing row costs the epilogue a
@@ -1010,7 +1138,7 @@ struct TopKSplit : impl::TopKRadixBase<12> {
   static constexpr uint32_t kWarp = kBlockSize / impl::TopKConfig::kNumWarps;
 
   struct Smem : Base::Smem {
-    uint32_t base_gt, base_eq, total_gt, total_eq, is_last;
+    uint32_t base_gt, base_eq, total_gt, total_eq, is_last, local_bin;
     int32_t staged[kMaxTopK];
   };
 
@@ -1033,17 +1161,37 @@ struct TopKSplit : impl::TopKRadixBase<12> {
   histogram_chunk(const TopKProblem& problem, Chunk chunk, uint32_t* __restrict__ row_hist, Smem* smem) {
     const auto tx = threadIdx.x;
     init_histogram(smem->histogram, tx);
+#if SGL_TOPK_GFX950
+    if (tx == 0) smem->local_bin = 0;  // stays 0 (flush every bin) for a chunk shorter than topk
+#endif
     __syncthreads();
     for_each_input(problem.in + chunk.start, chunk.len, [&](float val, uint32_t) {
       atomicAdd(&smem->histogram[impl::extract_coarse_bin<kHistBits>(val)], 1);
     });
     __syncthreads();
+#if SGL_TOPK_GFX950
+    // The chunk's own topk-th largest is a lower bound on the row's, so the row's
+    // threshold bin is at or above this chunk's. Bins below it are dropped: the
+    // select pass counts from the top against the flushed total (find_threshold
+    // <true>), so only the bins at and above the row's threshold bin must be exact.
+    // A chunk of at least topk scores flushes at least topk, so the total does too.
+    find_threshold(problem.topk, chunk.len, smem, [&](uint32_t bin) { smem->local_bin = bin; });
+    const auto local_bin = smem->local_bin;
+    // One atomic per kept bin per rank, so `split` of them per address at worst.
+#pragma unroll
+    for (uint32_t i = 0; i < kHistItems; ++i) {
+      const auto bin = tx * kHistItems + i;
+      const auto n = smem->histogram[bin];
+      if (bin >= local_bin && n != 0) atomicAdd(&row_hist[bin], n);
+    }
+#else
     // One atomic per bin per rank, so `split` of them per address at worst.
 #pragma unroll
     for (uint32_t i = 0; i < kHistItems; ++i) {
       const auto bin = tx * kHistItems + i;
       if (const auto n = smem->histogram[bin]; n != 0) atomicAdd(&row_hist[bin], n);
     }
+#endif
   }
 
   /// Hand a row's histogram back zeroed, so the next launch needs no reset.
@@ -1076,9 +1224,16 @@ struct TopKSplit : impl::TopKRadixBase<12> {
       smem->v_lo = impl::padding_value();
     }
     __syncthreads();
+#if SGL_TOPK_GFX950
+    // The full row's histogram, counted from the top against its own total (the
+    // ranks dropped their bins below their chunk's threshold), so every rank picks
+    // the same bin and the appends below agree on what "above" means.
+    find_threshold<true>(problem.topk, 0u, smem, [&](uint32_t threshold_bin) {
+#else
     // The full row's histogram and the full row's seq_len, so every rank picks
     // the same bin and the appends below agree on what "above" means.
     find_threshold(problem.topk, problem.seq_len, smem, [&](uint32_t threshold_bin) {
+#endif
       const auto [v_lo, v_hi] = impl::coarse_bin_bounds<kHistBits>(threshold_bin);
       smem->v_hi = v_hi;
       smem->v_lo = v_lo;
@@ -1134,11 +1289,21 @@ struct TopKSplit : impl::TopKRadixBase<12> {
     if (threadIdx.x == 0) {
       // Fences from thread 0 only: a device-scope fence is cross-L2 on a
       // multi-die part, and the __syncthreads above already covers the block.
+#if SGL_TOPK_GFX950
+      // Release only: a seq_cst __threadfence would also acquire (invalidate
+      // this XCD's L2) on every non-last rank, which never reads.
+      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // appends land before the arrival
+#else
       __threadfence();  // release: the appends land before the arrival does
+#endif
       const bool last = atomicAdd(&ctr->arrive, 1u) == split - 1;
       smem->is_last = last ? 1u : 0u;
       if (last) {
+#if SGL_TOPK_GFX950
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");  // acquire the other ranks' appends
+#else
         __threadfence();  // acquire the other ranks' appends
+#endif
         // Through the atomic path that wrote them: a plain load could be
         // served out of this CU's own stale cache.
         smem->total_gt = atomicAdd(&ctr->count_gt, 0u);
@@ -1177,10 +1342,13 @@ struct TopKSplit : impl::TopKRadixBase<12> {
   }
 };
 
+template <bool kPerRow>
 TOPK_KERNEL void topk_split_hist(const __grid_constant__ TopKPagedParams params, const SplitWorkspace ws) {
   device::enable_smem_spilling();
-  const auto row = blockIdx.x;
-  const auto rank = blockIdx.y;
+  const auto slot = split_assign<kPerRow>(params, ws);
+  if (slot.split <= 1) return;  // idle, or the select pass takes the row whole
+  const auto row = slot.row;
+  const auto rank = slot.rank;
   const auto tx = threadIdx.x;
   // One launch boundary ahead of the only reader, so no fence is needed.
   if (rank == 0 && tx < sizeof(SplitCounters) / sizeof(uint32_t)) {
@@ -1188,35 +1356,42 @@ TOPK_KERNEL void topk_split_hist(const __grid_constant__ TopKPagedParams params,
   }
 
   const auto problem = params.problem(row);
-  if (problem.seq_len <= ws.floor) return;  // the select pass takes it whole
-
   __shared__ impl::MaxSmem<TopKSplit::Smem> smem;
-  const auto chunk = TopKSplit::chunk_of(problem.seq_len, rank, ws.split);
+  const auto chunk = TopKSplit::chunk_of(problem.seq_len, rank, slot.split);
   auto* row_hist = ws.hist + static_cast<size_t>(row) * TopKSplit::kHistSize;
   TopKSplit::histogram_chunk(problem, chunk, row_hist, reinterpret_cast<TopKSplit::Smem*>(&smem));
 }
 
-template <TopKMode kMode>
+template <TopKMode kMode, bool kPerRow>
 TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams params, const SplitWorkspace ws) {
   device::enable_smem_spilling();
-  const auto row = blockIdx.x;
-  const auto rank = blockIdx.y;
-  auto problem = params.problem(row);
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
-  __shared__ impl::MaxSmem<Register4::Smem, Streaming::Smem, TopKSplit::Smem> smem;
+  __shared__ impl::MaxSmem<Register4::Smem, Register12::Smem, Streaming::Smem, TopKSplit::Smem> smem;
+  const auto slot = split_assign<kPerRow>(params, ws);
+  if (slot.split == 0) return;
+  const auto row = slot.row;
+  const auto rank = slot.rank;
+  auto problem = params.problem(row);
 
-  // Rows too short to be worth splitting were skipped by the histogram pass;
-  // rank 0 runs them on the ordinary one-block paths and the rest retire, the
-  // same election the cluster kernel makes for its short items.
-  if (problem.seq_len <= ws.floor) {
-    if (rank != 0) return;
+  // Rows given one block were skipped by the histogram pass; they run on the
+  // ordinary one-block paths, the same election the cluster kernel makes for
+  // its short items.
+  if (slot.split == 1) {
     __shared__ int32_t s_topk_indices[kNeedStaging ? kMaxTopK : 1];
     if (problem.seq_len <= problem.topk) {
       return trivial_transform<false, kMode>(problem, params.get_transform<kMode>(row));
     }
     if constexpr (kNeedStaging) problem.out = s_topk_indices;
+    // A row given one block is at most split_floor (<= 49152) long, or longer with no spare block
+    // under the per-row plan: register-resident up to Register12 (one read), else the streaming select.
     if (problem.seq_len <= kReg4MaxSeqLen) {
       Register4::forward<false>(problem, &smem);
+#if SGL_TOPK_GFX950
+    } else if (problem.seq_len <= Register8::kMaxSeqLen) {
+      Register8::forward<false>(problem, &smem);
+    } else if (problem.seq_len <= Register12::kMaxSeqLen) {
+      Register12::forward<false>(problem, &smem);
+#endif
     } else {
       Streaming::forward<false>(problem, &smem);
     }
@@ -1230,11 +1405,11 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
   auto* const split_smem = reinterpret_cast<TopKSplit::Smem*>(&smem);
   auto* const ctr = &ws.ctr[row];
   auto* const ties = ws.ties + static_cast<size_t>(row) * TopKSplit::kMaxNumTie;
-  const auto chunk = TopKSplit::chunk_of(problem.seq_len, rank, ws.split);
+  const auto chunk = TopKSplit::chunk_of(problem.seq_len, rank, slot.split);
   auto* const row_hist = ws.hist + static_cast<size_t>(row) * TopKSplit::kHistSize;
 
   TopKSplit::select_chunk(problem, chunk, row_hist, ctr, ties, split_smem);
-  if (!TopKSplit::arrive_last(ctr, ws.split, split_smem)) return;
+  if (!TopKSplit::arrive_last(ctr, slot.split, split_smem)) return;
 
   TopKSplit::clear_row(row_hist);
   TopKSplit::finish_ties(problem, ties, split_smem);
@@ -1252,6 +1427,7 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
 struct SplitResources {
   int cu = 0;
   uint32_t max_rows = 0;
+  bool gfx950 = false;  ///< the split plan measured on MI355X; other targets keep the generic one
   SplitWorkspace ws{};
 
   SplitResources() = default;  // the "no split path here" state
@@ -1263,6 +1439,7 @@ struct SplitResources {
       return;
     }
     cu = prop.multiProcessorCount;
+    gfx950 = std::strncmp(prop.gcnArchName, "gfx950", 6) == 0;
     max_rows = std::max<uint32_t>(cu / kSplitMin, 1);
 
     const size_t hist_bytes = static_cast<size_t>(max_rows) * TopKSplit::kHistSize * sizeof(uint32_t);
@@ -1304,18 +1481,27 @@ inline const SplitResources& split_resources(int device_id) {
 }
 
 /// How many blocks to give each row (zero = one block per row) and their scratch.
-/// Both bounds are measured: split_floor for length, kSplitBlocks for spread.
-inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice device)
-    -> std::pair<uint32_t, SplitWorkspace> {
+/// Both bounds are measured: split_floor for length, kSplitChunk (gfx950) or
+/// kSplitBlocks for spread. On gfx950 the spread is also capped at one wave of
+/// blocks (rows * split <= CUs): the select kernel holds one 1024-thread block
+/// per CU, so a second wave of blocks would double the critical path.
+/// Returns the grid ({0, 0}: one block per row) and the scratch. On gfx950 a
+/// uniform split whose longest row would keep more than kSplitPerRowChunk columns
+/// a block switches to the per-row split over one block per CU.
+inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice device) -> std::pair<dim3, SplitWorkspace> {
   const auto& res = split_resources(device.device_id);
-  if (res.cu <= 0 || batch_size == 0 || batch_size > res.max_rows) return {0, {}};
-  const auto split = std::clamp<uint32_t>(kSplitBlocks / batch_size, kSplitMin, kSplitMax);
-  const auto floor = split_floor(batch_size);
-  if (split < kSplitMin || max_seq_len <= floor) return {0, {}};
+  if (res.cu <= 0 || batch_size == 0 || batch_size > res.max_rows) return {dim3{0, 0}, {}};
+  const auto by_cu = static_cast<uint32_t>(res.cu) / batch_size;
+  const auto by_len = (max_seq_len + kSplitChunk - 1) / kSplitChunk;
+  const auto spread = res.gfx950 ? std::min(by_cu, by_len) : kSplitBlocks / batch_size;
+  const auto split = std::clamp<uint32_t>(spread, kSplitMin, kSplitMax);
+  const auto floor = split_floor(batch_size, res.gfx950);
+  if (split < kSplitMin || max_seq_len <= floor) return {dim3{0, 0}, {}};
   auto ws = res.ws;
-  ws.split = split;
   ws.floor = floor;
-  return {split, ws};
+  const bool per_row = res.gfx950 && max_seq_len / split > kSplitPerRowChunk && batch_size <= device::warp::kFullWidth;
+  ws.split = per_row ? 0u : split;
+  return {per_row ? dim3{static_cast<uint32_t>(res.cu)} : dim3{batch_size, split}, ws};
 }
 #endif  // USE_ROCM
 
@@ -1436,13 +1622,21 @@ struct TopKKernel {
     // CU however idle the rest is; split_plan decides where a second launch pays.
     // PDL stays off: the hist -> select kernel boundary is the barrier.
     if constexpr (kMode != TopKMode::KPOOL) {
-      if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
-        LaunchKernel({batch_size, split}, kBlockSize, device)
-            .config({.use_pdl = false})
-            .launch(topk_split_hist, params, split_ws);
-        LaunchKernel({batch_size, split}, kBlockSize, device)
-            .config({.use_pdl = false})
-            .launch(topk_split_select<kMode>, params, split_ws);
+      if (const auto [grid, split_ws] = split_plan(batch_size, max_seq_len, device); grid.x != 0) {
+        const auto launch = [&](auto per_row) {
+          constexpr bool kPerRow = decltype(per_row)::value;
+          LaunchKernel(grid, kBlockSize, device)
+              .config({.use_pdl = false})
+              .launch(topk_split_hist<kPerRow>, params, split_ws);
+          LaunchKernel(grid, kBlockSize, device)
+              .config({.use_pdl = false})
+              .launch(topk_split_select<kMode, kPerRow>, params, split_ws);
+        };
+        if (split_ws.split == 0) {
+          launch(std::true_type{});
+        } else {
+          launch(std::false_type{});
+        }
         return;
       }
     }
