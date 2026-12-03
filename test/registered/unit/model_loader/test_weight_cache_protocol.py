@@ -467,39 +467,6 @@ class TestCleanupStaleDaemonFiles(CustomTestCase):
                 child.wait(timeout=5)
 
 
-class TestDaemonLaunchConfiguration(CustomTestCase):
-    def test_standalone_resolves_before_launching_workers(self):
-        """Workers must see inferred quantization before copying load settings."""
-        from unittest import mock
-
-        from sglang.srt.arg_groups.model_override_base import resolving_view
-        from sglang.srt.arg_groups.overrides import declare_resolution
-        from sglang.srt.server_args import ServerArgs
-        from sglang.srt.weight_cache import daemon
-
-        args = ServerArgs(model_path="unused", device="cpu")
-
-        def resolve(server_args):
-            declare_resolution(server_args, "test_checkpoint", quantization="fp8")
-
-        def launch(server_args, **kwargs):
-            self.assertEqual(resolving_view(server_args).quantization, "fp8")
-            self.assertIsNone(server_args.quantization)
-
-        with (
-            mock.patch("sglang.srt.server_args.prepare_server_args", return_value=args),
-            mock.patch(
-                "sglang.srt.arg_groups.pipeline.run_resolution_pipeline",
-                side_effect=resolve,
-            ),
-            mock.patch.object(
-                daemon, "launch_weight_cache_daemons", side_effect=launch
-            ) as launch_workers,
-        ):
-            daemon.main([])
-        launch_workers.assert_called_once()
-
-
 class TestLoaderProtocolVersion(CustomTestCase):
     def _model_config(self):
         hf_config = SimpleNamespace(

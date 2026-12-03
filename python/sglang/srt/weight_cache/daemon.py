@@ -1031,15 +1031,14 @@ def launch_weight_cache_daemons(
         )
 
 
-def main(argv=None):
+if __name__ == "__main__":
     worker_parser = argparse.ArgumentParser(add_help=False)
     WeightCacheDaemonArgs.add_cli_args(worker_parser)
-    worker_ns, server_argv = worker_parser.parse_known_args(argv)
+    worker_ns, server_argv = worker_parser.parse_known_args()
 
     from sglang.srt.server_args import prepare_server_args
 
     server_args = prepare_server_args(server_argv)
-    server_args.resolve_once()
     daemon_args = WeightCacheDaemonArgs.from_cli_args(worker_ns)
     if daemon_args.gpu_id is not None or daemon_args.tp_rank is not None:
         gpu_id = (
@@ -1070,7 +1069,3 @@ def main(argv=None):
             timeout=daemon_args.timeout,
             force=daemon_args.force,
         )
-
-
-if __name__ == "__main__":
-    main()
