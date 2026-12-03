@@ -155,18 +155,22 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
     return (
-        not memory_config.enable_hisparse
+        # HiSparse target shared-topk layers never read index-K. Keep the
+        # speculative path dense until its cache lifecycle is validated too.
+        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
         and not is_draft_worker
         and not memory_config.enable_unified_cache_external_linker
     )
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # MLA host backup and PD transfer copy every latent layer, so both keep the
-    # consumers' latent buffers even where index keys are elided.
+    # HiSparse, MLA host backup, and PD transfer copy every latent layer, so
+    # they keep the consumers' latent buffers even where index keys are elided.
+    memory_config = get_memory()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
-        and not get_memory().enable_hierarchical_cache
+        and not memory_config.enable_hisparse
+        and not memory_config.enable_hierarchical_cache
         and get_disagg().disaggregation_mode == "null"
     )
 
@@ -190,8 +194,8 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
 
     hf_config = kvc.model_config.hf_config
     if (
-        not selects_dsa_kv_pool(kvc)
-        or not _should_elide_dsa_shared_kv(is_draft_worker=kvc.is_draft_worker)
+        not _should_elide_dsa_shared_kv(is_draft_worker=kvc.is_draft_worker)
+        or not selects_dsa_kv_pool(kvc)
         or get_glm_dsa_cp_layer_shard_info(kvc)[0] is not None
     ):
         return None
@@ -1354,7 +1358,7 @@ class KVCacheConfigurator:
                     if _pd_prefill_skips_mamba_spec_state()
                     else max_speculative_num_draft_tokens()
                 ),
-                disable_overlap_schedule=get_schedule().disable_overlap_schedule,
+                launches_before_result=get_schedule().launches_before_result,
                 decode_pre_alloc_size=decode_pre_alloc_size,
                 mamba_full_memory_ratio=get_schedule().mamba_full_memory_ratio,
             ),
@@ -3507,7 +3511,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3518,13 +3522,13 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if get_schedule().disable_overlap_schedule:
+            if not get_schedule().launches_before_result:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
@@ -3800,7 +3804,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=not schedule.disable_overlap_schedule,
+                overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),
