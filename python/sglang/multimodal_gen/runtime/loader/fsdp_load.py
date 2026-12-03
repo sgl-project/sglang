@@ -777,6 +777,14 @@ def load_model_from_full_model_state_dict(
             if cpu_offload:
                 sharded_tensor = sharded_tensor.cpu()
         elif not isinstance(meta_sharded_param, dist_tensor.DTensor):
+            if (
+                current_platform.is_musa()
+                and full_tensor.device.type == "cpu"
+                and full_tensor.dtype != target_dtype
+            ):
+                # Keep checkpoint dtype conversion on the host rather than
+                # combining it with a MUSA device transfer.
+                full_tensor = full_tensor.to(dtype=target_dtype)
             if replicated_group is not None and uses_replicated_copy(full_tensor):
                 full_tensor = replicated_copy_to_device(
                     full_tensor, checkpoint_load_device, replicated_group
