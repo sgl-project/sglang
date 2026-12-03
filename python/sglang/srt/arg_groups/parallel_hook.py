@@ -376,11 +376,15 @@ def handle_data_parallelism(server_args: Any):
             )
 
     if attn_dp_enabled_of(resolved_view(server_args)):
-        declare_resolution(
-            server_args,
-            "_handle_data_parallelism",
-            schedule_conservativeness=cfg.schedule_conservativeness * 0.3,
-        )
+        if cfg.schedule_conservativeness is None:
+            declare_resolution(
+                server_args,
+                "_handle_data_parallelism",
+                schedule_conservativeness=0.3,
+            )
+            logger.info(
+                "DP attention is enabled. Setting default schedule_conservativeness to 0.3."
+            )
         if envs.SGLANG_RUST_SERVER.get():
             declare_resolution(
                 server_args,
