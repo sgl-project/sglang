@@ -12,7 +12,12 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.common.utils import (
+    TransferKVChunk,
+    contiguous_units,
+    group_concurrent_contiguous,
+)
+from sglang.srt.disaggregation.mooncake.buffers import group_units
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -614,12 +619,6 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
 
 class TestDcpVectorizedDescriptors(CustomTestCase):
     def test_units_match_python_groups_on_random_layouts(self):
-        from sglang.srt.disaggregation.common.utils import (
-            contiguous_units,
-            group_concurrent_contiguous,
-        )
-        from sglang.srt.disaggregation.mooncake.buffers import group_units
-
         rng = np.random.default_rng(7)
         for n in (0, 1, 2, 63, 64, 65, 1000):
             for _ in range(5):
@@ -630,7 +629,6 @@ class TestDcpVectorizedDescriptors(CustomTestCase):
                     expected = group_units(*group_concurrent_contiguous(src, dst))
                     actual = contiguous_units(src, dst)
                     np.testing.assert_array_equal(actual, expected)
-                    self.assertEqual(actual.dtype, expected.dtype)
                     self.assertEqual(actual.dtype, np.dtype(np.uint64))
                     if n == 0:
                         self.assertEqual(actual.shape, (0, 3))
