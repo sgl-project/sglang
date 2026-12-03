@@ -11,7 +11,10 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    try:
+        from sgl_kernel_npu.operators import activation as npu_activation_ops
+    except ImportError:
+        npu_activation_ops = None
 
 
 # =============================================================================
@@ -29,6 +32,8 @@ class BaseActivation(ABC):
 # =============================================================================
 class NPUSwiglu(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
+        if npu_activation_ops is None:
+            raise RuntimeError("NPU MoE activation requires sgl_kernel_npu on Ascend")
         return npu_activation_ops.swiglu(hidden_states), None
 
 
