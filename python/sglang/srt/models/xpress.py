@@ -61,9 +61,8 @@ class XPressRefinerHead(nn.Module):
         self.mix_L.copy_((raw * tril + eye).to(self.mix_L))
 
     def hidden_cache(self, hidden: torch.Tensor) -> torch.Tensor:
-        local = self.down_h(hidden)
-        global_context = self.down_g(hidden.mean(dim=1, keepdim=True))
-        return torch.cat([local, global_context.expand_as(local)], dim=-1)
+        global_hidden = hidden.mean(dim=1, keepdim=True).expand_as(hidden)
+        return torch.cat([self.down_h(hidden), self.down_g(global_hidden)], dim=-1)
 
     def refine_bias(self, prev_ids: torch.Tensor, hcache: torch.Tensor) -> torch.Tensor:
         x = self.in_proj(torch.cat([hcache, self.w1(prev_ids)], dim=-1))
@@ -82,9 +81,8 @@ class XPressRefinerHead(nn.Module):
             "wg_t": self.mlp_gate.weight.detach().t(),
             "wu_t": self.mlp_up.weight.detach().t(),
             "wd_t": self.mlp_down.weight.detach().t(),
+            "w2_t": self.w2.weight.detach().t(),
         }
-        if self.topc == 0:
-            views["w2_t"] = self.w2.weight.detach().t()
 
         if self._fused_buf is None:
             self._fused_buf = {}
