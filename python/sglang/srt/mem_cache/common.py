@@ -17,6 +17,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded,
     get_cp_sharded_padded_cache_indices,
 )
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -147,6 +148,8 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    if is_mm_page_proof_namespace(req.cache_salt):
+        token_ids = req.cache_key_token_ids(token_ids)
     return RadixKey(
         token_ids=token_ids,
         extra_key=req.extra_key,
