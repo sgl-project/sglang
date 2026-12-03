@@ -973,10 +973,10 @@ class TestChecksumAgreesAcrossRoles(CustomTestCase):
         req = _make_req(0, 4, start_idx=start_idx)
         with patch.object(
             SchedulerDisaggregationPrefillMixin,
-            "_send_kv_chunk",
+            "_send_kv",
             lambda *args, **kwargs: None,
         ):
-            prefill.send_kv_chunk(req, last_chunk=True)
+            prefill.send_kv(req)
         (_, digest, _), _ = prefill.disagg_metadata_buffers.set_kv_checksum.call_args
         return digest
 
