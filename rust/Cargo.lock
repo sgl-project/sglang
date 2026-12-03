@@ -4115,8 +4115,6 @@ dependencies = [
  "numpy",
  "pyo3",
  "rayon",
- "serde",
- "serde_json",
  "sglang-media-fetch",
 ]
 

@@ -7,11 +7,8 @@
 //! * **feature on** (the PyO3 extension): work is fanned out on the crate's
 //!   rayon pool. A Python processor calls in from one or two worker threads
 //!   with the GIL released, so intra-call parallelism is the whole point.
-//! * **feature off** (the pure-Rust `rlib` that `sglang-server` links): rayon
-//!   is not even a dependency, and everything runs inline on the calling
-//!   thread. A server supplies concurrency across requests and owns its own
-//!   core budget (it pins its threads to a CPU set), so a library that
-//!   silently spawns its own pools would fight it.
+//! * **feature off** (the default build, for `cargo test` without rayon):
+//!   everything runs inline on the calling thread.
 //!
 //! Note that "sequential" here means *inline on the caller*, not a one-thread
 //! pool: `ThreadPool::install` injects work into the pool and blocks the

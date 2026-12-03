@@ -64,13 +64,11 @@ jobs:
           rustup component add clippy
           cargo clippy -p sglang-mm -p sglang-media-fetch --all-targets -- -D warnings
 
-      # Default features: no pyo3, no rayon. `rlib_is_single_threaded` only
-      # runs in this shape. The fetch tests run here too.
-      - name: cargo test (rlib shape — no pyo3, no rayon)
+      # Default features: no pyo3, no rayon. Runs the decode and fetch tests.
+      - name: cargo test (default features)
         run: cargo test -p sglang-mm -p sglang-media-fetch
 
-      # The wheel's shape (minus pyo3, whose extension-module crates cannot
-      # link test binaries). Both shapes must pass: `common::par` has two
-      # implementations and results are required to be identical.
-      - name: cargo test (parallel shape)
+      # The wheel's features (minus pyo3, whose extension-module crates cannot
+      # link test binaries). Adds the rayon pool test.
+      - name: cargo test (parallel feature)
         run: cargo test --features parallel

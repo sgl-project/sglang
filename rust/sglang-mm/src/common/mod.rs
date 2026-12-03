@@ -1,7 +1,5 @@
 pub mod par;
 pub mod resize;
-pub mod token_layout;
-pub mod transforms;
 
 pub use sglang_media_fetch as fetch;
 
@@ -189,7 +187,7 @@ mod python {
             .detach(move || {
                 super::fetch::fetch_with_policy(
                     &source,
-                    &super::fetch::ByteBudget::new(crate::driver::MAX_REQUEST_BYTES),
+                    &super::fetch::ByteBudget::new(super::fetch::MAX_REQUEST_BYTES),
                     &policy,
                 )
             })

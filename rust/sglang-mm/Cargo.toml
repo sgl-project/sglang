@@ -53,6 +53,4 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
 ] }
 rayon = { version = "1.10", optional = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 sglang-media-fetch = { path = "../sglang-media-fetch" }
