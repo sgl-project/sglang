@@ -7,6 +7,10 @@
 use serde_json::{Map, Value, json};
 
 use super::Unsupported;
+use super::structural_tag::{
+    any_text, any_tokens, const_string, exclude_token, json_schema, optional, or, regex, sequence,
+    star, structural_tag, tag, tags_with_separator, token, triggered_tags,
+};
 
 use crate::kimi_k3_format::{
     CALL_CLOSE, CALL_OPEN, MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN, THINK_CLOSE, THINK_OPEN,
@@ -81,14 +85,13 @@ pub(super) fn auto_tool_call_tag(
         .into_iter()
         .filter(|token| !strip.contains(token))
         .collect();
-    let triggered = json!({
-        "type": "triggered_tags",
-        "triggers": [TOOLS_OPEN],
-        "tags": [tools_tag],
-        "at_least_one": false,
-        "stop_after_first": !parallel_tool_calls,
-        "excludes": excludes,
-    });
+    let triggered = triggered_tags(
+        &[TOOLS_OPEN],
+        vec![tools_tag],
+        false,
+        !parallel_tool_calls,
+        &excludes,
+    );
     // A serial grammar completes with the tools section, so it must still
     // admit the message close K3 emits before EOS.
     let format = if parallel_tool_calls {
@@ -96,7 +99,7 @@ pub(super) fn auto_tool_call_tag(
     } else {
         sequence(vec![triggered, optional_message_close()])
     };
-    Ok(Some(json!({"type": "structural_tag", "format": format})))
+    Ok(Some(structural_tag(format)))
 }
 
 /// A `tool_choice` that forces a call (`_select_tools`): `"required"` keeps
@@ -129,12 +132,7 @@ pub(super) fn forced_tool_call_tag(
             ForcedChoice::Named(name) => function["name"] == name,
         })
         // `_tool_arguments_format` of a non-strict tool: any arguments, strings loose.
-        .map(|function| {
-            tool_call_tag(
-                function,
-                json!({"type": "star", "content": dynamic_argument_format()}),
-            )
-        })
+        .map(|function| tool_call_tag(function, star(dynamic_argument_format())))
         .collect();
     if call_tags.is_empty() {
         return None;
@@ -143,11 +141,11 @@ pub(super) fn forced_tool_call_tag(
         // Only a response may precede the tools section, so a model that
         // decides no tool is needed cannot close the message or end the turn
         // without making the call.
-        json!({"type": "optional", "content": response(any_text(&[OPEN_TOKEN, CLOSE_TOKEN]))}),
+        optional(response(any_text(&[OPEN_TOKEN, CLOSE_TOKEN]))),
         tool_calls_tag(call_tags, parallel_tool_calls),
         optional_message_close(),
     ]);
-    Some(json!({"type": "structural_tag", "format": format}))
+    Some(structural_tag(format))
 }
 
 /// `get_kimik3_structural_tag` for `tool_choice: "none"`: the K3 prompt still
@@ -158,11 +156,11 @@ pub(super) fn none_tool_call_tag() -> Value {
     // `_NONEMPTY_RESPONSE`: one character that opens neither control token,
     // then free text.
     let text = sequence(vec![
-        json!({"type": "regex", "pattern": "[^ \\t\\r\\n<]|<[^|<]"}),
+        regex("[^ \\t\\r\\n<]|<[^|<]"),
         any_text(&[OPEN_TOKEN, CLOSE_TOKEN]),
     ]);
     let format = sequence(vec![response(text), optional_message_close()]);
-    json!({"type": "structural_tag", "format": format})
+    structural_tag(format)
 }
 
 /// `_dynamic_argument_format(True, ..., loose_strings=True)`: an argument of
@@ -174,100 +172,76 @@ fn dynamic_argument_format() -> Value {
             // `_value_format`: the restricted schema of `True` is the bare type.
             let value = match *json_type {
                 "string" => any_text(&[]),
-                _ => json!({
-                    "type": "json_schema",
-                    "json_schema": {"type": json_type},
-                    "style": "json",
-                    "any_order": false,
-                    "max_whitespace_cnt": null,
-                }),
+                _ => json_schema(json!({"type": json_type}), "json"),
             };
             sequence(vec![
-                json!({"type": "regex", "pattern": "[^\"& \\t\\r\\n\\f\\v=<>]+"}),
-                json!({"type": "const_string", "value": format!("\" type=\"{xtml_type}\"<|sep|>")}),
+                regex("[^\"& \\t\\r\\n\\f\\v=<>]+"),
+                const_string(&format!("\" type=\"{xtml_type}\"<|sep|>")),
                 value,
             ])
         })
         .collect();
-    json!({
-        "type": "tag",
-        "begin": "<|open|>argument key=\"",
-        "content": {"type": "or", "elements": variants},
-        "end": ARGUMENT_CLOSE,
-    })
+    tag("<|open|>argument key=\"", or(variants), ARGUMENT_CLOSE)
 }
 
 /// `_response`: a response of `text`, which admits no control token, and
 /// without thinking the prompt already opens the response channel, so the
 /// output may start inside it.
 fn response(text: Value) -> Value {
-    json!({"type": "or", "elements": [
-        {"type": "tag", "begin": RESPONSE_OPEN, "content": &text, "end": RESPONSE_CLOSE},
-        {"type": "tag", "begin": "", "content": text, "end": RESPONSE_CLOSE},
-    ]})
+    or(vec![
+        tag(RESPONSE_OPEN, text.clone(), RESPONSE_CLOSE),
+        tag("", text, RESPONSE_CLOSE),
+    ])
 }
 
 /// `_OPTIONAL_MESSAGE_CLOSE`: K3 emits the message close before EOS, and EOS
 /// is masked until the grammar completes.
 fn optional_message_close() -> Value {
-    json!({"type": "optional", "content": {"type": "const_string", "value": MESSAGE_CLOSE}})
+    optional(const_string(MESSAGE_CLOSE))
 }
 
 fn escape_attr(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
 }
 
-fn any_text(excludes: &[&str]) -> Value {
-    json!({"type": "any_text", "excludes": excludes, "max_tokens": null, "max_chars": null})
-}
-
-fn sequence(elements: Vec<Value>) -> Value {
-    json!({"type": "sequence", "elements": elements})
-}
-
 /// `_tool_call_tag`: one call to `function` whose arguments take `arguments`.
 fn tool_call_tag(function: &Value, arguments: Value) -> Value {
     let name = escape_attr(function["name"].as_str().unwrap_or_default());
-    json!({
-        "type": "tag",
-        "begin": format!("{CALL_OPEN} tool=\"{name}\" index=\""),
-        "content": sequence(vec![
-            json!({"type": "regex", "pattern": "[1-9][0-9]*"}),
-            json!({"type": "const_string", "value": "\"<|sep|>"}),
+    tag(
+        &format!("{CALL_OPEN} tool=\"{name}\" index=\""),
+        sequence(vec![
+            regex("[1-9][0-9]*"),
+            const_string("\"<|sep|>"),
             arguments,
         ]),
-        "end": CALL_CLOSE,
-    })
+        CALL_CLOSE,
+    )
 }
 
 /// `_tool_calls_tag`.
 fn tool_calls_tag(call_tags: Vec<Value>, parallel_tool_calls: bool) -> Value {
     let content = if parallel_tool_calls {
-        json!({"type": "tags_with_separator", "tags": call_tags, "separator": "", "at_least_one": true, "stop_after_first": false})
+        tags_with_separator(call_tags, "", true)
     } else if call_tags.len() == 1 {
         call_tags.into_iter().next().expect("one tag")
     } else {
-        json!({"type": "or", "elements": call_tags})
+        or(call_tags)
     };
-    json!({"type": "tag", "begin": TOOLS_OPEN, "content": content, "end": TOOLS_CLOSE})
+    tag(TOOLS_OPEN, content, TOOLS_CLOSE)
 }
 
 /// `_nonempty_argument_format`: a token-based end keeps the first close
 /// token out of both content formats.
 fn nonempty_argument_format(key: &str, xtml_type: &str) -> Value {
-    let argument = json!({
-        "type": "tag",
-        "begin": format!("<|open|>argument key=\"{}\" type=\"{xtml_type}\"<|sep|>", escape_attr(key)),
-        "content": sequence(vec![
-            json!({"type": "exclude_token", "exclude_tokens": []}),
-            json!({"type": "any_tokens", "exclude_tokens": [], "max_tokens": null}),
-        ]),
-        "end": {"type": "token", "token": CLOSE_TOKEN},
-    });
-    sequence(vec![
-        argument,
-        json!({"type": "const_string", "value": "argument<|sep|>"}),
-    ])
+    let argument = tag(
+        &format!(
+            "<|open|>argument key=\"{}\" type=\"{xtml_type}\"<|sep|>",
+            escape_attr(key)
+        ),
+        sequence(vec![exclude_token(), any_tokens()]),
+        token(CLOSE_TOKEN),
+    );
+    sequence(vec![argument, const_string("argument<|sep|>")])
 }
 
 /// `_auto_tool_arguments_format`: required arguments present and non-empty,
@@ -312,7 +286,7 @@ fn auto_arguments_format(parameters: &Value) -> Option<Value> {
         match alternatives.len() {
             0 => return loose(),
             1 => elements.push(alternatives.remove(0)),
-            _ => elements.push(json!({"type": "or", "elements": alternatives})),
+            _ => elements.push(or(alternatives)),
         }
     }
     elements.push(any_text(&[CALL_OPEN, CALL_CLOSE]));

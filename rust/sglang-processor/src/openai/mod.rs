@@ -12,6 +12,7 @@ mod kimi_k3_tag;
 mod kimi_k3_wire;
 mod pieces;
 mod request;
+mod structural_tag;
 mod wire;
 
 use serde::Deserialize;

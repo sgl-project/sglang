@@ -229,7 +229,9 @@ that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
 values by their schemas. Kimi-K3's tool-call structural tags, for `auto`, for a
 `required` or named `tool_choice` over non-strict tools, and for `none` over
-declared tools, are in `openai/kimi_k3_tag.rs`;
+declared tools, are in `openai/kimi_k3_tag.rs`, built from the xgrammar
+formats in `openai/structural_tag.rs`, which dumps each as the xgrammar pinned
+in `python/pyproject.toml` does;
 `tests/fixtures/openai_parity/kimi-k3.json` checks them byte for byte. The
 lowered chat path serves a forced `tool_choice` only for the `kimi_k3` tool
 parser: for the others it is `Unsupported`. The grammars model only the
