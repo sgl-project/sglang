@@ -551,14 +551,15 @@ def _validate_triton_sparse_mla_backend(
     num_q_heads: int,
     union: int,
     index_kpool: int,
-    allow_sm89: bool = False,
+    has_attention_sinks: bool = False,
+    is_fp8_kv: bool = False,
 ) -> None:
     if _is_hip:
         raise ValueError(
             "triton_sparse_mla is a CUDA prefill backend; on ROCm use the "
             "existing tilelang / aiter DSA paths."
         )
-    if device_sm_major < 9 and not (device_sm_major == 8 and allow_sm89):
+    if device_sm_major < 9:
         raise ValueError(
             "triton_sparse_mla requires SM90 (Hopper) or newer; "
             f"got sm_major={device_sm_major}."
@@ -579,6 +580,12 @@ def _validate_triton_sparse_mla_backend(
     if union not in (0, 2, 4):
         raise ValueError(f"--dsa-triton-union must be 0, 2 or 4; got {union}.")
     if union:
+        if has_attention_sinks:
+            raise ValueError(
+                "--dsa-triton-union is not supported with learnable attention sinks."
+            )
+        if is_fp8_kv:
+            raise ValueError("--dsa-triton-union is not supported with FP8 KV cache.")
         # tl.arange needs a power of two and tl.dot needs M >= 16; the tuned
         # union tiles stop at 32 rows.
         rows = num_q_heads * union
@@ -822,7 +829,7 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
-    _is_hy4_flash_ada: bool = False
+    _is_hy4_flash_sm120: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -940,11 +947,11 @@ class DeepseekSparseAttnBackend(
         ) and self._kv_shard_pool is None
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
-        self._is_hy4_flash_ada = (
+        self._is_hy4_flash_sm120 = (
             self.dsa_prefill_impl == self.dsa_decode_impl == "triton_sparse_mla"
             and hf_config.architectures[0] == "HYV4FlashForConditionalGeneration"
             and _is_cuda
-            and torch.cuda.get_device_capability() in ((8, 9), (12, 0), (12, 1))
+            and torch.cuda.get_device_capability() in ((12, 0), (12, 1))
         )
         if (
             not _is_hip
@@ -1186,7 +1193,7 @@ class DeepseekSparseAttnBackend(
 
         if "triton_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl):
             num_q_heads = self.num_q_heads
-            if self._is_hy4_flash_ada:
+            if self._is_hy4_flash_sm120:
                 swa_heads = (
                     model_runner.model_config.hf_text_config.swa_num_attention_heads
                 )
@@ -1196,7 +1203,14 @@ class DeepseekSparseAttnBackend(
                 num_q_heads=num_q_heads,
                 union=self.dsa_triton_union,
                 index_kpool=self.dsa_index_kpool,
-                allow_sm89=self._is_hy4_flash_ada,
+                has_attention_sinks=bool(
+                    getattr(
+                        model_runner.model_config.hf_text_config,
+                        "learnable_sink",
+                        False,
+                    )
+                ),
+                is_fp8_kv=self.kv_cache_dtype in (torch.uint8, torch.float8_e4m3fn),
             )
             if self.dsa_decode_impl == "triton_sparse_mla":
                 if (
@@ -1528,7 +1542,7 @@ class DeepseekSparseAttnBackend(
         # when the SGL v2 path is disabled; such metadata is never dispatched to v2.
         # The custom Hy4-flash indexers do not consume a generic DSA top-k
         # plan or paged MQA schedule. Avoid those kernels on the Ada path.
-        if self._is_hy4_flash_ada or not self.dsa_topk_backend.should_use_topk_v2():
+        if self._is_hy4_flash_sm120 or not self.dsa_topk_backend.should_use_topk_v2():
             return None
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
@@ -1975,7 +1989,7 @@ class DeepseekSparseAttnBackend(
         paged_mqa_ctx_lens_2d = None
         if (
             is_cuda()
-            and not self._is_hy4_flash_ada
+            and not self._is_hy4_flash_sm120
             and (
                 forward_batch.forward_mode.is_decode_or_idle()
                 or forward_batch.forward_mode.is_target_verify()
@@ -2279,7 +2293,7 @@ class DeepseekSparseAttnBackend(
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
-            and not self._is_hy4_flash_ada
+            and not self._is_hy4_flash_sm120
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
             and not self.speculative_num_draft_tokens
@@ -2503,7 +2517,7 @@ class DeepseekSparseAttnBackend(
         paged_mqa_ctx_lens_2d = None
         if (
             is_cuda()
-            and not self._is_hy4_flash_ada
+            and not self._is_hy4_flash_sm120
             and (
                 forward_mode.is_decode_or_idle()
                 or forward_mode.is_target_verify()
@@ -2798,7 +2812,7 @@ class DeepseekSparseAttnBackend(
         # Update DeepGEMM paged MQA schedule metadata outside the captured graph.
         if (
             is_cuda()
-            and not self._is_hy4_flash_ada
+            and not self._is_hy4_flash_sm120
             and (
                 forward_mode.is_decode_or_idle()
                 or forward_mode.is_target_verify()
@@ -2904,7 +2918,7 @@ class DeepseekSparseAttnBackend(
 
         # Refresh the schedule because stale shape decomposition can deadlock
         # DeepGEMM paged MQA.
-        if is_cuda() and not self._is_hy4_flash_ada:
+        if is_cuda() and not self._is_hy4_flash_sm120:
             if forward_mode.is_decode_or_idle():
                 seqlens_32_2d = self._dcp_local_ctx_lens(
                     _to_2d_context_lens(metadata.cache_seqlens_int32, bs)
@@ -3086,7 +3100,7 @@ class DeepseekSparseAttnBackend(
                 # Hy4-Flash's custom indexers already add topk_indices_offset
                 # when producing RAGGED indices; avoid applying it twice when
                 # SGLANG_DSA_FUSE_TOPK=0.
-                if not self._is_hy4_flash_ada:
+                if not self._is_hy4_flash_sm120:
                     topk_indices_offset = metadata.topk_indices_offset
                     assert topk_indices_offset is not None
                     mask = topk_indices != -1
@@ -4215,6 +4229,10 @@ class DeepseekSparseAttnBackend(
             topk_length = None
 
         if kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn):
+            if union:
+                raise ValueError(
+                    "triton_sparse_mla FP8 KV path does not support --dsa-triton-union."
+                )
             if (
                 v_head_dim == 512
                 and q_all.shape[-1] == 576

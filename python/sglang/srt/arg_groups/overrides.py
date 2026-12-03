@@ -733,13 +733,14 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         if (
             model_arch == "HYV4FlashForConditionalGeneration"
             and get_platform().is_cuda
-            and (major, minor) in ((8, 9), (12, 0), (12, 1))
-            and view.dsa_prefill_backend == "triton_sparse_mla"
+            and (major, minor) in ((12, 0), (12, 1))
+            and (
+                view.dsa_prefill_backend == "triton_sparse_mla"
+                or view.dsa_decode_backend == "triton_sparse_mla"
+            )
         ):
             if kv_cache_dtype not in ("bf16", "bfloat16", "fp8_e4m3"):
-                raise ValueError(
-                    "Hy4-Flash SM89/SM120 sparse MLA requires BF16 or FP8 KV."
-                )
+                raise ValueError("Hy4-Flash SM120 sparse MLA requires BF16 or FP8 KV.")
             if view.dsa_triton_union:
                 raise ValueError("Hy4-Flash sparse MLA does not support union.")
             if view.speculative_algorithm is not None:
@@ -747,6 +748,10 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
                     "Hy4-Flash triton_sparse_mla does not support speculative decoding."
                 )
             backend = "triton_sparse_mla"
+        if backend == "triton_sparse_mla" and view.dsa_triton_union:
+            raise ValueError(
+                "triton_sparse_mla does not support --dsa-triton-union with learnable attention sinks."
+            )
         declared = _pin_dsa_backends(
             view,
             backend,
