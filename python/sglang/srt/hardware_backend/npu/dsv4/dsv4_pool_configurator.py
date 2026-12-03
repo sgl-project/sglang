@@ -7,7 +7,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 
-
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
