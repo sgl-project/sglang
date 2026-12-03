@@ -1,5 +1,6 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
+import contextlib
 import sys
 import threading
 import types
@@ -12,6 +13,7 @@ import numpy as np
 import requests
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
@@ -23,6 +25,7 @@ from sglang.srt.disaggregation.nixl.buffers import (
 )
 from sglang.srt.disaggregation.nixl.conn import (
     _STATE_LAYOUT,
+    GUARD,
     KVArgsRegisterInfo,
     NixlKVManager,
     TransferInfo,
@@ -1591,6 +1594,77 @@ class TestNixlUnifiedMemory(CustomTestCase):
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+
+
+class TestNixlPrefillComplete(CustomTestCase):
+    def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
+        mgr = object.__new__(NixlKVManager)
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.request_status = {1: KVPoll.Bootstrapping, 2: KVPoll.WaitingForInput}
+        mgr.transfer_infos = {2: {"agent": SimpleNamespace(dst_port=7)}}
+        mgr.req_to_decode_prefix_len = {}
+        mgr.is_mla_backend = False
+        mgr.enable_staging = False
+        puts = []
+        mgr.transfer_queues = [
+            SimpleNamespace(
+                put=lambda chunk: puts.append((chunk, threading.current_thread()))
+            )
+        ]
+        mgr.deferred_bootstrap = DeferredBootstrap(8)
+        owner = object()
+        mgr.deferred_bootstrap.open(1, owner)
+        mgr.deferred_bootstrap.complete(1, owner)
+        mgr._prefill_unique_rank = MagicMock(return_value=0)
+        mgr._send_multipart_locked = MagicMock()
+
+        # A parked request's last send, built before decode's transfer info.
+        mgr.add_transfer_request(1, np.array([3], np.int32), slice(0, 1), True, 0)
+        self.assertEqual(puts, [])
+        self.assertEqual(mgr.send_counts(1), (1, 0))
+
+        mgr.server_socket = SimpleNamespace(
+            recv_multipart=MagicMock(
+                side_effect=[
+                    [b"BOOTSTRAP", b"1", b"decode", b"2"],
+                    [GUARD, b"1", b"decode", b"2", b"agent"]
+                    + [np.array([5], np.int32).tobytes(), b"0", b"1"],
+                    SystemExit(),
+                ]
+            )
+        )
+        threads = []
+        real_thread = threading.Thread
+
+        def make_thread(target):
+            def run():
+                # The fake socket ends the loop with SystemExit.
+                with contextlib.suppress(SystemExit):
+                    target()
+
+            threads.append(real_thread(target=run))
+            return threads[-1]
+
+        with patch.object(threading, "Thread", side_effect=make_thread):
+            mgr._start_bootstrap_thread()
+        threads[0].join(5)
+        self.assertFalse(threads[0].is_alive())
+
+        # BOOTSTRAP registered decode's endpoint, which heard the readiness.
+        [(endpoint, parts), _] = mgr._send_multipart_locked.call_args
+        self.assertEqual(endpoint, "tcp://decode:2")
+        self.assertEqual(parts[0], b"KV_STATUS")
+        self.assertEqual(int(parts[2]), KVPoll.WaitingForInput)
+        [(chunk, thread)] = puts
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertIs(thread, threads[0])
+        self.assertEqual(mgr.send_counts(1), (1, 0))
+
+        # A send after the transfer info is queued and counted at once.
+        mgr.add_transfer_request(2, np.array([4], np.int32), slice(0, 1), True, 0)
+        self.assertEqual(len(puts), 2)
+        self.assertIs(puts[1][1], threading.current_thread())
+        self.assertEqual(mgr.send_counts(2), (1, 0))
 
 
 if __name__ == "__main__":

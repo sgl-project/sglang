@@ -313,7 +313,7 @@ class DeferredAbortAckState(msgspec.Struct):
 class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
     page move can tell when the engine is done with one send's rows; and the
-    sends held until decode's transfer info is complete (Mooncake)."""
+    sends held until decode's transfer info is complete."""
 
     __slots__ = ("queued", "finished", "held")
 

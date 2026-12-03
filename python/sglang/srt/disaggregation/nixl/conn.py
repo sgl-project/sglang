@@ -2084,7 +2084,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(room) == KVPoll.Failed
                     )
                 ):
-                    self._pop_staging_outstanding(room)
                     self.transfer_infos.pop(room, None)
                     self.req_to_decode_prefix_len.pop(room, None)
                     if self.enable_staging and self._staging_ctx is not None:
@@ -2093,6 +2092,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         for k in list(self._staging_ctx.prefetch_requested):
                             if k[0] == room:
                                 self._staging_ctx.prefetch_requested.discard(k)
+                    # Last: under deferred allocation this releases the room's
+                    # Success, and a recompute may then reuse the room.
+                    self._pop_staging_outstanding(room)
             except Exception as e:
                 # Catch all exceptions to prevent silently killing this
                 # worker thread, but still propagate via failure_exception().
@@ -3661,13 +3663,34 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
-        if (
-            bootstrap_room not in self.transfer_infos
-            or self.request_status.get(bootstrap_room, KVPoll.Failed) == KVPoll.Failed
-        ):
-            # Dummy rank, failed, or already cleared; nothing to enqueue.
+        if self.request_status.get(bootstrap_room, KVPoll.Failed) == KVPoll.Failed:
+            # Failed or already cleared; nothing to enqueue.
             return None
 
+        kv_chunk = TransferKVChunk(
+            room=bootstrap_room,
+            prefill_kv_indices=kv_indices,
+            index_slice=index_slice,
+            is_last_chunk=is_last_chunk,
+            prefill_aux_index=aux_index,
+            state_indices=state_indices,
+            num_kv_tokens=num_kv_tokens,
+            wait_event=wait_event,
+            indices_event=indices_event,
+        )
+        if self._hold_until_transfer_info(kv_chunk):
+            return None
+        if bootstrap_room not in self.transfer_infos:
+            # Dummy rank; nothing to enqueue.
+            return None
+
+        kv_chunk.send_record = self.send_record(bootstrap_room)
+        self.note_send_enqueued(bootstrap_room)
+        self._queue_transfer_chunk(kv_chunk)
+        return None
+
+    def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
+        room = kv_chunk.room
         # Prefetch STAGING_REQ to decode before enqueueing so decode has
         # already allocated staging by the time the worker picks up the
         # chunk. Internally a no-op when staging is disabled or no peer
@@ -3675,31 +3698,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if self.enable_staging and self.kv_buffer_tensors is not None:
             upto_tokens = None
             if envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get():
-                upto_tokens = index_slice.stop * self.kv_buffer_tensors["page_size"]
-            self._prefetch_staging_reqs(bootstrap_room, upto_tokens=upto_tokens)
+                upto_tokens = (
+                    kv_chunk.index_slice.stop * self.kv_buffer_tensors["page_size"]
+                )
+            self._prefetch_staging_reqs(room, upto_tokens=upto_tokens)
 
         # Shard by destination (mirror mooncake): same dst endpoint(s) -> same
         # worker, keeping a room's chunks on one private staging buffer.
         session_port_sum = sum(
-            info.dst_port for info in self.transfer_infos[bootstrap_room].values()
+            info.dst_port for info in self.transfer_infos[room].values()
         )
         shard_idx = session_port_sum % len(self.transfer_queues)
-        self.note_send_enqueued(bootstrap_room)
-        self.transfer_queues[shard_idx].put(
-            TransferKVChunk(
-                room=bootstrap_room,
-                prefill_kv_indices=kv_indices,
-                index_slice=index_slice,
-                is_last_chunk=is_last_chunk,
-                prefill_aux_index=aux_index,
-                state_indices=state_indices,
-                num_kv_tokens=num_kv_tokens,
-                wait_event=wait_event,
-                indices_event=indices_event,
-                send_record=self.send_record(bootstrap_room),
-            )
-        )
-        return None
+        self.transfer_queues[shard_idx].put(kv_chunk)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
@@ -3745,10 +3755,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._maybe_ack_drained_abort(room_to_be_aborted)
 
     def _start_bootstrap_thread(self):
+        recv = self._make_worker_recv(self.server_socket)
+
         def bootstrap_thread():
             """This thread recvs transfer info from the decode engine"""
             while True:
-                waiting_req_bytes = self.server_socket.recv_multipart()
+                waiting_req_bytes = recv()
+                if waiting_req_bytes is None:
+                    continue
                 logger.debug(
                     f"Received multipart with total byte size {sum(len(x) for x in waiting_req_bytes)}"
                 )
