@@ -1118,6 +1118,20 @@ class KVCacheConfigurator:
         )
         return row_format, index_keys
 
+    def _validate_unified_full_attention(self) -> None:
+        model = self.model_config
+        if uses_compressed_kv_attention(model.hf_config):
+            reason = "compressed-KV attention"
+        elif not model.is_generation or model.is_encoder_decoder:
+            reason = "embedding and encoder-decoder models"
+        elif model.hf_config.to_dict().get("is_causal") is False:
+            reason = "noncausal attention"
+        elif model.sliding_window_size is not None and model.sliding_window_size > 0:
+            reason = "pure sliding-window attention"
+        else:
+            return
+        raise ValueError(f"--enable-unified-memory does not support {reason}.")
+
     def _kv_layer_decls(self) -> tuple:
         """This runner's per-layer KV and state declarations for the unified pool."""
         from sglang.srt.mem_cache.kv.decl import (
@@ -1129,15 +1143,7 @@ class KVCacheConfigurator:
 
         has_window, has_state = self._unified_window_and_state()
         if not (has_window or has_state):
-            # Fail loud, not silently fall through to the normal pools (which would
-            # leave the flag a no-op). The feature replaces the HYBRID pools only.
-            raise ValueError(
-                "--enable-unified-memory only supports hybrid Mamba and "
-                "hybrid sliding-window-attention models (DeepSeek-V4 excluded); "
-                f"the current model ({self.model_config.hf_config.architectures}) "
-                "is neither, so the unified memory pool cannot be built. Drop "
-                "--enable-unified-memory for this model."
-            )
+            self._validate_unified_full_attention()
         start, end = self.layer_info.start_layer, self.layer_info.end_layer
         if has_window:
             assert not self.use_mla_backend, (
@@ -1147,12 +1153,14 @@ class KVCacheConfigurator:
             # Not the HF config's full_attention_layer_ids: a hybrid-SWA model with
             # state lists ALL its layers there.
             full_layer_ids = self.layer_info.full_attention_layer_ids
-        else:
+        elif has_state:
             full_layer_ids = [
                 i
                 for i in self.mambaish_config.full_attention_layer_ids
                 if start <= i < end
             ]
+        else:
+            full_layer_ids = list(range(start, end))
         full_layer_parts = ()
         if self.use_mla_backend:
             sparse = self._unified_sparse_attention(full_layer_ids)

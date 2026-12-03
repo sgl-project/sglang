@@ -1,5 +1,5 @@
 ---
-title: "Unified Memory for Hybrid Models"
+title: "Unified Memory"
 metatags:
     description: "SGLang unified memory (--enable-unified-memory): one KV arena shared by full-attention KV, sliding-window KV and Mamba/linear-attention state, with supported models, flags and feature interactions."
 ---
@@ -43,14 +43,14 @@ The low bytes are a padding sink that every sub-pool's dummy writes land in.
 
 ## Supported models
 
-Unified memory replaces the pools of hybrid models only. At startup, `KVCacheConfigurator._kv_layer_decls` declares the model's layers and refuses anything else.
+Unified memory supports hybrid models and causal full-attention-only models. A pure MHA/GQA or MLA model uses one `full` sub-pool, without window or recurrent-state bands. Embedding, noncausal, encoder-decoder, pure sliding-window and compressed-KV models remain unsupported.
 
 | Model family | Supported |
 |---|---|
 | Hybrid sliding-window attention with MHA full attention (for example gpt-oss, Gemma 4) | Yes |
 | Hybrid Mamba or linear attention (for example Qwen3-Next and Qwen3.5 GDN models, Kimi Linear with MLA) | Yes |
 | Sliding window and recurrent state together | Yes |
-| Full attention only (plain MHA or MLA) | No: refused at startup |
+| Full attention only (MHA/GQA or MLA) | Yes; speculative decoding and PD disaggregation are not yet supported |
 | MLA full attention with sliding-window layers | No |
 | DeepSeek-V4 (compressed-KV attention) | No |
 | MLA with DSA sparse attention and recurrent state (Kimi-K3.1) | Yes, with the `flashmla_kv` DSA backends; not yet with speculative decoding, `--dcp-size`, PD disaggregation, hierarchical cache or `--enable-return-indexer-topk` |
@@ -86,7 +86,7 @@ python3 -m sglang.launch_server \
   --enable-unified-memory
 ```
 
-`MODEL_PATH` is a Hugging Face repo id or local path of a supported hybrid model.
+`MODEL_PATH` is a Hugging Face repo id or local path of a supported model. Pure full-attention models use the same flag; keep speculative decoding and PD disaggregation disabled for these models.
 
 ## Flags and environment variables
 

@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.unified_memory_pool import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import demand_windows, token_demand
 from sglang.test.tree_slots import index_slots
 from sglang.test.unified_allocator_fixtures import (
@@ -1602,6 +1603,66 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         self.assertFalse(
             fits(largest_take(allocator, owner), largest_take(allocator, window))
         )
+
+
+class TestFullAttentionDeclarations(CustomTestCase):
+    def test_pure_attention_keeps_all_local_layers(self):
+        """Full-attention-only runners must build KV without recurrent state."""
+        from transformers import LlamaConfig
+
+        from sglang.srt.mem_cache.kv.decl import FullLifetime, MHAGeometry, MLAGeometry
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.runtime_context import get_parallel, reset_context
+
+        setup_allocator_context()
+        self.addCleanup(reset_context)
+        for mla, heads in ((False, 8), (False, 2), (True, 1)):
+            with self.subTest(mla=mla, kv_heads=heads):
+                config = object.__new__(KVCacheConfigurator)
+                config.mambaish_config = None
+                config.is_hybrid_swa = False
+                config.use_mla_backend = mla
+                config.kv_cache_dtype = torch.bfloat16
+                config.kv_cache_dtype_str = "auto"
+                config.model_config = SimpleNamespace(
+                    hf_config=LlamaConfig(architectures=["LlamaForCausalLM"]),
+                    is_generation=True,
+                    is_encoder_decoder=False,
+                    sliding_window_size=None,
+                    get_num_kv_heads=lambda tp, dcp: heads // tp,
+                    head_dim=64,
+                    v_head_dim=64,
+                    kv_lora_rank=128,
+                    qk_rope_head_dim=32,
+                )
+                config.layer_info = SimpleNamespace(start_layer=3, end_layer=7)
+                for fields, reason in (
+                    ({"is_generation": False}, "embedding"),
+                    ({"is_encoder_decoder": True}, "encoder-decoder"),
+                    ({"sliding_window_size": 128}, "pure sliding-window"),
+                ):
+                    with patch.dict(config.model_config.__dict__, fields):
+                        with self.assertRaisesRegex(ValueError, reason):
+                            config._kv_layer_decls()
+                with patch.dict(
+                    config.model_config.hf_config.__dict__, {"is_causal": False}
+                ):
+                    with self.assertRaisesRegex(ValueError, "noncausal"):
+                        config._kv_layer_decls()
+                with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
+                    declarations = config._kv_layer_decls()
+                self.assertEqual(tuple(d.layer_id for d in declarations), (3, 4, 5, 6))
+                for declaration in declarations:
+                    self.assertEqual(len(declaration.parts), 1)
+                    part = declaration.parts[0]
+                    self.assertIsInstance(part.lifetime, FullLifetime)
+                    self.assertIsInstance(
+                        part.geometry, MLAGeometry if mla else MHAGeometry
+                    )
+                    if mla:
+                        self.assertEqual(part.geometry.kv_lora_rank, 128)
+                    else:
+                        self.assertEqual(part.geometry.head_num, heads)
 
 
 if __name__ == "__main__":

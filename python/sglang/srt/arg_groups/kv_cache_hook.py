@@ -676,6 +676,13 @@ def handle_unified_memory_pool(server_args: Any) -> None:
         "--enable-unified-memory requires lazy compaction; unset "
         "SGLANG_DISABLE_LAZY_COMPACTION."
     )
+    if cfg.speculative_algorithm is not None or cfg.disaggregation_mode != "null":
+        from sglang.srt.mem_cache.kv.decl import declares_lifetime_beside_full
+
+        assert declares_lifetime_beside_full(model_config_of(server_args)), (
+            "--enable-unified-memory with pure full-attention models does not "
+            "support speculative decoding or PD disaggregation yet."
+        )
     if cfg.disaggregation_mode != "null":
         # Constraints of the whole-envelope transfer; see the unified MHA and
         # MLA pool get_contiguous_buf_infos implementations.
