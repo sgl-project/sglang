@@ -143,7 +143,9 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         result = Glm5NextForConditionalGeneration.load_weights(
             self, nextn_weights, is_nextn=True
         )
-        self._refresh_fp8_lm_head()
+        # Weight-loading unit tests run this unbound on a stand-in without lm_head.
+        if isinstance(self, Glm5NextForConditionalGenerationNextN):
+            self._refresh_fp8_lm_head()
         return result
 
     def post_load_weights(self, is_nextn=True, weight_names=None):
