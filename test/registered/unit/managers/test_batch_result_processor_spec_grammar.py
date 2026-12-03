@@ -427,7 +427,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 _make_processor(),
                 tree_cache=tree,
                 decode_offload_manager=SimpleNamespace(
-                    offload_kv_cache=lambda req: True,
+                    offload_kv_cache=MagicMock(return_value=True),
                     finalize_release_on_finish=lambda req: None,
                 ),
             )

@@ -36,12 +36,15 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
     ReqToTokenPool,
 )
-from sglang.srt.mem_cache.utils import storage_namespace_seed
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import (
     get_memory,
     get_schedule,
     get_serving,
+    get_spec,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -63,6 +66,8 @@ class OffloadedState(msgspec.Struct):
 
 class DecodeKVCacheOffloadManager:
     """Manage decode-side KV cache offloading lifecycle and operations."""
+
+    is_eagle: bool = False
 
     def __init__(
         self,
@@ -87,6 +92,10 @@ class DecodeKVCacheOffloadManager:
             )
         self.tp_group = tp_group
         self.tp_world_size = torch.distributed.get_world_size(group=self.tp_group)
+        # Match prefill's EAGLE bigram storage keys (decode offload rejects Mamba).
+        self.is_eagle = SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_eagle()
 
         hicache_storage_backend_extra_config = {}
         if get_memory().hicache_storage_backend_extra_config:
@@ -175,7 +184,25 @@ class DecodeKVCacheOffloadManager:
 
     def _prefill_offloaded_len(self, req: Req) -> int:
         # Page-aligned prompt length; the prefill instance offloaded this part.
-        return len(req.origin_input_ids) // self.page_size * self.page_size
+        # Under EAGLE bigram keys, N prompt tokens produce N - 1 bigram entries.
+        prompt_key_len = max(0, len(req.origin_input_ids) - int(self.is_eagle))
+        return prompt_key_len // self.page_size * self.page_size
+
+    @staticmethod
+    def _slice_token_span(
+        origin_input_ids: list[int],
+        output_ids: list[int],
+        start: int,
+        end: int,
+    ) -> list[int]:
+        """Extract tokens[start:end] across origin_input_ids + output_ids without
+        copying the full prompt."""
+        n_in = len(origin_input_ids)
+        if start >= n_in:
+            return output_ids[start - n_in : end - n_in]
+        if end <= n_in:
+            return origin_input_ids[start:end]
+        return origin_input_ids[start:] + output_ids[: end - n_in]
 
     def _resolve_offload_transfers(
         self, virtual_indices: torch.Tensor
@@ -201,7 +228,7 @@ class DecodeKVCacheOffloadManager:
             )
         ]
 
-    def offload_kv_cache(self, req) -> bool:
+    def offload_kv_cache(self, req, *, flush: bool = True) -> bool:
         """Offload incremental KV cache for decode side."""
 
         if self.cache_controller is None or self.decode_host_mem_pool is None:
@@ -214,32 +241,40 @@ class DecodeKVCacheOffloadManager:
         if token_indices.dim() == 0 or token_indices.numel() == 0:
             return False
 
-        # Prefill side offloads page-aligned origin_input_ids, decode side offloads the incremental part
-        all_tokens = req.origin_input_ids + req.output_ids[:-1]
+        # Check stride readiness in O(1) before slicing tokens or hashing the prompt.
+        # output_ids[-1] has no KV yet; under EAGLE it serves as the bigram lookahead.
         prefill_offloaded_len = self._prefill_offloaded_len(req)
         state = self.offloaded_state.get(req)
-        if state is None:
-            prefill_hashes = self._compute_prefix_hash(
-                req, req.origin_input_ids[:prefill_offloaded_len]
-            )
-            last_prefill_hash = (
-                prefill_hashes[-1] if prefill_offloaded_len > 0 else None
-            )
-            state = OffloadedState(last_hash=last_prefill_hash)
-            self.offloaded_state[req] = state
-        incremental_total = len(all_tokens) - prefill_offloaded_len
-        incremental_new = incremental_total - state.inc_len
-        incremental_aligned_len = (
-            incremental_new // self.offload_stride * self.offload_stride
+        inc_len = state.inc_len if state is not None else 0
+        incremental_total = (
+            len(req.origin_input_ids) + len(req.output_ids) - 1 - prefill_offloaded_len
         )
+        incremental_new = incremental_total - inc_len
+        align = self.page_size if req.finished() else self.offload_stride
+        incremental_aligned_len = incremental_new // align * align
 
-        if incremental_aligned_len == 0:
+        if incremental_aligned_len <= 0:
             return False
 
-        # Extract incremental tokens and indices for the newly available chunk
+        lookahead = int(self.is_eagle)
+        if state is None:
+            prefill_hashes = (
+                self._compute_prefix_hash(
+                    req, req.origin_input_ids[: prefill_offloaded_len + lookahead]
+                )
+                if prefill_offloaded_len > 0
+                else []
+            )
+            last_prefill_hash = prefill_hashes[-1] if prefill_hashes else None
+            state = OffloadedState(last_hash=last_prefill_hash)
+            self.offloaded_state[req] = state
+
+        # Extract only the newly available chunk without copying the full prompt.
         start = prefill_offloaded_len + state.inc_len
         end = start + incremental_aligned_len
-        incremental_tokens = all_tokens[start:end]
+        incremental_tokens = self._slice_token_span(
+            req.origin_input_ids, req.output_ids, start, end + lookahead
+        )
         incremental_indices = token_indices[start:end].to(torch.int64)
         device_indices, pool_transfers = self._resolve_offload_transfers(
             incremental_indices
@@ -258,6 +293,7 @@ class DecodeKVCacheOffloadManager:
             device_indices=device_indices,
             node_id=ack_id,
             extra_pools=pool_transfers,
+            **({} if flush else {"flush": False}),
         )
         if host_indices is None:
             logger.error(f"Not enough host memory for request {req.rid}")
@@ -273,6 +309,11 @@ class DecodeKVCacheOffloadManager:
         )
         state.inc_len += incremental_aligned_len
         return True
+
+    def flush_offloads(self) -> None:
+        """Submit queued decode offloads from this step together as one D2H batch."""
+        if self.cache_controller is not None:
+            self.cache_controller.start_writing()
 
     def check_offload_progress(self):
         """Check the progress of offload from device to host and backup from host to storage."""
@@ -296,6 +337,7 @@ class DecodeKVCacheOffloadManager:
 
     def drain_before_retraction(self):
         """Drain offloads, then refuse retraction on every rank if any rank still tracks a D2H copy."""
+        self.flush_offloads()
         self.check_offload_progress()
         cc = self.cache_controller
         # Retraction frees the device KV these copies read. Storage backups read only
@@ -405,15 +447,15 @@ class DecodeKVCacheOffloadManager:
         )
         return page_hashes[-1] if len(page_hashes) > 0 else prior_hash
 
-    def _compute_prefix_hash(self, req: Req, tokens, prior_hash=""):
+    def _compute_prefix_hash(self, req: Req, tokens, prior_hash=None):
         """Match prefill storage hashes."""
-        page_hashes = []
-        last_hash = prior_hash or storage_namespace_seed(req.extra_key, req.cache_salt)
-        for offset in range(0, len(tokens), self.page_size):
-            page_tokens = tokens[offset : offset + self.page_size]
-            last_hash = self.cache_controller.get_hash_str(page_tokens, last_hash)
-            page_hashes.append(last_hash)
-        return page_hashes
+        key = RadixKey(
+            tokens,
+            req.extra_key,
+            is_bigram=self.is_eagle,
+            cache_salt=req.cache_salt,
+        )
+        return get_storage_hash_str(key, prior_hash, page_size=self.page_size)
 
     def finalize_release_on_finish(self, req: Req):
         if self._has_inflight_offload(req):

@@ -9,7 +9,7 @@ Requires: torch, sglang (run in an environment with sglang installed)
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from weakref import WeakKeyDictionary as WeakKeyDict
 
 import torch
@@ -18,7 +18,7 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
     OffloadedState,
 )
-from sglang.srt.managers.cache_controller import HiCacheAck
+from sglang.srt.managers.cache_controller import HiCacheAck, HiCacheController
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -317,6 +317,118 @@ class TestUncommittedAbortOffload(CustomTestCase):
                 self.assertEqual(len(freed), 1)
                 self.assertTrue(torch.equal(freed[0], torch.arange(20)))
                 self.assertIsNone(req.kv.req_pool_idx)
+
+    def test_decode_offload_continues_prefill_storage_chain_under_eagle(self):
+        """Decode-offloaded pages extend the prefill hash chain for both normal and EAGLE bigrams."""
+        page_size = 4
+        prompt, outputs = list(range(100, 108)), list(range(200, 206))
+        for is_eagle in (False, True):
+            with self.subTest(is_eagle=is_eagle):
+                manager, _ = _make_manager(pool_size=32, page_size=page_size)
+                manager.is_eagle = is_eagle
+                manager.cache_controller = MagicMock(get_hash_str=get_hash_str)
+                manager.cache_controller.write.return_value = torch.arange(8)
+                manager.decode_host_mem_pool = MagicMock()
+                manager.request_counter = 0
+                manager.offload_stride = page_size
+                req = _make_mock_req(
+                    req_pool_idx=0, kv_committed_len=14, kv_allocated_len=14
+                )
+                req.origin_input_ids, req.output_ids = prompt, outputs
+                req.finished.return_value = False
+
+                self.assertTrue(manager.offload_kv_cache(req))
+                manager.cache_controller.ack_write_queue = [
+                    HiCacheAck(None, _FinishedEvent(), [1])
+                ]
+                manager._check_offload_progress(1)
+
+                written = manager.cache_controller.write_storage.call_args.kwargs[
+                    "hash_value"
+                ]
+                stored, looked_up = (
+                    get_storage_hash_str(
+                        RadixKey(tokens, is_bigram=is_eagle).page_aligned(page_size),
+                        page_size=page_size,
+                    )
+                    for tokens in (prompt, prompt + outputs)
+                )
+                self.assertTrue(written)
+                self.assertEqual(
+                    stored + written, looked_up[: len(stored) + len(written)]
+                )
+
+    def test_zero_copy_stride_check_skips_hashing_and_finish_flushes_tail(self):
+        """Mid-decode steps below offload_stride skip prompt hashing/copying;
+        on finish, any page-aligned tail below offload_stride is still flushed."""
+        manager, _ = _make_manager(pool_size=32, page_size=4)
+        manager.is_eagle = True
+        manager.offload_stride = 16
+        manager.request_counter = 0
+        manager.decode_host_mem_pool = MagicMock()
+        manager.cache_controller = MagicMock()
+        manager.cache_controller.write.return_value = torch.arange(8)
+
+        req = _make_mock_req(0, kv_committed_len=16, kv_allocated_len=16)
+        req.origin_input_ids = list(range(100, 108))  # prefill_offloaded_len = 4
+        req.output_ids = list(range(200, 206))  # total ready = 8+6-1-4 = 9 (< stride 16)
+        req.finished.return_value = False
+
+        with patch.object(
+            manager, "_compute_prefix_hash", wraps=manager._compute_prefix_hash
+        ) as spy_hash:
+            self.assertFalse(manager.offload_kv_cache(req, flush=False))
+            spy_hash.assert_not_called()
+            self.assertNotIn(req, manager.offloaded_state)
+
+            # On finish, align relaxes to page_size=4 -> flushes 8 tokens (2 pages)
+            req.finished.return_value = True
+            self.assertTrue(manager.offload_kv_cache(req, flush=False))
+            spy_hash.assert_called_once()
+            self.assertEqual(manager.offloaded_state[req].inc_len, 8)
+            _, _, inc_tokens, _, _ = manager.ongoing_offload[1]
+            # 8 tokens + 1 EAGLE lookahead token
+            self.assertEqual(len(inc_tokens), 9)
+            self.assertEqual(inc_tokens, [104, 105, 106, 107, 200, 201, 202, 203, 204])
+
+    def test_batched_offloads_and_drain_flushes_pending_queue(self):
+        """flush=False merges a decode step's offloads into one D2H write, and
+        drain_before_retraction flushes any queued writes before checking."""
+        manager, _ = _make_manager(pool_size=32, page_size=4)
+        manager.request_counter = 0
+        manager.offload_stride = 4
+        manager.tp_world_size = 1
+        cc = object.__new__(HiCacheController)
+        cc.mem_pool_host = manager.decode_host_mem_pool = MagicMock()
+        cc.mem_pool_host.layout = "layer_first"
+        cc.mem_pool_host.size_per_token = 2
+        cc.mem_pool_host.alloc.side_effect = [torch.arange(4), torch.arange(4, 8)]
+        cc.mem_pool_device = MagicMock()
+        cc.io_backend = "direct"
+        cc.kv_storage = cc.write_fence_stream = None
+        cc.ack_write_queue, cc.write_queue = [], []
+        cc.l2_transfer_engine = MagicMock()
+        cc.write_storage = MagicMock(side_effect=[10, 11])
+        manager.cache_controller = cc
+
+        reqs = [
+            _make_mock_req(0, kv_committed_len=4, kv_allocated_len=4, rid=i)
+            for i in range(2)
+        ]
+        for i, req in enumerate(reqs):
+            req.output_ids = [i] * 5
+            req.finished.return_value = False
+
+        self.assertTrue(manager.offload_kv_cache(reqs[0], flush=False))
+        self.assertTrue(manager.offload_kv_cache(reqs[1], flush=False))
+        self.assertEqual(len(cc.write_queue), 2)
+        self.assertEqual(cc.ack_write_queue, [])
+
+        manager.flush_offloads()
+        self.assertEqual(len(cc.write_queue), 0)
+        self.assertEqual(len(cc.ack_write_queue), 1)
+        self.assertEqual(cc.ack_write_queue[0].node_ids, [1, 2])
+        cc.l2_transfer_engine.submit_device_to_host.assert_called_once()
 
 
 if __name__ == "__main__":
