@@ -407,6 +407,7 @@ class WeightCacheDaemon:
             attn_cp_size=self.attn_cp_size,
             moe_dense_tp_size=self.moe_dense_tp_size,
             moe_a2a_backend=self.moe_a2a_backend,
+            moe_runner_backend=get_exec().moe.moe_runner_backend,
             quant_method=quant_method,
             quant_config_hash=hash_quant_config(quant_config),
             dtype=str(model_config.dtype),

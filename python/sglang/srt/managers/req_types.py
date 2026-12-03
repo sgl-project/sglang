@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+from array import array
 from functools import lru_cache
 from typing import (
     Callable,
@@ -17,12 +18,14 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     TypeAlias,
     Union,
 )
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
@@ -109,7 +112,8 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     For example, if there are 3 images and 1 audio, there will be 4 MultimodalDataItems.
 
     Each item has a full identity for embedding caching and batch deduplication.
-    KV caching additionally scopes the request by its ordered media identities.
+    KV caching additionally scopes the request by the identities of the media
+    its padded prompt does not bind; see media_kv_namespace_identities.
 
     We put the common fields first and the model-specific fields in model_specific_data.
     """
@@ -370,6 +374,80 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         return min(requested_count, proxy_count)
 
 
+def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
+    if not isinstance(item.identity, bytes) or len(item.identity) != 32:
+        return False
+    # Recomputed from the identity, so scalar or overridden padding never binds.
+    cycle = np.asarray(_compute_pad_values(item.cache_key), dtype=np.int64)
+    for start, end in item.offsets:
+        length = end - start + 1
+        # A shorter span holds less than the full 248-bit sentinel cycle.
+        if length < cycle.size:
+            return False
+        tail_len = length % cycle.size
+        tail = ids[end + 1 - tail_len : end + 1]
+        cycles = ids[start : end + 1 - tail_len].reshape(-1, cycle.size)
+        if not ((cycles == cycle).all() and (tail == cycle[:tail_len]).all()):
+            return False
+    return True
+
+
+def media_kv_namespace_identities(
+    *,
+    input_ids: Optional[Sequence[int]],
+    mm_items: Sequence[MultimodalDataItem],
+) -> Optional[Tuple[bytes, ...]]:
+    """Identities the KV namespace must name because the padded prompt does not.
+
+    The longest run of trailing items is left out when each of their spans holds
+    a full cycle of the sentinels derived from that item's identity, every span
+    lies after all leading items, and no other sentinel id follows the leading
+    items. Requests in one namespace then share their leading media, and tokens
+    alone tell the trailing media apart. None means the prompt needs no
+    namespace; () means it holds sentinel ids that belong to no item.
+    """
+    all_identities = tuple(item.cache_key for item in mm_items)
+    if input_ids is None:
+        return all_identities or None
+    ids = (
+        np.frombuffer(input_ids, dtype=np.int64)
+        if isinstance(input_ids, array) and input_ids.typecode == "q"
+        else np.asarray(input_ids, dtype=np.int64)
+    )
+    if not mm_items:
+        has_sentinel = ids.size > 0 and int(ids.max()) >= MM_PAD_SHIFT_VALUE
+        return () if has_sentinel else None
+
+    # Reject malformed, overlapping and reordered spans before slicing the
+    # actual prompt. Even two identical items must not own the same sentinel.
+    cursor = 0
+    unowned = ids >= MM_PAD_SHIFT_VALUE
+    for item in mm_items:
+        if not isinstance(item.offsets, (tuple, list)) or not item.offsets:
+            return all_identities
+        for offset in item.offsets:
+            if not isinstance(offset, (tuple, list)) or len(offset) != 2:
+                return all_identities
+            start, end = offset
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or not cursor <= start <= end < ids.size
+            ):
+                return all_identities
+            unowned[start : end + 1] = False
+            cursor = end + 1
+    if unowned.any():
+        return all_identities
+
+    num_leading = len(mm_items)
+    for item in reversed(mm_items):
+        if not _padding_binds_item(ids=ids, item=item):
+            break
+        num_leading -= 1
+    return all_identities[:num_leading] or None
+
+
 class MultimodalProcessorOutput(
     msgspec.Struct, kw_only=True, dict=True, array_like=True, weakref=True
 ):
@@ -412,9 +490,10 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
-    # The Qwen image processor derived positions from this prompt and image
-    # grids; caller-provided processor outputs must not opt into page sharing.
-    has_causal_image_positions: bool = False
+    # Appending media leaves earlier model inputs, positions and attention
+    # unchanged. A processor clears it when the model cross-attends to a
+    # request-wide encoder state.
+    has_causal_image_positions: bool = True
 
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
@@ -622,7 +701,7 @@ class MultimodalInputs:
     media_nums_per_sample: Optional[List[int]] = None
     visible_frame_counts: Optional[torch.Tensor] = None
 
-    has_causal_image_positions: bool = False
+    has_causal_image_positions: bool = True
 
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
@@ -770,6 +849,7 @@ class MultimodalInputs:
         return image_tokens, audio_tokens, video_tokens
 
     def merge(self, other: MultimodalInputs):
+        self.has_causal_image_positions &= other.has_causal_image_positions
 
         # args needed to be merged
         optional_args = [
