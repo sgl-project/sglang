@@ -160,12 +160,15 @@ def maybe_detect_nan(tensor: Optional[torch.Tensor], msg: str = ""):
 
 
 def maybe_detect_inf(tensor: Optional[torch.Tensor], msg: str = ""):
-    """Async Inf check — fp16 overflow surfaces as Inf before NaN."""
+    """Async +Inf check on logits: fp16 overflow surfaces as +Inf before NaN.
+
+    -Inf is a legal logit (a masked token, e.g. a padded vocab tail), so only
+    +Inf is an error."""
     if not envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
         return
     if tensor is None:
         return
-    torch._assert_async(~torch.any(torch.isinf(tensor)), f"Inf detected! {msg}")
+    torch._assert_async(~torch.any(torch.isposinf(tensor)), f"+Inf detected! {msg}")
 
 
 def maybe_detect_oob(indices: Optional[torch.Tensor], low: int, high: int, msg: str):

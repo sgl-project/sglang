@@ -384,7 +384,8 @@ class Envs:
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
     # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
-    # 13 s of startup on K3.1); 0 disables it. Unset: 16384 on Kimi-K3.1, else 0.
+    # 13 s of startup on K3.1); 0 disables it. Unset defaults to 16384 for
+    # Kimi-K3.1 on non-ROCm CUDA devices and 0 elsewhere.
     SGLANG_WARMUP_BF16_GEMM_MAX_M = EnvInt(None)
     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvStr("")
     SGLANG_EXTERNAL_MM_MODEL_ARCH = EnvStr("")
@@ -812,7 +813,7 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
-    # Force delay_sample_func for all overlap decode (not just grammar mode),
+    # Force delay_sample_func for every overlap step that is not prefill-only,
     # allowing CPU result processing to overlap with subsequent forward computation
     # and reducing the impact of sampling overhead on the critical path.
     SGLANG_ENABLE_DELAY_SAMPLE = EnvBool(False)
