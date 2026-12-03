@@ -120,7 +120,10 @@ class TestBestPartition(CustomTestCase):
         part, _ = ppa.best_partition(kinds, [0.8] + [1.0] * 7, UNIFORM)
         starts = [sum(part[:s]) for s in range(8)]
         self.assertTrue(
-            all("linear_attention" in kinds[start : start + n] for start, n in zip(starts, part))
+            all(
+                "linear_attention" in kinds[start : start + n]
+                for start, n in zip(starts, part)
+            )
         )
 
 
@@ -269,7 +272,9 @@ class TestMaybeApply(CustomTestCase):
 
     CONFIG = SimpleNamespace(num_hidden_layers=8, is_hybrid_swa=False, hidden_size=8)
 
-    def _run(self, speed, cost_model="", pre_model_load_memory=80.0, **server_args_fields):
+    def _run(
+        self, speed, cost_model="", pre_model_load_memory=80.0, **server_args_fields
+    ):
         hybrid = SimpleNamespace(full_attention_layer_ids=[3, 7])
 
         def all_gather_object(out, obj, group=None):
@@ -383,8 +388,11 @@ class TestMaybeApply(CustomTestCase):
                 ):
                     self.assertEqual(
                         self._run(
-                            "1.0,1.3", cost_model=f.name, pre_model_load_memory=5.0,
-                            chunked_prefill_size=chunked, max_prefill_tokens=maximum,
+                            "1.0,1.3",
+                            cost_model=f.name,
+                            pre_model_load_memory=5.0,
+                            chunked_prefill_size=chunked,
+                            max_prefill_tokens=maximum,
                         ),
                         ("5,3", (0, 5)),
                     )
@@ -395,8 +403,11 @@ class TestMaybeApply(CustomTestCase):
             f.flush()
             self.assertEqual(
                 self._run(
-                    "1.0,1.3", cost_model=f.name, pre_model_load_memory=5.0,
-                    chunked_prefill_size=-1, max_prefill_tokens=0,
+                    "1.0,1.3",
+                    cost_model=f.name,
+                    pre_model_load_memory=5.0,
+                    chunked_prefill_size=-1,
+                    max_prefill_tokens=0,
                 ),
                 ("5,3", (0, 5)),
             )
@@ -418,8 +429,10 @@ class TestMaybeApply(CustomTestCase):
                     ),
                 ):
                     self._run(
-                        "1.0,1.3", cost_model=f.name,
-                        chunked_prefill_size=-1, max_prefill_tokens=maximum,
+                        "1.0,1.3",
+                        cost_model=f.name,
+                        chunked_prefill_size=-1,
+                        max_prefill_tokens=maximum,
                     )
                 resolve.assert_not_called()
 

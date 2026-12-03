@@ -196,7 +196,9 @@ class _Search:
         for n in default_partition(self.num_layers, pp_size):
             required.intersection_update(kinds[start : start + n])
             start += n
-        self._required = [_prefix([k == kind for k in kinds]) for kind in sorted(required)]
+        self._required = [
+            _prefix([k == kind for k in kinds]) for kind in sorted(required)
+        ]
         self.headroom_on = memory is not None and bool(m.proxy_bytes_per_token)
         if self.headroom_on:
             self.reserved = m.activation_headroom_bytes + (
