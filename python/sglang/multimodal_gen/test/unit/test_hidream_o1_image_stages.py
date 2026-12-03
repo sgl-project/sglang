@@ -23,6 +23,7 @@ from sglang.multimodal_gen.configs.sample.hidream_o1_image import (
 )
 from sglang.multimodal_gen.registry import _get_config_info, get_model_info
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
+from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import _mixed_attention
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
@@ -106,6 +107,39 @@ class TestHiDreamO1AttentionMask(unittest.TestCase):
         text_len = 6
         visible = self._visible(text_len=text_len, image_len=4)
         self.assertFalse(bool(visible[text_len - 2, text_len - 1 :].any()))
+
+    def test_split_grouped_attention_matches_the_dense_mask(self) -> None:
+        generator = torch.Generator().manual_seed(7)
+        for text_len in (1, 2, 11, 25):
+            for kv_heads in (1, 4):
+                with self.subTest(text_len=text_len, kv_heads=kv_heads):
+                    image_len = 13
+                    q, k, v = (
+                        torch.randn(
+                            2,
+                            text_len + image_len,
+                            heads,
+                            16,
+                            generator=generator,
+                            dtype=torch.float64,
+                        )
+                        for heads in (4, kv_heads, kv_heads)
+                    )
+                    mask = build_hidream_o1_attention_mask(
+                        text_len=text_len,
+                        image_len=image_len,
+                        dtype=q.dtype,
+                        device=CPU,
+                    )
+                    expected = torch.nn.functional.scaled_dot_product_attention(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        attn_mask=mask,
+                        enable_gqa=kv_heads != 4,
+                    ).transpose(1, 2)
+                    actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
+                    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
 
 class TestHiDreamO1Patchify(unittest.TestCase):

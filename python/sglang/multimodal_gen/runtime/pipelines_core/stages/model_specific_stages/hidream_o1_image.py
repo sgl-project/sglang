@@ -209,7 +209,9 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
                 w_patches=w_patches,
                 device=device,
             ),
-            "attention_mask": None if compact_mask else build_hidream_o1_attention_mask(
+            "attention_mask": None
+            if compact_mask
+            else build_hidream_o1_attention_mask(
                 text_len=text_len,
                 image_len=image_len,
                 dtype=mask_dtype,
@@ -275,9 +277,10 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
 
         prompt = _resolve_single_prompt(batch.prompt, field_name="prompt")
         compact_mask = (
-            batch.quality == "high"
-            and batch.skip_softmax_params is None
-            and device.type == "cuda"
+            device.type == "cuda"
+            and batch.sampling_params.quality == "high"
+            and batch.sampling_params.skip_softmax_params is None
+            and batch.sampling_params.attention_backend_override is None
             and dit_dtype == torch.bfloat16
             and torch.cuda.get_device_capability(device) == (10, 0)
         )
