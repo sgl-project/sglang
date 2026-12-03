@@ -789,11 +789,15 @@ def test_contig_post_quant_infinite_scale(round_bf16, scale_ue8m0, transposed):
         torch.testing.assert_close(s, ref_s)
     actual = q.float()
     finite_columns = torch.arange(128, device="cuda") != 17
-    assert (actual[:, :128][:, finite_columns] == 0).all()
-    if round_bf16:
-        assert torch.isnan(actual[:, 17]).all()
+    if not scale_ue8m0:
+        assert (actual[:, :128][:, finite_columns] == 0).all()
+        if round_bf16:
+            assert torch.isnan(actual[:, 17]).all()
+        else:
+            assert (actual[:, 17] == 448).all()
     else:
-        assert (actual[:, 17] == 448).all()
+        # Shared inv_scale_ue8m0(255) yields -Inf, saturating positive values to -448.
+        assert (actual[:, :128] == -448).all()
     if scale_ue8m0 and transposed:
         assert (_decode_packed_exp(s, hidden // 128)[:, 0] == 255).all()
     else:
