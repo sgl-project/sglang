@@ -310,6 +310,17 @@ class TestHybridStateLayers(CustomTestCase):
     def test_falcon_h1_attention_layers_also_have_state(self):
         self._check_pool(list(range(12)), list(range(12)), ["full_attention"] * 12)
 
+    def test_compressed_kv_swa_without_layer_ids_uses_one_kind(self):
+        config = SimpleNamespace(
+            num_hidden_layers=12, is_hybrid_swa=True, swa_attention_layer_ids=None
+        )
+        with patch(
+            "sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None
+        ):
+            kinds, state_layers = ppa.layer_layout(config)
+        self.assertEqual(kinds, ["layer"] * 12)
+        self.assertEqual(state_layers, ())
+
 
 class TestCostModel(CustomTestCase):
     def test_the_example_is_valid_and_bad_input_is_rejected(self):
@@ -446,6 +457,7 @@ class TestMaybeApply(CustomTestCase):
         cost_model="",
         pre_model_load_memory=80.0,
         model_config=None,
+        use_mla_backend=False,
         **server_args_fields,
     ):
         hybrid = SimpleNamespace(
@@ -485,6 +497,7 @@ class TestMaybeApply(CustomTestCase):
             ppa.maybe_apply(
                 model_config=self.CONFIG if model_config is None else model_config,
                 is_draft_worker=False,
+                use_mla_backend=use_mla_backend,
                 mem_fraction_static=0.8,
                 pre_model_load_memory=pre_model_load_memory,
             )
@@ -519,6 +532,7 @@ class TestMaybeApply(CustomTestCase):
             ppa.maybe_apply(
                 model_config=self.CONFIG,
                 is_draft_worker=False,
+                use_mla_backend=False,
                 mem_fraction_static=0.8,
                 pre_model_load_memory=80.0,
             )
@@ -577,15 +591,22 @@ class TestMaybeApply(CustomTestCase):
                 )
 
     def test_pp_decode_is_rejected_before_measuring(self):
-        with (
-            envs.SGLANG_PP_LAYER_PARTITION.override(None),
-            patch.object(ppa, "resolve") as resolve,
-            self.assertRaisesRegex(
-                RuntimeError, "rank 0: .*disaggregation-mode decode.*same layer range"
-            ),
-        ):
-            self._run("1.0,1.3", disaggregation_mode="decode")
-        resolve.assert_not_called()
+        for use_mla_backend in (False, True):
+            with (
+                self.subTest(use_mla_backend=use_mla_backend),
+                envs.SGLANG_PP_LAYER_PARTITION.override(None),
+                patch.object(ppa, "resolve") as resolve,
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    "rank 0: .*disaggregation-mode decode.*same layer range",
+                ),
+            ):
+                self._run(
+                    "1.0,1.3",
+                    disaggregation_mode="decode",
+                    use_mla_backend=use_mla_backend,
+                )
+            resolve.assert_not_called()
 
     def test_non_pp_decode_skips_auto(self):
         with (
@@ -602,18 +623,34 @@ class TestMaybeApply(CustomTestCase):
             ppa.maybe_apply(
                 model_config=self.CONFIG,
                 is_draft_worker=False,
+                use_mla_backend=False,
                 mem_fraction_static=0.8,
                 pre_model_load_memory=80.0,
             )
             self.assertIsNone(envs.SGLANG_PP_LAYER_PARTITION.get())
 
-    def test_pd_prefill_is_allowed_and_warns_about_the_decode_split(self):
+    def test_pd_mha_prefill_is_rejected_before_measuring(self):
+        with (
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+            patch.object(ppa, "resolve") as resolve,
+            self.assertRaisesRegex(
+                RuntimeError,
+                "rank 0: .*disaggregation-mode prefill.*MHA.*"
+                "get_mha_kv_ptrs_with_pp.*explicit SGLANG_PP_LAYER_PARTITION",
+            ),
+        ):
+            self._run("1.0,1.3", disaggregation_mode="prefill", use_mla_backend=False)
+        resolve.assert_not_called()
+
+    def test_pd_mla_prefill_is_allowed_and_warns_about_the_decode_split(self):
         with (
             envs.SGLANG_PP_LAYER_PARTITION.override(None),
             self.assertLogs(ppa.logger, level="WARNING") as logs,
         ):
             self.assertEqual(
-                self._run("1.0,1.3", disaggregation_mode="prefill"),
+                self._run(
+                    "1.0,1.3", disaggregation_mode="prefill", use_mla_backend=True
+                ),
                 ("5,3", (0, 5)),
             )
         self.assertEqual(len(logs.output), 1)

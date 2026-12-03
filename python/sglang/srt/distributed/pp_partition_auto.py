@@ -15,7 +15,17 @@ gives a cost per layer kind. Kinds distinguish full, linear and sliding attentio
 Layers of one kind that differ otherwise (e.g. MLP versus MoE) share one cost.
 Every stage keeps the layer kinds present on every stage of the default split.
 The cost model can also bound each stage's KV token capacity and its activation
-headroom outside the static memory pools.
+headroom outside the static memory pools. Both bounds require a cost model. The KV
+floor is relative to the default split; headroom is an absolute OOM constraint that
+even the default split can fail. Model-specific split constraints, such as Solar's
+skip connections, are not modeled; leave auto partitioning off for those models.
+
+PD prefill is allowed only with the MLA backend, whose KV transfers use absolute
+layer offsets. MHA prefill is rejected until the existing get_mha_kv_ptrs_with_pp
+pointer-mapping bug is fixed separately. PD decode with pp_size > 1 cannot use auto.
+A non-PP decode holds every layer; a decode with the same pp_size must instead set
+an explicit SGLANG_PP_LAYER_PARTITION matching the prefill's logged split on every
+boot. Prefill cannot verify the decode split and warns about this requirement.
 """
 
 from __future__ import annotations
@@ -63,11 +73,11 @@ class PPPartitionCostModel(
     # Activation headroom bound, on when proxy_bytes_per_token is set: entry e is the
     # bytes per token of the activations a stage ending at layer e sends (e = 0 ..
     # num_layers). Outside the static pools, a stage holds proxy_buffers_in received
-    # and proxy_buffers_out sent messages of proxy_tokens tokens (0: the runtime prefill
-    # buffer ceiling (including PP dynamic chunking), or max_prefill_tokens
-    # when chunking is off), plus
-    # activation_headroom_bytes and activation_headroom_fraction of
-    # the smallest stage's memory outside the static pools.
+    # and proxy_buffers_out sent messages of proxy_tokens tokens. When proxy_tokens
+    # is 0, use the runtime prefill buffer ceiling, including PP dynamic chunking,
+    # or max_prefill_tokens when chunking is off. Reserve activation_headroom_bytes
+    # plus activation_headroom_fraction of the smallest stage's memory outside
+    # the static pools.
     proxy_bytes_per_token: List[float] = []
     proxy_tokens: int = 0
     proxy_buffers_in: int = 1
@@ -551,7 +561,10 @@ def layer_layout(model_config) -> Tuple[List[str], Sequence[int]]:
             else "layer"
             for i in range(num_layers)
         ], linear_layers
-    if model_config.is_hybrid_swa:
+    if (
+        model_config.is_hybrid_swa
+        and model_config.swa_attention_layer_ids is not None
+    ):
         swa = set(model_config.swa_attention_layer_ids)
         return [
             "sliding_attention" if i in swa else "full_attention"
@@ -587,6 +600,7 @@ def maybe_apply(
     *,
     model_config,
     is_draft_worker: bool,
+    use_mla_backend: bool,
     mem_fraction_static: float,
     pre_model_load_memory: float,
 ) -> None:
@@ -663,6 +677,15 @@ def maybe_apply(
             "--disaggregation-mode decode and pp_size > 1: PD KV transfers require the "
             "same layer range on corresponding stages; use matching explicit "
             "SGLANG_PP_LAYER_PARTITION values instead"
+        )
+    elif get_disagg().disaggregation_mode == "prefill" and not use_mla_backend:
+        preflight = (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--disaggregation-mode prefill and the MHA backend: the existing "
+            "get_mha_kv_ptrs_with_pp pointer-mapping bug can send V to the wrong "
+            "decode layers with an uneven split. Only the MLA backend uses absolute "
+            "layer offsets; use an explicit SGLANG_PP_LAYER_PARTITION instead "
+            "until the MHA bug is fixed separately"
         )
     elif not torch.cuda.is_available():
         preflight = "SGLANG_ENABLE_PP_PARTITION_AUTO needs CUDA GPUs"

@@ -832,6 +832,7 @@ class ModelRunner:
         maybe_apply_pp_partition_auto(
             model_config=self.model_config,
             is_draft_worker=self.is_draft_worker,
+            use_mla_backend=self.use_mla_backend,
             mem_fraction_static=self.mem_fraction_static,
             pre_model_load_memory=self.pre_model_load_memory,
         )
