@@ -3,6 +3,7 @@ title: Wan2.2
 description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
 metatags:
     description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
+modalities: [video]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

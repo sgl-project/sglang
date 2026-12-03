@@ -58,6 +58,7 @@ from sglang.srt.utils import (
     is_hip,
     is_musa,
     is_npu,
+    is_sail,
     is_xpu,
 )
 from sglang.srt.utils.common import torch_release
@@ -66,6 +67,7 @@ from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,7 @@ _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 _is_musa = is_musa()
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
@@ -396,6 +399,27 @@ use_triton_w8a8_fp8_kernel = get_bool_env_var("USE_TRITON_W8A8_FP8_KERNEL")
 # Input scaling factors are no longer optional in _scaled_mm starting
 # from pytorch 2.5. Allocating a dummy tensor to pass as input_scale
 TORCH_DEVICE_IDENTITY = None
+
+
+def gemm_nt_f8f8bf16_fake(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+) -> None:
+    return
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=gemm_nt_f8f8bf16_fake)
+def gemm_nt_f8f8bf16(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+) -> None:
+    deep_gemm_wrapper.gemm_nt_f8f8bf16((A, As), (B, Bs), C)
 
 
 def use_rowwise_torch_scaled_mm():
@@ -889,6 +913,38 @@ def torch_w8a8_block_fp8_linear(
         output_dtype=torch.bfloat16 if input_scale is not None else input.dtype,
     )
     return output.view(*input.shape[:-1], weight.shape[0])
+
+
+def can_use_xpu_fp8_moe(
+    config: MoeRunnerConfig,
+    weight_block_size: Optional[List[int]],
+    *,
+    use_mxfp8: bool = False,
+) -> bool:
+    """Check FP8 layouts and runner options supported by native XPU MoE."""
+    valid_block = (
+        weight_block_size in (None, [1, 32])
+        if use_mxfp8
+        else weight_block_size in (None, [128, 128])
+    )
+    supported_act = (config.activation, config.is_gated) in (
+        ("silu", True),
+        ("gelu_tanh", True),
+        ("relu2", False),
+    )
+    is_ep = (
+        config.num_experts is not None
+        and config.num_local_experts is not None
+        and config.num_experts != config.num_local_experts
+    )
+    return (
+        config.params_dtype == torch.bfloat16
+        and valid_block
+        and supported_act
+        and not config.apply_router_weight_on_input
+        and not config.no_combine
+        and not is_ep
+    )
 
 
 def prepare_xpu_block_scale_for_scaled_mm(
@@ -2021,13 +2077,23 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d, block_size[1], scale_ue8m0=True
         )
-    elif not _is_musa:
+    elif not _is_musa and not _is_sail:
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d,
             block_size[1],
             column_major_scales=True,
             scale_tma_aligned=True,
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+        )
+    elif _is_sail:
+        # SAIL DeepGEMM needs a column-major LHS scale; producing that layout
+        # directly lets get_col_major_tma_aligned_tensor short-circuit and avoids
+        # a transpose copy on every GEMM. scale_tma_aligned stays off because SAIL
+        # DeepGEMM uses aligned_m == m and does not pad the M axis.
+        q_input, x_scale = sglang_per_token_group_quant_fp8(
+            input_2d,
+            block_size[1],
+            column_major_scales=True,
         )
     else:
         q_input, x_scale = sglang_per_token_group_quant_fp8(
@@ -2131,6 +2197,7 @@ def aiter_w8a8_block_fp8_linear(
     weight_scale: torch.Tensor,
     input_scale: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
+    bpreshuffled: bool = False,
 ) -> torch.Tensor:
     # assert input_scale is None
     input_2d = input.view(-1, input.shape[-1])
@@ -2191,6 +2258,8 @@ def aiter_w8a8_block_fp8_linear(
         return output.to(dtype=out_dtype).view(*output_shape)
 
     n, k = weight.shape
+    # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
+    use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
 
     # decode-sized M on gfx950: the 1x128 activation quant fused into the GEMM
     if _use_aiter_bpreshuffle_gfx95 and input_scale is None and bias is None:
@@ -2219,14 +2288,14 @@ def aiter_w8a8_block_fp8_linear(
     if input_scale is not None:
         q_input = input_2d
         x_scale = input_scale
-        if _use_aiter_bpreshuffle_gfx95 and not use_triton:
+        if use_bp_gemm and not use_triton:
             x_scale = materialize_bpreshuffle_fp8_scale(x_scale)
         # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
         # Triton needs a row-major view, so adjust strides only. No copy.
         elif use_triton and _use_aiter_bpreshuffle_gfx95:
             x_scale = view_aiter_fused_rms_transposed_fp8_scale(x_scale)
     else:
-        materialize_bpreshuffle_scale = _use_aiter_bpreshuffle_gfx95 and not use_triton
+        materialize_bpreshuffle_scale = use_bp_gemm and not use_triton
         # No-copy bpreshuffle scale: emit it already transposed and stride-reinterpret
         # to the column-major bpreshuffle layout, instead of a .t().contiguous().t()
         # copy. Bit-identical for M>=2; M==1 keeps materialize (there the [1,G] and
@@ -2246,7 +2315,7 @@ def aiter_w8a8_block_fp8_linear(
 
     if use_triton:
         gemm_a8w8_blockscale_op = triton_gemm_a8w8_blockscale
-    elif _use_aiter_bpreshuffle_gfx95:
+    elif use_bp_gemm:
         gemm_a8w8_blockscale_op = gemm_a8w8_blockscale_bpreshuffle
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
@@ -2413,6 +2482,26 @@ def mxfp8_group_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         )
 
         return mxfp8_e4m3_quantize(x)
+    if _is_xpu:
+        from sgl_kernel import sgl_per_token_group_quant_8bit
+
+        fp8_info = torch.finfo(torch.float8_e4m3fn)
+        q_input = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale_u8 = torch.empty(
+            (x.shape[0], k // 32), device=x.device, dtype=torch.uint8
+        )
+        if x.shape[0] > 0:
+            sgl_per_token_group_quant_8bit(
+                input=x,
+                output_q=q_input,
+                output_s=scale_u8,
+                group_size=32,
+                eps=1e-10,
+                fp8_min=fp8_info.min,
+                fp8_max=fp8_info.max,
+                scale_ue8m0=True,
+            )
+        return q_input, scale_u8
     if _is_cuda:
         from sglang.kernels.ops.quantization.mxfp8_group_quant import (
             mxfp8_group_quant,
@@ -3294,6 +3383,28 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
+    # SAIL: use DeepGEMM for channelwise fp8 (no bias support)
+    if (
+        _is_sail
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+        and get_device_sm() >= 89
+        and weight_scale.numel() == weight.shape[1]
+        and bias is None
+    ):
+        out = torch.empty(
+            output_shape,
+            dtype=torch.bfloat16,
+            device=qinput.device,
+        )
+        gemm_nt_f8f8bf16(
+            qinput,
+            x_scale,
+            weight.t(),
+            weight_scale,
+            out,
+        )
+        return out.view(*output_shape).to(output_dtype)
 
     if channelwise_cutlass:
         # A tuned config exists only for shapes where tuned Triton beat the

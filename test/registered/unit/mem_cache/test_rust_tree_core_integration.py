@@ -32,8 +32,10 @@ from sglang.srt.managers.cache_controller import PrefetchAck
 from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
     DecLockRefParams,
     EvictParams,
     InsertParams,
@@ -43,6 +45,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
     zero_match_result,
 )
+from sglang.srt.mem_cache.buffer_mode.pipeline import _StagedPrefetch
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.events import KvEventLoraNames, LoRANameTable
@@ -3708,10 +3711,116 @@ def test_swa_host_only_prefix_matches_with_a_request_window(backend, request_win
     assert matched.host_hit_length == (8 if request_window else 0)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
+def test_device_insert_preserves_cache_identity_and_event_metadata(
+    backend, event_mode, monkeypatch
+):
+    """New Dynamo-mode nodes publish the inserter's salt, not the parent's.
+    All modes check cache isolation; copy avoidance is benchmarked separately.
+    """
+    monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
+    core = _tree_core(
+        backend,
+        page_size=2,
+        enable_kv_cache_events=event_mode != "disabled",
+        dynamo_kv_event_format=event_mode == "dynamo",
+    )
+    core.take_events()
+    for tokens, salt in (
+        ([1, 2], msgspec.UNSET),
+        ([1, 2, 3, 4], None),
+        ([1, 2, 3, 4, 5, 6], "caller-a"),
+    ):
+        key = RadixKey(
+            array("q", tokens),
+            cache_salt="engine-namespace",
+            request_cache_salt=salt,
+        )
+        _pump_insert(core, InsertParams(key=key, value=torch.arange(len(tokens))))
+        stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+        matched = core.match_prefix(MatchPrefixParams(key=key))
+        assert matched.device_prefix_len == len(tokens)
+        other_namespace = RadixKey(array("q", tokens), cache_salt="other-engine")
+        assert (
+            core.match_prefix(MatchPrefixParams(key=other_namespace)).device_prefix_len
+            == 0
+        )
+        if event_mode == "disabled":
+            assert not stored
+            continue
+        assert len(stored) == 1
+        assert stored[0].token_ids == tokens[-2:]
+        assert stored[0].request_cache_salt == (
+            salt if event_mode == "dynamo" else msgspec.UNSET
+        )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("user_salt", [msgspec.UNSET, None, "caller-a"])
+@pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
+def test_host_insert_preserves_cache_identity_and_event_metadata(
+    backend, user_salt, event_mode, monkeypatch
+):
+    """Dynamo-mode host inserts preserve omitted/null/string caller salts.
+    All modes check cache isolation; copy avoidance is benchmarked separately.
+    """
+    monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
+    core = _tree_core(
+        backend,
+        page_size=2,
+        enable_kv_cache_events=event_mode != "disabled",
+        dynamo_kv_event_format=event_mode == "dynamo",
+    )
+    core.set_hicache_enabled()
+    core.take_events()
+    staged = _StagedPrefetch(
+        request=CacheRequestHandle("caller-namespace", 0),
+        key_tokens=array("q", [1, 2, 3, 4]),
+        extra_key=None,
+        cache_salt="engine-namespace",
+        matched_len=0,
+        num_tokens=4,
+        occupied_tokens=4,
+        host_indices=torch.arange(4),
+        aux_xfers=[],
+        hash_values=["a" * 64, "b" * 64],
+        operation_id=1,
+    )
+    if user_salt is not msgspec.UNSET:
+        staged.request_cache_salt = user_salt
+    key = RadixKey(
+        staged.key_tokens,
+        cache_salt=staged.cache_salt,
+        request_cache_salt=staged.request_cache_salt,
+    )
+    core.insert_host(
+        core.root_node_handle(), key, torch.arange(4), ["a" * 64, "b" * 64]
+    )
+    stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+    assert core.match_prefix(MatchPrefixParams(key=key)).host_hit_length == 4
+    other_namespace = RadixKey(key.token_ids, cache_salt="other-engine")
+    assert (
+        core.match_prefix(MatchPrefixParams(key=other_namespace)).host_hit_length == 0
+    )
+    if event_mode == "disabled":
+        assert not stored
+        return
+    assert stored
+    assert [t for event in stored for t in event.token_ids] == [1, 2, 3, 4]
+    expected_salt = user_salt if event_mode == "dynamo" else msgspec.UNSET
+    assert all(event.request_cache_salt == expected_salt for event in stored)
+
+
 def test_buffer_backup_snapshot_round_trips_and_detects_a_split():
     core = _tree_core()
     core.enable_storage = True
-    key = RadixKey(array("q", [1, 2]), extra_key="adapter-a", cache_salt="tenant-a")
+    key = RadixKey(
+        array("q", [1, 2]),
+        extra_key="adapter-a",
+        cache_salt="tenant-a",
+        request_cache_salt="caller-a",
+    )
     inserted = _pump_insert(
         core,
         InsertParams(key=key, value=torch.tensor([10, 11], dtype=torch.int64)),
