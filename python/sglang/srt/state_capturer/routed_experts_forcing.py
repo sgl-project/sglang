@@ -53,6 +53,8 @@ class ForcingState(msgspec.Struct, kw_only=True):
     admission: Optional[Admission] = None
     forced_tokens: int = 0
     unforced_tokens: int = 0
+    # Rows of this request taken from its routed_experts_input.
+    supplied_tokens: int = 0
     refused: Optional[str] = None
 
     def meta_info(self, *, retractions: int) -> dict:
@@ -60,6 +62,7 @@ class ForcingState(msgspec.Struct, kw_only=True):
             "held_tokens": 0 if self.admission is None else len(self.admission.row_ids),
             "forced_tokens": self.forced_tokens,
             "unforced_tokens": self.unforced_tokens,
+            "supplied_tokens": self.supplied_tokens,
             "retract_snapshots": retractions,
         }
         if self.refused is not None:
@@ -89,8 +92,14 @@ class RoutedExpertsForcing:
             "max_tokens": self.store.max_tokens,
         }
 
-    def admit(self, req: Req, *, key: str) -> Optional[str]:
-        """Attach the request's held rows, or refuse it with the returned message."""
+    def admit(
+        self, req: Req, *, key: str, supplied_rows: Optional[np.ndarray] = None
+    ) -> Optional[str]:
+        """Attach the request's held rows, or refuse it with the returned message.
+
+        Where the store holds fewer rows than the request forces, the rest come from
+        ``supplied_rows``, the request's decoded routed_experts_input, if it has one.
+        """
         force_len = req.routed_experts_start_len
         if not req.return_routed_experts:
             req.routed_experts_forcing_state = ForcingState(
@@ -105,20 +114,38 @@ class RoutedExpertsForcing:
         req.routed_experts_forcing_state = ForcingState(
             key=key, force_len=force_len, admission=admission
         )
-        if len(admission.row_ids) < force_len:
+        held = admission.row_ids
+        supplied = None
+        if len(held) < force_len and supplied_rows is not None:
+            supplied = self._store_supplied(supplied_rows[len(held) : force_len])
+        if len(held) + (0 if supplied is None else len(supplied)) < force_len:
             return self._refuse(
                 req,
                 REFUSED_ROUTES_MISSING,
-                f"held={len(admission.row_ids)} requested={force_len}",
+                f"held={len(held)} requested={force_len}",
             )
         if force_len:
             # The request's own pins: the key's next commit or eviction drops the store's.
-            self._host_cache.pin_rows(admission.row_ids)
-            req.routed_experts_replay_row_ids = admission.row_ids
+            self._host_cache.pin_rows(held)
+            if supplied is not None:
+                state = req.routed_experts_forcing_state
+                state.supplied_tokens = len(supplied)
+                held = torch.cat([held, supplied])
+            req.routed_experts_replay_row_ids = held
         # A radix hit on another session's KV would attend KV routed for that session.
         namespace = f"routed_experts_session:{key}"
         req.extra_key = f"{req.extra_key}|{namespace}" if req.extra_key else namespace
         return None
+
+    def _store_supplied(self, rows: np.ndarray) -> Optional[torch.Tensor]:
+        """Pin client-supplied rows in the host cache; None when it has no room or
+        the rows do not fit its layout."""
+        buffer = self._host_cache.buffer
+        if rows.shape[1:] != buffer.shape[1:]:
+            return None
+        if rows.size and (rows.min() < 0 or rows.max() > torch.iinfo(buffer.dtype).max):
+            return None
+        return self._host_cache.store(torch.from_numpy(rows).to(buffer.dtype))
 
     def count_extend(
         self,
@@ -222,11 +249,13 @@ def set_global_routed_experts_forcing(
     get_resources().routed_experts_forcing = forcing
 
 
-def admit_forcing_request(req: Req, *, key: str) -> Optional[str]:
+def admit_forcing_request(
+    req: Req, *, key: str, supplied_rows: Optional[np.ndarray] = None
+) -> Optional[str]:
     """Attach a routed_experts_session_key request's held rows, or return why it
     must not run."""
     if (forcing := get_global_routed_experts_forcing()) is None:
         return (
             f"{REFUSED_DISABLED}: start the server with --enable-routed-experts-forcing"
         )
-    return forcing.admit(req, key=key)
+    return forcing.admit(req, key=key, supplied_rows=supplied_rows)

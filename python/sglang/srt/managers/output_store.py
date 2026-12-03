@@ -107,7 +107,8 @@ class TokenOutputCollector(msgspec.Struct):
 
 
 class OutputStoreWriter:
-    """Stores collectors off the event loop, and deletes objects whose ref is not sent."""
+    """Stores collectors off the event loop, deletes objects whose ref is not sent,
+    and reads stored objects back for a request that names them."""
 
     def __init__(self, store: OutputStore) -> None:
         self._store = store
@@ -115,6 +116,10 @@ class OutputStoreWriter:
             max_workers=_MAX_STORE_WORKERS, thread_name_prefix="output-store"
         )
         self._closed = False
+
+    def read_many(self, requests, *, stash_type):
+        """OutputStore.read_many; it blocks, so call it off the event loop."""
+        return self._store.read_many(requests, stash_type=stash_type)
 
     def submit_put(
         self,

@@ -1423,6 +1423,7 @@ class OpenAIServingChat(OpenAIServingBase):
             return_routed_experts=request.return_routed_experts,
             routed_experts_start_len=request.routed_experts_start_len,
             routed_experts_session_key=request.routed_experts_session_key,
+            routed_experts_input=request.routed_experts_input,
             return_indexer_topk=request.return_indexer_topk,
             return_outputs_via_store=request.return_outputs_via_store,
             replay_layer_splits=request.replay_layer_splits,

@@ -80,6 +80,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
         "return_indexer_topk",
         "return_outputs_via_store",
         "return_routed_experts",
+        "routed_experts_input",
         "routed_experts_session_key",
         "sampling_logprobs_mode",
         "token_indices_to_pool",
