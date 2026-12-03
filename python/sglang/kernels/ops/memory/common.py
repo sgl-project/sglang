@@ -22,19 +22,22 @@ def write_req_to_token_pool_triton(
     req_pool_index = tl.load(req_pool_indices + pid)
     pre_len = tl.load(pre_lens + pid)
     seq_len = tl.load(seq_lens + pid)
-    prefix_tensor = tl.load(prefix_tensors + pid).to(tl.pointer_type(tl.int64))
+    prefix_address = tl.load(prefix_tensors + pid)
 
-    # write prefix
-    num_loop = tl.cdiv(pre_len, BLOCK_SIZE)
-    for i in range(num_loop):
-        offset = tl.arange(0, BLOCK_SIZE) + i * BLOCK_SIZE
-        mask = offset < pre_len
-        value = tl.load(prefix_tensor + offset, mask=mask)
-        tl.store(
-            req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + offset,
-            value,
-            mask=mask,
-        )
+    # write prefix; a null pointer means the row already holds it, any other
+    # points at an int64 prefix (write_cache_indices checks the dtype)
+    if prefix_address != 0:
+        prefix_tensor = prefix_address.to(tl.pointer_type(tl.int64))
+        num_loop = tl.cdiv(pre_len, BLOCK_SIZE)
+        for i in range(num_loop):
+            offset = tl.arange(0, BLOCK_SIZE) + i * BLOCK_SIZE
+            mask = offset < pre_len
+            value = tl.load(prefix_tensor + offset, mask=mask)
+            tl.store(
+                req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + offset,
+                value,
+                mask=mask,
+            )
 
     # NOTE: This can be slow for large bs
     cumsum_start = tl.cast(0, tl.int64)

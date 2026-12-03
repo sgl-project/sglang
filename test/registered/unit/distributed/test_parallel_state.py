@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import sys
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -47,7 +48,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import publish_build_topology
+from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
 register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 
@@ -410,6 +411,160 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
 
             # Cleanup
             parallel_state.destroy_model_parallel()
+
+
+def _init_tp8_dcp(
+    is_hip,
+    dcp_size=8,
+    tp_quick_allreduce=None,
+    other_rank_qr_runs=False,
+    elastic_ep_backend=None,
+):
+    # tp_quick_allreduce: None (no QR communicator), "disabled" or "enabled".
+    # other_rank_qr_runs: the flag another rank contributes to the world all-reduce.
+    created = {}
+
+    def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
+        group = Mock()
+        group.device_group = Mock()
+        group.qr_comm = None
+        if tp_quick_allreduce is not None and kwargs.get("use_quick_allreduce", True):
+            group.qr_comm = Mock(disabled=tp_quick_allreduce == "disabled")
+        created[kwargs.get("group_name", "unknown")] = group
+        return group
+
+    mock_world = Mock(world_size=8, local_rank=0)
+
+    def fake_world_all_reduce(tensor, op=None, group=None, async_op=False):
+        assert elastic_ep_backend is None, "no world vote under elastic EP"
+        assert op == torch.distributed.ReduceOp.MAX
+        assert group is mock_world.cpu_group
+        tensor.fill_(max(int(tensor.item()), int(other_rank_qr_runs)))
+
+    with (
+        patch.multiple(
+            parallel_state,
+            _WORLD=None,
+            _TP=None,
+            _DCP=None,
+            _ATTN_CP=None,
+            _ATTN_TP=None,
+            _PP=None,
+            _MOE_EP=None,
+            _MOE_TP=None,
+            _MOE_DP=None,
+            _SHARED_EXPERTS_TP=None,
+        ),
+        patch.object(parallel_state, "is_hip", return_value=is_hip),
+        patch.object(parallel_state, "is_cuda", return_value=not is_hip),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=8),
+        patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.get_backend", return_value="nccl"),
+        patch("torch.distributed.all_reduce", side_effect=fake_world_all_reduce),
+        patch.dict(
+            sys.modules,
+            {"sglang.srt.layers.sampler": Mock(SYNC_TOKEN_IDS_ACROSS_TP=False)},
+        ),
+        patch.object(
+            parallel_state,
+            "init_model_parallel_group",
+            side_effect=mock_init_model_parallel_group,
+        ),
+        patch.object(parallel_state, "get_world_group", return_value=mock_world),
+        patch.object(
+            parallel_state,
+            "get_exec",
+            return_value=SimpleNamespace(
+                moe=SimpleNamespace(elastic_ep_backend=elastic_ep_backend)
+            ),
+        ),
+    ):
+        publish_build_topology(tp_size=8, pp_size=1, dcp_size=dcp_size)
+        parallel_state.initialize_model_parallel()
+        tp, dcp = parallel_state._TP, parallel_state._DCP
+        parallel_state.destroy_model_parallel()
+        dcp_destroys = dcp.destroy.call_count if dcp is not None else 0
+        return created, tp, dcp, dcp_destroys, tp.destroy.call_count
+
+
+class TestDcpReusesTpGroup(CustomTestCase):
+    def test_hip_full_width_dcp_reuses_tp_group(self):
+        """On ROCm, full-width DCP reuses TP; teardown skips destroying TP again."""
+        created, tp, dcp, _, tp_destroys = _init_tp8_dcp(is_hip=True)
+        self.assertNotIn("dcp", created)
+        self.assertIs(dcp, tp)
+        *_, tp_destroys_without_dcp = _init_tp8_dcp(is_hip=True, dcp_size=1)
+        self.assertEqual(tp_destroys, tp_destroys_without_dcp)
+
+    def test_non_hip_full_width_dcp_keeps_separate_group(self):
+        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=False)
+        self.assertIn("dcp", created)
+        self.assertIsNot(dcp, tp)
+        self.assertEqual(dcp_destroys, 1)
+
+    def test_hip_partial_width_dcp_keeps_separate_group(self):
+        """On ROCm, DCP narrower than TP has different ranks, so it keeps its own group."""
+        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=True, dcp_size=4)
+        self.assertIs(created["dcp"], dcp)
+        self.assertIsNot(dcp, tp)
+        self.assertEqual(dcp_destroys, 1)
+
+    def test_hip_full_width_dcp_keeps_separate_group_under_elastic_ep(self):
+        """Elastic EP joiners skip the world vote, so DCP keeps its own group (no hang)."""
+        created, tp, dcp, _, _ = _init_tp8_dcp(
+            is_hip=True, elastic_ep_backend="mooncake"
+        )
+        self.assertIs(created["dcp"], dcp)
+        self.assertIsNot(dcp, tp)
+
+    def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs(self):
+        """An enabled TP QuickAllReduce keeps DCP on its own QR-free group."""
+        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(
+            is_hip=True, tp_quick_allreduce="enabled"
+        )
+        self.assertIsNot(dcp, tp)
+        self.assertIs(created["dcp"], dcp)
+        self.assertIsNone(dcp.qr_comm)
+        self.assertEqual(dcp_destroys, 1)
+
+    def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs(self):
+        """If another rank's TP QR runs, a rank with a disabled QR builds DCP too."""
+        created, tp, dcp, _, _ = _init_tp8_dcp(
+            is_hip=True, tp_quick_allreduce="disabled", other_rank_qr_runs=True
+        )
+        self.assertIsNot(dcp, tp)
+        self.assertIs(created["dcp"], dcp)
+
+    def test_hip_full_width_dcp_reuses_tp_group_when_tp_quick_allreduce_is_disabled(
+        self,
+    ):
+        """A disabled QR (the default) never dispatches, so DCP still reuses TP."""
+        created, tp, dcp, _, _ = _init_tp8_dcp(
+            is_hip=True, tp_quick_allreduce="disabled"
+        )
+        self.assertNotIn("dcp", created)
+        self.assertIs(dcp, tp)
+
+    def test_destroy_model_parallel_destroys_each_aliased_group_once(self):
+        """Each coordinator is destroyed once, whichever slots alias it."""
+        tp, pp = Mock(), Mock()
+        with (
+            patch.object(parallel_state, "_SHARED_EXPERTS_TP", tp),
+            patch.object(parallel_state, "_TP", tp),
+            patch.object(parallel_state, "_PP", pp),
+            patch.object(parallel_state, "_DCP", tp),
+            patch.object(parallel_state, "_MOE_EP", tp),
+            patch.object(parallel_state, "_MOE_TP", tp),
+            patch.object(parallel_state, "_MOE_DP", tp),
+            patch.object(parallel_state, "_ATTN_CP", tp),
+            patch.object(parallel_state, "_ATTN_TP", tp),
+        ):
+            parallel_state.destroy_model_parallel()
+            self.assertIsNone(parallel_state._TP)
+            self.assertIsNone(parallel_state._ATTN_TP)
+        self.assertEqual(tp.destroy.call_count, 1)
+        self.assertEqual(pp.destroy.call_count, 1)
 
 
 def _read_group_descs(group_name):
