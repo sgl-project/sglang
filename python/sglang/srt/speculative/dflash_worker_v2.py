@@ -834,7 +834,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._use_aux_graph
             and (self._runtime is None or "join_aux" in self._runtime.bindings)
             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
-            and not get_schedule().disable_overlap_schedule
+            and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
             and not get_memory().enable_hierarchical_cache
         )
@@ -3074,7 +3074,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
@@ -3260,9 +3259,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if self._runtime is not None:
             # The bound runtime runs the whole round, or returns None for the stock one.
-            result = self._runtime.decode_round(
-                batch, on_publish=on_publish, grammar_barrier=grammar_barrier
-            )
+            result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
                 return result
 
@@ -3734,7 +3731,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
 
         logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
         )
         target_predict = None
         sparse_support = None
