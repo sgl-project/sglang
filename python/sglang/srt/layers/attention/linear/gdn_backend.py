@@ -51,6 +51,7 @@ from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     build_verify_intermediate_state_indices,
     pp_spec_stable_rows_enabled,
+    ragged_verify_dense_scatter_indices,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -87,6 +88,10 @@ if is_cuda() or is_hip() or is_xpu():
         fused_qkvzba_causal_conv1d_update_contiguous,
         fused_qkvzba_causal_conv1d_update_contiguous_op,
         fused_qkvzba_split_reshape_cat_contiguous,
+    )
+    from sglang.kernels.ops.speculative.ragged_verify_kernels import (
+        expand_ragged_verify_rows,
+        gather_ragged_verify_rows,
     )
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
@@ -364,19 +369,24 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
         )
 
 
-def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
-    """Compact verify packs per-request verify lengths into one token list,
-    but GDN target verify views a dense [batch, draft tokens] window from the
-    conv on. Cap-accept verifies the dense window and only trims acceptance."""
+def _validate_gdn_target_verify_layout(
+    model_runner: ModelRunner, *, supports_compact_verify: bool
+) -> None:
+    """Validate compact ragged verify layout compatibility on GDN targets.
+
+    GDN scatters ragged tokens into dense [batch, draft_token_num] conv1d slots
+    and runs varlen Triton / ReplaySSM verify kernels, so compact ragged verify
+    is supported on CUDA/HIP Triton and FlashInfer (via varlen Triton fallback),
+    excluding backends whose verify conv/SSM kernels require fixed layouts.
+    """
     if model_runner.is_draft_worker:
         return
     if not model_runner.spec_algorithm.supports_ragged_verify():
         return
-    if ragged_verify_compact_enabled():
+    if ragged_verify_compact_enabled() and not supports_compact_verify:
         raise ValueError(
-            "SGLANG_RAGGED_VERIFY_MODE=compact is not supported on GDN models: "
-            "GDN target verify views a dense [batch, draft tokens] window. Use "
-            "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
+            "SGLANG_RAGGED_VERIFY_MODE=compact is not supported with this GDN "
+            "verify backend. Use SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
         )
 
 
@@ -655,10 +665,12 @@ class GDNKernelDispatcher:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        ragged_layout: Optional[object] = None,
         **kwargs,
     ) -> torch.Tensor:
         verify_kernel = self._get_target_verify_kernel(
-            kwargs.get("retrieve_parent_token")
+            kwargs.get("retrieve_parent_token"),
+            ragged_layout=ragged_layout,
         )
         return verify_kernel.target_verify(
             A_log=A_log,
@@ -675,18 +687,32 @@ class GDNKernelDispatcher:
         )
 
     def target_verify_supports_strided_qkv(
-        self, retrieve_parent_token: Optional[torch.Tensor]
+        self,
+        retrieve_parent_token: Optional[torch.Tensor],
+        *,
+        ragged_layout: Optional[object] = None,
     ) -> bool:
-        verify_kernel = self._get_target_verify_kernel(retrieve_parent_token)
+        verify_kernel = self._get_target_verify_kernel(
+            retrieve_parent_token, ragged_layout=ragged_layout
+        )
         return (
             getattr(verify_kernel, "supports_strided_target_verify_qkv", False) is True
         )
 
-    def _get_target_verify_kernel(self, retrieve_parent_token: Optional[torch.Tensor]):
-        # Tree drafts use Triton even when linear MTP verification uses FlashInfer.
+    def _get_target_verify_kernel(
+        self,
+        retrieve_parent_token: Optional[torch.Tensor],
+        *,
+        ragged_layout: Optional[object] = None,
+    ):
+        # Tree drafts and compact ragged verify use varlen Triton even when
+        # static linear MTP verification uses FlashInfer.
         return (
             self.tree_verify_kernel
-            if retrieve_parent_token is not None
+            if (
+                retrieve_parent_token is not None
+                or (ragged_layout is not None and self.verify_kernel_is_flashinfer)
+            )
             else self.verify_kernel
         )
 
@@ -694,6 +720,10 @@ class GDNKernelDispatcher:
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
+    # The Triton and ReplaySSM verify kernels are varlen and the conv path
+    # scatters ragged tokens to its dense layout, so ragged verify graphs are
+    # supported on CUDA/HIP (excluding aiter verify).
+    supports_ragged_verify_graph: bool = True
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
@@ -722,8 +752,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def __init__(self, model_runner: ModelRunner):
-        _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
-        _validate_gdn_target_verify_layout(model_runner)
+        backends = model_runner.linear_attn_backends
+        _validate_gdn_linear_attn_backends(backends)
+        self.supports_ragged_verify_graph = (
+            is_cuda() or is_hip()
+        ) and not backends.verify.is_aiter()
+        _validate_gdn_target_verify_layout(
+            model_runner, supports_compact_verify=self.supports_ragged_verify_graph
+        )
         super().__init__(model_runner)
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
@@ -733,7 +769,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 f"{self.conv_states_shape[-1]=} should be less than {FLA_CHUNK_SIZE}"
             )
 
-        backends = model_runner.linear_attn_backends
         self._replayssm_verify_num_stages = (
             envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
         )
@@ -1087,6 +1122,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             use_replayssm_spec=use_replayssm_spec,
             ssm_dtype=mamba_cache.temporal.dtype,
             draft_token_num=forward_batch.spec_info.draft_token_num,
+            ragged_layout=forward_batch.ragged_verify_layout,
         )
 
     def _replayssm_fold_uses_cutedsl(
@@ -1106,14 +1142,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
         use_replayssm_spec: bool,
         ssm_dtype: torch.dtype,
         draft_token_num: int,
+        ragged_layout: Optional[object] = None,
     ) -> bool:
         # ReplaySSM Triton routes accept strides; the CuTeDSL fold does not.
         if use_replayssm_fold:
-            return not self._replayssm_fold_uses_cutedsl(ssm_dtype, draft_token_num)
+            return ragged_layout is not None or not self._replayssm_fold_uses_cutedsl(
+                ssm_dtype, draft_token_num
+            )
         if use_replayssm_spec:
             return True
         return self.kernel_dispatcher.target_verify_supports_strided_qkv(
-            retrieve_parent_token
+            retrieve_parent_token, ragged_layout=ragged_layout
         )
 
     def forward_decode(
@@ -1536,7 +1575,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         assert isinstance(mixed_qkv, torch.Tensor)
         seq_len = mixed_qkv.shape[0]
 
-        if _is_hip and seq_len == 0:
+        if seq_len == 0:
             return mixed_qkv.new_zeros((1, 0, layer.num_v_heads, layer.head_v_dim))
 
         is_target_verify = forward_batch.forward_mode.is_target_verify()
@@ -1617,12 +1656,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        ragged_layout = forward_batch.ragged_verify_layout if is_target_verify else None
         if is_target_verify:
-            batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            mixed_qkv_reshaped = mixed_qkv.view(
-                batch_size, draft_token_num, -1
-            ).transpose(1, 2)
+            if ragged_layout is None:
+                batch_size = seq_len // draft_token_num
+                dense_token_indices = None
+                mixed_qkv_dense = mixed_qkv.view(batch_size, draft_token_num, -1)
+            else:
+                # Conv update and its per-step scratch want the dense
+                # [bs, draft_token_num] layout: scatter ragged tokens to their
+                # step slots, gather back after (pad steps are never committed).
+                batch_size = query_start_loc.shape[0] - 1
+                dense_token_indices = forward_metadata.ragged_dense_token_indices
+                if (
+                    dense_token_indices is None
+                    or dense_token_indices.shape[0] != seq_len
+                ):
+                    dense_token_indices = ragged_verify_dense_scatter_indices(
+                        query_start_loc=query_start_loc,
+                        seq_len=seq_len,
+                        draft_token_num=draft_token_num,
+                    )
+                    forward_metadata.ragged_dense_token_indices = dense_token_indices
+                mixed_qkv_dense = expand_ragged_verify_rows(
+                    mixed_qkv, query_start_loc, draft_token_num
+                )
+            mixed_qkv_reshaped = mixed_qkv_dense.transpose(1, 2)
             mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
                 mixed_qkv_reshaped,
                 conv_states,
@@ -1636,7 +1696,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_next_sibling=retrieve_next_sibling,
                 retrieve_parent_token=retrieve_parent_token,
             )
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+            mixed_qkv_flat = mixed_qkv_processed.transpose(1, 2).reshape(
+                batch_size * draft_token_num, -1
+            )
+            if dense_token_indices is None:
+                mixed_qkv = mixed_qkv_flat
+            else:
+                mixed_qkv = gather_ragged_verify_rows(
+                    mixed_qkv_flat, dense_token_indices
+                )
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[
@@ -1699,6 +1767,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     cache_indices=cache_indices,
                     query_start_loc=query_start_loc,
                     retrieve_parent_token=retrieve_parent_token,
+                    ragged_layout=ragged_layout,
                 )
             elif use_replayssm_spec:
                 core_attn_out = self._replayssm_target_verify(
@@ -1714,6 +1783,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.replayssm_ring_indices,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    ragged_layout=ragged_layout,
                 )
             else:
                 # Under the lossless tuple verify the pool swaps the
@@ -1758,6 +1828,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,
+                    ragged_layout=ragged_layout,
                 )
         else:
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1991,11 +2062,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         retrieve_parent_token: Optional[torch.Tensor],
+        ragged_layout: Optional[object] = None,
     ) -> torch.Tensor:
         """Ring-writing verify; the commit fold replays the accepted prefix
         into ``temporal``. Uses the vendored CuTe DSL MTP kernel when the
-        dispatcher selected the FlashInfer bf16-state verify, else the Triton
-        recurrent kernel (both store the same raw window)."""
+        dispatcher selected the FlashInfer bf16-state verify (dense layout),
+        else the varlen Triton recurrent kernel (both store the same raw window)."""
         from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
             fused_sigmoid_gating_delta_rule_update,
         )
@@ -2006,8 +2078,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
         seq_len = query.shape[1]
         batch_size = query_start_loc.shape[0] - 1
-        draft_token_num = seq_len // batch_size
-        if self._replayssm_fold_uses_cutedsl(ssm_states.dtype, draft_token_num):
+        draft_token_num = seq_len // batch_size if ragged_layout is None else 0
+        if ragged_layout is None and self._replayssm_fold_uses_cutedsl(
+            ssm_states.dtype, draft_token_num
+        ):
             from sglang.kernels.ops.attention.cutedsl_gdn_mtp_ring import (
                 gated_delta_rule_mtp,
             )
@@ -2072,6 +2146,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
+        ragged_layout: Optional[object] = None,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -2103,7 +2178,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         b = b.reshape(seq_len, HV)
         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
         max_cache_len = d_cache.shape[-2]  # ring length L
-        out = q.new_empty(seq_len, HV, V)
+        out = (
+            q.new_zeros(seq_len, HV, V)
+            if ragged_layout is not None
+            else q.new_empty(seq_len, HV, V)
+        )
         gdn_replayssm_spec_decode(
             q=q,
             k=k,

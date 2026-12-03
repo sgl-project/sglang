@@ -461,6 +461,14 @@ class MambaAttnBackendBase(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.forward_metadata = self._forward_metadata(forward_batch)
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        if forward_batch.ragged_verify_layout is not None and isinstance(
+            self.forward_metadata, ForwardMetadata
+        ):
+            # Warmup and capture share metadata. Record the index computation
+            # in the graph so replay reads the current request lengths.
+            self.forward_metadata.ragged_dense_token_indices = None
+
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
     ):
