@@ -86,7 +86,7 @@ def test_xpress_draft_sampler_capture_hook():
     head.jacobi_refine_greedy = Mock(return_value=expected)
     lm_head = nn.Linear(32, 64, bias=False)
     draft_model = SimpleNamespace(
-        config=SimpleNamespace(vocab_size=61, hidden_size=32),
+        config=SimpleNamespace(vocab_size=61, hidden_size=32, logit_scale=0.5),
         xpress_head=head,
         num_jacobi_passes=6,
     )
@@ -102,7 +102,8 @@ def test_xpress_draft_sampler_capture_hook():
     make_draft_sampler_capture_hook(sampler)(None, out, batch, input_ids.numel())
 
     base, _, anchor, passes = head.jacobi_refine_greedy.call_args.args
-    assert base.shape == (2, 8, 61)
+    expected_base = (lm_head(hidden)[:, :61] * 0.5).view(2, 8, 61)
+    torch.testing.assert_close(base, expected_base, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(anchor, input_ids[::8])
     assert passes == 6
     torch.testing.assert_close(sampler.out[:14], expected.flatten())

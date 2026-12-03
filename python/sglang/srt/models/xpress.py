@@ -81,8 +81,9 @@ class XPressRefinerHead(nn.Module):
             "wg_t": self.mlp_gate.weight.detach().t(),
             "wu_t": self.mlp_up.weight.detach().t(),
             "wd_t": self.mlp_down.weight.detach().t(),
-            "w2_t": self.w2.weight.detach().t(),
         }
+        if self.topc == 0:
+            views["w2_t"] = self.w2.weight.detach().t()
 
         if self._fused_buf is None:
             self._fused_buf = {}
