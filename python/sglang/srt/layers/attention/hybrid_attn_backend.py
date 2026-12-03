@@ -92,7 +92,8 @@ class HybridAttnBackend(AttentionBackend):
         """
         if forward_mode.is_decode_or_idle():
             return self.decode_backend
-        elif forward_mode.is_target_verify():
+        # Fixed-Q draft-extend and verify must select backends using the same speculative mode.
+        elif forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2():
             return self.target_verify_backend()
         else:
             return self.prefill_backend

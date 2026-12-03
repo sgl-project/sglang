@@ -1202,22 +1202,41 @@ def _static_state_entries(
                 )
                 # The draft's index cache and tail follow the target's in the
                 # same components, as in the plain DSA branch below.
-                if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                draft_dsa_pool = (
+                    draft_token_to_kv_pool.full_kv_pool
+                    if getattr(draft_token_to_kv_pool, "use_dsa", False)
+                    else draft_token_to_kv_pool
+                )
+                dsa_layer_ids = list(token_to_kv_pool.full_attention_layer_id_mapping)
+                if isinstance(draft_dsa_pool, DSATokenToKVPool):
+                    if total_kv_layers is None:
+                        raise ValueError(
+                            "Hybrid DSA draft state transfer requires total_kv_layers"
+                        )
                     draft_ptrs, draft_lens, draft_item_lens = (
-                        draft_token_to_kv_pool.get_state_buf_infos()
+                        draft_dsa_pool.get_state_buf_infos()
                     )
                     dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
                     dsa_lens = list(dsa_lens) + list(draft_lens)
                     dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
+                    dsa_layer_ids += remap_draft_layer_ids(
+                        list(range(draft_dsa_pool.layer_num)), total_kv_layers
+                    )
                     draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                        draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                        draft_dsa_pool.get_compress_tail_buf_infos()
                     )
                     tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
                     tail_lens = list(tail_lens) + list(draft_tail_lens)
                     tail_item_lens = list(tail_item_lens) + list(draft_tail_item_lens)
                 # NPU includes index buffers in its main KV entries.
                 if not isinstance(dsa_pool, NPUMLATokenToKVPool):
-                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                    add(
+                        StateType.DSA,
+                        dsa_ptrs,
+                        dsa_lens,
+                        dsa_item_lens,
+                        layer_ids=dsa_layer_ids,
+                    )
                 if tail_ptrs:
                     add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):

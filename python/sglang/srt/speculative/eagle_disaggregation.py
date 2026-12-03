@@ -4,7 +4,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.disaggregation.utils import get_dsa_seed_metadata_dim
+from sglang.srt.disaggregation.utils import (
+    dsa_seed_backend_enabled,
+    get_dsa_seed_metadata_dim,
+)
 from sglang.srt.layers.attention.dsa.utils import (
     should_remap_pd_dsa_seed_to_local_slots,
 )
@@ -78,7 +81,10 @@ def build_eagle_disagg_draft_input(
     )
 
     dsa_topk_indices = None
-    dsa_indices_list = [req.output_dsa_topk_indices for req in batch.reqs]
+    dsa_seed_enabled = dsa_seed_backend_enabled()
+    dsa_indices_list = (
+        [req.output_dsa_topk_indices for req in batch.reqs] if dsa_seed_enabled else []
+    )
     if dsa_indices_list and all(t is not None for t in dsa_indices_list):
         # Metadata buffers live on the GPU under INTRA_NODE_NVLINK.
         dsa_topk_indices_cpu = torch.stack(dsa_indices_list, dim=0).cpu()
@@ -122,9 +128,12 @@ def build_eagle_disagg_draft_input(
         if no_seed_row:
             dsa_topk_indices = None
 
-    requires_dsa_seed_for_cuda_graph = _requires_dsa_seed_for_cuda_graph(
-        batch.model_config.hf_config,
-        spec.speculative_eagle_topk,
+    requires_dsa_seed_for_cuda_graph = (
+        dsa_seed_enabled
+        and _requires_dsa_seed_for_cuda_graph(
+            batch.model_config.hf_config,
+            spec.speculative_eagle_topk,
+        )
     )
 
     draft_probs = None

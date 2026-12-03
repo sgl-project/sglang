@@ -109,6 +109,32 @@ def dsa_cp_prefix_cache_supported():
     )
 
 
+def configure_dsa_mtp_index_share(worker, backend_factory):
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if not is_deepseek_dsa(worker.draft_runner.model_config.hf_config):
+        return
+    compatible = (
+        backend_factory.resolve_decode_backend_type() == "dsa"
+        and backend_factory.resolve_draft_extend_backend_type() == "dsa"
+    )
+    worker.index_share_for_mtp_iteration &= compatible
+    worker.seed_dsa_topk_from_draft_extend = (
+        worker.index_share_for_mtp_iteration and worker.dsa_seed_topk_width is not None
+    )
+    backend_factory.seed_dsa_topk_from_draft_extend = (
+        worker.seed_dsa_topk_from_draft_extend
+    )
+
+
+def dsa_draft_metadata_replan_equivalent(backend):
+    from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+        SailDeepseekSparseAttnMultiStepBackend,
+    )
+
+    return isinstance(backend, SailDeepseekSparseAttnMultiStepBackend)
+
+
 def init_dsa_cp_overlap_group(
     primary, group_ranks, local_rank, backend, **rank_options
 ):

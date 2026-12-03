@@ -57,6 +57,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
@@ -475,6 +476,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             seed_dsa_topk_from_draft_extend=self.seed_dsa_topk_from_draft_extend,
             qsa_profile=parse_qsa_profile(self.draft_runner.model_config.hf_config),
         )
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import (
+                configure_dsa_mtp_index_share,
+            )
+
+            configure_dsa_mtp_index_share(self, draft_backend_factory)
 
         # Initialize decode attention backend
         self.draft_attn_backend = draft_backend_factory.create_decode_backend()
@@ -817,7 +824,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # Skip attention backend init for 1-step draft,
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
-                    forward_batch.mark_forward_metadata_ready()
+                    replan_equivalent = False
+                    if get_platform().is_sail:
+                        from sglang.srt.hardware_backend.sail.attention import (
+                            dsa_draft_metadata_replan_equivalent,
+                        )
+
+                        replan_equivalent = dsa_draft_metadata_replan_equivalent(
+                            self.draft_attn_backend
+                        )
+                    forward_batch.mark_forward_metadata_ready(
+                        replan_equivalent=replan_equivalent
+                    )
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.draft_forward(
                         forward_batch,

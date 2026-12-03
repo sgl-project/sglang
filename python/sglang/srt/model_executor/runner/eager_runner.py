@@ -40,6 +40,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import build_eager_reg
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     forward_context,
+    get_attn_backend,
     get_forward_context,
     get_req_to_token_pool,
     get_token_to_kv_pool,
@@ -54,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    get_platform,
     get_spec,
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
@@ -237,7 +239,15 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            attn_backend = model_runner.attn_backend
+            if (
+                model_runner.is_draft_worker
+                and forward_batch.forward_metadata_replan_equivalent
+                and get_platform().is_sail
+            ):
+                # After padding, rebuild the current draft step's backend, not the draft-extend backend.
+                attn_backend = get_attn_backend()
+            attn_backend.init_forward_metadata(forward_batch)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 

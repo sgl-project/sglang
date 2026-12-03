@@ -38,6 +38,7 @@ from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
+    attention_backends,
     get_disagg,
     get_spec,
 )
@@ -226,6 +227,21 @@ def poll_and_all_reduce_transfer_release_pp(
     return pp_sync_polls(
         decision, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
     )
+
+
+def dsa_seed_backend_enabled() -> bool:
+    """Consume PD seeds only when both draft decode and draft-extend use DSA."""
+    prefill_backend, decode_backend = attention_backends()
+    spec = get_spec()
+    draft_backend = spec.speculative_draft_attention_backend
+    draft_extend_backend = (
+        decode_backend
+        if spec.speculative_attention_mode == "decode"
+        else prefill_backend
+    )
+    return (draft_backend or decode_backend) == "dsa" and (
+        draft_backend or draft_extend_backend
+    ) == "dsa"
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:
