@@ -282,18 +282,19 @@ def _normalize_kernel(
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
     EPS: tl.constexpr,
-    FP32_WEIGHT_FROM_RSTD: tl.constexpr = False,
+    FROM_RSTD: tl.constexpr = False,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
     x = tl.load(X + offsets, mask, 0).to(tl.float32)
     stat = tl.load(Mean + offsets // DIM, mask, 0)
     weight = tl.load(Weight + offsets % DIM, mask, 0).to(tl.float32)
-    if FP32_WEIGHT_FROM_RSTD:
+    if FROM_RSTD:
         # SANA-WM supplies ATen's reciprocal RMS and rounds only after gamma.
         normalized = mul_rn_f32(x, stat)
     else:
         normalized = mul_rn_f32(x, cuda_rsqrtf(stat + EPS))
+        # MOSSImage and Ming-Image round the normalized activation before gamma.
         normalized = normalized.to(tl.bfloat16).to(tl.float32)
     tl.store(Out + offsets, mul_rn_f32(normalized, weight), mask)
 
@@ -311,13 +312,39 @@ def apply_rms_weight_bf16(
     x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
     """Apply an existing FP32 reciprocal RMS and weight, then round to BF16."""
+    if not (
+        is_cuda()
+        and x.is_cuda
+        and x.device == rstd.device == weight.device
+        and x.dtype == rstd.dtype == torch.float32
+        and weight.dtype in (torch.float32, torch.bfloat16)
+        and x.ndim == 3
+        and x.numel() > 0
+        and rstd.shape == (*x.shape[:-1], 1)
+        and weight.shape == (x.shape[-1],)
+        and x.is_contiguous()
+        and rstd.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous CUDA FP32 activations and reciprocal RMS, "
+            "with one FP32 or BF16 weight per channel."
+        )
     with torch.cuda.device(x.device):
         out = torch.empty_like(x, dtype=torch.bfloat16)
         size = x.numel()
         block = 1024
         _normalize_kernel[(triton.cdiv(size, block),)](
-            x, rstd, weight, out, size, x.shape[-1], block, 0.0,
-            FP32_WEIGHT_FROM_RSTD=True, enable_fp_fusion=False,
+            x,
+            rstd,
+            weight,
+            out,
+            size,
+            x.shape[-1],
+            block,
+            0.0,
+            FROM_RSTD=True,
+            enable_fp_fusion=False,
         )
     return out
 

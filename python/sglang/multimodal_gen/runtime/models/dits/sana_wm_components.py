@@ -118,37 +118,33 @@ class _RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Upstream Sana RMSNorm does both normalization and weight multiply in
         # fp32 before casting back to the input dtype.
-        x_in = x
         x32 = x.float()
-        rms = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        rstd = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+
+        def reference():
+            return (x32 * rstd * self.weight.float()).to(x.dtype)
+
         if (
-            not _SANA_WM_RMS_WEIGHT.disabled
+            x.dtype == torch.bfloat16
             and x.is_cuda
             and torch.version.hip is None
-            and x.dtype is torch.bfloat16
             and x.ndim == 3
-            and x.size(-1) == 2240
+            and x.shape[-1] == 2240
             and x.numel() > 0
             and x32.is_contiguous()
             and self.weight.is_contiguous()
+            and self.weight.dtype in (torch.bfloat16, torch.float32)
+            and self.weight.device == x.device
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
-            sig = (x.device, x.shape, x.stride(), self.weight.dtype, self.eps)
-            verified = _SANA_WM_RMS_WEIGHT.is_verified(sig)
-            if verified or not torch.cuda.is_current_stream_capturing():
-                try:
-                    out = diffusion_ops.apply_rms_weight_bf16(x32, rms, self.weight)
-                except Exception as exc:
-                    _SANA_WM_RMS_WEIGHT.on_exception(exc, logger=logger)
-                else:
-                    if verified:
-                        return out
-                    ref = (x32 * rms * self.weight.float()).to(x.dtype)
-                    return _SANA_WM_RMS_WEIGHT.accept_or_fallback(
-                        out, ref, sig=sig, logger=logger
-                    )
-        return (x32 * rms * self.weight.to(dtype=x32.dtype)).type_as(x_in)
+            return _SANA_WM_RMS_WEIGHT.run(
+                lambda: diffusion_ops.apply_rms_weight_bf16(x32, rstd, self.weight),
+                reference,
+                sig=(x.device, x.shape, x.stride(), self.weight.dtype, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class _ShortConvolution(nn.Module):
