@@ -2,6 +2,7 @@
 title: Qwen3-Next
 metatags:
     description: "Deploy Qwen3-Next with SGLang - hybrid attention architecture supporting 262K context, 80B MoE with 3B active parameters, and multi-token prediction."
+modalities: [text]
 ---
 
 import { Qwen3NextDeployment } from '/src/snippets/autoregressive/qwen3-next-deployment.jsx';

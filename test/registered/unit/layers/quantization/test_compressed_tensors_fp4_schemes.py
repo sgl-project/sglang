@@ -17,7 +17,8 @@ import torch
 
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
-from sglang.srt.layers.quantization.auto_round import AutoRoundConfig, auto_round
+from sglang.srt.layers.quantization import auto_round
+from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.layers.quantization.compressed_tensors import compressed_tensors
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
@@ -182,6 +183,29 @@ class TestFp4SchemeSelection(CustomTestCase):
         with mock.patch.object(auto_round, "_is_xpu", False):
             with self.assertRaisesRegex(NotImplementedError, "only on Intel XPU"):
                 config.get_quant_method(FusedMoE(), MOE_LAYER)
+
+    def test_auto_round_mx_preserves_shared_expert_fusion_guard(self):
+        metadata = _make_config("mxfp4a16")
+        metadata["ignore"] = ["model.layers.0.mlp.shared_experts.gate_proj"]
+        config = AutoRoundConfig.from_config(metadata)
+
+        self.assertFalse(config.mx_delegate.can_fuse_shared_expert())
+        self.assertFalse(config.can_fuse_shared_expert())
+
+    def test_auto_round_mx_forwards_updated_packed_modules(self):
+        metadata = _make_config("mxfp4a16")
+        metadata["ignore"] = [
+            f"model.layers.0.self_attn.{shard}_proj" for shard in ("q", "k", "v")
+        ]
+        config = AutoRoundConfig.from_config(metadata)
+        layer = torch.nn.Linear(32, 32)
+        layer_name = "model.layers.0.self_attn.packed_qkv"
+        self.assertIsNotNone(config.mx_delegate.get_scheme_dict(layer, layer_name))
+
+        config.update_packed_modules_mapping(
+            {"packed_qkv": ["q_proj", "k_proj", "v_proj"]}
+        )
+        self.assertIsNone(config.mx_delegate.get_scheme_dict(layer, layer_name))
 
     def test_fp4_weights_with_non_nvfp4_activations_raise(self):
         """Mismatched activation quantization must not be served weight-only."""
