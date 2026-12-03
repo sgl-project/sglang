@@ -72,9 +72,8 @@ def resolve_model_execution_configs(
     from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
     if use_mlx():
-        # The scheduler then builds MLX workers, which load and quantize the
-        # model natively: nothing here would build it with PyTorch, so no
-        # PyTorch quant config or kernel choice is resolved for it.
+        # MLX workers load and quantize the model natively: there is no
+        # PyTorch quant config or kernel choice to resolve.
         return MappingProxyType(
             {
                 role: ModelExecutionConfig(
@@ -161,13 +160,9 @@ def resolve_role_shared_experts(
 
 
 def build_moe_backends(role: ModelRole) -> MoeBackends:
-    """The MoE choices a role's layers are built with.
-
-    The served model uses the process's choices. A draft takes its own
-    runner and all-to-all backend as its speculative algorithm declares
-    (``draft_builds_with_own_moe_backends``): EAGLE and frozen-KV MTP drafts
-    take both, multi-layer EAGLE drafts their own runner, and STANDALONE,
-    DFlash, DSpark and Inkling2 drafts keep the target's.
+    """The MoE choices a role's layers are built with: the process's for the
+    served model; for a draft, its own runner and/or all-to-all backend as its
+    algorithm declares (``draft_builds_with_own_moe_backends``).
     """
     target = moe_backends_from_flags()
     if role is ModelRole.TARGET:

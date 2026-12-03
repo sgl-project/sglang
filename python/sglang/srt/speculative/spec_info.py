@@ -214,8 +214,7 @@ class SpeculativeAlgorithm(Enum):
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
         """(own runner, own all-to-all): whether the worker builds its draft
         with the draft's own MoE runner and all-to-all backend
-        (``--speculative-moe-*``) instead of the target's. The draft's
-        execution config and the worker's build agree on this one answer."""
+        (``--speculative-moe-*``) instead of the target's."""
         return eagle_family_draft_moe_backends(self)
 
     def create_future_map(

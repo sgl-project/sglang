@@ -779,15 +779,12 @@ def get_num_fused_shared_experts() -> int:
 
 @contextmanager
 def draft_model_build_scope():
-    """Brackets a draft model's CONSTRUCTION with the draft's build-time MoE
-    choices (``ModelExecutionConfig.moe_backends`` of the draft); the previous
-    value returns on exit, including on error. Layers built here keep what
-    they read: the draft marker, boundary reduction and MegaMoE MMA type.
+    """Build a draft's layers under its resolved build-time MoE choices,
+    restoring the previous value on exit (including on error).
 
-    The draft's runner and all-to-all backend in that value are the ones its
-    algorithm declares (``draft_builds_with_own_moe_backends``); the worker's
-    speculative contexts around this scope must have selected the same ones,
-    registered and platform workers included.
+    Layers keep what they read here (the draft marker, boundary reduction and
+    MegaMoE MMA type). The worker's speculative contexts around this scope must
+    select the runner and all-to-all backend its algorithm declares.
     """
     from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 

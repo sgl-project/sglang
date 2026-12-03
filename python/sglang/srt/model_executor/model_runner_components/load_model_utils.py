@@ -123,8 +123,7 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
 
 def legacy_gpu_dtype(device: str) -> torch.dtype | None:
     """float16 on a CUDA device below sm80, which lacks bfloat16; None where the
-    model keeps its configured dtype. Whoever builds a model, or decides
-    something from the dtype it is built with, applies the same answer."""
+    model keeps its configured dtype."""
     if device == "cuda" and torch.cuda.get_device_capability()[0] < 8:
         return torch.float16
     return None
