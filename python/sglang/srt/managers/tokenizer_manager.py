@@ -3653,11 +3653,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 assert isinstance(recv_obj, BatchEmbeddingOutput)
                 embedding = recv_obj.embeddings[i]
-                if (
-                    recv_obj.tensor_embeddings is not None
-                    and recv_obj.tensor_embeddings[i] is not None
-                ):
-                    embedding = recv_obj.tensor_embeddings[i]
+                # Unpack tensor embeddings, stacked like pooled hidden states.
+                # See paired sender logic in output_streamer.py.
+                tensor_embeddings = recv_obj.tensor_embeddings
+                if tensor_embeddings is not None:
+                    if len(tensor_embeddings) == 1 and len(recv_obj.rids) > 1:
+                        tensor_embeddings = tensor_embeddings[0]
+                    if tensor_embeddings[i] is not None:
+                        embedding = tensor_embeddings[i]
                 out_dict = {
                     "embedding": embedding,
                     "meta_info": meta_info,

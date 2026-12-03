@@ -85,6 +85,35 @@ def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[flo
     return None
 
 
+def _stack_tensor_embeddings(
+    tensors: List[Optional[torch.Tensor]],
+) -> List[Optional[torch.Tensor]]:
+    """Pack per-request embedding tensors for IPC serialization.
+
+    Two layouts, disambiguated on the receiver side by length (as for pooled
+    hidden states; see tokenizer_manager.py):
+      Stacked:     [stacked_tensor(N, ...)] -- len 1, N > 1 requests
+      Non-stacked: [tensor_0 or None, ...]  -- len == N
+    Stacking pickles once instead of N times. A row that is a view of the
+    batch output would pickle the whole batch storage, so non-stacked rows
+    that are views get their own storage.
+    """
+    first = tensors[0]
+    if (
+        len(tensors) > 1
+        and first is not None
+        and all(
+            t is not None and t.shape == first.shape and t.dtype == first.dtype
+            for t in tensors
+        )
+    ):
+        return [torch.stack(tensors)]
+    return [
+        t.clone() if t is not None and t.untyped_storage().nbytes() > t.nbytes else t
+        for t in tensors
+    ]
+
+
 @dataclass(kw_only=True, slots=True)
 class SchedulerOutputStreamer:
     has_additional_customized_info: ClassVar[bool] = False
@@ -443,7 +472,9 @@ class SchedulerOutputStreamer:
                 placeholder_tokens_idx=None,
                 placeholder_tokens_val=None,
                 tensor_embeddings=(
-                    tensor_embeddings if has_tensor_embeddings else None
+                    _stack_tensor_embeddings(tensor_embeddings)
+                    if has_tensor_embeddings
+                    else None
                 ),
                 pooled_hidden_states=stacked_phs,
             )
