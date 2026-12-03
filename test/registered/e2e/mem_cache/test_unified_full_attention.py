@@ -15,7 +15,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=180, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small")
 
 
 class TestUnifiedFullAttention(CustomTestCase):
