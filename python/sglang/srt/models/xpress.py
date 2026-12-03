@@ -74,16 +74,28 @@ class XPressRefinerHead(nn.Module):
     def build_fused_buffers(self) -> None:
         r = self.rank
         w = self.in_proj.weight.detach()
-        self._fused_buf = {
-            "whc_t": w[:, : 2 * r].t().contiguous(),
-            "wlat_t": w[:, 2 * r :].t().contiguous(),
-            "mix_kjc": self.mix_L.detach().permute(1, 2, 0).contiguous(),
-            "wg_t": self.mlp_gate.weight.detach().t().contiguous(),
-            "wu_t": self.mlp_up.weight.detach().t().contiguous(),
-            "wd_t": self.mlp_down.weight.detach().t().contiguous(),
+        views = {
+            "whc_t": w[:, : 2 * r].t(),
+            "wlat_t": w[:, 2 * r :].t(),
+            "mix_kjc": self.mix_L.detach().permute(1, 2, 0),
+            "wg_t": self.mlp_gate.weight.detach().t(),
+            "wu_t": self.mlp_up.weight.detach().t(),
+            "wd_t": self.mlp_down.weight.detach().t(),
         }
         if self.topc == 0:
-            self._fused_buf["w2_t"] = self.w2.weight.detach().t().contiguous()
+            views["w2_t"] = self.w2.weight.detach().t()
+
+        if self._fused_buf is None:
+            self._fused_buf = {}
+        for name, view in views.items():
+            buf = self._fused_buf.get(name)
+            if buf is None or buf.device != view.device or buf.dtype != view.dtype:
+                self._fused_buf[name] = view.clone(
+                    memory_format=torch.contiguous_format
+                )
+            else:
+                # Captured draft graphs retain the original device addresses.
+                buf.copy_(view)
 
     def jacobi_refine_greedy(
         self,
@@ -174,6 +186,10 @@ _HEAD_NAMES = {
 
 
 class Qwen3XPressModel(DFlashDraftModel):
+    _direct_weight_update_error = (
+        "Direct updates skip the XPress loader and leave its fused weights stale."
+    )
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         dflash_config = getattr(config, "dflash_config", None) or {}
