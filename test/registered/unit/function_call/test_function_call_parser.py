@@ -2813,6 +2813,78 @@ null
             params["optional_items_to_process"], [True, None, {"enabled": False}]
         )
 
+    def test_multiline_json_array_parameter_preserved(self):
+        """Literal newlines in JSON string values parse as structured arrays/objects."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="edit_file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "old_string": {"type": "string"},
+                                        "new_string": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "union_edits": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {"code": {"type": "string"}},
+                                        "required": ["code"],
+                                    },
+                                ]
+                            },
+                        },
+                    },
+                ),
+            )
+        ]
+        raw_edits = (
+            '[{"old_string": "def f():\n    return 1", '
+            '"new_string": "def f():\n    return 2"}]'
+        )
+        raw_union = '{"code": "line1\nline2"}'
+        text = (
+            "<tool_call>\n"
+            "<function=edit_file>\n"
+            f"<parameter=edits>\n{raw_edits}\n</parameter>\n"
+            f"<parameter=union_edits>\n{raw_union}\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        expected = {
+            "edits": [
+                {
+                    "old_string": "def f():\n    return 1",
+                    "new_string": "def f():\n    return 2",
+                }
+            ],
+            "union_edits": {"code": "line1\nline2"},
+        }
+
+        # Non-streaming
+        res = Qwen3CoderDetector().detect_and_parse(text, tools)
+        self.assertEqual(len(res.calls), 1)
+        self.assertEqual(json.loads(res.calls[0].parameters), expected)
+
+        # Streaming
+        det = Qwen3CoderDetector()
+        buf = ""
+        for i in range(0, len(text), 7):
+            inc = det.parse_streaming_increment(text[i : i + 7], tools)
+            for c in inc.calls:
+                buf += c.parameters or ""
+        self.assertEqual(json.loads(buf), expected)
+
     # ==================== Structural tag (xgrammar builtin) ====================
     # Qwen3 Coder uses the new builtin structural tag path. supports_structural_tag()
     # is True so required/named tool_choice routes through FunctionCallParser

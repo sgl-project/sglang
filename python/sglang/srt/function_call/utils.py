@@ -620,6 +620,7 @@ def convert_string_union_value(
     try:
         decoded = json.loads(
             value,
+            strict=False,
             parse_constant=_parse_finite_float,
             parse_float=_parse_finite_float,
         )
