@@ -6,6 +6,7 @@ Base class for all pipeline executors.
 """
 
 import contextlib
+import os
 import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Callable, List
@@ -180,6 +181,9 @@ class PipelineExecutor(ABC):
                     payload = self.run_stage_with_context(
                         stage, payload, server_args, run_stage
                     )
+        if os.getenv("SGLANG_MUSA_DEBUG_STAGE_SYNC") == "1":
+            logger.warning("MUSA debug sync after stage %s", stage_name)
+            torch.cuda.synchronize()
         return payload
 
     @staticmethod
