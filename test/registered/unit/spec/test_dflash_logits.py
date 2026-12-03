@@ -611,7 +611,7 @@ def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
         _use_triton_accept_bonus=False,
         _tp_sync=SimpleNamespace(sync=sync),
     )
-    _, commit_lens, _, out_tokens, _, _ = worker_mod.DFlashWorkerV2._accept_block(
+    accept = worker_mod.DFlashWorkerV2._accept_block(
         worker,
         candidates=candidates,
         next_token_logits=None,
@@ -625,8 +625,9 @@ def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
     if with_cutoff:
         expected.append(cap_trim_lens)
     assert list(map(id, sync_tensors)) == list(map(id, expected))
-    assert commit_lens.tolist() == [1]
-    assert out_tokens.tolist() == [[8, 0]]
+    assert accept.accept_lens.tolist() == [1]
+    assert accept.tokens.tolist() == [[8, 0]]
+    assert accept.new_seq_lens.tolist() == [4]
 
 
 def test_grouped_conv_supports_runtime_block_sizes():
