@@ -4,6 +4,8 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.server_args import ServerArgs
 
+NEMOTRON_DIFFUSION_ALGORITHMS = ("NemotronFastDiffuser", "NemotronLinearSpec")
+
 
 class DllmConfig:
     def __init__(
@@ -87,7 +89,7 @@ class DllmConfig:
             DLLM_PARAMS[arch] = {
                 "block_size": model_config.hf_config.block_size,
                 "mask_id": mask_id,
-                "algorithms": ("NemotronFastDiffuser", "NemotronLinearSpec"),
+                "algorithms": NEMOTRON_DIFFUSION_ALGORITHMS,
             }
         if arch in DLLM_PARAMS:
             params = DLLM_PARAMS[arch]

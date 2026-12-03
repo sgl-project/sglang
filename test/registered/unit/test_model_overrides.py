@@ -964,16 +964,18 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         from sglang.srt.managers.tp_worker import TpModelWorker
 
-        for driver_caps, worker_gpu, dev_count, worker_caps, allowed in (
-            ((80, 90), 1, 2, (80, 90), True),
-            ((90, 80), 1, 2, (90, 80), False),
-            ((90, 80), 0, 2, (90, 80), True),
-            ((80, 90), 1, 1, (90,), True),
-            ((90, 80), 1, 1, (80,), False),
+        for algorithm, driver_caps, worker_gpu, dev_count, worker_caps, allowed in (
+            ("NemotronFastDiffuser", (80, 90), 1, 2, (80, 90), True),
+            ("NemotronFastDiffuser", (90, 80), 1, 2, (90, 80), False),
+            ("NemotronFastDiffuser", (90, 80), 0, 2, (90, 80), True),
+            ("NemotronFastDiffuser", (80, 90), 1, 1, (90,), True),
+            ("NemotronFastDiffuser", (90, 80), 1, 1, (80,), False),
+            ("NemotronLinearSpec", (90, 80), 1, 1, (80,), False),
         ):
             ray_args = None
             with (
                 self.subTest(
+                    algorithm=algorithm,
                     ray_driver_caps=driver_caps,
                     worker_gpu=worker_gpu,
                     dev_count=dev_count,
@@ -995,7 +997,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
                     config_extra={"head_dim": 16},
-                    dllm_algorithm="NemotronFastDiffuser",
+                    dllm_algorithm=algorithm,
                     attention_backend="fa4",
                     use_ray=True,
                 )
@@ -1004,6 +1006,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 continue
             with (
                 self.subTest(
+                    algorithm=algorithm,
                     ray_worker_gpu=worker_gpu,
                     worker_caps=worker_caps,
                     allowed=allowed,
@@ -1025,10 +1028,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 if allowed:
                     NemotronFastDiffuser.validate_worker_device(ray_args, worker_gpu)
                 else:
-                    with self.assertRaisesRegex(ValueError, "Hopper"):
-                        NemotronFastDiffuser.validate_worker_device(
-                            ray_args, worker_gpu
-                        )
                     runner_called = []
 
                     def _fail_if_runner_reached():
@@ -1039,9 +1038,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         patch(
                             "sglang.srt.managers.tp_worker.get_exec",
                             return_value=SimpleNamespace(
-                                dllm=SimpleNamespace(
-                                    dllm_algorithm="NemotronFastDiffuser"
-                                )
+                                dllm=SimpleNamespace(dllm_algorithm=algorithm)
                             ),
                         ),
                         patch.object(TpModelWorker, "_init_model_config"),
@@ -1050,7 +1047,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             "_init_model_runner",
                             side_effect=_fail_if_runner_reached,
                         ),
-                        self.assertRaisesRegex(ValueError, "Hopper"),
+                        self.assertRaisesRegex(
+                            ValueError, f"{algorithm} with FA4 requires Hopper"
+                        ),
                     ):
                         TpModelWorker(ray_args, gpu_id=worker_gpu, nccl_port=0)
                     self.assertEqual(runner_called, [])
@@ -1166,7 +1165,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
             captured_ray_args = []
             with (
-                self.subTest(ray_engine_default_use_ray=True),
                 patch.dict(sys.modules, ray_stubs),
                 override_platform(
                     is_cuda=False, is_hip=False, is_sail=False, is_sm100=False
@@ -1182,12 +1180,19 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             ):
                 from sglang.srt.ray.engine import RayEngine
 
-                RayEngine(
-                    model_path=tmp_model_dir,
-                    dllm_algorithm="NemotronFastDiffuser",
-                    attention_backend="fa4",
-                    device="cuda",
-                )
+                for algorithm in ("NemotronFastDiffuser", "NemotronLinearSpec"):
+                    with self.subTest(algorithm=algorithm):
+                        RayEngine(
+                            model_path=tmp_model_dir,
+                            dllm_algorithm=algorithm,
+                            attention_backend="fa4",
+                            device="cuda",
+                        )
+                        self.assertTrue(captured_ray_args[-1].use_ray)
+                        self.assertEqual(
+                            self._resolved(captured_ray_args[-1], "attention_backend"),
+                            "fa4",
+                        )
                 RayEngine(
                     model_path=tmp_model_dir,
                     device="cuda",
@@ -1200,12 +1205,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         "sglang.srt.ray."
                     ):
                         sys.modules.pop(mod_name, None)
-            self.assertEqual(len(captured_ray_args), 2)
-            self.assertTrue(captured_ray_args[0].use_ray)
-            self.assertEqual(
-                self._resolved(captured_ray_args[0], "attention_backend"), "fa4"
-            )
-            self.assertFalse(captured_ray_args[1].use_ray)
+            self.assertEqual(len(captured_ray_args), 3)
+            self.assertFalse(captured_ray_args[-1].use_ray)
         from sglang.srt.layers.attention.attention_registry import (
             create_flashattention_v4_backend,
         )

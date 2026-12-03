@@ -298,7 +298,6 @@ class TestCausalPrefixAcceptance(unittest.TestCase):
                     req_pool_idx=1, kv_allocated_len=14, kv_committed_len=14
                 )
                 scheduler = SchedulerDllmMixin()
-                scheduler.enable_overlap = False
                 scheduler.dllm_config = config
                 scheduler.stash_chunked_request = Mock()
                 scheduler.metrics_reporter = SimpleNamespace(
@@ -330,7 +329,8 @@ class TestCausalPrefixAcceptance(unittest.TestCase):
                     dllm_algo_state=[state],
                     can_run_cuda_graph=False,
                 )
-                scheduler.process_batch_result_dllm(batch, result)
+                with get_context().override_server_args(disable_overlap_schedule=True):
+                    scheduler.process_batch_result_dllm(batch, result)
                 self.assertEqual(list(req.output_ids), [1, 2, 3, 4][:accepted])
                 self.assertEqual(len(req.full_untruncated_fill_ids), 10 + accepted)
                 self.assertEqual(req.extend_end, 10 + accepted)
