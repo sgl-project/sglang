@@ -285,10 +285,25 @@ class LRUFileEvictor:
         if not self._eviction_enabled:
             return
         with self._lock:
-            size = self._lru.pop(suffixed_key, None)
-            self._pending_writes.discard(suffixed_key)
-            if size is not None:
-                self._total_bytes -= size
+            if suffixed_key not in self._pending_writes:
+                return
+            self._pending_writes.remove(suffixed_key)
+            reserved = self._lru[suffixed_key]
+            # Writes publish with os.replace. A failed write can leave either
+            # the old page or an already renamed new page at the final path.
+            path = os.path.join(self.file_path, f"{suffixed_key}.bin")
+            try:
+                actual = os.path.getsize(path)
+            except FileNotFoundError:
+                self._lru.pop(suffixed_key)
+                self._total_bytes -= reserved
+            except OSError as exc:
+                logger.warning(
+                    "Cannot stat %s during abort (%s). Keeping its reservation.", path, exc
+                )
+            else:
+                self._lru[suffixed_key] = actual
+                self._total_bytes += actual - reserved
 
     def touch(
         self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None

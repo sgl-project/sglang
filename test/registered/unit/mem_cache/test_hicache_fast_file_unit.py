@@ -633,6 +633,28 @@ class TestCapEviction(FastFileTestBase):
         self.assertEqual(snapshot["entries"], 1)
         self.assertEqual(snapshot["total_bytes"], 100)
 
+    def test_failed_replacement_still_charges_published_page(self):
+        store = self.make_backend(max_size=80)
+        self.assertTrue(store.set("old", _t(20, fill=1)))
+        with mock.patch.object(
+            store, "_writev_exact", side_effect=OSError("disk full")
+        ):
+            self.assertFalse(store.set("old", _t(60, fill=2)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 20)
+        self.assertTrue(store.set("next", _t(80, fill=3)))
+        self.assertFalse(store.exists("old"))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 80)
+
+    def test_failure_after_rename_charges_new_page(self):
+        store = self.make_backend(max_size=80, enable_metadata_cache=True)
+        self.assertTrue(store.set("page", _t(20, fill=1)))
+        with mock.patch.object(
+            store.metadata_cache, "add", side_effect=RuntimeError("injected")
+        ):
+            self.assertFalse(store.set("page", _t(60, fill=2)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+        self.assertTrue(torch.all(store.get("page", _t(60)) == 2))
+
     def test_transient_read_error_keeps_the_page(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100, fill=4)))
