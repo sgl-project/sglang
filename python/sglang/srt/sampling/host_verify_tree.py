@@ -67,17 +67,18 @@ class HostVerifyTree:
             self._done.synchronize()
         return self._host
 
-    def row_prefixes(self) -> List[List[int]]:
-        """Per verify row, the draft tokens on the path from the root to the
-        row's node, the root excluded: it is the request's last committed token."""
+    def row_prefixes(self, pending_output_ids: List[List[int]]) -> List[List[int]]:
+        """Per verify row, the request's `pending_output_ids`, then the draft path
+        from the root (excluded: the last committed token) to the row's node."""
         retrieve_next_token, retrieve_next_sibling, draft_tokens = self.resolve()
         row_prefixes = []
-        for next_token, next_sibling, tokens in zip(
+        for next_token, next_sibling, tokens, pending in zip(
             retrieve_next_token.tolist(),
             retrieve_next_sibling.tolist(),
             draft_tokens.tolist(),
+            pending_output_ids,
         ):
-            prefixes = [[] for _ in tokens]
+            prefixes = [list(pending) for _ in tokens]
             stack = [0]
             while stack:
                 node = stack.pop()
