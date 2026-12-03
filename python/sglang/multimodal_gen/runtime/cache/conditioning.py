@@ -286,14 +286,14 @@ class _GroupEntry:
     output: object
     owner: int
     copied_bytes: int
-    streams: tuple[torch.cuda.Stream, ...]
+    ready: tuple[tuple[torch.cuda.Event, torch.cuda.Stream], ...]
 
     def wait(self):
         consumers = {}
-        for producer in self.streams:
+        for event, producer in self.ready:
             consumer = torch.cuda.current_stream(producer.device)
             if consumer != producer:
-                consumer.wait_stream(producer)
+                consumer.wait_event(event)
                 consumers[producer.device] = consumer
 
         if not consumers:
@@ -559,7 +559,12 @@ class ConditioningCache:
                 t.device for t in tensors.values() if t.device.type == "cuda"
             }
         )
-        entries.put(key=key, entry=_GroupEntry(stored, owner, size, streams))
+        ready = []
+        for stream in streams:
+            event = torch.cuda.Event()
+            event.record(stream)
+            ready.append((event, stream))
+        entries.put(key=key, entry=_GroupEntry(stored, owner, size, tuple(ready)))
 
     @contextmanager
     def scope(self, enabled=True, *, refresh=False, cross_request=True):
