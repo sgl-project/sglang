@@ -1341,9 +1341,7 @@ class TestEstimatedPrefillPerfMultimodal(CustomTestCase):
         self.reporter._vit_attn_dot_flops_coeff = 1.0
         items = [self._image_item([[1, 4, 4]]), self._image_item([[1, 8, 8]])]
         req = _FakeReq(100, multimodal_inputs=MultimodalInputs(mm_items=items))
-        batch = types.SimpleNamespace(
-            extend_lens=[100], prefix_lens=[0], reqs=[req]
-        )
+        batch = types.SimpleNamespace(extend_lens=[100], prefix_lens=[0], reqs=[req])
         flops, _, _ = self.reporter._estimate_prefill_perf(batch)
         # Not (16 + 64) ** 2 -- each image's pairs are summed independently.
         self.assertEqual(flops, (4 * 4) ** 2 + (8 * 8) ** 2)
@@ -1352,9 +1350,7 @@ class TestEstimatedPrefillPerfMultimodal(CustomTestCase):
         self.reporter._vit_attn_dot_flops_coeff = 1.0
         item = self._video_item([[3, 4, 4]])
         req = _FakeReq(100, multimodal_inputs=MultimodalInputs(mm_items=[item]))
-        batch = types.SimpleNamespace(
-            extend_lens=[100], prefix_lens=[0], reqs=[req]
-        )
+        batch = types.SimpleNamespace(extend_lens=[100], prefix_lens=[0], reqs=[req])
         flops, _, _ = self.reporter._estimate_prefill_perf(batch)
         # Not (3 * 4 * 4) ** 2 -- frames don't attend to each other.
         self.assertEqual(flops, 3 * (4 * 4) ** 2)
@@ -1362,7 +1358,9 @@ class TestEstimatedPrefillPerfMultimodal(CustomTestCase):
     def test_audio_item_count_multiplies_fixed_per_item_constant(self):
         self.reporter._audio_encoder_flops_per_item = 5.0
         reqs = [
-            _FakeReq(1, multimodal_inputs=MultimodalInputs(mm_items=[self._audio_item()]))
+            _FakeReq(
+                1, multimodal_inputs=MultimodalInputs(mm_items=[self._audio_item()])
+            )
             for _ in range(3)
         ]
         batch = types.SimpleNamespace(
@@ -1837,7 +1835,13 @@ class TestEstimatedPerfConstants(CustomTestCase):
         # defaults, not this checkpoint's reality) must not override it.
         hidden, head_dim, heads, kv_heads = 4480, 128.0, 40, 8
         layers_block_type = [
-            "mamba", "mlp", "mamba", "mlp", "attention", "mlp", "mamba",
+            "mamba",
+            "mlp",
+            "mamba",
+            "mlp",
+            "attention",
+            "mlp",
+            "mamba",
         ]
         self._init(
             _fake_model_config(
@@ -1846,9 +1850,7 @@ class TestEstimatedPerfConstants(CustomTestCase):
                 num_attn_heads=heads,
                 num_kv_heads=kv_heads,
                 num_attention_layers=999,
-                hf_config=types.SimpleNamespace(
-                    architectures=["NemotronHForCausalLM"]
-                ),
+                hf_config=types.SimpleNamespace(architectures=["NemotronHForCausalLM"]),
                 hf_text_config_overrides={
                     "layers_block_type": layers_block_type,
                     "intermediate_size": 15680,
@@ -1887,7 +1889,12 @@ class TestEstimatedPerfConstants(CustomTestCase):
         # carries no mamba/mlp/moe-dedication signal at all -- so this must
         # be keyed off the dense sibling's architecture name directly.
         hidden, head_dim, heads, kv_heads = 4096, 256.0, 16, 4
-        layers_block_type = ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+        layers_block_type = [
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ]
         full_attention_layer_ids = [3]
         self._init(
             _fake_model_config(

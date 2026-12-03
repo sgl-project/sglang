@@ -163,9 +163,7 @@ def _prefill_mm_encoder_terms(
             continue
         for item in mm_inputs.mm_items:
             offsets = getattr(item, "offsets", None)
-            if offsets and not (
-                prefix_len <= offsets[0][0] < prefix_len + extend_len
-            ):
+            if offsets and not (prefix_len <= offsets[0][0] < prefix_len + extend_len):
                 continue
             if item.is_audio():
                 audio_item_count += 1
@@ -189,9 +187,9 @@ def _prefill_mm_encoder_terms(
         + vit_attn_pairs * vit_attn_dot_flops_coeff
         + audio_item_count * audio_encoder_flops_per_item
     )
-    read_bytes = (
-        vit_weight_read_bytes_once if has_vision_item else 0.0
-    ) + (audio_encoder_weight_read_bytes_once if has_audio_item else 0.0)
+    read_bytes = (vit_weight_read_bytes_once if has_vision_item else 0.0) + (
+        audio_encoder_weight_read_bytes_once if has_audio_item else 0.0
+    )
     return flops, read_bytes
 
 
@@ -1013,9 +1011,7 @@ class SchedulerMetricsReporter:
 
                 # Qwen2.5-VL's vision MLP is gated SwiGLU (gate_proj/up_proj/
                 # down_proj); the rest of the family is plain 2-matrix (fc1/fc2).
-                _GATED_VISION_MLP_ARCHITECTURES = {
-                    "Qwen2_5_VLForConditionalGeneration"
-                }
+                _GATED_VISION_MLP_ARCHITECTURES = {"Qwen2_5_VLForConditionalGeneration"}
                 is_vision_mlp_gated = any(
                     arch in _GATED_VISION_MLP_ARCHITECTURES
                     for arch in model_architectures
@@ -1077,9 +1073,7 @@ class SchedulerMetricsReporter:
             )
         if audio_config is not None:
             audio_hidden = float(getattr(audio_config, "hidden_size", 0) or 0)
-            audio_heads = float(
-                getattr(audio_config, "num_attention_heads", 0) or 0
-            )
+            audio_heads = float(getattr(audio_config, "num_attention_heads", 0) or 0)
             audio_intermediate = float(
                 getattr(audio_config, "intermediate_size", 0) or 0
             )
@@ -1104,7 +1098,9 @@ class SchedulerMetricsReporter:
                 )
                 # Non-gated (fc1/fc2) MLP; bidirectional (no causal mask) full MHA.
                 audio_mlp_flops_per_layer = 4.0 * audio_hidden * audio_intermediate
-                audio_mlp_weight_elems_per_layer = 2.0 * audio_hidden * audio_intermediate
+                audio_mlp_weight_elems_per_layer = (
+                    2.0 * audio_hidden * audio_intermediate
+                )
 
                 self._audio_encoder_flops_per_item = (
                     conv1_flops
