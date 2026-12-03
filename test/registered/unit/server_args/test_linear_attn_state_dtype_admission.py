@@ -166,6 +166,30 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                         resolution_result(server_args, "linear_attn_decode_backend")
                     )
 
+    def test_replayssm_spec_state_dtype_is_settled_before_backend_choice(self):
+        """ReplaySSM-spec makes the state float32 when the flag is omitted; a
+        bf16 checkpoint or variable must neither admit an explicit FlashInfer
+        decode or verify nor pick a FlashInfer default against that pool."""
+        for source in ({"checkpoint_dtype": "bfloat16"}, {"env_dtype": "bfloat16"}):
+            for phase in ("decode", "verify"):
+                with self.subTest(source=source, phase=phase):
+                    with self.assertRaisesRegex(
+                        ValueError, "requires --mamba-ssm-dtype bfloat16.*float32"
+                    ):
+                        self._handle(
+                            enable_linear_replayssm_spec=True,
+                            **source,
+                            **{f"linear_attn_{phase}_backend": "flashinfer"},
+                        )
+            with self.subTest(source=source, phase="default"):
+                server_args = self._handle(enable_linear_replayssm_spec=True, **source)
+                self.assertIsNone(
+                    resolution_result(server_args, "linear_attn_decode_backend")
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "mamba_ssm_dtype"), "float32"
+                )
+
     def test_flag_alone_still_admits(self):
         server_args = self._handle(
             mamba_ssm_dtype="bfloat16", linear_attn_decode_backend="flashinfer"

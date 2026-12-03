@@ -316,6 +316,21 @@ def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
 
+    # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
+    # another one. Settle it before any backend default or check below reads
+    # the state dtype, so they see the dtype the pool is built with.
+    if cfg.enable_linear_replayssm_spec and cfg.mamba_ssm_dtype is None:
+        logger.info(
+            "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
+            "float32 (cached replay uses compensated checkpoint "
+            "projection and materialization)."
+        )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            mamba_ssm_dtype="float32",
+        )
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
@@ -553,18 +568,7 @@ def handle_linear_attn_backend(server_args: Any):
                 "with incompatible cursor protocols (per-decode-forward vs "
                 "per-verify-commit advance)."
             )
-        if cfg.mamba_ssm_dtype is None:
-            logger.info(
-                "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
-                "float32 (cached replay uses compensated checkpoint "
-                "projection and materialization)."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_linear_attn_backend",
-                mamba_ssm_dtype="float32",
-            )
-        elif cfg.mamba_ssm_dtype != "float32":
+        if cfg.mamba_ssm_dtype != "float32":
             logger.warning(
                 "--enable-linear-replayssm-spec with --mamba-ssm-dtype=%s: the "
                 "compact checkpoint is materialized after each accepted "
