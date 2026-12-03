@@ -1,0 +1,30 @@
+name: 'Set up a Python venv for wheel tests'
+description: >
+  Create a fresh uv-managed venv and put it first on PATH for the rest of the
+  job, so python3 and pip resolve to it instead of the runner's system Python
+  (3.10 on the GPU runners, which torch 2.15 no longer supports).
+
+inputs:
+  python-version:
+    description: 'Python version for the venv.'
+    required: false
+    default: '3.12'
+
+runs:
+  using: composite
+  steps:
+    - name: Create venv
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
+      run: |
+        set -euxo pipefail
+        # A stale uv only knows the managed Python builds released before it.
+        python3 -m pip install --quiet --upgrade uv
+        uv_bin="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
+        venv="${RUNNER_TEMP}/wheel-test-venv"
+        rm -rf "${venv}"
+        "${uv_bin}/uv" venv "${venv}" --python "${PYTHON_VERSION}" --python-preference only-managed --seed
+        echo "${venv}/bin" >> "${GITHUB_PATH}"
+        echo "VIRTUAL_ENV=${venv}" >> "${GITHUB_ENV}"
+        "${venv}/bin/python3" --version

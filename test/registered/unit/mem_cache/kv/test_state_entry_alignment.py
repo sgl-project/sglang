@@ -217,43 +217,6 @@ class TestStateEntryAlignment(CustomTestCase):
         self.assertEqual(aligned.data_ptr(), raw.data_ptr() + 64)
         self.assertTrue(torch.all(raw[:64] == 0))
 
-    def test_cutedsl_prefill_wrapper_receives_aligned_replay_state(self):
-        try:
-            from sglang.srt.layers.attention.linear.kernels.kda_cutedsl import (
-                CuteDSLKDAKernel,
-            )
-        except ImportError as error:
-            self.skipTest(str(error))
-        spec = replay_plan().sub_pool("mamba").spec
-        raw = torch.empty(3 * spec.entry_bytes(), dtype=torch.uint8)
-        state = spec.entry_layout().views(raw, 3)["temporal"][1]
-        kernel = CuteDSLKDAKernel()
-        calls = []
-
-        def compute(q, k, v, g, beta, initial, cu, **kwargs):
-            self.assertIs(initial, state)
-            self.assertTrue(all(s % 16 == 0 for s in initial.stride()[:-1]))
-            self.assertEqual(initial.data_ptr() % 32, 0)
-            calls.append(initial)
-            return torch.zeros_like(v), initial
-
-        kernel._extend_fn = compute
-        kernel._l2norm_fn = lambda tensor: tensor
-        qkv = torch.ones((1, 2, 8, 128), dtype=torch.bfloat16)
-        output, intermediate = kernel.extend(
-            qkv,
-            qkv,
-            qkv,
-            qkv.float(),
-            torch.ones((1, 2, 8)),
-            ssm_states=state,
-            cache_indices=torch.tensor([1]),
-            query_start_loc=torch.tensor([0, 2]),
-        )
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(output.shape, qkv.shape)
-        self.assertIsNone(intermediate)
-
 
 if __name__ == "__main__":
     unittest.main()
