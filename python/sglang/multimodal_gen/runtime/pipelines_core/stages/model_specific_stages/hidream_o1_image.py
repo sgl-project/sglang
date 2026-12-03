@@ -129,18 +129,16 @@ def build_hidream_o1_attention_mask(
     full attention so it can read the whole image.
     """
     seq_len = text_len + image_len
-    mask = torch.triu(
-        torch.full(
-            (1, seq_len, seq_len), torch.finfo(dtype).min, dtype=dtype, device=device
-        ),
-        diagonal=1,
-    )
-    mask[:, text_len - 1 :, :] = 0
-    if device.type == "cuda" and seq_len % 8:
-        # Efficient SDPA aligns additive-bias strides to eight elements. Keep
-        # its padded layout once per request instead of repacking every layer.
-        mask = torch.nn.functional.pad(mask, (0, -seq_len % 8))[..., :seq_len]
-    return mask.unsqueeze(1)
+    # Efficient CUDA SDPA repacks every layer's additive bias unless its row
+    # stride is a multiple of eight. Keep its zero-padded layout for BF16.
+    row_stride = seq_len
+    if device.type == "cuda" and dtype == torch.bfloat16:
+        row_stride += -seq_len % 8
+    mask = torch.zeros((1, 1, seq_len, row_stride), dtype=dtype, device=device)
+    # Only these rows contain masked keys. The unused backing columns stay zero.
+    causal_rows = mask[:, :, : text_len - 1, :seq_len]
+    causal_rows.fill_(torch.finfo(dtype).min).triu_(diagonal=1)
+    return mask[..., :seq_len]
 
 
 class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
