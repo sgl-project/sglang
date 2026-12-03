@@ -234,11 +234,20 @@ def _prefill_case(extend, prefix, nan_block=None):
     "extend,prefix,path",
     [
         ([1000], [0], "trivial_dense"),
+        ([17] * 45, [1900] * 45, "trivial_inreg"),
+        ([100, 100, 100], [1500, 0, 0], "split"),
+        ([600], [30000], "split"),
+        ([1100], [40000], "inreg"),
         ([1500, 700, 900], [0, 2560, 512], "dense"),
         ([3000], [0], "dense"),
+        ([4000], [4096], "dense"),  # one long request
+        # 1088 blocks: past 1024 blocks the tile unions take a separate pass
+        ([1237], [138000], "inreg"),
         # mixed batches: radix-hit follow-ups next to a long fresh chunk (ragged tiles)
         ([300, 5, 700], [0, 100, 0], "trivial_dense"),
         ([64] * 8 + [7168], [4096] * 8 + [0], "dense"),
+        ([64] * 8 + [7168], [32000] * 8 + [0], "inreg"),  # 32k C=48 TP8 batch
+        ([64, 64, 1000], [131000, 131000, 0], "inreg"),  # separate union pass
     ],
 )
 def test_fp8_prefill_matches_generic_path(extend, prefix, path):
@@ -287,7 +296,7 @@ def test_fp8_prefill_matches_generic_path(extend, prefix, path):
     torch.testing.assert_close(
         o[~tied].float(), o_generic[~tied].float(), atol=ATOL, rtol=RTOL
     )
-    # every kernel restores the all-zero select counters
+    # every kernel restores the all-zero select bitmaps and counters
     assert not workspace.scratch.select_zero.any()
 
 
@@ -370,15 +379,10 @@ def test_fp8_select_picks_top_scores_on_tied_rows():
         {"k_scale": 2.0},  # the fp8 kernels read stored values as is
         {"workspace_tokens": 1024},  # extend larger than the reservation
         {"workspace_context": 2048},  # context longer than the reservation
-        {"in_register": True},  # no dense plan: a later stage
     ],
 )
 def test_fp8_prefill_falls_back_outside_the_contract(override):
-    meta, _ = (
-        _prefill_case([17] * 45, [1900] * 45)
-        if override.get("in_register")
-        else _prefill_case([1500, 700, 900], [0, 2560, 512])
-    )
+    meta, _ = _prefill_case([1500, 700, 900], [0, 2560, 512])
     meta = _fp8_caches(meta)
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=override.get("workspace_tokens", 8192),
@@ -460,8 +464,7 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
             max_seqlen_q=max(extend),
             max_seqlen_k=max(seq),
         )
-        if plan is None:  # in-register shapes keep the generic kernels
-            continue
+        assert plan is not None
         paths.add(plan.path)
         cu = torch.tensor([0] + extend, dtype=torch.int32, device="cuda").cumsum(0)
         flash_prefill_union_tile_fp8_sm90(
@@ -482,7 +485,13 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
             plan=plan,
         )
     torch.cuda.synchronize()
-    assert paths == {"dense", "trivial_dense"}
+    assert paths == {
+        "trivial_dense",
+        "trivial_inreg",
+        "split",
+        "inreg",
+        "dense",
+    }
     assert compiled() == before
 
 
