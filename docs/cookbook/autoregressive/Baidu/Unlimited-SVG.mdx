@@ -55,6 +55,14 @@ import { config } from "/src/snippets/configs/baidu/unlimited-svg.jsx";
 
 <Deployment config={config} />
 
+## Playground
+
+Use the Playground to adjust tensor parallelism on top of the selected deployment cell. One GPU is enough for this 3.34B model; `TP` 2 is offered but untested.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
 ## 1. Model Introduction
 
 [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) is Baidu's multimodal model that redraws an image as SVG source. It reuses the DeepSeek-OCR architecture: the DeepEncoder vision tower feeds a DeepSeek-V2 Mixture-of-Experts decoder that activates about 0.5B parameters per token. The checkpoint has 3.34B parameters in BF16 and is released under the MIT license.

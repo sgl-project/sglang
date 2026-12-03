@@ -54,6 +54,14 @@ export const config = {
     cookbookModel: "baidu/Unlimited-SVG",
   },
 
+  playgroundFeatures: {
+    attention: {
+      knobs: [
+        { id: "tp", label: "TP", values: [null, 1, 2] },
+      ],
+    },
+  },
+
   cells: [
     {
       match: {
