@@ -107,6 +107,48 @@ class TestHiDreamO1AttentionMask(unittest.TestCase):
         visible = self._visible(text_len=text_len, image_len=4)
         self.assertFalse(bool(visible[text_len - 2, text_len - 1 :].any()))
 
+    def test_mask_values_and_storage_layout(self) -> None:
+        devices = [CPU]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for device in devices:
+            for dtype in (torch.bfloat16, torch.float32):
+                for text_len, image_len in ((1, 8), (4, 4), (4, 7)):
+                    with self.subTest(
+                        device=device,
+                        dtype=dtype,
+                        text_len=text_len,
+                        image_len=image_len,
+                    ):
+                        n = text_len + image_len
+                        mask = build_hidream_o1_attention_mask(
+                            text_len=text_len,
+                            image_len=image_len,
+                            device=device,
+                            dtype=dtype,
+                        )
+                        rows = torch.arange(n, device=device)
+                        hidden = (rows[:, None] < text_len - 1) & (
+                            rows[None, :] > rows[:, None]
+                        )
+                        expected = torch.zeros_like(hidden, dtype=dtype).masked_fill_(
+                            hidden, torch.finfo(dtype).min
+                        )
+                        self.assertTrue(torch.equal(mask[0, 0], expected))
+                        pitch = n + (
+                            -n % 8
+                            if device.type == "cuda" and dtype == torch.bfloat16
+                            else 0
+                        )
+                        self.assertEqual(mask.shape, (1, 1, n, n))
+                        self.assertEqual(
+                            mask.stride(), (n * pitch, n * pitch, pitch, 1)
+                        )
+                        self.assertEqual(
+                            mask.untyped_storage().nbytes(),
+                            n * pitch * mask.element_size(),
+                        )
+
 
 class TestHiDreamO1Patchify(unittest.TestCase):
     def test_patchify_matches_the_reference_rearrangement(self) -> None:
