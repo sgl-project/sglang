@@ -49,6 +49,18 @@ class TestDSV4CompressedPools(CustomTestCase):
         )
         self.assertEqual(sources, {1: [20], 2: [8, 14]})
 
+    def test_remote_source_permission_and_missing_producer(self):
+        # Gaps in ownership must not turn an earlier consumer into a producer.
+        ratios = [0, 2, 2, 1, 2, 1]
+        self.assertEqual(
+            collect_sources_by_ratio(ratios, [1, 3], (2, 4, 5)),
+            {1: [3], 2: [1]},
+        )
+        with self.assertRaisesRegex(ValueError, "local ratio-2"):
+            collect_sources_by_ratio(ratios, [1, 3], (2, 4), allow_remote_sources=False)
+        with self.assertRaisesRegex(ValueError, "no KV source"):
+            collect_sources_by_ratio(ratios, [3], (2, 4))
+
     def test_checkpoint_pages_alias_complete_rings_and_exclude_trailing_rows(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):
@@ -218,7 +230,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
             qk_nope_head_dim=HEAD_DIM - ROPE_DIM,
             qk_rope_head_dim=ROPE_DIM,
             indexer_head_dim=128,
-            layer_num=len(ratios),
+            layer_num=sizes.get("layer_num", len(sizes.get("layer_ids", ratios))),
             start_layer=sizes.get("start_layer"),
             end_layer=sizes.get("end_layer"),
             device="cpu",
@@ -228,7 +240,168 @@ class TestV41KVPoolLayouts(CustomTestCase):
             full_size=FULL_SIZE,
             kv_layout=kv_layout,
             compressed_kv_layout=compressed,
+            layer_ids=sizes.get("layer_ids"),
+            allow_remote_sources=sizes.get("allow_remote_sources", True),
         )
+
+    def test_interleaved_layers_keep_dense_swa_and_producer_state(self):
+        # A range slice would allocate the skipped producer and misaddress SWA.
+        ratios = [0, 2, 4, 2, 128, 2, 4, 1]
+        pool = self.make_pool(
+            ratios,
+            [1, 3, 7],
+            KVLayout.V41,
+            layer_ids=(1, 2, 5, 6, 7),
+            c4_size=PAGE_SIZE,
+            c128_size=PAGE_SIZE,
+            c4_state_pool_size=16,
+            c128_state_pool_size=16,
+        )
+        self.assertEqual(pool.swa_layer_ids(), [1, 2, 5, 6, 7])
+        self.assertEqual(len(pool.swa_kv_pool.kv_buffer), 5)
+        for local, global_id in enumerate((1, 2, 5, 6, 7)):
+            self.assertIs(
+                pool.get_swa_raw_buffer(global_id), pool.swa_kv_pool.kv_buffer[local]
+            )
+        self.assertEqual(pool.sources_by_ratio, {4: [2, 6], 1: [7], 2: [1, 3]})
+        self.assertEqual(
+            [
+                i
+                for i, state in enumerate(pool.compress_state_pools)
+                if state is not None
+            ],
+            [1, 2, 6],
+        )
+        self.assertIsNone(pool.layer_mapping[3])
+        self.assertIsNone(pool.layer_mapping[4])
+        self.assertEqual(pool.layer_mapping[5].compress_layer_id, 1)
+        self.assertEqual(pool.layer_mapping[6].compress_layer_id, 1)
+        self.assertNotIn(3, pool.get_kv_layer_ids())
+        self.assertEqual(pool.get_request_state_layer_ids(), [1])
+        # HiCache counters index the dense local SWA order, too.
+        waited = []
+        pool.layer_transfer_counter = SimpleNamespace(wait_until=waited.append)
+        pool.wait_layer_transfer(6)
+        self.assertEqual(waited, [3])
+
+    def test_interleaved_source_pages_remap_all_shared_regions(self):
+        # Ratio 1 expands each full page into two index pages; ratio 2 into one.
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio):
+                ratios = [0, ratio, ratio, ratio, ratio]
+                producer = self.make_pool(
+                    ratios, [1, 3], KVLayout.V41, layer_ids=(0, 1, 3)
+                )
+                consumer = self.make_pool(
+                    ratios, [1, 3], KVLayout.V41, layer_ids=(2, 4)
+                )
+                buffers = [
+                    *producer.kv_pools[ratio].kv_buffer,
+                    *producer.index_pools[ratio].contiguous_page_row_buffers(),
+                ]
+                for buffer_id, buffer in enumerate(buffers):
+                    for row_id, row in enumerate(buffer):
+                        row.fill_(7 + buffer_id + row_id)
+                snapshots = []
+                for source_id in (1, 3):
+                    payload = producer.export_source_pages(
+                        source_id, torch.tensor([2, 1])
+                    )
+                    consumer.install_source_pages(
+                        source_id, torch.tensor([1, 2]), payload
+                    )
+                    copied = consumer.export_source_pages(
+                        source_id, torch.tensor([1, 2])
+                    )
+                    self.assertEqual(payload.keys(), copied.keys())
+                    for name in payload:
+                        torch.testing.assert_close(
+                            payload[name], copied[name], rtol=0, atol=0
+                        )
+                    empty = producer.export_source_pages(
+                        source_id, torch.empty(0, dtype=torch.int64)
+                    )
+                    self.assertTrue(
+                        all(tensor.numel() == 0 for tensor in empty.values())
+                    )
+                    consumer.install_source_pages(
+                        source_id, torch.empty(0, dtype=torch.int64), empty
+                    )
+                    copied = consumer.export_source_pages(
+                        source_id, torch.tensor([1, 2])
+                    )
+                    snapshots.append((payload, copied))
+                # Exported tensors survive reuse of every source region.
+                for buffer in buffers:
+                    buffer.zero_()
+                for payload, copied in snapshots:
+                    for name in payload:
+                        torch.testing.assert_close(
+                            payload[name], copied[name], rtol=0, atol=0
+                        )
+                self.assertEqual(consumer.get_kv_layer_ids(), [])
+                self.assertEqual(consumer.get_request_state_layer_ids(), [])
+
+    def test_explicit_ownership_rejects_invalid_ids_and_remote_sources(self):
+        for ids in ((2, 1), (1, 1), (-1,), (4,), (True,)):
+            with self.subTest(ids=ids), self.assertRaisesRegex(ValueError, "layer_ids"):
+                self.make_pool([0, 2, 2, 2], [1], KVLayout.V41, layer_ids=ids)
+        with self.assertRaisesRegex(ValueError, "local ratio-2"):
+            self.make_pool(
+                [0, 2, 2, 2],
+                [1],
+                KVLayout.V41,
+                layer_ids=(2, 3),
+                allow_remote_sources=False,
+            )
+        with self.assertRaisesRegex(ValueError, "match layer_num"):
+            self.make_pool([0, 2, 2, 2], [1], KVLayout.V41, layer_ids=(1,), layer_num=2)
+
+    def test_configurator_passes_explicit_ownership_to_real_pool(self):
+        # Losing P1's layer_ids at the constructor silently allocates the gap.
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+        configurator = object.__new__(kcc.KVCacheConfigurator)
+        configurator.is_draft_worker = False
+        configurator.layer_info = SimpleNamespace(
+            start_layer=2, end_layer=5, num_effective_layers=2, layer_ids=(2, 4)
+        )
+        configurator.model_config = SimpleNamespace(
+            compress_ratios=[0, 2, 2, 2, 2],
+            hf_config=SimpleNamespace(kv_source_layer_ids=[1]),
+            mla_layer_ids=None,
+            window_size=128,
+            qk_nope_head_dim=HEAD_DIM - ROPE_DIM,
+            qk_rope_head_dim=ROPE_DIM,
+            index_head_dim=128,
+        )
+        configurator.spec_algorithm = SimpleNamespace(is_dspark=lambda: False)
+        configurator.device = "cpu"
+        configurator.kv_cache_dtype = torch.float8_e4m3fn
+        req_pool = ReqToTokenPool(
+            size=16, row_width=32, device="cpu", enable_memory_saver=False
+        )
+        with patch.object(
+            kcc, "select_dsv4_kv_layout", return_value=(KVLayout.V41, None)
+        ):
+            pool = configurator._build_dsv4_kv_pool(
+                max_running_requests=16,
+                full_max_total_num_tokens=FULL_SIZE,
+                swa_max_total_num_tokens=FULL_SIZE,
+                c4_max_total_num_tokens=0,
+                c128_max_total_num_tokens=0,
+                c4_state_pool_size=0,
+                c128_state_pool_size=0,
+                c4_state_dtype=torch.float32,
+                c128_state_dtype=torch.float32,
+                req_to_token_pool=req_pool,
+            )
+        self.assertEqual(pool.stage_layer_ids, (2, 4))
+        self.assertEqual(len(pool.swa_kv_pool.kv_buffer), 2)
+        self.assertEqual(pool.source_layer_of(4), 1)
+        self.assertEqual(pool.get_request_state_layer_ids(), [])
+        self.assertIsNone(pool.layer_mapping[3])
 
     def assert_kernel_requirements(self, pool, layout):
         """Pages start on the kernel's alignment, and its

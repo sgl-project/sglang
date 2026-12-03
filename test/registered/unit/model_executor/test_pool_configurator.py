@@ -1417,7 +1417,15 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
     @contextlib.contextmanager
     def _planner(
-        self, layout, option, page_size, index_page_size, ratios, sources, stage=None
+        self,
+        layout,
+        option,
+        page_size,
+        index_page_size,
+        ratios,
+        sources,
+        stage=None,
+        layer_ids=None,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
@@ -1452,6 +1460,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
+        if layer_ids is not None:
+            mr.layer_info.layer_ids = layer_ids
+            mr.layer_info.num_effective_layers = len(layer_ids)
         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
         with (
             patch(
@@ -1509,9 +1520,39 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         )
         state = sum(
             pool._make_pair_state_pool(False).kv_score_buffer.kv_score.nbytes
-            for _ in pool.sources_by_ratio.get(2, ())
+            for _ in range(planner.stage_c2_producer_count)
         )
         return main, index, state
+
+    def test_remote_replica_pages_are_priced_without_producer_state(self):
+        # Remote KV/index pages occupy memory; their pending-pair state does not.
+        for layer_ids, producers in (((2, 4), 0), ((1, 4), 1)):
+            with (
+                self.subTest(layer_ids=layer_ids),
+                self._planner(
+                    "v41",
+                    None,
+                    256,
+                    128,
+                    [0, 2, 2, 2, 2],
+                    [1, 3],
+                    layer_ids=layer_ids,
+                ) as planner,
+            ):
+                self.assertEqual(planner.num_layers_total, 2)
+                self.assertEqual(planner.stage_owner_layers, {2: [1, 3]})
+                self.assertEqual(planner.stage_c2_producer_count, producers)
+                small = self._allocated_bytes(planner, 0, "v41", None)
+                large = self._allocated_bytes(planner, 512, "v41", None)
+                self.assertEqual(
+                    planner.bytes_per_full_token * 512, sum(large) - sum(small)
+                )
+                self.assertEqual(planner._get_c2_state_fixed_bytes(2), small[2])
+                budget = sum(large)
+                config = planner.calculate_pool_sizes(budget, 256)
+                self.assertEqual(config.max_total_num_tokens, 512)
+                smaller = planner.calculate_pool_sizes(budget - 1, 256)
+                self.assertEqual(smaller.max_total_num_tokens, 256)
 
     def test_low_ratio_coefficient_matches_allocated_growth(self):
         for layout, option in (("v4", None), ("v41", "fp8"), ("v41", None)):
