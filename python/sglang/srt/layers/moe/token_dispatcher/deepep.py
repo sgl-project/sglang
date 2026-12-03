@@ -220,7 +220,9 @@ class DeepEPBuffer:
         state.num_experts = num_experts
 
         # Collective: every rank reaches this together, unlike the config constructor.
-        DeepEPConfig.get_instance().resolve_topology(group)
+        DeepEPConfig.get_instance().resolve_topology(
+            group, enable_normal=deepep_mode.enable_normal()
+        )
 
         num_nvl_bytes, num_rdma_bytes = 0, 0
         if deepep_mode.enable_normal():
@@ -386,20 +388,35 @@ def _tp_ranks_share_one_host(group: dist.ProcessGroup) -> bool:
     return same
 
 
-def _sm100_intranode_normal_configs(
-    num_ranks: int, single_host: bool
-) -> Optional[Tuple[Config, Config]]:
-    """(dispatch, combine) normal-mode configs for one 8-GPU SM100 NVLink node."""
-    if _is_npu or is_hip() or num_ranks != 8 or not single_host:
-        return None
-    num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
+def _sm100_intranode_normal_eligible(
+    num_ranks: int, *, enable_normal: bool = True
+) -> bool:
+    """Whether this process group can use the B200 64-SM normal-mode config.
+
+    Evaluates only uniform per-group, per-platform, and launch-flag properties so
+    every rank in the TP group agrees before touching the host-ID collective.
+    """
+    if _is_npu or is_hip() or not enable_normal or num_ranks != 8:
+        return False
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if props.major != 10 or props.multi_processor_count < 2 * num_sms:
-        return None
+    if (props.major, props.minor) != (10, 0):
+        return False
+    if props.multi_processor_count < 2 * _SM100_INTRANODE_NORMAL_NUM_SMS:
+        return False
     # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64
     # would cut it on a configuration we have not measured.
-    if is_tbo_enabled():
+    return not is_tbo_enabled()
+
+
+def _sm100_intranode_normal_configs(
+    num_ranks: int, single_host: bool, *, enable_normal: bool = True
+) -> Optional[Tuple[Config, Config]]:
+    """(dispatch, combine) normal-mode configs for one 8-GPU B200 (SM10.0) NVLink node."""
+    if not single_host or not _sm100_intranode_normal_eligible(
+        num_ranks, enable_normal=enable_normal
+    ):
         return None
+    num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
     return Config(num_sms, 12, 80, 6, 128), Config(num_sms, 6, 80, 6, 128)
 
 
@@ -432,18 +449,27 @@ class DeepEPConfig(BaseDispatcherConfig):
             return
         self.explicit = True
 
-    def resolve_topology(self, group: dist.ProcessGroup) -> None:
-        """Pick the SM100 intranode configs once the group's topology is known.
+    def resolve_topology(
+        self, group: dist.ProcessGroup, *, enable_normal: bool = True
+    ) -> None:
+        """Pick the B200 (SM10.0) intranode configs once the group's topology is known.
 
         Called from buffer construction, which is collective, so the all-gather in
-        _tp_ranks_share_one_host() is safe here. A no-op when --deepep-config was
-        given, or once already resolved.
+        _tp_ranks_share_one_host() is safe here. Short-circuits on uniform group,
+        mode, and device guards before calling the collective, and stays a no-op
+        when --deepep-config was given or once already resolved for normal mode.
         """
-        if self.explicit or getattr(self, "_resolved", False):
+        if self.explicit or getattr(self, "_resolved", False) or not enable_normal:
             return
         self._resolved = True
+        if not _sm100_intranode_normal_eligible(
+            group.size(), enable_normal=enable_normal
+        ):
+            return
         tuned = _sm100_intranode_normal_configs(
-            group.size(), _tp_ranks_share_one_host(group)
+            group.size(),
+            _tp_ranks_share_one_host(group),
+            enable_normal=enable_normal,
         )
         if tuned is None:
             return
