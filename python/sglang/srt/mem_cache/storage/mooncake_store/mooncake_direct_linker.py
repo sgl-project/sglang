@@ -144,8 +144,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pools = self.pool_group.entry_map
         self.num_layers = self.pool_group.num_layers
 
+        parallel = get_parallel()
         tp_rank = 0
-        tp_size = get_parallel().tp_size
+        tp_size = parallel.tp_size
         tp_group = params.attn_tp_cache_group or params.tp_cache_group
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             tp_rank = torch.distributed.get_rank(group=tp_group)
@@ -161,12 +162,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
-        # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
-        # `dp_rank`. Aligning the storage-config producers changes persisted
-        # storage keys, so it waits for a storage-key format change.
         storage_config = HiCacheStorageConfig(
             tp_rank=tp_rank,
             tp_size=tp_size,
+            dp_rank=parallel.attn_dp_rank if parallel.attn_dp_enabled else 0,
             pp_rank=params.pp_rank,
             pp_size=params.pp_size,
             attn_cp_rank=params.attn_cp_rank,
@@ -207,8 +206,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             attn_cp_rank=key_cp_rank,
             pp_rank=params.pp_rank,
             offload_owner=self.offload_owner,
-            dcp_size=get_parallel().attn_dcp_size,
-            dcp_rank=get_parallel().attn_dcp_rank,
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
         )
         logger.info(
             "Mooncake direct linker storage topology: "

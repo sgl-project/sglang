@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     _build_dsa_device_pool_group,
 )
+from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _storage_sharing,
@@ -220,6 +221,34 @@ class TestOffloadAcks(CustomTestCase):
 
 
 class TestStorageSharing(CustomTestCase):
+    def test_direct_store_receives_attention_dp_rank_for_local_ssd(self):
+        parallel = SimpleNamespace(tp_size=4, attn_dp_enabled=True, attn_dp_rank=3)
+        params = MagicMock(pp_rank=0, pp_size=1, attn_cp_rank=0, attn_cp_size=1)
+        pool_group = SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=True)
+        with (
+            patch.object(mooncake_direct_linker, "get_parallel", return_value=parallel),
+            patch.object(
+                mooncake_direct_linker,
+                "get_model",
+                return_value=SimpleNamespace(model_path="test"),
+            ),
+            patch.object(
+                mooncake_direct_linker,
+                "resolve_hybrid_device_pool_group",
+                return_value=pool_group,
+            ),
+            patch(
+                "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore",
+                side_effect=RuntimeError("stop at store setup"),
+            ) as make_store,
+            self.assertRaisesRegex(RuntimeError, "stop at store setup"),
+        ):
+            MooncakeDirectLinker(MagicMock(), params, components=set())
+
+        config = make_store.call_args.args[0]
+        self.assertEqual(config.tp_rank, 0)
+        self.assertEqual(config.dp_rank, 3)
+
     def test_replicated_pools_share_one_key_and_one_writer(self):
         writers = {}
         for rank in range(8):
