@@ -23,7 +23,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.runtime_context import get_context, override_platform
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -1628,7 +1628,6 @@ class TestNemotronFastDiffuser(CustomTestCase):
         result = algorithm.run(runner, context_batch)
         requests = [SimpleNamespace(dllm_algo_state=None) for _ in range(2)]
         scheduler = SimpleNamespace(
-            enable_overlap=False,
             dllm_config=SimpleNamespace(requires_separate_context_encoding=True),
             metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         )
@@ -1638,15 +1637,16 @@ class TestNemotronFastDiffuser(CustomTestCase):
             prefill_stats=None,
             dp_cooperation_info=None,
         )
-        SchedulerDllmMixin.process_batch_result_dllm(
-            scheduler,
-            batch,
-            SimpleNamespace(
-                copy_done=None,
-                dllm_algo_state=result[3],
-                can_run_cuda_graph=False,
-            ),
-        )
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            SchedulerDllmMixin.process_batch_result_dllm(
+                scheduler,
+                batch,
+                SimpleNamespace(
+                    copy_done=None,
+                    dllm_algo_state=result[3],
+                    can_run_cuda_graph=False,
+                ),
+            )
         states = [request.dllm_algo_state for request in requests]
         inputs = torch.zeros(8, dtype=torch.long)
         denoise_batch = SimpleNamespace(
