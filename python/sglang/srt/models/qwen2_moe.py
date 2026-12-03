@@ -604,6 +604,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             is_npu()
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             and forward_batch.forward_mode.is_cuda_graph()
+            and hidden_states.shape[0] > 0
         )
         enable_cuda_shared_overlap = (
             _is_cuda
@@ -625,8 +626,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     wait_share_stream,
                 )
 
+                # shared_input holds a reference to the clone until wait_share_stream().
+                # Otherwise the main stream could reuse its memory before the shared stream reads it.
+                shared_input = hidden_states.clone()
                 shared_output = shared_expert_on_independent_stream(
-                    hidden_states.clone(), self._forward_shared_experts
+                    shared_input, self._forward_shared_experts
                 )
             elif enable_cuda_shared_overlap:
                 current_stream = torch.cuda.current_stream()
