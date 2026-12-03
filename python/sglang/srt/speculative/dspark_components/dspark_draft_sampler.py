@@ -7,15 +7,10 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
-)
-from sglang.srt.layers.nvlink_vocab_gather import (
-    pack_and_gather_draft_meta,
-    vp_hidden_all_gather,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
@@ -48,7 +43,6 @@ class DsparkDraftSampler:
     """The eager path's markov block, run as the draft cuda graph's tail."""
 
     verify_ids = None
-    vp_size: int = 1
 
     def __init__(
         self,
@@ -109,23 +103,6 @@ class DsparkDraftSampler:
             )
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
-        vp_group = get_lm_head_vp_group()
-        lm_head = self.model.lm_head
-        self._vp_group = (
-            vp_group
-            if (
-                vp_group is not None
-                and self.markov_head is not None
-                and self.markov_head.vocab_shard is not None
-                and isinstance(lm_head, VocabParallelEmbedding)
-                and lm_head.tp_group is vp_group
-                and (self.sharded_accept or self.greedy_draft)
-            )
-            else None
-        )
-        self.vp_size: int = (
-            self._vp_group.world_size if self._vp_group is not None else 1
-        )
         self._noise = noise
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
@@ -138,8 +115,8 @@ class DsparkDraftSampler:
                 (self.max_bs,), dtype=torch.float32, device=device
             ),
         )
-        # [vp_size * max_bs, gamma, vocab] step logits for sampling accept. The
-        # stock path sizes it on first use; a bound specialized path may allocate now.
+        # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
+        # sizes it on first use; a bound specialized path may allocate it now.
         bound_strategy = bind_dspark_draft_strategy(
             draft_model=self.model,
             gamma=self.gamma,
@@ -152,14 +129,14 @@ class DsparkDraftSampler:
             # reads the entire buffer.
             allocate_step_logits=lambda: torch.zeros(
                 (
-                    self.vp_size * self.max_bs,
+                    self.max_bs,
                     self.gamma,
                     _step_logits_width(self.model, self.sharded_accept),
                 ),
                 dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
                 device=self.out.device,
             ),
-            specialize=acceptance_estimator is None and self.vp_size == 1,
+            specialize=acceptance_estimator is None,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
@@ -194,8 +171,8 @@ class DsparkDraftSampler:
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
-            self.step_logits = torch.zeros(
-                (self.vp_size * self.max_bs, self.gamma, width),
+            self.step_logits = torch.empty(
+                (self.max_bs, self.gamma, width),
                 dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
                 device=base_logits.device,
             )
@@ -252,46 +229,6 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        if self.vp_size > 1:
-            vp_group = self._vp_group
-            vp_rank = vp_group.rank_in_group
-            vp_bs = self.vp_size * bs
-            vp_hidden = vp_hidden_all_gather(vp_group, model_hidden)
-            shard = self.markov_head.vocab_shard
-            vp_anchors, vp_temps = pack_and_gather_draft_meta(
-                shard.gather.gather_stacked,
-                anchor,
-                self.params.step_temperatures,
-                bs,
-            )
-            vp_base_logits, vp_conf = self.model.compute_base_logits(vp_hidden)
-            vp_base_logits = vp_base_logits.view(vp_bs, self.gamma, -1)
-            vp_tokens, _ = draft_markov_block(
-                markov_head=self.markov_head,
-                base_logits=vp_base_logits,
-                anchor_tokens=vp_anchors,
-                draft_hidden=None,
-                step_temperatures=vp_temps,
-                noise=self._noise,
-                tp_sync=self._tp_sync,
-                logits_out=(
-                    None
-                    if self.greedy_draft
-                    else self._step_logits(vp_base_logits)[:vp_bs]
-                ),
-                greedy_draft=self.greedy_draft,
-                sharded_accept=self.sharded_accept,
-            )
-            start = vp_rank * bs
-            draft_tokens = vp_tokens[start : start + bs]
-            conf_start = start * self.gamma
-            confidence_features = (
-                vp_conf[conf_start : conf_start + bs * self.gamma]
-                if vp_conf is not None
-                else None
-            )
-            self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
-            return draft_tokens, confidence_features
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.

@@ -559,13 +559,7 @@ class DraftBlockProposer:
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
-                    None
-                    if self._greedy_draft
-                    else (
-                        draft_sampler.step_logits
-                        if draft_sampler.vp_size > 1
-                        else draft_sampler.step_logits[:bs]
-                    )
+                    None if self._greedy_draft else draft_sampler.step_logits[:bs]
                 ),
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
@@ -634,8 +628,6 @@ class DraftBlockProposer:
     def run_idle_participation(self, batch: ScheduleBatch) -> None:
         if not self._dp_moe_sync or batch.global_num_tokens is None:
             return
-        if self._draft_sampler is not None and self._draft_sampler.vp_size > 1:
-            self._draft_sampler.params.step_temperatures.zero_()
         device = self.draft_model_runner.device
         empty_long = torch.empty((0,), dtype=torch.int64, device=device)
         idle_batch = ForwardBatch(

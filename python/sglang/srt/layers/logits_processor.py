@@ -831,15 +831,6 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
-            vp_output = self._maybe_forward_lm_head_vp_verify(
-                pruned_states=pruned_states,
-                lm_head=lm_head,
-                logits_metadata=logits_metadata,
-                hidden_states_to_store=hidden_states_to_store,
-                last_hidden_states_to_store=last_hidden_states_to_store,
-            )
-            if vp_output is not None:
-                return vp_output
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -893,48 +884,6 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
-
-    def _maybe_forward_lm_head_vp_verify(
-        self,
-        *,
-        pruned_states: torch.Tensor,
-        lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
-        hidden_states_to_store: Optional[torch.Tensor],
-        last_hidden_states_to_store: Optional[torch.Tensor],
-    ) -> Optional[LogitsProcessorOutput]:
-        """Target verify over an NVLink LM-head VP subgroup: gather hidden
-        states across the subgroup and return this rank's vocab-sharded logits."""
-        if not (
-            self.lm_head_vp_group is not None
-            and logits_metadata.forward_mode.is_target_verify()
-            and self.final_logit_softcapping is None
-            and isinstance(lm_head, VocabParallelEmbedding)
-            and lm_head.tp_group is self.lm_head_vp_group
-            and lm_head.shard_indices.num_added_elements_padded == 0
-            and (
-                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-                or logits_metadata.global_num_tokens_for_logprob_cpu is None
-            )
-        ):
-            return None
-        from sglang.srt.speculative.sharded_verify import VocabShard
-
-        gathered_hidden = vp_hidden_all_gather(self.lm_head_vp_group, pruned_states)
-        shard_logits = self._compute_lm_head(gathered_hidden, lm_head)
-        apply_logit_scale(shard_logits, self.logit_scale)
-        indices = lm_head.shard_indices
-        return LogitsProcessorOutput(
-            next_token_logits=shard_logits,
-            next_token_logits_vocab_shard=VocabShard(
-                start=indices.org_vocab_start_index,
-                valid=indices.num_org_elements,
-                vocab_size=self.vocab_size,
-            ),
-            hidden_states=hidden_states_to_store,
-            last_hidden_states=last_hidden_states_to_store,
-            mm_input_embeds=logits_metadata.mm_input_embeds,
-        )
 
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
@@ -1292,22 +1241,18 @@ class LogitsProcessor(nn.Module):
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
     ) -> torch.Tensor:
-        """Compute full-vocab logits across the NVLink LM-head VP subgroup
-        (prefill, eager decode, or logprob paths)."""
         vp_group = self.lm_head_vp_group
         local_num_tokens = hidden_states.shape[0]
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             max_num_tokens = local_num_tokens
         else:
-            num_tokens_t = torch.tensor(
+            num_t = torch.tensor(
                 [local_num_tokens], dtype=torch.int64, device=hidden_states.device
             )
-            max_num_tokens = int(vp_group.all_gather(num_tokens_t, dim=0).max().item())
+            max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
         if max_num_tokens == 0:
             return torch.empty(
-                (0, self.vocab_size),
-                dtype=torch.float32,
-                device=hidden_states.device,
+                (0, self.vocab_size), dtype=torch.float32, device=hidden_states.device
             )
         if local_num_tokens < max_num_tokens:
             padded = torch.zeros(
@@ -1319,8 +1264,8 @@ class LogitsProcessor(nn.Module):
                 padded[:local_num_tokens].copy_(hidden_states)
         else:
             padded = hidden_states.contiguous()
-        gathered_hidden = vp_group.all_gather(padded, dim=0)
-        local_logits = self._compute_lm_head(gathered_hidden, lm_head, embedding_bias)
+        gathered = vp_hidden_all_gather(vp_group, padded)
+        local_logits = self._compute_lm_head(gathered, lm_head, embedding_bias)
         apply_logit_scale(local_logits, self.logit_scale)
         full_logits = vp_all_to_all_logits(
             vp_group,
@@ -1329,8 +1274,9 @@ class LogitsProcessor(nn.Module):
             max_num_tokens=max_num_tokens,
             vocab_size=self.vocab_size,
         )
-        fuse_cast_softcap = (
-            self.final_logit_softcapping is not None
+        softcap = self.final_logit_softcapping
+        fuse_softcap = (
+            softcap is not None
             and full_logits.is_cuda
             and full_logits.dtype in (torch.float16, torch.bfloat16)
         )
@@ -1338,19 +1284,13 @@ class LogitsProcessor(nn.Module):
             full_logits,
             logits_metadata,
             use_buffer=use_logits_buffer,
-            softcap=self.final_logit_softcapping if fuse_cast_softcap else None,
+            softcap=softcap if fuse_softcap else None,
         )
-        if (
-            self.final_logit_softcapping is not None
-            and not fuse_cast_softcap
-            and logits.numel() > 0
-        ):
+        if softcap is not None and not fuse_softcap and logits.numel() > 0:
             if not (_is_npu or _is_cpu):
-                fused_softcap(logits, self.final_logit_softcapping)
+                fused_softcap(logits, softcap)
             else:
-                logits = self.final_logit_softcapping * torch.tanh(
-                    logits / self.final_logit_softcapping
-                )
+                logits = softcap * torch.tanh(logits / softcap)
         return logits
 
     def _get_logits(

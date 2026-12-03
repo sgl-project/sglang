@@ -2254,20 +2254,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             else:
                 full_logits = None
-                if (
-                    output.next_token_logits is not None
-                    and output.next_token_logits_vocab_shard is not None
-                    and output.next_token_logits.shape[0]
-                    > self.bs * self.captured_req_width
-                ):
-                    # Preserve full [vp_size * bs_g * slots, Vs] sharded logits.
-                    next_token_logits = output.next_token_logits
-                else:
-                    next_token_logits = (
-                        output.next_token_logits[: self.raw_num_token]
-                        if output.next_token_logits is not None
-                        else None
-                    )
+                next_token_logits = (
+                    output.next_token_logits[: self.raw_num_token]
+                    if output.next_token_logits is not None
+                    else None
+                )
 
             # Preserve extension fields produced by the eager output processor.
             return dataclasses.replace(
