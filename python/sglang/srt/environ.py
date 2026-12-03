@@ -1970,6 +1970,9 @@ class Envs:
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # The same ring for a GQA DSpark draft on ROCm's Triton draft backend
+    # (dspark_components/dspark_draft_ring_hip.py); startup fails where it does not fit.
+    SGLANG_ENABLE_DSPARK_DRAFT_KV_RING = EnvBool(False)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
