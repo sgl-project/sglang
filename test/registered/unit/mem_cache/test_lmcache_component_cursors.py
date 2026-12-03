@@ -6,7 +6,7 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     InsertResult,

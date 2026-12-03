@@ -9,6 +9,7 @@ import torch
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from torchvision import transforms
 
+from sglang.srt.multimodal.media_budget import charge_media_bytes
 from sglang.srt.multimodal.media_io import (
     media_url_timeout,
     open_remote_media,
@@ -115,6 +116,7 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
             return path
         if not os.path.exists(value):
             raise FileNotFoundError(f"{field_name} not found: {value}")
+        charge_media_bytes(os.stat(value).st_size)
         return value
 
     def _generate_seed_and_generator(self, batch: Req) -> None:

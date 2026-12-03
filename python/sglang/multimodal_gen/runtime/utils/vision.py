@@ -2,14 +2,14 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import os
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from typing import BinaryIO
-from urllib.parse import unquote, urlparse
-from urllib.request import DataHandler, Request
+from urllib.parse import unquote, unquote_to_bytes, urlparse
 
 import numpy as np
 import PIL.Image
@@ -21,6 +21,7 @@ from packaging import version
 from sglang.kernels import get_kernel
 from sglang.multimodal_gen.runtime.utils.image_io import temporary_media_directory
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import charge_base64, charge_media_bytes
 from sglang.srt.multimodal.media_io import get_image_bytes as srt_get_image_bytes
 from sglang.srt.multimodal.media_io import media_url_timeout, open_remote_media
 
@@ -191,6 +192,7 @@ def load_image(
     """
     if isinstance(image, (str, bytes)):
         if isinstance(image, str) and os.path.isfile(image):
+            charge_media_bytes(os.stat(image).st_size)
             image = PIL.Image.open(image)
         else:
             # in-memory loading path
@@ -254,10 +256,18 @@ def open_video_source(video: str) -> Iterator[BinaryIO]:
                 download_video_to_stream(video, stream)
                 stream.seek(0)
             elif scheme == "data":
-                # DataHandler only reads inline bytes; it does not dispatch URLs.
-                stream = files.enter_context(DataHandler().data_open(Request(video)))
+                metadata, encoded = video.split(",", 1)
+                payload = unquote_to_bytes(encoded)
+                if metadata.lower().endswith(";base64"):
+                    encoded = b"".join(payload.split()).decode("ascii")
+                    charge_base64(encoded)
+                    payload = base64.b64decode(encoded, validate=True)
+                else:
+                    charge_media_bytes(len(payload))
+                stream = files.enter_context(BytesIO(payload))
             elif not scheme or len(scheme) == 1:
                 stream = files.enter_context(open(video, "rb"))
+                charge_media_bytes(os.fstat(stream.fileno()).st_size)
             else:
                 stream = None
         except (ValueError, OSError) as exc:
@@ -305,6 +315,8 @@ def local_video_path(video: str) -> Iterator[str]:
     """A local file for a client-supplied video: an http(s) URL is downloaded to
     a temp file that lives for the ``with`` body; anything else is yielded as is."""
     if not video.lower().startswith(("http://", "https://")):
+        if os.path.isfile(video):
+            charge_media_bytes(os.stat(video).st_size)
         yield video
         return
     parsed_url = call_with_sanitized_media_errors(

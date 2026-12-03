@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -79,6 +79,7 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -309,6 +310,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -326,6 +328,8 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
+        # The target worker's, under overlap, for algorithms whose verify calls it.
+        self.sampling_barrier = sampling_barrier
 
         # MTP model runners
         self.model_runner_list: List[ModelRunner] = []
@@ -402,7 +406,6 @@ class TpModelWorker(BaseTpWorker):
             )[0]
         set_random_seed(self.random_seed)
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
 
@@ -645,6 +648,17 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
+    def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
+        """Whether sampling waits until the last batch's result is processed."""
+        if not get_schedule().launches_before_result or self.enable_spec:
+            return False
+        facts = forward_batch.sampling_info.facts
+        if facts.grammar:
+            return True
+        if forward_batch.is_prefill_only:
+            return False
+        return facts.custom_logit_processor or envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
+
     def forward_batch_generation(
         self,
         batch: Optional[ScheduleBatch],
@@ -776,19 +790,7 @@ class TpModelWorker(BaseTpWorker):
                 self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
-            # Delay sampling only for normal generation requests.
-            # Keep the existing grammar behavior unchanged.
-            if (
-                self.enable_overlap
-                and not self.enable_spec
-                and (
-                    forward_batch.sampling_info.facts.grammar
-                    or (
-                        envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
-                        and not forward_batch.is_prefill_only
-                    )
-                )
-            ):
+            if self._delays_sample(forward_batch):
 
                 def sample_batch_func():
                     batch_result.next_token_ids = self.model_runner.sample(
@@ -801,6 +803,14 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
+                if (
+                    self.sampling_barrier is not None
+                    and batch is not None
+                    and batch.forward_mode.is_mixed()
+                    and batch.has_grammar
+                ):
+                    # Running rows' grammar FSMs still lack the queued results' tokens.
+                    self.sampling_barrier()
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output, forward_batch
