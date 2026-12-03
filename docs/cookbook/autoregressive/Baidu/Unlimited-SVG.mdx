@@ -69,7 +69,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 The authors note that a complete SVG for a complex image often exceeds 10,000 tokens, so leave `max_tokens` generous.
 
-The authors recommend `temperature=0` (or up to `0.3`) for CAD drawings, diagrams and charts, `0.5` to `0.8` for natural photos to avoid repetition loops, and `max_tokens` up to `30000`. Only `temperature=0` was tested with SGLang.
+The authors recommend `temperature=0` (or up to `0.3`) for CAD drawings, diagrams and charts, `0.5` to `0.8` for natural photos to avoid repetition loops, and `max_tokens` up to `30000`. SGLang was tested at `temperature=0`, and at `0.6` on the JPEG photo in the cURL request (three replies, each a complete SVG).
 
 **Resources:** [Hugging Face](https://huggingface.co/baidu/Unlimited-SVG) · [GitHub](https://github.com/baidu/Unlimited-SVG)
 
@@ -77,7 +77,9 @@ The authors recommend `temperature=0` (or up to `0.3`) for CAD drawings, diagram
 
 - **Image preprocessing is automatic:** SGLang builds one 2048x2048 global view with no crops. The image keeps its aspect ratio and is padded with gray (127, 127, 127) to a square. Together with the `<image> SVG:` prompt this makes 1060 prompt tokens.
 - **Prompt:** send one image, then a text part that reads `<image> SVG:`. When the text already holds one `<image>` per image, the server adds no second placeholder. Multi-image requests are untested.
-- **Padding on the client is optional:** the authors pad images to 2048x2048 on the client, and sending the raw RGB PNG gave the same result on the one image checked. A raw JPEG is decoded on the GPU and padded as a tensor; on the one image checked, its output differed from the client-padded PNG (render SSIM 0.969). For output that matches the authors' client, prepare the image as in the example below: flatten transparency onto white, pad on the client and send a PNG.
+- **Server frontend:** the recipe uses SGLang's default Python HTTP server. The opt-in Rust server (`SGLANG_RUST_SERVER=1`) does not accept image input for this model.
+- **Transparency and EXIF orientation:** the server converts an image to RGB by dropping its alpha channel, so transparent pixels keep whatever color they store, for example black, whereas the authors' client fills them with white. It also ignores the EXIF orientation tag, including when it decodes a JPEG on the GPU. Prepare such images on the client as in the example below.
+- **Padding on the client:** the authors pad images to 2048x2048 on the client. For an RGB PNG without transparency or an orientation tag, sending it unpadded gave the same result on the one image checked. A raw JPEG is decoded on the GPU and padded as a tensor; on the one image checked, its output differed from the client-padded PNG (render SSIM 0.969). The cURL request in the command panel sends its JPEG by URL, so it takes this raw-JPEG path. For output that matches the authors' client, prepare every image as in the example below: apply the EXIF orientation, flatten transparency onto white, pad to 2048x2048 and send a PNG.
 - **Sampling:** use the temperatures listed in section 1. When `temperature` is above 0, pass `top_k: -1` or omit it, because SGLang rejects `top_k: 0` while sampling. The authors' client sends `top_k: 0` at temperature 0, which is fine.
 - **Output length:** the context length is 32768 tokens. Set `max_tokens` high enough for the whole SVG; the authors use up to 30000. A reply that stops at `max_tokens` has no closing `</svg>` tag.
 - **The authors' client works unchanged:** add `--port 10000 --served-model-name Unlimited-SVG` to the launch command, then run `infer_vllm.py` from the [upstream repository](https://github.com/baidu/Unlimited-SVG) against it.
@@ -86,7 +88,7 @@ The authors recommend `temperature=0` (or up to `0.3`) for CAD drawings, diagram
 
 ### 3.1 Redraw an image as SVG
 
-The example prepares the image the way the authors' client does (transparency flattened onto white, padded to 2048x2048 with gray, sent as PNG), extracts the `<svg>` element from the reply and checks that it parses as XML. It sets `temperature=0` explicitly: the checkpoint ships no generation config, and greedy decoding is the authors' default, for deterministic output.
+The example prepares the image the way the authors' client does (EXIF orientation applied, transparency flattened onto white, padded to 2048x2048 with gray, sent as PNG), extracts the `<svg>` element from the reply and checks that it parses as XML. It sets `temperature=0` explicitly: the checkpoint ships no generation config, and greedy decoding is the authors' default, for deterministic output.
 
 <Accordion title="SVG Example (Python)">
 

@@ -38,11 +38,11 @@ export const config = {
   "messages": [{
     "role": "user",
     "content": [
-      {"type": "image_url", "image_url": {"url": "https://example.com/your_image.png"}},
+      {"type": "image_url", "image_url": {"url": "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"}},
       {"type": "text", "text": "<image> SVG:"}
     ]
   }],
-  "temperature": 0,
+  "temperature": 0.6,
   "max_tokens": 30000
 }'`,
 
