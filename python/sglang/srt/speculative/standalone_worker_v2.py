@@ -64,10 +64,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only. The standalone draft is a real model
-        # whose MoE gates run during construction; the scope routes their
-        # fusion decision to the speculative leaf (it does not swap
-        # runner_backend — the draft's forwards run outside that context).
+        # Load draft model weights only.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
