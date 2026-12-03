@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.realtime.session import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
+from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 
 logger = init_logger(__name__)
@@ -80,6 +81,7 @@ class Req:
 
     sampling_params: SamplingParams | None = None
     runtime_lora_scale: float = 1.0
+    media_bytes_remaining: int = MAX_REQUEST_BYTES
 
     generator: torch.Generator | list[torch.Generator] | None = None
 
@@ -431,8 +433,13 @@ class Req:
      embedded_guidance_scale: {server_args.pipeline_config.embedded_cfg_scale}
                     n_tokens: {self.n_tokens}
                   flow_shift: {effective_flow_shift}
-                 save_output: {self.save_output}
-        """  # type: ignore[attr-defined]
+                 save_output: {self.save_output}"""  # type: ignore[attr-defined]
+        if server_args.log_requests:
+            from sglang.multimodal_gen.runtime.utils.request_logger import (
+                sampling_log_details,
+            )
+
+            debug_str += sampling_log_details(self, server_args)
         logger.info(debug_str)
 
 

@@ -8,6 +8,10 @@ from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
 
 
 # =============================================================================
@@ -25,7 +29,7 @@ class BaseActivation(ABC):
 # =============================================================================
 class NPUSwiglu(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
-        return torch.ops.npu.npu_swiglu(hidden_states), None
+        return npu_activation_ops.swiglu(hidden_states), None
 
 
 class NPUSwigluWithLimit(BaseActivation):
@@ -124,15 +128,18 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         alpha: Optional[float] = None,
         limit: Optional[float] = None,
         swiglu_limit: Optional[float] = None,
+        fused_limit: bool = False,
     ):
         self.need_quant = need_quant
         self.alpha = alpha
         self.limit = limit
         self.swiglu_limit = swiglu_limit
+        # False keeps the eager clip-before-SiLU path; the fused kernel clamps
+        # as min(silu(gate), limit) instead.
+        self.fused_limit = fused_limit
         self._use_oai = alpha is not None and limit is not None
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
-            return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
 
@@ -148,7 +155,7 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         group_list: torch.Tensor,
         group_list_type: int,
     ):
-        if self.swiglu_limit is not None:
+        if self.swiglu_limit is not None and not self.fused_limit:
             return _clipped_swiglu_quant(
                 hidden_states, self.swiglu_limit, group_list, group_list_type
             )
@@ -162,8 +169,17 @@ class NPUSwigluDeepEPKernel(BaseActivation):
                 group_list_type=group_list_type,
             )
         else:
+            limit_kwargs = (
+                {"do_limit": True, "limit": float(self.swiglu_limit)}
+                if self.swiglu_limit is not None
+                else {}
+            )
             hidden_states, per_token_scale = self._kernel(
-                hidden_states, group_list, group_list_type, need_quant=self.need_quant
+                hidden_states,
+                group_list,
+                group_list_type,
+                need_quant=self.need_quant,
+                **limit_kwargs,
             )
         if self.need_quant:
             return hidden_states, per_token_scale
@@ -273,7 +289,7 @@ class NPUSwigluStepAndMul(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
         if self._clamp_limit is not None:
             return self._swiglustep_and_mul(hidden_states, self._clamp_limit), None
-        return torch.ops.npu.npu_swiglu(hidden_states), None
+        return npu_activation_ops.swiglu(hidden_states), None
 
     @staticmethod
     def _swiglustep_and_mul(x: torch.Tensor, limit: float = 7.0) -> torch.Tensor:
