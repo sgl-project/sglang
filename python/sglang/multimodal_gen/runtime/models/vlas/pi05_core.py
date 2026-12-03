@@ -35,7 +35,10 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.rotary_embedding import (
@@ -318,6 +321,9 @@ class PiGemmaAttention(nn.Module):
             },
             compute_dtype=config_compute_dtype(config),
             allow_cudnn_sdp=True,
+            use_native_masked_gqa=(
+                getattr(config, "use_adarms", False) and current_platform.is_cuda()
+            ),
         )
         self.sp_attn = (
             USPAttention(
@@ -1181,7 +1187,7 @@ class Pi05CoreModel(nn.Module):
         image_masks: list[torch.Tensor],
         tokens: torch.Tensor,
         token_masks: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...]]:
         embs = []
         pad_masks = []
         image_embs = self.paligemma_with_expert.embed_images(images)
@@ -1199,7 +1205,7 @@ class Pi05CoreModel(nn.Module):
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks_t = torch.zeros_like(pad_masks)
-        return embs, pad_masks, att_masks_t
+        return embs, pad_masks, att_masks_t, tuple(emb.shape[1] for emb in image_embs)
 
     def embed_suffix(
         self,
@@ -1355,12 +1361,14 @@ class Pi05CoreModel(nn.Module):
         token_masks: torch.Tensor,
         prefix_full_attention_hint: bool | None = None,
         tokens_trimmed: bool = False,
+        *,
+        return_camera_token_counts: bool = False,
     ):
         if not tokens_trimmed:
             tokens, token_masks = trim_trailing_padding_tokens(tokens, token_masks)
         self._prepare_prefix_image_encoder_for_embed()
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, image_masks, tokens, token_masks
+        prefix_embs, prefix_pad_masks, prefix_att_masks, camera_token_counts = (
+            self.embed_prefix(images, image_masks, tokens, token_masks)
         )
         self._offload_prefix_image_encoder_after_embed()
         # Masked tokens never reach a valid query; clamping keeps a missing first
@@ -1391,11 +1399,14 @@ class Pi05CoreModel(nn.Module):
                 prefix_kv_cache_only=True,
             )
         self._offload_prefix_language_layers_after_prefix()
-        return (
+        result = (
             past_key_values,
             prefix_pad_masks,
             prefix_full_attention,
         )
+        if return_camera_token_counts:
+            return (*result, camera_token_counts)
+        return result
 
     @torch.no_grad()
     def denoise_step(

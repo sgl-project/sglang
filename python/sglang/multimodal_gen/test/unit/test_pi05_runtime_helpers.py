@@ -673,26 +673,28 @@ def test_pi05_siglip_checkpoint_names_map_to_srt_layers():
     ) in Pi05PolicyModel._candidate_target_weights(f"{source_prefix}.out_proj.weight")
 
 
-def test_prefix_language_embedding_matches_openpi_scale():
-    image_embedding = torch.ones(1, 2, 8)
+def test_prefix_embedding_orders_camera_tokens_and_scales_language():
+    image_embeddings = [torch.ones(1, tokens, 8) for tokens in (2, 3, 5)]
     language_embedding = torch.full((1, 3, 8), 0.25)
     model = SimpleNamespace(
         paligemma_with_expert=SimpleNamespace(
-            embed_images=lambda images: [image_embedding],
+            embed_images=lambda images: image_embeddings,
             embed_language_tokens=lambda tokens: language_embedding,
         )
     )
 
-    embeddings, _, _ = Pi05CoreModel.embed_prefix(
+    embeddings, mask, _, camera_token_counts = Pi05CoreModel.embed_prefix(
         model,
-        images=[torch.zeros(1, 3, 4, 4)],
-        image_masks=[torch.ones(1, dtype=torch.bool)],
+        images=[torch.zeros(1, 3, 4, 4) for _ in image_embeddings],
+        image_masks=[torch.tensor([present]) for present in (True, True, False)],
         tokens=torch.ones(1, 3, dtype=torch.long),
         token_masks=torch.ones(1, 3, dtype=torch.bool),
     )
 
+    assert camera_token_counts == (2, 3, 5)
+    assert mask.tolist() == [[True] * 5 + [False] * 5 + [True] * 3]
     torch.testing.assert_close(
-        embeddings[:, 2:],
+        embeddings[:, sum(camera_token_counts) :],
         language_embedding * (language_embedding.shape[-1] ** 0.5),
     )
 

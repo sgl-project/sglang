@@ -720,10 +720,12 @@ class LocalAttention(nn.Module):
         is_cross_attention: bool = False,
         compute_dtype: torch.dtype | None = None,
         capture_dense_attention: bool = False,
+        use_native_masked_gqa: bool = False,
         **extra_impl_args,
     ) -> None:
         super().__init__()
         self.capture_dense_attention = capture_dense_attention
+        self.use_native_masked_gqa = use_native_masked_gqa
         if softmax_scale is None:
             self.softmax_scale = head_size**-0.5
         else:
@@ -805,11 +807,13 @@ class LocalAttention(nn.Module):
             v_ = v.transpose(1, 2)
             mask = prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
 
-            if q_.shape[1] != k_.shape[1]:
-                repeat_factor = q_.shape[1] // k_.shape[1]
-                k_ = k_.repeat_interleave(repeat_factor, dim=1)
-                v_ = v_.repeat_interleave(repeat_factor, dim=1)
-
+            grouped_kv = q_.shape[1] != k_.shape[1]
+            enable_gqa = (
+                self.use_native_masked_gqa
+                and grouped_kv
+                and q_.is_cuda
+                and q_.dtype == torch.bfloat16
+            )
             sdpa_context = (
                 sdpa_kernel(_PYTORCH_DEFAULT_CUDA_SDP_BACKENDS, set_priority=True)
                 if self.allow_cudnn_sdp and q_.device.type == "cuda"
@@ -822,6 +826,21 @@ class LocalAttention(nn.Module):
                 "scale": self.softmax_scale,
             }
             with sdpa_context:
+                if enable_gqa:
+                    params = torch.backends.cuda.SDPAParams(
+                        q_, k_, v_, mask, 0.0, False, True
+                    )
+                    enable_gqa = (
+                        torch.backends.cuda.can_use_cudnn_attention(params)
+                        or torch.backends.cuda.can_use_efficient_attention(params)
+                        or torch.backends.cuda.can_use_flash_attention(params)
+                    )
+                if enable_gqa:
+                    attn_kwargs["enable_gqa"] = True
+                elif grouped_kv:
+                    repeat_factor = q_.shape[1] // k_.shape[1]
+                    k_ = k_.repeat_interleave(repeat_factor, dim=1)
+                    v_ = v_.repeat_interleave(repeat_factor, dim=1)
                 return torch.nn.functional.scaled_dot_product_attention(
                     q_,
                     k_,
