@@ -13,6 +13,17 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDSpineDraftGraphEligibility(unittest.TestCase):
+    def test_eager_sampler_warning_includes_reason(self):
+        worker = object.__new__(DFlashWorkerV2)
+        worker._target_tp_rank = 0
+        worker.draft_model = SimpleNamespace(requires_draft_sampler_for_graph=True)
+        with (
+            dflash_worker_v2.envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER.override(True),
+            self.assertLogs(dflash_worker_v2.logger, "WARNING") as captured,
+        ):
+            self.assertIsNone(worker._maybe_build_draft_sampler())
+        self.assertIn("SGLANG_DFLASH_EAGER_DRAFT_SAMPLER=1", captured.output[0])
+
     def test_dspine_graph_requires_captured_sampler(self):
         worker = object.__new__(DFlashWorkerV2)
         worker._hosts_draft = True

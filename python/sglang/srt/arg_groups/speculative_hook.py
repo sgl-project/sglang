@@ -101,7 +101,10 @@ def _resolve_speculative_algorithm_alias(
         from sglang.srt.hf_transformers import get_config
 
         cfg = get_config(
-            speculative_draft_model_path, trust_remote_code=trust_remote_code, **kwargs
+            speculative_draft_model_path,
+            trust_remote_code=trust_remote_code,
+            allow_legacy_dspine=speculative_algorithm == "DSPINE",
+            **kwargs,
         )
         draft_archs = getattr(cfg, "architectures", None) or []
         is_gemma4_draft = any(
@@ -177,6 +180,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     kwargs = {}
     if cfg.speculative_algorithm == "DSPINE":
         kwargs["revision"] = cfg.speculative_draft_model_revision
+        declare_resolution(
+            server_args, "handle_speculative_decoding", _allow_legacy_dspine=True
+        )
 
     override_config_file = cfg.decrypted_draft_config_file
     if override_config_file and override_config_file.strip():
@@ -1012,11 +1018,16 @@ def _handle_dspark(server_args: ServerArgs) -> None:
 def _load_draft_hf_config(cfg):
     from sglang.srt.hf_transformers import get_config
 
+    kwargs = {}
+    if cfg.decrypted_draft_config_file and cfg.decrypted_draft_config_file.strip():
+        kwargs["_configuration_file"] = cfg.decrypted_draft_config_file.strip()
     return get_config(
         cfg.speculative_draft_model_path,
         trust_remote_code=cfg.trust_remote_code,
         revision=cfg.speculative_draft_model_revision,
         model_override_args=json.loads(cfg.json_model_override_args),
+        allow_legacy_dspine=cfg._allow_legacy_dspine,
+        **kwargs,
     )
 
 

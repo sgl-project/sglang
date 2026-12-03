@@ -2,8 +2,11 @@
 # Licensed under the Apache License, Version 2.0.
 
 import copy
+import json
 import math
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import torch
@@ -20,6 +23,9 @@ from sglang.srt.speculative.dspine_components import (
     score_dspine_transitions,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.dspine_test_utils import (
+    check_refinement_with_nearly_cancelled_residual,
+)
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -65,20 +71,57 @@ def make_bridge(dtype=torch.float32, **overrides):
 class TestDSpineConfig(unittest.TestCase):
     def test_legacy_tencent_architecture_is_recognized(self):
         source = vars(bridge_config()) | {"architectures": ["DFlashDraftModel"]}
-        self.assertTrue(is_dspine_config(source))
+        self.assertFalse(is_dspine_config(source))
+        self.assertTrue(is_dspine_config(source, allow_legacy=True))
         self.assertEqual(
             normalize_dspine_config(source)["architectures"], ["DSpineDraftModel"]
         )
         del source["dflash_config"]["selected_prefix_last_write_refine"]
-        self.assertFalse(is_dspine_config(source))
+        self.assertFalse(is_dspine_config(source, allow_legacy=True))
         source["code_bridge_second_pass"] = {
             "mode": "serial_table",
             "first_exact": 2,
             "head_topk": 4,
         }
-        self.assertTrue(is_dspine_config(source))
+        self.assertTrue(is_dspine_config(source, allow_legacy=True))
         del source["dflash_config"]["selected_prefix_code_bridge"]
-        self.assertFalse(is_dspine_config(source))
+        self.assertFalse(is_dspine_config(source, allow_legacy=True))
+
+    def test_hf_loader_keeps_legacy_dflash_and_dspine_config_separate(self):
+        from sglang.srt.hf_transformers import get_config
+
+        source = vars(bridge_config(block_size=4)) | {
+            "architectures": ["DFlashDraftModel"],
+            "model_type": "qwen3",
+        }
+        del source["block_size"]
+        with TemporaryDirectory() as directory:
+            Path(directory, "config.json").write_text(json.dumps(source))
+            dflash = get_config(directory, trust_remote_code=False)
+            dspine = get_config(
+                directory, trust_remote_code=False, allow_legacy_dspine=True
+            )
+            self.assertEqual(dflash.architectures, ["DFlashDraftModel"])
+            self.assertEqual(dspine.architectures, ["DSpineDraftModel"])
+            self.assertEqual(dspine.block_size, 4)
+            self.assertEqual(dspine.dflash_config["block_size"], 4)
+            with self.assertRaisesRegex(ValueError, "block sizes disagree"):
+                get_config(
+                    directory,
+                    trust_remote_code=False,
+                    allow_legacy_dspine=True,
+                    model_override_args={"block_size": 8},
+                )
+
+    def test_block_size_consistency(self):
+        source = vars(bridge_config(block_size=4))
+        self.assertEqual(normalize_dspine_config(source)["block_size"], 4)
+        for nested in (8, 4.5, True):
+            with (
+                self.subTest(nested=nested),
+                self.assertRaisesRegex(ValueError, "block_size|block sizes"),
+            ):
+                normalize_dspine_config(vars(bridge_config(block_size=nested)))
 
     def test_native_config_is_not_mutated(self):
         source = vars(bridge_config()) | {"model_type": "qwen3"}
@@ -111,6 +154,9 @@ class TestDSpineConfig(unittest.TestCase):
         self.assertEqual(cfg["selected_prefix_feature_layers"], [1, 2, 3])
         self.assertEqual(resolve_dspine_head_topk(SimpleNamespace(**normalized)), 4)
         self.assertNotIn("is_causal", source["transformer_layer_config"])
+        for key in ("aux_hidden_state_layer_ids", "mask_token_id"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                normalize_dspine_config({k: v for k, v in source.items() if k != key})
 
     def test_speculators_transfer_space_epsilon_is_not_backbone_epsilon(self):
         source = {
@@ -176,6 +222,18 @@ class TestDSpineConfig(unittest.TestCase):
     def test_conflicting_refinement_width_rejected(self):
         config = bridge_config(dspine_top_k=8)
         with self.assertRaisesRegex(ValueError, "disagree"):
+            resolve_dspine_head_topk(config)
+
+    def test_missing_refinement_width_reports_the_config_field(self):
+        config = bridge_config(
+            selected_prefix_last_write_refine={"kind": "exact_sender"}
+        )
+        with self.assertRaisesRegex(
+            ValueError, "selected_prefix_last_write_refine.head_topk"
+        ):
+            resolve_dspine_head_topk(config)
+        config.code_bridge_second_pass = {"mode": "serial_table", "first_exact": 2}
+        with self.assertRaisesRegex(ValueError, "code_bridge_second_pass.head_topk"):
             resolve_dspine_head_topk(config)
 
     def test_runtime_guards(self):
@@ -301,76 +359,7 @@ class TestDSpineNumerics(unittest.TestCase):
         torch.testing.assert_close(actual[4:], original[4:], atol=0, rtol=0)
 
     def test_refinement_with_nearly_cancelled_residual(self):
-        cases = [
-            (device, hidden_size, rank)
-            for device in ("cpu", "cuda")
-            for hidden_size, rank in ((8, 1), (130, 3), (512, 128))
-        ]
-        for device, hidden_size, rank in cases:
-            if device == "cuda" and not torch.cuda.is_available():
-                continue
-            with self.subTest(device=device, hidden_size=hidden_size, rank=rank):
-                candidates = torch.tensor([0, 1], device=device).expand(2, 3, 2)
-                # Keep a stride between steps, as in the production anchor crop.
-                raw = torch.full((2, 4, hidden_size), 10.0, device=device)[:, 1:]
-                rms = torch.full((2, 4), 10.0, device=device)[:, 1:]
-                write = torch.zeros(hidden_size, rank, device=device)
-                write[:, 0] = -0.9999
-                prev = torch.zeros(rank, 1, device=device)
-                prev[0, 0] = 2.0
-                head = torch.stack(
-                    (
-                        torch.ones(hidden_size, device=device),
-                        -torch.ones(hidden_size, device=device),
-                    )
-                )
-                kwargs = dict(
-                    # The anchor and token 0 need repair; token 1 has no update.
-                    codebook=torch.tensor([[1.0], [0.0]], device=device),
-                    pred_gate=torch.zeros(rank, 1, device=device),
-                    prev=prev,
-                    gate_bias=torch.zeros(rank, device=device),
-                    write=write,
-                    norm=torch.ones(hidden_size, device=device),
-                    lm_head_weight=head,
-                    norm_eps=1e-6,
-                )
-                query = torch.zeros(2, 3, rank, device=device)
-                anchors = torch.zeros(2, dtype=torch.long, device=device)
-
-                def score():
-                    return score_dspine_transitions(
-                        candidates, raw, rms, query, anchors, **kwargs
-                    )
-
-                def reference():
-                    sender_ids = torch.cat(
-                        (anchors[:, None, None].expand(-1, 1, 2), candidates[:, :-1]),
-                        dim=1,
-                    )
-                    delta = kwargs["codebook"][sender_ids] * write[:, 0]
-                    refined = raw[:, :, None, :] + rms[:, :, None, None] * delta
-                    normalized = refined * torch.rsqrt(
-                        refined.square().mean(-1, keepdim=True) + 1e-6
-                    )
-                    return normalized @ head.T
-
-                torch.testing.assert_close(score(), reference(), atol=2e-5, rtol=2e-5)
-                if device == "cuda":
-                    for _ in range(3):
-                        score()
-                    torch.cuda.synchronize()
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph):
-                        captured = score()
-                    # Change the same buffers to a well-conditioned state and
-                    # replay both directions to exercise the device-side branch.
-                    for value in (1.0, 10.0):
-                        raw.fill_(value)
-                        graph.replay()
-                        torch.testing.assert_close(
-                            captured, reference(), atol=2e-5, rtol=2e-5
-                        )
+        check_refinement_with_nearly_cancelled_residual(self, "cpu")
 
     def test_serial_refinement_matches_explicit_hidden_states(self):
         bridge = make_bridge()

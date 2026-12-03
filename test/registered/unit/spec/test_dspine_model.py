@@ -69,6 +69,23 @@ def draft():
 
 
 class TestDSpineModel(unittest.TestCase):
+    def test_input_embedding_precedence(self):
+        model = draft()
+        ids = torch.empty(0, dtype=torch.long)
+        explicit = torch.empty(0, 8)
+        local = torch.empty_like(explicit)
+        shared = torch.empty_like(explicit)
+        model.embed_tokens = lambda _: local
+        model.forward_embed = lambda _: shared
+
+        self.assertIs(model.forward(ids, ids, None, explicit).hidden_states, explicit)
+        self.assertIs(model.forward(ids, ids, None).hidden_states, local)
+        model.embed_tokens = None
+        self.assertIs(model.forward(ids, ids, None).hidden_states, shared)
+        del model.forward_embed
+        with self.assertRaisesRegex(ValueError, "requires target input embeddings"):
+            model.forward(ids, ids, None)
+
     def test_fused_next_norm_is_not_applied_twice(self):
         model = draft()
         ids = torch.tensor([2, 12, 12, 12, 7, 12, 12, 12])

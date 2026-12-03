@@ -5,13 +5,16 @@
 from copy import deepcopy
 
 
-def is_dspine_config(source: dict) -> bool:
+def is_dspine_config(source: dict, *, allow_legacy: bool = False) -> bool:
     architectures = source.get("architectures") or ()
     if source.get("speculators_model_type") == "dspine" or "DSpineDraftModel" in (
         architectures
     ):
         return True
-    # Early Tencent exports used the DFlash architecture name.
+    # Early Tencent exports used the DFlash architecture name. Interpret those
+    # as DSpine only when the caller explicitly requested it.
+    if not allow_legacy:
+        return False
     cfg = source.get("dflash_config")
     if "DFlashDraftModel" not in architectures or not isinstance(cfg, dict):
         return False
@@ -27,6 +30,32 @@ def is_dspine_config(source: dict) -> bool:
             and second_pass.get("mode") == "serial_table"
         )
     )
+
+
+def resolve_dspine_block_size(block_size, dflash_config: dict) -> int:
+    sizes = {}
+    for field, value in (
+        ("block_size", block_size),
+        ("dflash_config.block_size", dflash_config.get("block_size")),
+    ):
+        if value is None:
+            continue
+        try:
+            size = int(value)
+        except (TypeError, ValueError, OverflowError):
+            size = 0
+        if (
+            isinstance(value, bool)
+            or size < 2
+            or (not isinstance(value, str) and value != size)
+        ):
+            raise ValueError(f"DSPINE requires {field} to be an integer >= 2")
+        sizes[field] = size
+    if not sizes:
+        raise ValueError("DSPINE requires its trained block_size >= 2")
+    if len(set(sizes.values())) > 1:
+        raise ValueError(f"DSPINE checkpoint block sizes disagree: {sizes}")
+    return next(iter(sizes.values()))
 
 
 def normalize_dspine_config(source: dict) -> dict:
@@ -49,15 +78,24 @@ def normalize_dspine_config(source: dict) -> dict:
         ):
             if source.get(key) is not None:
                 config[key] = deepcopy(source[key])
-        aux = source["aux_hidden_state_layer_ids"]
-        if not aux or any(
-            isinstance(i, bool) or not isinstance(i, int) or i < 1 for i in aux
+        aux = source.get("aux_hidden_state_layer_ids")
+        if (
+            not isinstance(aux, (list, tuple))
+            or not aux
+            or any(isinstance(i, bool) or not isinstance(i, int) or i < 1 for i in aux)
         ):
             raise ValueError(
-                "DSPINE auxiliary hidden-state indices must be positive integers"
+                "DSPINE requires aux_hidden_state_layer_ids with positive integers"
             )
+        mask_token_id = source.get("mask_token_id")
+        if (
+            not isinstance(mask_token_id, int)
+            or isinstance(mask_token_id, bool)
+            or mask_token_id < 0
+        ):
+            raise ValueError("DSPINE requires a non-negative integer mask_token_id")
         cfg = {
-            "mask_token_id": source["mask_token_id"],
+            "mask_token_id": mask_token_id,
             "target_layer_ids": [i - 1 for i in aux],
             "sample_from_anchor": source.get("sample_from_anchor", False),
         }
@@ -134,8 +172,9 @@ def normalize_dspine_config(source: dict) -> dict:
     config.setdefault("model_type", "qwen3")
     if config["model_type"] != "qwen3":
         raise ValueError("DSPINE currently supports Qwen3 draft backbones only")
-    if int(config.get("block_size", 0)) < 2:
-        raise ValueError("DSPINE requires its trained block_size >= 2")
+    config["block_size"] = cfg["block_size"] = resolve_dspine_block_size(
+        config.get("block_size"), cfg
+    )
     if "vocab_size" not in config:
         if source.get("draft_vocab_size") is None:
             raise ValueError("DSPINE requires an explicit vocabulary size")

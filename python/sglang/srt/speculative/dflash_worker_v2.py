@@ -1140,9 +1140,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                     # DSpine publishes refinement tensors during forward. A replay
                     # cannot refresh that Python state for an out-of-graph sampler.
                     capture_decode_cuda_graph = False
-                    logger.info(
-                        "DFLASH draft runs eager because its sampler must be captured."
-                    )
                 if (
                     capture_decode_cuda_graph
                     and is_cuda()
@@ -1314,7 +1311,16 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
             if self._target_tp_rank == 0:
-                logger.info("DFLASH draft greedy head kept eager (reason=%s).", reason)
+                if getattr(self.draft_model, "requires_draft_sampler_for_graph", False):
+                    logger.warning(
+                        "DSpine draft CUDA graph disabled because its sampler must "
+                        "be captured (eager sampler reason: %s).",
+                        reason,
+                    )
+                else:
+                    logger.info(
+                        "DFLASH draft greedy head kept eager (reason=%s).", reason
+                    )
             return None
 
         if envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER.get():

@@ -281,9 +281,12 @@ class DSpineDraftModel(DFlashDraftModel):
         pp_proxy_tensors=None,
     ):
         if input_embeds is None:
-            if not hasattr(self, "forward_embed"):
+            if self.embed_tokens is not None:
+                input_embeds = self.embed_tokens(input_ids)
+            elif hasattr(self, "forward_embed"):
+                input_embeds = self.forward_embed(input_ids)
+            else:
                 raise ValueError("DSPINE requires target input embeddings")
-            input_embeds = self.forward_embed(input_ids)
         if input_ids.numel() % self.block_size:
             raise ValueError("DSPINE requires complete trained request blocks")
         if input_ids.numel() == 0:

@@ -40,6 +40,8 @@ def resolve_dspine_head_topk(config, num_layers: int | None = None) -> int:
                 "code_bridge_second_pass.first_exact must be "
                 f"{num_layers - 1}, got {second.get('first_exact')!r}"
             )
+        if second.get("head_topk") is None:
+            raise ValueError("DSPINE requires code_bridge_second_pass.head_topk")
         found["code_bridge_second_pass.head_topk"] = int(second["head_topk"])
     refine = dflash_cfg.get("selected_prefix_last_write_refine")
     if refine is not None:
@@ -52,6 +54,10 @@ def resolve_dspine_head_topk(config, num_layers: int | None = None) -> int:
                 "DSPINE expects "
                 "selected_prefix_last_write_refine.kind == 'exact_sender', "
                 f"got {refine.get('kind')!r}"
+            )
+        if refine.get("head_topk") is None:
+            raise ValueError(
+                "DSPINE requires dflash_config.selected_prefix_last_write_refine.head_topk"
             )
         found["dflash_config.selected_prefix_last_write_refine.head_topk"] = int(
             refine["head_topk"]
