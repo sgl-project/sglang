@@ -91,11 +91,12 @@ class _Layer(nn.Module):
         # The next layer numerically depends on the lagged weights: dropping
         # hc_pre at a seam changes the result, even if all layers still execute.
         weight = 0 if pre is None else pre[:, :, None]
-        value = torch.ones(3, 2, 4) * (self.layer_id + 1) + weight
+        rows = state.residual.shape[0] if self.lagged else state.shape[0]
+        value = torch.ones(rows, 2, 4) * (self.layer_id + 1) + weight
         update = boundary.HcUpdate(self, False)
         update.post = lambda value, state, **kw: (
             mhc.HcState(
-                state.residual + value, torch.full((3, 2), float(self.layer_id + 1))
+                state.residual + value, torch.full((rows, 2), float(self.layer_id + 1))
             )
             if self.lagged
             else state + value
@@ -134,7 +135,11 @@ def _model(rank, *, lagged=True, model_type="deepseek_v41"):
             # Avoid registering the next decoder as a child nn.Module.
             model.layers[i].next_layer = SimpleNamespace(layer_id=i + 1)
     model.config = SimpleNamespace(
-        model_type=model_type, kv_source_layer_ids=[], index_source_layer_ids=[]
+        model_type=model_type,
+        kv_source_layer_ids=[],
+        index_source_layer_ids=[],
+        compress_ratios=[0] * 8,
+        candidate_source_layer_id=-1,
     )
     model.hc_mult, model.hidden_size = 2, 4
     model.hc_pre_from_prev_sublayer = lagged
@@ -156,6 +161,25 @@ def _operators():
         stack.enter_context(published_topology(pp_size=2))
         stack.enter_context(get_parallel().override(attn_dp_size=1, attn_cp_size=1))
         stack.enter_context(patch.object(deepseek_v4, "_is_cuda", True))
+        stack.enter_context(
+            patch.object(
+                deepseek_v4,
+                "get_attn_backend",
+                return_value=SimpleNamespace(
+                    forward_metadata=SimpleNamespace(late_layer_tail=None)
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(deepseek_v4, "get_token_to_kv_pool", return_value=None)
+        )
+        stack.enter_context(
+            patch.object(
+                deepseek_v4,
+                "get_req_to_token_pool",
+                return_value=SimpleNamespace(req_to_token=None),
+            )
+        )
         stack.enter_context(
             patch.object(deepseek_v4, "check_cuda_graph_backend", return_value=False)
         )
@@ -203,6 +227,207 @@ def _operators():
 
 
 class TestVPPStage(CustomTestCase):
+    def test_final_stage_logits_use_compact_tail_ids_and_lengths(self):
+        """Final output must align compact hidden rows with the matching input IDs."""
+        with _operators():
+            core, batch = _model(1), _batch()
+            core.late_layer_start = 5
+            batch.capture_hidden_mode = None
+            batch.return_logprob = False
+            tail = SimpleNamespace(
+                rows=lambda value: value[1:],
+                positions=batch.positions[1:],
+                extend_seq_lens=torch.tensor([2]),
+                extend_seq_lens_cpu=[2],
+                token_indices=torch.tensor([1, 2]),
+                global_token_indices=None,
+                real_rows_count=None,
+            )
+            metadata = SimpleNamespace(late_layer_tail=tail)
+            backend = SimpleNamespace(
+                forward_metadata=metadata,
+                tail_forward_metadata=metadata,
+                enter_late_layer_tail=lambda batch: (metadata,),
+                exit_late_layer_tail=lambda saved, batch: None,
+            )
+            model = deepseek_v4.DeepseekV4ForCausalLM.__new__(
+                deepseek_v4.DeepseekV4ForCausalLM
+            )
+            nn.Module.__init__(model)
+            model.model = core
+            model.capture_aux_hidden_states = False
+            model.lm_head = None
+            seen = {}
+
+            def logits(ids, hidden, head, metadata, aux, **kwargs):
+                seen.update(ids=ids, hidden=hidden, metadata=metadata)
+                return SimpleNamespace()
+
+            model.logits_processor = logits
+            hashes = _hasher()(batch.input_ids, batch)[1:]
+            proxy = PPProxyTensors(
+                {
+                    "hidden_states": torch.zeros(2, 8),
+                    "hc_pre": torch.ones(2, 2),
+                    "vpp_engram_hash_ids": hashes,
+                    "vpp_late_layer_tail": True,
+                }
+            )
+            with (
+                patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
+                patch.object(
+                    deepseek_v4.LogitsMetadata,
+                    "from_forward_batch",
+                    return_value=SimpleNamespace(),
+                ),
+            ):
+                result = model.forward_vpp_stage(
+                    3, batch.input_ids, batch.positions, batch, pp_proxy_tensors=proxy
+                )
+            torch.testing.assert_close(seen["ids"], batch.input_ids[1:])
+            self.assertEqual(seen["hidden"].shape[0], 2)
+            self.assertEqual(seen["metadata"].extend_seq_lens_cpu, [2])
+            self.assertEqual(seen["metadata"].extend_logprob_start_lens_cpu, [2])
+            torch.testing.assert_close(
+                result.hidden_states_token_indices, torch.tensor([1, 2])
+            )
+
+    def test_tail_writes_full_source_before_compaction_and_matches_full_rows(self):
+        """Later stages consume compact rows after all source KV rows are written."""
+        with _operators():
+            batch = _batch()
+            batch.capture_hidden_mode = None
+            batch.return_logprob = False
+            models = [_model(rank) for rank in range(2)]
+            proxy = None
+            for stage in range(4):
+                proxy = models[stage % 2].forward_vpp_stage(
+                    stage,
+                    batch.input_ids,
+                    batch.positions,
+                    batch,
+                    pp_proxy_tensors=proxy,
+                )
+            expected = tuple(value[1:] for value in proxy)
+
+            models = [_model(rank) for rank in range(2)]
+            events = []
+            tail = SimpleNamespace(
+                rows=lambda value: value[1:],
+                positions=batch.positions[1:],
+                extend_seq_lens=torch.tensor([2]),
+                extend_seq_lens_cpu=[2],
+            )
+            full_metadata = SimpleNamespace(late_layer_tail=None)
+            tail_metadata = SimpleNamespace(late_layer_tail=tail)
+            backend = SimpleNamespace(
+                forward_metadata=full_metadata,
+                tail_forward_metadata=tail_metadata,
+            )
+
+            def enter(batch):
+                events.append("enter")
+                backend.forward_metadata = tail_metadata
+                return full_metadata
+
+            def exit(saved, batch):
+                self.assertIs(saved, full_metadata)
+                backend.forward_metadata = saved
+                events.append("exit")
+
+            def write(*, x, positions, **kwargs):
+                self.assertIs(backend.forward_metadata, full_metadata)
+                self.assertEqual(x.shape[0], 3)
+                torch.testing.assert_close(positions, batch.positions)
+                events.append("write")
+
+            backend.enter_late_layer_tail = enter
+            backend.exit_late_layer_tail = exit
+            backend.write_tail_source_kv = write
+            for model in models:
+                model.late_layer_start = 5
+                model.tail_writes_source_kv = True
+            models[0].layers[5].boundary_mhc_fusions = False
+            models[0].layers[5].attn_hc = None
+            models[0].layers[5].self_attn = SimpleNamespace(layer_id=5)
+            with (
+                patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
+                patch.object(
+                    mhc, "combine", side_effect=lambda hc, state: state.residual.sum(1)
+                ),
+            ):
+                proxy = None
+                for stage in range(4):
+                    proxy = models[stage % 2].forward_vpp_stage(
+                        stage,
+                        batch.input_ids,
+                        batch.positions,
+                        batch,
+                        pp_proxy_tensors=proxy,
+                    )
+                    self.assertIs(backend.forward_metadata, full_metadata)
+                    self.assertIsNone(batch.residual_stream)
+                    if stage == 2:
+                        self.assertTrue(proxy["vpp_late_layer_tail"])
+                        self.assertEqual(proxy["hidden_states"].shape[0], 2)
+                        self.assertEqual(proxy["vpp_engram_hash_ids"].shape[0], 2)
+                for actual, wanted in zip(proxy, expected):
+                    torch.testing.assert_close(actual, wanted)
+                self.assertEqual(events, ["write", "enter", "exit", "enter", "exit"])
+                # An exception after the tail switch must still restore metadata.
+                with patch.object(
+                    models[0].layers[5],
+                    "forward",
+                    side_effect=RuntimeError("tail failed"),
+                ):
+                    first = models[0].forward_vpp_stage(
+                        0, batch.input_ids, batch.positions, batch
+                    )
+                    second = models[1].forward_vpp_stage(
+                        1,
+                        batch.input_ids,
+                        batch.positions,
+                        batch,
+                        pp_proxy_tensors=first,
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "tail failed"):
+                        models[0].forward_vpp_stage(
+                            2,
+                            batch.input_ids,
+                            batch.positions,
+                            batch,
+                            pp_proxy_tensors=second,
+                        )
+                    self.assertIs(backend.forward_metadata, full_metadata)
+                    self.assertIsNone(batch.residual_stream)
+
+    def test_compact_tail_handoff_rejects_missing_or_wrong_boundary(self):
+        with _operators():
+            model, batch = _model(1), _batch()
+            model.late_layer_start = 5
+            tail = SimpleNamespace(
+                rows=lambda value: value[1:], positions=batch.positions[1:]
+            )
+            for stage, tensors, prepared_tail, error in (
+                (3, {}, tail, "requires a compact"),
+                (1, {"vpp_late_layer_tail": True}, tail, "Unexpected compact"),
+                (3, {"vpp_late_layer_tail": True}, None, "Unexpected compact"),
+            ):
+                with (
+                    self.subTest(stage=stage, error=error),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    model._forward_vpp_stage_impl(
+                        model.vpp_layout.stage(stage),
+                        batch.input_ids,
+                        batch.positions,
+                        batch,
+                        None,
+                        PPProxyTensors(tensors),
+                        prepared_tail,
+                        lambda: None,
+                    )
+
     def test_first_stage_uses_supplied_embeddings_and_rejects_a_handoff(self):
         """Input embeddings belong to logical stage zero, including dtype conversion."""
         with _operators():
@@ -396,7 +621,6 @@ class TestVPPStage(CustomTestCase):
                         stage_id, batch.input_ids, batch.positions, batch, embeds, proxy
                     )
             for attr, value, error in (
-                ("late_layer_start", 6, "bounded-tail"),
                 ("dspark_layers_to_capture", [1], "auxiliary"),
                 ("decoder_replay_tail", object(), "replay"),
                 ("_can_run_tbo", lambda batch: True, "two-batch"),
@@ -412,16 +636,6 @@ class TestVPPStage(CustomTestCase):
                         batch,
                         pp_proxy_tensors=PPProxyTensors(good),
                     )
-            model.config.kv_source_layer_ids = [0]
-            with self.assertRaisesRegex(NotImplementedError, "shared-attention"):
-                model.forward_vpp_stage(
-                    1,
-                    batch.input_ids,
-                    batch.positions,
-                    batch,
-                    pp_proxy_tensors=PPProxyTensors(good),
-                )
-            model.config.kv_source_layer_ids = []
             with (
                 get_forward().scoped(sp_active=True),
                 self.assertRaisesRegex(NotImplementedError, "full token rows"),
