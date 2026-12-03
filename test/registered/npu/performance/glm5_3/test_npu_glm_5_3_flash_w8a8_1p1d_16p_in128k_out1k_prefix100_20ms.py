@@ -3,8 +3,8 @@ import unittest
 
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
-    AISBENCHMARK_DATASET_DEFAULT,
-    BENCHMARK_TOOL_DEFAULT,
+    AISBENCHMARK,
+    AISBENCHMARK_DATASET_GSM8K,
     GLM_5_3_FLASH_W8A8_MODEL_PATH,
     TestNpuPerfMultiNodePdSepTestCaseBase,
 )
@@ -111,7 +111,9 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     "--nnodes",
     1,
     "--moe-a2a-backend",
-    "deepep",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill": "alltoallv", "decode": "low_latency"}',
     "--load-balance-method",
     "round_robin",
     "--page-size",
@@ -124,7 +126,8 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     512,
 ]
 
-# Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and deepep normal mode.
+# Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and ascend_ops
+# alltoallv mode.
 GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -136,8 +139,6 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     "--attn-dp-size",
     2,
     "--enable-dp-lm-head",
-    "--deepep-mode",
-    "normal",
     "--mem-fraction-static",
     0.78,
     "--max-running-requests",
@@ -157,7 +158,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     1.5,
 ]
 
-# Decode uses tp=16 x attn-dp=16 with deepep low_latency mode.
+# Decode uses tp=16 x attn-dp=16 with ascend_ops low_latency mode.
 GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
@@ -169,8 +170,6 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     1,
     "--attn-dp-size",
     16,
-    "--deepep-mode",
-    "low_latency",
     "--mem-fraction-static",
     0.85,
     "--max-running-requests",
@@ -200,25 +199,24 @@ GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
 }
 
 
-class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix90_20ms(
+class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix100_20ms(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in128k out1k prefix90"""
+    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in128k out1k prefix100"""
 
     model_config = GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG
-    benchmark_tool = BENCHMARK_TOOL_DEFAULT
-    dataset_type = AISBENCHMARK_DATASET_DEFAULT
-    dataset_name = "generated-shared-prefix"
+    benchmark_tool = AISBENCHMARK
+    dataset_type = AISBENCHMARK_DATASET_GSM8K
+    dataset_path = None
     max_concurrency = 16
-    num_prompts = 128
+    num_prompts = 64
     input_len = 131072
     output_len = 1024
-    random_range_ratio = 1
-    repeat_rate = 0.9
-    seed = 1
-    tpot = None
-    output_token_throughput = None
-    pop_sglang_is_in_ci_for_gsp = True
+    request_rate = 3
+    repeat_rate = 1.0
+    prefix_num = 1
+    dp = 16
+    tpot = 20
 
     @classmethod
     def setUpClass(cls):
@@ -244,7 +242,7 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix90_20ms(
         }
         super().setUpClass()
 
-    def test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms(self):
+    def test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms(self):
         """Run NPU performance test for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p"""
         self.run_throughput()
 

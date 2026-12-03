@@ -676,6 +676,7 @@ def run_aisbench(
     request_rate=None,
     repeat_rate=None,
     dp=None,
+    prefix_num=None,
     generation_kwargs=None,
 ):
 
@@ -780,6 +781,8 @@ def run_aisbench(
         cmd += f" --repeat_rate {repeat_rate}"
     if dp is not None:
         cmd += f" --dp {dp}"
+    if prefix_num is not None:
+        cmd += f" --prefix_num {prefix_num}"
     if generation_kwargs:
         cmd += f" --generation-kwargs '{generation_kwargs}'"
 
@@ -1573,6 +1576,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
     request_throughput = None
 
     dp = None
+    prefix_num = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
 
@@ -1595,6 +1599,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
                 request_rate=self.request_rate,
                 repeat_rate=self.repeat_rate,
                 dp=self.dp,
+                prefix_num=self.prefix_num,
                 generation_kwargs=self.generation_kwargs,
             )
             assert_metrics(self, metrics)
