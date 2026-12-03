@@ -6,6 +6,13 @@ import pytest
 import torch
 from torch import nn
 
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+# The worker can import the optional accelerator extension during collection.
+maybe_stub_sgl_kernel()
+
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.models import dflash
 from sglang.srt.models.xpress import Qwen3XPressModel, XPressRefinerHead
@@ -14,9 +21,6 @@ from sglang.srt.speculative.dflash_worker_v2 import (
     _XPressDraftSampler,
 )
 from sglang.srt.speculative.draft_worker_common import make_draft_sampler_capture_hook
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _head():
@@ -188,4 +192,6 @@ def test_xpress_post_load_runs_parent_before_refiner(monkeypatch):
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    # The shared CI launcher passes unittest's failfast flag to every file.
+    pytest_args = ["-x" if arg == "-f" else arg for arg in sys.argv[1:]]
+    sys.exit(pytest.main([__file__, "-v", *pytest_args]))
