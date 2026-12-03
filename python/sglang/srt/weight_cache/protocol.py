@@ -203,7 +203,7 @@ def post_load_packing(model: Any, name: str) -> Optional[str]:
 
 
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 class ProtocolVersionError(RuntimeError):
