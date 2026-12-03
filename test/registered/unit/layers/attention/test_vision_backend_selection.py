@@ -149,6 +149,41 @@ def test_ascend_attention_masked_inputs_fall_back_to_sdpa(
     fused_attention.assert_not_called()
 
 
+def test_intel_xpu_uses_precomputed_max_seqlen(monkeypatch):
+    """Intel XPU vision attention must not sync per layer; XPU graph capture rejects it."""
+
+    recorded = {}
+
+    def fake_flash_attn(q, k, v, **kwargs):
+        recorded.update(kwargs)
+        return q
+
+    def fail_device_max(*args, **kwargs):
+        raise AssertionError("max_seqlen was recomputed from device cu_seqlens")
+
+    monkeypatch.setattr(vision, "_is_xpu", True)
+    monkeypatch.setattr(
+        vision, "flash_attn_varlen_func", fake_flash_attn, raising=False
+    )
+    monkeypatch.setattr(vision, "resolve_max_seqlen", fail_device_max)
+
+    attention = vision.VisionIntelXPUAttention()
+    q = torch.zeros(3, 1, 8)
+    output = attention(
+        q,
+        q,
+        q,
+        cu_seqlens=torch.tensor([0, 1, 3], dtype=torch.int32),
+        bsz=1,
+        seq_len=3,
+        max_seqlen=17,
+    )
+
+    assert output is q
+    assert recorded["max_seqlen_q"] == 17
+    assert recorded["max_seqlen_k"] == 17
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
 
