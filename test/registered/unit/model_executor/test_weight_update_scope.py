@@ -122,7 +122,9 @@ class TestWeightUpdateScope(CustomTestCase):
                 "postprocess": _DRAFT_VIEW,
             },
         )
-        self.assertEqual(_moe_view(), _TARGET_VIEW)
+        # Outside every model scope a serving process has no current model.
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_runner_backend()
 
     def test_target_update_post_processes_for_the_target_choices(self):
         _, updater = self._updater(is_draft_worker=False)
@@ -158,7 +160,9 @@ class TestWeightUpdateScope(CustomTestCase):
             )
         self.assertTrue(ok, message)
         self.assertEqual(seen, [_DRAFT_VIEW])
-        self.assertEqual(_moe_view(), _TARGET_VIEW)
+        # Outside every model scope a serving process has no current model.
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_runner_backend()
 
     def test_a_failing_draft_update_restores_the_target_choices(self):
         _, updater = self._updater(is_draft_worker=True)
@@ -174,7 +178,9 @@ class TestWeightUpdateScope(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "restore failed"):
                 updater.begin_weight_update()
         failing.assert_called_once()
-        self.assertEqual(_moe_view(), _TARGET_VIEW)
+        # Outside every model scope a serving process has no current model.
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_runner_backend()
 
 
 if __name__ == "__main__":
