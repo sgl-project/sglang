@@ -166,7 +166,6 @@ jobs:
       - name: Run diffusion server tests (2-GPU)
         timeout-minutes: 30
         env:
-          SGLANG_MUSA_DEBUG_STAGE_SYNC: 1
           RUNAI_STREAMER_MEMORY_LIMIT: 0
         run: |
           cd python

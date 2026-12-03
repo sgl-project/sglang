@@ -1029,7 +1029,7 @@ def _sample_to_uint8_frames(sample: Any) -> list[Any]:
             sample = sample.unsqueeze(1)
         sample = (sample * 255).clamp(0, 255).to(torch.uint8)
         videos = sample.permute(1, 2, 3, 0).contiguous()
-        if videos.device.type == "cuda":
+        if videos.device.type in ("cuda", "musa"):
             try:
                 host_videos = torch.empty(
                     videos.shape,
