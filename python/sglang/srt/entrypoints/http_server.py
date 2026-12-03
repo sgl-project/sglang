@@ -1352,7 +1352,6 @@ async def pull_weights(obj: Annotated[PullWeightsReqInput, Body()], request: Req
 
 
 @app.post("/save_sharded_model")
-@auth_level(AuthLevel.ADMIN_OPTIONAL)
 async def save_sharded_model(
     obj: Annotated[SaveShardedModelReqInput, Body()], request: Request
 ):
