@@ -385,6 +385,21 @@ On SM100/SM103 with CUDA 13+, SGLang automatically selects FlashInfer for GDN pr
   </tbody>
 </table>
 
+#### Linear-attention state dtype and FlashInfer
+
+The recurrent (SSM) state of GDN, KDA and lightning layers is stored in one dtype per model, taken from the first of:
+
+1. `--mamba-ssm-dtype`;
+2. the `SGLANG_MAMBA_SSM_DTYPE` environment variable;
+3. for GDN models only, the checkpoint config's `mamba_ssm_dtype` (KDA and lightning models ignore it);
+4. `float32`.
+
+A speculative draft uses the target's recurrent state, so its kernels follow the target's state dtype.
+
+On compute capability 10.x and newer, FlashInfer linear-attention decode and verify need a `bfloat16` state. An explicit `--linear-attn-decode-backend flashinfer` (or verify backend) is accepted when the effective state dtype above is `bfloat16`, whichever source sets it, and rejected at launch otherwise. The generic automatic default (used by GDN models) is narrower: on SM100, decode (and verify, which follows decode) defaults to FlashInfer only when `--mamba-ssm-dtype bfloat16` is passed and no decode backend is chosen; a `bfloat16` state from the environment variable or the checkpoint keeps the Triton default. The automatic prefill choice described above uses the effective state dtype. Model-specific defaults take precedence: for `KimiLinearForCausalLM`, `KimiK3ForConditionalGeneration` and `KimiK31ForConditionalGeneration`, decode defaults to Triton under the same condition, and with speculative decoding verify defaults to `nv_cutedsl` on SM100 and Triton elsewhere.
+
+ReplaySSM changes both choices: `--enable-linear-replayssm` decodes on Triton (or Helion), so no FlashInfer decode default is applied; `--enable-linear-replayssm-spec` sets the state dtype to `float32` unless `--mamba-ssm-dtype` is given, before any default or check, so on compute capability 10.x and newer an explicit FlashInfer decode or verify with a `bfloat16` checkpoint or environment variable is rejected at launch.
+
 <Warning>
 GDN models are hybrid: the full-attention layers still require a standard `--attention-backend`. Platform constraints for the full-attention backend on hybrid GDN models:
 - **Blackwell SM120 (e.g., RTX PRO 6000 Blackwell)**: `triton` or `flashinfer` for prefill/full attention; `trtllm_mha` is supported for `--decode-attention-backend` only.

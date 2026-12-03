@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    install_model_execution_configs,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -89,6 +90,13 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_minimax_sparse,
     is_unlimited_ocr_v2,
+)
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    model_execution_config,
+    model_role_scope,
+    resolve_model_execution_configs,
+    roles_with_models,
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
@@ -192,6 +200,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
+    OpenSessionReqOutput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
@@ -635,6 +644,9 @@ class Scheduler(
 
         # Init mamba backend
         self.init_mamba_backend()
+
+        # Resolve each model's execution choices before any worker is built
+        self.init_model_execution_configs()
 
         # Must precede init_model_worker: revert targets like _init_pools run during it,
         # so patching them afterwards is a no-op.
@@ -1236,8 +1248,35 @@ class Scheduler(
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
         self.tp_worker.init_cuda_graphs()
+        if model_execution_config(ModelRole.DRAFT) is not None:
+            # The target's graphs took memory: every rank, including stages
+            # without a draft, refreshes the shared DeepGEMM budget here.
+            from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                refresh_deep_gemm_layout_memory_budget,
+            )
+
+            refresh_deep_gemm_layout_memory_budget(
+                self.tp_worker.model_runner, only_if_initialized=True
+            )
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def init_model_execution_configs(self):
+        model_configs = {ModelRole.TARGET: self.model_config}
+        if ModelRole.DRAFT in roles_with_models(self.spec_algorithm):
+            spec = get_spec()
+            model_configs[ModelRole.DRAFT] = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+            )
+        install_model_execution_configs(resolve_model_execution_configs(model_configs))
+        # The scheduler's own per-batch work (DP padding and votes, batch and
+        # two-batch-overlap preparation) describes the served model; runners
+        # and speculative draft work select their own model inside it.
+        self._served_model_scope = ExitStack()
+        self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
     def init_model_worker(self):
         # Load model weights.
@@ -2197,6 +2236,15 @@ class Scheduler(
             hint_sources := self.tree_cache.storage_kv_hint_sources()
         ):
             result_dict["kv_hint_sources"] = hint_sources
+
+        # A backend publishing its own residency needs a discoverable raw
+        # event source (e.g. for Dynamo's in-process engine).
+        if self.tree_cache.storage_kv_events_enabled:
+            result_dict["kv_event_sources"] = (
+                self.kv_events_publisher.local_kv_event_sources(
+                    self.page_size * get_parallel().dcp_size
+                )
+            )
         return result_dict
 
     def release_host_resources(self) -> None:
@@ -3465,9 +3513,11 @@ class Scheduler(
     def _record_kv_event_lora_name(self, req: Req, lora_name: Optional[str]) -> None:
         # Keyed by the final extra_key, so it must run after elastic namespacing.
         # The default event format namespaces only named LoRA keys, so a rank
-        # that binds hinted storage keys to event IDs needs the name as well.
+        # that binds hinted storage keys to event IDs needs the name as well,
+        # as does every shard describing pages for backend-owned events.
         if (
             self.kv_events_publisher.enable_kv_cache_events
+            or self.kv_events_publisher.storage_publishes_kv_events
             or (
                 req.kv_hints is not None
                 and self.tree_cache.forwards_kv_hint_actions(req.kv_hints)
@@ -3659,6 +3709,7 @@ class Scheduler(
                 eos_token_ids=self.model_config.hf_eos_token_id,
                 disagg_mode=self.disaggregation_mode,
                 req_factory=partial(self._create_generation_req, recv_req),
+                dllm_config=self.dllm_config,
             )
             if self.enable_session_radix_cache:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -3709,6 +3760,16 @@ class Scheduler(
             )
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
+            return
+
+        if self.dllm_config is not None and isinstance(req.to_finish, FINISH_ABORT):
+            finished_reason = req.to_finish.to_json()
+            req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+            self.request_retirer.abort(
+                req,
+                reason=req.to_finish,
+                finished_reason=finished_reason,
+            )
             return
 
         if error_msg := self.validate_dllm_request(req):
@@ -7432,7 +7493,18 @@ class Scheduler(
         return ExpertDistributionReqOutput()
 
     def open_session(self, recv_req: OpenSessionReqInput):
-        output = self.session_controller.open(recv_req)
+        if (
+            recv_req.streaming
+            and get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser"
+        ):
+            logger.warning(
+                "NemotronFastDiffuser does not support streaming sessions. "
+                "Open an ordinary session (streaming=false) or pass stream=true "
+                "without a session."
+            )
+            output = OpenSessionReqOutput(session_id=recv_req.session_id, success=False)
+        else:
+            output = self.session_controller.open(recv_req)
         if output.success and self.enable_session_radix_cache:
             self.tree_cache.open_radix_session(recv_req.session_id)
         if (
