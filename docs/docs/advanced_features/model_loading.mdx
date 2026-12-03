@@ -22,6 +22,12 @@ Some formats are auto-detected and override `auto`:
 - An object storage URI (`s3://`, `gs://`, `az://`) is loaded with `runai_streamer`.
 - A remote URI is loaded with `remote`.
 
+### GGUF with tensor parallelism
+
+GGUF stores weights in fixed-size blocks that cannot be split: 256 values per block for the K-quants (`Q4_K`, `Q6_K`, ...) and 32 for the legacy quants (`Q4_0`, `Q5_0`, `Q8_0`). With `--tp-size` above 1, each MoE expert's down projection is split across GPUs along its input dimension, so that dimension must divide into whole blocks per GPU.
+
+For example, a 768-wide expert in `Q4_K` is 3 blocks, so it loads with `--tp-size 1` or `3` but not `2`. If the split does not fit, startup fails with an error listing the TP sizes that do. Use one of those, or a GGUF file quantized with a 32-value block type.
+
 ## Load formats
 
 Set with `--load-format`:
