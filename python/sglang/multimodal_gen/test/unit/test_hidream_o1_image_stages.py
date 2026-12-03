@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     HIDREAM_O1_MROPE_FIX_POINT,
     HIDREAM_O1_NOISE_SCALE,
     HIDREAM_O1_T_EPS,
+    _attention_schedule,
     _resolve_single_prompt,
     build_hidream_o1_attention_mask,
     build_hidream_o1_position_ids,
@@ -107,39 +108,6 @@ class TestHiDreamO1AttentionMask(unittest.TestCase):
         text_len = 6
         visible = self._visible(text_len=text_len, image_len=4)
         self.assertFalse(bool(visible[text_len - 2, text_len - 1 :].any()))
-
-    def test_split_grouped_attention_matches_the_dense_mask(self) -> None:
-        generator = torch.Generator().manual_seed(7)
-        for text_len in (1, 2, 11, 25):
-            for kv_heads in (1, 4):
-                with self.subTest(text_len=text_len, kv_heads=kv_heads):
-                    image_len = 13
-                    q, k, v = (
-                        torch.randn(
-                            2,
-                            text_len + image_len,
-                            heads,
-                            16,
-                            generator=generator,
-                            dtype=torch.float64,
-                        )
-                        for heads in (4, kv_heads, kv_heads)
-                    )
-                    mask = build_hidream_o1_attention_mask(
-                        text_len=text_len,
-                        image_len=image_len,
-                        dtype=q.dtype,
-                        device=CPU,
-                    )
-                    expected = torch.nn.functional.scaled_dot_product_attention(
-                        q.transpose(1, 2),
-                        k.transpose(1, 2),
-                        v.transpose(1, 2),
-                        attn_mask=mask,
-                        enable_gqa=kv_heads != 4,
-                    ).transpose(1, 2)
-                    actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
-                    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
 
 class TestHiDreamO1Patchify(unittest.TestCase):
@@ -380,6 +348,61 @@ class TestHiDreamO1Registry(unittest.TestCase):
             "/root/.cache/huggingface/hub/"
             "models--HiDream-ai--HiDream-O1-Image/snapshots/abc123"
         )
+
+
+class TestHiDreamO1MixedAttention(unittest.TestCase):
+    def test_schedule_preserves_the_dense_cfg_branches(self) -> None:
+        mask = torch.ones(1, 1, 4, 4)
+        ids = torch.arange(4)
+        policy = CFGPolicy(
+            branches=[
+                CFGBranch("positive", True, {"input_ids": ids, "attention_mask": mask}),
+                CFGBranch(
+                    "negative", False, {"input_ids": ids + 1, "attention_mask": mask}
+                ),
+            ]
+        )
+        early, boundary, late = _attention_schedule(policy, [1.0, 0.5, 0.25])
+        self.assertIs(early, policy)
+        self.assertIs(boundary, late)
+        for original, compact in zip(early.branches, late.branches):
+            self.assertIs(original.kwargs["attention_mask"], mask)
+            self.assertIsNone(compact.kwargs["attention_mask"])
+            self.assertIs(compact.kwargs["input_ids"], original.kwargs["input_ids"])
+            self.assertEqual(compact.is_conditional, original.is_conditional)
+
+    def test_split_grouped_attention_matches_the_dense_mask(self) -> None:
+        generator = torch.Generator().manual_seed(7)
+        for text_len in (1, 2, 11, 25):
+            for kv_heads in (1, 4):
+                with self.subTest(text_len=text_len, kv_heads=kv_heads):
+                    image_len = 13
+                    q, k, v = (
+                        torch.randn(
+                            2,
+                            text_len + image_len,
+                            heads,
+                            16,
+                            generator=generator,
+                            dtype=torch.float64,
+                        )
+                        for heads in (4, kv_heads, kv_heads)
+                    )
+                    mask = build_hidream_o1_attention_mask(
+                        text_len=text_len,
+                        image_len=image_len,
+                        dtype=q.dtype,
+                        device=CPU,
+                    )
+                    expected = torch.nn.functional.scaled_dot_product_attention(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        attn_mask=mask,
+                        enable_gqa=kv_heads != 4,
+                    ).transpose(1, 2)
+                    actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
+                    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
 
 if __name__ == "__main__":

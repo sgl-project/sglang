@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HIDREAM_O1_NEG_COND_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -336,6 +337,24 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
         return result
 
 
+def _attention_schedule(
+    policy: CFGPolicy, sigmas: list[float]
+) -> tuple[CFGPolicy, ...]:
+    # Reuse both policies for the lifetime of this request. IDs and positions
+    # remain live inputs for every conditional and unconditional forward.
+    compact = replace(
+        policy,
+        branches=[
+            replace(branch, kwargs={**branch.kwargs, "attention_mask": None})
+            for branch in policy.branches
+        ],
+    )
+    return tuple(
+        compact if sigma <= HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA else policy
+        for sigma in sigmas
+    )
+
+
 class HiDreamO1ImageDenoisingStage(DenoisingStage):
     """Denoising loop for a model that predicts the clean image, not the noise.
 
@@ -348,7 +367,9 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     stage enforces.
     """
 
-    def _prepare_denoising_loop(self, batch: Req, server_args: ServerArgs):
+    def _prepare_denoising_loop(
+        self, batch: Req, server_args: ServerArgs
+    ) -> DenoisingContext:
         ctx = super()._prepare_denoising_loop(batch, server_args)
         params = batch.sampling_params
         if (
@@ -359,14 +380,9 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
             and ctx.latents.device.type == "cuda"
             and torch.cuda.get_device_capability(ctx.latents.device) == (10, 0)
         ):
-            # Branches are read-only across steps. Bind a second policy to this
-            # request and share IDs/positions without mutating its dense masks.
-            ctx.extra["mixed_attention_cfg"] = replace(
-                ctx.cfg_policy,
-                branches=[
-                    replace(branch, kwargs={**branch.kwargs, "attention_mask": None})
-                    for branch in ctx.cfg_policy.branches
-                ],
+            # The final scheduler sigma is the terminal value, without a DiT call.
+            ctx.extra["attention_schedule"] = _attention_schedule(
+                ctx.cfg_policy, batch.sigmas[: len(ctx.timesteps)]
             )
         return ctx
 
@@ -390,11 +406,8 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         # opposite to the scheduler's timestep (1000 -> 0).
         flow_position = (1.0 - sigma).reshape(-1).expand(ctx.latents.shape[0])
 
-        cfg_policy = ctx.cfg_policy
-        # batch.sigmas is the request's existing CPU list, including the exact
-        # (unrounded) scheduler sigmas. Reading it adds no device synchronization.
-        if batch.sigmas[step.step_index] <= HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA:
-            cfg_policy = ctx.extra.get("mixed_attention_cfg", cfg_policy)
+        schedule = ctx.extra.get("attention_schedule")
+        cfg_policy = ctx.cfg_policy if schedule is None else schedule[step.step_index]
         with maybe_nvtx_range("predict_noise", use_nvtx):
             x_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
