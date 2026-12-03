@@ -27,6 +27,7 @@ EXAMPLE = os.path.join(
 UNIFORM = ppa.PPPartitionCostModel()
 # A hybrid layout: one full-attention layer in every four, the rest linear attention.
 HYBRID = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(48)]
+LINEAR_LAYERS = [i for i in range(48) if i % 4 != 3]
 HYBRID_COST = ppa.PPPartitionCostModel(
     layer_cost={"full_attention": 2.6, "linear_attention": 1.0},
     first_stage_cost=0.5,
@@ -134,7 +135,7 @@ class TestMemoryBounds(CustomTestCase):
         """KV token capacity is the stage minimum; the split may not lower it."""
         m = _example()
         memory = ppa.StageMemory(static_bytes=(80e9,) * 4, free_bytes=(20e9,) * 4)
-        search = ppa._Search(HYBRID, m, 4, memory, 0)
+        search = ppa._Search(HYBRID, m, 4, memory, 0, linear_layers=LINEAR_LAYERS)
         # The last stage holds the LM head and runs on the fastest GPU.
         speed = [1.1, 1.0, 1.0, 0.85]
         free, free_value = ppa.best_partition(HYBRID, speed, m)
@@ -142,7 +143,7 @@ class TestMemoryBounds(CustomTestCase):
         self.assertLess(search.min_kv_capacity(free), floor)
 
         part, value = ppa.best_partition(
-            HYBRID, speed, m, memory, kv_floor_tokens=floor
+            HYBRID, speed, m, memory, kv_floor_tokens=floor, linear_layers=LINEAR_LAYERS
         )
         self.assertGreaterEqual(search.min_kv_capacity(part), floor)
         self.assertGreater(value, free_value)
@@ -170,6 +171,7 @@ class TestMemoryBounds(CustomTestCase):
         self.assertAlmostEqual(capacity((13, 13, 10, 12)), 266666.6666666667)
         part, report = ppa.resolve(
             kinds=HYBRID,
+            linear_layers=LINEAR_LAYERS,
             pp_rank=0,
             pp_size=4,
             all_gather=lambda row: [_row(s, f) for s, f in enumerate(speed)],
@@ -224,6 +226,87 @@ class TestMemoryBounds(CustomTestCase):
             ppa.best_partition(HYBRID, [1.0] * 4, m, tight, 0.0, tokens)
 
 
+class TestHybridStateLayers(CustomTestCase):
+    def _check_pool(self, full_layers, state_layers, expected_kinds):
+        config = SimpleNamespace(num_hidden_layers=12, is_hybrid_swa=False)
+        hybrid = SimpleNamespace(
+            full_attention_layer_ids=full_layers,
+            mamba2_cache_params=SimpleNamespace(layers=state_layers),
+        )
+        with patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=hybrid):
+            kinds, linear_layers = ppa.layer_layout(config)
+        self.assertEqual(kinds, expected_kinds)
+        self.assertEqual(list(linear_layers), state_layers)
+        memory = ppa.StageMemory(static_bytes=(100.0,) * 2, free_bytes=(25.0,) * 2)
+        speed = [0.9, 1.1]
+
+        def capacity(part):
+            starts = [0, part[0]]
+            # Main's fixed state pool uses the largest stage's count of actual
+            # state layers. MLP/MoE layers do not allocate any of that pool.
+            max_state = max(
+                sum(start <= i < start + n for i in state_layers)
+                for start, n in zip(starts, part)
+            )
+            return min(
+                (100.0 - 2.0 * n - 8.0 * max_state)
+                / kinds[start : start + n].count("full_attention")
+                for start, n in zip(starts, part)
+                if "full_attention" in kinds[start : start + n]
+            )
+
+        for fraction in (1.0, 0.7):
+            m = ppa.PPPartitionCostModel(
+                layer_weight_bytes={k: 2.0 for k in kinds},
+                layer_state_bytes={
+                    k: 999.0 if k == "layer" else 8.0 for k in kinds
+                },
+                kv_bytes_per_token={"full_attention": 1.0},
+                kv_floor=fraction,
+            )
+            search = ppa._Search(kinds, m, 2, memory, 0, linear_layers=linear_layers)
+            self.assertEqual(search._linear[-1], len(state_layers))
+            for part in _splits(12, 2):
+                self.assertAlmostEqual(search.min_kv_capacity(part), capacity(part))
+            part, report = ppa.resolve(
+                kinds=kinds,
+                linear_layers=linear_layers,
+                pp_rank=0,
+                pp_size=2,
+                all_gather=lambda row: [_row(s, f) for s, f in enumerate(speed)],
+                measure=lambda: (1.0, 0),
+                pre_model_load_bytes=125.0,
+                mem_fraction_static=0.8,
+                m=m,
+                proxy_tokens=0,
+            )
+            floor = fraction * capacity((6, 6))
+            self.assertEqual(report["kv_floor_tokens"], int(floor))
+            self.assertEqual(report["kv_tokens_min"], int(capacity(part)))
+            required = set(kinds[:6]) & set(kinds[6:])
+            feasible = [
+                p for p in _splits(12, 2)
+                if all(required <= set(stage) for stage in (kinds[:p[0]], kinds[p[0]:]))
+                and capacity(p) >= floor
+            ]
+
+            def key(p):
+                costs = [round(c, 6) for c in _costs(search, p, speed)]
+                return max(costs), round(sum(c * c for c in costs), 6), p
+
+            self.assertEqual(part, min(feasible, key=key))
+
+    def test_nemotron_mlp_and_moe_layers_have_no_state(self):
+        # NemotronH pattern M-*E: Mamba, MLP, attention, MoE.
+        self._check_pool(
+            [2, 6, 10], [0, 4, 8],
+            ["linear_attention", "layer", "full_attention", "layer"] * 3,
+        )
+
+    def test_falcon_h1_attention_layers_also_have_state(self):
+        self._check_pool(list(range(12)), list(range(12)), ["full_attention"] * 12)
+
+
 class TestCostModel(CustomTestCase):
     def test_the_example_is_valid_and_bad_input_is_rejected(self):
         self.assertEqual(_example().layer_cost["full_attention"], 2.6)
@@ -262,6 +345,7 @@ class TestResolve(CustomTestCase):
     def _resolve(self, rows, **kwargs):
         args = dict(
             kinds=HYBRID,
+            linear_layers=LINEAR_LAYERS,
             pp_rank=0,
             pp_size=4,
             all_gather=lambda row: rows,
@@ -307,6 +391,29 @@ class TestResolve(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, f"rank 0: .*{message}"):
                 self._resolve(None, all_gather=lambda row: [row], fixed_speed=speed)
 
+    def test_search_seconds_excludes_the_measurement(self):
+        clock = [0.0]
+        best_partition = ppa.best_partition
+
+        def measure():
+            clock[0] += 10.0
+            return 1.0, 0
+
+        def search(*args, **kwargs):
+            clock[0] += 0.125
+            return best_partition(*args, **kwargs)
+
+        with (
+            patch.object(ppa.time, "perf_counter", side_effect=lambda: clock[0]),
+            patch.object(ppa, "best_partition", side_effect=search),
+        ):
+            _, report = self._resolve(
+                None, all_gather=lambda row: [row] + [_row(s, 1.0) for s in (1, 2, 3)],
+                measure=measure,
+            )
+        self.assertEqual(report["search_seconds"], 0.125)
+        self.assertEqual(clock[0], 10.125)
+
     def test_an_outlier_is_clamped_against_the_healthy_stages(self):
         """Factors are taken against the median stage, so a disturbed GPU neither
         shifts the healthy stages nor loosens its own bound."""
@@ -329,7 +436,10 @@ class TestMaybeApply(CustomTestCase):
     def _run(
         self, speed, cost_model="", pre_model_load_memory=80.0, **server_args_fields
     ):
-        hybrid = SimpleNamespace(full_attention_layer_ids=[3, 7])
+        hybrid = SimpleNamespace(
+            full_attention_layer_ids=[3, 7],
+            mamba2_cache_params=SimpleNamespace(layers=[0, 1, 2, 4, 5, 6]),
+        )
 
         def all_gather_object(out, obj, group=None):
             out[0] = obj
@@ -415,6 +525,19 @@ class TestMaybeApply(CustomTestCase):
                 self._run("1.0,1.3", weight_cache_mode=mode)
             resolve.assert_not_called()
 
+    def test_pd_disaggregation_is_rejected_before_measuring(self):
+        for mode in ("prefill", "decode"):
+            with (
+                self.subTest(mode=mode),
+                envs.SGLANG_PP_LAYER_PARTITION.override(None),
+                patch.object(ppa, "resolve") as resolve,
+                self.assertRaisesRegex(
+                    RuntimeError, "rank 0: .*disaggregation-mode.*same layer range"
+                ),
+            ):
+                self._run("1.0,1.3", disaggregation_mode=mode)
+            resolve.assert_not_called()
+
     def test_hicache_storage_requires_layer_aware_keys_before_measuring(self):
         with (
             envs.SGLANG_PP_LAYER_PARTITION.override(None),
@@ -490,6 +613,30 @@ class TestMaybeApply(CustomTestCase):
                 ),
                 ("5,3", (0, 5)),
             )
+
+    def test_proxy_tokens_follow_the_runtime_prefill_buffer_ceiling(self):
+        m = ppa.PPPartitionCostModel(proxy_bytes_per_token=[0.0] * 9)
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(msgspec.json.encode(m))
+            f.flush()
+            for dynamic, chunked, maximum, expected in (
+                (True, 8192, 16384, 16384),
+                (True, 8192, 4096, 10240),
+                (False, 8192, 16384, 8192),
+                (True, -1, 4096, 4096),
+                (False, -1, 4096, 4096),
+            ):
+                with (
+                    self.subTest(dynamic=dynamic, chunked=chunked, maximum=maximum),
+                    envs.SGLANG_PP_LAYER_PARTITION.override(None),
+                    patch.object(ppa, "resolve", return_value=((4, 4), {})) as resolve,
+                ):
+                    self._run(
+                        "1.0,1.3", cost_model=f.name,
+                        enable_dynamic_chunking=dynamic, chunked_prefill_size=chunked,
+                        max_prefill_tokens=maximum,
+                    )
+                    self.assertEqual(resolve.call_args.kwargs["proxy_tokens"], expected)
 
     def test_proxy_model_without_a_positive_token_count_fails_before_measuring(self):
         m = ppa.PPPartitionCostModel(proxy_bytes_per_token=[0.0] * 9)

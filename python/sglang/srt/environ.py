@@ -844,6 +844,8 @@ class Envs:
     # is an error. Speeds come from a concurrent burn of BURN_S seconds on every GPU,
     # or from SPEED: one factor per stage, larger = slower (fewer layers), for tests
     # and fixed setups. BURN_SCALE stretches the burn's spread around 1.
+    # PD disaggregation (prefill or decode) cannot use auto: corresponding stages
+    # must share layer ranges. Use matching explicit SGLANG_PP_LAYER_PARTITION values.
     # KV capacity and activation headroom bounds require a cost model.
     # The search does not model model-specific split constraints (e.g. Solar skip
     # connections); such models may reject the auto split, so leave this flag off.

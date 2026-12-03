@@ -11,8 +11,8 @@ which the model reads when it builds its layer range. Burn noise can change the 
 between boots on the same hardware; all ranks of one boot always agree.
 
 Layer costs are uniform unless a cost model (SGLANG_PP_PARTITION_AUTO_COST_MODEL)
-gives a cost per layer kind. Kinds are attention types, so layers of one kind that
-differ otherwise (e.g. the leading dense layers of an MoE model) share one cost.
+gives a cost per layer kind. Kinds distinguish full, linear and sliding attention and layers without attention.
+Layers of one kind that differ otherwise (e.g. MLP versus MoE) share one cost.
 Every stage keeps the layer kinds present on every stage of the default split.
 The cost model can also bound each stage's KV token capacity and its activation
 headroom outside the static memory pools.
@@ -51,7 +51,8 @@ class PPPartitionCostModel(
     # capacity is what its static memory holds after weights and per-layer state.
     layer_weight_bytes: Dict[str, float] = {}
     # Models a fixed --max-mamba-cache-size pool, not the ratio-based default.
-    # Every stage pays for the largest stage's linear-attention layer count.
+    # Every stage pays for the largest stage's linear-state layer count, using
+    # mamba2_cache_params.layers, independently of the attention kinds.
     layer_state_bytes: Dict[str, float] = {}
     kv_bytes_per_token: Dict[str, float] = {}
     first_stage_weight_bytes: float = 0.0
@@ -62,8 +63,9 @@ class PPPartitionCostModel(
     # Activation headroom bound, on when proxy_bytes_per_token is set: entry e is the
     # bytes per token of the activations a stage ending at layer e sends (e = 0 ..
     # num_layers). Outside the static pools, a stage holds proxy_buffers_in received
-    # and proxy_buffers_out sent messages of proxy_tokens tokens (0: the chunked
-    # prefill size, or max_prefill_tokens when chunking is off), plus
+    # and proxy_buffers_out sent messages of proxy_tokens tokens (0: the runtime prefill
+    # buffer ceiling (including PP dynamic chunking), or max_prefill_tokens
+    # when chunking is off), plus
     # activation_headroom_bytes and activation_headroom_fraction of
     # the smallest stage's memory outside the static pools.
     proxy_bytes_per_token: List[float] = []
@@ -177,6 +179,8 @@ class _Search:
         memory: Optional[StageMemory],
         proxy_tokens: int,
         max_linear_layers: Optional[int] = None,
+        *,
+        linear_layers: Sequence[int] = (),
     ) -> None:
         self.num_layers = len(kinds)
         self.m = m
@@ -186,17 +190,17 @@ class _Search:
         # Prefix sums over the layers, so any stage's totals cost O(1).
         self._cost = _prefix([m.layer_cost.get(k, 1.0) for k in kinds])
         self._kv = _prefix([m.kv_bytes_per_token.get(k, 0.0) for k in kinds])
-        self._linear = _prefix([k == "linear_attention" for k in kinds])
+        state_layers = set(linear_layers)
+        self._linear = _prefix([i in state_layers for i in range(len(kinds))])
+        # Main scales the whole model's state pool by the largest stage's share
+        # of mamba2_cache_params.layers, even when attention and state overlap.
+        self.linear_state_bytes = sum(
+            m.layer_state_bytes.get(kinds[i], 0.0) for i in state_layers
+        ) / max(len(state_layers), 1)
         self.max_linear_layers = (
             int(self._linear[-1]) if max_linear_layers is None else max_linear_layers
         )
-        self._used = _prefix(
-            [
-                m.layer_weight_bytes.get(k, 0.0)
-                + (m.layer_state_bytes.get(k, 0.0) if k != "linear_attention" else 0.0)
-                for k in kinds
-            ]
-        )
+        self._used = _prefix([m.layer_weight_bytes.get(k, 0.0) for k in kinds])
         # Preserve kinds already present on every default stage without making
         # auto stricter than main's default split (including without unified memory).
         required = set(kinds)
@@ -227,9 +231,7 @@ class _Search:
         if self.memory is None or per_token <= 0:
             return math.inf
         used = self._used[start + n] - self._used[start]
-        used += max_linear_layers * self.m.layer_state_bytes.get(
-            "linear_attention", 0.0
-        )
+        used += max_linear_layers * self.linear_state_bytes
         if s == 0:
             used += self.m.first_stage_weight_bytes
         if s == self.pp_size - 1:
@@ -319,6 +321,8 @@ def best_partition(
     memory: Optional[StageMemory] = None,
     kv_floor_tokens: float = 0.0,
     proxy_tokens: int = 0,
+    *,
+    linear_layers: Sequence[int] = (),
 ) -> Tuple[Tuple[int, ...], float]:
     """The split of len(kinds) layers over len(speed) stages minimizing the slowest
     stage's cost x speed, then the sum of squares of all stages' (more slack on the
@@ -326,7 +330,7 @@ def best_partition(
     >= kv_floor_tokens KV tokens and a non-negative activation headroom (when the
     cost model defines them).
     Returns the split and its slowest stage's cost."""
-    total_linear = kinds.count("linear_attention")
+    total_linear = len(linear_layers)
     # Main charges every rank for the largest stage's linear-state pool. For a
     # fixed cap that charge is constant, so the stage-local DP remains valid.
     # Enumerating all possible maxima includes the optimum at its exact charge.
@@ -334,12 +338,15 @@ def best_partition(
     if (
         memory is not None
         and kv_floor_tokens > 0
-        and m.layer_state_bytes.get("linear_attention", 0.0)
+        and any(m.layer_state_bytes.get(kinds[i], 0.0) for i in linear_layers)
     ):
         caps = range(math.ceil(total_linear / len(speed)), total_linear + 1)
     best = (math.inf, math.inf, ())
     for max_linear_layers in caps:
-        search = _Search(kinds, m, len(speed), memory, proxy_tokens, max_linear_layers)
+        search = _Search(
+            kinds, m, len(speed), memory, proxy_tokens, max_linear_layers,
+            linear_layers=linear_layers,
+        )
         value, part = search.best(speed, kv_floor_tokens=kv_floor_tokens)
         if not part or value > best[0]:
             continue
@@ -445,6 +452,7 @@ def resolve(
     mem_fraction_static: float,
     m: PPPartitionCostModel,
     proxy_tokens: int,
+    linear_layers: Sequence[int] = (),
     fixed_speed: Sequence[str] = (),
     burn_scale: float = 1.0,
 ) -> Tuple[Tuple[int, ...], dict]:
@@ -479,18 +487,25 @@ def resolve(
     )
     # burn_scale stretches the burn's speed spread around 1 (fixed factors are used as is).
     factors, clamped = _speed_factors(stage_speed, 1.0 if fixed_speed else burn_scale)
-    search = _Search(kinds, m, pp_size, memory, proxy_tokens)
+    search_start = time.perf_counter()
+    search = _Search(
+        kinds, m, pp_size, memory, proxy_tokens, linear_layers=linear_layers
+    )
     reference = default_partition(len(kinds), pp_size)
     floor = 0.0
     if m.kv_bytes_per_token:
         floor = m.kv_floor * search.min_kv_capacity(reference)
-    part, value = best_partition(kinds, factors, m, memory, floor, proxy_tokens)
+    part, value = best_partition(
+        kinds, factors, m, memory, floor, proxy_tokens, linear_layers=linear_layers
+    )
+    search_seconds = time.perf_counter() - search_start
     starts = [sum(part[:s]) for s in range(pp_size)]
     ref_value = max(
         search.cost(s, sum(reference[:s]), reference[s]) * factors[s]
         for s in range(pp_size)
     )
     report = {
+        "search_seconds": round(search_seconds, 6),
         "rank_speed": [round(r.speed, 3) for r in rows],
         "burn_peak_mib": max(r.burn_peak_bytes for r in rows) >> 20,
         "free_gib_min": round(free / (1 << 30), 1),
@@ -512,26 +527,28 @@ def resolve(
     return part, report
 
 
-def layer_kinds(model_config) -> List[str]:
-    """Each layer's kind: full or linear attention in a hybrid linear-attention
-    model, full or sliding-window attention in a hybrid SWA model, else one kind."""
+def layer_layout(model_config) -> Tuple[List[str], Sequence[int]]:
+    """Forward-cost kinds and main's state-pool layer indices. Attention and
+    state can overlap (Falcon-H1); MLP/MoE-only layers have neither (NemotronH)."""
     from sglang.srt.configs.hybrid_arch import mambaish_config
 
     num_layers = model_config.num_hidden_layers
     hybrid = mambaish_config(model_config)
     if hybrid is not None:
         full = set(hybrid.full_attention_layer_ids)
+        linear_layers = hybrid.mamba2_cache_params.layers
+        linear = set(linear_layers)
         return [
-            "full_attention" if i in full else "linear_attention"
+            "full_attention" if i in full else "linear_attention" if i in linear else "layer"
             for i in range(num_layers)
-        ]
+        ], linear_layers
     if model_config.is_hybrid_swa:
         swa = set(model_config.swa_attention_layer_ids)
         return [
             "sliding_attention" if i in swa else "full_attention"
             for i in range(num_layers)
-        ]
-    return ["layer"] * num_layers
+        ], ()
+    return ["layer"] * num_layers, ()
 
 
 def _load_cost_model(
@@ -573,10 +590,12 @@ def maybe_apply(
     from sglang.srt.distributed.parallel_state import get_world_group
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import (
+        get_disagg,
         get_memory,
         get_model,
         get_parallel,
         get_schedule,
+        max_prefill_buffer_tokens,
     )
 
     par = get_parallel()
@@ -614,9 +633,16 @@ def maybe_apply(
             "--hicache-storage-key-scheme unified: rank-suffix keys omit layer ranges, "
             "so different auto splits can silently load KV for the wrong layers"
         )
+    elif get_disagg().disaggregation_mode in ("prefill", "decode"):
+        preflight = (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--disaggregation-mode prefill or decode: PD KV transfers require the "
+            "same layer range on corresponding stages; use matching explicit "
+            "SGLANG_PP_LAYER_PARTITION values instead"
+        )
     elif not torch.cuda.is_available():
         preflight = "SGLANG_ENABLE_PP_PARTITION_AUTO needs CUDA GPUs"
-    kinds = layer_kinds(model_config)
+    kinds, linear_layers = layer_layout(model_config)
     m = _load_cost_model(
         path=envs.SGLANG_PP_PARTITION_AUTO_COST_MODEL.get(),
         kinds=kinds,
@@ -626,14 +652,11 @@ def maybe_apply(
     )
     proxy_tokens = m.proxy_tokens
     if m.proxy_bytes_per_token and not proxy_tokens:
-        schedule = get_schedule()
-        proxy_tokens = schedule.chunked_prefill_size
-        if proxy_tokens <= 0:
-            proxy_tokens = schedule.max_prefill_tokens
+        proxy_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     if m.proxy_bytes_per_token and (proxy_tokens is None or proxy_tokens <= 0):
         raise RuntimeError(
             "PP partition auto failed: proxy_bytes_per_token requires positive "
-            "proxy_tokens, chunked_prefill_size or max_prefill_tokens"
+            "proxy_tokens, max_prefill_buffer_tokens() or max_prefill_tokens"
         )
     burn_s = envs.SGLANG_PP_PARTITION_AUTO_BURN_S.get()
 
@@ -654,6 +677,7 @@ def maybe_apply(
         mem_fraction_static=mem_fraction_static,
         m=m,
         proxy_tokens=proxy_tokens,
+        linear_layers=linear_layers,
         fixed_speed=envs.SGLANG_PP_PARTITION_AUTO_SPEED.get(),
         burn_scale=envs.SGLANG_PP_PARTITION_AUTO_BURN_SCALE.get(),
     )
