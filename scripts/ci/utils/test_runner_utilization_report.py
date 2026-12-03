@@ -675,7 +675,11 @@ class TestQuotaReserve(unittest.TestCase):
             patch.object(rur.subprocess, "run") as run,
             patch.object(rur, "_quota_reserve", None),
             patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
-            patch.object(sys, "argv", ["rur", "--repo", "o/r"]),
+            patch.object(
+                sys,
+                "argv",
+                ["rur", "--repo", "o/r", "--quota-max-wait-minutes", "15"],
+            ),
             redirect_stdout(output),
         ):
             rur.main()

@@ -1242,8 +1242,11 @@ def main():
     parser.add_argument(
         "--quota-max-wait-minutes",
         type=float,
-        default=15,
-        help="Total time the scan may pause for the quota to reset",
+        default=120,
+        help=(
+            "Total time the scan may pause for the quota to reset. The quota "
+            "resets hourly, so the default covers two full resets"
+        ),
     )
     args = parser.parse_args()
 
