@@ -92,6 +92,11 @@ order: a built-in name first; with no `--chat-template`, a legacy template
 inferred from the model path, then the tokenizer config's Jinja template; with a
 `--chat-template` file (`.jinja` or JSON), that file. On a missing template, the
 error string is returned so the host can report it per request.
+A Jinja template that takes strings (Python's
+`detect_jinja_template_content_format`) gets each content-parts list as its
+text parts joined with spaces, as Python flattens them before it splits off a
+continued final assistant turn; Dynamo would join them with newlines
+(`tests/fixtures/parity/qwen3-0.6b.json`).
 
 `render_prompt` is pass-through to `OAIPromptFormatter::render_prompt` for
 native formatters. It keeps Dynamo's segments so Kimi K3 can encode with

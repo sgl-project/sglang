@@ -57,6 +57,9 @@ pub struct ChatFormatter {
     /// DeepSeek-V4 / V4.1 prompts encode with the router's tokenizer; see
     /// [`Self::with_router_tokenizer`].
     router_encodes_segments: bool,
+    /// The Jinja template takes strings (Python's content format), so content
+    /// parts are joined with spaces before rendering.
+    string_content: bool,
 }
 
 /// Ids of the image placeholders `tokenizer` declares (see [`super::MEDIA_TOKENS`]).
@@ -209,6 +212,9 @@ impl ChatFormatter {
             });
         let minimax_m31 = matches!(processor, Some(ProcessorFormatter::MiniMaxM3 { .. }))
             && !cfg["chat_template"].to_string().contains("thinking_mode");
+        let string_content = cfg["chat_template"]
+            .as_str()
+            .is_some_and(sglang_processor::template_takes_strings);
         let template: ChatTemplate =
             serde_json::from_value(cfg).context("parse tokenizer_config.json")?;
         if template.chat_template.is_none() {
@@ -227,6 +233,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            string_content,
         }))
     }
 
@@ -245,6 +252,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            string_content: false,
         })
     }
 
@@ -293,6 +301,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            string_content: false,
         })
     }
 
@@ -532,6 +541,10 @@ impl ChatFormatter {
             .iter()
             .map(engine_message)
             .collect();
+        // Python flattens before it splits a continued final assistant turn off.
+        if self.string_content {
+            sglang_processor::join_text_parts_with_spaces(&mut messages);
+        }
         let mut prefix = String::new();
         if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") {
             if let Some(content) = last["content"].as_str() {
