@@ -7,8 +7,9 @@ from SGLANG_PP_PARTITION_AUTO_SPEED) and the ranks all-gather the results. Each 
 then runs the same deterministic search on the same inputs: the contiguous split that
 minimizes the slowest stage's cost x speed factor, then the sum of squares of the
 stage costs. The split replaces the default one through SGLANG_PP_LAYER_PARTITION,
-which the model reads when it builds its layer range. Burn noise can change the split
-between boots on the same hardware; all ranks of one boot always agree.
+which the model reads when it builds its layer range. A feasible default split is
+kept unless the predicted slowest-stage gain reaches min_gain (default 1%), to avoid
+moving layer ranges for burn noise. All ranks of one boot always agree.
 
 Layer costs are uniform unless a cost model (SGLANG_PP_PARTITION_AUTO_COST_MODEL)
 gives a cost per layer kind. Kinds distinguish full, linear and sliding attention and layers without attention.
@@ -57,6 +58,8 @@ class PPPartitionCostModel(
     layer_cost: Dict[str, float] = {}
     first_stage_cost: float = 0.0
     last_stage_cost: float = 0.0
+    # 1% is an ad hoc margin above the description's two-GPU burn noise (~0.1%).
+    min_gain: float = 0.01
     # KV capacity bound, on when kv_bytes_per_token is set: a stage's KV token
     # capacity is what its static memory holds after weights and per-layer state.
     layer_weight_bytes: Dict[str, float] = {}
@@ -149,6 +152,8 @@ class PPPartitionCostModel(
             )
         if not 0.0 < self.kv_floor <= 1.0:
             raise ValueError("cost model kv_floor must be in (0, 1]")
+        if not 0.0 <= self.min_gain < 1.0:
+            raise ValueError("cost model min_gain must be in [0, 1)")
 
 
 def _check_values(name: str, values, minimum: float) -> None:
@@ -500,7 +505,7 @@ def resolve(
         static_bytes=(free * mem_fraction_static,) * pp_size,
         free_bytes=(free * (1.0 - mem_fraction_static),) * pp_size,
     )
-    # burn_scale stretches the burn's speed spread around 1 (fixed factors are used as is).
+    # Both sources are median-normalized and clamped; only burn uses burn_scale.
     factors, clamped = _speed_factors(stage_speed, 1.0 if fixed_speed else burn_scale)
     search_start = time.perf_counter()
     search = _Search(
@@ -513,12 +518,24 @@ def resolve(
     part, value = best_partition(
         kinds, factors, m, memory, floor, proxy_tokens, linear_layers=linear_layers
     )
-    search_seconds = time.perf_counter() - search_start
-    starts = [sum(part[:s]) for s in range(pp_size)]
+    ref_starts = [sum(reference[:s]) for s in range(pp_size)]
     ref_value = max(
-        search.cost(s, sum(reference[:s]), reference[s]) * factors[s]
+        search.cost(s, ref_starts[s], reference[s]) * factors[s]
         for s in range(pp_size)
     )
+    predicted_gain = (ref_value - value) / ref_value if ref_value > 0 else None
+    # Check KV separately with the reference's actual largest state-layer count.
+    reference_feasible = all(
+        search.feasible(s, ref_starts[s], n, 0.0) for s, n in enumerate(reference)
+    ) and (floor <= 0 or search.min_kv_capacity(reference) >= floor)
+    if (
+        reference_feasible
+        and predicted_gain is not None
+        and predicted_gain < m.min_gain
+    ):
+        part, value = reference, ref_value
+    search_seconds = time.perf_counter() - search_start
+    starts = [sum(part[:s]) for s in range(pp_size)]
     report = {
         "search_seconds": round(search_seconds, 6),
         "rank_speed": [round(r.speed, 3) for r in rows],
@@ -529,6 +546,9 @@ def resolve(
         "source": "fixed" if fixed_speed else f"burn x{burn_scale:g}",
         "reference": list(reference),
         "reference_max_cost": round(ref_value, 3),
+        "min_gain": m.min_gain,
+        "predicted_gain": round(predicted_gain, 6) if predicted_gain is not None else None,
+        "kept_default": part == reference,
         "split": list(part),
         "split_max_cost": round(value, 3),
     }

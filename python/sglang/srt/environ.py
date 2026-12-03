@@ -843,7 +843,8 @@ class Envs:
     # SGLANG_PP_LAYER_PARTITION to it (distributed/pp_partition_auto.py); setting both
     # is an error. Speeds come from a concurrent burn of BURN_S seconds on every GPU,
     # or from SPEED: one factor per stage, larger = slower (fewer layers), for tests
-    # and fixed setups. BURN_SCALE stretches the burn's spread around 1.
+    # and fixed setups. Both sources are median-normalized and clamped to [0.8, 1.25];
+    # BURN_SCALE stretches only the burn's spread around 1 before clamping.
     SGLANG_ENABLE_PP_PARTITION_AUTO = EnvBool(False)
     SGLANG_PP_PARTITION_AUTO_SPEED = EnvTuple(())
     SGLANG_PP_PARTITION_AUTO_BURN_S = EnvFloat(10.0)

@@ -149,7 +149,8 @@ class TestMemoryBounds(CustomTestCase):
         self.assertGreater(value, free_value)
 
     def test_linear_state_is_charged_at_the_largest_stage_on_every_rank(self):
-        m = _example()
+        # Compare the search objective without the default-retention margin.
+        m = msgspec.structs.replace(_example(), min_gain=0.0)
         speed = [1.0, 0.9, 1.1, 1.0]
 
         def capacity(part):
@@ -329,6 +330,9 @@ class TestCostModel(CustomTestCase):
             "negative layer cost": b'{"layer_cost": {"full_attention": -1.0}}',
             "proxy table length": b'{"proxy_bytes_per_token": [1.0, 2.0]}',
             "kv floor": b'{"kv_floor": 1.5}',
+            "negative min gain": b'{"min_gain": -0.01}',
+            "min gain too large": b'{"min_gain": 1.0}',
+            "non-finite min gain": b'{"min_gain": 1e999}',
             "zero layer cost": b'{"layer_cost": {"full_attention": 0.0}}',
             "negative weight extra": b'{"first_stage_weight_bytes": -1.0}',
         }
@@ -371,13 +375,71 @@ class TestResolve(CustomTestCase):
         args.update(kwargs)
         return ppa.resolve(**args)
 
+    def test_small_burn_noise_keeps_the_default_61_layer_pp8_split(self):
+        rng = random.Random(0)
+        reference = ppa.default_partition(61, 8)
+        changed_without_margin = 0
+        for _ in range(20):
+            speed = [1.0 + rng.gauss(0.0, 0.0007) for _ in range(8)]
+            factors, _ = ppa._speed_factors(speed, 1.0)
+            optimum, _ = ppa.best_partition(["layer"] * 61, factors, UNIFORM)
+            changed_without_margin += optimum != reference
+            part, report = self._resolve(
+                [_row(s, f) for s, f in enumerate(speed)],
+                kinds=["layer"] * 61,
+                linear_layers=(),
+                pp_size=8,
+                m=UNIFORM,
+            )
+            self.assertEqual(part, reference)
+            self.assertTrue(report["kept_default"])
+            self.assertLess(report["predicted_gain"], 0.01)
+            self.assertEqual(report["split_max_cost"], report["reference_max_cost"])
+        self.assertGreater(changed_without_margin, 0)
+
+    def test_real_speed_difference_rebalances_unless_json_margin_is_higher(self):
+        for data, expected in ((b"{}", (5, 3)), (b'{"min_gain": 0.05}', (4, 4))):
+            with self.subTest(data=data):
+                model = ppa.PPPartitionCostModel.from_json(data, ["layer"] * 8)
+                part, report = self._resolve(
+                    [_row(0, 1.0), _row(1, 1.3)],
+                    kinds=["layer"] * 8,
+                    linear_layers=(),
+                    pp_size=2,
+                    m=model,
+                    fixed_speed=("1.0", "1.3"),
+                )
+                self.assertEqual(part, expected)
+                self.assertEqual(report["kept_default"], expected == (4, 4))
+                self.assertEqual(report["min_gain"], model.min_gain)
+                self.assertAlmostEqual(report["predicted_gain"], 1 / 26, places=6)
+
+    def test_margin_does_not_keep_a_default_split_without_headroom(self):
+        model = ppa.PPPartitionCostModel(
+            proxy_bytes_per_token=[0.0] * 4 + [30.0] + [0.0] * 4,
+        )
+        part, report = self._resolve(
+            [_row(0, 1.0), _row(1, 1.0)],
+            kinds=["layer"] * 8,
+            linear_layers=(),
+            pp_size=2,
+            m=model,
+            pre_model_load_bytes=100.0,
+            proxy_tokens=1,
+        )
+        self.assertEqual(part, (3, 5))
+        self.assertFalse(report["kept_default"])
+        self.assertEqual(report["predicted_gain"], -0.25)
+        self.assertTrue(all(value >= 0 for value in report["headroom_mib"]))
+
     def test_each_stage_runs_at_its_slowest_rank(self):
         # Two ranks per stage; stage 2's slow rank decides its speed.
-        rows = [_row(s, 1.0) for s in range(4)] + [_row(2, 1.08)]
+        rows = [_row(s, 1.0) for s in range(4)] + [_row(2, 1.16)]
         rows += [_row(s, 1.0) for s in (0, 1, 3)]
         part, report = self._resolve(rows)
-        expected, _ = ppa.best_partition(HYBRID, [1.0, 1.0, 1.08, 1.0], HYBRID_COST)
+        expected, _ = ppa.best_partition(HYBRID, [1.0, 1.0, 1.16, 1.0], HYBRID_COST)
         self.assertEqual(part, expected)
+        self.assertGreaterEqual(report["predicted_gain"], UNIFORM.min_gain)
         self.assertEqual(report["split"], list(part))
         self.assertEqual(len(report["rank_speed"]), 8)
 
