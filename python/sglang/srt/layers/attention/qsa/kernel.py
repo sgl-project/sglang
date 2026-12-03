@@ -30,11 +30,14 @@ def qsa_fast_topk(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     topk: int,
+    *,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Select compressed blocks with platform kernels or a Torch reference.
 
     Return int32 indices of shape [rows, topk], relative to each row's start.
-    Valid indices precede any -1 padding.
+    Valid indices precede -1 padding. Deterministic ties prefer smaller offsets;
+    owner-local metadata orders offsets by increasing logical block position.
     """
 
     lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
@@ -47,7 +50,7 @@ def qsa_fast_topk(
         return fast_topk(logits, lengths, topk, starts)
 
     if logits.is_cuda:
-        if is_batch_invariant_mode_enabled() and not is_hip():
+        if (deterministic or is_batch_invariant_mode_enabled()) and not is_hip():
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(
@@ -91,9 +94,13 @@ def qsa_fast_topk(
         length = int(lengths[row])
         width = min(length, topk)
         if width:
-            output[row, :width] = torch.topk(
-                logits[row, start : start + length], width
-            ).indices.to(torch.int32)
+            scores = logits[row, start : start + length]
+            if deterministic:
+                indices = torch.argsort(scores, descending=True, stable=True)[:width]
+                indices = indices.sort().values
+            else:
+                indices = torch.topk(scores, width).indices
+            output[row, :width] = indices.to(torch.int32)
     return output
 
 

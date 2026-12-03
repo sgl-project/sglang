@@ -155,6 +155,41 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         gate (see available_size)."""
         return self.page_size * sum(self.class_free_page_counts())
 
+    def check_decode_capacity(
+        self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
+    ) -> bool:
+        if requests is None:
+            return super().check_decode_capacity(
+                num_tokens=num_tokens, tree_cache=tree_cache
+            )
+        from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+        ps, n = self.page_size, self.shard_size
+        allocated, targets, _ = decode_alloc_targets(requests, page_size=ps)
+        needs = [0] * n
+        for req, start, end in zip(requests, allocated, targets):
+            first, stop = -(-start // ps), -(-end // ps)
+            owner = (req.kv_rotation_base + first) % n
+            for c, count in enumerate(self._class_counts(owner, stop - first, n)):
+                needs[c] += count
+        extra = max(0, num_tokens - sum(needs) * ps)
+        while True:
+            remaining = [
+                free - need for need, free in zip(needs, self.class_free_page_counts())
+            ]
+            shortage = sum(max(0, -count) for count in remaining) * ps
+            reserve_shortage = max(0, extra - n * ps * max(0, min(remaining)))
+            if shortage == 0 and reserve_shortage == 0:
+                return True
+            if tree_cache is None or not tree_cache.supports_prefix_sharing():
+                return False
+            result = tree_cache.evict(
+                EvictParams(num_tokens=max(ps, shortage, reserve_shortage))
+            )
+            if result.num_tokens_evicted == 0:
+                return False
+
     def least_full_class(self) -> int:
         """Rotation base for a new chain: the class with the most free pages,
         ties broken by the lowest class id. A pure function of the mirrored
@@ -375,11 +410,51 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
+        rotation_bases: Optional[List[int]] = None,
     ):
-        raise NotImplementedError(
-            "PageInterleavePoolAllocator does not support decode allocation "
-            "(logical-page KV sharding runs on prefill nodes only)"
+        ps, shard_size = self.page_size, self.shard_size
+        bs = len(seq_lens_cpu)
+        assert rotation_bases is not None and len(rotation_bases) == bs, (
+            "sharded alloc_decode needs the rotation base of every request"
         )
+        if self.debug_mode:
+            assert torch.all((last_loc + 2) % ps == seq_lens % ps), (
+                "decode length and last location disagree"
+            )
+
+        # A decode token needs a fresh page exactly at the first position of a
+        # position-page. Its owner is host-computable from the chain rotation,
+        # so the hot path does not synchronize on last_loc.
+        new_page_reqs: List[List[int]] = [[] for _ in range(shard_size)]
+        for i in range(bs):
+            seq_len = int(seq_lens_cpu[i])
+            if seq_len % ps != 1:
+                continue
+            owner = (int(rotation_bases[i]) + (seq_len - 1) // ps) % shard_size
+            new_page_reqs[owner].append(i)
+
+        needs = [len(reqs) for reqs in new_page_reqs]
+        available = self.class_free_page_counts()
+        if any(need > available[c] for c, need in enumerate(needs)):
+            return None
+        if self.need_sort and any(
+            needs[c] > len(self.class_free_pages[c]) for c in range(shard_size)
+        ):
+            self.merge_and_sort_free()
+
+        out_indices = last_loc + 1
+        for owner, reqs in enumerate(new_page_reqs):
+            count = len(reqs)
+            if count == 0:
+                continue
+            pages = self.class_free_pages[owner][:count]
+            self.class_free_pages[owner] = self.class_free_pages[owner][count:]
+            request_indices = torch.tensor(reqs, dtype=torch.int64, device=self.device)
+            out_indices[request_indices] = pages.to(dtype=out_indices.dtype) * ps
+
+        if self.debug_mode:
+            assert len(torch.unique(out_indices)) == len(out_indices)
+        return out_indices
 
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:

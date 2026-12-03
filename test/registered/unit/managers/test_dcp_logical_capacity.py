@@ -87,7 +87,7 @@ def make_worker(dcp_size):
     runner.token_to_kv_pool_allocator = None
     runner.req_to_token_pool = ReqToTokenPool.__new__(ReqToTokenPool)
     runner.req_to_token_pool.size = 96
-    runner.req_to_token_pool.req_to_token = torch.empty(0, CONTEXT, dtype=torch.int32)
+    runner.req_to_token_pool.req_to_token = torch.empty((1, CONTEXT), device="meta")
     runner.req_to_token_pool._aux_cache = None
     runner.forward_stream = None
     return NS(
@@ -120,11 +120,12 @@ class TestDcpLogicalCapacity(CustomTestCase):
         runner.max_total_num_tokens = 64
         allocator = PageInterleavePoolAllocator.__new__(PageInterleavePoolAllocator)
         allocator.shard_size = 3
+        allocator.size = 64 * 3
         runner.token_to_kv_pool_allocator = allocator
 
         info = TpModelWorker.get_worker_info(worker)
 
-        self.assertEqual(info[0], 64)
+        self.assertEqual(info[0], 64 * 3)
         self.assertEqual(info[4], 64 * 3)
         self.assertEqual(info[5], 64 * 3 - 6)
 

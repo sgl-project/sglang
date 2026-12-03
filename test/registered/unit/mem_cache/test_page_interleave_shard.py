@@ -369,6 +369,19 @@ def _alloc_extend(alloc, prefix_len, seq_len, rotation_base, last_loc=-1):
 
 
 class TestClassedAllocator(CustomTestCase):
+    def test_decode_uses_caller_batch_rotation_base(self):
+        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+        out = StaticKVStorage(None, _make_allocator()).take_decode(
+            rows=None,
+            seq_lens=torch.tensor([1]),
+            seq_lens_cpu=torch.tensor([1]),
+            last_loc=torch.tensor([-1]),
+            make_room=lambda _: None,
+            batch=SimpleNamespace(reqs=[SimpleNamespace(kv_rotation_base=3)]),
+        )
+        self.assertEqual(int(out[0] // PS % N), 3)
+
     def test_index_space_widened_classes_mirror_ranks(self):
         alloc = _make_allocator(pages_per_rank=32)
         self.assertEqual(alloc.size, 32 * PS * N)  # logical slots
