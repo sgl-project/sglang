@@ -219,7 +219,7 @@ class SchedulerBatchResultProcessor:
         if not req.return_routed_experts:
             return
         capturer = get_global_experts_capturer()
-        # Only the rank that sends outputs keeps routed experts on the host.
+        # Without forcing, only the rank that sends outputs keeps rows on the host.
         if capturer is None or not capturer.has_host_cache:
             return
         start_len = req.routed_experts_start_len

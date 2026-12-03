@@ -4804,6 +4804,8 @@ class TestIntelXpuLoRABackend(CustomTestCase):
 
     def test_accepted_on_xpu(self):
         validate_device_lora_backend(lora_backend="intel_xpu", device="xpu")
+
+
 class TestRoutedExpertsForcingArgs(CustomTestCase):
     def _check(self, **overrides):
         args = ServerArgs(model_path="dummy")

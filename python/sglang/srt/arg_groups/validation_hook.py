@@ -210,6 +210,8 @@ def validate_rust_server_unsupported_args(server_args: Any) -> None:
     offending = rust_server_unsupported_args(server_args)
     if offending:
         raise rust_server_refusal(offending)
+
+
 # MoE runners that run select_experts' top-k; the others route inside their kernels.
 _ROUTED_EXPERTS_FORCING_MOE_RUNNERS = (
     "triton",
