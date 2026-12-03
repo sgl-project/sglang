@@ -572,5 +572,6 @@ POSITIONAL_FIELD_ORDER = (
     "routed_experts_encoding",
     "enable_routed_experts_forcing",
     "routed_experts_forcing_max_tokens",
+    "enable_replay_routed_experts_on_retraction",
 )
 # fmt: on

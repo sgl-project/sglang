@@ -171,6 +171,12 @@ class ExecFeatures(msgspec.Struct):
             choices=["base64_int32", "zstd"],
         ),
     ] = "base64_int32"
+    # Comparison shim, not part of sgl-project/sglang#46209: the Miles tree used for the
+    # comparison sets this flag together with forcing; here it is accepted and ignored.
+    enable_replay_routed_experts_on_retraction: A[
+        bool,
+        "Accepted and ignored (comparison shim).",
+    ] = False
     enable_routed_experts_forcing: A[
         bool,
         "Reuse a session's first-computed routed experts when the engine recomputes "
