@@ -41,7 +41,10 @@ from sglang.srt.utils import apply_module_patch
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import norm as npu_norm_ops
+    try:
+        from sgl_kernel_npu.operators import norm as npu_norm_ops
+    except ImportError:
+        npu_norm_ops = None
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -79,9 +82,14 @@ def npu_wrapper_rmsnorm_forward(func):
         if not x.is_contiguous():
             x = x.contiguous()
         if residual is not None:
+            try:
+                from sgl_kernel_npu.operators.norm import add_rmsnorm_bias
+            except ImportError:
+                raise RuntimeError(
+                    "ModelSlim RMSNorm with residual requires sgl_kernel_npu on Ascend"
+                ) from None
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            from sgl_kernel_npu.operators.norm import add_rmsnorm_bias
 
             out, residual_out = add_rmsnorm_bias(
                 x,
@@ -92,6 +100,8 @@ def npu_wrapper_rmsnorm_forward(func):
             )
             return out.to(x.dtype), residual_out
 
+        if npu_norm_ops is None:
+            raise RuntimeError("ModelSlim RMSNorm requires sgl_kernel_npu on Ascend")
         out = npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
         out = out + self.bias
         return out.to(x.dtype)

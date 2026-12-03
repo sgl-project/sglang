@@ -13,7 +13,10 @@ import torch
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    try:
+        from sgl_kernel_npu.operators import quant as npu_quant_ops
+    except ImportError:
+        npu_quant_ops = None
 
 
 class BaseHiddenStatesQuant(ABC):
@@ -21,6 +24,7 @@ class BaseHiddenStatesQuant(ABC):
 
     def __init__(self, quant_dtype: torch.dtype) -> None:
         self.quant_dtype = quant_dtype
+
 
     @abstractmethod
     def __call__(
@@ -53,6 +57,10 @@ class HiddenStatesDynamicQuant(BaseHiddenStatesQuant):
         self, hidden_states: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Resolve lazily so construction does not require torch_npu.
+        if npu_quant_ops is None:
+            raise RuntimeError(
+                "NPU hidden-state quantization requires sgl_kernel_npu on Ascend"
+            )
         op = getattr(npu_quant_ops, self._op_name)
         return op(hidden_states, dst_type=self.quant_dtype)
 
