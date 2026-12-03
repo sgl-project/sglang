@@ -26,7 +26,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
+    from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -57,11 +57,27 @@ class SailFlashMLABackend(FlashMLABackend):
         return get_mla_metadata(*args, **kwargs)
 
     def _call_flash_mla_with_kvcache(self, **kwargs):
-        return flash_mla_with_kvcache(**kwargs)
+        q = kwargs["q"]
+        block_table = kwargs["block_table"]
+        real_bs = block_table.shape[0]
+        padded_bs = q.shape[0]
+        if real_bs >= padded_bs:
+            return flash_mla_with_kvcache(**kwargs)
+
+        # Draft decode Q may be padded to a graph bucket; the scheduler describes only real requests.
+        kwargs["q"] = q[:real_bs]
+        kwargs["cache_seqlens"] = kwargs["cache_seqlens"][:real_bs]
+        output, lse = flash_mla_with_kvcache(**kwargs)
+        padding = padded_bs - real_bs
+        output = torch.cat(
+            (output, output.new_zeros(padding, *output.shape[1:])), dim=0
+        )
+        lse = torch.cat((lse, lse.new_zeros(padding, *lse.shape[1:])), dim=0)
+        return output, lse
 
     def _apply_decode_target_verify_metadata(
         self,
-        plan: KVLocPlan,
+        plan: IterationIds,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
@@ -81,10 +97,9 @@ class SailFlashMLABackend(FlashMLABackend):
         else:
             max_seqlen_pad = self.cuda_graph_kv_indices.shape[1]
 
-        translator = self.kv_index_translator
-        if translator is not None and translator.reads_are_translated:
+        if self.runner_ids.reads_are_translated:
             assert self.page_size == PAGE_SIZE
-            translator.copy_page_table(plan, out=self.cuda_graph_kv_indices[:bs])
+            self.runner_ids.copy_page_table(plan, out=self.cuda_graph_kv_indices[:bs])
         else:
             create_flashmla_kv_indices_triton[
                 (
@@ -135,7 +150,10 @@ class SailFlashMLABackend(FlashMLABackend):
         # initialization in the first kernel call is recorded into the graph.
         if isinstance(self.forward_metadata, FlashMLADecodeMetadata):
             assert self.forward_metadata.flashmla_metadata is not None
-            self.forward_metadata.flashmla_metadata.have_initialized = False
+            scheduler = self.forward_metadata.flashmla_metadata
+            scheduler.have_initialized = False
+            scheduler.tile_scheduler_metadata = None
+            scheduler.num_splits = None
 
     def _absorb_rope(
         self,
@@ -150,7 +168,7 @@ class SailFlashMLABackend(FlashMLABackend):
         """Write split k and concat split q; returns (q, save_kv_cache)."""
         if k_rope is not None:
             if save_kv_cache and k is not None:
-                self.token_to_kv_pool.set_mla_kv_buffer(
+                self.kv_layers.layer(layer.layer_id).store_mla(
                     layer, KVWriteLoc.for_batch(forward_batch), k, k_rope
                 )
             save_kv_cache = False
@@ -160,6 +178,18 @@ class SailFlashMLABackend(FlashMLABackend):
                 q_rope.view(-1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim),
             )
         return q, save_kv_cache
+
+    def _trim_extend_query(self, q, forward_batch):
+        real_bs = self.forward_metadata.block_kv_indices.shape[0]
+        window = (
+            forward_batch.spec_info.draft_token_num
+            if forward_batch.forward_mode.is_target_verify()
+            and forward_batch.spec_algorithm.is_dflash_family()
+            else self.num_draft_tokens
+        )
+        if q.shape[0] > real_bs * window:
+            return q[: real_bs * window], real_bs
+        return q, forward_batch.batch_size
 
     def forward_decode(
         self,
@@ -219,7 +249,7 @@ class SailFlashMLAMultiStepDraftBackend(FlashMLAMultiStepDraftBackend):
             )
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
-        self.kv_index_translator = model_runner.kv_index_translator
+        self.runner_ids = model_runner.runner_ids
         max_bs = model_runner.req_to_token_pool.size * self.topk
         self.kv_indptr = torch.zeros(
             (

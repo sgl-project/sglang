@@ -199,6 +199,24 @@ class SailDSAIndexerMetadata(DSAIndexerMetadata):
 class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     """DSA backend running on the SAIL FlashMLA build."""
 
+    @property
+    def _flashmla_decode_compute_fp8(self):
+        return (
+            self.dsa_kv_cache_store_fp8
+            or envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.get()
+        )
+
+    def _check_kpool_tail_backend(self, topk_indices, dsa_impl, phase):
+        if dsa_impl in ("flashmla_sparse", "flashmla_kv"):
+            return
+        return super()._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
+
+    def _resolve_kpool_tail_backend(self, topk_indices, dsa_impl):
+        # SAIL FlashMLA handles tails natively; CUDA SM must not redirect decode to FA3.
+        if dsa_impl == "flashmla_sparse":
+            return dsa_impl
+        return super()._resolve_kpool_tail_backend(topk_indices, dsa_impl)
+
     def _build_kpool_paged_mqa_schedule_metadata(self):
         # SAIL uses weighted DeepGEMM with padded heads, bypassing the CUDA TileLang path.
         return True
@@ -285,7 +303,72 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
             src_backend, bs, precomputed, forward_mode
         )
 
+    def dcp_gather_kv_cache(self, kv_cache, forward_batch, metadata):
+        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
+            dcp_gather_request_rows,
+        )
+
+        rows = kv_cache.view(-1, self.kv_cache_dim).view(torch.uint8)
+        gathered = dcp_gather_request_rows(
+            rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
+        )
+        padding = (-gathered.shape[0]) % self.physical_page_size
+        if padding:
+            gathered = torch.cat(
+                (gathered, gathered.new_zeros(padding, gathered.shape[1]))
+            )
+        return gathered.view(kv_cache.dtype)
+
+    def _gather_sparse_prefix_kv(self, kv_cache, page_table):
+        if self.dsa_shards_index_k:
+            # DCP gather already concatenates by request/token; allocator physical slots no longer apply.
+            page_table = torch.arange(
+                page_table.numel(), dtype=page_table.dtype, device=page_table.device
+            )
+        if not self.dsa_kv_cache_store_fp8:
+            return kv_cache.view(-1, 1, self.kv_cache_dim).index_select(
+                0, page_table.long()
+            )
+        return super()._gather_sparse_prefix_kv(kv_cache, page_table)
+
+    def _forward_flashmla_sparse(
+        self,
+        q_all,
+        kv_cache,
+        v_head_dim,
+        page_table_1,
+        sm_scale,
+        topk_length=None,
+        attn_sink=None,
+        allow_small_heads=False,
+    ):
+        heads = q_all.shape[1]
+        padded_heads = (heads + 63) // 64 * 64
+        if padded_heads != heads:
+            # Ordinary DSA also has 48/96 heads; the vendor only requires padding to a multiple of 64.
+            q_all = torch.nn.functional.pad(q_all, (0, 0, 0, padded_heads - heads))
+            if attn_sink is not None:
+                attn_sink = torch.nn.functional.pad(
+                    attn_sink, (0, padded_heads - heads)
+                )
+        output = super()._forward_flashmla_sparse(
+            q_all,
+            kv_cache,
+            v_head_dim,
+            page_table_1,
+            sm_scale,
+            topk_length=topk_length,
+            attn_sink=attn_sink,
+            allow_small_heads=False,
+        )
+        return output[:, :heads]
+
     def _call_flash_mla_sparse_fwd(self, **kwargs):
+        # KPool tails can break the vendor sparse kernel's 128-column alignment requirement.
+        indices = kwargs["indices"]
+        padding = (-indices.shape[-1]) % 128
+        if padding:
+            kwargs["indices"] = torch.nn.functional.pad(indices, (0, padding), value=-1)
         return flash_mla_sparse_fwd(**kwargs)
 
     def _call_flash_mla_with_kvcache(self, **kwargs):
@@ -300,13 +383,18 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
         seq_len_q: int,
         num_heads_q: Optional[int] = None,
     ):
-        metadata = super()._compute_flashmla_metadata(
-            cache_seqlens, seq_len_q, num_heads_q
+        if num_heads_q is None:
+            num_heads_q = self.flashmla_kv_num_q_heads
+        scheduler, splits = get_mla_metadata(
+            cache_seqlens=cache_seqlens,
+            num_q_tokens_per_head_k=seq_len_q * num_heads_q,
+            num_heads_k=1,
+            num_heads_q=num_heads_q,
+            is_fp8_kvcache=self._flashmla_decode_compute_fp8,
+            topk=self.dsa_index_topk,
+            topk_length=cache_seqlens if self.dsa_index_kpool > 1 else None,
         )
-        return SailDSAFlashMLAMetadata(
-            flashmla_metadata=metadata.flashmla_metadata,
-            num_splits=metadata.num_splits,
-        )
+        return SailDSAFlashMLAMetadata(flashmla_metadata=scheduler, num_splits=splits)
 
     def _precompute_replay_metadata(
         self,
@@ -331,7 +419,106 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
             flashmla_metadata = self.forward_metadata.flashmla_metadata
             assert flashmla_metadata is not None
             assert flashmla_metadata.flashmla_metadata is not None
-            flashmla_metadata.flashmla_metadata.have_initialized = False
+            scheduler = flashmla_metadata.flashmla_metadata
+            scheduler.have_initialized = False
+            scheduler.tile_scheduler_metadata = None
+            scheduler.num_splits = None
+
+    def _forward_flashmla_kv(
+        self,
+        q_all,
+        kv_cache,
+        v_head_dim,
+        sm_scale,
+        layer,
+        metadata,
+        page_table_1,
+        forward_batch,
+        dcp_partial=False,
+    ):
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
+        from sglang.srt.layers.attention.dsa_backend import (
+            _apply_q_row_plan,
+            _flashmla_kv_padded_heads,
+            _plan_live_rows,
+            _restore_live_rows,
+        )
+
+        cache_seqlens = metadata.dsa_cache_seqlens_int32
+        assert metadata.flashmla_metadata is not None
+        heads = layer.tp_q_head_num
+        target = _flashmla_kv_padded_heads(heads)
+        prepadded = q_all.dim() == 3 and q_all.shape[1] == target
+        q = q_all.view(-1, 1, target if prepadded else heads, layer.head_dim)
+        if not prepadded and target != heads:
+            padded = q.new_zeros(q.shape[0], 1, target, q.shape[-1])
+            padded[:, :, :heads] = q
+            q = padded
+        cache = kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim)
+        assert self.physical_page_size == 64
+        if (
+            envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.get()
+            and not self.dsa_kv_cache_store_fp8
+        ):
+            cache = quantize_k_cache(
+                cache, dv=v_head_dim, scale_ue8m0=self.kv_scale_ue8m0
+            )
+        topk_length = None
+        if self.dsa_index_kpool > 1:
+            assert (
+                page_table_1.shape[-1] == self.dsa_index_topk + self.dsa_index_kpool - 1
+            )
+            topk_length = cache_seqlens[: page_table_1.shape[0]]
+            padding = (-page_table_1.shape[-1]) % 64
+            if padding:
+                page_table_1 = torch.nn.functional.pad(
+                    page_table_1, (0, padding), value=-1
+                )
+        else:
+            assert page_table_1.shape[-1] == self.dsa_index_topk
+        scheduler = metadata.flashmla_metadata.flashmla_metadata
+        splits = metadata.flashmla_metadata.num_splits
+        if dcp_partial:
+            topk_length = metadata.dcp_topk_length
+            if topk_length.shape[0] < page_table_1.shape[0]:
+                topk_length = torch.nn.functional.pad(
+                    topk_length, (0, page_table_1.shape[0] - topk_length.shape[0])
+                )
+            splits = None
+        indices = page_table_1.unsqueeze(1)
+        plan = None
+        if not dcp_partial:
+            plan = _plan_live_rows(q.shape[0], cache_seqlens.shape[0], forward_batch)
+            q, indices = _apply_q_row_plan(plan, q, indices)
+            if topk_length is not None:
+                topk_length = topk_length[: plan.live_rows]
+                if plan.meta_pad_rows:
+                    topk_length = torch.nn.functional.pad(
+                        topk_length, (0, plan.meta_pad_rows)
+                    )
+        output, lse = flash_mla_with_kvcache(
+            q=q,
+            k_cache=cache,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=scheduler,
+            num_splits=splits,
+            topk_length=topk_length,
+            softmax_scale=sm_scale,
+            indices=indices,
+            block_table=torch.empty(
+                (q.shape[0], 0), dtype=torch.int32, device=q.device
+            ),
+            is_fp8_kvcache=self._flashmla_decode_compute_fp8,
+            kv_format=self.flashmla_kv_format,
+        )
+        if target != heads:
+            output = output[:, :, :heads]
+        if not dcp_partial:
+            return _restore_live_rows(output, plan)
+        return output.reshape(-1, heads, v_head_dim), lse.reshape(-1, lse.shape[1])[
+            :, :heads
+        ]
 
 
 class SailDeepseekSparseAttnMultiStepBackend(DeepseekSparseAttnMultiStepBackend):

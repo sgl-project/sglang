@@ -611,7 +611,16 @@ class LayerMajorMLAView(MLAView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        nope, rope = quantize_k_cache_separate(
+        from sglang.srt.runtime_context import get_platform
+
+        quantize = quantize_k_cache_separate
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import (
+                quantize_dsa_k_cache_separate,
+            )
+
+            quantize = quantize_dsa_k_cache_separate
+        nope, rope = quantize(
             cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
         )
         set_mla_kv_buffer_triton(self.kv_buffer[layer_id], loc, nope, rope)

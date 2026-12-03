@@ -5621,7 +5621,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
-            cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
+            quantize = quantize_k_cache_separate
+            if get_platform().is_sail:
+                from sglang.srt.hardware_backend.sail.attention import (
+                    quantize_dsa_k_cache_separate,
+                )
+
+                quantize = quantize_dsa_k_cache_separate
+            cache_k_nope_fp8, cache_k_rope_fp8 = quantize(
                 cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
             )
 

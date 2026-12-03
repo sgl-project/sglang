@@ -899,6 +899,14 @@ def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
 
 
 def _kimi_k31_dsa_backends(view: Any) -> dict:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_flashmla_sparse_backend_overrides,
+        )
+
+        declared = dsa_flashmla_sparse_backend_overrides(view)
+        if declared is not None:
+            return declared
     if get_platform().is_hip:
         if view.enable_hisparse:
             raise ValueError(

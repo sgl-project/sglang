@@ -31,6 +31,12 @@ _IMPORT_ERROR = ImportError(
 )
 
 
+def _require_legacy_kernels(op: str, use_legacy: bool) -> None:
+    """The SAIL wheel provides only legacy kernels and rejects other kernel sets."""
+    if not use_legacy:
+        raise NotImplementedError(f"SAIL FlashMLA only supports {op}(use_legacy=True).")
+
+
 def get_mla_metadata(
     cache_seqlens: Optional[torch.Tensor] = None,
     num_q_tokens_per_head_k: Optional[int] = None,
@@ -38,6 +44,7 @@ def get_mla_metadata(
     num_heads_q: Optional[int] = None,
     is_fp8_kvcache: bool = False,
     topk: Optional[int] = None,
+    topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return MLA tile scheduler metadata for SAIL.
 
@@ -66,6 +73,7 @@ def get_mla_metadata(
         num_heads_q=num_heads_q,
         is_fp8_kvcache=is_fp8_kvcache,
         topk=topk,
+        topk_length=topk_length,
     )
 
 
@@ -89,6 +97,8 @@ def flash_mla_with_kvcache(
     topk_length: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
     kv_format: Optional[str] = None,
+    *,
+    use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run FlashMLA decode attention on SAIL.
 
@@ -100,7 +110,9 @@ def flash_mla_with_kvcache(
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
 
-    if kv_format not in (None, "V32"):
+    _require_legacy_kernels("flash_mla_with_kvcache", use_legacy)
+
+    if kv_format not in (None, "V32", "V32_NO_ROPE"):
         raise NotImplementedError(
             f"SAIL FlashMLA does not support explicit KV layout {kv_format!r}."
         )
@@ -141,6 +153,8 @@ def flash_mla_sparse_fwd(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    *,
+    use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse prefill attention on SAIL.
 
@@ -148,6 +162,8 @@ def flash_mla_sparse_fwd(
     """
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
+
+    _require_legacy_kernels("flash_mla_sparse_fwd", use_legacy)
 
     return _flashmla.flash_mla_sparse_fwd(
         q,

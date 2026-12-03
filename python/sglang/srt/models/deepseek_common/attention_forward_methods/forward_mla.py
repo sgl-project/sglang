@@ -585,6 +585,8 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
+        # SAIL overlaps only Q projection; do not absorb or write KV early on the indexer side stream.
+        absorb_under_indexer = self.dsa_decode_absorb_under_indexer and not _is_sail
         q_lora = None
         topk_indices = None
         q_nope = None
@@ -636,7 +638,7 @@ class DeepseekMLAForwardMixin:
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
-                if not self.dsa_decode_absorb_under_indexer:
+                if not absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
                 if self.should_run_indexer(prev_topk_indices):
                     topk_indices = self.run_mla_indexer(
@@ -648,7 +650,7 @@ class DeepseekMLAForwardMixin:
                     topk_indices = maybe_capture_indexer_topk(
                         self.layer_id, prev_topk_indices
                     )
-                if self.dsa_decode_absorb_under_indexer:
+                if absorb_under_indexer:
                     # Captured after the indexer: replay follows the first-captured
                     # parent's stream; alt first would run the layer's rest on a new one.
                     with torch.cuda.stream(self.alt_stream):
@@ -672,7 +674,11 @@ class DeepseekMLAForwardMixin:
                 else:
                     # Issued after the indexer so the join stays on the main lane at graph replay.
                     with torch.cuda.stream(self.alt_stream):
-                        q = self.q_b_proj_forward(q)
+                        q = (
+                            self.q_b_proj_replicated_forward(q)
+                            if q_replicate_active
+                            else self.q_b_proj_forward(q)
+                        )
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)

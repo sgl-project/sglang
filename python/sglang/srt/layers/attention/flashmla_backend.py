@@ -526,6 +526,10 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 return o, lse
             return o
 
+    def _trim_extend_query(self, q, forward_batch):
+        """Let platforms trim fixed-Q padding using real metadata; preserve the layout by default."""
+        return q, forward_batch.batch_size
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -547,7 +551,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                         layer, KVWriteLoc.for_batch(forward_batch), k, v
                     )
 
-            bs = forward_batch.batch_size
+            num_total_tokens = q.shape[0]
+            q, bs = self._trim_extend_query(q, forward_batch)
             k_cache = self.kv_layers.read(layer.layer_id).key()
 
             if forward_batch.forward_mode.is_draft_extend_v2():
@@ -556,11 +561,11 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
                 assert q_3d.shape[0] == bs * window
                 reshape_q = q_3d.view(bs, window, *q_3d.shape[1:])
-                cache_seqlens = self.forward_metadata.seq_lens_k
+                cache_seqlens = self.forward_metadata.seq_lens_k[:bs]
             else:
                 reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
                 cache_seqlens = (
-                    forward_batch.seq_lens.to(torch.int32) + self.num_draft_tokens
+                    forward_batch.seq_lens[:bs].to(torch.int32) + self.num_draft_tokens
                 )
             if self.is_fp8_kvcache:
                 if layer.k_scale is not None:
@@ -607,7 +612,12 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                     softmax_scale=layer.scaling,
                     causal=True,
                 )
-            return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+            output = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+            if output.shape[0] < num_total_tokens:
+                output = torch.nn.functional.pad(
+                    output, (0, 0, 0, num_total_tokens - output.shape[0])
+                )
+            return output
 
 
 class FlashMLAMultiStepDraftBackend:
