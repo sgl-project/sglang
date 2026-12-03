@@ -21,6 +21,7 @@ class TestTransformerLoaderFallbackAdmission(unittest.TestCase):
             "component_weights_paths": {},
             "component_quantization_ignored_layers": {},
             "transformer_weights_path": None,
+            "num_gpus": 1,
             "nunchaku_config": None,
             "quantization": None,
             "pipeline_config": PipelineConfig(),
@@ -113,6 +114,32 @@ class TestTransformerLoaderFallbackAdmission(unittest.TestCase):
         self.assertEqual(consumed, 0.0)
         native.assert_called_once()
         server_args.should_use_fsdp_for_component.assert_called_with("transformer_2")
+
+    def test_musa_multigpu_uses_native_loader(self):
+        loader = TransformerLoader()
+        server_args = self._server_args(num_gpus=2)
+        customized_load, native_load, available_memory = self._mocked_load(loader)
+
+        with (
+            mock.patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders."
+                "transformer_loader.current_platform.is_musa",
+                return_value=True,
+            ),
+            customized_load,
+            native_load as native,
+            available_memory,
+        ):
+            component, consumed = loader.load(
+                "/model/transformer_2",
+                server_args,
+                "transformer_2",
+                "diffusers",
+            )
+
+        self.assertIsNotNone(component)
+        self.assertEqual(consumed, 0.0)
+        native.assert_called_once()
 
     def test_unreadable_checkpoint_is_not_a_missing_implementation(self):
         # the native fallback answers "no customized implementation for this
