@@ -16,6 +16,8 @@ RUN apt-get update && \
     g++ \
     make \
     cmake \
+    ninja-build \
+    libssl-dev \
     libsqlite3-dev \
     google-perftools \
     libtbb-dev \
