@@ -282,16 +282,44 @@ def _normalize_kernel(
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
     EPS: tl.constexpr,
+    FP32_WEIGHT_FROM_RSTD: tl.constexpr = False,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
     x = tl.load(X + offsets, mask, 0).to(tl.float32)
-    mean = tl.load(Mean + offsets // DIM, mask, 0)
+    stat = tl.load(Mean + offsets // DIM, mask, 0)
     weight = tl.load(Weight + offsets % DIM, mask, 0).to(tl.float32)
-    normalized = mul_rn_f32(x, cuda_rsqrtf(mean + EPS))
-    # Round before gamma, as required by MOSSImage and Ming-Image.
-    normalized = normalized.to(tl.bfloat16).to(tl.float32)
+    if FP32_WEIGHT_FROM_RSTD:
+        # SANA-WM supplies ATen's reciprocal RMS and rounds only after gamma.
+        normalized = mul_rn_f32(x, stat)
+    else:
+        normalized = mul_rn_f32(x, cuda_rsqrtf(stat + EPS))
+        normalized = normalized.to(tl.bfloat16).to(tl.float32)
     tl.store(Out + offsets, mul_rn_f32(normalized, weight), mask)
+
+
+def _fake_apply_rms_weight_bf16(x, rstd, weight):
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+@register_custom_op(
+    op_name="apply_rms_weight_bf16",
+    mutates_args=[],
+    fake_impl=_fake_apply_rms_weight_bf16,
+)
+def apply_rms_weight_bf16(
+    x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Apply an existing FP32 reciprocal RMS and weight, then round to BF16."""
+    with torch.cuda.device(x.device):
+        out = torch.empty_like(x, dtype=torch.bfloat16)
+        size = x.numel()
+        block = 1024
+        _normalize_kernel[(triton.cdiv(size, block),)](
+            x, rstd, weight, out, size, x.shape[-1], block, 0.0,
+            FP32_WEIGHT_FROM_RSTD=True, enable_fp_fusion=False,
+        )
+    return out
 
 
 def can_use_rmsnorm_cast_before_weight(

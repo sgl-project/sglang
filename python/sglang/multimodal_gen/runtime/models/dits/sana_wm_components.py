@@ -24,6 +24,10 @@ _SANA_WM_CONV_POST = BitExactFusionGate(
     "SANA-WM conv post-processing", per_signature=True
 )
 
+_SANA_WM_RMS_WEIGHT = BitExactFusionGate(
+    "SANA-WM FP32 RMSNorm weight", per_signature=True
+)
+
 _SANA_WM_GDN_REVERSE = BitExactFusionGate(
     "SANA-WM reverse GDN scan", per_signature=True
 )
@@ -117,6 +121,33 @@ class _RMSNorm(nn.Module):
         x_in = x
         x32 = x.float()
         rms = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        if (
+            not _SANA_WM_RMS_WEIGHT.disabled
+            and x.is_cuda
+            and torch.version.hip is None
+            and x.dtype is torch.bfloat16
+            and x.ndim == 3
+            and x.size(-1) == 2240
+            and x.numel() > 0
+            and x32.is_contiguous()
+            and self.weight.is_contiguous()
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            sig = (x.device, x.shape, x.stride(), self.weight.dtype, self.eps)
+            verified = _SANA_WM_RMS_WEIGHT.is_verified(sig)
+            if verified or not torch.cuda.is_current_stream_capturing():
+                try:
+                    out = diffusion_ops.apply_rms_weight_bf16(x32, rms, self.weight)
+                except Exception as exc:
+                    _SANA_WM_RMS_WEIGHT.on_exception(exc, logger=logger)
+                else:
+                    if verified:
+                        return out
+                    ref = (x32 * rms * self.weight.float()).to(x.dtype)
+                    return _SANA_WM_RMS_WEIGHT.accept_or_fallback(
+                        out, ref, sig=sig, logger=logger
+                    )
         return (x32 * rms * self.weight.to(dtype=x32.dtype)).type_as(x_in)
 
 
