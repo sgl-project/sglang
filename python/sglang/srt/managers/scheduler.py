@@ -3520,6 +3520,19 @@ class Scheduler(
 
     def _reject_unsupported_tail_request(self, req: Req) -> bool:
         """Return True and abort when a tail-mode request cannot be served."""
+        if (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and get_disagg().disaggregation_decode_tail_tokens > 0
+            and getattr(req, "disagg_rebootstrap", False)
+        ):
+            error_msg = (
+                "Invalid request: disagg_rebootstrap is scheduler-owned prefill "
+                f"state and cannot be supplied on a fresh decode request. {req.rid=}"
+            )
+            logger.error(error_msg)
+            prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+            self.request_retirer.retire_unadmitted(req)
+            return True
         if not (
             self.disaggregation_mode != DisaggregationMode.NULL
             and get_disagg().disaggregation_decode_tail_tokens

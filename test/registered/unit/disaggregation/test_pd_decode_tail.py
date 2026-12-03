@@ -877,6 +877,12 @@ class TailIntakeValidationTest(CustomTestCase):
         self.assertTrue(rejected)
         self.assertEqual(retired, [req])
 
+    def test_external_rebootstrap_marker_is_rejected(self):
+        rejected, retired, req = self._validate(disagg_rebootstrap=True)
+        self.assertTrue(rejected)
+        self.assertEqual(retired, [req])
+        self.assertIn("fresh decode request", req.abort_msg)
+
 
 if __name__ == "__main__":
     unittest.main()
