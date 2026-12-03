@@ -1199,8 +1199,8 @@ class Pi05PolicyModel(nn.Module):
         ):
             return context
 
-        third_camera = observation.metadata["camera_order"][2]
-        third_camera_mask = observation.image_masks[third_camera]
+        camera_order = observation.metadata["camera_order"]
+        third_camera_mask = observation.image_masks[camera_order[2]]
         if not third_camera_mask.is_cpu or third_camera_mask.any().item():
             return context
 
@@ -1221,9 +1221,23 @@ class Pi05PolicyModel(nn.Module):
                 dim=dim,
             )
 
+        removed = end - start
+        remaining_camera_tokens = (
+            *camera_tokens[:2],
+            camera_tokens[2] - removed,
+            *camera_tokens[3:],
+        )
+        prompt_len = length - sum(camera_tokens)
+        prompt_mask = observation.token_masks[:, :prompt_len]
+        masks = [
+            observation.image_masks[camera]
+            for camera, count in zip(camera_order, remaining_camera_tokens, strict=True)
+            if count
+        ]
+        masks.append(prompt_mask)
+
         # Only false entries are removed, so action positions still start
         # after the same number of visible prefix tokens.
-        removed = end - start
         return replace(
             context,
             past_key_values=VLADensePrefixCache(
@@ -1234,11 +1248,10 @@ class Pi05PolicyModel(nn.Module):
             prefix_len=length - removed,
             layout={
                 **context.layout,
-                "camera_token_counts": (
-                    *camera_tokens[:2],
-                    camera_tokens[2] - removed,
-                    *camera_tokens[3:],
-                ),
+                "camera_token_counts": remaining_camera_tokens,
+                # A prompt bucket can extend beyond the host mask.
+                "full_attention": prompt_mask.shape[1] == prompt_len
+                and all(mask.is_cpu and mask.all().item() for mask in masks),
             },
         )
 
