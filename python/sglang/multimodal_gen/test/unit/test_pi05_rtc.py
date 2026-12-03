@@ -165,6 +165,24 @@ class FakePolicy:
         return toy_velocity(x_t, timestep[:, None, None])
 
 
+class StaticBufferPolicy(FakePolicy):
+    """Mimics VLADenoiseGraphRunner replay: inputs are copied into fixed
+    buffers and every step returns the same output tensor, overwritten in place."""
+
+    def __init__(self):
+        super().__init__()
+        self.static_x_t = torch.zeros(1, H, A)
+        self.static_output = torch.zeros(1, H, A)
+
+    def denoise_step(self, prefix_context, x_t, timestep, **kwargs):
+        self.graph_flags.append(kwargs["use_cuda_graph"])
+        if not kwargs["use_cuda_graph"]:
+            return toy_velocity(x_t, timestep[:, None, None])
+        self.static_x_t.copy_(x_t)
+        self.static_output.copy_(toy_velocity(self.static_x_t, timestep[:, None, None]))
+        return self.static_output
+
+
 PREFIX = SimpleNamespace(layout={}, prefix_pad_masks=torch.ones(1, 4, dtype=torch.bool))
 
 
@@ -209,7 +227,25 @@ def test_sample_actions_with_guidance_matches_independent_loop(delay, rows):
         out, independent_loop(noise, 10, guide), rtol=0, atol=1e-6
     )
     assert torch.isfinite(out).all()
-    assert policy.graph_flags == [False] * 10
+    assert policy.graph_flags == [True] * 10
+
+
+@pytest.mark.parametrize("use_cuda_graph", [True, False])
+def test_guidance_with_static_graph_output_matches_independent_loop(use_cuda_graph):
+    gen = torch.Generator().manual_seed(8)
+    noise = torch.randn(1, H, A, generator=gen)
+    guide = Pi05RTCGuidance(torch.randn(1, 5, A, generator=gen), 2)
+    policy = StaticBufferPolicy()
+    out = sample(policy, noise, rtc_guidance=guide, use_cuda_graph=use_cuda_graph)
+    torch.testing.assert_close(
+        out, independent_loop(noise, 10, guide), rtol=0, atol=1e-6
+    )
+    assert policy.graph_flags == [use_cuda_graph] * 10
+    # The result must not alias a buffer the next replay overwrites.
+    assert out.data_ptr() not in (
+        policy.static_x_t.data_ptr(),
+        policy.static_output.data_ptr(),
+    )
 
 
 def test_guidance_pulls_overlap_toward_previous_chunk():
