@@ -1483,60 +1483,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             logits.scatter_(dim=1, index=local_idxs, value=float("inf"))
         return logits
 
-    def _sm120_fused_paged_ok(
-        self,
-        forward_batch: ForwardBatch,
-        metadata: BaseIndexerMetadata,
-        block_tables: torch.Tensor,
-        batch_size: int,
-        num_rows: int,
-    ) -> bool:
-        # One query row per request; spec verify and draft extend keep DeepGEMM.
-        # A separate index page table would map top-k to index pages, not KV slots.
-        return (
-            self.use_sm120_fused_indexer
-            and not dsa_shards_index_k()
-            and forward_batch.forward_mode.is_decode_or_idle()
-            and isinstance(metadata, DSAIndexerMetadata)
-            and metadata.topk_transform_method == TopkTransformMethod.PAGED
-            and metadata.indexer_page_table is None
-            and num_rows == batch_size == block_tables.shape[0]
-        )
-
-    def _sm120_fused_ragged_ok(
-        self, forward_batch: ForwardBatch, metadata: BaseIndexerMetadata
-    ) -> bool:
-        # RAGGED output, context parallelism and KV-shard scratch tables keep
-        # DeepGEMM.
-        return (
-            self.use_sm120_fused_indexer
-            and not self.dsa_enable_prefill_cp
-            and not dsa_shards_index_k()
-            and forward_batch.attn_cp_metadata is None
-            and isinstance(metadata, DSAIndexerMetadata)
-            and metadata.topk_transform_method == TopkTransformMethod.PAGED
-            and metadata.attn_metadata.indexer_logical_page_table is None
-        )
-
-    def _sm120_fused_to_topk_transform_output_(
-        self,
-        positions: torch.Tensor,
-        metadata: DSAIndexerMetadata,
-        page_table: torch.Tensor,
-        table_rows: Optional[torch.Tensor],
-    ) -> None:
-        """Rewrites ``positions`` in place to what ``metadata.topk_transform``
-        returns: physical KV slots when the transform is fused, else unchanged."""
-        if not envs.SGLANG_DSA_FUSE_TOPK.get() or metadata.force_unfused_topk:
-            return
-        sm120_fused_indexer.to_kv_slots(
-            positions,
-            page_table,
-            get_token_to_kv_pool().index_page_size,
-            table_rows,
-            out=positions,
-        )
-
     def _get_topk_paged(
         self,
         forward_batch: ForwardBatch,
@@ -1647,8 +1593,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seqlens_32_2d = seqlens_32.reshape(-1).contiguous().view(-1, 1)
         else:
             seqlens_32_2d = seqlens_32.contiguous().view(-1, 1)
-        if self._sm120_fused_paged_ok(
-            forward_batch, metadata, block_tables, B, q_offset
+        if self.use_sm120_fused_indexer and sm120_fused_indexer.paged_ok(
+            forward_batch=forward_batch,
+            metadata=metadata,
+            block_tables=block_tables,
+            batch_size=B,
+            num_rows=q_offset,
         ):
             positions = sm120_fused_indexer.topk_paged(
                 q_fp8=q_fp8,
@@ -1660,7 +1610,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk=self.index_topk,
                 num_rows=q_offset,
             )
-            self._sm120_fused_to_topk_transform_output_(
+            sm120_fused_indexer.to_topk_transform_output_(
                 positions, metadata, block_tables, None
             )
             return positions
@@ -2077,7 +2027,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
 
-        if self._sm120_fused_ragged_ok(forward_batch, metadata):
+        if self.use_sm120_fused_indexer and sm120_fused_indexer.ragged_ok(
+            forward_batch=forward_batch,
+            metadata=metadata,
+            prefill_cp=self.dsa_enable_prefill_cp,
+        ):
             indexer_seq_lens = metadata.get_indexer_seq_len()
             cu_seqlens_k = torch.nn.functional.pad(
                 torch.cumsum(indexer_seq_lens, 0, dtype=torch.int32), (1, 0)
@@ -2094,7 +2048,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 out=topk_result,
             )
             # Prefill graph split ops read topk_result, not the return value.
-            self._sm120_fused_to_topk_transform_output_(
+            sm120_fused_indexer.to_topk_transform_output_(
                 topk_result[:q_offset], metadata, block_tables, token_to_batch_idx
             )
             return topk_result

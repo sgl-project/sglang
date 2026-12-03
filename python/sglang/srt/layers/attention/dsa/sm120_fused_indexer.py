@@ -9,14 +9,25 @@ the fused top-k transform hands the attention backend.
 
 import logging
 from functools import lru_cache
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+    BaseIndexerMetadata,
+    DSAIndexerMetadata,
+)
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_cuda
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +76,65 @@ def runtime_ok() -> bool:
         return _refuse("FlashInfer has no dsa_indexer")
     logger.info("SM120 fused DSA indexer enabled")
     return True
+
+
+def paged_ok(
+    *,
+    forward_batch: "ForwardBatch",
+    metadata: BaseIndexerMetadata,
+    block_tables: torch.Tensor,
+    batch_size: int,
+    num_rows: int,
+) -> bool:
+    """Per-batch gate of ``topk_paged``."""
+    # One query row per request; spec verify and draft extend keep DeepGEMM.
+    # A separate index page table would map top-k to index pages, not KV slots.
+    return (
+        not dsa_shards_index_k()
+        and forward_batch.forward_mode.is_decode_or_idle()
+        and isinstance(metadata, DSAIndexerMetadata)
+        and metadata.topk_transform_method == TopkTransformMethod.PAGED
+        and metadata.indexer_page_table is None
+        and num_rows == batch_size == block_tables.shape[0]
+    )
+
+
+def ragged_ok(
+    *,
+    forward_batch: "ForwardBatch",
+    metadata: BaseIndexerMetadata,
+    prefill_cp: bool,
+) -> bool:
+    """Per-batch gate of ``topk_ragged``."""
+    # RAGGED output, context parallelism and KV-shard scratch tables keep
+    # DeepGEMM.
+    return (
+        not prefill_cp
+        and not dsa_shards_index_k()
+        and forward_batch.attn_cp_metadata is None
+        and isinstance(metadata, DSAIndexerMetadata)
+        and metadata.topk_transform_method == TopkTransformMethod.PAGED
+        and metadata.attn_metadata.indexer_logical_page_table is None
+    )
+
+
+def to_topk_transform_output_(
+    positions: torch.Tensor,
+    metadata: DSAIndexerMetadata,
+    page_table: torch.Tensor,
+    table_rows: Optional[torch.Tensor],
+) -> None:
+    """Rewrites ``positions`` in place to what ``metadata.topk_transform``
+    returns: physical KV slots when the transform is fused, else unchanged."""
+    if not envs.SGLANG_DSA_FUSE_TOPK.get() or metadata.force_unfused_topk:
+        return
+    to_kv_slots(
+        positions,
+        page_table,
+        get_token_to_kv_pool().index_page_size,
+        table_rows,
+        out=positions,
+    )
 
 
 def topk_paged(
