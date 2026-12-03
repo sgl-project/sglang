@@ -111,23 +111,6 @@ def _spec_input_cuda_graph_compatible(
     return spec_info is None or spec_info.cuda_graph_compatible
 
 
-def record_local_cuda_graph_votes(batch: ScheduleBatch) -> None:
-    """Record this rank's decode and draft graph votes on a batch that skipped
-    the MLP sync.
-
-    Without attention DP every rank schedules the same batch, so the local
-    votes are what the sync's min-reduce would give. Runners whose own MoE
-    choices need a gathered buffer although the target's do not (a draft
-    whose all-to-all backend differs from the target's) require these votes
-    to replay; every other runner gates on its own MLP-sync requirement and
-    ignores them.
-    """
-    batch.can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
-        local_batch=batch, disable_cuda_graph=cuda_graph_fully_disabled()
-    )
-    batch.can_run_dp_draft_cuda_graph = _spec_input_cuda_graph_compatible(batch)
-
-
 def _resolve_elastic_world_num_dp_ranks(
     num_dp_ranks: int,
     *,
@@ -948,8 +931,6 @@ class SchedulerDPAttnAdapter:
         """
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
             batch = self.prepare_mlp_sync_batch(batch)
-        elif batch is not None and not get_parallel().attn_dp_enabled:
-            record_local_cuda_graph_votes(batch)
         return batch
 
     def maybe_convert_decode_to_extend(
