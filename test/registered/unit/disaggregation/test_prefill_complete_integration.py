@@ -442,7 +442,7 @@ class TestAllocationIntegration(CustomTestCase):
             stream=False,
         )
         req = receiver.create_req(recv_req)
-        self.assertEqual(req.origin_input_ids, [])
+        self.assertEqual(list(req.origin_input_ids), [])
         req.log_time_stats()
         self.assertTrue(req.has_log_time_stats)
         build_detokenize_header(req)

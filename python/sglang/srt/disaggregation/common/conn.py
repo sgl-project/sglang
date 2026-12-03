@@ -338,14 +338,14 @@ class SendRecord:
 
 
 class CommonKVManager(BaseKVManager):
-    _bootstrap_notify_init_lock = threading.Lock()
-    BOOTSTRAP_NOTIFY_MAX_WORKERS = 8
-    BOOTSTRAP_NOTIFY_MAX_PEERS = 1024
-    BOOTSTRAP_NOTIFY_BACKLOG = 128
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
+    _bootstrap_notify_init_lock = threading.Lock()
+    BOOTSTRAP_NOTIFY_MAX_WORKERS = 8
+    BOOTSTRAP_NOTIFY_MAX_PEERS = 1024
+    BOOTSTRAP_NOTIFY_BACKLOG = 128
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
