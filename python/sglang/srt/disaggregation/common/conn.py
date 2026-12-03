@@ -794,7 +794,9 @@ class CommonKVManager(BaseKVManager):
         return decode_prefix_len
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
-        return self.request_status[bootstrap_room]
+        # A room already concluded and cleaned up (or shared by a racing n>1
+        # fan-out) polls as Failed instead of raising KeyError.
+        return self.request_status.get(bootstrap_room, KVPoll.Failed)
 
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:
         statuses = self.request_status.collect(bootstrap_room)
