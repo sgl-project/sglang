@@ -94,6 +94,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     NgramEmbeddingInfo,
     PPProxyTensors,
     compute_local_num_token_non_padded,
+    compute_local_num_token_non_padded_cpu,
     enable_num_token_non_padded,
     prefill_graph_tolerates_sum_len,
 )
@@ -695,6 +696,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if self._is_full_backend
             else None
         )
+        self._full_cg_row_indices_gpu = (
+            torch.arange(self.max_num_tokens, dtype=torch.int32, device=self.device)
+            if self._is_full_backend
+            else None
+        )
         # This flag controls whether the model dispatches through the distinct
         # chunked-prefix topology; backend capability is validated separately.
         self._capture_chunked_prefix = (
@@ -1009,6 +1015,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 raw_num_tokens=raw_num_tokens,
                 zero_padded_tail=self._zero_padded_tail(),
                 raw_num_tokens_gpu=self._full_cg_raw_num_tokens_gpu,
+                row_indices_gpu=self._full_cg_row_indices_gpu,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -1160,6 +1167,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 full_graph=self._is_full_backend,
                 zero_padded_tail=self._zero_padded_tail(),
                 raw_num_tokens_gpu=self._full_cg_raw_num_tokens_gpu,
+                row_indices_gpu=self._full_cg_row_indices_gpu,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -2220,10 +2228,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 )
         self.raw_num_tokens = num_tokens
         if self._full_cg_raw_num_tokens_gpu is not None:
-            actual_num_tokens = (
-                forward_batch.global_num_token_non_padded_cpu
+            global_non_padded = (
+                int(forward_batch.global_num_token_non_padded_cpu)
                 if forward_batch.global_num_token_non_padded_cpu is not None
                 else num_tokens
+            )
+            sharded = not (
+                is_dsa_enable_prefill_cp() or is_mla_cp_enabled()
+            ) and self.model_runner.attn_tp_sequence_sharded(static_num_tokens)
+            actual_num_tokens = compute_local_num_token_non_padded_cpu(
+                global_num_token_non_padded=global_non_padded,
+                num_tokens_per_dp=static_num_tokens,
+                sharded=sharded,
             )
             self._full_cg_raw_num_tokens_gpu.fill_(actual_num_tokens)
 

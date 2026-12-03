@@ -23,6 +23,7 @@ import torch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     get_prefill_raw_num_tokens_gpu,
+    get_prefill_row_indices_gpu,
     is_in_full_prefill_graph,
     should_zero_prefill_padding,
 )
@@ -40,13 +41,23 @@ def _zero_padded_tokens(output, actual_tokens):
         return
     if is_in_full_prefill_graph():
         actual_tokens_gpu = get_prefill_raw_num_tokens_gpu()
-        if actual_tokens_gpu is not None and output.shape[0] > 0:
-            row_indices = torch.arange(
-                output.shape[0],
-                dtype=actual_tokens_gpu.dtype,
-                device=output.device,
-            )
-            mask_shape = (output.shape[0],) + (1,) * (output.ndim - 1)
+        rows = output.shape[0]
+        if actual_tokens_gpu is not None and rows > 0:
+            cached_indices = get_prefill_row_indices_gpu()
+            if (
+                cached_indices is not None
+                and cached_indices.shape[0] >= rows
+                and cached_indices.device == output.device
+                and cached_indices.dtype == actual_tokens_gpu.dtype
+            ):
+                row_indices = cached_indices[:rows]
+            else:
+                row_indices = torch.arange(
+                    rows,
+                    dtype=actual_tokens_gpu.dtype,
+                    device=output.device,
+                )
+            mask_shape = (rows,) + (1,) * (output.ndim - 1)
             output.masked_fill_((row_indices >= actual_tokens_gpu).view(mask_shape), 0)
 
 

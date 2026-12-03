@@ -56,12 +56,16 @@ def register_fake_ops() -> None:
 
     all_op_names = set(torch._C._dispatch_get_all_op_names())
 
-    def register_fake(op_name: str, fake_impl) -> None:
+    def register_fake(
+        op_name: str, fake_impl, *, require_void_return: bool = False
+    ) -> None:
         qual_name = f"sgl_kernel::{op_name}"
-        if qual_name not in all_op_names and not hasattr(
-            getattr(torch.ops, "sgl_kernel", None), op_name
-        ):
+        op = getattr(getattr(torch.ops, "sgl_kernel", None), op_name, None)
+        if qual_name not in all_op_names and op is None:
             return
+        if require_void_return:
+            if op is None or len(op.default._schema.returns) != 0:
+                return
         if torch._C._dispatch_has_kernel_for_dispatch_key(qual_name, "Meta"):
             return
         try:
@@ -118,16 +122,20 @@ def register_fake_ops() -> None:
                 out_tensor = q.new_empty((*q.shape[:-1], v_dim))
             else:
                 out_tensor = out
-            lse = (
-                q.new_empty((q.shape[-2], q.shape[0]), dtype=torch.float32)
-                if return_softmax_lse
-                else None
-            )
+            if return_softmax_lse:
+                lse_shape = (
+                    (q.shape[0], q.shape[2], q.shape[1])
+                    if q.ndim == 4
+                    else (q.shape[-2], q.shape[0])
+                )
+                lse = q.new_empty(lse_shape, dtype=torch.float32)
+            else:
+                lse = None
             return out_tensor, lse
 
         register_fake("fwd", fake_fwd)
     else:
-        register_fake("fwd", fake_inplace)
+        register_fake("fwd", fake_inplace, require_void_return=True)
 
     # XPU kernels whose C++ schema returns `-> ()` (mutating caller buffers)
     for op_name in (
@@ -210,11 +218,13 @@ def register_fake_ops() -> None:
         "chunked_sgmv_lora_shrink_fwd",
         "chunked_sgmv_lora_expand_fwd",
     ):
-        register_fake(op_name, fake_inplace)
+        register_fake(op_name, fake_inplace, require_void_return=True)
 
     register_fake(
         "weak_ref_tensor",
-        lambda tensor: tensor.empty_strided(tensor.shape, tensor.stride()),
+        lambda tensor: torch.empty_strided(
+            tensor.shape, tensor.stride(), dtype=tensor.dtype, device=tensor.device
+        ),
     )
 
 

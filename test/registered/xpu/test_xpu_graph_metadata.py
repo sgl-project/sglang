@@ -1299,10 +1299,17 @@ class TestXPUGraphMetadata(CustomTestCase):
         from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
             BreakableCudaGraphBackend,
         )
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            set_global_graph_memory_pool,
+        )
 
         reset_sgl_kernel_graph_scratchpads()
+        saved_pool = get_global_graph_memory_pool()
+        set_global_graph_memory_pool(None)
+        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
         shared_logits_buf = torch.zeros((8, 16), dtype=torch.float32)
-        dm = SimpleNamespace(graph_pool_handle=lambda: ("xpu_pool", 1))
+        dm = SimpleNamespace(graph_pool_handle=lambda: (0, 1))
         runner = SimpleNamespace(
             model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
             device_module=dm,
@@ -1336,26 +1343,30 @@ class TestXPUGraphMetadata(CustomTestCase):
             if torch.xpu.is_available():
                 self.assertTrue(xpu_gr._fake_ops_registered)
 
-            # 3. LogitsProcessorOutput buffer reuse/slicing for decode breakable graphs
+            # 3. LogitsProcessorOutput buffer reuse/slicing (including mixed bs vs token rows)
+            runner.captured_req_width = 3
             out_bs4 = LogitsProcessorOutput(
                 next_token_logits=shared_logits_buf[:4],
-                hidden_states=torch.ones((4, 8), dtype=torch.float32),
+                hidden_states=torch.ones((12, 8), dtype=torch.float32),
             )
-            self.assertEqual(bcg_backend._output_rows(out_bs4, 2), 4)
+            self.assertEqual(bcg_backend._output_rows(out_bs4, 4), 12)
             buf = bcg_backend._alloc_full_buffer(out_bs4, 4)
             self.assertIsInstance(buf, LogitsProcessorOutput)
             self.assertEqual(
                 buf.next_token_logits.data_ptr(), shared_logits_buf.data_ptr()
             )
+            self.assertEqual(buf.next_token_logits.shape, (4, 16))
+            self.assertEqual(buf.hidden_states.shape, (12, 8))
             out_bs2 = LogitsProcessorOutput(
                 next_token_logits=shared_logits_buf[:2],
-                hidden_states=torch.full((2, 8), 5.0, dtype=torch.float32),
+                hidden_states=torch.full((6, 8), 5.0, dtype=torch.float32),
             )
             bcg_backend._copy_output_to_buffer(out_bs2, buf, 2)
             sliced = bcg_backend._slice_output(buf, 2)
             self.assertEqual(sliced.next_token_logits.shape, (2, 16))
-            self.assertEqual(sliced.hidden_states.shape, (2, 8))
+            self.assertEqual(sliced.hidden_states.shape, (6, 8))
             self.assertTrue(torch.all(sliced.hidden_states == 5.0).item())
+            runner.captured_req_width = 1
 
             # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
             full_backend.cleanup()
@@ -1421,16 +1432,26 @@ class TestXPUGraphMetadata(CustomTestCase):
         sink_shapes = _decode_layer_shapes(SimpleNamespace(model=SinkAttentionBlock()))
         self.assertEqual(sink_shapes, ((64, -1, True),))
 
-        # 2. Live sgl_kernel query path (when present) and older-wheel fallback
-        if xpu_backend_mod._kernel_get_decode_context_tier_limits is not None:
-            self.assertEqual(
-                _decode_context_tier_limits(32768, 128, ((128, -1),)),
-                (("short", 4096),),
-            )
-            self.assertEqual(
-                _decode_context_tier_limits(32768, 64, sink_shapes),
-                (("short", 2048),),
-            )
+        # Direct attribute or nested wrapper around RadixAttention is also detected
+        nested_attn = RadixAttention(
+            num_heads=8, head_dim=64, scaling=1.0, num_kv_heads=2, layer_id=0
+        )
+        nested_attn.sinks = torch.nn.Parameter(torch.zeros(8))
+        self.assertEqual(
+            _decode_layer_shapes(
+                SimpleNamespace(model=torch.nn.Sequential(nested_attn))
+            ),
+            ((64, -1, True),),
+        )
+
+        # 2. Live sgl_kernel query path (architecture-agnostic: matches Xe20 & Xe35)
+        kernel_fn = xpu_backend_mod._kernel_get_decode_context_tier_limits
+        if kernel_fn is not None:
+            for shapes in (((128, -1),), sink_shapes):
+                self.assertEqual(
+                    _decode_context_tier_limits(32768, 64, shapes),
+                    kernel_fn(32768, 64, shapes),
+                )
 
         with patch.object(
             xpu_backend_mod, "_kernel_get_decode_context_tier_limits", None
@@ -1529,6 +1550,54 @@ class TestXPUGraphMetadata(CustomTestCase):
             )
             self.assertEqual(out.shape, (2, 8, 128))
             self.assertEqual(lse.shape, (8, 2))
+
+            # 4D non-varlen Q: LSE shape should be (batch, num_heads, seqlen_q)
+            q_4d = torch.empty((2, 5, 8, 128), dtype=torch.bfloat16, device=device)
+            out_4d, lse_4d = torch.ops.sgl_kernel.fwd.default(
+                q_4d,
+                k_cache,
+                v_cache,
+                None,
+                cu_q,
+                sk,
+                5,
+                64,
+                pt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.1,
+                None,
+                True,
+                -1,
+                -1,
+                0.0,
+                False,
+                None,
+                0,
+                None,
+                0,
+                None,
+                True,
+                None,
+                False,
+                None,
+                None,
+            )
+            self.assertEqual(out_4d.shape, (2, 5, 8, 128))
+            self.assertEqual(lse_4d.shape, (2, 8, 5))
+
+            if hasattr(torch.ops.sgl_kernel, "weak_ref_tensor"):
+                wr_in = torch.empty((3, 4), dtype=torch.bfloat16, device=device)
+                wr_out = torch.ops.sgl_kernel.weak_ref_tensor.default(wr_in)
+                self.assertEqual(wr_out.shape, wr_in.shape)
+                self.assertEqual(wr_out.stride(), wr_in.stride())
+                self.assertEqual(wr_out.dtype, wr_in.dtype)
 
             if hasattr(torch.ops.sgl_kernel, "flash_mla_decode"):
                 mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)

@@ -41,12 +41,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_LOGITS_TENSOR_FIELDS = (
-    "next_token_logits",
-    "hidden_states",
-    "last_hidden_states",
-    "full_logits",
-)
+_LOGITS_REQ_TENSOR_FIELDS = ("next_token_logits",)
+_LOGITS_TOKEN_TENSOR_FIELDS = ("hidden_states", "last_hidden_states", "full_logits")
+_LOGITS_TENSOR_FIELDS = _LOGITS_REQ_TENSOR_FIELDS + _LOGITS_TOKEN_TENSOR_FIELDS
 
 
 class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
@@ -117,12 +114,18 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
 
     def _output_rows(self, output: Any, cap: int) -> int:
         if isinstance(output, LogitsProcessorOutput):
-            for field in _LOGITS_TENSOR_FIELDS:
+            for field in _LOGITS_TOKEN_TENSOR_FIELDS + _LOGITS_REQ_TENSOR_FIELDS:
                 tensor = getattr(output, field)
                 if torch.is_tensor(tensor):
                     return tensor.shape[0]
             return cap
         return super()._output_rows(output, cap)
+
+    def _logits_field_rows(self, field: str, size: int) -> int:
+        if field in _LOGITS_REQ_TENSOR_FIELDS:
+            return size
+        req_width = getattr(self._cuda_graph_runner, "captured_req_width", 1) or 1
+        return size * req_width if req_width > 1 else size
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
         if isinstance(output, LogitsProcessorOutput):
@@ -134,7 +137,7 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
                 if not torch.is_tensor(tensor):
                     fields[field] = None
                     continue
-                rows = max(size, tensor.shape[0])
+                rows = max(self._logits_field_rows(field, size), tensor.shape[0])
                 if (
                     field == "next_token_logits"
                     and torch.is_tensor(shared_logits)
@@ -151,14 +154,14 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
 
     def _slice_output(self, output: Any, num_tokens: int) -> Any:
         if isinstance(output, LogitsProcessorOutput):
-            fields = {
-                field: (
-                    tensor[:num_tokens]
-                    if torch.is_tensor(tensor := getattr(output, field))
-                    else None
-                )
-                for field in _LOGITS_TENSOR_FIELDS
-            }
+            fields: dict[str, Any] = {}
+            for field in _LOGITS_TENSOR_FIELDS:
+                tensor = getattr(output, field)
+                if not torch.is_tensor(tensor):
+                    fields[field] = None
+                    continue
+                rows = min(self._logits_field_rows(field, num_tokens), tensor.shape[0])
+                fields[field] = tensor[:rows]
             return dataclasses.replace(output, **fields)
         return super()._slice_output(output, num_tokens)
 
@@ -177,8 +180,13 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
                     raise ValueError(
                         f"BCG LogitsProcessorOutput.{field} changed between capture sizes"
                     )
-                dst_slice = dst[:num_tokens]
-                src_slice = src[:num_tokens]
+                rows = min(
+                    self._logits_field_rows(field, num_tokens),
+                    src.shape[0],
+                    dst.shape[0],
+                )
+                dst_slice = dst[:rows]
+                src_slice = src[:rows]
                 if dst_slice.data_ptr() != src_slice.data_ptr():
                     dst_slice.copy_(src_slice)
             return

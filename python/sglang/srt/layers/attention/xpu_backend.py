@@ -172,13 +172,13 @@ def _decode_layer_shapes(
     model = getattr(model_runner, "model", None)
     if isinstance(model, torch.nn.Module):
         sink_layer_ids = {
-            id(child)
+            id(descendant)
             for parent in model.modules()
             if any(
                 getattr(parent, attr, None) is not None for attr in _DECODE_SINK_ATTRS
             )
-            for child in parent.children()
-            if isinstance(child, RadixAttention)
+            for descendant in parent.modules()
+            if isinstance(descendant, RadixAttention)
         }
         shapes: set[tuple[int, int] | tuple[int, int, bool]] = set()
         for m in model.modules():
@@ -807,6 +807,7 @@ class XPUAttentionBackend(AttentionBackend):
             )
             if (
                 not hasattr(self, "workspace_decode")
+                or self.workspace_decode is None
                 or self.workspace_decode.numel() < workspace_decode_size
             ):
                 self.workspace_decode = torch.empty(
@@ -818,6 +819,7 @@ class XPUAttentionBackend(AttentionBackend):
             )
             if (
                 not hasattr(self, "workspace_prefill")
+                or self.workspace_prefill is None
                 or self.workspace_prefill.numel() < workspace_prefill_size
             ):
                 self.workspace_prefill = torch.empty(
@@ -1860,6 +1862,7 @@ class XPUAttentionBackend(AttentionBackend):
             )
             if (
                 not hasattr(self, "workspace_decode")
+                or self.workspace_decode is None
                 or self.workspace_decode.numel() < workspace_decode_size
             ):
                 self.workspace_decode = torch.empty(
@@ -2055,7 +2058,7 @@ class XPUAttentionBackend(AttentionBackend):
                     device=metadata.cu_seqlens_q.device,
                 )
             metadata.max_seq_len_q = (
-                int(max(extend_seq_lens_cpu[:bs]))
+                int(max(extend_seq_lens_cpu[:bs], default=q_len_per_req))
                 if extend_seq_lens_cpu
                 else q_len_per_req
             )

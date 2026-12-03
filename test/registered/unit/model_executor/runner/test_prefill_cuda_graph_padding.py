@@ -276,6 +276,7 @@ class TestFullPrefillGraphTailZeroingAndMultimodalGate(CustomTestCase):
         )
 
         raw_gpu = torch.tensor([5], dtype=torch.int32)
+        row_indices = torch.arange(16, dtype=torch.int32)
         out_2d = torch.arange(32, dtype=torch.float32).view(8, 4)
         out_2d[5:] = float("nan")
         out_3d = torch.ones((8, 2, 4), dtype=torch.float32)
@@ -286,6 +287,7 @@ class TestFullPrefillGraphTailZeroingAndMultimodalGate(CustomTestCase):
             raw_num_tokens=None,
             zero_padded_tail=True,
             raw_num_tokens_gpu=raw_gpu,
+            row_indices_gpu=row_indices,
         ):
             _zero_padded_tokens(out_2d, None)
             _zero_padded_tokens(out_3d, None)

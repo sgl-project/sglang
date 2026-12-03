@@ -113,10 +113,17 @@ class TestResolveBackendXPU(CustomTestCase):
         from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
             FullXPUGraphBackend,
         )
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            set_global_graph_memory_pool,
+        )
         from sglang.srt.runtime_context import get_parallel
 
+        saved_pool = get_global_graph_memory_pool()
+        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
+
         runner = SimpleNamespace(
-            device_module=SimpleNamespace(graph_pool_handle=lambda: ("xpu_pool", 1)),
+            device_module=SimpleNamespace(graph_pool_handle=lambda: (0, 1)),
             model_runner=SimpleNamespace(
                 device="xpu",
                 token_to_kv_pool=None,
