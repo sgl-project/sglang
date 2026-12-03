@@ -803,7 +803,7 @@ print(response.choices[0].message.content)
 Speculative decoding runs the V2 speculative workers (e.g. `StandaloneWorkerV2`, `EAGLEWorkerV2`) with the overlap scheduler enabled by default. Pass `--disable-overlap-schedule` to fall back to the synchronous (non-overlap) path.
 
 Notes:
-- `--speculative-eagle-topk` above 1 works with the overlap scheduler. The server rejects it only in these cases: MTP, the `trtllm_mha` attention backend, DSA drafts that attend to their own chain, and `page_size > 1` on an attention backend other than `flashinfer`, `fa3`, or `triton`.
+- `--speculative-eagle-topk` above 1 works with the overlap scheduler. The server still rejects it in some configurations, for example MTP, the `trtllm_mha` attention backend, DSA drafts that attend to their own chain, and `page_size > 1` on an attention backend other than `flashinfer`, `fa3`, or `triton` (`flashinfer` only for NGRAM).
 
 ```bash Command
 python3 -m sglang.launch_server \

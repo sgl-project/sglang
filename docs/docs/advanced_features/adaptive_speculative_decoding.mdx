@@ -160,7 +160,7 @@ The config file is optional. When provided, each integer BS-slot key must specif
     <tr>
       <td><code>candidate_steps</code></td>
       <td><em>required</em></td>
-      <td>Candidate <code>speculative_num_steps</code> tiers for this BS range. Must be a non-empty list of positive ints; a slot that omits it raises a config error</td>
+      <td>Candidate <code>speculative_num_steps</code> tiers for this BS range. Must be a non-empty list of non-negative ints; a slot that omits it raises a config error</td>
     </tr>
     <tr>
       <td><code>down_hysteresis</code></td>

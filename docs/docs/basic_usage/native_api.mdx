@@ -218,7 +218,7 @@ print_highlight(f"Text embedding (first 10): {response_json['embedding'][:10]}")
 terminate_process(embedding_process)
 ```
 
-## v1/rerank (cross encoder rerank model)
+## v1/rerank (rerank model)
 Rerank a list of documents given a query. This API serves cross-encoder models like [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) (with `attention-backend` `triton` and `torch_native`) and decoder-only rerankers such as Qwen3-Reranker and Qwen3-VL-Reranker. See [Rerank Models](../supported-models/rerank_models) for the launch command of each kind.
 
 ```python Example
