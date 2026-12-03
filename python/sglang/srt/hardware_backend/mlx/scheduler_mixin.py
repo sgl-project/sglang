@@ -156,7 +156,7 @@ class SchedulerMlxOverlapMixin:
             self._prepare_mlx_launch(batch)
             # As Scheduler.run_batch does before each launch.
             if self.is_generation:
-                self._set_sampling_step_state(batch)
+                self._set_sampling_launch_state(batch)
             # Materialize batch.input_ids from CPU staging (prefill) or the
             # FutureMap relay (decode) before the forward. With deferred input
             # materialization, get_next_batch_to_run leaves input_ids unset; the
@@ -230,6 +230,9 @@ class SchedulerMlxOverlapMixin:
                 and pending_curr.launch.decode is not None
                 and pending_curr.chain_safe
                 and not self.waiting_queue
+                # A request taken out since the launch must not run on its
+                # released row.
+                and all(req in self.running_reqs for req in pending_curr.reqs)
             )
             if can_chain:
                 # Build + launch the chained step BEFORE we block on

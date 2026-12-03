@@ -14,23 +14,24 @@ from typing import List, Optional
 
 import torch
 
-from sglang.multimodal_gen.runtime.platforms import current_platform
-
-_is_npu = current_platform.is_npu()
-
-if _is_npu:
-    import torch_npu
-
 from sglang.multimodal_gen.runtime.models.parameter import (
     BasevLLMParameter,
     GroupQuantScaleParameter,
     ModelWeightParameter,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimLinearScheme
 
+_is_npu = current_platform.is_npu()
+
+if _is_npu:
+    import torch_npu
+    from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
+
 MXFP4_BLOCK_SIZE = 32
-# L1 (dual) scale groups this many L0 blocks together.
-# L1 block covers 16 * 32 = 512 elements.
+# One coarse L0 scale covers 16 fine L1 scales of 32 elements each.
 MXFP4_DUAL_LEVEL_RATIO = 16
 MXFP4_PACK_FACTOR = 2
 
@@ -49,11 +50,8 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
         self.is_dual_scale = quant_type == "W4A4_MXFP4_DUALSCALE"
         self.dual_scale_key = prefix + ".weight_dual_scale"
         self.mul_scale_key = prefix + ".mul_scale"
-        self.legacy_mul_scale_key = prefix + ".div.mul_scale"
-        self.has_mul_scale = (
-            self.legacy_mul_scale_key in quant_config
-            and self.mul_scale_key in quant_config
-        )
+        # wan_repack renames both the tensor and its description to .mul_scale.
+        self.has_mul_scale = self.mul_scale_key in quant_config
         self.single_level_kernel = None
         if not self.is_dual_scale:
             from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
@@ -61,12 +59,10 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
             )
 
             self.single_level_kernel = NPUSingleLevelMXFP4OfflineLinearMethod()
-        else:
-            if self.is_dual_scale_key not in self.quant_config:
-                raise ValueError(
-                    f"Dual-level MXFP4 quantization requires missing '{self.dual_scale_key}' in quant_config."
-                    "Check that the model was exported with dual-level quantization."
-                )
+        elif self.dual_scale_key not in self.quant_config:
+            raise ValueError(
+                f"Dual-level MXFP4 checkpoint is missing '{self.dual_scale_key}'."
+            )
 
     def create_weights(
         self,
@@ -81,16 +77,16 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
         weight_loader = extra_weight_attrs.get("weight_loader")
         output_size_per_partition = sum(output_partition_sizes)
 
-        # msmodelslim exports weight as float8_e4m3fn, shape [out, in].
-        # Each byte is a float8 container for FP4 data; the actual FP4 packing
-        # (npu_dtype_cast → float4_e2m1fn_x2) happens in process_weights_after_loading.
+        # Dual-scale exports store one FP4 value per FP8 element until post-load
+        # packing. Single-scale exports already store two FP4 values per byte.
+        weight_width = input_size_per_partition
+        weight_dtype = torch.float8_e4m3fn
+        if not self.is_dual_scale:
+            weight_width //= MXFP4_PACK_FACTOR
+            weight_dtype = torch.uint8
         weight = ModelWeightParameter(
             data=torch.empty(
-                (
-                    output_size_per_partition,
-                    input_size_per_partition // MXFP4_PACK_FACTOR,
-                ),
-                dtype=torch.uint8,
+                (output_size_per_partition, weight_width), dtype=weight_dtype
             ),
             input_dim=1,
             output_dim=0,
@@ -159,9 +155,9 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
         weight = layer.weight.data
         if not weight.is_npu:
             weight = weight.to(f"npu:{torch.npu.current_device()}")
-        weight = torch_npu.npu_dtype_cast(weight, torch_npu.float4_e2m1fn_x2)
+        weight = npu_data_move_ops.dtype_cast(weight, torch_npu.float4_e2m1fn_x2)
         # npu_dual_level_quant_matmul requires x2 in FRACTAL_NZ format (format 29).
-        weight = torch_npu.npu_format_cast(
+        weight = npu_data_move_ops.format_cast(
             weight.view(torch.int8), 29, customize_dtype=torch.int8
         )
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)
@@ -221,17 +217,16 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
         # Apply smooth quant scale before activation quantization.
         # The offline-quantized weights were calibrated under x * mul_scale,
         # so we MUST apply it here for scale alignment.
-        mul_scale = layer.mul_scale
         if getattr(layer, "use_mul_scale", False):
-            x_2d = x_2d * mul_scale.to(x_2d.dtype)
+            x_2d = x_2d * layer.mul_scale.to(x_2d.dtype)
 
         # Dual-level MXFP4 activation quantization
-        x1, l0_scale, l1_scale = torch_npu.npu_dynamic_dual_level_mx_quant(
+        x1, l0_scale, l1_scale = npu_quant_ops.dynamic_dual_level_mx_quant(
             x_2d, smooth_scale=None
         )
 
         # Dual-level MXFP4 matmul
-        output = torch_npu.npu_dual_level_quant_matmul(
+        output = npu_matmul_ops.dual_level_quant_matmul(
             x1,
             layer.weight,
             l0_scale,
