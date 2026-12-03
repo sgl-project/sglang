@@ -249,6 +249,7 @@ class TestPluginDraftBuildPolicy(CustomTestCase):
         self.assertEqual(self._resolved_layout(), at_build)
         self.assertFalse(at_build.fusion_disabled)
 
+
 class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
     def test_probe_leaves_the_requested_loader_selectable(self):
         """Probing the quant config builds a loader; a loader that rewrites the
