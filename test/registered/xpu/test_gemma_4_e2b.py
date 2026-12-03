@@ -11,8 +11,9 @@ Run from test/srt::
   python3 -m unittest xpu.test_gemma_4_e2b.TestGemma4E2BXPU.test_simple_qa
 
 Full-model, text-only, and frozen-KV MTP launches verify that the model boots
-on XPU and returns coherent replies. The MTP case also exercises repeated
-draft graph replay through a multi-step response.
+on XPU, preserves processor token IDs, and rejects media without its encoders.
+The MTP case also exercises repeated draft graph replay through a multi-step
+response.
 
 Server is started with ``sglang serve`` (``--model-impl sglang``).
 """
@@ -25,7 +26,7 @@ import openai
 import requests
 import torch
 
-from sglang.srt.utils.hf_transformers import (
+from sglang.srt.hf_transformers import (
     get_processor,
     get_tokenizer_from_processor,
 )
@@ -240,12 +241,12 @@ class TestGemma4E2BMTPXPU(TestGemma4E2BXPU):
 # Full-model, text-only, and MTP launches, including recurrent XPU drafts.
 register_xpu_ci(
     est_time=600,
-    suite="nightly-xpu-kernel-main-1-gpu",
+    suite="nightly-kernel-main-test-1-gpu-xpu",
     nightly=True,
 )
 register_xpu_ci(
     est_time=600,
-    suite="nightly-xpu-kernel-wheel-1-gpu",
+    suite="nightly-kernel-wheel-test-1-gpu-xpu",
     nightly=True,
 )
 

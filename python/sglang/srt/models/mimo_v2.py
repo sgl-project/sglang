@@ -81,6 +81,8 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -98,6 +100,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.mimo_audio import AudioEncoderMixin, MiMoAudioEncoderConfig
 from sglang.srt.models.mimo_vl import MiMoVisionTransformer, MiMoVLVisionConfig
+from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
@@ -105,13 +108,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
 )
-from sglang.srt.utils import (
-    LazyValue,
-    add_prefix,
-    ceil_align,
-    is_non_idle_and_non_empty,
-    make_pp_layers,
-)
+from sglang.srt.utils import LazyValue, ceil_align
 
 MiMoV2Config = None
 
@@ -258,7 +255,6 @@ def _resolve_deferred_qkv_scale_inv(
 
         weight_rows = weight_data.shape[0]
         rows_per_ckpt_shard = weight_rows // shards_per_rank
-        block_k = ckpt_scale.shape[1]
 
         device = weight_data.device
         dequant_shards = []
@@ -528,7 +524,9 @@ class MiMoV2MoE(nn.Module):
 
         # todo : implement tbo forward needed
         self._enable_a2a_moe = (
-            is_deepep_class_backend() or get_moe_a2a_backend().is_ascend_fuseep()
+            is_deepep_class_backend()
+            or get_moe_a2a_backend().is_ascend_ops()
+            or get_moe_a2a_backend().is_ascend_fuseep()
         )
         if self._enable_a2a_moe:
             # TODO: we will support tp < ep in the future
@@ -1141,12 +1139,6 @@ class MiMoV2Model(nn.Module):
                 include_shared_expert=False,
             )
 
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if hasattr(self.config, "scale_emb"):
-            return self.get_input_embeddings()(input_ids) * self.config.scale_emb
-        else:
-            return self.get_input_embeddings()(input_ids)
-
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
 
@@ -1350,12 +1342,6 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        assert self.model is not None, (
-            "get_input_embedding() is not available in encoder_only mode"
-        )
-        return self.model.get_input_embedding(input_ids)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)

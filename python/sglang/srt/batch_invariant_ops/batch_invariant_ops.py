@@ -1,6 +1,7 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/batch_invariant_ops/batch_invariant_ops.py
 
 import contextlib
+import functools
 from collections import namedtuple
 from collections.abc import Callable
 from typing import Any, Dict, Optional, Tuple
@@ -9,13 +10,14 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.utils import is_gfx95_supported, is_npu
-from sglang.srt.utils.common import (
-    calc_diff,
-    get_bool_env_var,
+from sglang.srt.utils.common import calc_diff
+from sglang.srt.utils.device import (
     get_device_core_count,
     get_dispatch_device_backend,
+    is_flashinfer_available,
 )
 
 _is_npu = is_npu()
@@ -26,15 +28,14 @@ if _is_npu:
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
 
-_ENABLE_MM_DEEPGEMM = get_bool_env_var(
-    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", "1"
-)
+_ENABLE_MM_DEEPGEMM = envs.SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM.get()
 # If true, allows to fallback to batch variant gemm when the shape cannot be run in DeepGEMM
-_ENABLE_MM_FALLBACK_VARIANT = get_bool_env_var(
-    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT", "0"
+_ENABLE_MM_FALLBACK_VARIANT = (
+    envs.SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT.get()
 )
-_ENABLE_MM_COMPARISON_TEST = get_bool_env_var(
-    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST"
+# Cross-checks DeepGEMM against the Triton kernel on every call.
+_ENABLE_MM_COMPARISON_TEST = (
+    envs.SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST.get()
 )
 
 if not _ENABLE_MM_DEEPGEMM:
@@ -268,6 +269,211 @@ def _matmul_persistent_triton(
     return c
 
 
+# The segmented matmul splits K into _SEGMENT_COUNT fixed segments and adds the
+# segment sums in order, at every M. Small M runs the segments in separate programs
+# (fp32 partials, then a fixed-order reduce) and large M runs them in one program;
+# both give the same bits, so tiles and the split may be chosen by M and N. Outputs
+# with the same BLOCK_K and segment count were bitwise equal across tiles and warps
+# on MI350X; changing either changes the numerics.
+_SEGMENT_COUNT = 4
+_SEGMENT_BLOCK_K = 64
+# With a single BLOCK_K step per segment the compiler folds the segment's sum into the
+# running total when the segments run in one program, so the split and unsplit launches
+# round differently; K up to this size keeps the persistent kernel.
+_SEGMENT_MIN_K = _SEGMENT_COUNT * _SEGMENT_BLOCK_K
+
+
+@triton.jit
+def _segmented_matmul_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    partial_ptr,
+    bias_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    SEGMENT_K: tl.constexpr,
+    SEGMENT_COUNT: tl.constexpr,
+    SPLIT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    segment = tl.program_id(1)
+    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    first_pid_m = (pid // num_pid_in_group) * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + (pid % num_pid_in_group) % group_size_m
+    pid_n = (pid % num_pid_in_group) // group_size_m
+    offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64)
+    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    total = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    first = segment if SPLIT else 0
+    last = segment + 1 if SPLIT else SEGMENT_COUNT
+    for s in range(first, last):
+        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        for k0 in range(0, SEGMENT_K, BLOCK_SIZE_K):
+            k = s * SEGMENT_K + k0 + offs_k
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + k[None, :] * stride_ak,
+                mask=(offs_m[:, None] < M) & (k[None, :] < K),
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptr + k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
+                mask=(k[:, None] < K) & (offs_n[None, :] < N),
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc)
+        total += acc
+    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    if SPLIT:
+        tl.store(
+            partial_ptr
+            + segment.to(tl.int64) * M * N
+            + offs_m[:, None] * N
+            + offs_n[None, :],
+            total,
+            mask=mask,
+        )
+    else:
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0)
+            total += bias.to(tl.float32)[None, :]
+        tl.store(
+            c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+            total.to(c_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+
+@triton.jit
+def _segment_reduce_kernel(
+    partial_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    SEGMENT_COUNT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < M * N
+    total = tl.zeros((BLOCK,), dtype=tl.float32)
+    for s in range(SEGMENT_COUNT):
+        total += tl.load(
+            partial_ptr + s * (M * N).to(tl.int64) + offs, mask=mask, other=0.0
+        )
+    if HAS_BIAS:
+        total += tl.load(bias_ptr + offs % N, mask=mask, other=0.0).to(tl.float32)
+    tl.store(c_ptr + offs, total.to(c_ptr.dtype.element_ty), mask=mask)
+
+
+def _segmented_matmul_launch(M: int, N: int) -> tuple:
+    """(BLOCK_SIZE_M, BLOCK_SIZE_N, num_warps, num_stages, split) by M and N.
+
+    None of these change the bits. Measured on MI350X over the bf16 linear shapes of
+    Qwen3-8B, Qwen3.8-27B, Qwen3-30B-A3B and gpt-oss-20b, M = 1-8192.
+
+    Without the split, one program loops over all segments, and it is never
+    software-pipelined (num_stages 1): with pipelining across that loop the output
+    was not run-to-run deterministic for some K on MI350X.
+    """
+    if N < 1024:
+        return 32, 64, 4, 2, True
+    if M <= 32:
+        return 32, 128, 4, 3, True
+    if M <= 64:
+        return 64, 128, 8, 3, True
+    if N <= 8192:
+        if M <= 256:
+            return 128, 128, 8, 3, True
+        if M <= 1024:
+            return 128, 128, 8, 2, True
+        if M <= 2048:
+            return 128, 128, 8, 1, False
+        return 128, 256, 8, 1, False
+    if M <= 128:
+        return 128, 128, 8, 2, True
+    return 256, 128, 8, 1, False
+
+
+def _matmul_segmented_triton(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+):
+    M, K = a.shape
+    N = b.shape[1]
+    block_m, block_n, num_warps, num_stages, split = _segmented_matmul_launch(M, N)
+    num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    segment_k = (
+        triton.cdiv(triton.cdiv(K, _SEGMENT_COUNT), _SEGMENT_BLOCK_K) * _SEGMENT_BLOCK_K
+    )
+    c = torch.empty((M, N), device=a.device, dtype=out_dtype)
+    partial = (
+        torch.empty((_SEGMENT_COUNT, M, N), device=a.device, dtype=torch.float32)
+        if split
+        else c
+    )
+    _segmented_matmul_kernel[(num_tiles, _SEGMENT_COUNT if split else 1)](
+        a,
+        b,
+        c,
+        partial,
+        bias,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        c.stride(0),
+        c.stride(1),
+        SEGMENT_K=segment_k,
+        SEGMENT_COUNT=_SEGMENT_COUNT,
+        SPLIT=split,
+        HAS_BIAS=bias is not None,
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=_SEGMENT_BLOCK_K,
+        GROUP_SIZE_M=8,
+        num_warps=num_warps,
+        num_stages=num_stages,
+        matrix_instr_nonkdim=16,
+    )
+    if split:
+        # Measured on MI350X: the smaller block is faster up to M = 64.
+        block = 1024 if M <= 64 else 4096
+        _segment_reduce_kernel[(triton.cdiv(M * N, block),)](
+            partial,
+            c,
+            bias,
+            M,
+            N,
+            SEGMENT_COUNT=_SEGMENT_COUNT,
+            HAS_BIAS=bias is not None,
+            BLOCK=block,
+        )
+    return c
+
+
 def _matmul_persistent_deepgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -304,6 +510,67 @@ def _matmul_persistent_deepgemm(
     return out
 
 
+# Compute capabilities of FlashInfer's batch-invariant BF16 GEMM class.
+_FLASHINFER_MM_BF16_ARCHS = ((10, 0), (10, 3), (10, 7))
+
+
+@functools.lru_cache(maxsize=None)
+def _flashinfer_mm_bf16_supported(device_index: int) -> bool:
+    if not is_flashinfer_available():
+        return False
+    try:
+        # FlashInfer >= 0.7.4
+        from flashinfer.batch_invariant import is_supported_device
+    except ImportError:
+        return False
+    return is_supported_device(
+        torch.device("cuda", device_index), _FLASHINFER_MM_BF16_ARCHS
+    )
+
+
+def _can_use_flashinfer_mm_bf16(
+    a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype
+) -> bool:
+    # Depends on the device, the dtypes and the weight only, never on M:
+    # switching providers with the batch size would break batch invariance
+    # even though each provider is batch-invariant on its own.
+    K, N = b.shape
+    return (
+        a.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and out_dtype == torch.bfloat16
+        and K > 0
+        and N > 0
+        and K % 8 == 0
+        and N % 8 == 0
+        # (K, N) row-major, or the transpose of a row-major (N, K) weight.
+        and (
+            (b.stride(1) == 1 and b.stride(0) == N)
+            or (b.stride(0) == 1 and b.stride(1) == K)
+        )
+        and b.data_ptr() % 16 == 0
+        # Read per call, not cached, so a trainer process can flip it too.
+        and envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and _flashinfer_mm_bf16_supported(a.device.index)
+    )
+
+
+def _matmul_persistent_flashinfer(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+):
+    from flashinfer import mm_bf16
+
+    out = mm_bf16(a, b, backend="auto", batch_invariant=True)
+    # Add the bias after rounding, as the DeepGEMM path does; mm_bf16's fused
+    # bias is a different numerical class.
+    if bias is not None:
+        out += bias
+    return out
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -312,6 +579,9 @@ def matmul_persistent(
 ):
     K, N = b.shape
     out_dtype = out_dtype or a.dtype
+
+    if _can_use_flashinfer_mm_bf16(a, b, out_dtype):
+        return _matmul_persistent_flashinfer(a=a, b=b, bias=bias)
 
     # DeepGEMM has minimum dimension requirements for TMA descriptors
     MIN_DEEPGEMM_DIM = 16
@@ -354,6 +624,14 @@ def matmul_persistent(
         if bias is not None:
             out += bias
         return out
+
+    if (
+        _is_gfx95
+        and a.dtype == torch.bfloat16
+        and out_dtype == torch.bfloat16
+        and K > _SEGMENT_MIN_K
+    ):
+        return _matmul_segmented_triton(a=a, b=b, bias=bias, out_dtype=out_dtype)
 
     return _matmul_persistent_triton(a=a, b=b, bias=bias, out_dtype=out_dtype)
 
@@ -438,7 +716,7 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     Args:
         input: Input tensor
         dim: Dimension along which to compute log_softmax (only -1 or last dim supported)
-    >> Stashed changes
+
     Returns:
         Tensor with log_softmax applied along the specified dimension
     """
@@ -474,6 +752,9 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return output.reshape(original_shape)
 
 
+_MEAN_MAX_PROGRAMS = 1 << 20
+
+
 @triton.jit
 def mean_kernel(
     input_ptr,
@@ -492,36 +773,35 @@ def mean_kernel(
     Kernel for computing mean along a single dimension.
     Input is viewed as (M, N, K) where N is the dimension being reduced.
     """
-    # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
+    # Each program computes output elements pid, pid + num_programs, ...; the grid is
+    # capped (see mean_dim), and every element is reduced the same way whichever
+    # program computes it.
+    for pid in range(tl.program_id(0), M * K, tl.num_programs(0)):
+        # Compute output indices
+        m_idx = pid // K
+        k_idx = pid % K
 
-    # Compute output indices
-    m_idx = pid // K
-    k_idx = pid % K
+        # Accumulate sum across reduction dimension
+        acc = 0.0
+        for n_start in range(0, N, BLOCK_SIZE):
+            n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+            mask = n_offsets < N
 
-    # Bounds check
-    if m_idx >= M or k_idx >= K:
-        return
+            # Calculate input indices
+            input_idx = (
+                m_idx * input_stride0
+                + n_offsets * input_stride1
+                + k_idx * input_stride2
+            )
 
-    # Accumulate sum across reduction dimension
-    acc = 0.0
-    for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
-        mask = n_offsets < N
+            # Load and accumulate
+            vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
+            acc += tl.sum(vals)
 
-        # Calculate input indices
-        input_idx = (
-            m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
-        )
-
-        # Load and accumulate
-        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        acc += tl.sum(vals)
-
-    # Compute mean and store
-    mean_val = acc / N
-    output_idx = m_idx * output_stride0 + k_idx * output_stride1
-    tl.store(output_ptr + output_idx, mean_val)
+        # Compute mean and store
+        mean_val = acc / N
+        output_idx = m_idx * output_stride0 + k_idx * output_stride1
+        tl.store(output_ptr + output_idx, mean_val)
 
 
 def mean_dim(
@@ -596,8 +876,10 @@ def mean_dim(
     else:
         output_2d = output.reshape(M, K)
 
-    # Launch kernel
-    grid = (M * K,)
+    # Launch kernel. One program per output element, up to a cap: HIP rejects a
+    # launch of more than 2**32 threads in total (e.g. the mean over 4 of a
+    # [8192, 4, 4096] tensor), so beyond the cap programs loop over elements.
+    grid = (min(M * K, _MEAN_MAX_PROGRAMS),)
     BLOCK_SIZE = 1024
 
     mean_kernel[grid](
@@ -1240,30 +1522,22 @@ def disable_batch_invariant_mode():
 
 @contextlib.contextmanager
 def set_batch_invariant_mode(enabled: bool = True):
-    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm
-    # enable_batch_invariant_mode() also replaces torch.bmm; restore it on exit,
-    # or every later torch.bmm in the process stays batch-invariant.
-    old_data = (
-        _batch_invariant_MODE,
-        _batch_invariant_LIB,
-        _original_torch_bmm,
-        torch.bmm,
-    )
-    if enabled:
-        enable_batch_invariant_mode()
-    else:
-        disable_batch_invariant_mode()
+    previous_mode = _batch_invariant_MODE
+    previous_bmm_enabled = _original_torch_bmm is not None
     try:
+        if enabled:
+            enable_batch_invariant_mode()
+        else:
+            disable_batch_invariant_mode()
         yield
     finally:
-        if _batch_invariant_LIB is not None:
-            _batch_invariant_LIB._destroy()
-        (
-            _batch_invariant_MODE,
-            _batch_invariant_LIB,
-            _original_torch_bmm,
-            torch.bmm,
-        ) = old_data
+        if (_batch_invariant_MODE, _original_torch_bmm is not None) != (
+            previous_mode,
+            previous_bmm_enabled,
+        ):
+            disable_batch_invariant_mode()
+            if previous_mode:
+                enable_batch_invariant_mode(enable_bmm=previous_bmm_enabled)
 
 
 AttentionBlockSize = namedtuple("AttentionBlockSize", ["block_m", "block_n"])

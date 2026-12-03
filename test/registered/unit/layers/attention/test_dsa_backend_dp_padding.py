@@ -8,8 +8,10 @@ from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
-    _restore_trtllm_decode_dp_padding,
-    _trim_trtllm_decode_dp_padding,
+    _apply_q_row_plan,
+    _plan_live_rows,
+    _restore_live_rows,
+    _RowPlan,
 )
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
@@ -27,6 +29,43 @@ def _routed(pool):
     pool.start_layer, pool.layer_transfer_counter = 0, None
     pool.layer_router = PlainPoolRouter(pool, IdSpaceKind.FULL)
     return pool
+
+
+def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
+    """A BF16 trtllm DSA backend stand-in for calling ``_forward_trtllm`` on CPU."""
+    backend = SimpleNamespace(
+        forward_metadata=metadata,
+        _trtllm_fused_q=False,
+        kv_cache_dtype=torch.bfloat16,
+        kv_layers=_routed(
+            SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
+        ).layer_router,
+        physical_page_size=1,
+        kv_cache_dim=3,
+        use_fused_topk=False,
+        qk_nope_head_dim=2,
+        kv_lora_rank=2,
+        qk_rope_head_dim=1,
+        workspace_buffer=None,
+        dsa_index_topk=dsa_index_topk,
+        _multi_ctas_kv_counter_buffer=None,
+        device="cpu",
+        num_q_heads=2,
+        num_dcp_q_heads=2,
+        attn_dcp_size=1,
+        dsa_shards_index_k=False,
+    )
+    backend.__dict__.update(overrides)
+    backend._pad_topk_indices = MethodType(
+        DeepseekSparseAttnBackend._pad_topk_indices, backend
+    )
+    backend._pad_trtllm_sparse_page_table = MethodType(
+        DeepseekSparseAttnBackend._pad_trtllm_sparse_page_table, backend
+    )
+    backend._multi_ctas_kv_counter_for = MethodType(
+        DeepseekSparseAttnBackend._multi_ctas_kv_counter_for, backend
+    )
+    return backend
 
 
 class TestDSABackendDPPadding(CustomTestCase):
@@ -50,22 +89,35 @@ class TestDSABackendDPPadding(CustomTestCase):
     def test_trim_and_restore_active_eager_decode_padding(self):
         q_all = torch.arange(8 * 2 * 3).view(8, 2, 3)
         topk_indices = torch.arange(8 * 4, dtype=torch.int32).view(8, 4)
+        plan = _RowPlan(6, 2, 0)
 
-        real_q, real_topk, num_padding_rows = _trim_trtllm_decode_dp_padding(
-            q_all,
-            topk_indices,
-            real_batch_size=6,
-        )
+        real_q, real_topk = _apply_q_row_plan(plan, q_all, topk_indices)
 
         self.assertTrue(torch.equal(real_q, q_all[:6]))
         self.assertTrue(torch.equal(real_topk, topk_indices[:6]))
-        self.assertEqual(num_padding_rows, 2)
 
         real_output = torch.ones((6, 1, 2, 5), dtype=torch.bfloat16)
-        output = _restore_trtllm_decode_dp_padding(real_output, num_padding_rows)
+        output = _restore_live_rows(real_output, plan)
         self.assertEqual(output.shape, (8, 1, 2, 5))
         self.assertTrue(torch.equal(output[:6], real_output))
         self.assertTrue(torch.all(output[6:] == 0))
+
+    def test_pad_and_trim_metadata_padding(self):
+        """FlashMLA takes one q row per metadata row: CP metadata padding is
+        fed as zero queries with -1 indices and trimmed from the output."""
+        q = torch.ones(2, 1, 2, 3)
+        indices = torch.arange(2 * 1 * 4, dtype=torch.int32).view(2, 1, 4)
+        plan = _RowPlan(2, 0, 3)
+
+        padded_q, padded_indices = _apply_q_row_plan(plan, q, indices)
+
+        self.assertEqual(padded_q.shape, (5, 1, 2, 3))
+        self.assertTrue(torch.equal(padded_q[:2], q))
+        self.assertTrue(torch.all(padded_q[2:] == 0))
+        self.assertTrue(torch.equal(padded_indices[:2], indices))
+        self.assertTrue(torch.all(padded_indices[2:] == -1))
+        output = _restore_live_rows(torch.ones(5, 1, 2, 2), plan)
+        self.assertEqual(output.shape, (2, 1, 2, 2))
 
     def test_sparse_prefill_restores_tp_padding(self):
         """Sparse prefill must preserve real rows and zero-pad to the TP extent."""
@@ -89,6 +141,7 @@ class TestDSABackendDPPadding(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             out_cache_loc=torch.arange(rows),
+            out_cache_loc_is_physical=False,
             positions=torch.arange(rows),
             mha_return_lse=False,
             _attn_output=None,
@@ -118,13 +171,17 @@ class TestDSABackendDPPadding(CustomTestCase):
             fake_sparse_fwd,
         )
         backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        backend.dsa_shards_index_k = False
+        backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
         backend.__dict__.update(
             dsa_prefill_impl=implementation,
             use_mha=False,
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, dcp_gathered_prefill=False
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),
@@ -166,56 +223,25 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertEqual(batch.out_cache_loc.shape[0], rows)
 
     def test_rejects_metadata_larger_than_physical_batch(self):
-        with self.assertRaisesRegex(
-            AssertionError, "metadata batch size \\(3\\) exceeds q batch size \\(2\\)"
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend."
+                "dsa_cache_seqlens_may_be_padded",
+                return_value=False,
+            ),
+            self.assertRaisesRegex(
+                AssertionError, "metadata rows \\(3\\) exceed q rows \\(2\\)"
+            ),
         ):
-            _trim_trtllm_decode_dp_padding(
-                torch.empty((2, 2, 3)),
-                torch.empty((2, 8), dtype=torch.int32),
-                real_batch_size=3,
-            )
+            _plan_live_rows(2, 3, SimpleNamespace())
 
-    def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
-        self._check_trtllm_padding(is_prefill=False)
-
-    def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
-        self._check_trtllm_padding(is_prefill=True)
-
-    def _check_trtllm_padding(self, *, is_prefill):
+    def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
             page_table_1=torch.zeros((2, 12), dtype=torch.int32),
             max_seq_len_k=12,
         )
-        backend = SimpleNamespace(
-            forward_metadata=metadata,
-            kv_cache_dtype=torch.bfloat16,
-            kv_layers=_routed(
-                SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
-            ).layer_router,
-            physical_page_size=1,
-            kv_cache_dim=3,
-            use_fused_topk=False,
-            qk_nope_head_dim=2,
-            kv_lora_rank=2,
-            qk_rope_head_dim=1,
-            workspace_buffer=None,
-            dsa_index_topk=2,
-            _multi_ctas_kv_counter_buffer=None,
-            device="cpu",
-            num_q_heads=2,
-            num_dcp_q_heads=2,
-            dcp_size=1,
-        )
-        backend._pad_topk_indices = MethodType(
-            DeepseekSparseAttnBackend._pad_topk_indices, backend
-        )
-        backend._pad_trtllm_sparse_page_table = MethodType(
-            DeepseekSparseAttnBackend._pad_trtllm_sparse_page_table, backend
-        )
-        backend._multi_ctas_kv_counter_for = MethodType(
-            DeepseekSparseAttnBackend._multi_ctas_kv_counter_for, backend
-        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
 
         layer = SimpleNamespace(
             layer_id=0,
@@ -227,7 +253,13 @@ class TestDSABackendDPPadding(CustomTestCase):
         forward_batch = SimpleNamespace()
         q = torch.arange(4 * 2 * 3, dtype=torch.float32).view(4, 2, 3)
         topk_indices = torch.arange(4 * 2, dtype=torch.int32).view(4, 2)
-        if is_prefill:
+        seq_lens = None
+        if per_token_seq_lens:
+            metadata.cache_seqlens_int32 = torch.tensor([12], dtype=torch.int32)
+            seq_lens = torch.tensor([9, 10, 11, 12], dtype=torch.int32)
+            backend.use_fused_topk = True
+            backend._get_fused_topk_page_table = lambda indices: indices
+        elif is_prefill:
             # The CP graph bridge has removed padded Q rows; metadata was
             # planned for the physical shard before entering the eager break.
             q = q[:2]
@@ -244,7 +276,8 @@ class TestDSABackendDPPadding(CustomTestCase):
 
         def fake_decode(**kwargs):
             captured.update(kwargs)
-            return torch.ones((2, 1, 2, 2), dtype=torch.bfloat16)
+            rows = kwargs["query"].shape[0]
+            return torch.ones((rows, 1, 2, 2), dtype=torch.bfloat16)
 
         flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
         flashinfer.decode = flashinfer_decode
@@ -275,6 +308,11 @@ class TestDSABackendDPPadding(CustomTestCase):
                 "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
                 return_value=None,
             ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend."
+                "dsa_cache_seqlens_may_be_padded",
+                return_value=is_prefill and not per_token_seq_lens,
+            ),
         ):
             output = DeepseekSparseAttnBackend._forward_trtllm(
                 backend,
@@ -283,12 +321,20 @@ class TestDSABackendDPPadding(CustomTestCase):
                 v=torch.empty((4, 1, 2)),
                 layer=layer,
                 forward_batch=forward_batch,
-                seq_lens=metadata.cache_seqlens_int32,
+                seq_lens=(
+                    metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
+                ),
                 save_kv_cache=False,
                 topk_indices=topk_indices,
                 is_prefill=is_prefill,
             )
 
+        if per_token_seq_lens:
+            self.assertEqual(captured["query"].shape, (4, 1, 2, 3))
+            self.assertEqual(captured["seq_lens"].tolist(), [9, 10, 11, 12])
+            self.assertEqual(output.shape, (4, 1, 2, 2))
+            self.assertTrue(torch.all(output == 1))
+            return
         self.assertEqual(captured["query"].shape, (2, 1, 2, 3))
         self.assertEqual(captured["seq_lens"].tolist(), [8, 12])
         self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))

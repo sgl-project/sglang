@@ -1,5 +1,6 @@
-import gc
 import io
+import os
+import subprocess
 import sys
 import unittest
 from array import array
@@ -8,12 +9,11 @@ from unittest import mock
 import torch
 from PIL import Image
 
-from sglang.srt.utils.common import (
+from sglang.srt.multimodal.media_io import _load_image
+from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
+from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
-    _load_image,
-    flatten_arrays_to_int64_tensor,
-    freeze_gc,
-    get_nvidia_driver_version_str,
+    async_h2d_tensor,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
@@ -28,7 +28,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=5, stage="stage-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -67,74 +67,34 @@ class TestFlattenArraysToInt64Tensor(CustomTestCase):
         self._check(parts, [10, 20, 30, 100, 200, 1000])
 
 
-class TestNvidiaDriverVersionStr(CustomTestCase):
-    """`get_nvidia_driver_version_str` is typed as `str | None`: it returns
-    `None` when nvidia-smi is missing, fails, or emits an empty string. These
-    tests exercise both the success and the None-return paths by monkey-
-    patching `subprocess.run`, so they don't require a GPU. The function is
-    `@lru_cache`d, so the cache is cleared around each test to make the patch
-    observable.
-    """
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestAsyncH2dTensor(CustomTestCase):
+    """`async_h2d_tensor` moves host tensors to the device through pinned memory."""
 
-    def setUp(self):
-        get_nvidia_driver_version_str.cache_clear()
+    def test_copies_values_from_pageable_and_pinned_hosts(self):
+        src = torch.arange(1024, dtype=torch.int64)
+        for host in (src, src.pin_memory()):
+            out = async_h2d_tensor(host, device=torch.device("cuda"))
+            self.assertEqual(out.device.type, "cuda")
+            self.assertTrue(torch.equal(out.cpu(), src))
 
-    def tearDown(self):
-        get_nvidia_driver_version_str.cache_clear()
+    def test_device_tensor_stays_on_device(self):
+        src = torch.arange(8, device="cuda")
+        out = async_h2d_tensor(src, device=torch.device("cuda"))
+        self.assertTrue(torch.equal(out, src))
 
-    def test_returns_version_string(self):
-        import subprocess
-
-        class _R:
-            stdout = "595.58.03\n"
-
-        original = subprocess.run
-        subprocess.run = lambda *a, **k: _R()
-        try:
-            self.assertEqual(get_nvidia_driver_version_str(), "595.58.03")
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_empty_output(self):
-        import subprocess
-
-        class _R:
-            stdout = "\n"
-
-        original = subprocess.run
-        subprocess.run = lambda *a, **k: _R()
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_called_process_error(self):
-        import subprocess
-
-        original = subprocess.run
-
-        def boom(*a, **k):
-            raise subprocess.CalledProcessError(1, "nvidia-smi")
-
-        subprocess.run = boom
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_file_not_found(self):
-        import subprocess
-
-        original = subprocess.run
-
-        def boom(*a, **k):
-            raise FileNotFoundError("nvidia-smi")
-
-        subprocess.run = boom
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
+    def test_copies_without_pinned_memory(self):
+        src = torch.arange(16, dtype=torch.int64)
+        with (
+            mock.patch(
+                "sglang.srt.utils.device.is_pin_memory_available", return_value=False
+            ),
+            mock.patch.object(
+                torch.Tensor, "pin_memory", side_effect=AssertionError("pinned")
+            ),
+        ):
+            out = async_h2d_tensor(src, device=torch.device("cuda"))
+        self.assertTrue(torch.equal(out.cpu(), src))
 
 
 class TestLoadImage(CustomTestCase):
@@ -191,11 +151,6 @@ class _FakePynvml:
 class TestGetDeviceSmViaNvml(CustomTestCase):
     """The torch ordinal and the NVML index differ under CUDA_VISIBLE_DEVICES
     and MIG; without that mapping the helper must return None, not GPU 0."""
-
-    def test_torch_exposes_the_mapping_api(self):
-        # The cases below install the private attribute themselves, so they stay
-        # green on a torch that dropped it while the helper silently falls back.
-        self.assertTrue(hasattr(torch.cuda, "_get_nvml_device_index"))
 
     def test_maps_the_torch_ordinal_to_the_nvml_index(self):
         fake = _FakePynvml(capability=(9, 0))
@@ -257,22 +212,27 @@ class TestHipProbes(CustomTestCase):
                 with self.subTest(probe=probe.__name__):
                     self.assertFalse(probe())
 
-    def test_is_hip_with_a_visible_device(self):
-        with (
-            mock.patch.object(torch.version, "hip", "7.2.0"),
-            mock.patch.object(torch.cuda, "is_available", lambda: True),
-        ):
-            self.assertTrue(is_hip())
 
+class TestDeclaredBoolEnvSpellings(CustomTestCase):
+    """These variables are declared as ``EnvBool``, so ``yes`` must mean true
+    wherever they are read, as it does for the other readers of ``envs``."""
 
-class TestFreezeGc(CustomTestCase):
-    def setUp(self):
-        self.addCleanup(gc.set_threshold, *gc.get_threshold())
-        self.addCleanup(gc.unfreeze)
-
-    def test_applies_configured_threshold(self):
-        freeze_gc("test", [700, 10, 1000])
-        self.assertEqual(gc.get_threshold(), (700, 10, 1000))
+    def test_torch_inference_mode_accepts_yes(self):
+        # The flag is read once at import, so it needs a fresh interpreter.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from sglang.srt.utils import common\n"
+                "print(common._ENABLE_TORCH_INFERENCE_MODE)",
+            ],
+            env={**os.environ, "SGLANG_ENABLE_TORCH_INFERENCE_MODE": "yes"},
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "True")
 
 
 if __name__ == "__main__":

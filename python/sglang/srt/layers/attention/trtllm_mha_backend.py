@@ -54,7 +54,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -78,6 +78,7 @@ if is_flashinfer_available():
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
     from sglang.srt.speculative.spec_info import SpecInput
 
@@ -220,6 +221,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # Set in __init__ when decode length-group plans are reused within a forward.
     decode_split_hoist: bool = False
     _decode_group_plans: Optional[DecodeGroupPlans] = None
+    _draft_kv_ring: Optional[DFlashDraftKVRing] = None
+    _ring_page_cols: Optional[torch.Tensor] = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -293,7 +296,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         config = model_runner.model_config
 
         # MHA-specific dimensions
-        self.max_context_len = model_runner.model_config.context_len
         self.hidden_size = config.hidden_size
 
         # Runtime parameters
@@ -330,7 +332,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if self.prefill_uses_native_fp4 and not skip_prefill:
                 # Includes PP dynamic-chunk growth and piecewise capture bounds.
                 prefill_limit = _native_fp4_prefill_output_capacity(
-                    self.max_context_len,
+                    self.max_kv_len,
                     get_schedule().max_prefill_tokens or 0,
                     max_prefill_buffer_tokens(),
                 )
@@ -373,9 +375,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # CUDA graph state
         self.decode_cuda_graph_metadata = {}
 
-        # True iff the model declares ENCODER_ONLY (bidirectional) layers, which
-        # need the expanded TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*).
-        self.expand_encoder_only_verify = any(
+        # True iff ENCODER_ONLY (bidirectional) layers need the expanded
+        # TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*). GenMHA with
+        # FP8/BF16 output folds the verify window into the GQA group instead.
+        self.expand_encoder_only_verify = (
+            self.is_xqa_impl or self.uses_trtllm_gen_native_fp4
+        ) and any(
             getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
             for module in model_runner.model.modules()
         )
@@ -398,9 +403,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # Static page-table width (upper bound). The CUDA-graph path builds the
         # page table on-device sized to this constant, so it never reads a runtime
         # max. See _fill_page_table_device.
-        self.max_num_pages = (
-            self.max_context_len + self.page_size - 1
-        ) // self.page_size
+        self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
 
         # Forward metadata
         self.forward_metadata: Optional[TRTLLMMHAMetadata] = None
@@ -683,10 +686,37 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             full_to_swa=self._swa_full_to_swa_mapping if has_swa else None,
         )
 
+    def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
+        if not ring.paged or self._swa_kv_pool is not None:
+            raise ValueError("trtllm_mha reads only a paged ring on a plain MHA pool.")
+        self._draft_kv_ring = ring
+        self._ring_page_cols = (
+            torch.arange(self.max_num_pages, device=self.device) % ring.pages_per_req
+        ).to(torch.int32)
+
+    def _ring_seq_lens(
+        self,
+        forward_mode: ForwardMode,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        # The draft only runs TARGET_VERIFY; other modes (warmup, autotune) just
+        # stay inside the ring through its page table.
+        ring = self._draft_kv_ring
+        if ring is None or not forward_mode.is_target_verify():
+            return seq_lens
+        return ring.relative_seq_lens(req_pool_indices, seq_lens)
+
+    def _fill_ring_page_table(
+        self, req_pool_indices: torch.Tensor, page_table: torch.Tensor
+    ) -> None:
+        self._draft_kv_ring.fill_page_table(
+            req_pool_indices, self._ring_page_cols, page_table
+        )
+
     def _is_window_layer(self, layer: RadixAttention) -> bool:
-        return (
-            self._swa_kv_pool.layer_router.route(layer.layer_id).sub_pool
-            == IdSpaceKind.SLIDING_WINDOW
+        return self._swa_kv_pool.layer_router.plays(
+            layer.layer_id, IdSpaceKind.SLIDING_WINDOW
         )
 
     def _get_layer_cache_loc(
@@ -904,7 +934,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             is_draft_runner=self.is_draft_runner,
             skip_prefill=self.skip_prefill,
             max_bs=max_bs,
-            max_context_len=self.max_context_len,
+            max_kv_len=self.max_kv_len,
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             is_read=False,
@@ -1082,6 +1112,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """
         seq_lens = seq_lens[:bs]
         req_pool_indices = req_pool_indices[:bs]
+        seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
 
         metadata = None
         seqlen_offset = 0
@@ -1130,13 +1161,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # bound only — never a host max / seq_lens_cpu D2H sync.
         max_seq_pages = self.max_num_pages
         unified = self.runner_ids.is_translating
+        ring = self._draft_kv_ring is not None
         update_trtllm_mha_graph_metadata(
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
             req_to_token=self.req_to_token,
             cache_seqlens=metadata.cache_seqlens_int32,
             cu_seqlens_k=metadata.cu_seqlens_k,
-            page_table=None if unified else metadata.page_table,
+            page_table=None if unified or ring else metadata.page_table,
             bs=bs,
             seqlen_offset=seqlen_offset,
             max_seq_pages=max_seq_pages,
@@ -1149,8 +1181,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             qlens=qlens,
             q_stride=q_stride,
             q_mode=q_mode,
-            skip_page_table=unified,
+            skip_page_table=unified or ring,
         )
+        if ring:
+            self._fill_ring_page_table(req_pool_indices, metadata.page_table)
 
         if self._needs_encoder_only_expand(forward_mode, metadata):
             # Recorded into the graph: refresh the expanded rows from the
@@ -1324,6 +1358,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """
         seq_lens = forward_batch.seq_lens[:bs]
         req_pool_indices = forward_batch.req_pool_indices[:bs]
+        seq_lens = self._ring_seq_lens(
+            forward_batch.forward_mode, req_pool_indices, seq_lens
+        )
         padded_layout = ragged_layout.padded_to_bucket(padded_bs=bs)
         geometry = build_ragged_target_verify_geometry(
             seq_lens=seq_lens, layout=padded_layout
@@ -1333,9 +1370,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         metadata.cu_seqlens_k[1:].copy_(
             torch.cumsum(metadata.cache_seqlens_int32, dim=0, dtype=torch.int32)
         )
-        self._fill_page_table_device(
-            metadata, req_pool_indices, metadata.cache_seqlens_int32
-        )
+        if self._draft_kv_ring is not None:
+            self._fill_ring_page_table(req_pool_indices, metadata.page_table)
+        else:
+            self._fill_page_table_device(
+                metadata, req_pool_indices, metadata.cache_seqlens_int32
+            )
         # The fused in-graph kernel also skips ragged batches, so refill the
         # SWA write-target buffer here, from the plan.
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
@@ -1368,7 +1408,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self._decode_group_plans.reset()
 
         metadata = TRTLLMMHAMetadata()
-        seqlens_in_batch = forward_batch.seq_lens
+        seqlens_in_batch = self._ring_seq_lens(
+            forward_batch.forward_mode,
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+        )
         batch_size = forward_batch.batch_size
         device = seqlens_in_batch.device
 
@@ -1417,9 +1461,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.is_ragged_verify = True
             else:
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
-                metadata.cache_seqlens_int32 = (
-                    forward_batch.seq_lens + tokens_per_req
-                ).to(torch.int32)
+                metadata.cache_seqlens_int32 = (seqlens_in_batch + tokens_per_req).to(
+                    torch.int32
+                )
                 metadata.max_seq_len_q = tokens_per_req
                 metadata.cu_seqlens_q = torch.arange(
                     0,
@@ -1472,24 +1516,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if kv_view.is_translated:
             # No fill kernel: the kernels bound their reads by cache_seqlens.
-            metadata.page_table = kv_view.ids
+            # XQA and fmha_v2 take a page table's row length from its width and
+            # ignore its strides. A captured reader that built the plan's table
+            # first left it as a view into its own wider buffer, so pack it.
+            metadata.page_table = kv_view.ids.contiguous()
             metadata.swa_page_table = (
                 self.runner_ids.read_table(
                     forward_batch.iteration_ids,
                     kind=IdSpaceKind.SLIDING_WINDOW,
                     rows=forward_batch.batch_size,
-                ).ids
+                ).ids.contiguous()
                 if self.runner_ids.space(IdSpaceKind.SLIDING_WINDOW) is not None
                 else None
-            )
-            # XQA and fmha_v2 take a page table's row length from its width and
-            # ignore its strides, so a view into a wider table would be misread.
-            assert metadata.page_table.is_contiguous() and (
-                metadata.swa_page_table is None
-                or metadata.swa_page_table.is_contiguous()
-            ), (
-                "trtllm_mha reads its page tables as packed rows, but the plan's "
-                "table is a strided view of a wider buffer"
             )
         else:
             has_swa = self._swa_kv_pool is not None
@@ -1503,9 +1541,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 if has_swa
                 else None
             )
-            self._fill_page_table_device(
-                metadata, forward_batch.req_pool_indices, metadata.cache_seqlens_int32
-            )
+            if self._draft_kv_ring is not None:
+                self._fill_ring_page_table(
+                    forward_batch.req_pool_indices, metadata.page_table
+                )
+            else:
+                self._fill_page_table_device(
+                    metadata,
+                    forward_batch.req_pool_indices,
+                    metadata.cache_seqlens_int32,
+                )
         self._maybe_build_cp_zigzag_page_tables(metadata, forward_batch)
 
         if self._needs_encoder_only_expand(forward_batch.forward_mode, metadata):
@@ -1647,7 +1692,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     workspace_buffer=self.workspace_buffer,
                     block_tables=group_block_tables,
                     seq_lens=group_seq_lens,
-                    max_seq_len=self.max_context_len,
+                    max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=window_left,
@@ -1661,7 +1706,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
-        num_splits = min(self.decode_seq_len_splits, num_requests)
+        # A sliding-window layer reads at most window_left + 1 tokens per request, so
+        # its requests are already balanced and length groups only add launches.
+        num_splits = (
+            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
+        )
         if num_splits == 1:
             return run_group(query, block_tables, seq_lens, out)
 
@@ -1767,7 +1816,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     layer,
                     KVWriteLoc.for_batch(
                         forward_batch,
-                        swa_loc=self.forward_metadata.swa_out_cache_loc,
+                        window_locs=window_write_locs(
+                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                        ),
                     ),
                     k,
                     v,
@@ -1878,14 +1929,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         layer,
                         k,
                         v,
-                        swa_loc=self.forward_metadata.swa_out_cache_loc,
+                        window_locs=window_write_locs(
+                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                        ),
                     )
                 else:
                     self.kv_layers.layer(layer.layer_id).store(
                         layer,
                         KVWriteLoc.for_batch(
                             forward_batch,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
+                            window_locs=window_write_locs(
+                                self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                            ),
                         ),
                         k,
                         v,
@@ -1962,26 +2017,52 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             ):
                 # ENCODER_ONLY layers need bidirectional attention over the
                 # verify window; the spec-decode kernel is causal in-window, so
-                # run bs*L single-token rows over the full window instead (the
+                # run single-token rows over the full window instead (the
                 # window's K/V are already in the pool).
                 assert not self.forward_metadata.is_ragged_verify, (
                     "ENCODER_ONLY target_verify does not support ragged verify layouts"
                 )
-                assert self.forward_metadata.encoder_cache_seqlens is not None, (
-                    "ENCODER_ONLY target_verify requires the expanded decode "
-                    "metadata (built only on the draft worker)"
-                )
+                if self.expand_encoder_only_verify:
+                    assert self.forward_metadata.encoder_cache_seqlens is not None, (
+                        "ENCODER_ONLY target_verify requires the expanded decode "
+                        "metadata (built only on the draft worker)"
+                    )
+                    encoder_q = q
+                    encoder_page_table = self.forward_metadata.encoder_page_table
+                    encoder_seq_lens = self.forward_metadata.encoder_cache_seqlens
+                    encoder_sinks = attention_sink
+                else:
+                    # One row per request: the window's tokens join the GQA
+                    # group, so each request's K/V is read once, not per token.
+                    bs = forward_batch.batch_size
+                    window = self.forward_metadata.max_seq_len_q
+                    kv_heads = layer.tp_k_head_num
+                    group = layer.tp_q_head_num // kv_heads
+                    encoder_q = (
+                        q.reshape(bs, window, kv_heads, group, layer.head_dim)
+                        .transpose(1, 2)
+                        .reshape(bs, -1, layer.head_dim)
+                    )
+                    encoder_page_table = page_table
+                    encoder_seq_lens = self.forward_metadata.cache_seqlens_int32
+                    encoder_sinks = (
+                        None
+                        if attention_sink is None
+                        else attention_sink.reshape(kv_heads, 1, group)
+                        .expand(-1, window, -1)
+                        .reshape(-1)
+                    )
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=q,
+                    query=encoder_q,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
-                    block_tables=self.forward_metadata.encoder_page_table,
-                    seq_lens=self.forward_metadata.encoder_cache_seqlens,
-                    max_seq_len=self.max_context_len,
+                    block_tables=encoder_page_table,
+                    seq_lens=encoder_seq_lens,
+                    max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=layer.sliding_window_size,
-                    sinks=attention_sink,
+                    sinks=encoder_sinks,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
                     out=native_out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
@@ -1989,6 +2070,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     q_len_per_req=1,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
+                if not self.expand_encoder_only_verify:
+                    o = (
+                        o.reshape(bs, kv_heads, window, group, layer.head_dim)
+                        .transpose(1, 2)
+                        .reshape(q.shape)
+                    )
             elif self.forward_metadata.is_ragged_verify:
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=q,
@@ -1996,7 +2083,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     workspace_buffer=self.workspace_buffer,
                     block_tables=page_table,
                     seq_lens=self.forward_metadata.cache_seqlens_int32,
-                    max_seq_len=self.max_context_len,
+                    max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=layer.sliding_window_size,
@@ -2044,7 +2131,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 workspace_buffer=self.fmha_v2_workspace_buffer,
                 seq_lens=self.forward_metadata.cache_seqlens_int32,
                 max_q_len=self.forward_metadata.max_seq_len_q,
-                max_kv_len=self.max_context_len,
+                max_kv_len=self.max_kv_len,
                 bmm1_scale=bmm1_scale,
                 bmm2_scale=bmm2_scale,
                 batch_size=forward_batch.batch_size,
@@ -2092,7 +2179,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     block_tables=block_tables,
                     seq_lens=cache_seqlens,
                     max_q_len=max_seqlen_q,
-                    max_kv_len=self.max_context_len,
+                    max_kv_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     batch_size=cu_seqlens_q.shape[0] - 1,
@@ -2175,7 +2262,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
-        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):

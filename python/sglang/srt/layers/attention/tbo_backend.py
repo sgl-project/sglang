@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 
 
 class TboAttnBackend(AttentionBackend):
+    def window_capacity_children(self) -> list:
+        return [self.primary, *self.children]
+
     def __init__(self, primary: AttentionBackend, children: List[AttentionBackend]):
         super().__init__()
         self.primary = primary
@@ -210,6 +213,16 @@ class TboAttnBackend(AttentionBackend):
 
     def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
         return self.primary.get_indexer_metadata(layer_id, forward_batch)
+
+    @property
+    def forward_metadata(self) -> Optional[object]:
+        # The base class's None default bypasses __getattr__. Unsplit forwards
+        # must expose the primary's live-row metadata to the model too.
+        return self.primary.forward_metadata
+
+    @forward_metadata.setter
+    def forward_metadata(self, metadata: Optional[object]) -> None:
+        self.primary.forward_metadata = metadata
 
     @property
     def verify_mask(self) -> Optional[VerifyMask]:

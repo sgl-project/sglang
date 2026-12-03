@@ -62,24 +62,6 @@ SGL_DEVICE T exp(T a) {
   return DTypeTrait<T>::exp(a);
 }
 
-/// \brief Fast approximate sigmoid for FP32 device code.
-SGL_DEVICE float sigmoid_fast(float x) {
-  return 1.0f / (1.0f + __expf(-x));
-}
-
-/// \brief Fast approximate SiLU for FP32 device code.
-SGL_DEVICE float silu_fast(float x) {
-  return x * sigmoid_fast(x);
-}
-
-/// \brief Fast approximate softplus for FP32 device code.
-///
-/// Values above 20 use the asymptotic result directly, avoiding overflow and
-/// an unnecessary exponential while matching common softplus kernels.
-SGL_DEVICE float softplus_fast(float x) {
-  return x > 20.0f ? x : log1pf(__expf(x));
-}
-
 /// \brief Returns sin(a).
 template <typename T>
 SGL_DEVICE T sin(T a) {
@@ -154,6 +136,17 @@ SGL_DEVICE float2 add_f32x2(float2 a, float2 b) {
 #else
   return make_float2(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
 #endif
+}
+
+/**
+ * \brief Maps a float onto an unsigned key whose integer order matches the float order.
+ *
+ * A negative value has every bit flipped, any other only its sign bit, so -0.0 keys just
+ * below +0.0 and a NaN keys beyond the infinity of its sign.
+ */
+SGL_DEVICE uint32_t to_ordered(float val) {
+  const auto bits = __float_as_uint(val);
+  return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
 }
 
 /**
