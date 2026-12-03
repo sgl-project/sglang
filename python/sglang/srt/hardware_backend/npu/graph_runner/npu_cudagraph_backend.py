@@ -469,12 +469,22 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             graph,
             pool=self._pool,
             stream=self._capture_stream,
-            auto_dispatch_capture=True,
+            auto_dispatch_capture=(
+                # [NPU QSA block path] QSA updates lengths in place before replay,
+                # so capture can skip the setup for CPU calls to graph.update().
+                not self._uses_npu_qsa_block_path()
+            ),
         ):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+
+    def _uses_npu_qsa_block_path(self) -> bool:
+        """Check whether the full-attention backend uses the NPU QSA block path."""
+        backend = getattr(self._decode_runner, "attn_backend", None)
+        full_attention = getattr(backend, "full_attn_backend", backend)
+        return getattr(full_attention, "use_npu_qsa_block_path", False)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -490,7 +500,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         runner = self._decode_runner
-        if runner is not None:
+        if runner is not None and (
+            # [NPU QSA block path] The Triton fast path writes this batch's lengths
+            # in place. The fallback fills the same buffers. Skip the CPU update.
+            not self._uses_npu_qsa_block_path()
+        ):
             from sglang.srt.speculative import (
                 multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
             )

@@ -1193,6 +1193,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             fa2_cu_seqlens_q=self._graph_cu_seqlens_q[: metadata_rows + 1],
             req_to_token=self.req_to_token,
         )
+        if _is_npu and self._can_replay_with_gpu_kernels(metadata, seq_lens):
+            # [NPU QSA block path] Reuse the replay fast path to fill the buffers.
+            # As in speculative capture, num_padding=bs marks every request as padding.
+            self._replay_cuda_graph_metadata_gpu(
+                metadata,
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                seq_lens_cpu=None,
+                num_padding=bs,
+            )
         self._cuda_graph_metadata[(forward_mode, bs)] = metadata
         self.forward_metadata = metadata
 
@@ -1254,21 +1267,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             metadata.indexer_metadata, metadata.row_req_pool_indices
         )
         if _is_npu and metadata.indexer_metadata.npu_qsa is not None:
-            # [NPU QSA block path] After the shared page table and lengths are
-            # updated, use them to refresh the NPU inputs for this replay.
+            # [NPU QSA block path] Replay fallback updated the page table and lengths.
+            # Use them to refresh GBSA and indexer inputs.
             metadata.indexer_metadata.npu_qsa.refresh_graph(metadata.indexer_metadata)
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
-        # Guard NPU before the import, which precedes the is_cuda check below.
-        if _is_npu:
-            return False
         if self.req_to_token is None:
             return False
         from sglang.srt.layers.attention.qsa.graph_metadata import (
             supports_graph_metadata_kernels,
         )
 
+        if _is_npu:
+            # [NPU QSA block path] Only this path refreshes the indexer and GBSA
+            # inputs from the updated page table and lengths before replay.
+            return (
+                metadata.indexer_metadata.npu_qsa is not None
+                and supports_graph_metadata_kernels(
+                    metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
+                )
+            )
         return seq_lens.is_cuda and supports_graph_metadata_kernels(
             metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
         )
@@ -1346,6 +1365,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             pool=pool,
             seq_offset=seq_offset,
         )
+        if _is_npu and indexer.npu_qsa is not None:
+            # [NPU QSA block path] Device fast path updated the page table and lengths.
+            # Use them to refresh GBSA and indexer inputs.
+            indexer.npu_qsa.refresh_graph(indexer)
 
     def _update_qsa_cuda_graph_metadata(
         self, metadata: QSAIndexerMetadata, req_pool_indices: torch.Tensor
@@ -2470,6 +2493,11 @@ class QwenSparseMultiStepDraftBackend:
             QwenSparseAttnBackend(model_runner)
             for _ in range(speculative_num_steps - 1)
         ]
+        if _is_npu:
+            self.use_npu_qsa_block_path = (
+                bool(self.attn_backends)
+                and self.attn_backends[0].use_npu_qsa_block_path
+            )
 
     @staticmethod
     def _as_cpu_lengths(seq_lens_cpu, seq_lens: torch.Tensor) -> torch.Tensor:
@@ -2572,7 +2600,8 @@ class QwenSparseMultiStepDraftBackend:
 
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
-        if forward_batch.seq_lens.is_cuda and self.attn_backends:
+        # NPU refreshes each step's GBSA schedule after its page table is ready.
+        if not _is_npu and forward_batch.seq_lens.is_cuda and self.attn_backends:
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
                 prepare_draft_graph_metadata,
