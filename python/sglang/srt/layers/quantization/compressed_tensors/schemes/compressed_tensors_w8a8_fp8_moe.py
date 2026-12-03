@@ -59,7 +59,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
     def __init__(self, weight_quant, input_quant):
         self.weight_quant = weight_quant
         self.input_quant = input_quant
-        self.use_flashinfer_trtllm = get_moe_runner_backend().is_flashinfer_trtllm()
+        # The runner configured for the model this method is built for.
+        self._configured_runner_backend = get_moe_runner_backend()
+        self.use_flashinfer_trtllm = (
+            self._configured_runner_backend.is_flashinfer_trtllm()
+        )
 
         per_tensor = (
             self.weight_quant.strategy == QuantizationStrategy.TENSOR
@@ -422,7 +426,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
 
         if (
             _is_xpu
-            and not get_moe_runner_backend().is_triton()
+            and not self._configured_runner_backend.is_triton()
             and self.weight_quant.strategy != QuantizationStrategy.CHANNEL
             and can_use_xpu_fp8_moe(moe_runner_config, self.weight_block_size)
         ):
