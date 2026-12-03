@@ -257,5 +257,40 @@ class TestPluginDraftBuildPolicy(CustomTestCase):
             self._built_under(_BOTH)
 
 
+class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
+    def test_probe_leaves_the_requested_loader_selectable(self):
+        """Probing the quant config builds a loader; a loader that rewrites the
+        load config it is given must not change the caller's."""
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.model_loader import loader
+
+        model_config = SimpleNamespace(
+            quantization=None,
+            modelopt_quant=None,
+            _is_already_quantized=lambda: False,
+        )
+        for load_format, extra, loader_cls in (
+            (LoadFormat.LAYERED, {}, loader.LayeredModelLoader),
+            (
+                LoadFormat.PRESHARDED,
+                {"presharded_path": "/presharded/target"},
+                loader.PreshardedModelLoader,
+            ),
+        ):
+            with self.subTest(load_format=load_format):
+                load_config = LoadConfig(
+                    load_format=load_format, model_loader_extra_config=extra
+                )
+                with mock.patch.object(
+                    loader, "_get_quantization_config", return_value=None
+                ):
+                    loader.model_build_quant_config(model_config, load_config)
+                self.assertEqual(load_config.load_format, load_format)
+                self.assertEqual(load_config.model_loader_extra_config, extra)
+                self.assertIsInstance(
+                    loader.get_model_loader(load_config, model_config), loader_cls
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
