@@ -2347,6 +2347,11 @@ class Envs:
     # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
     # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
     SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
+    # With SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE on: the weight shapes to preshuffle, as comma-separated
+    # NxK (e.g. "5120x8192,4608x5120"); empty preshuffles every shape that fits. A shape left out
+    # keeps the plain weight and the Triton group32 GEMM. No effect while SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE
+    # is off. N, K >= 1 (anything else raises ValueError at the first dense layer load); N % 16 != 0 or K % 32 != 0 keeps the plain weight.
+    SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES = EnvStr("")
     # V4.1 low-ratio decode / target-verify indexer: score with aiter's schedule-free row-group
     # FP4 MQA logits kernel, a request's verify rows sharing each key load.
     SGLANG_HIP_FP4_INDEXER_ROWGROUP = EnvBool(_default_hip)

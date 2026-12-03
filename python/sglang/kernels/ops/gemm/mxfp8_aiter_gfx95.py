@@ -22,12 +22,38 @@ def _aiter_has_preshuffled_mxfp8() -> bool:
     return importlib.util.find_spec("aiter.ops.flydsl.batched_gemm_a8w8") is not None
 
 
+@cache
+def _preshuffle_shapes() -> Optional[frozenset]:
+    """The (N, K) allowlist of SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES; None allows every shape."""
+    spec = envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES.get().strip()
+    if not spec:
+        return None
+    shapes = set()
+    for item in spec.split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        try:
+            n, k = (int(v) for v in item.split("x"))
+        except ValueError:
+            n = k = 0
+        if n < 1 or k < 1:
+            raise ValueError(
+                "SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES: expected comma-separated NxK "
+                f"with N, K >= 1, got {item!r}"
+            )
+        shapes.add((n, k))
+    return frozenset(shapes)
+
+
 def aiter_preshuffle_supported(n: int, k: int) -> bool:
     """Whether an [N, K] weight of the aiter route is kept (16, 16)-preshuffled."""
+    allowed = _preshuffle_shapes()
     return (
         envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get()
         and n % 16 == 0
         and k % 32 == 0
+        and (allowed is None or (n, k) in allowed)
         and _aiter_has_preshuffled_mxfp8()
     )
 
