@@ -146,6 +146,22 @@ def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> No
     sampling_params["custom_params"] = custom_params
 
 
+def _reject_non_finite_custom_param(value: Any) -> None:
+    # msgspec.convert accepts NaN/inf floats, but they are not valid JSON
+    # and cannot survive a JSON round-trip, so reject them here as well.
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(
+            "custom_params must be an object whose values are scalars, "
+            f"lists of scalars, or objects of scalars: non-finite float {value!r}"
+        )
+    if isinstance(value, list):
+        for item in value:
+            _reject_non_finite_custom_param(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _reject_non_finite_custom_param(item)
+
+
 def validate_custom_params(custom_params: Any) -> None:
     if custom_params is None:
         return
@@ -158,6 +174,7 @@ def validate_custom_params(custom_params: Any) -> None:
             "custom_params must be an object whose values are scalars, "
             f"lists of scalars, or objects of scalars: {e}"
         ) from None
+    _reject_non_finite_custom_param(custom_params)
 
 
 def validate_n(n: Any) -> int:
