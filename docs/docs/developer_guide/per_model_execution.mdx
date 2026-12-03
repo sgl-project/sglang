@@ -34,7 +34,7 @@ Every runner of one model shares its role's entry; multi-layer EAGLE's step runn
 | `runner.linear_attn_backends` | `get_model().linear_attn_backends` |
 | `model.shared_experts_config` | `get_model().shared_experts` |
 
-The fields left in `get_flags().moe` are the served model's seeded choices, not the values a model executes with.
+In `get_flags().moe`, `runner_backend`, `runner_backend_explicit`, `a2a_backend` and `disable_fp4_allgather` are the served model's choices as configured: each model's `moe_backends` starts from them, and model code reads `get_model().moe_backends` instead. The other fields, such as `deepep_mode`, `deepep_config`, `tbo_enabled` and `sbo_enabled`, are process-wide settings and are still read from the flags.
 
 ## Examples
 
@@ -57,16 +57,20 @@ class MyDraftWorker:
         return logits
 ```
 
-A unit test selects one value for one module by overriding the leaf before the module is built:
+A unit test publishes a test config, overrides one leaf, and builds the module inside the override:
 
 ```python
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
-from sglang.srt.runtime_context import get_model
+from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.runtime_context import get_context, get_model
 
-with get_model().override(
-    shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
-):
-    topk = TopK(top_k=8, layer_id=0)  # keeps the layout it was built with
+# get_model() raises until a config is published.
+with get_context().override_server_args():
+    with get_model().override(
+        shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
+    ):
+        topk = TopK(top_k=8, layer_id=0)
+    # The module keeps the layout it was built with after the override ends.
 ```
 
 ## What the scope guarantees

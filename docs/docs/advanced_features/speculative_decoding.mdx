@@ -947,7 +947,7 @@ When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--s
 | DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
 | NGRAM, UNO, DFLY | no draft model | no draft model |
 
-When a flag is unset, the draft takes the target's resolved value, with two exceptions for the runner: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), and a `lora_*` target runner gives the draft `auto` (the draft carries no adapters). A `flashinfer_megamoe` target all-to-all gives the draft `none`. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
+For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
 
 The choice is fixed when the draft is built: its MoE layers are prepared for, captured with and run with the same backends.
 
