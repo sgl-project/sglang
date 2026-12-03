@@ -5513,7 +5513,9 @@ class Scheduler(
                         len(r.output_ids) for r in retracted_reqs
                     ),
                 )
-            self.new_token_ratio_tracker.current = new_token_ratio
+            new_token_ratio = self.new_token_ratio_tracker.update_on_retract(
+                new_token_ratio
+            )
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
@@ -6720,6 +6722,7 @@ class Scheduler(
             self.req_to_token_pool.reset_aux_cache_allocator()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
+            self.new_token_ratio_tracker.reset()
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
@@ -7107,6 +7110,7 @@ class Scheduler(
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
                 self._add_request_to_queue(req)
+        self.new_token_ratio_tracker.reset()
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler
