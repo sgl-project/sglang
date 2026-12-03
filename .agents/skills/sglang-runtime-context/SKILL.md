@@ -159,7 +159,9 @@ bag to override at all.
   - **Owned per model.** It describes one model and is not kept in a runtime
     flag group (`get_flags()`); keeping a target and its draft apart never
     relies on a speculative copy of the value or on hand-written save/restore
-    around a draft build.
+    around a draft build. Values resolved before any runner exists are held per
+    model role (target, draft); every runner of that model, such as multi-layer
+    EAGLE's step runners, shares its role's entry.
   - **Read from the `get_model()` namespace.** The code that works on a model
     selects that model's value with `get_model().override(...)` for exactly that
     span; the override restores on exit, exceptions included, so nothing
