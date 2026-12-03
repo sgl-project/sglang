@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -55,6 +55,24 @@ def _dequantize_for_routing(
     )
     k_bf16 = k_int8.to(torch.bfloat16) * per_token.unsqueeze(-1)
     return (q_bf16, k_bf16)
+
+
+class _BlockSelection(NamedTuple):
+    index: torch.Tensor
+    topk: int
+    block_counts: torch.Tensor | None = None
+
+
+def _route_dense(q_bhsd: torch.Tensor) -> _BlockSelection:
+    batch, heads, used_sequence, _ = q_bhsd.shape
+    num_blocks = (used_sequence + BLOCK - 1) // BLOCK
+    dense = (
+        torch.arange(num_blocks, device=q_bhsd.device, dtype=torch.int32)
+        .view(1, 1, 1, -1)
+        .expand(batch, heads, num_blocks, -1)
+        .clone()
+    )
+    return _BlockSelection(dense, num_blocks)
 
 
 class PreparedSubBlockSageAttention:
@@ -141,12 +159,7 @@ class PreparedSubBlockSageAttention:
                     raise ValueError(
                         "H3 sparse query-block mask does not match the live sequence"
                     )
-                dense = (
-                    torch.arange(num_blocks, device=q_bhsd.device, dtype=torch.int32)
-                    .view(1, 1, 1, -1)
-                    .expand(batch, heads, num_blocks, -1)
-                    .clone()
-                )
+                dense = _route_dense(q_bhsd).index
                 dense[..., :topk] = torch.where(
                     mask.view(1, 1, -1, 1), index, dense[..., :topk]
                 )
