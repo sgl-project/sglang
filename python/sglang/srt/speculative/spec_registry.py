@@ -135,9 +135,9 @@ class CustomSpecAlgo:
         ``False`` and gets no draft config made up from the target checkpoint.
         Override for a worker these rules misdescribe.
         """
-        from sglang.srt.runtime_context import get_spec
+        from sglang.srt.runtime_context import get_spec as get_spec_config
 
-        return get_spec().speculative_draft_model_path is not None or (
+        return get_spec_config().speculative_draft_model_path is not None or (
             self.is_eagle()
             or self.is_eagle3()
             or self.is_frozen_kv_mtp()
