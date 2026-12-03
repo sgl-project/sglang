@@ -209,6 +209,36 @@ class TestHiDreamO1GraphInputs(unittest.TestCase):
                     runner.assert_not_called()
         runner.capture.assert_not_called()
 
+    def test_warmup_at_capacity_preserves_existing_graph(self) -> None:
+        stage = HiDreamO1ImageDenoisingStage.__new__(HiDreamO1ImageDenoisingStage)
+        stage.server_args = Mock(bcg_text_buckets=(3, 5))
+        stage.server_args.resolved_bcg_text_buckets.return_value = (3, 5)
+        batch = SimpleNamespace(
+            height=64,
+            width=64,
+            is_warmup=True,
+            extra={},
+            sampling_params=SimpleNamespace(quality="lossless"),
+        )
+        model = Mock(patch_size=32)
+        runner = Mock(max_entries=1, entries={"resident": object()})
+        runner._signature.return_value = "uncaptured"
+        inputs = dict(
+            hidden_states=torch.zeros(1, 4, 4),
+            timestep=torch.zeros(1),
+            input_ids=torch.tensor([[2, 42]]),
+            position_ids=torch.zeros(3, 1, 6),
+            attention_mask=torch.zeros(1, 1, 6, 6),
+        )
+        with patch(
+            f"{HiDreamO1ImageDenoisingStage.__module__}.get_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ):
+            self.assertIs(stage._bcg_run(runner, inputs, model), model.return_value)
+        model.assert_called_once_with(**inputs)
+        runner.assert_not_called()
+        runner.capture.assert_not_called()
+
 
 class TestHiDreamO1Patchify(unittest.TestCase):
     def test_patchify_matches_the_reference_rearrangement(self) -> None:

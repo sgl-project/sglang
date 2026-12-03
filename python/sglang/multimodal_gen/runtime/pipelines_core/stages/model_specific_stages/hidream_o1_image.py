@@ -371,10 +371,21 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         ):
             batch.extra["_hidream_bcg_lengths_warmed"] = True
             for text_len in self.server_args.resolved_bcg_text_buckets():
+                if runner.max_entries and len(runner.entries) >= runner.max_entries:
+                    break
                 if text_len != input_ids.size(-1):
                     runner.capture(**self._graph_inputs_for_length(inputs, text_len))
 
         entry = runner.entries.get(runner._signature(inputs))
+        if (
+            entry is None
+            and batch.is_warmup
+            and runner.max_entries
+            and len(runner.entries) >= runner.max_entries
+        ):
+            # Leave the graphs for earlier buckets and grids resident. The
+            # runner would otherwise capture this warmup branch and evict one.
+            return current_model(**call_kwargs)
         if entry is not None:
             # Replaying a different prompt of this length only changes token
             # ids, timestep and latents. Point the runner at its own immutable
