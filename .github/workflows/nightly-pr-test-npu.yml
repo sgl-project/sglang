@@ -1,0 +1,34 @@
+# Nightly "fast lane" for NPU: re-runs the whole PR Test (NPU) suite on the
+# default branch. `run_all_tests: true` skips the changed-file paths-filter and
+# the coverage narrowing, so every suite the PR pipeline runs executes in full
+# -- the same content the daily scheduled run of pr-test-npu.yml used to have.
+#
+# The file name deliberately contains `pr-test-npu.yml`: the NPU accuracy
+# helpers pick their PR-mode variants (smoke checks, reduced datasets) by
+# matching the caller workflow in GITHUB_WORKFLOW_REF -- see
+# python/sglang/test/ascend/npu_eval_accuracy_kit.py -- so this lane keeps PR
+# semantics instead of the heavier nightly ones, without touching that code.
+name: Nightly PR Test (NPU)
+
+on:
+  schedule:
+    - cron: '0 12 * * *'  # Run daily at 12:00 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (branch, tag, or SHA) to test. If not provided, uses the default branch.'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: nightly-pr-test-npu-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-test-npu:
+    uses: ./.github/workflows/pr-test-npu.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      run_all_tests: true
+    secrets: inherit
