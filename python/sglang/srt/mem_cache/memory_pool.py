@@ -115,16 +115,54 @@ _NPU_CLEAR_MAMBA_SLOTS_UNSET = object()
 _npu_clear_mamba_slots_fn = _NPU_CLEAR_MAMBA_SLOTS_UNSET
 
 
+def _disable_npu_clear_mamba_slots() -> None:
+    global _npu_clear_mamba_slots_fn
+    _npu_clear_mamba_slots_fn = None
+
+
+def _is_npu_unsupported_generation_error(exc: BaseException) -> bool:
+    try:
+        from sgl_kernel_npu.operators.utils.registry import (
+            UnsupportedGenerationError,
+        )
+    except ImportError:
+        return False
+    return isinstance(exc, UnsupportedGenerationError)
+
+
 def _get_npu_clear_mamba_slots():
     global _npu_clear_mamba_slots_fn
     if _npu_clear_mamba_slots_fn is _NPU_CLEAR_MAMBA_SLOTS_UNSET:
         try:
             from sgl_kernel_npu.operators.mem_cache import clear_mamba_slots
-
-            _npu_clear_mamba_slots_fn = clear_mamba_slots
         except ImportError:
             _npu_clear_mamba_slots_fn = None
+            return None
+
+        try:
+            from sgl_kernel_npu.operators.utils.registry import (
+                UnsupportedGenerationError,
+                get_impl,
+            )
+        except ImportError:
+            pass
+        else:
+            try:
+                get_impl(clear_mamba_slots, "auto")
+            except UnsupportedGenerationError as exc:
+                logger.debug(
+                    "sgl_kernel_npu clear_mamba_slots is unsupported on this NPU "
+                    "generation; falling back to index_fill_: %s",
+                    exc,
+                )
+                _npu_clear_mamba_slots_fn = None
+                return None
+            except ValueError:
+                pass
+
+        _npu_clear_mamba_slots_fn = clear_mamba_slots
     return _npu_clear_mamba_slots_fn
+
 
 # Debug-only invariant in the Mamba slot-donation path calls tensor.item(), which
 # forces a per-request cudaStreamSynchronize on the scheduler thread and can stall
@@ -1219,20 +1257,30 @@ class MambaPool:
             clear_mamba_slots = _get_npu_clear_mamba_slots()
             if clear_mamba_slots is not None:
                 idx64_c = idx64.contiguous()
-                for conv in self.mamba_cache.conv:
-                    if conv.numel() == 0:
-                        continue
-                    if conv[0, 0].is_contiguous():
-                        clear_mamba_slots(conv, idx64_c)
-                    else:
-                        conv.index_fill_(1, idx64_c, 0)
-                temporal = self.mamba_cache.temporal
-                if temporal.numel() > 0:
-                    if temporal[0, 0].is_contiguous():
-                        clear_mamba_slots(temporal, idx64_c)
-                    else:
-                        temporal.index_fill_(1, idx64_c, 0)
-                return
+                try:
+                    for conv in self.mamba_cache.conv:
+                        if conv.numel() == 0:
+                            continue
+                        if conv[0, 0].is_contiguous():
+                            clear_mamba_slots(conv, idx64_c)
+                        else:
+                            conv.index_fill_(1, idx64_c, 0)
+                    temporal = self.mamba_cache.temporal
+                    if temporal.numel() > 0:
+                        if temporal[0, 0].is_contiguous():
+                            clear_mamba_slots(temporal, idx64_c)
+                        else:
+                            temporal.index_fill_(1, idx64_c, 0)
+                    return
+                except RuntimeError as exc:
+                    if not _is_npu_unsupported_generation_error(exc):
+                        raise
+                    logger.debug(
+                        "Disabling sgl_kernel_npu clear_mamba_slots after "
+                        "UnsupportedGenerationError; falling back to index_fill_: %s",
+                        exc,
+                    )
+                    _disable_npu_clear_mamba_slots()
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots
 
