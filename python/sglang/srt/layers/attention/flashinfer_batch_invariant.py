@@ -139,11 +139,15 @@ def check_radix_cache_for_fixed_split_attention(
         )
 
 
-def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> None:
-    """Fail startup when the built model has attention the wrappers do not cover."""
+def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> float:
+    """Fail startup when the built model has attention the wrappers do not cover.
+
+    Returns the softmax scale of the attention layers: the wrappers fix it at
+    plan() and refuse any other one at forward()."""
     from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 
     reason = None
+    scales = set()
     if model_runner.sliding_window_size is not None:
         reason = "the model uses sliding-window attention"
     for name, module in model_runner.model.named_modules():
@@ -151,6 +155,7 @@ def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> None
             break
         if not isinstance(module, RadixAttention):
             continue
+        scales.add(module.scaling)
         if module.logit_cap > 0:
             reason = f"{name} uses a logits soft cap"
         elif module.sliding_window_size != -1:
@@ -164,11 +169,14 @@ def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> None
             or module.v_head_dim != module.head_dim
         ):
             reason = f"{name} has head dims {module.head_dim} / {module.v_head_dim}"
+    if reason is None and len(scales) != 1:
+        reason = f"the attention layers use {len(scales)} softmax scales, not one"
     if reason is not None:
         raise ValueError(
             f"FlashInfer batch-invariant attention does not support this model: "
             f"{reason}. {_OPT_OUT_HINT}"
         )
+    return next(iter(scales))
 
 
 def kv_page_size_for_batch_invariant_attention(model_runner: ModelRunner) -> int:

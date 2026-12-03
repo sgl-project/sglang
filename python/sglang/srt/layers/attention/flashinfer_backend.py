@@ -495,17 +495,20 @@ class FlashInferAttnBackend(AttentionBackend):
         )
         self.wrapper_kwargs = {}
         self.prefill_plan_kwargs = {}
+        self.decode_plan_kwargs = {}
         self.kv_page_size = 1
         if self.batch_invariant:
-            check_model_for_batch_invariant_attention(model_runner)
+            sm_scale = check_model_for_batch_invariant_attention(model_runner)
             self.kv_page_size = kv_page_size_for_batch_invariant_attention(model_runner)
             assert not self.use_sliding_window_kv_pool
             assert self.flashinfer_kv_cache_dtype == torch.bfloat16
             self.prefill_backend = "auto"
             self.decode_backend = "auto"
             self.wrapper_kwargs = {"batch_invariant": True}
-            # A batch-invariant plan without causal=True is the non-causal one.
-            self.prefill_plan_kwargs = {"causal": True}
+            # A batch-invariant plan without causal=True is the non-causal one,
+            # and one without sm_scale is planned at 1/sqrt(head_dim).
+            self.prefill_plan_kwargs = {"causal": True, "sm_scale": sm_scale}
+            self.decode_plan_kwargs = {"sm_scale": sm_scale}
             logger.info(
                 "Deterministic inference uses FlashInfer batch-invariant attention."
             )
@@ -2121,6 +2124,7 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
+                **self.attn_backend.decode_plan_kwargs,
                 global_override_indptr_cpu=(
                     global_override_window_indptr_cpu
                     if window_rail
@@ -2144,6 +2148,7 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
+                **self.attn_backend.decode_plan_kwargs,
             )
 
         if locally_override:
@@ -2174,7 +2179,7 @@ class FlashInferIndicesUpdaterDecode:
             self.kv_indptr[0],
             wrapper._paged_kv_indices_buf if wrapper.is_cuda_graph_enabled else None,
         )
-        plan_kwargs = {}
+        plan_kwargs = dict(self.attn_backend.decode_plan_kwargs)
         if (
             hasattr(wrapper.begin_forward, "func")
             and wrapper.begin_forward.func == fast_decode_plan
