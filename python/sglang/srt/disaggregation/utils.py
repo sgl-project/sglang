@@ -13,6 +13,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     Literal,
@@ -55,7 +56,7 @@ if TYPE_CHECKING:
         GenerateReqInput,
         TokenizedGenerateReqInput,
     )
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -68,13 +69,13 @@ logger = logging.getLogger(__name__)
 
 
 def pp_sync_polls(
-    polls: Optional[List[int]],
+    polls: Optional[list],
     pp_group: GroupCoordinator,
     pp_rank: int,
     pp_size: int,
     send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
-) -> List[int]:
+) -> list:
     """Synchronize poll states from PP0 through the PP pipeline.
 
     PP0 provides the data. Each later PP rank receives it from the previous
@@ -123,6 +124,18 @@ def poll_and_all_reduce_pp(
     ]
 
 
+# Failure reasons recorded for a transfer the client or decode asked to stop.
+ABORT_REASON_REQUEST = "Aborted by AbortReq."
+ABORT_REASON_DECODE = "Aborted by decode-side abort notification."
+# Reported by a rank that succeeded locally when the agreed outcome is an abort.
+ABORT_REASON_PEER = "Aborted by a requested abort on another rank."
+_ABORT_FAILURE_REASONS = frozenset({ABORT_REASON_REQUEST, ABORT_REASON_DECODE})
+
+
+def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:
+    return failure_reason in _ABORT_FAILURE_REASONS
+
+
 def poll_and_all_reduce_prefill_pp(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
@@ -132,20 +145,86 @@ def poll_and_all_reduce_prefill_pp(
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
-    release: bool = False,
 ) -> List[int]:
     """PP0 polls every stage's status and forwards its polls to the other
-    stages. With release, a transfer concludes only once every stage has."""
+    stages."""
     polls: List[int] = []
     if pp_rank == 0:
-        polls = _poll_with_failure_injection_pp(pollers, release=release)
-        polls = _all_reduce_polls(polls, attn_tp_cpu_group)
-        polls = _all_reduce_polls(polls, attn_cp_cpu_group)
+        polls = _poll_prefill_pp0(pollers, attn_cp_cpu_group, attn_tp_cpu_group)
     # Propagate PP0's data to other ranks
     polls = pp_sync_polls(
         polls, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
     )
     return polls
+
+
+def poll_and_all_reduce_prefill_pp_sections(
+    sections: List[List[CommonKVSender]],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+    pp_group: GroupCoordinator,
+    pp_rank: int,
+    pp_size: int,
+    pp_poll_send_window: PPSyncSendWindow,
+    p2p_tag: P2PTag,
+) -> List[List[int]]:
+    """PP0's consensus polls, one list per section, in a single PP sync.
+
+    Carrying each section's bootstrap rooms lets a stage whose sections differ
+    from PP0's, in membership or order, fail instead of applying a poll to
+    another request.
+    """
+    rooms = [[poller.bootstrap_room for poller in section] for section in sections]
+    payload = None
+    if pp_rank == 0:
+        flat = iter(
+            _poll_prefill_pp0(
+                [poller for section in sections for poller in section],
+                attn_cp_cpu_group,
+                attn_tp_cpu_group,
+            )
+        )
+        payload = [rooms, [[next(flat) for _ in section] for section in sections]]
+    pp0_rooms, polls = pp_sync_polls(
+        payload, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
+    )
+    assert pp0_rooms == rooms, (
+        f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
+        f"PP{pp_rank} holds {rooms}"
+    )
+    return polls
+
+
+def _poll_prefill_pp0(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    polls = _poll_with_failure_injection_pp(pollers)
+    return _all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+
+
+def poll_and_all_reduce_transfer_release_pp(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+    pp_group: GroupCoordinator,
+    pp_rank: int,
+    pp_size: int,
+    pp_poll_send_window: PPSyncSendWindow,
+    p2p_tag: P2PTag,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """PP0 decides which transfers conclude and which failures are requested
+    aborts; every stage applies that one decision."""
+    decision = None
+    if pp_rank == 0:
+        local_polls = _poll_with_failure_injection_pp(pollers, release=True)
+        decision = _agree_transfer_release(
+            local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+        )
+    return pp_sync_polls(
+        decision, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
+    )
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:
@@ -617,6 +696,49 @@ def poll_and_all_reduce_attn_cp_tp_group(
     # Then sync across attn-cp ranks, so all TPxCP participants in one DP shard
     # converge to the same global status.
     return _all_reduce_polls(polls, attn_cp_cpu_group)
+
+
+def poll_and_all_reduce_transfer_release(
+    pollers,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """Reduced polls, plus the indices of the failed transfers that every attn
+    TP/CP rank saw as a requested abort."""
+    local_polls = _poll_with_failure_injection(pollers)
+    return _agree_transfer_release(
+        local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+    )
+
+
+def _agree_transfer_release(
+    local_polls: List[int],
+    pollers,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> Tuple[List[int], FrozenSet[int]]:
+    polls = _all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    if KVPoll.Failed not in polls:
+        return polls, frozenset()
+    failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
+    # A rank whose own poll did not fail holds no reason and stays neutral;
+    # the MIN reduce lets a transfer error on any rank outrank an abort.
+    aborted = [
+        int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
+        for i in failed
+    ]
+    aborted = _all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
+    return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
+
+
+def _all_reduce_attn_tp_cp(
+    flags: List[int],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """MIN over attn TP, then attn CP, so every rank of one DP shard agrees."""
+    flags = _all_reduce_polls(flags, attn_tp_cpu_group)
+    return _all_reduce_polls(flags, attn_cp_cpu_group)
 
 
 def poll_and_all_reduce_with_staging(
@@ -1860,8 +1982,7 @@ def get_kv_transfer_buf_infos(storage: KVStorage | StaticKVStorage):
 
 
 def _wire_state_type(state_type) -> Enum:
-    # A plan names a state type by its wire value; a static pool's
-    # hardware-specific component (Ascend's) arrives as its own enum member.
+    # Plans use wire strings, while static pools supply enum members.
     from sglang.srt.disaggregation.base.conn import StateType
 
     return state_type if isinstance(state_type, Enum) else StateType(state_type)

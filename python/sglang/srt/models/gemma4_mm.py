@@ -16,6 +16,7 @@
 import logging
 import re
 from array import array
+from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
 import torch
@@ -57,7 +58,11 @@ from sglang.srt.models.gemma4_causal import (
     pp_filter_load_weight,
 )
 from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.gemma4_validation import (
+    validate_gemma4_vision_inputs,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import cpu_has_amx_support, flatten_nested_list, is_cpu, is_xpu
 
@@ -154,6 +159,21 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         "gate_up_proj",
         "down_proj",
     ]
+
+    @classmethod
+    def build_mm_input_validator(
+        cls, hf_config: Gemma4Config
+    ) -> Optional[MultimodalInputValidator]:
+        if hf_config.vision_config is None:
+            return None
+        return partial(
+            validate_gemma4_vision_inputs,
+            patch_width=3 * hf_config.vision_config.patch_size**2,
+            hidden_size=hf_config.text_config.hidden_size,
+            image_dims=(2, 3),
+            video_dims=(3, 4),
+            pooling_kernel_size=hf_config.vision_config.pooling_kernel_size,
+        )
 
     def __init__(
         self,
@@ -312,12 +332,13 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         is only enabled within each individual image group (same-item
         tokens), not across items, and only for checkpoints with
         ``use_bidirectional_attention == "vision"``; E2B/E4B keep it causal.
+        Triton and XPU scope image attention to sliding-window layers when
+        ``sliding_layers_only`` (HF Gemma 4 keeps full-attention layers causal;
+        DiffusionGemma does not). FA4 layer scoping is not handled here yet.
         Triton and FA4 use causal attention for image spans split across chunks.
-        XPU passes Gemma 3's per-token image-block ids to the sgl-kernel-xpu
-        prefill, on sliding-window layers only when ``sliding_layers_only`` (HF
-        Gemma 4 keeps full-attention layers causal; DiffusionGemma does not).
-        That mask has no sliding-window variant, so sliding layers keep causal
-        image attention once the KV length exceeds the window.
+        XPU passes Gemma 3's per-token image-block ids to sgl-kernel-xpu. That
+        mask has no sliding-window variant, so sliding layers keep causal image
+        attention once the KV length exceeds the window.
 
         TODO(kpham-sgl): Guard appropriately for gemma3_mm.py:prepare_attn_masks()
         """
@@ -462,6 +483,9 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 bidirectional_attn_mask_indptr
             )
             prefill_backend.forward_metadata.custom_mask = bidirectional_attn_masks
+            prefill_backend.forward_metadata.custom_mask_sliding_layers_only = (
+                sliding_layers_only
+            )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         vt = self.vision_tower

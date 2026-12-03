@@ -11,8 +11,11 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from sgl_kernel_npu.operators import attention as npu_attention_ops
+from sgl_kernel_npu.operators import data_move as npu_data_move_ops
 from sgl_kernel_npu.operators import indexer as npu_indexer_ops
 from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
+from sgl_kernel_npu.operators import norm as npu_norm_ops
+from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
@@ -709,7 +712,7 @@ class CompressorAscendBackendMixin:
         # produced inside indexer_quant_cache rather than here.
         fused_fp8_indexer_write = li_kv_dtype == "float8" and compressor.is_in_indexer
         if li_kv_dtype == "int8" and compressor.is_in_indexer:
-            kv, kv_scale = torch_npu.npu_dynamic_quant(kv)
+            kv, kv_scale = npu_quant_ops.dynamic_quant(kv)
             kv_scale = kv_scale.to(torch.float16)
 
         if override_loc is not None:
@@ -1202,13 +1205,13 @@ class C4IndexerAscendBackendMixin:
         if k.dtype == torch.float8_e4m3fn:
             # Ascend 950: block-quantize Q to FP8 so it matches the FP8 K buffer; scales
             # stay fp32 and the kernel wants one scale per (token, head).
-            q_quant, q_scale = torch_npu.npu_dynamic_block_quant(
+            q_quant, q_scale = npu_quant_ops.dynamic_block_quant(
                 q.view(-1, q.shape[-1]), dst_type=k.dtype
             )
             q_quant = q_quant.view(-1, c4_indexer.n_heads, c4_indexer.head_dim)
             q_scale = q_scale.view(-1, c4_indexer.n_heads)
         else:
-            q_quant, q_scale = torch_npu.npu_dynamic_quant(q)
+            q_quant, q_scale = npu_quant_ops.dynamic_quant(q)
             q_scale = q_scale.to(torch.float16)
 
         fm = self.forward_metadata
@@ -1375,7 +1378,7 @@ class LowRatioCompressAscendBackendMixin:
                 state_block_table=fm.dsv4_cycle_state_block_table,
             )
         out_dim = kv.shape[-1]
-        kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
+        kv = npu_norm_ops.rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
         latent = kv.clone()
 
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
@@ -1449,7 +1452,7 @@ class LowRatioCompressAscendBackendMixin:
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
         """Project, norm, RoPE and quantize the index K into the split index
-        pool (the cache QLI reads), via indexer_prologue_k storage_mode=0.
+        pool shared by QLI and QSLI.
         """
         if latent is None:
             raise RuntimeError(
@@ -1503,10 +1506,9 @@ class LowRatioCompressAscendBackendMixin:
         ds41 = _ds41_ops()
         # Keep the NZ cast inside the traced region: hoisting it into a cached
         # attribute makes aclgraph clone an NZ graph input back to ND.
-        # Both storage modes share every argument but the destination.
-        common = dict(
+        ds41.indexer_prologue_k_dsl(
             latent=latent.reshape(-1, latent.shape[-1]),
-            wk=torch_npu.npu_format_cast(
+            wk=npu_data_move_ops.format_cast(
                 indexer.wk.weight, torch_npu.Format.FRACTAL_NZ
             ),
             norm_weight=indexer.k_norm.weight.to(torch.float32),
@@ -1514,23 +1516,10 @@ class LowRatioCompressAscendBackendMixin:
             rope_cos=cos,
             cache_index=cache_index.to(torch.int64),
             norm_eps=indexer.k_norm.eps,
-        )
-        ds41.indexer_prologue_k_dsl(
-            **common,
             k_cache=pool.get_index_k(layer.layer_id),
             k_scale_cache=pool.get_index_scale(layer.layer_id),
             storage_mode=0,
         )
-        if indexer.is_candidate_source:
-            # Level-two K for QSLI: the same rows again, eight to a record,
-            # fused with their scales.
-            ds41.indexer_prologue_k_dsl(
-                **common,
-                k_cache=self._dsv41_qsli_cache(layer),
-                k_scale_cache=None,
-                storage_mode=1,
-                combined_block_size=indexer.candidate_block_size,
-            )
 
     def _dsv41_index_q(self, layer, x, q_lora, pos):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
@@ -1567,7 +1556,7 @@ class LowRatioCompressAscendBackendMixin:
         )
         if not is_npu_arch35():
             return q, None, indexer.head_weights(x).view(-1, indexer.n_heads).float()
-        q_packed, q_scale = torch_npu.npu_dynamic_mx_quant(
+        q_packed, q_scale = npu_quant_ops.dynamic_mx_quant(
             q, dst_type=torch_npu.float4_e2m1fn_x2
         )
         q_packed = q_packed.view(torch.uint8).view(t, indexer.n_heads, packed_dim)
@@ -1691,41 +1680,6 @@ class LowRatioCompressAscendBackendMixin:
             cmp_ratio=ratio,
         )
 
-    def _dsv41_qsli_cache(self, layer) -> torch.Tensor:
-        """The combined index-K record QSLI reads: ``[pages, page_size/8, 1, 544]``.
-
-        ``indexer_prologue_k`` storage_mode=1 packs the same K rows eight to a
-        record, which is exactly the PA_BBND layout QSLI takes. Only the
-        candidate source layer writes it, so it is allocated per
-        (ratio, source slot) on first use.
-        """
-        pool = self.token_to_kv_pool
-        item = pool.layer_mapping[layer.layer_id]
-        key = (item.compress_ratio, item.compress_layer_id)
-        cache = self._dsv41_qsli_caches.get(key)
-        if cache is None:
-            index_k = pool.get_index_k(layer.layer_id)
-            block = self._dsv41_candidate_block_size
-            pages, page_rows = int(index_k.shape[0]), int(index_k.shape[1])
-            if block <= 0 or page_rows % block:
-                raise RuntimeError(
-                    "DeepSeek-V4.1 QSLI needs candidate_block_size to divide the "
-                    f"compressed page rows, got block={block} rows={page_rows}."
-                )
-            head_dim = int(index_k.shape[-1]) * 2
-            # 32 = the prologue's e4m3 scale group.
-            row_bytes = block * (head_dim // 2 + head_dim // 32)
-            cache = torch.zeros(
-                pages,
-                page_rows // block,
-                1,
-                row_bytes,
-                dtype=torch.uint8,
-                device=index_k.device,
-            )
-            self._dsv41_qsli_caches[key] = cache
-        return cache
-
     def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
         """Level two: rescore the published candidate blocks with this layer's Q.
 
@@ -1776,11 +1730,11 @@ class LowRatioCompressAscendBackendMixin:
                 "before the index layers."
             )
         topk = self._dsv4_index_topk
-        qsli_k = self._dsv41_qsli_cache(layer)
+        pool = self.token_to_kv_pool
         indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
             q=q_packed,
-            # QSLI takes the record rows without the singleton head axis.
-            k=qsli_k.squeeze(-2),
+            k=pool.get_index_k(layer.layer_id),
+            descale_k=pool.get_index_scale(layer.layer_id),
             w=w,
             descale_q=descale_q,
             candidate_block_indices=candidate_indices,
@@ -2874,9 +2828,6 @@ class DeepseekV4AscendAttnBackend(
         self._dsv41_index_source_layers = tuple(
             getattr(hf, "index_source_layer_ids", ())
         )
-        # QSLI's 544B/8-token K records, allocated on first write; see
-        # _dsv41_qsli_cache.
-        self._dsv41_qsli_caches: dict = {}
         # Generation, read from the model's own ratios: a draft worker empties
         # the list below, while the spec-support gate must still classify it.
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)

@@ -100,6 +100,9 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 
@@ -516,6 +519,49 @@ class Flux2SwiGLU(nn.Module):
         return _flux2_swiglu(x, out)
 
 
+def _plain_forward(module):
+    return not (
+        "forward" in vars(module)
+        or module._forward_hooks
+        or module._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+    )
+
+
+def _can_defer_projection(linear, hidden_states):
+    if (
+        type(linear) is not RowParallelLinear
+        or linear.tp_size != 2
+        or not linear.reduce_results
+        or not linear.input_is_parallel
+        or type(linear.quant_method) is not UnquantizedLinearMethod
+        or not current_platform.is_cuda()
+        or not isinstance(hidden_states, torch.Tensor)
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or is_in_breakable_cuda_graph()
+        or torch.cuda.is_current_stream_capturing()
+        or not _plain_forward(linear)
+        or torch.distributed.get_backend(linear.tp_group.device_group) != "nccl"
+    ):
+        return False
+    custom_ar = linear.tp_group.srt_custom_allreduce
+    return custom_ar is None or custom_ar.disabled
+
+
+def _project_and_reduce_async(linear, hidden_states):
+    # apply_quant_method preserves the rank-local bias rule. The second
+    # projection uses the same process group and keeps its collective order.
+    output, _ = linear.apply_quant_method(hidden_states)
+    work = torch.distributed.all_reduce(
+        output, group=linear.tp_group.device_group, async_op=True
+    )
+    return output, work
+
+
 def _swiglu_gemm_fusion_eligible(linear: nn.Module) -> bool:
     """Whether ``linear``'s packed gate/up rows may be stored interleaved.
 
@@ -608,6 +654,18 @@ class Flux2FeedForward(nn.Module):
                 "interleaved and does not support wrapping it (e.g. LoRA)."
             )
 
+    def _activate(self, x):
+        if self._swiglu_rows_interleaved:
+            weight = self.linear_in.weight
+            if can_use_flydsl_swiglu_linear(x, weight, 0, 0):
+                _, activated = apply_flydsl_swiglu_linear(x, weight, 0, 0)
+                return activated
+        x, _ = self.linear_in(x)
+        if self._swiglu_rows_interleaved:
+            # Restore contiguous gate/up halves for the unfused activation.
+            x = torch.cat((x[..., 0::2], x[..., 1::2]), dim=-1)
+        return self.act_fn(x)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             FLUX2_NVFP4_SWIGLU_QUANT.is_enabled(self)
@@ -616,20 +674,7 @@ class Flux2FeedForward(nn.Module):
             and not torch.cuda.is_current_stream_capturing()
         ):
             return apply_nvfp4_gemm_swiglu_quant(self.linear_in, self.linear_out, x)
-        if self._swiglu_rows_interleaved:
-            weight = self.linear_in.weight
-            if can_use_flydsl_swiglu_linear(x, weight, 0, 0):
-                # The GEMM epilogue writes SwiGLU into the output projection's input.
-                _, x = apply_flydsl_swiglu_linear(x, weight, 0, 0)
-                x, _ = self.linear_out(x)
-                return x
-            x, _ = self.linear_in(x)
-            # Contiguous [gate | up], the layout Flux2SwiGLU expects.
-            x = torch.cat((x[..., 0::2], x[..., 1::2]), dim=-1)
-        else:
-            x, _ = self.linear_in(x)
-        x = self.act_fn(x)
-        x, _ = self.linear_out(x)
+        x, _ = self.linear_out(self._activate(x))
         return x
 
 
@@ -937,13 +982,21 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 
+        context_reduction = None
         if encoder_hidden_states is not None:
             encoder_hidden_states, hidden_states = split_seqs(
                 hidden_states, encoder_hidden_states.shape[1], sp_txt_pad
             )
-            encoder_hidden_states, _ = self.to_add_out(encoder_hidden_states)
+            if _can_defer_projection(self.to_add_out, encoder_hidden_states):
+                encoder_hidden_states, context_reduction = _project_and_reduce_async(
+                    self.to_add_out, encoder_hidden_states
+                )
+            else:
+                encoder_hidden_states, _ = self.to_add_out(encoder_hidden_states)
 
         hidden_states, _ = self.to_out[0](hidden_states)
+        if context_reduction is not None:
+            context_reduction.wait()
         hidden_states = self.to_out[1](hidden_states)
 
         if encoder_hidden_states is not None:
@@ -1511,8 +1564,17 @@ class Flux2TransformerBlock(nn.Module):
             gate=gate_msa,
         )
 
-        ff_output = self.ff(norm_hidden_states)
-        hidden_states = _defer_gated_residual(hidden_states, ff_output, gate_mlp)
+        image_reduction = None
+        if (
+            type(self.ff) is Flux2FeedForward
+            and _can_defer_projection(self.ff.linear_out, norm_hidden_states)
+            and _plain_forward(self.ff)
+        ):
+            ff_output, image_reduction = _project_and_reduce_async(
+                self.ff.linear_out, self.ff._activate(norm_hidden_states)
+            )
+        else:
+            ff_output = self.ff(norm_hidden_states)
 
         # Process attention outputs for the text stream (`encoder_hidden_states`).
         norm_encoder_hidden_states, encoder_hidden_states = _flux2_norm_maybe_fp8(
@@ -1531,6 +1593,9 @@ class Flux2TransformerBlock(nn.Module):
         )
 
         context_ff_output = self.ff_context(norm_encoder_hidden_states)
+        if image_reduction is not None:
+            image_reduction.wait()
+        hidden_states = _defer_gated_residual(hidden_states, ff_output, gate_mlp)
         encoder_hidden_states = _defer_gated_residual(
             encoder_hidden_states, context_ff_output, c_gate_mlp
         )
