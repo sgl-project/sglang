@@ -9,10 +9,12 @@ import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
+from functools import partial
 from pathlib import Path
 
 import filelock
 import torch
+from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import safe_open
 from torch.distributed.tensor import DTensor
 from tqdm.auto import tqdm
@@ -30,6 +32,9 @@ from sglang.multimodal_gen.runtime.loader.weight_readers import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_readers.runai_streamer import (
     HAS_RUNAI_MODEL_STREAMER,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    on_device_or_cpu,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -208,6 +213,17 @@ def _raise_if_duplicate_safetensors_keys(
         "This usually means multiple precision variants or consolidated+sharded "
         "checkpoints were passed together."
     )
+
+
+def load_safetensors_file(
+    path: str | os.PathLike[str], *, device: torch.device | str
+) -> dict[str, torch.Tensor]:
+    tensors, move_to = on_device_or_cpu(
+        partial(safetensors_load_file, str(path)), device=str(device)
+    )
+    if move_to is not None:
+        tensors = {name: tensor.to(move_to) for name, tensor in tensors.items()}
+    return tensors
 
 
 def safetensors_weights_iterator(

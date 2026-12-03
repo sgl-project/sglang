@@ -2,7 +2,6 @@
 """Served FLUX.3 Image Klein package pipeline."""
 
 import torch
-from safetensors.torch import load_file
 
 from sglang.multimodal_gen.configs.models.vaes.flux3_image import Flux3ImageVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
@@ -21,6 +20,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     get_memory_usage_of_component,
     load_model_state_dict,
 )
+from sglang.multimodal_gen.runtime.loader.weight_utils import load_safetensors_file
 from sglang.multimodal_gen.runtime.models.encoders.flux3_text_encoder import (
     Flux3TextEncoder,
 )
@@ -147,7 +147,7 @@ class Flux3ImagePipeline(LoRAPipeline, ComposedPipelineBase):
                     dtype=precision_to_dtype(package.config.vae.dtype)
                 )
             load_model_state_dict(
-                vae, load_file(str(package.vae), device=str(vae_device)), assign=True
+                vae, load_safetensors_file(package.vae, device=vae_device), assign=True
             )
             modules["vae"] = vae
         if self._needs_component(server_args, "text_encoder", RoleType.PROMPT_ENCODER):
