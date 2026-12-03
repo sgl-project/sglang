@@ -4701,6 +4701,7 @@ fn insert_host_rematch_promotes_priority_before_host_eviction() {
                     Tensor::from_slice(values),
                     vec!["a".to_string(), "b".to_string()],
                     Some(priority),
+                    None,
                 )
                 .unwrap()
                 .inserted_host_node
@@ -4737,6 +4738,7 @@ fn insert_host_split_promotes_only_the_matched_prefix() {
             Tensor::from_slice(values),
             vec!["h".to_string(); values.len()],
             Some(priority),
+            None,
         )
         .unwrap()
         .inserted_host_node
@@ -4766,6 +4768,7 @@ fn insert_host_request_priority_stamps_only_the_new_suffix() {
                 Tensor::from_slice(&[100i64, 101]),
                 vec!["h0".to_string(), "h1".to_string()],
                 Some(i64::MAX),
+                None,
             )
             .unwrap();
         let second = tc
@@ -4776,6 +4779,7 @@ fn insert_host_request_priority_stamps_only_the_new_suffix() {
                 Tensor::from_slice(&[102i64, 103]),
                 vec!["h0".to_string(), "h2".to_string()],
                 Some(priority),
+                None,
             )
             .unwrap();
         let first_id = tc.arena.resolve(first.inserted_host_node.unwrap()).unwrap();
@@ -5518,6 +5522,7 @@ fn fallible_node_boundaries_reject_stale_handles() {
             vec![1],
             Tensor::from_slice(&[10i64]),
             vec!["hash".to_string()],
+            None,
             None,
         ),
         Err(TreeCoreRuntimeError::NodeAccess(NodeAccessError { node_id }))
