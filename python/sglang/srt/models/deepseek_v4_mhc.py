@@ -22,6 +22,7 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
@@ -544,6 +545,21 @@ def combine(
     return _combine(hc, state, quantized)
 
 
+def _mhc_pre_impl() -> str:
+    """Pick the mhc_pre_dpskv4 impl for this CANN release; auto lacks pre_mix support."""
+    override = os.environ.get("SGLANG_MHC_IMPL")
+    if override:
+        return override
+    try:
+        from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+        version = detect_cann_version()
+    except Exception:
+        return "auto"
+    if version.startswith("9.2."):
+        return "cann_recipes_infer_cann920"
+    return "torch_native"
+
+
 def _npu_combine_premix(
     hc: HcSubLayer,
     state: HcState,
@@ -579,6 +595,7 @@ def _npu_combine_premix(
         cfg.rms_eps,
         pre_mix=apply_pre,
         return_pre=True,
+        impl=_mhc_pre_impl(),
     )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
@@ -784,13 +801,27 @@ def _compute_triplet(
 
 
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
-    """Opt-in single-pass Mega-mHC prefill.
+    """Single-pass Mega-mHC boundary.
 
-    SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
-    aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
-    Context-parallel prefill is unsupported on both.
+    SM100 keeps DeepGEMM behind its opt-in prefill flag. gfx950 DeepSeek-V4.1
+    (hc_mult 4, hidden 5120) uses aiter ``flydsl_mega_mhc``. Ascend runs the
+    DeepGEMM-Ascend kernel for both prefill and decode. Context-parallel
+    prefill is unsupported everywhere.
     """
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
+    if cfg.cp_prefill:
+        return False
+    if _is_npu:
+        if cfg.mult != 4 or cfg.hidden != 5120:
+            return False
+        if is_batch_invariant_mode_enabled():
+            return False
+        try:
+            import deep_gemm
+
+            return deep_gemm.get_num_sms() == 32
+        except Exception:
+            return False
+    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
         return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
@@ -864,7 +895,7 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
+        and (next.extend or _is_npu)
         and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
     ):
@@ -872,14 +903,17 @@ def _post_fusion(
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
         next_hc = next.hc
         y_fp8 = y_sf = moe_input = None
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
-            y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
-                *y.shape,
-                y.device,
-                flashinfer=deepgemm_pair_takes_flashinfer(),
-            )
-        elif next.mega_moe_input is not None:
-            moe_input = next.mega_moe_input(y)
+        # Ascend MegaMoE shares the routed SF and rejects a separate shared SF,
+        # so the DeepGEMM MXFP8 / MegaMoE producers stay CUDA-only here.
+        if not _is_npu:
+            if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
+                y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
+                    *y.shape,
+                    y.device,
+                    flashinfer=deepgemm_pair_takes_flashinfer(),
+                )
+            elif next.mega_moe_input is not None:
+                moe_input = next.mega_moe_input(y)
         updated, normalized, stats = mhc_mega_boundary(
             y,
             residual,

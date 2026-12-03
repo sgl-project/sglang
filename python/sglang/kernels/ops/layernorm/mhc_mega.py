@@ -6,9 +6,9 @@ https://github.com/deepseek-ai/DeepGEMM
 
 import torch
 
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
-if is_cuda():
+if is_cuda() or is_npu():
     import deep_gemm
 
 
