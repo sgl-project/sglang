@@ -119,7 +119,7 @@ class TokenSpaceSGLangProcessor:
                     rl_on_policy_target=self._rl_on_policy_target,
                     true_on_policy_enabled=self._true_on_policy_enabled,
                 ),
-                declared=None,
+                declared=self._serving_spec.auto_mm_processor_worker_num,
             ),
             mm_io_worker_num=mm.mm_io_worker_num
             or int(os.environ.get("SGLANG_IO_WORKERS", 0))

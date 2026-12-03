@@ -32,7 +32,7 @@ TokenSpaceProcessor.process(media, IDs)
 
 get_mm_processor -> TokenSpaceSGLangProcessor
   each strategy and serving spec keep the legacy processor's loader and worker defaults
-  registered serving spec -> mm_tokens, IO threads, item split; none -> the defaults
+  registered serving spec -> mm_tokens, IO and processor threads, item split; none -> the defaults
   tokenizer + strategy -> served output; caller IDs never decoded
   --allowed-media-domains / max file size -> the core's media URL policy
   budget or trusted URLs without --enable-token-space-preprocess-cache -> the core caches nothing
@@ -639,10 +639,11 @@ def _token_space_defaults(strategy_class, hf_config):
     defaults = {
         "supports_mm_processor_concurrency": core_cls.supports_mm_processor_concurrency
     }
-    # The wrapper's auto count when preprocessing does not compete with the scheduler.
-    defaults["auto_mm_processor_worker_num"] = 2
-    # Serving takes the IO thread default from the serving spec, not the core.
+    # Serving takes the worker defaults from the serving spec, not the core.
     serving_spec = serving_spec_for(hf_config)(hf_config)
+    defaults["auto_mm_processor_worker_num"] = (
+        serving_spec.auto_mm_processor_worker_num or 2
+    )
     defaults["auto_mm_io_worker_num"] = serving_spec.auto_mm_io_worker_num
     # The strategy's loader defaults apply per instance; the core class keeps the mixin's.
     for name in ("gpu_image_decode", "rgb_conversion", "video_preprocessing_device"):
@@ -749,6 +750,7 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         class _MarkerSpec(TokenSpaceServingSpec):
             models = _ImageWidthStrategy.models
             auto_mm_io_worker_num = 7
+            auto_mm_processor_worker_num = 3
 
             def build_mm_tokens(self, processor):
                 return mm_tokens
@@ -764,7 +766,6 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             model_impl="sglang",
             mm_process_config={},
             enable_token_space_processor=True,
-            mm_processor_worker_num=1,
         )
         publish(server_args, role="test")
         config = SimpleNamespace(
@@ -773,9 +774,9 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             to_dict=lambda: {"model_type": "image_width"},
         )
         strategies = {_ImageWidthStrategy.models[0]: _ImageWidthStrategy}
-        for specs, expected_tokens, expected_io in (
-            ({_ImageWidthStrategy.models[0]: _MarkerSpec}, mm_tokens, 7),
-            ({}, None, TokenSpaceServingSpec.auto_mm_io_worker_num),
+        for specs, expected_tokens, expected_io, expected_workers in (
+            ({_ImageWidthStrategy.models[0]: _MarkerSpec}, mm_tokens, 7, 3),
+            ({}, None, TokenSpaceServingSpec.auto_mm_io_worker_num, 2),
         ):
             with (
                 self.subTest(spec_registered=bool(specs)),
@@ -788,6 +789,9 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
                 self.addCleanup(processor.shutdown)
                 self.assertIs(processor.mm_tokens, expected_tokens)
                 self.assertEqual(processor._core.mm_io_worker_num, expected_io)
+                self.assertEqual(
+                    processor._core.mm_processor_worker_num, expected_workers
+                )
                 split_calls.clear()
                 asyncio.run(
                     processor.process_mm_data_async(
