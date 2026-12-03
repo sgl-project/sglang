@@ -828,6 +828,10 @@ class SanaWMDenoisingStage(DenoisingStage):
             or server_args.num_gpus != 1
             or server_args.enable_torch_compile
             or not batch.do_classifier_free_guidance
+            or batch.enable_teacache
+            or batch.enable_spectrum
+            or batch.enable_cache_dit
+            or self._cache_dit_enabled
             or server_args.dit_layerwise_offload
             or server_args.dit_cpu_offload
             or server_args.quantization

@@ -468,6 +468,14 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self._freqs_cache[key] = self.rope(((int(start), int(end)), H, W), device)
         return self._freqs_cache[key]
 
+    def _camera_ray_matrices(
+        self, camera_conditions: torch.Tensor, grid: tuple[int, int, int]
+    ) -> torch.Tensor:
+        raymats = process_camera_conditions_ucpe(
+            camera_conditions, HW=grid, patch_size=self.patch_size
+        )
+        return raymats.reshape(camera_conditions.shape[0], -1, 4, 4)
+
     def _get_ucpe_apply_fns(
         self,
         camera_conditions: torch.Tensor,
@@ -475,36 +483,24 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         HW: Tuple[int, int, int],
         freqs: torch.Tensor,
     ) -> Tuple[Callable, Callable, Callable]:
-        head_dim = self.attention_head_dim
-        if torch.is_grad_enabled():
-            raymats = process_camera_conditions_ucpe(
-                camera_conditions,
-                HW=HW,
-                patch_size=self.patch_size,
+        key = None
+        if not torch.is_grad_enabled():
+            key = (
+                "ucpe",
+                HW,
+                self.patch_size,
+                self.attention_head_dim,
+                _tensor_cache_key(camera_conditions),
+                _tensor_cache_key(freqs),
             )
-            raymats_flat = raymats.reshape(camera_conditions.shape[0], -1, 4, 4)
-            return _build_ucpe_apply_fns(head_dim, raymats_flat, freqs)
+            cached = self._ucpe_apply_fns_cache
+            if cached is not None and cached[0] == key:
+                return cached[2]
 
-        key = (
-            "ucpe",
-            HW,
-            self.patch_size,
-            head_dim,
-            _tensor_cache_key(camera_conditions),
-            _tensor_cache_key(freqs),
-        )
-        cached = self._ucpe_apply_fns_cache
-        if cached is not None and cached[0] == key:
-            return cached[2]
-
-        raymats = process_camera_conditions_ucpe(
-            camera_conditions,
-            HW=HW,
-            patch_size=self.patch_size,
-        )
-        raymats_flat = raymats.reshape(camera_conditions.shape[0], -1, 4, 4)
-        prope_fns = _build_ucpe_apply_fns(head_dim, raymats_flat, freqs)
-        self._ucpe_apply_fns_cache = (key, camera_conditions, prope_fns)
+        raymats = self._camera_ray_matrices(camera_conditions, HW)
+        prope_fns = _build_ucpe_apply_fns(self.attention_head_dim, raymats, freqs)
+        if key is not None:
+            self._ucpe_apply_fns_cache = (key, camera_conditions, prope_fns)
         return prope_fns
 
     def _get_plucker_emb(
@@ -549,14 +545,13 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         camera_conditions: torch.Tensor,
         chunk_plucker: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Materialize the current request's camera inputs before graph capture/replay."""
         grid = tuple(
             size // patch for size, patch in zip(latent_shape, self.patch_size)
         )
         if camera_conditions.shape[1] != grid[0]:
             raise ValueError("Expected one camera condition per latent frame.")
-        raymats = process_camera_conditions_ucpe(
-            camera_conditions, HW=grid, patch_size=self.patch_size
-        ).reshape(camera_conditions.shape[0], -1, 4, 4)
+        raymats = self._camera_ray_matrices(camera_conditions, grid)
         plucker = None
         if self.plucker_embedder is not None and (
             self.use_chunk_plucker_input or self.use_chunk_plucker_post_attn
