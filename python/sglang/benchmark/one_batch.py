@@ -82,7 +82,8 @@ from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.dp_attn import prepare_mlp_sync_batch_raw
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -100,7 +101,6 @@ from sglang.srt.runtime_context import (
     publish,
     spawn_world_rank,
 )
-from sglang.srt.sampling.sampler_params import SamplerParamsPool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -506,20 +506,11 @@ def extend(reqs, model_runner):
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
     batch.prepare_for_extend()
-    sampler_params_pool = SamplerParamsPool(
-        num_rows=model_runner.req_to_token_pool.req_to_token.shape[0],
-        device=model_runner.req_to_token_pool.device,
-    )
-    sampler_params_pool.write(reqs)
-    batch.sampling_info.set_sampler_params(
-        sampler_params_pool.gather(batch.req_pool_indices, batch.req_pool_indices_cpu)
-    )
-    batch.sampling_info.set_plugin_state(reqs)
-    batch.sampling_info.set_seeds_and_mask_rows(reqs)
+    model_runner.sampling_params_pool.write(reqs)
+    _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
     if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
         batch.input_ids = batch.prefill_input_ids_cpu.to(
@@ -541,6 +532,7 @@ def extend(reqs, model_runner):
 def decode(input_token_ids, batch, model_runner):
     batch.input_ids = input_token_ids.to(torch.int64)
     batch.prepare_for_decode()
+    _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -552,6 +544,17 @@ def decode(input_token_ids, batch, model_runner):
     return next_token_ids, logits_output.next_token_logits
 
 
+def _set_sampling_launch_state(batch: ScheduleBatch, model_runner):
+    """As the scheduler does at each launch."""
+    batch.sampling_info.set_launch_state(
+        batch.reqs,
+        model_runner.sampling_params_pool.gather(
+            batch.req_pool_indices, batch.req_pool_indices_cpu
+        ),
+        num_prefill_rows=batch.num_prefill_rows(),
+    )
+
+
 def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
     if require_mlp_sync():
         prepare_mlp_sync_batch_raw(
@@ -560,7 +563,6 @@ def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
             get_idle_batch=None,
             disable_cuda_graph=cuda_graph_fully_disabled(),
             require_mlp_tp_gather=require_mlp_tp_gather(),
-            disable_overlap_schedule=get_schedule().disable_overlap_schedule,
             offload_tags=set(),
         )
 

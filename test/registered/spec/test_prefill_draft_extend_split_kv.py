@@ -161,7 +161,8 @@ def _draft_worker(runner):
 
 def _prefill_batch(runner, extend_lens):
     from sglang.benchmark.one_batch import TreeCacheNamespace
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.runtime_context import get_schedule
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -193,7 +194,6 @@ def _prefill_batch(runner, extend_lens):
         token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
         tree_cache=tree_cache,
         model_config=runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
     )
     batch.prepare_for_extend()

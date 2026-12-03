@@ -12,7 +12,6 @@ from typing import (
     Dict,
     List,
     Literal,
-    NamedTuple,
     Optional,
     Tuple,
     cast,
@@ -31,6 +30,8 @@ from compressed_tensors.quantization import (
 )
 from pydantic import BaseModel
 
+from sglang.srt.environ import envs
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe import MoeRunnerConfig, get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -56,6 +57,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8MXFp8,
     CompressedTensorsW8A16Fp8,
     CompressedTensorsWNA16,
+    CompressedTensorsWNA16DeepGemmMoE,
     CompressedTensorsWNA16MoE,
     CompressedTensorsWNA16TritonMoE,
     NPUCompressedTensorsW4A8Int8DynamicMoE,
@@ -79,14 +81,16 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
 )
+from sglang.srt.platforms.device_mixin import DeviceCapability
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_sail, is_xpu
 
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_sail = is_sail()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -101,23 +105,6 @@ __all__ = ["CompressedTensorsLinearMethod"]
 
 SPARSITY_CONFIG_NAME: Literal["sparsity_config"] = "sparsity_config"
 QUANTIZATION_SCHEME_MAP_TYPE = Dict[str, Optional[Dict[str, QuantizationArgs]]]
-
-
-class DeviceCapability(NamedTuple):
-    major: int
-    minor: int
-
-    def as_version_str(self) -> str:
-        return f"{self.major}.{self.minor}"
-
-    def to_int(self) -> int:
-        """
-        Express device capability as an integer ``<major><minor>``.
-
-        It is assumed that the minor version is always a single digit.
-        """
-        assert 0 <= self.minor < 10
-        return self.major * 10 + self.minor
 
 
 # The MLP prefix of a plain `ignore` entry that names its layer.
@@ -168,9 +155,6 @@ class CompressedTensorsConfig(QuantizationConfig):
         ):
             return "FP8"
         return None
-
-    def get_linear_method(self) -> CompressedTensorsLinearMethod:
-        return CompressedTensorsLinearMethod(self)
 
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.float16, torch.bfloat16]
@@ -485,20 +469,15 @@ class CompressedTensorsConfig(QuantizationConfig):
         else:
             device_capability = torch.cuda.get_device_capability()
 
-        capability_tuple = DeviceCapability(*device_capability)
-
-        if capability_tuple is not None:
-            capability = capability_tuple.to_int()
-            supported = capability >= min_capability
-            if error and not supported:
-                raise RuntimeError(
-                    "Quantization scheme is not supported for ",
-                    f"the current GPU. Min capability: {min_capability}. ",
-                    f"Current capability: {capability}.",
-                )
-            return supported
-        else:
-            return False
+        capability = DeviceCapability(*device_capability).to_int()
+        supported = capability >= min_capability
+        if error and not supported:
+            raise RuntimeError(
+                "Quantization scheme is not supported for "
+                f"the current GPU. Min capability: {min_capability}. "
+                f"Current capability: {capability}."
+            )
+        return supported
 
     def _is_dynamic_token_w4a8(
         self, weight_quant: BaseModel, input_quant: BaseModel
@@ -1071,6 +1050,13 @@ class CompressedTensorsConfig(QuantizationConfig):
                 ):
                     return CompressedTensorsMxInt4MoE(self, weight_quant=weight_quant)
                 elif _is_hip:
+                    # The Triton runner gets no zero points (get_triton_quant_info), so an
+                    # asymmetric checkpoint would be dequantized with an implicit -8.
+                    if not weight_quant.symmetric:
+                        raise ValueError(
+                            "The ROCm Triton WNA16 MoE path only supports symmetric INT4 "
+                            "group quantization; this checkpoint has zero points."
+                        )
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (ROCm)")
                     return CompressedTensorsWNA16TritonMoE(
                         self, weight_quant=weight_quant
@@ -1100,6 +1086,31 @@ class CompressedTensorsConfig(QuantizationConfig):
                         )
                         return CompressedTensorsWNA16TritonMoE(
                             self, weight_quant=weight_quant
+                        )
+                    if (
+                        _is_sail
+                        and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
+                        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                        and weight_quant.type == QuantizationType.INT
+                        and weight_quant.num_bits == 4
+                        and weight_quant.group_size == 32
+                    ):
+                        if weight_quant.symmetric and not weight_quant.actorder:
+                            logger.info_once(
+                                "Using CompressedTensorsWNA16DeepGemmMoE "
+                                "(moe_runner_backend=deep_gemm)"
+                            )
+                            return CompressedTensorsWNA16DeepGemmMoE(
+                                self, weight_quant=weight_quant
+                            )
+                        # The DeepGEMM W4A16 kernel receives only the packed
+                        # weights and scales: asymmetric zero points and the
+                        # act-order permutation have nowhere to go, so keep the
+                        # Marlin path that carries both.
+                        logger.warning_once(
+                            "SAIL DeepGEMM W4A16 MoE only supports symmetric INT4 "
+                            "with no act-order; this checkpoint falls back to "
+                            "Marlin."
                         )
                     logger.info_once("Using CompressedTensorsWNA16MarlinMoEMethod")
                     return CompressedTensorsWNA16MoE(self, weight_quant=weight_quant)
@@ -1146,9 +1157,20 @@ class CompressedTensorsConfig(QuantizationConfig):
             if _is_npu:
                 logger.info_once("Using NPUCompressedTensorsW8A8Int8DynamicMoE")
                 return NPUCompressedTensorsW8A8Int8DynamicMoE(weight_quant, input_quant)
+            elif _is_sail:
+                # SAIL uses the generic Triton/DeepGEMM W8A8 INT8 MoE scheme (the
+                # weight layout matches the NPU scheme, only the runner differs).
+                # Imported here so that no other platform loads the SAIL package.
+                from sglang.srt.hardware_backend.sail.quantization.compressed_tensors_w8a8_int8 import (
+                    CompressedTensorsW8A8Int8MoE,
+                )
+
+                logger.info_once("Using CompressedTensorsW8A8Int8MoE (SAIL)")
+                return CompressedTensorsW8A8Int8MoE(weight_quant, input_quant)
             else:
                 raise NotImplementedError(
-                    "The W8A8Int8 Fused MoE scheme is implemented only for NPU for now."
+                    "The W8A8Int8 Fused MoE scheme is implemented only for "
+                    "NPU and SAIL for now."
                 )
         elif self._is_wint4afp8(weight_quant, input_quant):
             # On NPU prefer the dedicated NPU W4A8Int8 path when activations are INT8.
@@ -1308,6 +1330,26 @@ class CompressedTensorsConfig(QuantizationConfig):
             layer=layer, layer_name=layer_name, matched_target=matched_target
         )
 
+    # Calibration-only QuantizationArgs fields; the loader never reads them.
+    _CALIBRATION_ONLY_ARGS = frozenset({"observer", "observer_kwargs"})
+
+    # What the loader builds for a target: the group format with its top-level
+    # fallback resolved, and the args without calibration-only fields.
+    def _loaded_scheme_key(self, target: str) -> tuple:
+        scheme = self.target_scheme_map[target]
+
+        def args_key(args: Optional[QuantizationArgs]):
+            if args is None:
+                return None
+            return args.model_dump(exclude=self._CALIBRATION_ONLY_ARGS)
+
+        group_format = scheme.get("format")
+        return (
+            group_format if group_format is not None else self.quant_format,
+            args_key(scheme.get("weights")),
+            args_key(scheme.get("input_activations")),
+        )
+
     def get_scheme_dict(
         self,
         layer: torch.nn.Module,
@@ -1341,6 +1383,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     module=layer,
                     targets=self.target_scheme_map.keys(),
                     fused_mapping=self.packed_modules_mapping,
+                    scheme_key=self._loaded_scheme_key,
                 )
 
             return self.target_scheme_map[matched_target]

@@ -42,20 +42,25 @@ removes overlap between chunked prefill and KV transfer. Compare both policies
 for your workload; this option is not a general throughput improvement.
 
 This initial implementation requires Mooncake (RDMA or `mooncake_tcp`), the Python
-bootstrap registry, and attention TP/CP and pipeline sizes of one. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
+prefill may use pipeline parallelism. Attention TP, attention DP, and decode context
+parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
+least prefill attention TP. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.
 Completed requests retain their KV in the existing optimistic-prefill inflight
 queue until decode supplies destination indices; readiness alone never starts
 a KV write.
-After a successful transfer, prefill clears the room's readiness and transfer
-state before notifying decode of success. Retraction recovery can then reuse
-the same bootstrap room. This notification waits for worker and scheduler
-cleanup; failure and cancellation records remain until their timeout expires.
+Prefill's transfer worker notifies decode of success as soon as the transfer
+ends, as under `early`. A retraction-recovery recompute that reuses the
+bootstrap room waits on prefill until the previous request's readiness and
+transfer state are cleared; failure and cancellation records remain until their
+timeout expires.
 Retries remain eligible for prefill after the optimistic attempt budget is
 exhausted and remain subject to the existing cancellation and timeout handling.
+With a pipeline-parallel prefill, a chunked request whose bootstrap fails
+computes its remaining chunks before prefill drops it.
 
 On prefill, `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` starts after the final
 prefill result, giving decode admission its own budget. On decode,
@@ -77,6 +82,10 @@ policy on both sides.
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.
+
+## One-Token Requests Without a Decode
+
+A prefill server samples the first output token itself. A request for at most one token (`max_new_tokens` of 0 or 1) sent straight to a prefill server with no `bootstrap_host` is answered there: no KV is transferred, and the prompt enters that server's prefix cache like any other. A request with no `bootstrap_host` that asks for more tokens is rejected with HTTP 400. Such a prefill server reports `prefill_answers_alone: true` in `/server_info`, and sgl-router started with `--pd-one-token-on-prefill-only` sends one-token requests this way.
 
 ## Router Integration
 

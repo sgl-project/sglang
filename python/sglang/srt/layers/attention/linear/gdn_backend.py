@@ -19,6 +19,8 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_conv_window,
     gdn_track_ssm_state,
 )
+from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -34,7 +36,11 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
 )
+from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
+    LinearAttnKernelBase,
+)
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     PoolStaging,
     stage_pool_states,
@@ -62,10 +68,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_gfx95_supported, is_pin_memory_available
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -78,6 +85,7 @@ if is_cuda() or is_hip() or is_xpu():
         fused_qkv_gating_gdn_prefill,
         fused_qkv_split_gdn_prefill,
         fused_qkvzba_causal_conv1d_update_contiguous,
+        fused_qkvzba_causal_conv1d_update_contiguous_op,
         fused_qkvzba_split_reshape_cat_contiguous,
     )
 
@@ -345,6 +353,15 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
             "--enable-deterministic-inference. Use "
             "--linear-attn-prefill-backend triton."
         )
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        and backends.prefill.is_flydsl()
+    ):
+        raise ValueError(
+            "FlyDSL GDN prefill is not supported with "
+            "--enable-deterministic-inference. Use "
+            "--linear-attn-prefill-backend triton."
+        )
 
 
 def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
@@ -363,6 +380,13 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
         )
 
 
+def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
+    """Take prefix-cache checkpoints from the kernel's fp32 snapshot. It costs an fp32
+    buffer per tracked request in every GDN layer, so only batch-invariant mode uses it:
+    checkpoints rounded to bf16 change the results after a prefix-cache hit."""
+    return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
+
+
 class GDNKernelDispatcher:
     """Dispatches GDN kernel calls to the appropriate backend per mode."""
 
@@ -371,8 +395,12 @@ class GDNKernelDispatcher:
         decode_backend: LinearAttnKernelBackend,
         prefill_backend: LinearAttnKernelBackend,
         verify_backend: Optional[LinearAttnKernelBackend] = None,
+        *,
+        round_beta_to_input_dtype: bool = False,
     ):
-        triton_kernel = TritonGDNKernel()
+        triton_kernel = TritonGDNKernel(
+            round_beta_to_input_dtype=round_beta_to_input_dtype
+        )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
@@ -453,6 +481,13 @@ class GDNKernelDispatcher:
 
                 flashinfer_kernel = FlashInferGDNKernel()
                 self.extend_kernel = flashinfer_kernel
+        elif prefill_backend.is_flydsl():
+            if not _use_aiter or not is_gfx95_supported():
+                raise ValueError(
+                    "The FlyDSL GDN prefill backend requires AMD gfx95 and "
+                    "SGLANG_USE_AITER=1"
+                )
+            self.extend_kernel = FlyDSLGDNKernel()
         elif prefill_backend.is_helion():
             raise ValueError(
                 "The Helion linear-attention backend supports KDA only, not GDN."
@@ -662,13 +697,29 @@ class GDNAttnBackend(MambaAttnBackendBase):
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
+    kernel_prefill_metadata = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
     def _create_kernel_dispatcher(self, backends):
-        return GDNKernelDispatcher(backends.decode, backends.prefill, backends.verify)
+        self._round_beta_to_input_dtype = (
+            not is_cpu()
+            and not is_npu()
+            and backends.decode.is_triton()
+            and getattr(
+                self._model_runner.model_config.hf_config,
+                "gdn_round_beta_to_input_dtype",
+                False,
+            )
+        )
+        return GDNKernelDispatcher(
+            backends.decode,
+            backends.prefill,
+            backends.verify,
+            round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+        )
 
     def __init__(self, model_runner: ModelRunner):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
@@ -683,6 +734,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
 
         backends = model_runner.linear_attn_backends
+        self._replayssm_verify_num_stages = (
+            envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
+        )
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
@@ -694,10 +748,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
         self._use_strided_target_verify_qkv = False
+        # Checked once at the first lossless verify (see
+        # _assert_lossless_verify_kernel).
+        self._lossless_kernel_checked = False
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
+
+    def _assert_lossless_verify_kernel(self):
+        """Only the Triton verify kernel writes the (u, k, g) tuple ring.
+
+        The pool allocates the ring only when the verify backend resolves to
+        Triton (see KVCacheConfigurator._linear_lossless_verify_enabled). Any
+        other verify kernel, e.g. FlashInfer's, takes ``**kwargs`` and would
+        silently DROP the three tuple buffers: the ring stays zero, the replay
+        commits a wrong state, and nothing fails. Fail here instead.
+
+        Runs exactly once: this sits in forward_extend, i.e. once per GDN layer
+        per verify step, so the isinstance must not stay on the hot path.
+        """
+        kernel = self.kernel_dispatcher.verify_kernel
+        if not isinstance(kernel, TritonGDNKernel):
+            raise RuntimeError(
+                "The lossless GDN tuple verify requires the Triton GDN verify "
+                f"kernel, but the dispatcher selected {type(kernel).__name__}."
+            )
+        self._lossless_kernel_checked = True
 
     def prewarm_flashinfer_extend(self, model: torch.nn.Module) -> None:
         """Compile every FlashInfer prefill variant serving can reach, for the
@@ -890,6 +967,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        # Graph replay must not reuse an eager batch's schedule.
+        self.kernel_prefill_metadata = None
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
 
@@ -899,6 +978,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
         super().init_forward_metadata(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
+        self.kernel_prefill_metadata = None
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        if (
+            isinstance(extend_kernel, FlyDSLGDNKernel)
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_mixed()
+            and not forward_batch.eager_mixed_as_extend
+            and forward_batch.extend_seq_lens_cpu is not None
+        ):
+            self.kernel_prefill_metadata = extend_kernel.build_prefill_metadata(
+                forward_batch.extend_seq_lens_cpu,
+                cu_seqlens=self.forward_metadata.query_start_loc,
+            )
         if forward_batch.multi_item_delimiter_indices is not None:
             if not self.enable_mis:
                 raise ValueError("GDN MIS metadata requires --enable-mis")
@@ -1133,7 +1226,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         conv_state_indices=ref_indices,
                     )
 
-                mixed_qkv, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
+                fused_update = (
+                    fused_qkvzba_causal_conv1d_update_contiguous_op
+                    if torch.compiler.is_compiling()
+                    else fused_qkvzba_causal_conv1d_update_contiguous
+                )
+                mixed_qkv, z, b, a = fused_update(
                     projected_qkvz,
                     projected_ba,
                     conv_states,
@@ -1382,6 +1480,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
+        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
+        # row's FP32 chunk-boundary state, not the per-chunk states h.
+        h_track = None
+        if meta.track and use_track_state_snapshot(
+            self.kernel_dispatcher.extend_kernel
+        ):
+            h_track = torch.empty(
+                (meta.max_seqs, *ssm_states.shape[1:]),
+                dtype=torch.float32,
+                device=ssm_states.device,
+            )
         core_attn_out, _, h = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1393,8 +1502,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            track_state=h_track,
+            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
         )
-        if meta.track:
+        if h_track is not None:
+            kda_track_ssm_state(
+                ssm_pool=ssm_states,
+                h_track=h_track,
+                track_mode=meta.track_mode,
+                track_dst=meta.track_dst,
+                cache_indices=meta.cache_indices,
+            )
+        elif meta.track:
             gdn_track_ssm_state(
                 ssm_pool=ssm_states,
                 h=h,
@@ -1460,6 +1579,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
                 self.req_to_token_pool.size,
             )
+            # Lossless verify writes (u, k, g) tuples instead of the full
+            # [HV, V, K] state cache (None unless the pool allocated the tuples).
+            u_tuple_cache = mamba_cache_params.intermediate_ssm_u
+            k_tuple_cache = mamba_cache_params.intermediate_ssm_k
+            g_tuple_cache = mamba_cache_params.intermediate_ssm_g
             mamba_pool = self.state_pool
             use_replayssm_fold = (
                 mamba_cache_params.replayssm_rawv is not None
@@ -1518,8 +1642,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mixed_qkv_to_track = mixed_qkv[
                     forward_metadata.track_conv_indices
                 ].transpose(1, 2)
+                # Conv states use SGLANG_MAMBA_CONV_DTYPE, which can differ from the
+                # activation dtype (e.g. --dtype float16), and index_put rejects a mismatch.
                 conv_states[forward_metadata.conv_states_mask_indices] = (
-                    mixed_qkv_to_track
+                    mixed_qkv_to_track.to(conv_states.dtype)
                 )
 
             mixed_qkv = self._convolve_prefill(
@@ -1590,12 +1716,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     draft_token_num=forward_batch.spec_info.draft_token_num,
                 )
             else:
-                # The recurrent fallback needs the per-draft snapshots, which
-                # the pool gates OFF under --enable-linear-replayssm-spec (the
-                # same flag that makes `use_replayssm_spec` true above), so
-                # this branch is unreachable with a None buffer by
-                # construction -- keep it loud rather than silently frozen.
-                assert intermediate_state_cache is not None, (
+                # Under the lossless tuple verify the pool swaps the
+                # per-draft full-state snapshots for the (u, k, g) tuple ring,
+                # so the full-state buffer is None and the tuples are written.
+                _lossless = u_tuple_cache is not None
+                if _lossless:
+                    if not self._lossless_kernel_checked:
+                        self._assert_lossless_verify_kernel()
+                    # Runtime half of the topk == 1 gate: the replay follows
+                    # one linear chain and cannot honour tree parents.
+                    assert retrieve_parent_token is None, (
+                        "The lossless GDN tuple verify got an EAGLE tree verify "
+                        "batch; it supports --speculative-eagle-topk 1 only."
+                    )
+                # The recurrent fallback needs the per-draft snapshots (or the
+                # lossless tuples), which the pool gates OFF under
+                # --enable-linear-replayssm-spec (the same flag that makes
+                # `use_replayssm_spec` true above), so this branch is
+                # unreachable with a None buffer by construction -- keep it
+                # loud rather than silently frozen.
+                assert _lossless or intermediate_state_cache is not None, (
                     "recurrent target_verify fallback requires intermediate_ssm, "
                     "which is not allocated under --enable-linear-replayssm-spec"
                 )
@@ -1615,6 +1755,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     cache_steps=forward_batch.spec_info.draft_token_num,
                     retrieve_parent_token=retrieve_parent_token,
                     stable_rows=pp_spec_stable_rows_enabled(),
+                    u_states_buffer=u_tuple_cache,
+                    k_states_buffer=k_tuple_cache,
+                    g_states_buffer=g_tuple_cache,
                 )
         else:
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1625,7 +1768,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if (
                 forward_metadata.has_mamba_track_mask
                 and forward_metadata.track_ssm_h_src.numel() > 0
-                and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
+                and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
             ):
                 # Snapshot-capable kernels can supply just the selected FP32
                 # checkpoint instead of materializing all per-chunk states.
@@ -1656,6 +1799,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 output=kwargs.get("linear_attn_output"),
+                prefill_metadata=self.kernel_prefill_metadata,
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
                 track_state=h_track_buf,
@@ -1906,6 +2050,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             is_kda=False,
             disable_state_update=True,
             cache_ring=True,
+            round_beta_to_input_dtype=self._round_beta_to_input_dtype,
             replayssm_rawv=layer_cache.replayssm_rawv,
             replayssm_rawk=layer_cache.replayssm_rawk,
             replayssm_g=layer_cache.replayssm_g,
@@ -1996,6 +2141,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # Capacity folds are committed once across every GDN layer after
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
+            num_stages=self._replayssm_verify_num_stages,
         )
         # Match the recurrent target_verify output shape (== value.shape).
         return out.reshape(value.shape)

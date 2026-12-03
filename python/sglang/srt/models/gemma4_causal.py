@@ -58,6 +58,7 @@ from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.utils import reads_scoped_fused_shards
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -85,8 +86,21 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
 )
+from sglang.srt.utils import is_cpu
 
 logger = logging.getLogger(__name__)
+
+_is_cpu = is_cpu()
+if _is_cpu:
+    gemma_qkv_rmsnorm = torch.ops.sgl_kernel.gemma_qkv_rmsnorm_cpu
+    gemma_rmsnorm_residual_scalar = (
+        torch.ops.sgl_kernel.gemma_rmsnorm_residual_scalar_cpu
+    )
+    gemma_dual_rmsnorm_residual_scalar = (
+        torch.ops.sgl_kernel.gemma_dual_rmsnorm_residual_scalar_cpu
+    )
+    gemma4_fused_routing = torch.ops.sgl_kernel.gemma4_fused_routing_cpu
+    gemma_routing_post_topk = torch.ops.sgl_kernel.gemma_routing_post_topk_cpu
 
 
 # Aligned with HF's implementation, using sliding window inclusive with the last token
@@ -269,7 +283,7 @@ class Gemma4MoE(nn.Module):
             # softmax(all)[topk] / sum(softmax(all)[topk]) = softmax(topk_logits),
             # so we softmax only the top-k logits (fewer kernel launches).
             if (
-                gating_output.is_cuda
+                (gating_output.is_cuda or _is_cpu)
                 and gating_output.dim() == 2
                 and gating_output.dtype
                 in (torch.float16, torch.bfloat16, torch.float32)
@@ -279,7 +293,7 @@ class Gemma4MoE(nn.Module):
             topk_logits, topk_ids = torch.topk(gating_output, k=topk, dim=-1)
 
             # Fused: softmax + per_expert_scale gather + mul + casts in one kernel
-            if topk_logits.is_cuda or topk_logits.is_xpu:
+            if _is_cpu or topk_logits.is_cuda or topk_logits.is_xpu:
                 return gemma_routing_post_topk(topk_logits, topk_ids, per_expert_scale)
 
             topk_weights = torch.nn.functional.softmax(topk_logits, dim=-1)
@@ -484,15 +498,14 @@ class Gemma4Attention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Fused Q/K/V RMSNorm: replaces three separate norm kernels with one.
-        # Preconditions for the fused path: tensors on CUDA or XPU (the kernel
-        # is pure Triton and lowers to both backends), q_norm/k_norm use the
+        # Preconditions for the fused path: q_norm/k_norm use the
         # standard norm*weight (scale_shift==0) and v_norm has weight=ones
         # (with_scale=False) — the canonical Gemma4 attention configuration.
         is_kv_shared = (
             self.is_kv_shared_layer and self.kv_shared_layer_index is not None
         )
         can_fuse_qkv_norm = (
-            (q.is_cuda or q.is_xpu)
+            (q.is_cuda or q.is_xpu or _is_cpu)
             and self.q_norm.scale_shift == 0.0
             and self.k_norm.scale_shift == 0.0
             and not self.v_norm.with_scale
@@ -809,7 +822,7 @@ class Gemma4DecoderLayer(nn.Module):
             # Fused: (rmsnorm(rmsnorm(h1,w1) + rmsnorm(h2,w2), w3) + residual) * scalar
             if (
                 not self.has_ple
-                and (hidden_states_1.is_cuda or hidden_states_1.is_xpu)
+                and (hidden_states_1.is_cuda or hidden_states_1.is_xpu or _is_cpu)
                 and hidden_states_1.dim() == 2
             ):
                 norm1 = self.post_feedforward_layernorm_1
@@ -842,7 +855,7 @@ class Gemma4DecoderLayer(nn.Module):
         if (
             not self.has_ple
             and self.moe is None
-            and (hidden_states.is_cuda or hidden_states.is_xpu)
+            and (hidden_states.is_cuda or hidden_states.is_xpu or _is_cpu)
             and hidden_states.dim() == 2
         ):
             # Fused: (post_ff_norm(h) + residual) * layer_scalar in one kernel
@@ -870,6 +883,27 @@ class Gemma4DecoderLayer(nn.Module):
 
             hidden_states = hidden_states * self.layer_scalar
         return hidden_states
+
+
+def _declare_k_eq_v_qkv_shards(
+    config: Gemma4TextConfig,
+    quant_config: Optional[QuantizationConfig],
+    layers_prefix: str,
+) -> None:
+    # K=V layers ship only q_proj and k_proj; load_weights copies K into V.
+    if not config.attention_k_eq_v:
+        return
+    if not reads_scoped_fused_shards(quant_config):
+        return
+    scoped = {}
+    for i, layer_type in enumerate(config.layer_types):
+        if layer_type == "full_attention":
+            attn = f"{layers_prefix}.{i}.self_attn"
+            scoped[f"{attn}.qkv_proj"] = [f"{attn}.q_proj", f"{attn}.k_proj"]
+    # Scoped keys first: AutoRound takes the first key found in the layer name.
+    quant_config.update_packed_modules_mapping(
+        {**scoped, **quant_config.packed_modules_mapping}
+    )
 
 
 class Gemma4TextModel(PreTrainedModel):
@@ -967,6 +1001,7 @@ class Gemma4TextModel(PreTrainedModel):
             self.per_layer_input_scale = None
             self.per_layer_projection_scale = None
 
+        _declare_k_eq_v_qkv_shards(config, quant_config, add_prefix("layers", prefix))
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Gemma4DecoderLayer(
@@ -1076,10 +1111,8 @@ class Gemma4TextModel(PreTrainedModel):
 
         This rank keeps only its own rows of the residual stream; each site
         returns the next GEMM's FP8 input for all rows. o_proj and down_proj
-        write their partial sums straight into the site's symmetric buffer. Same math as
-        Gemma4DecoderLayer.forward: the attention site rounds the
-        post-attention norm to bf16 before the add, the MLP site adds in fp32
-        and scales.
+        write their partial sums straight into the site's symmetric buffer. Rounded
+        to bf16 where Hugging Face's layer rounds.
         """
         fusion = self._ar_fusion
         kind = "decode" if forward_batch.forward_mode.is_decode() else "extend"
@@ -1111,7 +1144,6 @@ class Gemma4TextModel(PreTrainedModel):
                 layer.post_attention_layernorm.weight,
                 layer.pre_feedforward_layernorm.weight,
                 None,
-                round_a=True,
             )
             h = layer.mlp(x, output_tensor=partial_out)
             if idx + 1 < self.end_layer:
@@ -1121,7 +1153,6 @@ class Gemma4TextModel(PreTrainedModel):
                     layer.post_feedforward_layernorm.weight,
                     self.layers[idx + 1].input_layernorm.weight,
                     layer.layer_scalar,
-                    round_a=False,
                 )
             else:
                 x = fusion.final(
@@ -1327,11 +1358,6 @@ class Gemma4ForCausalLM(PreTrainedModel):
             "up_proj",
         ],
     }
-
-    # Gemma does not apply LoRA to the embedding layer.
-    embedding_modules = {}
-    embedding_padding_modules = []
-    supports_lora = False
 
     def __init__(
         self,
@@ -1650,9 +1676,6 @@ class Gemma4ForCausalLM(PreTrainedModel):
             return weight
         shard_size = (weight.shape[0] + tp_size - 1) // tp_size
         return weight[tp_rank * shard_size : (tp_rank + 1) * shard_size]
-
-    def get_embed(self):
-        return self._shard_weight(self.model.embed_tokens.weight)
 
     def get_embed_and_head(self, *, draft_embedding=None):
         if self.pp_group.world_size > 1:

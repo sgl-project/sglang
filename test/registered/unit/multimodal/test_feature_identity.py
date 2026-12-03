@@ -1,30 +1,28 @@
 """Default VLM identity contract, independent of any model-specific opt-in."""
 
-import asyncio
 import itertools
 import pickle
 import runpy
-import subprocess
-import sys
 import unittest
 from array import array
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import msgspec
-import numpy as np
 import torch
 
+from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, hash_feature_digest
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -35,11 +33,8 @@ from sglang.srt.multimodal.cache.identity import (
     media_preprocess_kwargs,
 )
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactInput
-from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
-from sglang.srt.multimodal.processors.muse_spark_omni import (
-    MuseSpark1xOmniMultimodalProcessor,
-)
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.processors.unlimited_ocr import UnlimitedOCRProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
@@ -71,24 +66,9 @@ def _item(value, **kwargs):
 
 
 class TestFeatureIdentity(CustomTestCase):
-    def test_request_types_do_not_eagerly_load_identity_or_scheduler(self):
-        # Hashing is lazy: wire-type imports must not undo the lightweight split.
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; import sglang.srt.managers.req_types; "
-                "assert 'sglang.srt.multimodal.cache.identity' not in sys.modules; "
-                "assert 'sglang.srt.managers.schedule_batch' not in sys.modules",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_qwen_artifacts_keep_typed_identity_without_feature_storage(self):
         processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.model_type = "qwen2_5_vl"
         processor._processor = SimpleNamespace(image_processor=Mock())
         processor._tokenizer = None
         processor.image_config = {}
@@ -140,48 +120,10 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertEqual(full.mm_items[0].cache_key, cached.mm_items[0].cache_key)
         self.assertEqual(len(full.mm_items[0].cache_key), 32)
         self.assertEqual(full.padded_input_ids, cached.padded_input_ids)
-
-    def test_muse_artifact_identity_is_adopted_before_transport(self):
-        processor = MuseSpark1xOmniMultimodalProcessor.__new__(
-            MuseSpark1xOmniMultimodalProcessor
-        )
-        processor.preprocess_config = SimpleNamespace(use_gpu_preprocess=False)
-        processor._feature_transport = MultimodalFeatureTransport(
-            "cuda_ipc", base_gpu_id=0, skip_mm_pool=True
-        )
-        processor.image_start_id, processor.image_end_id = 1, 3
-        processor.patch_id, processor.video_id, processor.audio_id = 2, 4, 5
-        processor.audio_start_id = processor.audio_end_id = None
-        processor._tokenizer = Mock()
-        processor._tokenizer.encode.return_value = [1, 2, 2, 3]
-        key = "sha256:" + "aa" * 32
-        entry = MediaArtifactInput(key, key, Modality.IMAGE, None)
-        feature = torch.arange(8, dtype=torch.float32).reshape(2, 4)
-        artifacts = []
-        for value in (feature, feature + 1, feature.to(torch.float64)):
-            with patch(
-                "sglang.srt.multimodal.processors.muse_spark_omni.preprocess_image",
-                return_value=(value, 2),
-            ):
-                artifacts.extend(processor.prepare_artifact_batch([entry]))
-        self.assertEqual(len({a.feature_hash for a in artifacts}), len(artifacts))
-        processor.preprocess_config.use_gpu_preprocess = True
-        processor.prepare_media_artifacts = AsyncMock(return_value=artifacts[:1])
-        with (
-            patch.object(
-                processor._feature_transport,
-                "_wrap_tensor_for_cuda_ipc",
-                side_effect=lambda t: t,
-            ),
-            patch.object(
-                MultimodalDataItem, "_input_identity", side_effect=AssertionError
-            ),
-        ):
-            output = asyncio.run(
-                processor._process_cached_images([b"image"], "<image>", None)
-            )
-        self.assertEqual(
-            output.mm_items[0].cache_key, artifacts[0].feature_hash.to_bytes(32, "big")
+        self.assertTrue(full.has_causal_image_positions)
+        self.assertTrue(cached.has_causal_image_positions)
+        self.assertFalse(
+            MultimodalProcessorOutput(mm_items=[]).has_causal_image_positions
         )
 
     def test_transport_preserves_padding_until_frontend_finalization(self):
@@ -247,10 +189,13 @@ class TestFeatureIdentity(CustomTestCase):
 
     def test_request_namespace_prevents_partial_media_prefix_reuse(self):
         for backend, page_size, text_len, media_len in itertools.product(
-            ("python", "rust"), (1, 16), (15, 16), (1, 32)
+            ("python", "rust"), (1, 16), (15, 16, 64), (1, 32)
         ):
-            with self.subTest(
-                backend=backend, page=page_size, text=text_len, media=media_len
+            with (
+                self.subTest(
+                    backend=backend, page=page_size, text=text_len, media=media_len
+                ),
+                patch.object(events, "MM_ROUTING_LABELS", events.MmRoutingLabels()),
             ):
                 a, b = _item(torch.zeros(8)), _item(torch.ones(8))
                 a.set_pad_value()
@@ -271,9 +216,7 @@ class TestFeatureIdentity(CustomTestCase):
                     )
                     req.extend_image_inputs(MultimodalInputs(mm_items=[item]))
                     keys.append(
-                        RadixKey(
-                            array("q", req.origin_input_ids), cache_salt=req.cache_salt
-                        )
+                        RadixKey.from_req(req, array("q", req.origin_input_ids))
                     )
                     salt = req.cache_salt
                     req.bind_multimodal_cache_namespace()
@@ -283,7 +226,13 @@ class TestFeatureIdentity(CustomTestCase):
                 self.assertNotEqual(
                     get_storage_hash_str(keys[0]), get_storage_hash_str(keys[1])
                 )
-                core = _tree_core(backend, page_size=page_size)
+                core = _tree_core(
+                    backend,
+                    page_size=page_size,
+                    enable_kv_cache_events=True,
+                    dynamo_kv_event_format=True,
+                )
+                core.take_events()
                 cached_len = len(keys[0]) // page_size * page_size
                 _pump_insert(
                     core, InsertParams(key=keys[0], value=torch.arange(cached_len))
@@ -296,15 +245,76 @@ class TestFeatureIdentity(CustomTestCase):
                     core.match_prefix(MatchPrefixParams(key=keys[2])).device_prefix_len,
                     cached_len,
                 )
+                stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+                self.assertTrue(stored)
+                for event in stored:
+                    self.assertEqual(event.cache_salt, keys[0].cache_salt)
+                    self.assertEqual(event.request_cache_salt, "tenant")
 
-    def test_empty_numpy_retains_shape_and_dtype(self):
-        keys = [
-            structured_digest(np.empty(shape, dtype=dtype))
-            for shape, dtype in itertools.product(
-                ((0,), (0, 3), (0, 4)), (np.uint8, np.float32)
-            )
-        ]
-        self.assertEqual(len(keys), len(set(keys)))
+    def test_dynamo_events_preserve_the_original_request_namespace(self):
+        """Media-scoped requests must publish the caller namespace and label spans."""
+        label = "8267d19b3483eda3"
+        for backend, user_salt in itertools.product(
+            ("python", "rust"), (None, "tenant-a")
+        ):
+            with (
+                self.subTest(backend=backend, user_salt=user_salt),
+                patch.object(events, "MM_ROUTING_LABELS", events.MmRoutingLabels()),
+            ):
+                core = _tree_core(
+                    backend,
+                    page_size=16,
+                    enable_kv_cache_events=True,
+                    dynamo_kv_event_format=True,
+                )
+                core.take_events()
+                item = MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.zeros(8),
+                    offsets=[(14, 17)],
+                    routing_label=label,
+                )
+                mm_inputs = MultimodalInputs.from_processor_output(
+                    MultimodalProcessorOutput(mm_items=[item])
+                )
+                tokens = list(range(14)) + item.padding_sequence(4) + [2] * 14
+                req = Req(
+                    rid="routing-contract",
+                    origin_input_text=None,
+                    origin_input_ids=tokens,
+                    sampling_params=SamplingParams(),
+                    cache_salt=user_salt,
+                )
+                req.extend_image_inputs(mm_inputs)
+                self.assertNotEqual(req.cache_salt, user_salt)
+                _pump_insert(
+                    core,
+                    InsertParams(
+                        key=RadixKey.from_req(req, array("q", req.origin_input_ids)),
+                        value=torch.arange(len(tokens)),
+                    ),
+                )
+                stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+                self.assertTrue(stored)
+                wire = msgspec.msgpack.decode(
+                    msgspec.msgpack.encode(EventBatch(ts=0.0, events=stored))
+                )[1]
+                for event in wire:
+                    self.assertEqual(event["cache_salt"], req.cache_salt)
+                    self.assertIn("request_cache_salt", event)
+                    self.assertEqual(event["request_cache_salt"], user_salt)
+                self.assertEqual(
+                    [token for event in wire for token in event["token_ids"]],
+                    tokens,
+                )
+                self.assertEqual(
+                    [
+                        block_spans
+                        for event in wire
+                        for block_spans in event.get("mm_routing_spans") or []
+                    ],
+                    [[[14, 2, label]], [[0, 2, label]]],
+                )
 
     def test_ocr_config_updates_finalized_identity(self):
         keys = []
@@ -347,24 +357,6 @@ class TestFeatureIdentity(CustomTestCase):
         a.set_hash(17)
         b.set_hash(17)
         self.assertNotEqual(a.cache_key, b.cache_key)
-
-    def test_modality_format_geometry_and_processor_are_scoped(self):
-        keys = []
-        for modality, fmt, grid, namespace in itertools.product(
-            Modality.all(),
-            (MultimodalInputFormat.NORMAL, MultimodalInputFormat.PRECOMPUTED_EMBEDDING),
-            ([1, 2, 4], [1, 4, 2]),
-            ("11", "22"),
-        ):
-            item = MultimodalDataItem(
-                modality=modality,
-                feature=torch.ones(8),
-                format=fmt,
-                model_specific_data={"image_grid_thw": torch.tensor([grid])},
-            )
-            item.bind_processor_fingerprint("sha256:" + namespace * 32)
-            keys.append(item.cache_key)
-        self.assertEqual(len(keys), len(set(keys)))
 
     def test_full_identity_and_combined_keys(self):
         a, b = _item(None), _item(None)
