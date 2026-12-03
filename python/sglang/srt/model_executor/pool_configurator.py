@@ -941,6 +941,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 get_kv_cache_quant_method,
                 resolve_kv_cache_quant,
             )
+            from sglang.srt.mem_cache.kv_cache_configurator import (
+                check_fp4_hybrid_swa_supported,
+            )
 
             quant_method = get_kv_cache_quant_method(
                 resolve_kv_cache_quant(kvc.kv_cache_dtype_str),
@@ -949,6 +952,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 page_size=kvc.page_size,
             )
             quant_method.configure_attention_backends_from_server_args(kvc.server_args)
+            check_fp4_hybrid_swa_supported(model_config, quant_method, tp_size)
 
             def fp4_costs(head_num: int, head_dim: int) -> tuple[int, int]:
                 fixed = quant_method.compute_cell_size(head_num, head_dim, 0, kv_size)

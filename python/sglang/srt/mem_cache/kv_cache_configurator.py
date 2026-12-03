@@ -407,6 +407,42 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
     return dcp_size // execution_width
 
 
+def check_fp4_hybrid_swa_supported(
+    model_config: ModelConfig, quant_method, attn_tp_size: int
+) -> None:
+    """Reject hybrid SWA setups that the FP4 KV pools cannot serve yet.
+
+    FlashInfer's dequant-workspace prefill (SM120, or a FlashInfer prefill
+    backend) reads one pool through one page table, which neither SWAKVPool
+    nor FlashInfer's sliding-window planner provides. Both FP4 sub-pools are
+    allocated with the full-attention head layout, so sliding-window layers
+    must share it.
+    """
+    if quant_method.needs_dequant_workspace():
+        raise NotImplementedError(
+            "FP4 KV cache with the hybrid SWA pool needs a prefill backend that "
+            "reads native FP4 (trtllm_mha on SM100). FlashInfer dequant-workspace "
+            "prefill, used on SM120 and by the flashinfer prefill backend, is not "
+            "supported with the hybrid SWA pool yet."
+        )
+    swa_layout = (
+        model_config.get_swa_num_kv_heads(attn_tp_size),
+        model_config.swa_head_dim,
+        model_config.swa_v_head_dim,
+    )
+    full_layout = (
+        model_config.get_num_kv_heads(attn_tp_size),
+        model_config.head_dim,
+        model_config.v_head_dim,
+    )
+    if model_config.is_hybrid_swa_compress or swa_layout != full_layout:
+        raise NotImplementedError(
+            "FP4 KV cache does not support SWA layers with their own head "
+            f"layout yet (sliding-window heads, head_dim, v_head_dim {swa_layout}; "
+            f"full attention {full_layout})."
+        )
+
+
 @dataclass(slots=True, kw_only=True)
 class KVCacheConfigurator:
     device: str
@@ -2780,11 +2816,9 @@ class KVCacheConfigurator:
             num_layers=self.layer_info.num_effective_layers
         )
         if quant_method is not None:
-            if self.is_hybrid_swa_compress:
-                raise NotImplementedError(
-                    "FP4 KV cache does not support SWA layers with their own "
-                    "head geometry yet."
-                )
+            check_fp4_hybrid_swa_supported(
+                self.model_config, quant_method, get_parallel().attn_tp_size
+            )
             kwargs["quant_method"] = quant_method
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids

@@ -1,5 +1,6 @@
 """NVFP4 KV cache pools: native FP4 data and block scales per sub-pool."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -130,3 +131,35 @@ def test_hybrid_swa_pool_raw_buffers_route_per_sub_pool():
         assert k_scale.data_ptr() == expected[2].data_ptr(), layer_id
         assert bool(k_fp4[loc].any()) == written, layer_id
         assert bool(v_scale.view(torch.uint8)[loc].any()) == written, layer_id
+
+
+def test_quantized_pool_rejects_hnd_layout():
+    """FP4 recipes allocate one packed row per token, while HND buffer
+    descriptors expect one row per page: reject the pair before allocating."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        NVFP4KVCacheMethod,
+    )
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    method = NVFP4KVCacheMethod(num_layers=2, device="cuda", page_size=64)
+    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+    with (
+        envs.SGLANG_USE_HND_KVCACHE.override(True),
+        pytest.raises(ValueError, match="SGLANG_USE_HND_KVCACHE"),
+    ):
+        MHATokenToKVPool(
+            size=128,
+            page_size=64,
+            dtype=torch.float4_e2m1fn_x2,
+            head_num=2,
+            head_dim=128,
+            layer_num=2,
+            device="cuda",
+            enable_memory_saver=False,
+            quant_method=method,
+        )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -5503,6 +5503,12 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 self.assertFalse(post_capture_kv_sizing_planned(args))
             args.disaggregation_mode = "null"
             self.assertTrue(post_capture_kv_sizing_planned(args))
+            # FP4 KV pools allocate before capture, so they keep the reserve.
+            for dtype in ("nvfp4", "fp4_mx_block16"):
+                args.kv_cache_dtype = dtype
+                self.assertFalse(post_capture_kv_sizing_planned(args))
+            args.kv_cache_dtype = "fp8_e4m3"
+            self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
         args = self._rounding_args(raw_mem_fraction=None, resolved_mem_fraction=0.9)

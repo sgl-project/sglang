@@ -2704,6 +2704,13 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 raise NotImplementedError(
                     "Post-capture KV backing is not supported for quantized KV cache."
                 )
+            if self.use_hnd:
+                # Quantized recipes allocate one row per token; the HND buffer
+                # descriptors expect one row per page.
+                raise ValueError(
+                    f"KV cache method {self.quant_method.name!r} does not support "
+                    "SGLANG_USE_HND_KVCACHE."
+                )
             self._create_quantized_buffers()
         else:
             self.k_scale_buffer = None

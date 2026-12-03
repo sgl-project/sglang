@@ -2181,6 +2181,13 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         return False
     if cfg.device != "cuda":
         return False
+    # FP4 KV pools are allocated before graph capture, so keep the graph reserve.
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        resolve_kv_cache_quant,
+    )
+
+    if resolve_kv_cache_quant(cfg.kv_cache_dtype) is not None:
+        return False
     if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
         return False
     if mla_enabled and not cfg.enable_unified_memory:

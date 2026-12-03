@@ -65,6 +65,7 @@ def _make_model_runner(
     swa_num_kv_heads=None,
     swa_head_dim=None,
     swa_v_head_dim=None,
+    is_hybrid_swa_compress=False,
     swa_full_tokens_ratio=0.5,
     page_size=1,
     mambaish_config=None,
@@ -113,6 +114,7 @@ def _make_model_runner(
     mc.swa_qk_rope_head_dim = swa_qk_rope_head_dim
     mc.attention_arch = AttentionArch.MLA if use_mla_backend else AttentionArch.MHA
     mc.is_hybrid_swa = is_hybrid_swa
+    mc.is_hybrid_swa_compress = is_hybrid_swa_compress
     mc.full_attention_layer_ids = (
         full_attention_layer_ids
         if full_attention_layer_ids is not None
@@ -394,32 +396,27 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(allocation_bytes(full_tokens), available)
         self.assertGreater(allocation_bytes(full_tokens + page_size), available)
 
-    def test_nvfp4_prices_each_sub_pool_with_the_fp4_method(self):
-        """An FP4 hybrid SWA pool is priced by the KV quant method (packed data,
-        block scales, and its once-per-pool workspace), not one byte per element."""
+    def _nvfp4_swa_pool_sizes(self, *, needs_dequant_workspace=False, **layout):
+        """Size an FP4 hybrid SWA pool (2 full + 3 sliding-window layers) for a
+        100 MB budget, with a fake FP4 method that costs 3 bytes per element
+        plus a 1000-byte-per-head workspace."""
         import torch
 
-        full_layers, swa_layers = 2, 3
+        layout = {"num_kv_heads": 4, "head_dim": 64, **layout}
         mr = _make_model_runner(
             self,
-            num_kv_heads=4,
-            head_dim=64,
             is_hybrid_swa=True,
-            full_attention_layer_ids=list(range(full_layers)),
-            swa_attention_layer_ids=list(range(full_layers, full_layers + swa_layers)),
-            swa_num_kv_heads=2,
-            swa_head_dim=128,
-            swa_v_head_dim=128,
+            full_attention_layer_ids=[0, 1],
+            swa_attention_layer_ids=[2, 3, 4],
             page_size=16,
+            **layout,
         )
         mr.kv_cache_dtype = torch.float4_e2m1fn_x2
         mr.kv_cache_dtype_str = "nvfp4"
 
-        def cell_size(head_num, head_dim, num_layers, kv_size):
-            return 3 * head_num * head_dim * num_layers + 1000 * head_num
-
         method = MagicMock()
-        method.compute_cell_size.side_effect = cell_size
+        method.compute_cell_size.side_effect = self._fp4_cell_size
+        method.needs_dequant_workspace.return_value = needs_dequant_workspace
         with (
             mock_cpu_env(kv_size=1),
             patch(
@@ -433,13 +430,41 @@ class TestHybridSWAConfigurator(CustomTestCase):
             )
 
             cfg = create_memory_pool_configurator(mr)
-            config = cfg.calculate_pool_sizes(10_000_000, page_size=16)
+            return cfg.calculate_pool_sizes(100_000_000, page_size=16)
 
-        used = config.full_max_total_num_tokens * cell_size(
-            4, 64, full_layers, 1
-        ) + config.swa_max_total_num_tokens * cell_size(2, 128, swa_layers, 1)
-        self.assertLessEqual(used, 10_000_000)
-        self.assertGreater(used, 10_000_000 * 0.99)
+    @staticmethod
+    def _fp4_cell_size(head_num, head_dim, num_layers, kv_size):
+        return 3 * head_num * head_dim * num_layers + 1000 * head_num
+
+    def test_nvfp4_prices_each_sub_pool_with_the_fp4_method(self):
+        """An FP4 hybrid SWA pool is priced by the KV quant method (packed data,
+        block scales, and its once-per-pool workspace), not one byte per element."""
+        config = self._nvfp4_swa_pool_sizes()
+
+        used = config.full_max_total_num_tokens * self._fp4_cell_size(
+            4, 64, 2, 1
+        ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
+
+    def test_nvfp4_rejects_sliding_window_layout_unlike_full(self):
+        """Both FP4 sub-pools are allocated with the full-attention layout, so a
+        sliding-window layout that differs (Step3p5's head count, Gemma 4's
+        head_dim) is rejected instead of priced at a size it won't get."""
+        for layout in (
+            {"swa_num_kv_heads": 2},
+            {"swa_head_dim": 128, "swa_v_head_dim": 128},
+            {"is_hybrid_swa_compress": True},
+        ):
+            with self.subTest(**layout):
+                with self.assertRaisesRegex(NotImplementedError, "head layout"):
+                    self._nvfp4_swa_pool_sizes(**layout)
+
+    def test_nvfp4_rejects_dequant_workspace_prefill(self):
+        """FlashInfer dequant-workspace prefill (SM120, or the flashinfer prefill
+        backend) cannot read the hybrid SWA pool: reject it at startup."""
+        with self.assertRaisesRegex(NotImplementedError, "dequant-workspace"):
+            self._nvfp4_swa_pool_sizes(needs_dequant_workspace=True)
 
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
