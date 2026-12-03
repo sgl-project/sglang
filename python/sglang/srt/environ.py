@@ -1829,6 +1829,9 @@ class Envs:
     # ===================================================================
     # Kernel selection and fused backends
     # ===================================================================
+    # Score QSA (Qwen4-Exp) indexer logits for decode and target-verify rows with a
+    # tcgen05 kernel instead of TileLang (fp8_e4m3 indexer cache, SM100 / SM103).
+    SGLANG_ENABLE_QSA_INDEX_SCORE_DECODE_CUDA = EnvBool(False)
     # MiniCPM sparse attention developer switches
     SGLANG_MINICPM_FUSE_TOPK = EnvBool(False)
     SGLANG_MINICPM_DENSE_AS_SPARSE = EnvBool(False)

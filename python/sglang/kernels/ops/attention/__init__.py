@@ -418,6 +418,18 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.qsa_index_score_decode",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.qsa_index_score:qsa_index_score_decode",
+        # tcgen05 scoring; built and checked on SM100 and SM103.
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((10, 0), (10, 3))
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.fused_k_indexer_norm_rope",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsa.indexer_k:fused_k_indexer_norm_rope",

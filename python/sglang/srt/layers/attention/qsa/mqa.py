@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_gfx942_supported,
@@ -708,6 +709,21 @@ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
     return _DECODE_CTAS_PER_ROW_LEVELS[-1]
 
 
+def _decode_logits(
+    q: torch.Tensor, max_model_len: int, min_scored_len: int
+) -> torch.Tensor:
+    if min_scored_len > 0:
+        return torch.empty(
+            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+        )
+    return torch.full(
+        (q.shape[0], max_model_len),
+        -float("inf"),
+        dtype=torch.float32,
+        device=q.device,
+    )
+
+
 def tilelang_qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -736,17 +752,7 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
-    if min_scored_len > 0:
-        logits = torch.empty(
-            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
-        )
-    else:
-        logits = torch.full(
-            (q.shape[0], max_model_len),
-            -float("inf"),
-            dtype=torch.float32,
-            device=q.device,
-        )
+    logits = _decode_logits(q, max_model_len, min_scored_len)
     # MI355X: four wavefronts per CTA (about 1.5x) and consecutive groups per CTA over
     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
     # groups per CTA up to 48 rows, four above: measured fastest at each row count
@@ -824,6 +830,62 @@ def tilelang_qsa_mqa_decode(
     return logits
 
 
+# The tcgen05 scorer keeps 3 ints per row in shared memory beside its 144 KiB stage
+# ring; 4096 rows fit in the 227 KiB of an SM100 / SM103 block at any grouping.
+_CUDA_DECODE_MAX_ROWS = 4096
+
+
+def _use_cuda_decode(
+    q: torch.Tensor, k_cache: torch.Tensor, num_query_heads: Optional[int]
+) -> bool:
+    return (
+        envs.SGLANG_ENABLE_QSA_INDEX_SCORE_DECODE_CUDA.get()
+        and q.is_cuda
+        and q.shape[0] <= _CUDA_DECODE_MAX_ROWS
+        and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3))
+        and q.dtype == torch.float8_e4m3fn
+        and k_cache.dtype == torch.float8_e4m3fn
+        and q.shape[-1] == 128
+        and k_cache.shape[1] == 16
+        and (q.shape[1] if num_query_heads is None else num_query_heads) == 4
+    )
+
+
+def cuda_qsa_mqa_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_model_len: int,
+    score_scale: Optional[float] = None,
+    *,
+    min_scored_len: int = 0,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    """FP8 ``tilelang_qsa_mqa_decode`` with the same contract and values; a request's
+    ``rows_per_request`` consecutive rows read the pages of its last (longest) row."""
+
+    from sglang.kernels.ops.attention.qsa_index_score import qsa_index_score_decode
+
+    _validate_decode_inputs(q, k_cache, page_table, context_lens)
+    logits = _decode_logits(q, max_model_len, min_scored_len)
+    if not q.shape[0] or not max_model_len:
+        return logits
+    grouped = 1 <= rows_per_request <= 4 and q.shape[0] % rows_per_request == 0
+    group_rows = rows_per_request if grouped else 1
+    qsa_index_score_decode(
+        q.contiguous(),
+        k_cache.contiguous(),
+        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+        logits,
+        float(score_scale or math.sqrt(q.shape[-1])),
+        group_rows=group_rows,
+        min_scored_len=min_scored_len,
+    )
+    return logits
+
+
 def qsa_mqa_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -878,6 +940,17 @@ def qsa_mqa_decode(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+    if _use_cuda_decode(q, k_cache, num_query_heads):
+        return cuda_qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
+            rows_per_request=rows_per_request,
+        )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
             q,
