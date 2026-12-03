@@ -70,6 +70,7 @@ from sglang.srt.arg_groups.mamba_hook import (
     handle_mamba_backend,
 )
 from sglang.srt.arg_groups.memory_hook import (
+    default_unset_max_prefill_tokens,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
@@ -4200,13 +4201,19 @@ class TestPipelineParallelPrefillCudaGraphPolicy(CustomTestCase):
 
 
 class TestPrefillTokenBudget(CustomTestCase):
-    def test_cli_budget_covers_a_chunk_and_preserves_larger_caps(self):
+    # #52964 raises the budget to the chunk size so that the default always
+    # covers one chunk; the default still is. A budget the caller set is kept
+    # below the chunk, since it only bounds how many requests one prefill batch
+    # admits: one request still takes a whole chunk. PP dynamic chunking and
+    # dLLM also cap one request's chunk by it, so there it is still raised.
+    def test_default_budget_covers_a_chunk_and_set_caps_are_kept(self):
         cases = (
             (None, None, 16384),
             (-1, 8192, 8192),
             (8192, None, 16384),
             (32000, None, 32000),
-            (32000, 16000, 32000),
+            (32000, 16000, 16000),
+            (32000, 16384, 16384),
             (32000, 64000, 64000),
         )
         for chunk, cap, expected in cases:
@@ -4221,10 +4228,79 @@ class TestPrefillTokenBudget(CustomTestCase):
                 self.assertEqual(
                     resolution_result(args, "max_prefill_tokens"), expected
                 )
-                self.assertEqual(args.max_prefill_tokens, cap or 16384)
+                self.assertEqual(
+                    resolution_result(args, "_max_prefill_tokens_explicitly_set"),
+                    cap is not None,
+                )
+                self.assertEqual(args.max_prefill_tokens, cap)
 
-    def test_rerun_after_a_chunk_shrink_refits_to_the_raw_cap(self):
+    def test_every_entry_point_keeps_a_set_cap(self):
+        # Engine(**kwargs), HttpServerEngineAdapter and Ray build ServerArgs directly.
+        built = ServerArgs(
+            model_path="dummy", chunked_prefill_size=32768, max_prefill_tokens=16384
+        )
+        unset = ServerArgs(model_path="dummy", chunked_prefill_size=32768)
+        abbreviated = prepare_server_args(
+            [
+                "--model-path",
+                "dummy",
+                "--chunked-prefill-size",
+                "32768",
+                "--max-prefill-tok=16384",
+            ]
+        )
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            f.write(
+                "model-path: dummy\nchunked-prefill-size: 32768\n"
+                "max-prefill-tokens: 16384\n"
+            )
+        self.addCleanup(os.unlink, f.name)
+        configured = prepare_server_args(["--config", f.name])
+        for args, expected in (
+            (built, 16384),
+            (abbreviated, 16384),
+            (configured, 16384),
+            (unset, 32768),
+        ):
+            args.resolve_once()
+            self.assertEqual(resolution_result(args, "max_prefill_tokens"), expected)
+
+    def test_modes_where_the_budget_caps_one_request_still_raise_it(self):
+        for modes in (
+            dict(pp_size=2, enable_dynamic_chunking=True),
+            dict(dllm_algorithm="LowConfidence"),
+        ):
+            with self.subTest(**modes):
+                args = ServerArgs(
+                    model_path="dummy",
+                    chunked_prefill_size=32768,
+                    max_prefill_tokens=16384,
+                    **modes,
+                )
+                default_unset_max_prefill_tokens(args)
+                finalize_prefill_token_budget(args)
+                self.assertEqual(resolution_result(args, "max_prefill_tokens"), 32768)
+        # Dynamic chunking without pipeline parallelism does not run.
+        args = ServerArgs(
+            model_path="dummy",
+            chunked_prefill_size=32768,
+            max_prefill_tokens=16384,
+            enable_dynamic_chunking=True,
+        )
+        default_unset_max_prefill_tokens(args)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 16384)
+
+    def test_non_positive_budget_is_rejected(self):
+        for value in (0, -1):
+            with self.subTest(value=value):
+                args = ServerArgs(model_path="dummy", max_prefill_tokens=value)
+                with self.assertRaisesRegex(ValueError, "at least 1"):
+                    args.resolve_once()
+
+    def test_rerun_after_a_chunk_shrink_refits_to_the_default(self):
         args = ServerArgs(model_path="dummy", chunked_prefill_size=128000)
+        default_unset_max_prefill_tokens(args)
         declare_resolution(args, "attention_dp", chunked_prefill_size=32000)
         with self.assertLogs("sglang.srt.arg_groups.memory_hook", "INFO") as logs:
             finalize_prefill_token_budget(args)
@@ -4234,7 +4310,7 @@ class TestPrefillTokenBudget(CustomTestCase):
         declare_resolution(args, "shrink", chunked_prefill_size=8192)
         finalize_prefill_token_budget(args)
         self.assertEqual(resolution_result(args, "max_prefill_tokens"), 16384)
-        self.assertEqual(args.max_prefill_tokens, 16384)
+        self.assertIsNone(args.max_prefill_tokens)
         decisions = len(args._resolved_overrides)
         finalize_prefill_token_budget(args)
         self.assertEqual(len(args._resolved_overrides), decisions)
