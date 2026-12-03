@@ -12,6 +12,7 @@ if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule_packed_decode,
+        fused_recurrent_gdn_int8_packed_decode,
     )
     from sglang.kernels.ops.attention.linear.fused_recurrent_linear_replayssm import (
         fused_recurrent_linear_replayssm_decode,
@@ -73,6 +74,40 @@ _gdn_packed_decode_op = register_custom_op(
     _gdn_packed_decode,
     op_name="gdn_packed_decode",
     mutates_args=["initial_state", "out"],
+)
+
+
+def _gdn_int8_packed_decode(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: float,
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+    out: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+) -> None:
+    fused_recurrent_gdn_int8_packed_decode(
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=scale,
+        h_q=h_q,
+        h_scale=h_scale,
+        out=out,
+        ssm_state_indices=ssm_state_indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+
+_gdn_int8_packed_decode_op = register_custom_op(
+    _gdn_int8_packed_decode,
+    op_name="gdn_int8_packed_decode",
+    mutates_args=["h_q", "h_scale", "out"],
 )
 
 
@@ -164,6 +199,31 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 write_pos=replayssm_write_pos,
                 force_flush=replayssm_force_flush,
                 use_qk_l2norm_in_kernel=True,
+            )
+            return out.transpose(0, 1)
+
+        ssm_scales = kwargs.get("ssm_scales")
+        if ssm_scales is not None:
+            if ssm_states.dtype != torch.int8:
+                raise ValueError(
+                    f"Unsupported quantized ssm_states dtype: {ssm_states.dtype}; expected torch.int8"
+                )
+            fn = (
+                _gdn_int8_packed_decode_op
+                if torch.compiler.is_compiling()
+                else _gdn_int8_packed_decode
+            )
+            fn(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                scale=scale,
+                h_q=ssm_states,
+                h_scale=ssm_scales,
+                out=out,
+                ssm_state_indices=cache_indices,
             )
             return out.transpose(0, 1)
 
