@@ -20,10 +20,10 @@ from sglang.multimodal_gen.configs.models.dits.cosmos_dreams import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos_dreams import (
     CosmosDreamsConfig,
+    training_kv_window,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos_dreams_transfer import (
     CosmosDreamsTransferConfig,
-    training_kv_window,
 )
 from sglang.multimodal_gen.configs.sample.cosmos_dreams_transfer import (
     CosmosDreamsTransferSamplingParams,
@@ -254,6 +254,10 @@ class TestCosmosDreamsTransferHistory(unittest.TestCase):
             with open(os.path.join(root, "config.json"), "w") as f:
                 json.dump({"model": {"config": {"kv_cache_inference_size": None}}}, f)
             self.assertEqual(training_kv_window(root), (None, 0))
+            with open(os.path.join(root, "config.json"), "w") as f:
+                json.dump({"model": {"config": {"kv_cache_inference_size": "51"}}}, f)
+            with self.assertRaisesRegex(ValueError, "kv_cache_inference_size"):
+                training_kv_window(root)
         self.assertEqual(training_kv_window(None), (None, 0))
 
 
@@ -346,6 +350,11 @@ class TestTransferFramesAndHistory(unittest.TestCase):
 
     def test_missing_video_has_no_fps(self):
         self.assertIsNone(read_video_fps("/nonexistent/control.mp4"))
+
+    def test_url_is_never_probed_for_fps(self):
+        with mock.patch("imageio.v3.immeta") as immeta:
+            self.assertIsNone(read_video_fps("https://example.com/control.mp4"))
+        immeta.assert_not_called()
 
     def test_synthetic_control_matches_warmup_request(self):
         frames = synthetic_control_frames(num_frames=17, height=480, width=832)

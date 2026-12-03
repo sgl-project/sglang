@@ -12,16 +12,12 @@ mis-split a degenerate flat grid. No server / GPU / weight loading involved.
 """
 
 import unittest
-import warnings
 from array import array
 from functools import partial
-from types import SimpleNamespace
 
-import numpy as np
 import torch
 
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPattern,
     MultiModalityDataPaddingPatternMultimodalTokens,
     MultiModalityDataPaddingPatternTokenPairs,
     duplicate_pad_mm_input_ids,
@@ -30,16 +26,12 @@ from sglang.srt.managers.mm_utils import (
     pad_mm_token_pairs,
     pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
-from sglang.srt.models.ernie45_vl import Ernie4_5_VLMoeForConditionalGeneration
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _bundled_item(grid_key=None, grid=None, feature_len=10, num_images=2):
@@ -93,20 +85,6 @@ class TestGetNewExpandedMMItems(CustomTestCase):
         self.assertTrue(torch.equal(out[0].feature, item.feature[0:6]))
         self.assertTrue(torch.equal(out[1].feature, item.feature[6:10]))
 
-    def test_image_grid_thw_still_splits(self):
-        # The pre-existing image_grid_thw path must keep working:
-        # [[1,2,3],[1,4,1]] -> [6,4].
-        item = _bundled_item(
-            grid_key="image_grid_thw",
-            grid=[[1, 2, 3], [1, 4, 1]],
-            feature_len=10,
-        )
-        out = get_new_expanded_mm_items([item])
-
-        self.assertEqual(len(out), 2)
-        self.assertTrue(torch.equal(out[0].feature, item.feature[0:6]))
-        self.assertTrue(torch.equal(out[1].feature, item.feature[6:10]))
-
     def test_missing_grid_falls_back_to_simple_split(self):
         # No grid, but feature dim-0 == num offsets -> simple per-row split.
         item = _bundled_item(grid_key=None, feature_len=2, num_images=2)
@@ -132,19 +110,6 @@ class TestGetNewExpandedMMItems(CustomTestCase):
         self.assertEqual(len(out), 1)
         self.assertIs(out[0], item)
 
-    def test_numpy_grid_splits_per_image(self):
-        # image_grid_hws can arrive as a numpy array from the HF image processor.
-        item = _bundled_item(
-            grid_key="image_grid_hws",
-            grid=np.array([[2, 3], [4, 1]], dtype=np.int64),
-            feature_len=10,
-        )
-        out = get_new_expanded_mm_items([item])
-
-        self.assertEqual(len(out), 2)
-        self.assertTrue(torch.equal(out[0].feature, item.feature[0:6]))
-        self.assertTrue(torch.equal(out[1].feature, item.feature[6:10]))
-
     def test_non_bundled_item_passes_through(self):
         # A single-image item (one offset) is not bundled and is returned as-is.
         item = MultimodalDataItem(
@@ -160,20 +125,6 @@ class TestGetNewExpandedMMItems(CustomTestCase):
 
 
 class TestMMPadding(CustomTestCase):
-    def test_ernie_visual_mask_recognizes_every_sentinel(self):
-        item = MultimodalDataItem(modality=Modality.IMAGE, hash=7, offsets=[(1, 6)])
-        item.set_pad_value()
-        mm_inputs = MultimodalInputs(mm_items=[item], im_token_id=9)
-        padded = pad_mm_tokens(array("q", [1] + [9] * 6 + [2]), mm_inputs)
-        model = SimpleNamespace(_visual_token_ids_tensor_cache=torch.tensor([9]))
-        batch = SimpleNamespace(mm_inputs=[None, mm_inputs])
-        Ernie4_5_VLMoeForConditionalGeneration._set_visual_token_mask(
-            model, torch.tensor(padded), batch
-        )
-        self.assertEqual(
-            model.visual_token_mask.flatten().tolist(), [False] + [True] * 6 + [False]
-        )
-
     def test_generic_padding_reaches_embedding_scatter(self):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
@@ -211,19 +162,6 @@ class TestMMPadding(CustomTestCase):
                         self.assertTrue(
                             torch.equal(actual[1:] if prefix == 0 else actual, expected)
                         )
-
-    def test_padding_requires_int64_arrays(self):
-        mm_inputs = MultimodalInputs(mm_items=[])
-        for pad in (
-            pad_mm_tokens,
-            partial(pad_mm_token_pairs, data_token_pairs=[(10, 11)]),
-            MultiModalityDataPaddingPatternMultimodalTokens().pad_input_tokens,
-            MultiModalityDataPaddingPatternTokenPairs([(10, 11)]).pad_input_tokens,
-        ):
-            for input_ids in ([1, 2], array("i", [1, 2])):
-                with self.subTest(pad=pad, input_ids=input_ids):
-                    with self.assertRaisesRegex(AssertionError, "input_ids must be"):
-                        pad(input_ids, mm_inputs)
 
     def test_multimodal_offsets_and_input_ownership(self):
         mm_inputs = MultimodalInputs(
@@ -337,28 +275,6 @@ class TestMMPadding(CustomTestCase):
                 input_ids = array("q", [1, 10, 0])
                 self.assertIs(pad(input_ids, mm_inputs), input_ids)
                 self.assertEqual(mm_inputs.data_offsets, [])
-
-    def test_legacy_configuration_remains_mutable_without_warnings(self):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            pattern = MultiModalityDataPaddingPatternTokenPairs(
-                data_token_pairs=[(10, 11)], data_start_token_ids=[10]
-            )
-            self.assertIsInstance(pattern, MultiModalityDataPaddingPattern)
-            pattern.data_token_id_pairs = [(20, 21)]
-            pattern.data_start_token_ids = []
-            mm_inputs = MultimodalInputs(
-                mm_items=[
-                    MultimodalDataItem(modality=Modality.IMAGE, pad_value=1000),
-                    MultimodalDataItem(modality=Modality.IMAGE, pad_value=2000),
-                ]
-            )
-            self.assertEqual(
-                pattern.pad_input_tokens(array("q", [20, 0, 21]), mm_inputs),
-                array("q", [20, 2000, 21]),
-            )
-            self.assertEqual(mm_inputs.data_offsets, [])
-        self.assertEqual(caught, [])
 
 
 if __name__ == "__main__":

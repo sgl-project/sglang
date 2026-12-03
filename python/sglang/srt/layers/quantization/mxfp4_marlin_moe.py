@@ -1,24 +1,28 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch.nn import Module
 
 from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import log_info_on_rank0, round_up, set_weight_attrs
+from sglang.srt.utils import log_info_on_rank0, round_up
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
+    from sglang.srt.layers.moe.utils import RoutingMethodType
 
 logger = logging.getLogger(__name__)
 
 
-def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
-    """Build the Marlin quant_info for an MXFP4 MoE layer.
+def build_marlin_moe_quant_info(
+    layer: Module, weight_bits: int = 4, quant_type_id: Optional[int] = None
+) -> MarlinMoeQuantInfo:
+    """Build Marlin quant_info for MXFP4, MXFP8 or block FP8 MoE experts.
 
     Single source for the runner inputs shared by the marlin path of
     ``Mxfp4MoEMethod.apply`` and :class:`Mxfp4MarlinMoEMethod`, including
@@ -33,7 +37,8 @@ def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
         w2_scales=layer.w2_weight_scale,
         w13_g_idx_sort_indices=None,
         w2_g_idx_sort_indices=None,
-        weight_bits=4,
+        weight_bits=weight_bits,
+        quant_type_id=quant_type_id,
         is_k_full=True,
         w13_bias=getattr(layer, "w13_weight_bias", None),
         w2_bias=getattr(layer, "w2_weight_bias", None),
@@ -55,6 +60,14 @@ class Mxfp4MarlinMoEMethod:
         from sglang.srt.layers.moe.moe_runner import MoeRunner
 
         self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
+
+    def get_moe_runner_backend(self, layer):
+        return self.runner.runner_backend
+
+    def get_moe_routing_method_type(
+        self, layer: Module, requested_method: RoutingMethodType | None
+    ) -> RoutingMethodType | None:
+        return requested_method
 
     def create_weights(
         self,

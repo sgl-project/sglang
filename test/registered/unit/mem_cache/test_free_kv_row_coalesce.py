@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -31,6 +31,7 @@ class _RowCache(BasePrefixCache):
 
     def __init__(self, allocator, req_to_token):
         self.token_to_kv_pool_allocator = allocator
+        self.logical_page_size = allocator.page_size
         self.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
 
     def reset(self):
