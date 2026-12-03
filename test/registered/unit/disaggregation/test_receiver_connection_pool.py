@@ -99,6 +99,7 @@ def _fetching_receiver(connection_pool):
     receiver.target_tp_rank = 0
     receiver.target_tp_ranks = [0]
     receiver.target_pp_ranks = [0]
+    receiver.prefill_info = SimpleNamespace(required_dst_info_num_by_tp=None)
     receiver._connection_pool_entries = {}
     receiver.fetch_count = 0
     return receiver
