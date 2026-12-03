@@ -65,12 +65,7 @@ GROUP_SIZE = 32  # MXFP4 block size
 
 @pytest.fixture
 def stated_tp_group():
-    """A TP group for a test that runs in a process without one.
-
-    The production call passes the group *into* `use_symmetric_memory`, so
-    stubbing that context manager does not stop the read -- the argument is
-    evaluated first. Stating it on the context answers every spelling.
-    """
+    """Provide a TP-group placeholder for kernels with mocked symmetric memory."""
     from sglang.srt.runtime_context import get_parallel
 
     with get_parallel().override(tp_group=None):
@@ -178,7 +173,7 @@ def _round_up(x, base):
     return ((x + base - 1) // base) * base
 
 
-def _build_method(num_experts, hidden, inter, *, use_humming=False):
+def _build_method(num_experts, hidden, inter, *, layer=None, use_humming=False):
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     method = Mxfp4MoEMethod.__new__(Mxfp4MoEMethod)
@@ -193,16 +188,17 @@ def _build_method(num_experts, hidden, inter, *, use_humming=False):
     method._padded_hidden = _round_up(hidden, 128)
     method._padded_intermediate = _round_up(inter, 128)
     method.use_flashinfer = True
-    method.runner = _build_flashinfer_mxfp4_runner(num_experts, hidden, inter)
+    method.runner = _build_flashinfer_mxfp4_runner(num_experts, hidden, inter, layer)
     return method
 
 
-def _build_flashinfer_mxfp4_runner(num_experts, hidden, inter):
+def _build_flashinfer_mxfp4_runner(num_experts, hidden, inter, layer=None):
     """Construct a real MoeRunner bound to the flashinfer_mxfp4 fused func.
 
     Bypasses ``create_moe_runner`` (which needs a live server arg context)
     and wires the runner with a minimal MoeRunnerConfig sufficient for the
-    cutlass SM90 fused func, which only reads dispatch_output / quant_info.
+    cutlass SM90 fused func. The func reads the layer's MoE placement off the
+    config, so the layer states itself here the way `FusedMoE` does.
     """
     import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -217,6 +213,7 @@ def _build_flashinfer_mxfp4_runner(num_experts, hidden, inter):
         top_k=None,
         activation="silu",
         is_gated=True,
+        layer=layer,
     )
     return MoeRunner(MoeRunnerBackend.FLASHINFER_MXFP4, cfg)
 
@@ -304,7 +301,7 @@ def test_process_weights_matches_direct_interleave(num_experts, hidden, inter):
     layer = _build_mock_layer(
         num_experts, hidden, inter, w13, w2, w13_s, w2_s, w13_b, w2_b
     )
-    method = _build_method(num_experts, hidden, inter)
+    method = _build_method(num_experts, hidden, inter, layer=layer)
     method._process_weights_for_sm90_cutlass(layer)
 
     N_pad = _round_up(inter, 128)
@@ -359,6 +356,7 @@ def test_apply_sm90_cutlass_matches_flashinfer_direct(
     here we just verify that ``apply`` calls the kernel with the right
     arguments (incl. input padding + output trim)."""
     import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as fi_cutlass_mod
+    from sglang.srt.runtime_context import get_context
 
     # Bypass symmetric-memory / TP-group in the fused-func module, which is where
     # the kernel call lives.
@@ -380,12 +378,13 @@ def test_apply_sm90_cutlass_matches_flashinfer_direct(
     layer = _build_mock_layer(
         num_experts, hidden, inter, w13, w2, w13_s, w2_s, w13_b, w2_b
     )
-    method = _build_method(num_experts, hidden, inter)
+    method = _build_method(num_experts, hidden, inter, layer=layer)
     method._process_weights_for_sm90_cutlass(layer)
 
-    out_sglang = method._apply_sm90_cutlass(
-        layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
-    ).hidden_states
+    with get_context().override_server_args():
+        out_sglang = method._apply_sm90_cutlass(
+            layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
 
     # ---- FlashInfer-direct reference using the same processed weights ----
     K_pad = method._padded_hidden
@@ -449,7 +448,7 @@ def test_process_weights_humming_matches_flashinfer_direct():
     layer = _build_mock_layer(
         num_experts, hidden, inter, w13, w2, w13_s, w2_s, w13_b, w2_b
     )
-    method = _build_method(num_experts, hidden, inter, use_humming=True)
+    method = _build_method(num_experts, hidden, inter, layer=layer, use_humming=True)
     method._process_weights_for_sm90_cutlass(layer)
 
     # GPT-OSS loads pair-wise [gate, up]; FlashInfer consumes halved [up; gate].
@@ -489,7 +488,7 @@ def test_humming_padding_preserves_per_expert_residual():
     layer = _build_mock_layer(
         num_experts, hidden, inter, w13, w2, w13_s, w2_s, w13_b, w2_b
     )
-    method = _build_method(num_experts, hidden, inter, use_humming=True)
+    method = _build_method(num_experts, hidden, inter, layer=layer, use_humming=True)
     method._process_weights_for_sm90_cutlass(layer)
 
     assert torch.equal(layer.w13_humming_residual_scale, expected_w13_residual * 64.0)
@@ -577,7 +576,7 @@ def test_humming_range_ignores_prerounded_hidden_tail():
         layer = _build_mock_layer(
             E, hidden_rounded, inter, w13, w2, w13_s, w2_s, w13_b, w2_b
         )
-        method = _build_method(E, hidden_rounded, inter, use_humming=True)
+        method = _build_method(E, hidden_rounded, inter, layer=layer, use_humming=True)
         # What create_weights records from layer.hidden_size_unpadded.
         method._unpadded_hidden = hidden_real
         method._process_weights_for_sm90_cutlass(layer)
@@ -610,6 +609,7 @@ def test_apply_sm90_humming_matches_flashinfer_direct(
 ):
     """SGLang must forward the five Humming scales and enable the new kernel."""
     import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as fi_cutlass_mod
+    from sglang.srt.runtime_context import get_context
 
     monkeypatch.setattr(
         fi_cutlass_mod, "use_symmetric_memory", lambda *a, **kw: nullcontext()
@@ -632,11 +632,12 @@ def test_apply_sm90_humming_matches_flashinfer_direct(
     )
     layer.moe_ep_size = ep_size
     layer.moe_ep_rank = ep_rank
-    method = _build_method(num_experts, hidden, inter, use_humming=True)
+    method = _build_method(num_experts, hidden, inter, layer=layer, use_humming=True)
     method._process_weights_for_sm90_cutlass(layer)
-    out_sglang = method._apply_sm90_cutlass(
-        layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
-    ).hidden_states
+    with get_context().override_server_args():
+        out_sglang = method._apply_sm90_cutlass(
+            layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
 
     padded_hidden = method._padded_hidden
     x_ref = (
@@ -789,12 +790,14 @@ def test_dsv4_apply_matches_flashinfer_direct(
     layer.moe_tp_rank = 0
     layer.moe_ep_size = 1
     layer.moe_ep_rank = 0
+    method.runner.config.layer = layer
 
     method.process_weights_after_loading(layer)
 
-    out_sglang = method.apply(
-        layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
-    ).hidden_states
+    with get_context().override_server_args():
+        out_sglang = method.apply(
+            layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
 
     # ---- Direct FlashInfer reference ----
     w13_s_u8 = w31_s.view(torch.uint8)
@@ -840,14 +843,15 @@ def test_dsv4_apply_matches_flashinfer_direct(
     not HAS_CORRECTED_HUMMING_API,
     reason="requires corrected per-expert Humming API from FlashInfer >= 0.6.18",
 )
-def test_dsv4_process_weights_humming_matches_flashinfer_direct():
+@pytest.mark.parametrize("num_experts", [1, 4, 5])
+def test_dsv4_process_weights_humming_matches_flashinfer_direct(num_experts):
     """DSv4's native [up; gate] layout must use the same #3738 transform."""
     from types import SimpleNamespace
 
     import sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe as ds_mod
     from sglang.srt.runtime_context import get_context
 
-    num_experts, hidden, inter = 4, 256, 256
+    hidden, inter = 256, 256
     w13, w2, w13_s, w2_s = _make_random_dsv4_mxfp4(num_experts, hidden, inter)
     w1, w3 = w13.chunk(2, dim=1)
     w1_s, w3_s = w13_s.chunk(2, dim=1)
@@ -882,6 +886,39 @@ def test_dsv4_process_weights_humming_matches_flashinfer_direct():
     assert torch.equal(layer.w2_weight_scale_inv, ref_w2_s)
     assert torch.equal(layer.w13_humming_residual_scale, ref_w13_residual * 64.0)
     assert torch.equal(layer.w2_humming_residual_scale, ref_w2_residual * 64.0)
+
+
+@pytest.mark.skipif(not HAS_CORRECTED_HUMMING_API, reason="Humming API required")
+@pytest.mark.parametrize("chunk_size", [None, 1, 4, 16])
+def test_humming_expert_chunks_reduce_peak_memory(chunk_size):
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+        _preprocess_humming_in_expert_chunks,
+    )
+
+    weight, _, scale, _ = _make_random_dsv4_mxfp4(9, 512, 512)
+    weight, scale = weight.view(torch.uint8), scale.view(torch.uint8)
+    preprocess_humming(weight[:1], scale[:1])
+
+    def measure(operation):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        initial = torch.cuda.memory_allocated()
+        outputs = operation()
+        torch.cuda.synchronize()
+        return outputs, torch.cuda.max_memory_allocated() - initial
+
+    reference, whole_peak = measure(lambda: preprocess_humming(weight, scale))
+    kwargs = {} if chunk_size is None else {"chunk_size": chunk_size}
+    actual, chunked_peak = measure(
+        lambda: _preprocess_humming_in_expert_chunks(
+            weight, scale, preprocess_humming, **kwargs
+        )
+    )
+    for output, expected in zip(actual, reference):
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    if chunk_size is None or chunk_size < weight.shape[0]:
+        assert chunked_peak < whole_peak * 0.7
 
 
 class _MockDispatchOutput:

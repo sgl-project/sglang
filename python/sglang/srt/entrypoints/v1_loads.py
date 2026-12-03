@@ -42,15 +42,30 @@ def _accelerator_name() -> Optional[str]:
 
 
 @lru_cache(maxsize=1)
-def _num_accelerators_per_dp_rank(
-    tp_size: int,
-    pp_size: int,
-    dp_size: int,
-    enable_dp_attention: bool,
-) -> int:
-    num_accelerators = tp_size * pp_size
-    if enable_dp_attention:
-        num_accelerators //= dp_size
+def _process_start_time() -> float:
+    """This server process's start, in Unix seconds (psutil's ``create_time``).
+
+    It changes whenever the engine restarts, so a router can tell whether the
+    engine that served a session before still holds its device cache.
+    """
+    try:
+        import psutil
+
+        return psutil.Process().create_time()
+    except Exception:
+        return time.time()
+
+
+def _num_accelerators_per_dp_rank() -> int:
+    """Accelerators behind one DP rank.
+
+    Not cached: the arguments were the cache key, so an ``lru_cache`` here
+    would freeze the first answer past a post-publish override.
+    """
+    parallel = get_parallel()
+    num_accelerators = parallel.tp_size * parallel.pp_size
+    if parallel.attn_dp_enabled:
+        num_accelerators //= parallel.num_dp_ranks
     return num_accelerators
 
 
@@ -111,8 +126,8 @@ async def get_loads(
         format: Response format - 'json' (default) or 'prometheus'
 
     Returns:
-        JSON response with timestamp, version, accelerator metadata, and
-        per-DP-rank loads
+        JSON response with timestamp, version, accelerator metadata, the
+        process start time (Unix seconds), and per-DP-rank loads
     """
     include_list = [s.strip() for s in include.split(",")] if include else None
 
@@ -145,11 +160,7 @@ async def get_loads(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": __version__,
         "accelerator": _accelerator_name(),
-        "num_accelerators": _num_accelerators_per_dp_rank(
-            get_parallel().tp_size,
-            get_parallel().pp_size,
-            get_parallel().dp_size,
-            get_parallel().enable_dp_attention,
-        ),
+        "num_accelerators": _num_accelerators_per_dp_rank(),
+        "process_start_time": _process_start_time(),
         "loads": loads,
     }

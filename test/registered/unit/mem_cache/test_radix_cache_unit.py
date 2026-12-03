@@ -20,14 +20,16 @@ Usage:
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 # CPU-based unit test, runs quickly on any GPU runner
-register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=5, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=5, suite="base-b-test-1-gpu-small-amd")
 
 import random
 import unittest
 import unittest.mock
 from array import array
+from types import SimpleNamespace
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.kv_events import (
@@ -36,7 +38,7 @@ from sglang.srt.disaggregation.kv_events import (
     BlockStored,
     StorageMedium,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -44,7 +46,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     MatchPrefixParams,
 )
-from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
@@ -54,6 +57,15 @@ DEFAULT_PAGE_SIZE = 4
 
 
 class TestKVCacheEventQueue(unittest.TestCase):
+    def test_coalescing_preserves_request_salt_presence(self):
+        for first, second in ((msgspec.UNSET, None), (None, "tenant-a")):
+            queue = KVCacheEventRecorder(enabled=True, page_size=2)
+            a, b = self._store(1, None), self._store(2, 1)
+            a.request_cache_salt, b.request_cache_salt = first, second
+            queue.enqueue(a)
+            queue.enqueue(b)
+            self.assertEqual(len(queue.take()), 2)
+
     @staticmethod
     def _store(
         block_hash: int,
@@ -133,8 +145,48 @@ class TestKVCacheEventQueue(unittest.TestCase):
         self.assertEqual(len(queue.take()), 2)
 
 
+class TestLoRANameTable(unittest.TestCase):
+    def test_resolves_the_lora_id_suffix_of_extra_key(self):
+        lora_id = "0123456789abcdef0123456789abcdef"
+        table = LoRANameTable()
+        table.register(lora_id=lora_id, lora_name="adapter-a")
+
+        # Req adds lora_id to the end of the extra_key from the caller.
+        self.assertEqual(table.resolve("tenant-" + lora_id), "adapter-a")
+        self.assertIsNone(table.resolve("tenant-" + "f" * 32))
+
+
 class TestRadixKey(unittest.TestCase):
     """Test cases for RadixKey class."""
+
+    def test_request_salt_survives_key_views_without_changing_matching(self):
+        for salt in (None, "tenant-a"):
+            for bigram in (False, True):
+                with self.subTest(salt=salt, bigram=bigram):
+                    req = SimpleNamespace(
+                        extra_key="adapter-a",
+                        cache_salt="sglang-mm-v1:internal",
+                        _user_cache_salt=salt,
+                    )
+                    key = RadixKey.from_req(
+                        req, array("q", range(7)), is_bigram=bigram, limit=5
+                    )
+                    self.assertEqual(
+                        (key.extra_key, key.is_bigram, key.limit),
+                        ("adapter-a", bigram, 5),
+                    )
+                    self.assertEqual(list(key.raw_token_ids()), [0, 1, 2, 3, 4])
+                    query = RadixKey(
+                        key.raw_token_ids(),
+                        extra_key=req.extra_key,
+                        cache_salt=req.cache_salt,
+                        is_bigram=bigram,
+                    )
+                    self.assertEqual(key.match(query), len(key))
+                    for view in (key, key[1:], key[:0], key.page_aligned(2)):
+                        self.assertEqual(view.request_cache_salt, salt)
+                        self.assertEqual(view.cache_salt, req.cache_salt)
+                    self.assertEqual(query.request_cache_salt, req.cache_salt)
 
     def test_init_with_extra_key(self):
         """Test initialization with extra_key."""
@@ -275,8 +327,6 @@ class TestTreeNode(unittest.TestCase):
         self.assertIsNone(node.value)
         self.assertEqual(node.lock_ref, 0)
         self.assertEqual(node.hit_count, 0)
-        self.assertEqual(node.host_ref_counter, 0)
-        self.assertIsNone(node.host_value)
         self.assertIsNone(node.hash_value)
 
     def test_init_with_id(self):
@@ -286,90 +336,59 @@ class TestTreeNode(unittest.TestCase):
         node2 = TreeNode()
         self.assertEqual(node2.id, 1)  # Counter was incremented
 
-    def test_evicted_backuped_properties(self):
-        """Test evicted and backuped properties."""
-        test_cases = [
-            (False, False, True, False),
-            (True, False, False, False),
-            (True, True, False, True),
-            (False, True, True, True),
-        ]
-
-        for (
-            has_value,
-            has_host_value,
-            expected_evicted,
-            expected_backuped,
-        ) in test_cases:
-            with self.subTest(has_value=has_value, has_host_value=has_host_value):
-                node = TreeNode()
-
-                if has_value:
-                    node.value = torch.tensor([1, 2, 3])
-                if has_host_value:
-                    node.host_value = torch.tensor([4, 5, 6])
-
-                self.assertEqual(node.evicted, expected_evicted)
-                self.assertEqual(node.backuped, expected_backuped)
-
-    def test_protect_release_host(self):
-        """Test protect_host and release_host methods."""
+    def test_evicted_property(self):
+        """Test the evicted property."""
         node = TreeNode()
-        self.assertEqual(node.host_ref_counter, 0)
-
-        node.protect_host()
-        self.assertEqual(node.host_ref_counter, 1)
-
-        node.release_host()
-        self.assertEqual(node.host_ref_counter, 0)
-
-        # Test error case
-        with self.assertRaises(RuntimeError):
-            node.release_host()
-
-    def test_get_last_hash_value(self):
-        """Test get_last_hash_value method."""
-        node = TreeNode()
-        self.assertIsNone(node.get_last_hash_value())
-
-        node.hash_value = ["hash1", "hash2", "hash3"]
-        self.assertEqual(node.get_last_hash_value(), "hash3")
-
-    def test_get_prefix_hash_values_not_shared_across_calls(self):
-        """Regression guard for cached mutable prefix hash lists."""
-        for node_cls in (TreeNode,):
-            with self.subTest(node_cls=node_cls.__module__):
-                root = node_cls()
-                n1 = node_cls()
-                n1.parent = root
-                n1.hash_value = ["h1"]
-                n2 = node_cls()
-                n2.parent = n1
-                n2.hash_value = ["h2"]
-                n3 = node_cls()
-                n3.parent = n2
-                n3.hash_value = ["h3"]
-
-                first = n3.get_prefix_hash_values(n2)
-                self.assertEqual(first, ["h1", "h2"])
-
-                # Downstream storage code extends prefix_keys in place while
-                # processing pages. A cached list must not be observable by a
-                # later call.
-                first += ["h3"]
-
-                second = n3.get_prefix_hash_values(n2)
-                self.assertEqual(second, ["h1", "h2"])
-                self.assertIsNot(second, first)
-
-                n4 = node_cls()
-                n4.parent = n3
-                n4.hash_value = ["h4"]
-                self.assertEqual(n4.get_prefix_hash_values(n3), ["h1", "h2", "h3"])
+        self.assertTrue(node.evicted)
+        node.value = torch.tensor([1, 2, 3])
+        self.assertFalse(node.evicted)
 
 
 class TestRadixCache(CustomTestCase):
     """Test cases for RadixCache class."""
+
+    def test_request_salt_survives_split_and_delayed_store_only_in_dynamo_format(self):
+        for dynamo_format in (False, True):
+            for user_salt in (None, "tenant-a"):
+                with self.subTest(dynamo_format=dynamo_format, user_salt=user_salt):
+                    cache = RadixCache.create_simulated(
+                        page_size=2,
+                        enable_kv_cache_events=True,
+                        dynamo_kv_event_format=dynamo_format,
+                    )
+                    cache.take_events()
+                    internal_salt = "sglang-mm-v1:internal"
+                    req = SimpleNamespace(
+                        extra_key=None,
+                        cache_salt=internal_salt,
+                        _user_cache_salt=user_salt,
+                    )
+                    first = cache.insert(
+                        InsertParams(
+                            key=RadixKey.from_req(req, array("q", [1, 2, 3, 4]))
+                        )
+                    )
+                    cache.insert(
+                        InsertParams(
+                            key=RadixKey.from_req(req, array("q", [1, 2, 5, 6]))
+                        )
+                    )
+                    del req
+                    initial = [
+                        e for e in cache.take_events() if isinstance(e, BlockStored)
+                    ]
+                    cache.kv_events.record_store(
+                        first.last_device_node, medium=StorageMedium.CPU
+                    )
+                    delayed = cache.take_events()
+                    self.assertTrue(initial)
+                    self.assertTrue(delayed)
+                    for event in initial + delayed:
+                        self.assertEqual(event.cache_salt, internal_salt)
+                        self.assertEqual(
+                            event.request_cache_salt,
+                            user_salt if dynamo_format else msgspec.UNSET,
+                        )
 
     def setUp(self):
         """Set up test fixtures."""
@@ -395,10 +414,32 @@ class TestRadixCache(CustomTestCase):
 
                 self.assertEqual(cache.page_size, page_size)
                 self.assertEqual(cache.disable, disable)
+                self.assertEqual(cache.supports_prefix_sharing(), not disable)
                 self.assertEqual(cache.kv_events.enabled, enable_events)
                 self.assertEqual(cache.device, torch.device("cpu"))
                 self.assertIsNotNone(cache.root_node)
                 self.assertEqual(len(cache.root_node.key), 0)
+
+    def test_disabled_cache_skips_events_and_eviction_config(self):
+        def make(disable):
+            return RadixCache(
+                CacheInitParams(
+                    disable=disable,
+                    req_to_token_pool=None,
+                    token_to_kv_pool_allocator=None,
+                    page_size=1,
+                    enable_kv_cache_events=True,
+                    eviction_policy="lru",
+                    eviction_policy_config={"not_an_lru_option": 1},
+                )
+            )
+
+        cache = make(disable=True)
+        cache.reset()
+        self.assertEqual(cache.take_events(), [])
+
+        with self.assertRaises(TypeError):
+            make(disable=False)
 
     def test_reset(self):
         """Test reset method."""
@@ -443,16 +484,19 @@ class TestRadixCache(CustomTestCase):
                 result = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", [1, 2, 3])))
                 )
-                self.assertEqual(len(result.device_indices), 3)
-                torch.testing.assert_close(result.device_indices, value)
+                self.assertEqual(result.device_prefix_len, 3)
+                torch.testing.assert_close(
+                    cache.path_device_indices(result.last_device_node), value
+                )
 
                 # Test partial match
                 result = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", [1, 2])))
                 )
-                self.assertEqual(len(result.device_indices), 2)
+                self.assertEqual(result.device_prefix_len, 2)
                 torch.testing.assert_close(
-                    result.device_indices, torch.tensor([10, 20], dtype=torch.int64)
+                    cache.path_device_indices(result.last_device_node),
+                    torch.tensor([10, 20], dtype=torch.int64),
                 )
 
     def test_insert_with_none_value(self):
@@ -489,7 +533,7 @@ class TestRadixCache(CustomTestCase):
         )
         self.assertEqual(cache.total_size(), 5)
 
-    def test_cache_unfinished_req_deferred_free_owns_original_indices(self):
+    def test_checkpoint_deferred_free_owns_original_indices(self):
         class ReqToTokenPool:
             def __init__(self, row):
                 self.req_to_token = row.unsqueeze(0)
@@ -521,14 +565,18 @@ class TestRadixCache(CustomTestCase):
             kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0),
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             priority=0,
             last_node=cache.root_node,
+            lock=None,
         )
-        req.get_fill_ids.return_value = token_ids
+        req.full_untruncated_fill_ids = token_ids
+        req.origin_input_ids = token_ids
+        req.output_ids = array("q")
 
         available_before_free = allocator.available_size()
         allocator.free_group_begin()
-        cache.cache_unfinished_req(req)
+        cache.checkpoint(req, up_to=len(token_ids))
         allocator.free_group_end()
 
         self.assertEqual(
@@ -540,10 +588,15 @@ class TestRadixCache(CustomTestCase):
             cache.req_to_token_pool.req_to_token[0], tree_indices
         )
 
-    def test_finished_request_splits_prompt_from_output_for_eviction(self):
+    def _checkpoint_split_request(self, priority):
+        """Checkpoint a finished request; returns (cache, prompt_ids, output_ids)."""
+
         class ReqToTokenPool:
             def __init__(self, row):
                 self.req_to_token = row.unsqueeze(0)
+
+            def write(self, indices, values):
+                self.req_to_token[indices] = values
 
         allocator = TokenToKVPoolAllocator(
             size=16,
@@ -561,21 +614,31 @@ class TestRadixCache(CustomTestCase):
         req = unittest.mock.Mock(
             origin_input_ids=prompt_ids,
             output_ids=output_ids,
+            full_untruncated_fill_ids=prompt_ids + output_ids,
             kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0),
             extra_key=None,
             cache_salt=None,
-            priority=0,
+            _user_cache_salt=None,
+            priority=priority,
             last_node=cache.root_node,
+            lock=None,
         )
 
-        cache.cache_finished_req(
-            req,
-            is_insert=True,
-            owned_kv_len=len(prompt_ids) + len(output_ids),
-        )
+        up_to = len(prompt_ids) + len(output_ids)
+        cache.checkpoint(req, up_to=up_to)
+        cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, up_to)])
+        cache.unlock(req.lock)
+        return cache, prompt_ids, output_ids
 
+    @staticmethod
+    def _split_nodes(cache):
         (prompt_node,) = cache.root_node.children.values()
         (output_node,) = prompt_node.children.values()
+        return prompt_node, output_node
+
+    def test_finished_request_splits_prompt_from_output_for_eviction(self):
+        cache, prompt_ids, output_ids = self._checkpoint_split_request(priority=0)
+        prompt_node, output_node = self._split_nodes(cache)
         self.assertEqual(len(prompt_node.key), len(prompt_ids))
         self.assertEqual(len(output_node.key), len(output_ids))
 
@@ -584,7 +647,16 @@ class TestRadixCache(CustomTestCase):
         match = cache.match_prefix(
             MatchPrefixParams(key=RadixKey(prompt_ids + output_ids))
         )
-        self.assertEqual(len(match.device_indices), len(prompt_ids))
+        self.assertEqual(match.device_prefix_len, len(prompt_ids))
+
+    def test_prompt_priority_boost_saturates_at_int64_max(self):
+        """The prompt is kept one priority above the request; priorities are
+        signed 64-bit integers, so at INT64_MAX the boost saturates."""
+        int64_max = torch.iinfo(torch.int64).max
+        cache, _, _ = self._checkpoint_split_request(priority=int64_max)
+        prompt_node, output_node = self._split_nodes(cache)
+        self.assertEqual(prompt_node.priority, int64_max)
+        self.assertEqual(output_node.priority, int64_max)
 
     def test_kv_cache_events(self):
         """Test KV cache events functionality."""
@@ -711,23 +783,26 @@ class TestRadixCache(CustomTestCase):
         )
 
         # Each should match only its own data
-        self.assertEqual(len(result1.device_indices), 3)
+        self.assertEqual(result1.device_prefix_len, 3)
         torch.testing.assert_close(
-            result1.device_indices, torch.tensor([10, 20, 30], dtype=torch.int64)
+            cache.path_device_indices(result1.last_device_node),
+            torch.tensor([10, 20, 30], dtype=torch.int64),
         )
 
-        self.assertEqual(len(result2.device_indices), 3)
+        self.assertEqual(result2.device_prefix_len, 3)
         torch.testing.assert_close(
-            result2.device_indices, torch.tensor([40, 50, 60], dtype=torch.int64)
+            cache.path_device_indices(result2.last_device_node),
+            torch.tensor([40, 50, 60], dtype=torch.int64),
         )
 
-        self.assertEqual(len(result3.device_indices), 3)
+        self.assertEqual(result3.device_prefix_len, 3)
         torch.testing.assert_close(
-            result3.device_indices, torch.tensor([70, 80, 90], dtype=torch.int64)
+            cache.path_device_indices(result3.last_device_node),
+            torch.tensor([70, 80, 90], dtype=torch.int64),
         )
 
         # Non-existent extra_key should not match
-        self.assertEqual(len(result4.device_indices), 0)
+        self.assertEqual(result4.device_prefix_len, 0)
 
     def test_cache_salt_isolation_is_independent_of_extra_key(self):
         cache = RadixCache.create_simulated()
@@ -753,10 +828,12 @@ class TestRadixCache(CustomTestCase):
             MatchPrefixParams(key=RadixKey(tokens, extra_key="c", cache_salt="ab"))
         )
         torch.testing.assert_close(
-            first.device_indices, torch.tensor([10, 20, 30], dtype=torch.int64)
+            cache.path_device_indices(first.last_device_node),
+            torch.tensor([10, 20, 30], dtype=torch.int64),
         )
         torch.testing.assert_close(
-            second.device_indices, torch.tensor([40, 50, 60], dtype=torch.int64)
+            cache.path_device_indices(second.last_device_node),
+            torch.tensor([40, 50, 60], dtype=torch.int64),
         )
 
     def test_cache_salt_is_included_in_store_and_remove_events(self):
@@ -820,6 +897,103 @@ class TestRadixCache(CustomTestCase):
                 )
             self.assertEqual(published[0], published[1])
             self.assertIsNotNone(published[1][-1][0])
+
+    def test_dynamo_format_separates_lora_blocks_from_base_blocks(self):
+        """Adapter blocks and base blocks with the same tokens share block hashes in
+        the default format. The dynamo format gives them different hashes."""
+        lora_id = "0123456789abcdef0123456789abcdef"
+        lora_names = LoRANameTable()
+        lora_names.register(lora_id=lora_id, lora_name="adapter-a")
+        tokens = [1, 2, 3, 4]
+        mock_allocator = unittest.mock.Mock()
+        mock_allocator.device = torch.device("cpu")
+        cache = RadixCache.create_simulated(
+            mock_allocator=mock_allocator,
+            page_size=2,
+            enable_kv_cache_events=True,
+            dynamo_kv_event_format=True,
+            kv_event_lora_names=lora_names,
+        )
+        for extra_key in (None, lora_id):
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", tokens), extra_key=extra_key),
+                    value=torch.tensor(tokens, dtype=torch.int64),
+                )
+            )
+
+        base, lora = [e for e in cache.take_events() if isinstance(e, BlockStored)]
+        self.assertNotEqual(lora.block_hashes, base.block_hashes)
+        self.assertEqual(lora.lora_name, "adapter-a")
+
+        cache.evict(EvictParams(num_tokens=2 * len(tokens)))
+        removed = [
+            block_hash
+            for event in cache.take_events()
+            if isinstance(event, BlockRemoved)
+            for block_hash in event.block_hashes
+        ]
+        self.assertCountEqual(removed, base.block_hashes + lora.block_hashes)
+
+    def test_dynamo_format_parent_link_survives_node_split(self):
+        cache = RadixCache.create_simulated(
+            page_size=2, enable_kv_cache_events=True, dynamo_kv_event_format=True
+        )
+        for tokens in ([1, 2, 3, 4], [1, 2, 9, 10]):
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", tokens), extra_key="lora-a"),
+                    value=torch.tensor(tokens, dtype=torch.int64),
+                )
+            )
+        first, branch = [e for e in cache.take_events() if isinstance(e, BlockStored)]
+        self.assertEqual(branch.parent_block_hash, first.block_hashes[0])
+
+    def test_base_request_with_empty_lora_path_keeps_base_hashes(self):
+        """lora_path="" resolves to no adapter; it must not namespace the
+        base-model blocks published after it."""
+        published = []
+        for register_empty in (False, True):
+            cache = RadixCache.create_simulated(
+                page_size=2, enable_kv_cache_events=True
+            )
+            if register_empty:
+                base_req = SimpleNamespace(extra_key=None, lora_id=None)
+                cache.kv_events.lora_names.register(base_req, "")
+            cache.insert(InsertParams(key=RadixKey(array("q", [1, 2, 3, 4]))))
+            published.append(
+                [
+                    (event.lora_name, tuple(event.block_hashes))
+                    for event in cache.take_events()
+                    if isinstance(event, BlockStored)
+                ]
+            )
+        self.assertEqual(published[0], published[1])
+
+    def test_loaded_adapter_id_does_not_namespace_a_base_request(self):
+        """A base request's user extra_key cannot borrow a loaded adapter's hashes."""
+        extra_key = "0123456789abcdef0123456789abcdef"
+        published = []
+        for namespace in (None, extra_key):
+            cache = RadixCache.create_simulated(
+                page_size=2, enable_kv_cache_events=True
+            )
+            cache.kv_events.lora_names.register(
+                lora_id=extra_key, lora_name="adapter-a"
+            )
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", [1, 2, 3, 4]), extra_key=namespace)
+                )
+            )
+            published.append(
+                [
+                    (event.lora_name, tuple(event.block_hashes))
+                    for event in cache.take_events()
+                    if isinstance(event, BlockStored)
+                ]
+            )
+        self.assertEqual(published[0], published[1])
 
     def test_cache_salt_event_hashes_are_preserved_across_node_split(self):
         cache = RadixCache.create_simulated(page_size=2, enable_kv_cache_events=True)
@@ -942,10 +1116,10 @@ class TestRadixCache(CustomTestCase):
                 result = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", tokens)))
                 )
-                self.assertGreater(len(result.device_indices), 0)
+                self.assertGreater(result.device_prefix_len, 0)
 
                 # Match length should be page-aligned
-                match_len = len(result.device_indices)
+                match_len = result.device_prefix_len
                 self.assertEqual(match_len % page_size, 0)
 
     def test_advanced_prefix_match_with_node_splits(self):
@@ -975,7 +1149,9 @@ class TestRadixCache(CustomTestCase):
                 result1 = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", query1)))
                 )
-                torch.testing.assert_close(result1.device_indices, val1[:4])
+                torch.testing.assert_close(
+                    cache.path_device_indices(result1.last_device_node), val1[:4]
+                )
                 # No data change after structural split during matching.
                 self.assertEqual(cache.total_size(), baseline_total)
 
@@ -983,21 +1159,27 @@ class TestRadixCache(CustomTestCase):
                 result_full = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", seq1)))
                 )
-                torch.testing.assert_close(result_full.device_indices, val1)
+                torch.testing.assert_close(
+                    cache.path_device_indices(result_full.last_device_node), val1
+                )
 
                 # Another split deeper on the path (after matching 6 tokens, then diverge).
                 query2 = [1, 2, 3, 4, 5, 6, 777, 888]
                 result2 = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", query2)))
                 )
-                torch.testing.assert_close(result2.device_indices, val1[:6])
+                torch.testing.assert_close(
+                    cache.path_device_indices(result2.last_device_node), val1[:6]
+                )
                 self.assertEqual(cache.total_size(), baseline_total)
 
                 # Matching the short diverging branch should return exactly its indices.
                 result_branch = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", seq2)))
                 )
-                torch.testing.assert_close(result_branch.device_indices, val2)
+                torch.testing.assert_close(
+                    cache.path_device_indices(result_branch.last_device_node), val2
+                )
 
     def test_hash_value_storage(self):
         """Test that hash_value is stored correctly after insert operations."""

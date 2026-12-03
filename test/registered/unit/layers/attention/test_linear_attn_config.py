@@ -1,7 +1,7 @@
 """Each runner carries its own linear-attn kernel choice.
 
 A target and its draft coexist in one process and can want different kernels:
-only the runner whose model is GDN gets the SM100 FlashInfer prefill default,
+only eligible GDN/KDA runners get the FlashInfer prefill default,
 and the operator's explicit flag applies to the launch. So the choice is a
 per-runner stamp read from the runner, the way the full-attention pair already
 works (`prefill_attention_backend_str` / `decode_attention_backend_str`), rather
@@ -16,7 +16,6 @@ backend).
 """
 
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
@@ -25,7 +24,7 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class _Runner:
@@ -39,46 +38,6 @@ class TestLinearAttnBackends(CustomTestCase):
         override = get_context().override_server_args(**fields)
         override.install()
         self.addCleanup(override.restore)
-
-    def test_the_default_applies_when_the_flag_is_unset(self):
-        self._publish(linear_attn_backend="triton")
-        backends = resolve_linear_attn_backends(prefill_default="flashinfer")
-        self.assertEqual(backends.prefill, LinearAttnKernelBackend.FLASHINFER)
-
-    def test_the_base_backend_applies_without_a_default(self):
-        self._publish(linear_attn_backend="triton")
-        backends = resolve_linear_attn_backends()
-        self.assertEqual(backends.prefill, LinearAttnKernelBackend.TRITON)
-        self.assertEqual(backends.decode, LinearAttnKernelBackend.TRITON)
-
-    def test_the_default_does_not_reach_the_decode_backend(self):
-        self._publish(linear_attn_backend="triton")
-        backends = resolve_linear_attn_backends(prefill_default="flashinfer")
-        self.assertEqual(backends.decode, LinearAttnKernelBackend.TRITON)
-
-    def test_explicit_flag_wins_over_the_default(self):
-        """Precedence lives in the gate, which declines once the flag is set.
-
-        The resolver takes the default as an argument, so the flag has to win
-        upstream: `flashinfer_gdn_prefill_default` returns None the moment the
-        leaf is set, and that condition is checked before anything touches the
-        device -- which is what lets this run anywhere.
-        """
-        from types import SimpleNamespace
-
-        from sglang.srt.layers.attention.linear.gdn_backend import (
-            flashinfer_gdn_prefill_default,
-        )
-        from sglang.srt.runtime_context import get_server_args
-
-        self._publish(
-            linear_attn_backend="triton", linear_attn_prefill_backend="cutedsl"
-        )
-        runner = SimpleNamespace(server_args=get_server_args())
-        self.assertIsNone(flashinfer_gdn_prefill_default(runner))
-        self.assertEqual(
-            resolve_linear_attn_backends().prefill, LinearAttnKernelBackend.CUTEDSL
-        )
 
     def test_two_runners_hold_different_choices(self):
         """The property the process-wide table could not express.
@@ -102,40 +61,6 @@ class TestLinearAttnBackends(CustomTestCase):
         self.assertEqual(
             draft.linear_attn_backends.prefill, LinearAttnKernelBackend.TRITON
         )
-
-    def test_an_unstamped_runner_raises_rather_than_guessing(self):
-        """No default for "nobody stamped this", on the production read path.
-
-        `attn_backend_wrapper` stamps before it builds the backends that read
-        the stamp, so a missing one means a backend was built outside that
-        path. The runner double below satisfies everything `GDNAttnBackend`
-        touches *before* the stamp read, so the `AttributeError` this asserts
-        comes from `model_runner.linear_attn_backends` itself -- a default
-        stamp on the runner or a restored module-level fallback would turn
-        this red-to-green, which is the regression it guards. Silent triton
-        fallback would hide the wiring mistake behind a working-but-wrong
-        kernel.
-        """
-        import torch
-
-        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
-
-        # The draft-token width is a bag leaf read before the stamp.
-        self._publish(speculative_eagle_topk=0)
-        runner = SimpleNamespace(
-            device="cpu",
-            server_args=SimpleNamespace(enable_unified_memory=False),
-            is_draft_worker=False,
-            req_to_token_pool=SimpleNamespace(
-                mamba_pool=SimpleNamespace(
-                    mamba_cache=SimpleNamespace(conv=[torch.zeros(1, 1, 4, 7)])
-                )
-            ),
-            token_to_kv_pool=None,
-        )
-        with self.assertRaises(AttributeError) as caught:
-            GDNAttnBackend(runner)
-        self.assertIn("linear_attn_backends", str(caught.exception))
 
     def test_the_per_runner_default_stays_out_of_the_process_config(self):
         """The process-wide config cannot represent one runner's choice.

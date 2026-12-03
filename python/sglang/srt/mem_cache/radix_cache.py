@@ -29,10 +29,13 @@ from array import array
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
+import msgspec
 import torch
 
 logger = logging.getLogger(__name__)
 
+from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -45,21 +48,28 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
-from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
-    get_hash_str,
     split_node_hash_value,
 )
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 class RadixKey:
     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
 
-    __slots__ = ("token_ids", "extra_key", "cache_salt", "is_bigram", "limit")
+    __slots__ = (
+        "token_ids",
+        "extra_key",
+        "cache_salt",
+        "request_cache_salt",
+        "is_bigram",
+        "limit",
+    )
 
     def __init__(
         self,
@@ -68,18 +78,46 @@ class RadixKey:
         is_bigram: bool = False,
         limit: Optional[int] = None,
         cache_salt: Optional[str] = None,
+        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ):
         # token ids sequence (raw ints in both modes)
         self.token_ids = token_ids
-        # Namespaces the tree and storage; omitted from KV events.
+        # Namespaces the tree and storage; KV events see only its LoRA name.
         self.extra_key = extra_key
-        # Namespaces the tree, storage and KV events.
+        # Engine namespace for tree matching, storage and opaque block IDs.
         self.cache_salt = cache_salt or None
+        # Supplied request namespace: event metadata, not a matching/storage key.
+        self.request_cache_salt = (
+            self.cache_salt
+            if request_cache_salt is msgspec.UNSET
+            else request_cache_salt or None
+        )
         # bigram view over token_ids: length = max(0, len(token_ids) - 1)
         self.is_bigram = is_bigram
         # Optional cap on raw tokens: behave as if token_ids were sliced to
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
+
+    @classmethod
+    def from_req(
+        cls,
+        req: Req,
+        token_ids: array[int],
+        *,
+        is_bigram: bool = False,
+        limit: Optional[int] = None,
+    ) -> RadixKey:
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
+        # Avoid keyword dispatch on the request-key hot path.
+        return cls(
+            token_ids,
+            req.extra_key,
+            is_bigram,
+            limit,
+            req.cache_salt,
+            req._user_cache_salt,
+        )
 
     def _raw_len(self) -> int:
         n = len(self.token_ids)
@@ -133,11 +171,13 @@ class RadixKey:
                 self.extra_key,
                 is_bigram=True,
                 cache_salt=self.cache_salt,
+                request_cache_salt=self.request_cache_salt,
             )
         return RadixKey(
             self.token_ids[start:stop],
             self.extra_key,
             cache_salt=self.cache_salt,
+            request_cache_salt=self.request_cache_salt,
         )
 
     def __repr__(self) -> str:
@@ -246,12 +286,6 @@ class RadixKey:
             return ((self.extra_key, self.cache_salt), plain)
         return plain if self.extra_key is None else (self.extra_key, plain)
 
-    def hash_page(self, start: int, end: int, prior_hash: Optional[str] = None) -> str:
-        """SHA256 for logical units [start, end); bigram mode feeds overlapping (t_i, t_{i+1}) byte pairs."""
-        hash_value = get_hash_str(self[start:end], prior_hash)
-        assert isinstance(hash_value, str)
-        return hash_value
-
 
 class TreeNode:
     counter = 0
@@ -266,12 +300,6 @@ class TreeNode:
         self.creation_time = time.monotonic()
 
         self.hit_count = 0
-        # indicating the node is locked to protect from eviction
-        # incremented when the node is referenced by a storage operation
-        self.host_ref_counter = 0
-        # store the host indices of KV cache
-        self.host_value: Optional[torch.Tensor] = None
-        self.write_through_pending_id: Optional[int] = None
         # store hash values of each pages
         self.hash_value: Optional[List[str]] = None
         # Namespace-aware hashes used only for external KV events.
@@ -286,34 +314,6 @@ class TreeNode:
     def evicted(self):
         return self.value is None
 
-    @property
-    def backuped(self):
-        return self.host_value is not None
-
-    def protect_host(self):
-        """Protect the host value from eviction."""
-        self.host_ref_counter += 1
-
-    def release_host(self):
-        """Release the host value, allowing it to be evicted."""
-        if self.host_ref_counter > 0:
-            self.host_ref_counter -= 1
-        else:
-            raise RuntimeError("Host reference counter is already zero.")
-
-    def get_last_hash_value(self) -> Optional[str]:
-        """Returns the hash value of the last page in this node."""
-        if self.hash_value is None or len(self.hash_value) == 0:
-            return None
-        return self.hash_value[-1]
-
-    def get_prefix_hash_values(self, node: TreeNode) -> List[str]:
-        chunks = []
-        while node is not None and node.hash_value is not None:
-            chunks.append(node.hash_value)
-            node = node.parent
-        return [value for chunk in reversed(chunks) for value in chunk]
-
     def __lt__(self, other: TreeNode):
         return self.last_access_time < other.last_access_time
 
@@ -327,24 +327,34 @@ class RadixCache(BasePrefixCache):
         self.is_eagle = params.is_eagle
         self.eviction_policy = params.eviction_policy.lower()
 
+        # A disabled tree holds nothing, so it reports no KV events and never
+        # evicts; its eviction policy config is not built or validated.
         self.kv_events = KVCacheEventRecorder(
-            enabled=params.enable_kv_cache_events, page_size=self.page_size
+            enabled=params.enable_kv_cache_events and not self.disable,
+            page_size=self.page_size,
+            dynamo_format=params.dynamo_kv_event_format,
+            lora_names=params.kv_event_lora_names,
         )
 
         if params.enable_metrics:
             self.init_metrics_collector()
 
         if self.token_to_kv_pool_allocator:
+            self.logical_page_size = self.token_to_kv_pool_allocator.page_size
             dev = self.token_to_kv_pool_allocator.device
             if isinstance(dev, (str, torch.device)):
                 self.device = torch.device(dev)
             else:
                 self.device = torch.device("cpu")
         else:
+            self.logical_page_size = self.page_size
             self.device = torch.device("cpu")
+        if is_cp_sharded_padded():
+            self.logical_page_size *= get_cp_strategy().cp_size
 
         self.eviction_strategy = get_eviction_strategy(
-            self.eviction_policy, params.eviction_policy_config
+            "lru" if self.disable else self.eviction_policy,
+            None if self.disable else params.eviction_policy_config,
         )
 
         self.evictable_leaves = set()
@@ -357,6 +367,8 @@ class RadixCache(BasePrefixCache):
         mock_allocator: Optional[Any] = None,
         page_size: int = 1,
         enable_kv_cache_events: bool = False,
+        dynamo_kv_event_format: bool = False,
+        kv_event_lora_names: Optional[LoRANameTable] = None,
     ) -> RadixCache:
         """Init a radix cache without memory pools for simulation purpose."""
         params = CacheInitParams(
@@ -365,6 +377,8 @@ class RadixCache(BasePrefixCache):
             token_to_kv_pool_allocator=mock_allocator,
             page_size=page_size,
             enable_kv_cache_events=enable_kv_cache_events,
+            dynamo_kv_event_format=dynamo_kv_event_format,
+            kv_event_lora_names=kv_event_lora_names,
         )
         return RadixCache(params)
 
@@ -375,18 +389,16 @@ class RadixCache(BasePrefixCache):
         self.root_node = TreeNode(priority=-sys.maxsize)
         self.root_node.key = RadixKey(token_ids=array("q"), extra_key=None)
         self.root_node.value = []
-        self.root_node.host_value = []
         self.root_node.lock_ref = 1
         self.root_node.hash_value = []
         self.evictable_size_ = 0
         self.protected_size_ = 0
         self.evictable_leaves.clear()
+        self._empty_device_indices = torch.empty(
+            (0,), dtype=torch.int64, device=self.device
+        )
         self._empty_match_result = MatchResult(
-            device_indices=torch.empty(
-                (0,),
-                dtype=torch.int64,
-                device=self.device,
-            ),
+            device_prefix_len=0,
             last_device_node=self.root_node,
             last_host_node=self.root_node,
             best_match_node=self.root_node,
@@ -415,9 +427,8 @@ class RadixCache(BasePrefixCache):
                 empty result with the root as the last node.
 
         Returns:
-            MatchResult: ``device_indices`` is a 1-D ``torch.int64`` tensor of
-            the concatenated KV cache indices corresponding to the longest
-            cached prefix (may be length 0).
+            MatchResult: ``device_prefix_len`` is the length of the longest
+            cached prefix (may be 0).
             ``last_device_node`` and ``last_host_node`` (currently the same) are the tree node objects
             representing the terminal node of the matched prefix. This method
             may mutate internal structure by splitting an existing node if the
@@ -442,16 +453,21 @@ class RadixCache(BasePrefixCache):
             return self._empty_match_result
 
         value, last_node = self._match_prefix_helper(self.root_node, key)
-        if value:
-            value = torch.cat(value)
-        else:
-            value = self._empty_match_result.device_indices
         return MatchResult(
-            device_indices=value,
+            device_prefix_len=sum(len(v) for v in value),
             last_device_node=last_node,
             last_host_node=last_node,
             best_match_node=last_node,
         )
+
+    def touch_prefix(self, key: RadixKey) -> None:
+        key, _ = key.maybe_to_bigram_view(self.is_eagle)
+        if self.disable or len(key) == 0:
+            return
+        key = key.page_aligned(self.page_size)
+        if len(key) == 0:
+            return
+        self._match_prefix_helper(self.root_node, key)
 
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
@@ -460,7 +476,7 @@ class RadixCache(BasePrefixCache):
         key = params.key
         value = params.value
         priority = params.priority
-        chunked = params.chunked
+        inserted_len = params.inserted_len
 
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
         key = key.page_aligned(self.page_size)
@@ -471,138 +487,87 @@ class RadixCache(BasePrefixCache):
             value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
 
         prefix_len, last_node = self._insert_helper(
-            self.root_node, key, value, priority, chunked
+            self.root_node, key, value, priority, inserted_len
         )
         return InsertResult(prefix_len=prefix_len, last_device_node=last_node)
 
-    def cache_finished_req(
-        self, req: Req, is_insert: bool = True, *, owned_kv_len: int
-    ):
-        """Cache request when it finishes."""
-        if self.disable:
-            # The protected prefix is not this req's to free.
-            kv_indices = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, req.kv.cache_protected_len : owned_kv_len
-            ]
-            self.token_to_kv_pool_allocator.free_segment(
-                kv_indices, start_pos=req.kv.cache_protected_len
-            )
-            return
-
-        if not is_insert:
-            # Frees committed slots that no token id names, which the insert
-            # path below cannot reach; the protected prefix stays with the cache.
-            kv_indices = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, req.kv.cache_protected_len : owned_kv_len
-            ]
-            self.token_to_kv_pool_allocator.free_segment(
-                kv_indices, start_pos=req.kv.cache_protected_len
-            )
-            if req.last_node is not None:
-                self.dec_lock_ref(req.last_node)
-            return
-
-        token_ids = (req.origin_input_ids + req.output_ids)[:owned_kv_len]
+    def _insert_cache(
+        self,
+        req: Req,
+        token_ids,
+        *,
+        key_limit: Optional[int] = None,
+        split_prompt: bool = False,
+    ) -> Tuple[RadixKey, torch.Tensor, int]:
+        """Insert the page-aligned key of ``token_ids`` (cut at ``key_limit``)
+        and free the duplicates it exposed; returns (key, row slice, matched)."""
         kv_indices = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, :owned_kv_len
+            req.kv.req_pool_idx, : len(token_ids)
         ]
-
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids,
-            req.extra_key,
             is_bigram=self.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
+        if key_limit is not None:
+            radix_key = radix_key[:key_limit]
         key_len = len(radix_key)
         values = kv_indices[:key_len].to(dtype=torch.int64, copy=True)
 
         # Radix Cache takes one ref in memory pool
-        priority = getattr(req, "priority", 0) or 0
-        result = self.insert(
-            InsertParams(key=radix_key, value=values, priority=priority)
-        )
-        # A request that was never cached while unfinished can add its
-        # whole prompt and generated output as one leaf. Split that leaf at
-        # the prompt boundary so LRU eviction can discard output KV without
-        # also losing the reusable prompt KV. Reinserting a prefix only
-        # changes radix topology; it reuses the indices inserted above.
-        prompt_key = RadixKey(
-            token_ids[: len(req.origin_input_ids)],
-            req.extra_key,
-            is_bigram=self.is_eagle,
-            cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
-        if 0 < len(prompt_key) < key_len:
-            self.insert(
-                InsertParams(
-                    key=prompt_key,
-                    value=values[: len(prompt_key)],
-                    priority=priority + 1,
-                    # Topology-only re-insert: this request created these
-                    # nodes moments ago, so counting it as a hit is the
-                    # same self-referencing inflation `chunked` exists to
-                    # suppress. hit_count drives eviction order, so an
-                    # extra bump would silently promote every prompt node.
-                    chunked=True,
-                )
-            )
-        freed_end = result.prefix_len
-
-        # duplicates / uninserted range, then the unaligned tail
-        self.token_to_kv_pool_allocator.free_segments(
-            [
-                (
-                    kv_indices[req.kv.cache_protected_len : freed_end],
-                    req.kv.cache_protected_len,
-                ),
-                (kv_indices[key_len:], key_len),
-            ]
-        )
-
-        # Remove req slot release the cache lock
-        if req.last_node is not None:
-            self.dec_lock_ref(req.last_node)
-
-    def cache_unfinished_req(self, req: Req, chunked=False):
-        """Cache request when it is unfinished."""
-        if self.disable:
-            return
-
-        token_ids = req.get_fill_ids()
-        kv_indices = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : len(token_ids)
-        ]
-
-        radix_key = RadixKey(
-            token_ids,
-            req.extra_key,
-            is_bigram=self.is_eagle,
-            cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
-        values = kv_indices[: len(radix_key)].to(dtype=torch.int64, copy=True)
-
-        # Radix Cache takes one ref in memory pool
+        priority = req.priority or 0
         result = self.insert(
             InsertParams(
                 key=radix_key,
                 value=values,
-                chunked=chunked,
-                priority=getattr(req, "priority", 0) or 0,
+                inserted_len=req.kv.cache_inserted_len,
+                priority=priority,
             )
         )
-        new_prefix_len = result.prefix_len
+        req.kv.record_insert(key_len)
+        if split_prompt:
+            # Split the leaf at the prompt boundary so eviction can drop the
+            # output KV without the prompt; a prefix re-insert only changes topology.
+            prompt_key = RadixKey.from_req(
+                req,
+                token_ids[: len(req.origin_input_ids)],
+                is_bigram=self.is_eagle,
+            ).page_aligned(self.page_size)
+            if 0 < len(prompt_key) < key_len:
+                self.insert(
+                    InsertParams(
+                        key=prompt_key,
+                        value=values[: len(prompt_key)],
+                        inserted_len=len(prompt_key),
+                        priority=min(priority + 1, torch.iinfo(torch.int64).max),
+                    )
+                )
 
         self.token_to_kv_pool_allocator.free_segment(
-            kv_indices[req.kv.cache_protected_len : new_prefix_len],
+            kv_indices[req.kv.cache_protected_len : result.prefix_len],
             start_pos=req.kv.cache_protected_len,
+        )
+        return radix_key, kv_indices, result.prefix_len
+
+    def checkpoint(self, req: Req, *, up_to: int):
+        if self.disable:
+            return
+        token_ids = req.full_untruncated_fill_ids[:up_to]
+        # Pure-SWA trees never cache what the window already evicted.
+        window_evict_floor = req.kv.window_evict_floor
+        key_limit = (
+            ceil_align(window_evict_floor, self.page_size)
+            if window_evict_floor > 0
+            else None
+        )
+        radix_key, _, _ = self._insert_cache(
+            req, token_ids, key_limit=key_limit, split_prompt=True
         )
 
         # The prefix indices could be updated, reuse it
         match_result = self.match_prefix(MatchPrefixParams(key=radix_key))
-        new_indices, new_last_node = (
-            match_result.device_indices,
-            match_result.last_device_node,
-        )
+        new_last_node = match_result.last_device_node
+        new_indices = self.path_device_indices(new_last_node)
         assert len(new_indices) == len(radix_key), (
             f"{len(new_indices)=}, {len(radix_key)=}"
         )
@@ -612,25 +577,13 @@ class RadixCache(BasePrefixCache):
             new_indices[req.kv.cache_protected_len :],
         )
 
-        # The cache_protected_len is not always equal to len(req.prefix_indices)
-        # since for page_size > 1, the partial part is added to req.prefix_indices, but that part of kv indices is not added to the tree.
-        # It should be freed in the next cache_unfinished_req and final cache_finished_req to avoid memory leak.
-        # So we introduce this `cache_protected_len` field to make sure the partial part can be freed correctly.
-        req.kv.cache_protected_len = len(new_indices)
+        # With page_size > 1 the partial page stays in the request's row but not
+        # in the tree; cache_protected_len marks the tree-owned part so the next
+        # checkpoint or release_kv_cache frees the rest.
+        req.kv.protect_prefix(len(new_indices))
 
-        self.dec_lock_ref(req.last_node)
-        self.inc_lock_ref(new_last_node)
-
-        # `req.prefix_indices` will be used in `PrefillAdder::add_chunked_req` later
-        # - page_size != 1: there is a partial page at the end, keep the full kv_indices
-        # - eagle case: bigram keys will only cache len - 1 kv indices
-        if len(new_indices) < len(kv_indices):
-            req.prefix_indices = torch.cat(
-                [new_indices, kv_indices[len(new_indices) :]]
-            )
-        else:
-            req.prefix_indices = new_indices
-
+        self.unlock(req.lock)
+        req.lock = self.lock(new_last_node)
         req.last_node = new_last_node
 
     def pretty_print(self):
@@ -706,6 +659,9 @@ class RadixCache(BasePrefixCache):
             node = node.parent
         return DecLockRefResult(delta=delta)
 
+    def supports_prefix_sharing(self) -> bool:
+        return not self.disable
+
     def evictable_size(self):
         return self.evictable_size_
 
@@ -725,6 +681,16 @@ class RadixCache(BasePrefixCache):
         return torch.cat(values)
 
     ##### Internal Helper Functions #####
+
+    def path_device_indices(self, node: TreeNode) -> torch.Tensor:
+        values = []
+        while node is not self.root_node:
+            values.append(node.value)
+            node = node.parent
+        if not values:
+            return self._empty_device_indices
+        values.reverse()
+        return torch.cat(values)
 
     def _match_prefix_helper(self, node: TreeNode, key: RadixKey):
         access_time = time.monotonic()
@@ -777,12 +743,7 @@ class RadixCache(BasePrefixCache):
 
         return new_node
 
-    def _inc_hit_count(self, node: TreeNode, chunked: bool = False):
-        # Skip the hit count update for chunked requests to avoid self-referencing
-        # inflation where a chunked request increments hit_count on nodes it created
-        # in previous chunks.
-        if chunked:
-            return
+    def _inc_hit_count(self, node: TreeNode):
         node.hit_count += 1
 
     def _insert_helper(
@@ -791,7 +752,7 @@ class RadixCache(BasePrefixCache):
         key: RadixKey,
         value,
         priority: int = 0,
-        chunked: bool = False,
+        inserted_len: int = 0,
     ):
         # Convert None priority to 0
         if priority is None:
@@ -817,11 +778,12 @@ class RadixCache(BasePrefixCache):
             if prefix_len < len(node.key):
                 new_node = self._split_node(node.key, node, prefix_len)
                 new_node.priority = max(new_node.priority, priority)
-                self._inc_hit_count(new_node, chunked)
                 node = new_node
             else:
                 node.priority = max(node.priority, priority)
-                self._inc_hit_count(node, chunked)
+            # Nodes this request already inserted were counted back then.
+            if total_prefix_length > inserted_len:
+                self._inc_hit_count(node)
             if len(key):
                 child_key = key.child_key(self.page_size)
 
@@ -830,7 +792,8 @@ class RadixCache(BasePrefixCache):
             new_node.parent = node
             new_node.key = key
             new_node.value = value.clone()
-            self._inc_hit_count(new_node, chunked)
+            if total_prefix_length + len(key) > inserted_len:
+                self._inc_hit_count(new_node)
             node.children[child_key] = new_node
             self.evictable_size_ += len(key)
             self._update_leaf_status(node)

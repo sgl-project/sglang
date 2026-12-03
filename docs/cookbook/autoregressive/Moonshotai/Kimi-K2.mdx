@@ -2,6 +2,7 @@
 title: Kimi-K2
 metatags:
     description: "Deploy Kimi-K2 MoE model with SGLang - 1T total parameters, 32B active, step-by-step reasoning and tool calling capabilities."
+modalities: [text]
 ---
 
 import { KimiK2Deployment } from '/src/snippets/autoregressive/kimi-k2-deployment.jsx';
@@ -36,7 +37,7 @@ This section provides a progressive guide from quick deployment to performance o
 
 - **Memory**: Requires 8 GPUs with ≥140GB each (H200/B200). Use `--context-length 128000` to conserve memory.
 - **Expert Parallelism (EP)**: Use `--ep` for better MoE throughput. See [EP docs](../../../docs/advanced_features/expert_parallelism).
-- **Data Parallel (DP)**: Enable with `--dp 4 --enable-dp-attention` for production throughput.
+- **Data Parallel (DP)**: Enable with `--attn-dp-size 4` for production throughput.
 - **KV Cache**: Use `--kv-cache-dtype fp8_e4m3` to reduce memory by 50% (CUDA 11.8+).
 - **Reasoning Parser**: Add `--reasoning-parser kimi_k2` for Kimi-K2-Thinking to separate thinking and content.
 - **Tool Call Parser**: Add `--tool-call-parser kimi_k2` for structured tool calls.
@@ -359,8 +360,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 python3 -m sglang.launch_server \
     --model-path moonshotai/Kimi-K2-Instruct \
     --tp 8 \
-    --dp 4 \
-    --enable-dp-attention \
+    --attn-dp-size 4 \
     --trust-remote-code \
     --host 0.0.0.0 \
     --port 8000
@@ -369,7 +369,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 \
   --port 8000 \
@@ -427,9 +427,8 @@ Max ITL (ms):                            19.94
 python3 -m sglang.launch_server \
     --model-path moonshotai/Kimi-K2-Instruct \
     --tp 8 \
-    --dp 4 \
+    --attn-dp-size 4 \
     --ep 4 \
-    --enable-dp-attention \
     --trust-remote-code \
     --host 0.0.0.0 \
     --port 8000
@@ -438,7 +437,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 \
   --port 8000 \
@@ -507,8 +506,12 @@ python3 -m sglang.launch_server \
 - Benchmark Command
 
 ```shell Command
-python3 -m sglang.test.few_shot_gsm8k --num-questions 200 --port 8000
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:8000/v1 \
+  --num-examples 200
 ```
+
+The command above uses sgl-eval. Historical scores from other harnesses are not directly comparable; rerun this command for a matching result.
 
 - **Result**:
 
