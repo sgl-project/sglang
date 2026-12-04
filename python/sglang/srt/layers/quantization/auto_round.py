@@ -161,13 +161,8 @@ class AutoRoundConfig(QuantizationConfig):
         self._logged_gptq_default_assumptions = False
         self._logged_cpu_amx_activation_hint = False
 
-    def __repr__(self) -> str:
-        return (
-            f"AutoRoundConfig(weight_bits={self.weight_bits}, "
-            f"group_size={self.group_size}, sym={self.sym})"
-        )
-
     def set_extra_config(self, extra_config: Optional[dict[str, Any]]) -> None:
+        """Replace per-layer overrides and rebuild their lookup indexes."""
         exact: dict[str, dict[str, Any]] = {}
         regex: list[tuple[str, str, dict[str, Any]]] = []
         for key, cfg in (extra_config or {}).items():
@@ -187,6 +182,12 @@ class AutoRoundConfig(QuantizationConfig):
         self.extra_config = extra_config
         self._exact_extra_config = exact
         self._regex_extra_config = regex
+
+    def __repr__(self) -> str:
+        return (
+            f"AutoRoundConfig(weight_bits={self.weight_bits}, "
+            f"group_size={self.group_size}, sym={self.sym})"
+        )
 
     @classmethod
     def get_name(cls):
@@ -497,7 +498,7 @@ class AutoRoundConfig(QuantizationConfig):
 
             if isinstance(layer, FusedMoE):
                 use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size
+                    layer, group_size, auto_only=True
                 )
         else:
             use_marlin = False
@@ -634,7 +635,7 @@ class AutoRoundConfig(QuantizationConfig):
             )
             if isinstance(layer, FusedMoE):
                 use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size
+                    layer, group_size, auto_only=True
                 )
         else:
             use_marlin = False
