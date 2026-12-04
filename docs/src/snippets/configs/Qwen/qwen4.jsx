@@ -1582,7 +1582,7 @@ export const config = {
     },
     // ==== Zhenwu PPU (M890 / 810E) ====
     // MTP only: single-device TP1 with FA3 attention and NEXTN (MTP) 3/1/4.
-    // BF16 is verified; FP8 reuses the same recipe and is unverified until tested.
+    // BF16 is verified on both devices. FP8 is verified on M890 only.
     {
       match: { hw: "m890", variant: "35b-a3b", quant: "bf16", strategy: "mtp" },
       nnodes: 1,
@@ -1608,7 +1608,7 @@ export const config = {
     {
       match: { hw: "m890", variant: "35b-a3b", quant: "fp8", strategy: "mtp" },
       nnodes: 1,
-      verified: false,
+      verified: true,
       env: [
         "SGLANG_JIT_DEEPGEMM_PRECOMPILE=0",
         "SGLANG_SAIL_PLA_CUDA=1",
