@@ -1,0 +1,78 @@
+"""The CDNA SUB_K-tiled sparse prefill must attend exactly as the untiled kernel does."""
+
+import pytest
+import torch
+
+from sglang.kernels.ops.attention.minimax_sparse.prefill import topk_sparse
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
+from sglang.test.ci.ci_register import register_amd_ci
+
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
+
+DEVICE = "cuda"
+BLOCK = 128
+TOPK = 8
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and (is_gfx95_supported() or is_gfx942_supported())),
+    reason="SUB_K tiling is CDNA-only",
+)
+
+
+def _fp8_kv_dtype():
+    return torch.float8_e4m3fnuz if is_gfx942_supported() else torch.float8_e4m3fn
+
+
+def _inputs(seq_lens=(513, 1300), prefix_lens=(0, 257), num_q_heads=16, head_dim=128):
+    q_lens = [s - p for s, p in zip(seq_lens, prefix_lens)]
+    max_kv = max(seq_lens)
+    batch = len(seq_lens)
+    q = torch.randn(
+        sum(q_lens), num_q_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    k = torch.randn(batch * max_kv, 1, head_dim, dtype=torch.bfloat16, device=DEVICE)
+    v = torch.randn(batch * max_kv, 1, head_dim, dtype=torch.bfloat16, device=DEVICE)
+    r2t = torch.stack(
+        [torch.randperm(max_kv, device=DEVICE) + i * max_kv for i in range(batch)]
+    ).to(torch.int32)
+    cu = torch.zeros(batch + 1, dtype=torch.int32, device=DEVICE)
+    cu[1:] = torch.tensor(q_lens, device=DEVICE).cumsum(0)
+    tidx = torch.full((1, sum(q_lens), TOPK), -1, dtype=torch.int32, device=DEVICE)
+    row = 0
+    for p, ql in zip(prefix_lens, q_lens):
+        for j in range(ql):
+            nb = (p + j) // BLOCK + 1
+            sel = torch.randperm(nb, device=DEVICE)[: min(TOPK, nb)].sort().values
+            tidx[0, row, : sel.numel()] = sel.to(torch.int32)
+            row += 1
+    meta = dict(
+        req_to_token=r2t,
+        slot_ids=torch.arange(batch, dtype=torch.int64, device=DEVICE),
+        topk_idx=tidx,
+        block_size_q=1,
+        block_size_k=BLOCK,
+        cu_seqlens=cu,
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE),
+        prefix_lens=torch.tensor(prefix_lens, dtype=torch.int32, device=DEVICE),
+        max_seqlen_q=max(q_lens),
+    )
+    return q, k, v, meta
+
+
+def _run(q, k, v, meta):
+    return topk_sparse.flash_prefill_with_gqa_share_sparse(
+        q=q, k_cache=k, v_cache=v, sink=None, **meta
+    )
+
+
+@pytest.mark.parametrize("fp8_kv", [False, True])
+def test_subk_tiled_prefill_matches_untiled(monkeypatch, fp8_kv):
+    assert topk_sparse._sparse_subk(BLOCK) == 64
+    torch.manual_seed(0)
+    q, k, v, meta = _inputs()
+    if fp8_kv:
+        k, v = k.to(_fp8_kv_dtype()), v.to(_fp8_kv_dtype())
+    tiled = _run(q, k, v, meta)
+    monkeypatch.setattr(topk_sparse, "_sparse_subk", lambda block_size_k: 0)
+    untiled = _run(q, k, v, meta)
+    torch.testing.assert_close(tiled.float(), untiled.float(), atol=2e-2, rtol=2e-2)
