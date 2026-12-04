@@ -13,11 +13,11 @@ if str(SGLANG_ROOT) not in sys.path:
 
 pytest.importorskip("torch")
 
-from sglang.srt.configs import mamba_utils  # noqa: E402
-from sglang.srt.runtime_context import get_parallel  # noqa: E402
-
 from sglang_simulator.simulation.manager import ConfigManager  # noqa: E402
 from sglang_simulator.simulation.sglang import utils as sim_utils  # noqa: E402
+
+from sglang.srt.configs import mamba_utils  # noqa: E402
+from sglang.srt.runtime_context import get_parallel  # noqa: E402
 
 
 class _FakeMamba2Config:
@@ -88,15 +88,13 @@ def test_noop_at_or_below_tp1():
 
     sim_utils.price_mamba_state_at_attn_tp(1)
 
-    assert getattr(
-        mamba_utils.Mamba2StateShape.create, "_sim_attn_tp_size", None
-    ) is None
+    assert (
+        getattr(mamba_utils.Mamba2StateShape.create, "_sim_attn_tp_size", None) is None
+    )
     assert config.mamba2_cache_params.mamba_cache_per_req == tp1_bytes
 
 
-def test_resolve_scheduler_config_applies_external_overrides(
-    tmp_path, monkeypatch
-):
+def test_resolve_scheduler_config_applies_external_overrides(tmp_path, monkeypatch):
     sim_config = {
         "scheduler": {
             "tp_size": 8,
