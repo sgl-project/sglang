@@ -192,8 +192,10 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     dtype = get_spec().speculative_dspark_lm_head_dtype
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         # NPU: both dtype choices run the shared Ascend MXFP8 kernel; it
-        # requires K (hidden) divisible by 2 * 32-group size.
-        if hidden.is_npu and weight.shape[-1] % 64 == 0:
+        # requires K (hidden) divisible by 2 * 32-group size. Compare the
+        # device type — Tensor.is_npu only exists when torch_npu is loaded,
+        # and this module is imported on every platform.
+        if hidden.device.type == "npu" and weight.shape[-1] % 64 == 0:
             return _npu_mxfp8_lm_head_matmul(hidden, lm_head)
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
             return _fp8_lm_head_matmul(hidden, lm_head)
