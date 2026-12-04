@@ -355,10 +355,13 @@ class TestDSparkRuntime(CustomTestCase):
             spec_info=None,
         )
         worker = self._worker(dispatch)
-        with patch.object(runtime, "decode_round", wraps=runtime.decode_round) as decode:
+        with patch.object(
+            runtime, "decode_round", wraps=runtime.decode_round
+        ) as decode:
             self.assertIs(worker.forward_batch_generation(batch), result)
         self.assertIs(
-            decode.call_args.kwargs["grammar_barrier"], worker.target_worker.sampling_barrier
+            decode.call_args.kwargs["grammar_barrier"],
+            worker.target_worker.sampling_barrier,
         )
         self.assertTrue(runtime.pending)
         stock_result = GenerationBatchResult()
