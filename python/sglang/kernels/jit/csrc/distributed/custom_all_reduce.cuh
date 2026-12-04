@@ -427,12 +427,17 @@ __global__ __launch_bounds__(kSplitFinishCTASize) void all_reduce_2shot_push_fin
   constexpr uint32_t kFan = kWorldSize - 1;
   using vec_t = AlignedVector<packed_t<T>, kVecSize>;
   using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  // Safe to read the epoch before PDLWaitPrimary (despite the general rule on
+  // EpochCounter in communicator.cuh): the scatter kernel waits at
+  // PDLWaitPrimary before triggering us, so any prior epoch.commit() has finished.
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
   const auto r = params.rank;
   const auto num_vecs = params.num_vecs;
   const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
   const auto chunk_tiles = div_ceil(chunk_vecs, kSplitFinishCTASize);
 
+  // Owner CTAs take the lowest block indices so they are dispatched before
+  // non-owner CTAs that poll for their broadcast.
   uint32_t owner, tile;
   if (blockIdx.x < chunk_tiles) {
     owner = r;
@@ -464,7 +469,7 @@ __global__ __launch_bounds__(kSplitFinishCTASize) void all_reduce_2shot_push_fin
         }
 #pragma unroll
         for (uint32_t i = 0; i < kWorldSize; ++i) {
-          has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+          if (i != r) has_zero |= Lamport::has_pos_zero(vec[i].data());
         }
         if (!has_zero) break;
       } while (true);
@@ -654,8 +659,9 @@ struct AllReduceKernel {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
       const auto two_shot = algo == "2shot_push";
-      const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
+      if (num_vecs == 0) return out;
+      const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       const auto params = PushParams{
           .input = in.data_ptr(),
           .output = out.data_ptr(),
@@ -669,15 +675,23 @@ struct AllReduceKernel {
       // at smaller W (e.g. W = 4) unicast is faster.
       const bool mc_bcast = (kWorldSize >= 8) && has_mc;
       // Split 2-shot push (scatter + owner-first 128-thread finish with PDL overlap)
-      // beats monolithic 2-shot push across all sizes at W >= 8, and up to 4 MiB at W < 8.
-      if (two_shot && (kWorldSize >= 8 || nbytes <= 4 * 1024 * 1024)) {
-        LaunchKernel(push.default_blocks, 256u, stream)
-            .enable_pdl(kUsePDL)(all_reduce_2shot_push_scatter_kernel<T, kWorldSize, kUsePDL>, params);
-        const auto chunk_tiles = div_ceil(chunk_vecs, kSplitFinishCTASize);
-        const auto finish = mc_bcast ? all_reduce_2shot_push_finish_kernel<T, kWorldSize, kUsePDL, true>
-                                     : all_reduce_2shot_push_finish_kernel<T, kWorldSize, kUsePDL, false>;
-        LaunchKernel(kWorldSize * chunk_tiles, kSplitFinishCTASize, stream).enable_pdl(kUsePDL)(finish, params);
-        return out;
+      // beats monolithic 2-shot push up to 16 MiB at W >= 8 and up to 4 MiB at W < 8.
+      // Requires PDL for scatter/finish overlap and >1 block (keeps max_push_blocks=1
+      // on the single-block monolithic kernel).
+      if constexpr (kUsePDL) {
+        if (two_shot && push.default_blocks > 1 && nbytes <= 16 * 1024 * 1024 &&
+            (kWorldSize >= 8 || nbytes <= 4 * 1024 * 1024)) {
+          constexpr uint32_t kScatterThreads = 256u;
+          const auto scatter_blocks =
+              std::max(push.default_blocks, div_ceil(kWorldSize - 1, kScatterThreads / device::kWarpThreads));
+          LaunchKernel(scatter_blocks, kScatterThreads, stream)
+              .enable_pdl(kUsePDL)(all_reduce_2shot_push_scatter_kernel<T, kWorldSize, kUsePDL>, params);
+          const auto chunk_tiles = div_ceil(chunk_vecs, kSplitFinishCTASize);
+          const auto finish = mc_bcast ? all_reduce_2shot_push_finish_kernel<T, kWorldSize, kUsePDL, true>
+                                       : all_reduce_2shot_push_finish_kernel<T, kWorldSize, kUsePDL, false>;
+          LaunchKernel(kWorldSize * chunk_tiles, kSplitFinishCTASize, stream).enable_pdl(kUsePDL)(finish, params);
+          return out;
+        }
       }
       const bool one_shot_mc = !two_shot && mc_bcast && nbytes <= 2 * 1024 * 1024;
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
@@ -732,7 +746,9 @@ struct AllReduceKernel {
     };
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
+#ifndef USE_ROCM
     const bool use_mc_barrier = use_multicast && ws.mc_semaphore != nullptr;
+#endif
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
