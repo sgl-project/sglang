@@ -74,10 +74,12 @@ SGL_DEVICE device::AlignedVector<T, 2> rotate_pair(device::AlignedVector<T, 2> i
   return output;
 }
 
-template <typename T>
+template <typename T, bool StoreRelu>
 __global__ void interleaved_rope_fp64_kernel(
     T* __restrict__ q_out,
     T* __restrict__ k_out,
+    T* __restrict__ positive_q,
+    T* __restrict__ positive_k,
     const T* __restrict__ q,
     const T* __restrict__ k,
     const double* __restrict__ cos,
@@ -100,10 +102,26 @@ __global__ void interleaved_rope_fp64_kernel(
 
     Pair q_pair;
     q_pair.load(q, pair_index);
+    if constexpr (StoreRelu) {
+#pragma unroll
+      for (int lane = 0; lane < 2; ++lane) {
+        // Match ATen clamp_min(0), including negative zero and NaN payloads.
+        if (static_cast<float>(q_pair[lane]) < 0.0f) q_pair[lane] = static_cast<T>(0.0f);
+      }
+      q_pair.store(positive_q, pair_index);
+    }
     rotate_pair(q_pair, cos_value, sin_value).store(q_out, pair_index);
 
     Pair k_pair;
     k_pair.load(k, pair_index);
+    if constexpr (StoreRelu) {
+#pragma unroll
+      for (int lane = 0; lane < 2; ++lane) {
+        // Match ATen clamp_min(0), including negative zero and NaN payloads.
+        if (static_cast<float>(k_pair[lane]) < 0.0f) k_pair[lane] = static_cast<T>(0.0f);
+      }
+      k_pair.store(positive_k, pair_index);
+    }
     rotate_pair(k_pair, cos_value, sin_value).store(k_out, pair_index);
   }
 }
@@ -129,6 +147,32 @@ struct InterleavedRopeFP64Kernel {
       tvm::ffi::TensorView k,
       tvm::ffi::TensorView cos,
       tvm::ffi::TensorView sin) {
+    launch<false>(q_out, k_out, q, k, cos, sin, q_out, k_out);
+  }
+
+  static void run_relu(
+      tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
+      tvm::ffi::TensorView positive_q,
+      tvm::ffi::TensorView positive_k,
+      tvm::ffi::TensorView q,
+      tvm::ffi::TensorView k,
+      tvm::ffi::TensorView cos,
+      tvm::ffi::TensorView sin) {
+    launch<true>(q_out, k_out, q, k, cos, sin, positive_q, positive_k);
+  }
+
+ private:
+  template <bool StoreRelu>
+  static void launch(
+      tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
+      tvm::ffi::TensorView q,
+      tvm::ffi::TensorView k,
+      tvm::ffi::TensorView cos,
+      tvm::ffi::TensorView sin,
+      tvm::ffi::TensorView positive_q,
+      tvm::ffi::TensorView positive_k) {
     using namespace host;
     using Pair = device::AlignedVector<T, 2>;
 
@@ -160,14 +204,26 @@ struct InterleavedRopeFP64Kernel {
         reinterpret_cast<uintptr_t>(k.data_ptr()) % alignof(Pair) == 0)
         << "interleaved_rope_fp64 activations must be aligned to rotation pairs";
 
+    if constexpr (StoreRelu) {
+      TensorMatcher({B, S, H, D}).with_dtype<T>().with_device(device).verify(positive_q).verify(positive_k);
+      CHECK_HOST(positive_q.data_ptr() != positive_k.data_ptr()) << "positive Q and K must use separate outputs";
+      for (const auto data : {positive_q.data_ptr(), positive_k.data_ptr()}) {
+        CHECK_HOST(reinterpret_cast<uintptr_t>(data) % alignof(Pair) == 0) << "positive output must be pair aligned";
+        CHECK_HOST(data != q.data_ptr() && data != k.data_ptr() && data != q_out.data_ptr() && data != k_out.data_ptr())
+            << "positive Q/K must not alias the input or rotated buffers";
+      }
+    }
+
     const int64_t num_pairs = q.numel() / 2;
     const int64_t pairs_per_head = head_dim / 2;
     const auto blocks =
         static_cast<uint32_t>(std::min<int64_t>(div_ceil(num_pairs, static_cast<int64_t>(kBlockSize)), kMaxGrid));
     LaunchKernel(blocks, kBlockSize, device.unwrap())(
-        interleaved_rope_fp64_kernel<T>,
+        interleaved_rope_fp64_kernel<T, StoreRelu>,
         static_cast<T*>(q_out.data_ptr()),
         static_cast<T*>(k_out.data_ptr()),
+        StoreRelu ? static_cast<T*>(positive_q.data_ptr()) : nullptr,
+        StoreRelu ? static_cast<T*>(positive_k.data_ptr()) : nullptr,
         static_cast<const T*>(q.data_ptr()),
         static_cast<const T*>(k.data_ptr()),
         static_cast<const double*>(cos.data_ptr()),
