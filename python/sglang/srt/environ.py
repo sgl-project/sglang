@@ -2818,6 +2818,12 @@ class Envs:
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
+    # SM90 QSA sparse prefill through 8-row tile unions; only the Qwen4-35B-A3B
+    # configuration (16 q / 2 KV heads, d 256, bf16 KV) admits it, others keep the Triton path.
+    SGLANG_OPT_USE_QSA_SM90_TILE_UNION_PREFILL = EnvBool(True)
+    # Debug: directory for per-rank JSON dumps of the QSA prefill dispatch counters
+    # (host branch / fallback counts and shapes, device per-row decisions); unset disables them.
+    SGLANG_DEBUG_QSA_PREFILL_BRANCH_STATS = EnvStr(None)
 
     # ===================================================================
     # Plugin system

@@ -35,6 +35,11 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.sm90_prefill import (
+    QsaSm90Prefill,
+    get_qsa_sm90_prefill,
+    resolve_qsa_sm90_prefill,
+)
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -53,11 +58,22 @@ from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
 )
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    ReqToTokenPool,
+)
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+    get_stream,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -343,6 +359,8 @@ class QwenSparseAttnBackend(AttentionBackend):
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    # SM90 tile-union prefill (Qwen4-35B-A3B QSA only); None keeps the Triton prefill.
+    _sm90_prefill: Optional[QsaSm90Prefill] = None
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
@@ -405,6 +423,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
+        self._sm90_prefill = self._init_sm90_prefill()
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -1561,17 +1580,55 @@ class QwenSparseAttnBackend(AttentionBackend):
         return torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
 
     @staticmethod
-    def _supports_fused_kv_pool(pool):
+    def _full_kv_storage(pool) -> Optional[MHATokenToKVPool]:
         if type(pool) in (HybridLinearKVPool, QSATokenToKVPool):
             storage = pool.full_kv_pool
         elif type(pool) is MHATokenToKVPool:
             storage = pool
         else:
-            return False
+            return None
+        return storage if type(storage) is MHATokenToKVPool else None
+
+    @classmethod
+    def _supports_fused_kv_pool(cls, pool):
+        storage = cls._full_kv_storage(pool)
         return (
-            type(storage) is MHATokenToKVPool
+            storage is not None
             and not storage.is_quantized_kv_cache
             and storage.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        )
+
+    def _init_sm90_prefill(self) -> Optional[QsaSm90Prefill]:
+        storage = self._full_kv_storage(self.token_to_kv_pool)
+        if (
+            storage is None
+            or self.qsa_profile is None
+            or not isinstance(self.req_to_token_pool, ReqToTokenPool)
+            or _is_npu
+            or not torch.cuda.is_available()
+        ):
+            return None
+        gate = resolve_qsa_sm90_prefill(
+            enable=envs.SGLANG_OPT_USE_QSA_SM90_TILE_UNION_PREFILL.get(),
+            is_hip=is_hip(),
+            device_capability=torch.cuda.get_device_capability(),
+            kv_dtype=storage.dtype,
+            kv_quantized=storage.is_quantized_kv_cache,
+            kv_head_num=storage.head_num,
+            kv_head_dim=storage.head_dim,
+            compress_ratio=self.compress_ratio,
+            block_topk=self.qsa_profile.block_topk,
+            kv_sharded=self._kv_shard_pool is not None,
+            two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
+        )
+        if not gate.enabled:
+            logger.info("QSA SM90 tile-union prefill off: %s", gate.reason)
+            return None
+        return get_qsa_sm90_prefill(
+            max_tokens=max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens,
+            max_requests=self.req_to_token_pool.size,
+            max_context_tokens=self.req_to_token_pool.row_width,
+            device=self.device or torch.cuda.current_device(),
         )
 
     def _can_defer_block_expansion(self, forward_mode):
@@ -1771,6 +1828,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
+        if self._sm90_prefill is not None and k is not None and v is not None:
+            kv_cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            output = self._sm90_prefill.forward(
+                q=q.contiguous(),
+                k_new=k[:num_valid_rows].reshape(num_valid_rows, -1, layer.head_dim),
+                v_new=v[:num_valid_rows].reshape(num_valid_rows, -1, layer.head_dim),
+                k_cache=kv_cache.key(),
+                v_cache=kv_cache.value(),
+                indices=topk_indices,
+                extend_lens=extend_lens,
+                seq_lens=sequence_lens,
+                scale=layer.scaling,
+                req_to_token=self.req_to_token_pool.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices,
+            )
+            if output is not None:
+                return self._pad_extend_output(output, num_output_rows)
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
