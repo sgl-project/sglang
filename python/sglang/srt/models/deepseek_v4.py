@@ -990,11 +990,61 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _project_wo_b_tp_aligned(layer, o: torch.Tensor, tp_group) -> torch.Tensor:
+    """Round eight K=1024 products separately, then sum in global K order."""
+    if (
+        tp_group.world_size not in (4, 8)
+        or o.ndim != 3
+        or o.shape[1:] != (8 // tp_group.world_size, 1024)
+        or o.dtype != torch.bfloat16
+    ):
+        raise ValueError("WoB TP alignment requires BF16 [M, 8/TP, 1024] input.")
+    if o.shape[0] == 0:
+        return o.new_empty((0, layer.weight.shape[0]))
+
+    method = layer.quant_method
+    cached_weight = getattr(layer, "_block_fp8_bf16_weight", None)
+    parts = []
+    for chunk in range(o.shape[1]):
+        start, end = chunk * 1024, (chunk + 1) * 1024
+        scale = layer.weight_scale_inv[:, start // 32 : end // 32].contiguous()
+        if hasattr(layer.weight_scale_inv, "power_of_two"):
+            scale.power_of_two = layer.weight_scale_inv.power_of_two
+        extra = (
+            {"weight_bf16": cached_weight[:, start:end].contiguous()}
+            if cached_weight is not None
+            else {}
+        )
+        # Keep the usual backend and quantization. Each K=1024 GEMM emits
+        # BF16 before any local or cross-rank sum, exactly as TP8 does.
+        part = method.w8a8_block_fp8_linear(
+            input=o[:, chunk, :].contiguous(),
+            weight=layer.weight[:, start:end].contiguous(),
+            weight_scale=scale,
+            block_size=method.weight_block_size,
+            input_scale=None,
+            bias=None,
+            **extra,
+        )
+        parts.append(part.to(torch.bfloat16))
+
+    local = torch.stack(parts)
+    gathered = o.new_empty((8, o.shape[0], layer.weight.shape[0]))
+    # Rank-major gather preserves the checkpoint's contiguous K partition:
+    # TP4 contributes two chunks per rank; TP8 contributes one.
+    tp_group.all_gather_into_tensor(gathered, local)
+    total = gathered[0].float()
+    for chunk in range(1, 8):
+        total = total + gathered[chunk].float()
+    return total.to(torch.bfloat16)
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
+    wo_b_tp_alignment: bool = False
 
     def __init__(
         self,
@@ -1168,6 +1218,27 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_b", prefix),
             parallel_group="attn_tp",
         )
+        self.wo_b_tp_alignment = (
+            self.is_dsv41 and envs.SGLANG_ENABLE_DSV41_WOB_TP_ALIGNMENT.get()
+        )
+        if self.wo_b_tp_alignment:
+            method = self.wo_b.quant_method
+            if not (
+                _is_cuda
+                and get_platform().is_sm90
+                and isinstance(method, Fp8LinearMethod)
+                and method.weight_block_size == [32, 32]
+                and not method.use_marlin
+                and not method.use_mxfp8
+                and self.attn_tp_size in (4, 8)
+                and self.n_groups == 8
+                and self.o_lora_rank == 1024
+            ):
+                raise ValueError(
+                    "SGLANG_ENABLE_DSV41_WOB_TP_ALIGNMENT requires TP4 or TP8 "
+                    "and Hopper block32 FP8 WoB with eight K=1024 groups, "
+                    "without Marlin or MXFP8."
+                )
 
         from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 
@@ -3185,6 +3256,18 @@ class MQALayer(MqaAttentionBase):
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+
+        if self.wo_b_tp_alignment:
+            if (
+                get_forward().sp_active
+                or should_skip_mlp_all_reduce()
+                or self.wo_b.use_decode_attn_tp
+            ):
+                raise ValueError(
+                    "WoB TP alignment does not support sequence parallelism, "
+                    "MLP reduce-scatter, or CP decode attention TP."
+                )
+            return _project_wo_b_tp_aligned(self.wo_b, o, get_parallel().attn_tp_group)
 
         defer_all_reduce = defer_all_reduce and (
             self.attn_tp_size > 1
