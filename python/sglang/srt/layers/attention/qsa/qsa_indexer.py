@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
     qsa_fast_topk,
+    qsa_fast_topk_zero_start,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -492,8 +493,9 @@ class QSAIndexer(MultiPlatformOp):
 
     @staticmethod
     def prefill_min_scored_len(block_topk: int) -> int:
-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without
-        # reading their scores, and reads nothing past a row's length.
+        # Both FlashInfer gvr_2 and JIT fast_topk (k = 512) emit 0..length-1 for
+        # rows that fit k without reading their scores, and read nothing past a
+        # row's length.
         if block_topk == 512 and not is_batch_invariant_mode_enabled():
             return block_topk
         return 0
@@ -520,16 +522,22 @@ class QSAIndexer(MultiPlatformOp):
         a few dozen rows once a batch holds many long prefixes, so the scoring
         kernel ran as thousands of one-CTA launches. Selection is unchanged: the
         top-k reads only each row's own section and returns indices relative to
-        the row's start either way."""
+        the row's start either way.
+
+        When ``defer_expansion`` is True, returns the selected compressed block
+        indices ``[rows, block_topk]`` directly (consumed by block-sparse
+        prefill kernels such as FlashInfer ``q_token_kv_block_sparse``).
+        """
         rows = q.shape[0]
         output_cols = (
             self.block_topk
             if defer_expansion
             else self.token_topk + self.compress_ratio - 1
         )
+        valid_out = out if (out is not None and out.shape[1] == output_cols) else None
         if rows == 0:
-            if out is not None and not defer_expansion:
-                return out[:0]
+            if valid_out is not None:
+                return valid_out[:0]
             return torch.empty((0, output_cols), dtype=torch.int32, device=q.device)
 
         relative = (
@@ -539,15 +547,18 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and HAS_TILELANG
         )
+        # Align relative logits row width to 4 fp32 elements (16 B) so FlashInfer
+        # gvr_2 top-K fires for arbitrary unaligned sequence lengths.
+        relative_width = ((max_row_keys + 3) // 4) * 4 if relative else 0
         min_scored_len = QSAIndexer.prefill_min_scored_len(self.block_topk)
         use_fast_topk = relative and min_scored_len > 0
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
-            max_row_keys if relative else compressed_keys.shape[0],
+            relative_width if relative else compressed_keys.shape[0],
             q.shape[1],
         )
         single_chunk = row_chunk_size >= rows
-        output = out if not defer_expansion else None
+        output = valid_out if not defer_expansion else None
         if output is None and not single_chunk:
             output = torch.empty(
                 (rows, output_cols),
@@ -578,26 +589,15 @@ class QSAIndexer(MultiPlatformOp):
                     compressed_keys,
                     chunk_starts,
                     row_ends[chunk_slice],
-                    max_row_keys,
+                    relative_width,
                     None,
                     min_scored_len if use_fast_topk else 0,
                 )
-                if use_fast_topk:
-                    from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-                    block_indices = fast_topk(
-                        logits,
-                        chunk_lengths,
-                        topk=self.block_topk,
-                        row_starts=None,
-                    )
-                else:
-                    block_indices = qsa_fast_topk(
-                        logits,
-                        torch.zeros_like(chunk_starts),
-                        chunk_lengths,
-                        topk=self.block_topk,
-                    )
+                block_indices = qsa_fast_topk_zero_start(
+                    logits,
+                    chunk_lengths,
+                    topk=self.block_topk,
+                )
             else:
                 logits = qsa_mqa_prefill(
                     q[chunk_slice],
@@ -680,9 +680,10 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         rows_per_request: int = 1,
     ) -> torch.Tensor:
-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
-        # their scores, and never reads past a row's length.
-        use_fast_topk = (
+        # Both FlashInfer gvr_2 and JIT fast_topk (k = 512) emit 0..length-1 for
+        # rows that fit k without reading their scores, and never read past a
+        # row's length.
+        can_skip_short_scores = (
             not _is_npu
             and q.is_cuda
             and self.block_topk == 512
@@ -694,26 +695,13 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=self.block_topk if can_skip_short_scores else 0,
             rows_per_request=rows_per_request,
             num_query_heads=self.index_n_heads,
         )
-        if use_fast_topk:
-            # Decode rows start at zero, so compressed lengths double as row lengths;
-            # skip the generic zero-fill + subtract.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            block_indices = fast_topk(
-                logits,
-                compressed_lengths.to(torch.int32),
-                topk=self.block_topk,
-                row_starts=None,
-            )
-        else:
-            row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
-            block_indices = qsa_fast_topk(
-                logits, row_starts, compressed_lengths, topk=self.block_topk
-            )
+        block_indices = qsa_fast_topk_zero_start(
+            logits, compressed_lengths, topk=self.block_topk
+        )
         if defer_expansion:
             return block_indices
         return expand_qsa_block_indices(
@@ -981,7 +969,10 @@ class QSAIndexer(MultiPlatformOp):
             ),
             out=prefill_out,
             prefill_row_lengths=prefill_row_lengths,
-            defer_expansion=layout is not None,
+            defer_expansion=(
+                layout is not None
+                or (q.is_cuda and indexer_metadata.defer_block_expansion)
+            ),
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(
