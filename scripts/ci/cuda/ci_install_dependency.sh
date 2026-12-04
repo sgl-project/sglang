@@ -668,12 +668,10 @@ install_sglang() {
     if [ -n "${RUNNER_NAME:-}" ]; then
         editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
     fi
-    # The override lifts the torch==2.14.1 pin of the not yet rebuilt kernel
-    # wheels; the extra index keeps the cu134 torch build in scope, since an
-    # override drops the pyproject's [tool.uv.sources] entry for torch.
+    # The extra index keeps the cu134 torch build in scope for pip, which
+    # ignores the pyproject's [tool.uv.sources] entry for torch.
     UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
-        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}" \
-        --override "${REPO_ROOT}/scripts/ci/torch-override.txt"
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.

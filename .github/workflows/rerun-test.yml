@@ -400,8 +400,7 @@ jobs:
         env:
           UV_SYSTEM_PYTHON: "1"
         run: |
-          # TODO: drop the override once the pinned kernel wheels require torch 2.15.
-          uv pip install -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow --override scripts/ci/torch-override.txt
+          uv pip install -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow
 
       - name: Run test
         timeout-minutes: 60
