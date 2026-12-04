@@ -52,7 +52,10 @@ class TestDecodePreallocBackfill(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="scheduler")
+        publish(
+            ServerArgs(model_path="dummy", disable_overlap_schedule=True),
+            role="scheduler",
+        )
 
     def make_request(self, rid, tokens):
         receiver = SimpleNamespace(destinations=None)
@@ -63,6 +66,7 @@ class TestDecodePreallocBackfill(CustomTestCase):
         receiver.send_metadata = send_metadata
         req = FakeReq(
             rid=rid,
+            _user_cache_salt=None,
             priority=0,
             origin_input_ids=[0] * tokens,
             output_ids=[],
@@ -190,7 +194,7 @@ class TestDecodePreallocBackfill(CustomTestCase):
 
     def test_blocked_prefix_lock_is_released_before_backfill(self):
         override = get_context().override_server_args(
-            disaggregation_decode_enable_radix_cache=True
+            disaggregation_decode_enable_radix_cache=True, disable_overlap_schedule=True
         )
         override.install()
         self.addCleanup(override.restore)
