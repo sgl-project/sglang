@@ -348,11 +348,14 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         return offset
 
     def _build(self, layer):
-        """The executors and, with CUDA graphs, the device residency, for the final K."""
+        """The executors and, with CUDA/NPU graphs, the device residency, for the final K."""
         self.policy = LRUPolicy(self.num_resident)
-        self.store.bind(layer, device_planned=self.graphs)
+        device_planned = self.graphs and check_cuda_graph_backend(
+            Phase.DECODE, Backend.FULL
+        )
+        self.store.bind(layer, device_planned=device_planned)
         residency = None
-        if self.graphs:
+        if device_planned:
             residency = DeviceResidency(
                 num_experts=self.num_experts,
                 num_slots=self.num_resident,
@@ -459,13 +462,20 @@ def _slot_table_bytes(method, num_resident: int) -> int:
 
 
 def pooled_empty(nbytes: int, device: torch.device):
-    """``(uint8 tensor, pool)``: on CUDA the tensor lives in a memory pool of its own, whose
-    segments go back to the driver once both are dropped (``None`` pool elsewhere)."""
-    if device.type != "cuda":
-        return torch.empty(nbytes, dtype=torch.uint8, device=device), None
-    pool = torch.cuda.MemPool()
-    with torch.cuda.use_mem_pool(pool):
-        return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    """``(uint8 tensor, pool)``: on CUDA (or NPU when MemPool is supported) the tensor lives in
+    a memory pool of its own, whose segments go back to the driver once both are dropped
+    (``None`` pool elsewhere)."""
+    if device.type == "cuda":
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    if device.type == "npu":
+        dev_mod = torch.get_device_module(device)
+        if hasattr(dev_mod, "MemPool") and hasattr(dev_mod, "use_mem_pool"):
+            pool = dev_mod.MemPool()
+            with dev_mod.use_mem_pool(pool):
+                return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    return torch.empty(nbytes, dtype=torch.uint8, device=device), None
 
 
 def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
@@ -539,10 +549,14 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             "prefill CUDA graphs must use the breakable backend or be disabled"
         )
-    if not (
+    from sglang.srt.utils import is_npu
+
+    decode_ok = (
         check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
         or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
-    ):
+        or (is_npu() and check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE))
+    )
+    if not decode_ok:
         problems.append("decode CUDA graphs must use the full backend or be disabled")
     load_format = _load_format()
     if load_format not in _LOAD_FORMATS:

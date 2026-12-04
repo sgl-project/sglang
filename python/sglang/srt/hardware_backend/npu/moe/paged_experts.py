@@ -13,36 +13,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
     register_runner_contract,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 
 
 class AscendRunnerContract(CombiningContract):
+    """Contract for ``MoeRunnerBackend.ASCEND``."""
+
     drops_outside = False
+    repacks = True
 
     def runner_config(self, moe_runner_config, num_slots: int):
         config = self.combining_config(moe_runner_config, num_slots)
         return replace(config, num_experts=num_slots)
-
-    def validate(self, config) -> None:
-        super().validate(config)
-
-        if not cuda_graph_fully_disabled():
-            raise RuntimeError(
-                "Paged experts on Ascend requires eager execution. Run with "
-                "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
-            )
-        if not envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get():
-            raise RuntimeError(
-                "Paged experts on Ascend: set SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 so "
-                "the expert weights stay ND: the host store must equal the GPU rows "
-                "verbatim, which the NZ format cast breaks"
-            )
 
 
 register_runner_contract(MoeRunnerBackend.ASCEND.value, AscendRunnerContract())

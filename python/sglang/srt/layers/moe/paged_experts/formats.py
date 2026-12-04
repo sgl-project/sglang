@@ -310,12 +310,15 @@ class W8A8Int8Format(ExpertFormat):
     @classmethod
     def supports(cls, base_method, scheme) -> bool:
         from sglang.srt.layers.quantization import w8a8_int8
+        from sglang.srt.utils import is_npu
 
-        # On AMX and arm64 hosts the method runs a CPU kernel instead of its runner.
-        return (
-            isinstance(base_method, w8a8_int8.W8A8Int8MoEMethod)
-            and not w8a8_int8._is_cpu_amx_available
-            and not w8a8_int8._is_cpu_arm64
+        # On AMX and arm64 CPU hosts the method runs a CPU kernel instead of its runner.
+        return isinstance(base_method, w8a8_int8.W8A8Int8MoEMethod) and (
+            is_npu()
+            or (
+                not w8a8_int8._is_cpu_amx_available
+                and not w8a8_int8._is_cpu_arm64
+            )
         )
 
 
@@ -454,6 +457,27 @@ class _ThroughMarlinRunner:
         return layer.scheme.runner.run(dispatch_output, quant_info)
 
 
+class NpuMoEFormat(ExpertFormat):
+    """NPU native MoE quantization methods (``_NPUMoEMethodBase`` and ``ModelSlimFusedMoEMethod``)."""
+
+    label = "Ascend NPU MoE"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return False
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            _NPUMoEMethodBase,
+        )
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimFusedMoEMethod,
+        )
+
+        return isinstance(base_method, (_NPUMoEMethodBase, ModelSlimFusedMoEMethod))
+
+
 FORMATS = (
     UnquantizedFormat,
     Fp8BlockFormat,
@@ -468,6 +492,7 @@ FORMATS = (
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
+    NpuMoEFormat,
 )
 
 
