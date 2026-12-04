@@ -16,7 +16,6 @@ from sglang.srt.layers.quantization.fp8_utils import (
     XPU_MXFP8_DEEPKLOX_MIN_M,
     dispatch_w8a8_mxfp8_linear,
     resolve_mxfp8_dense_gemm_backend,
-    xpu_mxfp8_deepklox_linear,
     xpu_mxfp8_scaled_mm_linear_kmajor,
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
@@ -166,19 +165,18 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
             layer.weight_scale.data.view(torch.float8_e8m0fnu).t().contiguous()
         )
         layer.weight_scale = torch.nn.Parameter(weight_scale_e8m0, requires_grad=False)
-        # The [K/32, N] scale above is moe_gemm's B surface only for N % 64 == 0.
+        # sgl_kernel.mxfp8_linear (deepklox) for large M: it reads a prepacked
+        # copy of the weight and the [K/32, N] scale above.
         layer.weight_deepklox = None
         if (
             layer.weight.device.type == "xpu"
             and dsv41_xpu.mxfp8_deepklox_gemm_enabled()
-            and layer.weight.shape[0] % 64 == 0
-            and layer.weight.shape[1] % 32 == 0
         ):
-            from deepklox.moe_weights import prepack_moe_weights_xe3
+            from sgl_kernel import mxfp8_linear_supported, prepack_mxfp8_linear_weight
 
-            layer.weight_deepklox = prepack_moe_weights_xe3(
-                layer.weight.data.unsqueeze(0)
-            )
+            n, k = layer.weight.shape
+            if mxfp8_linear_supported(n, k):
+                layer.weight_deepklox = prepack_mxfp8_linear_weight(layer.weight.data)
 
     def apply_weights(
         self,
@@ -195,8 +193,10 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
                 and layer.orig_dtype == torch.bfloat16
                 and _num_rows(x) >= XPU_MXFP8_DEEPKLOX_MIN_M
             ):
-                return xpu_mxfp8_deepklox_linear(
-                    input=x,
+                from sgl_kernel import mxfp8_linear
+
+                return mxfp8_linear(
+                    x,
                     weight_packed=layer.weight_deepklox,
                     weight_scale=layer.weight_scale,
                 )

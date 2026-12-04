@@ -1412,53 +1412,6 @@ def xpu_mxfp8_scaled_mm_linear_kmajor(
     return output.view(*input.shape[:-1], weight.shape[0])
 
 
-def xpu_mxfp8_deepklox_linear(
-    input: torch.Tensor,
-    weight_packed: torch.Tensor,
-    weight_scale: torch.Tensor,
-) -> torch.Tensor:
-    """``xpu_mxfp8_scaled_mm_linear`` on deepklox ``moe_gemm`` with one expert:
-    ``weight_packed`` is the weight [N, K] prepacked by ``prepack_moe_weights_xe3``
-    (as [1, N, K]); ``weight_scale`` the contiguous [K // 32, N] e8m0 scale, which
-    for N a multiple of 64 is already moe_gemm's single-expert B surface. bf16 out."""
-    from deepklox import moe_gemm
-    from sgl_kernel.mxfp8_act_quant import DEEPKLOX_SCALE_ALIGN, mxfp8_quantize
-
-    n = weight_packed.shape[1]
-    if isinstance(input, tuple):
-        q_input, x_scale = input
-        m, k = q_input.shape
-        # Row-major [M, K // 32] scales from a fused producer: transpose into the
-        # K-major surface, rows padded to the alignment with zeros.
-        padded = -(-m // DEEPKLOX_SCALE_ALIGN) * DEEPKLOX_SCALE_ALIGN
-        surface = x_scale.new_zeros(
-            (k // XPU_MXFP8_GROUP_SIZE, padded), dtype=torch.uint8
-        )
-        surface[:, :m] = x_scale.view(torch.uint8).t()
-        a_scale = surface.view(torch.float8_e8m0fnu).reshape(1, -1)
-        lead = q_input.shape[:-1]
-    else:
-        lead = input.shape[:-1]
-        x = input.reshape(-1, input.shape[-1])
-        if x.dtype != torch.bfloat16:
-            x = x.to(torch.bfloat16)
-        q_input, a_scale = mxfp8_quantize(x.contiguous(), deepklox_scales=True)
-        m = q_input.shape[0]
-    out = q_input.new_empty((m, n), dtype=torch.bfloat16)
-    if m:
-        counts = torch.full((1,), m, dtype=torch.int32, device=q_input.device)
-        moe_gemm(
-            q_input,
-            weight_packed,
-            a_scale,
-            weight_scale.reshape(-1),
-            m_counts=counts,
-            out=out,
-            uniform_m=m,
-        )
-    return out.view(*lead, n)
-
-
 def deepgemm_w8a8_mxfp8_linear_with_fallback(
     input: torch.Tensor,
     weight: torch.Tensor,
