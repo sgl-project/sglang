@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.arg_groups.hicache_hook import UNIFIED_KEY_SCHEME_STORAGE_BACKENDS
 from sglang.srt.arg_groups.kv_shard_hook import check_kv_shard_storage
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -86,27 +87,25 @@ def storage_model_name(
     return "-".join(part for part in parts if part)
 
 
-# Layers a load-back keeps enqueued ahead of the forward's reads.
-_LOAD_LAYER_WINDOW = 2
-
-
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
-        self.load_events = [device_module.Event() for _ in range(num_layers)]
+        self._layer_window = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get()
+        assert self._layer_window >= 0, "load-back layer window must be >= 0"
+        self._load_events = [device_module.Event() for _ in range(num_layers)]
         self.start_event = device_module.Event()  # start event on controller stream
         self._submission: Optional[LayerwiseHostToDevice] = None
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
-        self.load_events[layer_index].record()
+        self._load_events[layer_index].record()
 
     def attach_submission(self, submission: LayerwiseHostToDevice):
-        submission.advance(_LOAD_LAYER_WINDOW)
+        submission.advance(self._layer_window)
         self._submission = None if submission.finished else submission
 
     def finish_submission(self):
-        """Enqueue all remaining layers; call before reading the events directly."""
+        """Enqueue all remaining layers."""
         if self._submission is not None:
             self._submission.finish()
             self._submission = None
@@ -115,10 +114,16 @@ class LayerLoadingEvent:
         if self._submission is not None:
             # A wait on an event not yet recorded this round passes on its
             # previous record and reads stale KV: enqueue the layer first.
-            self._submission.advance(layer_index + 1 + _LOAD_LAYER_WINDOW)
+            self._submission.advance(layer_index + 1 + self._layer_window)
             if self._submission.finished:
                 self._submission = None
-        device_module.current_stream().wait_event(self.load_events[layer_index])
+        device_module.current_stream().wait_event(self._load_events[layer_index])
+
+    @property
+    def load_events(self):
+        # Direct readers skip wait(), so every layer must be enqueued first.
+        self.finish_submission()
+        return self._load_events
 
     @property
     def finish_event(self):

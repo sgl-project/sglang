@@ -5074,9 +5074,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if consumer_index < 0 or self.cache_controller is None:
             return True
 
-        event = self.cache_controller.layer_done_counter.events[consumer_index]
-        event.finish_submission()
-        return event.finish_event.query()
+        finish_event = self.cache_controller.layer_done_counter.events[
+            consumer_index
+        ].finish_event
+        return finish_event.query()
 
     def has_free_load_back_slot(self) -> bool:
         """Acks are reaped in lockstep, so every rank agrees on this."""

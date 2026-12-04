@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -180,12 +181,10 @@ class TestTransferStreamOrdering(unittest.TestCase):
         torch.testing.assert_close(output.cpu(), torch.tensor([102, 104, 107]))
 
     def test_load_back_enqueues_layers_only_ahead_of_reads(self):
-        from sglang.srt.managers.cache_controller import (
-            _LOAD_LAYER_WINDOW,
-            LayerDoneCounter,
-        )
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
 
-        num_layers = _LOAD_LAYER_WINDOW + 4
+        window = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get()
+        num_layers = window + 4
         engine = L2TransferEngine("kernel")
         enqueued = []
         output = torch.zeros(num_layers, dtype=torch.int64, device="cuda")
@@ -208,10 +207,10 @@ class TestTransferStreamOrdering(unittest.TestCase):
             [transfer], transfer_layer_id_max=num_layers, on_layer_done=event.complete
         )
         event.attach_submission(submission)
-        self.assertEqual(enqueued, list(range(_LOAD_LAYER_WINDOW)))
+        self.assertEqual(enqueued, list(range(window)))
 
         event.wait(1)
-        self.assertEqual(enqueued, list(range(_LOAD_LAYER_WINDOW + 2)))
+        self.assertEqual(enqueued, list(range(window + 2)))
         self.assertEqual(output[1].item(), 2)
         self.assertFalse(submission.finished)
 
@@ -222,14 +221,10 @@ class TestTransferStreamOrdering(unittest.TestCase):
         torch.testing.assert_close(output.cpu(), torch.arange(1, num_layers + 1))
 
     def test_pp_follower_enqueues_acked_load_back_before_unlock(self):
-        from sglang.srt.managers.cache_controller import (
-            _LOAD_LAYER_WINDOW,
-            HiCacheAck,
-            LayerDoneCounter,
-        )
+        from sglang.srt.managers.cache_controller import HiCacheAck, LayerDoneCounter
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        num_layers = _LOAD_LAYER_WINDOW + 4
+        num_layers = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get() + 4
         engine = L2TransferEngine("kernel")
         enqueued = []
 
