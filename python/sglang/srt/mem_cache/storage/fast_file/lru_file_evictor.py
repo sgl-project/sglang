@@ -116,7 +116,8 @@ class LRUFileEvictor:
 
         # suffixed_key -> file size in bytes; oldest at the front.
         self._lru: OrderedDict[str, int] = OrderedDict()
-        self._pending_writes: set[str] = set()
+        # Reserved key -> (incoming size, conservative charge before publication).
+        self._pending_writes: dict[str, tuple[int, int]] = {}
         self._total_bytes = 0
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -267,28 +268,32 @@ class LRUFileEvictor:
                     f"{value_bytes} B; refusing {key}."
                 )
                 return False
-            previous = self._lru.pop(suffixed_key, None)
-            if previous is not None:
-                self._total_bytes -= previous
-            self._lru[suffixed_key] = value_bytes
-            self._pending_writes.add(suffixed_key)
-            self._total_bytes += value_bytes
+            previous = self._lru.pop(suffixed_key, 0)
+            # A smaller replacement only frees space when it is published.
+            charge = max(previous, value_bytes)
+            self._lru[suffixed_key] = charge
+            self._total_bytes += charge - previous
+            self._pending_writes[suffixed_key] = (value_bytes, charge)
         return True
 
     def commit(self, suffixed_key: str) -> None:
         if not self._eviction_enabled:
             return
         with self._lock:
-            self._pending_writes.discard(suffixed_key)
+            pending = self._pending_writes.pop(suffixed_key, None)
+            if pending is not None:
+                published, _ = pending
+                self._total_bytes += published - self._lru[suffixed_key]
+                self._lru[suffixed_key] = published
 
     def abort(self, suffixed_key: str) -> None:
         if not self._eviction_enabled:
             return
         with self._lock:
-            if suffixed_key not in self._pending_writes:
+            pending = self._pending_writes.pop(suffixed_key, None)
+            if pending is None:
                 return
-            self._pending_writes.remove(suffixed_key)
-            reserved = self._lru[suffixed_key]
+            tracked = self._lru[suffixed_key]
             # Writes publish with os.replace. A failed write can leave either
             # the old page or an already renamed new page at the final path.
             path = os.path.join(self.file_path, f"{suffixed_key}.bin")
@@ -296,16 +301,20 @@ class LRUFileEvictor:
                 actual = os.path.getsize(path)
             except FileNotFoundError:
                 self._lru.pop(suffixed_key)
-                self._total_bytes -= reserved
+                self._total_bytes -= tracked
+                return
             except OSError as exc:
+                # A concurrent reader may have recorded an older size.
+                _, charge = pending
+                actual = max(charge, tracked)
                 logger.warning(
-                    "Cannot stat %s during abort (%s). Keeping its reservation.",
+                    "Cannot stat %s during abort (%s). Keeping %d B charged.",
                     path,
                     exc,
+                    actual,
                 )
-            else:
-                self._lru[suffixed_key] = actual
-                self._total_bytes += actual - reserved
+            self._lru[suffixed_key] = actual
+            self._total_bytes += actual - tracked
 
     def touch(
         self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
