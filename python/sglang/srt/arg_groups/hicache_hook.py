@@ -167,6 +167,13 @@ def handle_hicache_ratio_default(server_args: Any):
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
+    if cfg.hicache_size_by_headroom is not None:
+        parse_hicache_size_by_headroom(cfg.hicache_size_by_headroom)
+        if cfg.hicache_size <= 0:
+            raise ValueError(
+                "--hicache-size-by-headroom needs an explicit --hicache-size, "
+                "used when the headroom is below every threshold."
+            )
     fields = {}
     if cfg.hicache_ratio is None and cfg.disaggregation_mode != "decode":
         fields["hicache_ratio"] = (
@@ -176,6 +183,25 @@ def handle_hicache_ratio_default(server_args: Any):
         fields["hicache_host_memory_fraction"] = None
     if fields:
         declare_resolution(server_args, "_handle_hicache_ratio_default", **fields)
+
+
+def parse_hicache_size_by_headroom(spec: str) -> tuple[tuple[float, int], ...]:
+    """Parse "760:185,735:180" into (headroom GiB, size GB) pairs, highest first."""
+    entries = []
+    for item in spec.split(","):
+        threshold, sep, size = item.strip().partition(":")
+        try:
+            entry = (float(threshold), int(size))
+        except ValueError:
+            entry = None
+        if not sep or entry is None or entry[0] < 0 or entry[1] <= 0:
+            raise ValueError(
+                f"--hicache-size-by-headroom: bad entry {item!r} in {spec!r}; "
+                "expected comma-separated <headroom GiB>:<size GB> pairs, "
+                'e.g. "760:185,735:180".'
+            )
+        entries.append(entry)
+    return tuple(sorted(entries, reverse=True))
 
 
 def _gpu_shares_host_memory(server_args: Any) -> bool:
