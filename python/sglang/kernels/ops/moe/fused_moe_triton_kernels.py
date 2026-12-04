@@ -25,7 +25,6 @@ from sglang.kernels.ops.quantization.int8_kernel import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_padding_size
-from sglang.srt.layers.offloader import is_in_offloaded_forward
 from sglang.srt.utils import (
     is_cuda,
     is_hip,
@@ -769,19 +768,10 @@ def clear_b_tma_desc_cache() -> None:
     _B_DESC_CACHE.clear()
 
 
-def _should_cache_b_tma_desc(B: torch.Tensor) -> bool:
-    # Skip caching for offloaded/staged weights so _B_DESC_CACHE does not pin
-    # temporary CUDA weight copies after the offloader releases the layer.
-    return not (
-        is_in_offloaded_forward() or getattr(B, "_sglang_layerwise_offloaded", False)
-    )
-
-
 def _get_b_tma_desc_cached(B: torch.Tensor, block_n: int, block_k: int):
     """
     Cache TensorDescriptor for constant weight B.
     Keyed by tensor identity + storage ptr + shape/stride/dtype + tile shape.
-    Offloaded/staged weights skip cache insertion so temporary CUDA copies can be freed.
     """
     key = (
         # offload can rebind a Parameter while another tensor reuses its address
@@ -807,7 +797,8 @@ def _get_b_tma_desc_cached(B: torch.Tensor, block_n: int, block_k: int):
         [1, block_n, block_k],
     )
 
-    if _should_cache_b_tma_desc(B):
+    # A cached descriptor pins B; offloaders mark staged weights to opt out.
+    if not getattr(B, "_sglang_layerwise_offloaded", False):
         _B_DESC_CACHE[key] = desc
         _B_DESC_CACHE.move_to_end(key)
         if len(_B_DESC_CACHE) > _B_DESC_CACHE_MAX:

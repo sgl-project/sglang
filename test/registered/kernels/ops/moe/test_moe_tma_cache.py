@@ -14,11 +14,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     _get_b_tma_desc_cached,
     clear_b_tma_desc_cache,
 )
-from sglang.srt.layers.offloader import (
-    OffloaderV1,
-    OffloaderV2,
-    is_in_offloaded_forward,
-)
+from sglang.srt.layers.offloader import OffloaderV1, OffloaderV2
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -69,6 +65,8 @@ def test_descriptor_does_not_follow_a_rebound_parameter():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_offloader_v1_skips_tma_desc_cache_and_releases_staged_weights():
+    """OffloaderV1 staged weights must not stay in the TMA descriptor cache;
+    they are freed after the forward, while resident weights are still cached."""
     device = torch.device("cuda")
     offloaded_layer = _DummyMoeLayer(device)
     resident_layer = _DummyMoeLayer(device)
@@ -80,7 +78,6 @@ def test_offloader_v1_skips_tma_desc_cache_and_releases_staged_weights():
     clear_b_tma_desc_cache()
     try:
         offloaded_layer()
-        assert not is_in_offloaded_forward()
         assert len(_B_DESC_CACHE) == 0
         gc.collect()
         assert all(ref() is None for ref in offloaded_layer.staged_refs)
@@ -94,6 +91,8 @@ def test_offloader_v1_skips_tma_desc_cache_and_releases_staged_weights():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_offloader_v2_skips_tma_desc_cache_and_releases_staged_weights():
+    """OffloaderV2 onloaded weights must not stay in the TMA descriptor cache;
+    they are freed once the layer is offloaded again."""
     device = torch.device("cuda")
     layers = [_DummyMoeLayer(device), _DummyMoeLayer(device)]
     alt_stream = torch.cuda.Stream(device=device)
@@ -121,7 +120,6 @@ def test_offloader_v2_skips_tma_desc_cache_and_releases_staged_weights():
             offloader.post_init()
 
         layers[0]()
-        assert not is_in_offloaded_forward()
         assert len(_B_DESC_CACHE) == 0
         gc.collect()
         assert all(ref() is None for ref in layers[0].staged_refs)
@@ -131,6 +129,8 @@ def test_offloader_v2_skips_tma_desc_cache_and_releases_staged_weights():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_layerwise_offloaded_weight_skips_tma_desc_cache():
+    """A weight marked _sglang_layerwise_offloaded never enters the descriptor cache,
+    so dropping the last reference frees it."""
     clear_b_tma_desc_cache()
     try:
         weight = torch.empty(2, 64, 64, dtype=torch.bfloat16, device="cuda")
