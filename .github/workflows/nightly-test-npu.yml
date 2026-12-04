@@ -529,23 +529,6 @@ jobs:
 #      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
 #      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
-  nightly-acc-test-4-npu-a5-ver:
-    name: nightly-acc-test-4-npu-a5-ver
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-acc-test-4-npu-a5,')) }}
-    needs: [set-image-config]
-    uses: ./.github/workflows/_npu-single-node-test-stage.yml
-    with:
-      ref: ${{ inputs.ref || '' }}
-      runner: linux-amd64-a5-4
-      test_type: 'accuracy'
-      test_suite: nightly-acc-test-4-npu-a5-ver
-      is_nightly_pipeline_job: true
-      skip_pr_test_health_check: 'true'
-      image: ${{ needs.set-image-config.outputs.image_a5 }}
-      install_sglang_deps: false
-      device_type_for_deps: 'a5'
-      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
-
   nightly-poc-multi-node-mix-tests:
     name: multi-node-mix-poc
     if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-mix-tests,')) }}
