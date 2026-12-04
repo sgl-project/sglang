@@ -24,7 +24,9 @@ from sglang.srt.distributed.vpp_policy import (
     PipelineWavefrontAction,
 )
 from sglang.srt.distributed.vpp_transport import P2PWorkGroup
+from sglang.srt.managers.io_struct import FlushCacheReqInput
 from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_vpp_core import SchedulingVPPCore
 from sglang.srt.managers.scheduler_vpp_mixin import SchedulerVPPMixin, _snapshot_tensors
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
@@ -487,6 +489,110 @@ class TestSchedulingVPPCore(CustomTestCase):
             set(scheduler.actions),
         )
         self.assertTrue(all(wire["payload"]["end"] == 8 for wire in materialized))
+
+    def test_native_flush_waits_for_ring_reset_before_answering(self):
+        """A deferred flush must answer only after every PP rank resets."""
+        resets, replies = [], []
+
+        def before_tick(scheduler, context):
+            tick = context["tick"]
+            if tick == 0:
+                self._tick_batches(scheduler, 0)
+                scheduler._pp_flush_idle = lambda: True
+                scheduler._pp_flush_vote = lambda values: values
+                scheduler.flush_cache = lambda **kwargs: resets.append(kwargs) or True
+                scheduler.flush_wrapper = SchedulerFlushWrapper(
+                    flush_cache=scheduler.flush_cache,
+                    is_fully_idle=lambda: True,
+                    send_output=lambda output, req: replies.append(output.success),
+                    pp_rank=0,
+                )
+                scheduler.flush_wrapper.handle(FlushCacheReqInput(timeout_s=30))
+            elif tick in (1, 2):
+                self.assertFalse(replies)
+                self.assertFalse(resets)
+                # Return the downstream stage's probe/reset acknowledgement.
+                wire = scheduler.published[-1]
+                envelope = PipelineControlEnvelope.from_dict(wire).forwarded()
+                scheduler.controls.append((envelope, envelope.to_dict()))
+
+        scheduler, context = self._control_loop(
+            rank=0, core_type=_TickCore, ticks=3, before_tick=before_tick
+        )
+        self.assertEqual(replies, [True])
+        self.assertEqual(resets, [{"pp_all_idle": True}])
+        self.assertIsNone(scheduler.flush_wrapper._pending)
+        self.assertFalse(context["flush_round_active"])
+        self.assertEqual(
+            [wire["payload"]["flush_phase"] for wire in scheduler.published],
+            ["probe", "apply"],
+        )
+
+    def test_native_flush_busy_peer_does_not_reset_pools(self):
+        """A busy peer must reject the flush before any cache pool resets."""
+        resets, replies = [], []
+
+        def before_tick(scheduler, context):
+            tick = context["tick"]
+            if tick == 0:
+                self._tick_batches(scheduler, 0)
+                scheduler._pp_flush_idle = lambda: True
+                scheduler._pp_flush_vote = lambda values: values
+                scheduler.flush_cache = lambda **kwargs: resets.append(kwargs) or True
+                scheduler.flush_wrapper = SchedulerFlushWrapper(
+                    flush_cache=scheduler.flush_cache,
+                    is_fully_idle=lambda: True,
+                    send_output=lambda output, req: replies.append(output.success),
+                    pp_rank=0,
+                )
+                scheduler.flush_wrapper.handle(FlushCacheReqInput(timeout_s=None))
+            elif tick == 1:
+                wire = scheduler.published[-1]
+                wire["payload"]["idle"] = False
+                envelope = PipelineControlEnvelope.from_dict(wire).forwarded()
+                scheduler.controls.append((envelope, envelope.to_dict()))
+
+        scheduler, context = self._control_loop(
+            rank=0, core_type=_TickCore, ticks=2, before_tick=before_tick
+        )
+        self.assertEqual(replies, [False])
+        self.assertFalse(resets)
+        self.assertIsNone(scheduler.flush_wrapper._pending)
+        self.assertFalse(context["flush_round_active"])
+
+    def test_native_flush_peer_votes_then_resets_before_forwarding(self):
+        """VPP peers must handle deferred flush controls and acknowledge reset."""
+        resets = []
+
+        def before_tick(scheduler, context):
+            tick = context["tick"]
+            if tick == 0:
+                self._tick_batches(scheduler, 0)
+                scheduler._pp_flush_idle = lambda: True
+                scheduler._pp_flush_vote = lambda values: values
+                scheduler.flush_cache = lambda **kwargs: resets.append(kwargs) or True
+            phase = "probe" if tick == 0 else "apply"
+            self.assertFalse(resets)
+            envelope = PipelineControlEnvelope(
+                protocol_version=1,
+                runtime_epoch=3,
+                layout_digest="layout",
+                kind=PipelineControlKind.REQUEST,
+                source_rank=0,
+                hops=1,
+                payload={"flush_phase": phase, "idle": True, "success": True},
+            )
+            scheduler.controls.append((envelope, envelope.to_dict()))
+
+        scheduler, _ = self._control_loop(
+            rank=1, core_type=_TickCore, ticks=2, before_tick=before_tick
+        )
+        self.assertEqual(resets, [{"pp_all_idle": True}])
+        self.assertEqual(
+            [wire["payload"]["flush_phase"] for wire in scheduler.published],
+            ["probe", "apply"],
+        )
+        self.assertTrue(scheduler.published[-1]["payload"]["success"])
 
     def test_native_ticks_admit_unrelated_batch_while_chunk_is_pending(self):
         def before_tick(scheduler, context):

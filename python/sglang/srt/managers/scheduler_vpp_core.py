@@ -827,6 +827,7 @@ class SchedulingVPPCore:
         pending_bootstrap_applies = deque()
         bootstrap_round_active = False
         transfer_round_active = False
+        flush_round_active = False
         pending_first_pass: Dict[int, set[int]] = defaultdict(set)
         pending_chunk_batches = set()
         tick = 0
@@ -911,7 +912,7 @@ class SchedulingVPPCore:
             envelope: PipelineControlEnvelope,
             wire: Dict[str, object],
         ) -> None:
-            nonlocal bootstrap_round_active, transfer_round_active
+            nonlocal bootstrap_round_active, transfer_round_active, flush_round_active
             payload = envelope.payload or {}
             returned_to_source = (
                 envelope.source_rank == self.pp_group.rank_in_group
@@ -933,6 +934,37 @@ class SchedulingVPPCore:
                 return
 
             if envelope.kind == PipelineControlKind.REQUEST:
+                flush_phase = payload.get("flush_phase")
+                if flush_phase is not None:
+                    if flush_phase == "probe":
+                        payload["idle"] = bool(payload["idle"] and flush_idle())
+                        if returned_to_source:
+                            if payload["idle"]:
+                                self._pp_vpp_queue_control(
+                                    self._pp_vpp_new_control(
+                                        PipelineControlKind.REQUEST,
+                                        payload={
+                                            "flush_phase": "apply",
+                                            "success": True,
+                                        },
+                                    ).forwarded()
+                                )
+                            else:
+                                self.flush_wrapper.finish_pp_probe(False)
+                                flush_round_active = False
+                        else:
+                            forward_control(envelope, wire)
+                    elif flush_phase == "apply":
+                        success = self.flush_cache(pp_all_idle=True)
+                        payload["success"] = bool(payload["success"] and success)
+                        if returned_to_source:
+                            self.flush_wrapper.finish_pp_probe(payload["success"])
+                            flush_round_active = False
+                        else:
+                            forward_control(envelope, wire)
+                    else:
+                        raise RuntimeError(f"invalid VPP flush phase {flush_phase}")
+                    return
                 if returned_to_source:
                     return
                 requests = payload.get("requests") or ()
@@ -1178,6 +1210,8 @@ class SchedulingVPPCore:
             nonlocal next_batch_seq, server_is_idle
 
             if self.pp_group.is_first_rank:
+                if flush_round_active:
+                    return
                 recv_reqs = self.ingest_requests()
                 if recv_reqs:
                     request_snapshot = pickle.loads(pickle.dumps(tuple(recv_reqs)))
@@ -1461,10 +1495,48 @@ class SchedulingVPPCore:
                         )
                     server_is_idle = False
 
+        def flush_idle() -> bool:
+            # A reset must not race a retired slot's pending GPU send or a
+            # prefix checkpoint still travelling through the control ring.
+            idle = (
+                self._pp_flush_idle()
+                and rank_schedule.inflight_count == 0
+                and not activation_send_work
+                and not pending_chunk_batches
+                and not pending_first_pass
+                and not pending_bootstrap_applies
+                and not self._pp_vpp_pending_materialized
+                and not self._pp_vpp_pending_batch_controls
+            )
+            return bool(self._pp_flush_vote([idle])[0])
+
         def finish_tick() -> None:
+            nonlocal flush_round_active
             nonlocal stall_last_log_at, server_is_idle
 
             flush_materialized()
+
+            wrapper = getattr(self, "flush_wrapper", None)
+            if (
+                self.pp_group.is_first_rank
+                and wrapper is not None
+                and not flush_round_active
+                and wrapper.prepare_pp_probe(
+                    lambda deadline: self._pp_flush_vote(
+                        [flush_idle(), time.monotonic() < deadline]
+                    )
+                )
+            ):
+                # Freeze admissions until every stage has voted and reset.
+                # The asynchronous ring lets busy stages finish their sends
+                # without entering ordinary PP's collective tick boundary.
+                flush_round_active = True
+                self._pp_vpp_queue_control(
+                    self._pp_vpp_new_control(
+                        PipelineControlKind.REQUEST,
+                        payload={"flush_phase": "probe", "idle": True},
+                    ).forwarded()
+                )
 
             self._pp_vpp_flush_control_outbox(
                 control_send_work,
