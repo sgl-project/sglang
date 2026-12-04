@@ -32,13 +32,14 @@ import os
 import sys
 from contextlib import contextmanager
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 import msgspec
 
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
 
@@ -191,12 +192,12 @@ def attn_tp_size_of(cfg: Any):
 def attn_dp_enabled_of(cfg: Any) -> bool:
     """`attn_dp_enabled`, computed at publish.
 
-    A scale joiner's own group can be one rank wide, but it joins an
+    An offset joiner's own group can be one rank wide, but it joins an
     attention-DP deployment and runs its DP-attention paths.
     """
-    from sglang.srt.arg_groups.model_override_base import ep_scale_joiner_of
+    from sglang.srt.arg_groups.model_override_base import ep_offset_joiner_of
 
-    return cfg.attn_dp_size > 1 or ep_scale_joiner_of(cfg)
+    return cfg.attn_dp_size > 1 or ep_offset_joiner_of(cfg)
 
 
 def num_dp_ranks_of(cfg: Any) -> int:
@@ -486,6 +487,51 @@ def linear_attn_tp_size() -> int:
     return getattr(get_parallel(), f"{linear_attn_parallel_group()}_size")
 
 
+def linear_attn_tp_rank() -> int:
+    """This rank's index in ``linear_attn_parallel_group()``."""
+    return getattr(get_parallel(), f"{linear_attn_parallel_group()}_rank")
+
+
+def draft_attn_parallel_group() -> str:
+    """The group an attention-owning draft uses, resolved in the target scope.
+
+    With CP and no attention DP, the draft runs on full TP without CP.
+    Otherwise it stays within attention TP, preserving independent DP drafts.
+    """
+    parallel = get_parallel()
+    return (
+        "tp" if parallel.attn_cp_size > 1 and parallel.attn_dp_size == 1 else "attn_tp"
+    )
+
+
+def draft_attn_tp_size() -> int:
+    """The width of ``draft_attn_parallel_group()`` in the target scope."""
+    return getattr(get_parallel(), f"{draft_attn_parallel_group()}_size")
+
+
+def is_scheduler_io_rank() -> bool:
+    """Whether this scheduler rank receives requests from the tokenizer and
+    sends outputs to the detokenizer: pipeline, attention-TP and attention-CP
+    rank 0, one per attention-DP group."""
+    parallel = get_parallel()
+    return (
+        parallel.pp_rank == 0
+        and parallel.attn_tp_rank == 0
+        and parallel.attn_cp_rank == 0
+    )
+
+
+def is_control_broadcast_local() -> bool:
+    """Whether each attention-DP group leader receives control requests from
+    the DP controller and broadcasts them within its group, instead of the
+    first leader broadcasting them over the whole TP group."""
+    parallel = get_parallel()
+    return parallel.attn_dp_enabled and (
+        parallel.enable_dp_attention_local_control_broadcast
+        or get_exec().moe.is_ep_offset_joiner
+    )
+
+
 class _FlagGroupBase(msgspec.Struct):
     """Shared flag-group behavior: typo-safe writes + transactional ``override()``.
 
@@ -540,40 +586,27 @@ class CaptureFlags(_FlagGroupBase):
 class MoeFlags(_FlagGroupBase):
     """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
     init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the ACTIVE values: the speculative contexts
-    in ``layers.moe.utils`` swap them around draft-model forwards. Values are
-    the parsed enums from ``layers.moe.utils``; ``None`` means "not
-    initialized yet" and the accessors fall back lazily.
+    ``disable_fp4_allgather`` are the served model's choices as configured;
+    each model's resolved choices (``get_model().moe_backends``) start from
+    them. The accessors in ``layers.moe.utils`` read these fields only in a
+    process that installed no execution configs (tools and tests); once they
+    are installed, a read outside every model scope raises. Values are the
+    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
+    yet" and the accessors fall back lazily.
     """
 
     a2a_backend: Any = None
     runner_backend: Any = None
-    speculative_runner_backend: Any = None
-    speculative_a2a_backend: Any = None
+    # Whether the user passed runner_backend.
+    runner_backend_explicit: bool = False
     deepep_mode: Any = None
     deepep_config: str | None = None
+    moe_ascend_ops_config: Any = None
     tbo_enabled: bool | None = None
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
     quantization: str | None = None
-    # The shared-experts-fusion decision, per runner — the runner_backend /
-    # speculative_runner_backend shape. Both leaves are seeded from the config
-    # intent by ``initialize_moe_config``; each MoE model's gate
-    # (determine_num_fused_shared_experts) refines the ACTIVE leaf, both ways,
-    # before its layers build and read it. ``speculative_moe_backend_context``
-    # brackets a draft's build: on exit the draft's effective decision is
-    # persisted onto the speculative leaf (inspectable afterwards) and the
-    # target's ACTIVE value returns.
-    disable_shared_experts_fusion: bool | None = None
-    speculative_disable_shared_experts_fusion: bool | None = None
-    # Lifecycle marker (the capture.disable_dispose_tensor family): set while
-    # speculative_moe_backend_context is active, so a draft gate's write also
-    # lands on the speculative leaf.
-    in_speculative_scope: bool = False
-    # Draft construction/execution uses a separate one-sided A2A workspace from
-    # the target model's concurrently live CUDA graphs.
-    speculative_context: bool = False
 
 
 class DpFlags(_FlagGroupBase):
@@ -592,6 +625,12 @@ class DpFlags(_FlagGroupBase):
     # gather/scatter helpers, whose captured geometry needs one shared bucket.
     capturing_prefill_graph: bool = False
     prefill_graph_has_dp_gather: bool = False
+    # Set during prefill-graph capture, for the shape being captured, by breaks
+    # that capture graphs of their own behind TP-group barriers.
+    prefill_graph_shape_has_rank_barrier: bool = False
+    # Set while every DP rank's prefill graph reaches those breaks this step,
+    # the only time they may capture: a rank that skips them never arrives.
+    every_rank_reaches_rank_barrier: bool = False
     # This process's slot in the target's DP sync while a draft scope narrows
     # attention; dp_gather_width() also reads it as the in-scope marker.
     scoped_gather_slot: Optional[int] = None
@@ -696,6 +735,15 @@ class ForwardFlags:
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
         "attn_tp_sequence_sharded": False,
+        # Physical token rows in TP rank order for the current Ascend MoE call.
+        "ascend_allgather_row_sizes": None,
+        # The batch of the current model forward, published by ModelRunner so
+        # the EP dispatcher can derive an Ascend allgather row layout lazily.
+        "forward_batch": None,
+        # Whether the FFN stage's MoE input is a contiguous attention-TP slice
+        # of the DP shard (True) or the gathered full shard on every rank
+        # (False). None means the stage did not declare it.
+        "moe_input_attn_tp_sliced": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
@@ -713,6 +761,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "moe_input_attn_tp_sliced",
         }
     )
 
@@ -907,7 +956,7 @@ def _install_derived_leaves(tops: dict, server_args: Any) -> None:
     import importlib
 
     from sglang.srt.arg_groups.arg_utils import _NO_DEFAULT, Derived
-    from sglang.srt.arg_groups.overrides import resolved_view
+    from sglang.srt.arg_groups.model_override_base import resolved_view
 
     namespaces = getattr(type(server_args), "_NAMESPACES", None)
     if not namespaces:
@@ -1215,9 +1264,7 @@ class _ServerArgsOverride:
         self._prev_publish_role = ctx._publish_role
         self._prev_parallel_config = ctx.parallel._config
         self._prev_capture = ctx.flags.capture.enable_torch_compile
-        from sglang.srt.arg_groups.overrides import (
-            declare_resolution,
-        )
+        from sglang.srt.arg_groups.overrides import declare_resolution
 
         server_args = ServerArgs(model_path="dummy")
         server_args.resolve_once()
@@ -1393,8 +1440,8 @@ def _validated_role_ns_mode(value: str) -> str:
 
 def _role_ns_mode_from_env() -> str:
     # Resolved once at import so the config_bag gate stays a dynamo-prunable
-    # constant; validated fail-loud here (EnvField's warn-and-default parse
-    # would silently turn a typo into "off").
+    # constant; validated fail-loud here (EnvStr accepts any string, so a typo
+    # would otherwise silently read as "off").
     from sglang.srt.environ import envs
 
     return _validated_role_ns_mode(envs.SGLANG_ROLE_NAMESPACES.get())
@@ -1642,6 +1689,33 @@ def publish_role() -> str | None:
     return _CONTEXT._publish_role
 
 
+def install_model_execution_configs(
+    table: Mapping[ModelRole, ModelExecutionConfig],
+) -> None:
+    """Install every model's resolved execution config, once per publish.
+
+    The ``model`` namespace keeps the table until the next ``publish``
+    re-projects the bags; a second install in between is a bug, because a
+    runner built before it would have selected a different entry.
+    """
+    from types import MappingProxyType
+
+    bag = _CONTEXT.config_bag("model")
+    if bag.execution_configs:
+        raise RuntimeError(
+            "model execution configs are already installed for this publish"
+        )
+    bag._set("execution_configs", MappingProxyType(dict(table)))
+
+
+def model_execution_configs_installed() -> bool:
+    """Whether this process installed its models' execution configs. Once it
+    has, a per-model value is read only inside a model scope."""
+    if not _CONTEXT.is_config_namespace_published("model"):
+        return False
+    return bool(_CONTEXT.config_bag("model").execution_configs)
+
+
 def get_stream(name: str) -> Any:
     return _CONTEXT.get_stream(name)
 
@@ -1820,12 +1894,16 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_xpu": "is_xpu",
     "is_musa": "is_musa",
     "is_mps": "is_mps",
+    "is_mlu": "is_mlu",
+    "is_sail": "is_sail",
     "is_sm90": "is_sm90_supported",
     "is_sm100": "is_sm100_supported",
     "is_sm100_or_sm110": "is_sm100_or_sm110_supported",
     "is_sm110": "is_sm110_supported",
     "is_sm120": "is_sm120_supported",
     "is_blackwell": "is_blackwell_supported",
+    "is_integrated_gpu": "is_integrated_gpu",
+    "is_gfx95": "is_gfx95_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
     "has_flashinfer": "is_flashinfer_available",
@@ -1841,7 +1919,7 @@ _PLATFORM_VALUES: Dict[str, str] = {
 class PlatformContext:
     """The machine's own facts, with one place to override them.
 
-    Every name maps to a probe in `utils.common`; the probes are
+    Every name maps to a probe in `utils.device`; the probes are
     `lru_cache`-d, so reading through here costs a call and a dict lookup
     (~26 ns) rather than a device query.
     """
@@ -1858,12 +1936,12 @@ class PlatformContext:
             raise AttributeError(
                 f"unknown platform fact {name!r}; known: {', '.join(known)}"
             )
-        overrides = object.__getattribute__(self, "_overrides")
+        overrides = self._overrides
         if name in overrides:
             return overrides[name]
-        from sglang.srt.utils import common as _common
+        from sglang.srt.utils import device as _device
 
-        return getattr(_common, probe)()
+        return getattr(_device, probe)()
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(
@@ -1994,7 +2072,7 @@ def max_speculative_num_draft_tokens() -> int | None:
 
 def uses_mla_backend() -> bool:
     """Whether this process's model runs the MLA attention path."""
-    from sglang.srt.arg_groups.overrides import use_mla_backend
+    from sglang.srt.arg_groups.model_override_base import use_mla_backend
 
     return use_mla_backend(get_server_args())
 
@@ -2009,14 +2087,14 @@ def attention_backends() -> tuple:
     stamps its own resolved pair (``ModelRunner.prefill_attention_backend_str``);
     read that when there is a runner in hand.
     """
-    from sglang.srt.arg_groups.overrides import attention_backends_of
+    from sglang.srt.arg_groups.model_override_base import attention_backends_of
 
     return attention_backends_of(get_exec().kernel)
 
 
 def process_model_config():
     """The process's ``ModelConfig`` (built once from the published config)."""
-    from sglang.srt.arg_groups.overrides import model_config_of
+    from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
 
@@ -2066,8 +2144,8 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     publisher, or `None` if publishing is disabled / misconfigured.
 
     This is the wire contract surfaced under the `kv_events` key on
-    `/server_info` so KV-aware routers (e.g. the SGLang model
-    gateway) can subscribe per-worker without operator-supplied port
+    `/server_info` so KV-aware routers (e.g. sgl-router) can
+    subscribe per-worker without operator-supplied port
     coordination. The router constructs the per-DP-rank SUB endpoint
     as tcp://<worker_host>:<endpoint_port_base + dp_rank> for
     every rank reported in dp_size.
@@ -2135,7 +2213,8 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     helpers the scheduler binds through — so the advertisement cannot
     drift from the sockets.
     """
-    from sglang.srt.arg_groups.overrides import kv_event_block_size_of, resolving_view
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import kv_event_block_size_of
 
     # Lazy import so loading server_args doesn't pull in
     # disaggregation / msgspec / zmq at module top level.

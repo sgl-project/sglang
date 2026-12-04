@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
+import os
+
 # Copyright 2024 xDiT team.
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
@@ -28,7 +30,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
     suppress_stdout,
 )
-from sglang.srt.utils import is_shm_available
+from sglang.srt.utils import is_gfx1250_supported, is_shm_available
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = init_logger(__name__)
@@ -41,6 +43,13 @@ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 # the tuned CUDA kernel instead of falling back to NCCL at the default 16 MiB
 # workspace limit.
 _DIFFUSION_CUSTOM_AR_MAX_SIZE = 32 * 1024 * 1024
+
+
+def _requires_custom_all_reduce_v2() -> bool:
+    # The legacy ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
+    # which corrupts TP text-encoder outputs. v2 is the one tuned and validated
+    # there, so gfx1250 takes it without the ROCm opt-in.
+    return current_platform.is_rocm() and is_gfx1250_supported()
 
 
 _group_name_counter: dict[str, int] = {}
@@ -217,8 +226,29 @@ class GroupCoordinator:
         assert self.cpu_group is not None, f"{group_ranks=}, {local_rank=}"
         assert self.device_group is not None
 
-        # TODO: fix it for other platforms
         self.device = get_local_torch_device()
+        self.shm_handle = None
+        global_world_size = torch.distributed.get_world_size()
+        local_size = int(os.environ.get("LOCAL_SIZE", "0"))
+        self.is_single_node = local_size > 0 and global_world_size == local_size
+        if (
+            current_platform.is_cpu()
+            and self.is_single_node
+            and self.world_size > 1
+            and hasattr(torch.ops.sgl_kernel, "shm_group_initialize")
+            and self.unique_name.startswith(("tp", "sp"))
+        ):
+            group_ranks = "-".join(str(rank) for rank in self.ranks)
+            group_name = f"{self.unique_name}-{group_ranks}"
+
+            self.shm_handle = int(
+                torch.ops.sgl_kernel.shm_group_initialize(
+                    group_name,
+                    self.world_size,
+                    self.rank_in_group,
+                )
+            )
+            torch.distributed.barrier(group=self.cpu_group)
 
         self.device_communicator: DeviceCommunicatorBase = None  # type: ignore
         if use_device_communicator and self.world_size > 1:
@@ -259,6 +289,25 @@ class GroupCoordinator:
             )
             if custom_allreduce_cls is CustomAllReduceV2:
                 custom_allreduce_kwargs["max_size"] = _DIFFUSION_CUSTOM_AR_MAX_SIZE
+        elif _requires_custom_all_reduce_v2():
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+                CustomAllReduceV2,
+                can_use_custom_all_reduce_v2,
+            )
+
+            if not can_use_custom_all_reduce_v2(
+                group=self.cpu_group, device=self.device
+            ):
+                # Never the legacy class here: the group reduces over RCCL.
+                logger.warning(
+                    "%s: CustomAllReduceV2 is unavailable on this gfx1250 group; "
+                    "reducing over RCCL",
+                    self.unique_name,
+                )
+                return
+            # No max_size: the gfx1250 table sizes its own workspaces and
+            # covers the large diffusion tensors with ring_simple.
+            custom_allreduce_cls = CustomAllReduceV2
         else:
             # Preserve the existing ROCm and MUSA implementation selection.
             from sglang.srt.distributed.device_communicators.custom_all_reduce import (
@@ -268,6 +317,11 @@ class GroupCoordinator:
             custom_allreduce_cls = CustomAllreduce
 
         self.srt_custom_allreduce = custom_allreduce_cls(**custom_allreduce_kwargs)
+        logger.info(
+            "%s: custom all-reduce %s",
+            self.unique_name,
+            type(self.srt_custom_allreduce).__name__,
+        )
 
     @property
     def first_rank(self):
@@ -355,6 +409,12 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.world_size == 1:
             return input_
+        if (scatter_dim, gather_dim) in ((2, 1), (1, 2)):
+            from .device_communicators.flashinfer_ulysses import exchange
+
+            out = exchange(input_, self.device_group, scatter=scatter_dim == 2)
+            if out is not None:
+                return out
         return self.device_communicator.all_to_all_4D(input_, scatter_dim, gather_dim)
 
     def all_reduce(
@@ -396,17 +456,20 @@ class GroupCoordinator:
                     return output
             if (
                 current_platform.is_cpu()
+                and not async_op
+                and self.shm_handle is not None
                 and is_shm_available(input_.dtype, self.world_size, len(self.ranks))
                 and op is torch.distributed.ReduceOp.SUM
             ):
                 # for CPU platform, intra-node case we could speedup with shared memory based comm ops
                 torch.ops.sgl_kernel.shm_allreduce(
-                    input_, int(torch.distributed.ReduceOp.SUM)
+                    input_, int(torch.distributed.ReduceOp.SUM), self.shm_handle
                 )
             else:
                 torch.distributed.all_reduce(
                     input_, op=op, group=self.device_group, async_op=async_op
                 )
+
         return input_
 
     def _all_reduce_out_of_place(self, input_: torch.Tensor) -> torch.Tensor:
@@ -440,18 +503,24 @@ class GroupCoordinator:
             input_size, dtype=input_.dtype, device=input_.device
         )
 
-        # All-gather.
-        if current_platform.is_cpu() and is_shm_available(
-            input_.dtype, self.world_size, len(self.ranks)
+        # Group-aware CPU SHM all-gather.
+        if (
+            current_platform.is_cpu()
+            and self.shm_handle is not None
+            and is_shm_available(input_.dtype, self.world_size, len(self.ranks))
         ):
-            output_tensor = torch.ops.sgl_kernel.shm_allgather(input_, dim)
+            output_tensor = torch.ops.sgl_kernel.shm_allgather(
+                input_, dim, self.shm_handle
+            )
+
             if separate_tensors:
                 return list(output_tensor.chunk(world_size, dim=dim))
             return output_tensor
-        else:
-            if not input_.is_contiguous():
-                input_ = input_.contiguous()
-            all_gather_single(output_tensor, input_, group=self.device_group)
+
+        # Fallback.
+        if not input_.is_contiguous():
+            input_ = input_.contiguous()
+        all_gather_single(output_tensor, input_, group=self.device_group)
 
         if dim != 0:
             input_size[0] //= world_size
@@ -882,6 +951,25 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             raise RuntimeError(
                 "Please pass argument 'ring_group' when calling init func of SequenceParallelGroupCoordinator"
             )
+        self._bind_sequence_groups(ulysses_group, ring_group)
+
+    @classmethod
+    def over_group(
+        cls, group: GroupCoordinator, ring_group: ProcessGroup
+    ) -> "SequenceParallelGroupCoordinator":
+        """Pure-Ulysses SP over ``group``'s ranks that reuses its communicators.
+
+        ``ring_group`` is this rank's single-rank group. The result owns no
+        process group: destroying ``group`` releases it, never destroy it itself.
+        """
+        sp_group = cls.__new__(cls)
+        sp_group.__dict__.update(vars(group))
+        sp_group._bind_sequence_groups(group.device_group, ring_group)
+        return sp_group
+
+    def _bind_sequence_groups(
+        self, ulysses_group: ProcessGroup, ring_group: ProcessGroup
+    ) -> None:
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
 
@@ -889,3 +977,13 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.ulysses_rank = torch.distributed.get_rank(self.ulysses_group)
         self.ring_world_size = torch.distributed.get_world_size(self.ring_group)
         self.ring_rank = torch.distributed.get_rank(self.ring_group)
+        self.ulysses_shm_handle = None
+        if (
+            current_platform.is_cpu()
+            and self.ulysses_world_size > 1
+            and hasattr(torch.ops.sgl_kernel, "shm_group_initialize")
+        ):
+            # TODO: Initialize a dedicated SHM handle for the Ulysses subgroup
+            # when Ring Attention is supported on CPU. The current SP handle
+            # is only valid when ring_degree == 1.
+            self.ulysses_shm_handle = self.shm_handle

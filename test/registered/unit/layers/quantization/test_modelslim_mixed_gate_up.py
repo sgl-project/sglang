@@ -13,8 +13,8 @@ from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
-    _maybe_enable_silu_fp4_quant_fusion,
 )
+from sglang.srt.models.utils import maybe_enable_silu_fp4_quant_fusion
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -71,7 +71,9 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
         config = make_config()
         del config.quant_description[f"{PREFIX}.up_proj.weight"]
         self.assertFalse(config.should_split_merged_linear(prefixes))
-        with self.assertRaisesRegex(ValueError, "some but not all shards"):
+        with self.assertRaisesRegex(
+            ValueError, "Missing ModelSlim quantization descriptions"
+        ):
             self.make_mlp(config)
 
     def test_split_preserves_weight_formats_and_default_fused_guard(self):
@@ -93,9 +95,9 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
                     self.assertEqual(
                         hasattr(projection, "weight_scale"), scheme != "FLOAT"
                     )
-                with self.assertRaisesRegex(ValueError, "some but not all shards"):
+                with self.assertRaisesRegex(ValueError, "same quantization scheme"):
                     self.make_mlp(config, allow=False)
-                _maybe_enable_silu_fp4_quant_fusion(mlp)
+                maybe_enable_silu_fp4_quant_fusion(mlp)
                 self.assertFalse(mlp._enable_silu_fp4_quant_fusion)
 
     def test_uniform_precision_still_uses_merged_projection(self):
@@ -177,6 +179,8 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
                     model.model = nn.Module()
                     model.model.layers = nn.ModuleList([nn.Module()])
                     model.model.layers[0].mlp = mlp
+                    model.model.start_layer = 0
+                    model.model.end_layer = 1
                     model.config = SimpleNamespace(tie_word_embeddings=False)
                     model.pp_group = SimpleNamespace(is_last_rank=True)
                     model.pooler = None
@@ -219,6 +223,8 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
                 model.model = nn.Module()
                 model.model.layers = nn.ModuleList([nn.Module()])
                 model.model.layers[0].mlp = mlp
+                model.model.start_layer = 0
+                model.model.end_layer = 1
                 model.config = SimpleNamespace(tie_word_embeddings=False)
                 model.pp_group = SimpleNamespace(is_last_rank=True)
                 model.pooler = None

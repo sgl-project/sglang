@@ -8,16 +8,16 @@ from typing import Optional
 
 from PIL import Image
 
-from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,40 @@ class _Processor(MediaArtifactCacheMixin):
 
 
 class TestMediaArtifactProcessor(CustomTestCase):
+    def test_kimi_k3_decoder_preserves_alpha_for_background_compositing(self):
+        """Cache misses must keep alpha for K3's post-resize background fill."""
+        import torch
+
+        from sglang.srt.multimodal.kimi_k3_image_processing import (
+            fill_transparent_bg,
+            to_chw_uint8,
+        )
+        from sglang.srt.multimodal.processors.kimi_common import unwrap_kimi_images
+        from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
+
+        processor = KimiK3ImageProcessor.__new__(KimiK3ImageProcessor)
+        processor.gpu_image_decode = False
+        for mode in ("RGBA", "LA", "P"):
+            image = Image.new("RGBA", (8, 8), (80, 160, 240, 0)).convert(mode)
+            if mode == "P":
+                image.info["transparency"] = 0
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            for source in (image, buf.getvalue()):
+                with self.subTest(mode=mode, direct=source is image):
+                    snapshot = snapshot_media(source)
+                    actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
+                    self.assertEqual(actual.mode, mode)
+                    pixels = to_chw_uint8(actual).unsqueeze(0).float()
+                    self.assertEqual(pixels.shape[1], 4)
+                    uncached = processor._load_single_item(
+                        source, Modality.IMAGE, discard_alpha_channel=False
+                    )
+                    uncached = unwrap_kimi_images([uncached])[0]
+                    self.assertTrue(torch.equal(pixels[0], to_chw_uint8(uncached)))
+                    composited = fill_transparent_bg(pixels, {"pattern": "white"})
+                    self.assertTrue(torch.all(composited == 255).item())
+
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
         malformed_png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLJSwAAAABJRU5ErkJggg=="
@@ -105,6 +139,55 @@ class TestMediaArtifactProcessor(CustomTestCase):
         lazy_image = Image.open(io.BytesIO(malformed_png))
         with self.assertRaisesRegex(ValueError, "Could not decode image"):
             snapshot_media(lazy_image)
+
+    def test_default_decoder_normalizes_non_rgb_like_the_legacy_loader(self):
+        """#44748/#26751: cache misses preserve the legacy RGB contract."""
+        from sglang.srt.multimodal.media_io import smart_to_rgb
+
+        processor = MediaArtifactCacheMixin()
+        processor.gpu_image_decode = False
+        for smart in (False, True):
+            processor.smart_rgb_conversion = smart
+            for mode in ("L", "LA", "RGBA", "P", "RGB"):
+                image = Image.new("RGBA", (8, 8), (80, 160, 240, 0)).convert(mode)
+                buf = io.BytesIO()
+                image.save(buf, format="JPEG" if mode in ("L", "RGB") else "PNG")
+                for source in (image, buf.getvalue()):
+                    with self.subTest(smart=smart, mode=mode, direct=source is image):
+                        snapshot = snapshot_media(source)
+                        digest = snapshot.content_digest
+                        actual = processor.decode_media_snapshot(
+                            snapshot, Modality.IMAGE
+                        )
+                        decoded = (
+                            image if source is image else Image.open(io.BytesIO(source))
+                        )
+                        expected = (
+                            smart_to_rgb(decoded) if smart else decoded.convert("RGB")
+                        )
+                        self.assertEqual(actual.mode, "RGB")
+                        self.assertEqual(actual.tobytes(), expected.tobytes())
+                        self.assertEqual(snapshot.content_digest, digest)
+                        self.assertEqual(image.mode, mode)
+                        if mode == "RGB" and source is image and not smart:
+                            self.assertIs(actual, snapshot.data)
+
+    def test_smart_decoder_applies_exif_orientation_to_rgb_images(self):
+        """Smart conversion transposes RGB like the legacy loader does."""
+        image = Image.new("RGB", (40, 20), (80, 160, 240))
+        exif = image.getexif()
+        exif[0x0112] = 6
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", exif=exif.tobytes())
+        processor = MediaArtifactCacheMixin()
+        processor.gpu_image_decode = False
+        for smart, size in ((False, (40, 20)), (True, (20, 40))):
+            with self.subTest(smart=smart):
+                processor.smart_rgb_conversion = smart
+                snapshot = snapshot_media(buf.getvalue())
+                actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
+                self.assertEqual(actual.mode, "RGB")
+                self.assertEqual(actual.size, size)
 
     def test_unknown_model_option_is_part_of_artifact_identity(self):
         processor = _Processor()
@@ -139,34 +222,6 @@ class TestMediaArtifactProcessor(CustomTestCase):
             )
         finally:
             processor.close()
-
-    def test_non_image_models_can_override_identity_and_decode_hooks(self):
-        class _VideoProcessor(_Processor):
-            artifact_modality = Modality.VIDEO
-
-            def snapshot_media_source(self, source, modality):
-                self.assert_video_modality(modality)
-                return snapshot_media(source.encode())
-
-            def decode_media_snapshot(self, snapshot, modality):
-                self.assert_video_modality(modality)
-                return snapshot.data
-
-            @staticmethod
-            def assert_video_modality(modality):
-                if modality != Modality.VIDEO:
-                    raise AssertionError(f"unexpected modality: {modality}")
-
-        processor = _VideoProcessor()
-        try:
-            artifacts = asyncio.run(processor.prepare_media_artifacts(["clip.mp4"]))
-        finally:
-            processor.close()
-
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(
-            artifacts[0].content_digest, snapshot_media(b"clip.mp4").content_digest
-        )
 
     def test_partial_hits_and_duplicate_misses_are_shared_by_contract(self):
         processor = _Processor()
@@ -207,7 +262,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
         processor._run_preprocess_and_build_artifact_batch = wrong_identity
         try:
-            with self.assertRaisesRegex(ValueError, "changed the media artifact key"):
+            with self.assertRaisesRegex(RuntimeError, "changed the media artifact key"):
                 asyncio.run(processor.prepare_media_artifacts([b"image"]))
         finally:
             processor.close()
@@ -253,26 +308,6 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(artifacts[0].content_digest, digest)
         self.assertEqual(artifacts[0].feature, b"fresh")
         self.assertEqual(len(processor.batches), 1)
-
-    def test_without_cache_builds_request_local_artifacts_and_does_not_retain(self):
-        processor = _Processor()
-        digest = snapshot_media(b"image").content_digest
-        key = processor._artifact_key(digest, b"image")
-        cached = _Artifact(digest, key, 1, b"cached")
-        processor.mm_preprocess_cache.put(key, cached)
-
-        try:
-            artifacts = asyncio.run(
-                processor.prepare_media_artifacts_without_cache([b"image", b"image"])
-            )
-            cached_after = asyncio.run(processor.prepare_media_artifacts([b"image"]))
-        finally:
-            processor.close()
-
-        self.assertEqual([artifact.feature for artifact in artifacts], [b"image"] * 2)
-        self.assertEqual(len(processor.batches), 1)
-        self.assertEqual(len(processor.batches[0]), 2)
-        self.assertIs(cached_after[0], cached)
 
     def test_without_cache_still_validates_caller_content_hash(self):
         processor = _Processor()

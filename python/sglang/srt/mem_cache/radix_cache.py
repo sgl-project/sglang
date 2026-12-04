@@ -29,10 +29,13 @@ from array import array
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
+import msgspec
 import torch
 
 logger = logging.getLogger(__name__)
 
+from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -53,13 +56,20 @@ from sglang.srt.mem_cache.utils import (
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 class RadixKey:
     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
 
-    __slots__ = ("token_ids", "extra_key", "cache_salt", "is_bigram", "limit")
+    __slots__ = (
+        "token_ids",
+        "extra_key",
+        "cache_salt",
+        "request_cache_salt",
+        "is_bigram",
+        "limit",
+    )
 
     def __init__(
         self,
@@ -68,18 +78,46 @@ class RadixKey:
         is_bigram: bool = False,
         limit: Optional[int] = None,
         cache_salt: Optional[str] = None,
+        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ):
         # token ids sequence (raw ints in both modes)
         self.token_ids = token_ids
         # Namespaces the tree and storage; KV events see only its LoRA name.
         self.extra_key = extra_key
-        # Namespaces the tree, storage and KV events.
+        # Engine namespace for tree matching, storage and opaque block IDs.
         self.cache_salt = cache_salt or None
+        # Supplied request namespace: event metadata, not a matching/storage key.
+        self.request_cache_salt = (
+            self.cache_salt
+            if request_cache_salt is msgspec.UNSET
+            else request_cache_salt or None
+        )
         # bigram view over token_ids: length = max(0, len(token_ids) - 1)
         self.is_bigram = is_bigram
         # Optional cap on raw tokens: behave as if token_ids were sliced to
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
+
+    @classmethod
+    def from_req(
+        cls,
+        req: Req,
+        token_ids: array[int],
+        *,
+        is_bigram: bool = False,
+        limit: Optional[int] = None,
+    ) -> RadixKey:
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
+        # Avoid keyword dispatch on the request-key hot path.
+        return cls(
+            token_ids,
+            req.extra_key,
+            is_bigram,
+            limit,
+            req.cache_salt,
+            req._user_cache_salt,
+        )
 
     def _raw_len(self) -> int:
         n = len(self.token_ids)
@@ -133,11 +171,13 @@ class RadixKey:
                 self.extra_key,
                 is_bigram=True,
                 cache_salt=self.cache_salt,
+                request_cache_salt=self.request_cache_salt,
             )
         return RadixKey(
             self.token_ids[start:stop],
             self.extra_key,
             cache_salt=self.cache_salt,
+            request_cache_salt=self.request_cache_salt,
         )
 
     def __repr__(self) -> str:
@@ -300,13 +340,17 @@ class RadixCache(BasePrefixCache):
             self.init_metrics_collector()
 
         if self.token_to_kv_pool_allocator:
+            self.logical_page_size = self.token_to_kv_pool_allocator.page_size
             dev = self.token_to_kv_pool_allocator.device
             if isinstance(dev, (str, torch.device)):
                 self.device = torch.device(dev)
             else:
                 self.device = torch.device("cpu")
         else:
+            self.logical_page_size = self.page_size
             self.device = torch.device("cpu")
+        if is_cp_sharded_padded():
+            self.logical_page_size *= get_cp_strategy().cp_size
 
         self.eviction_strategy = get_eviction_strategy(
             "lru" if self.disable else self.eviction_policy,
@@ -460,11 +504,10 @@ class RadixCache(BasePrefixCache):
         kv_indices = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, : len(token_ids)
         ]
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids,
-            req.extra_key,
             is_bigram=self.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         if key_limit is not None:
             radix_key = radix_key[:key_limit]
@@ -481,15 +524,14 @@ class RadixCache(BasePrefixCache):
                 priority=priority,
             )
         )
-        req.kv.cache_inserted_len = max(req.kv.cache_inserted_len, key_len)
+        req.kv.record_insert(key_len)
         if split_prompt:
             # Split the leaf at the prompt boundary so eviction can drop the
             # output KV without the prompt; a prefix re-insert only changes topology.
-            prompt_key = RadixKey(
+            prompt_key = RadixKey.from_req(
+                req,
                 token_ids[: len(req.origin_input_ids)],
-                req.extra_key,
                 is_bigram=self.is_eagle,
-                cache_salt=req.cache_salt,
             ).page_aligned(self.page_size)
             if 0 < len(prompt_key) < key_len:
                 self.insert(
@@ -512,9 +554,11 @@ class RadixCache(BasePrefixCache):
             return
         token_ids = req.full_untruncated_fill_ids[:up_to]
         # Pure-SWA trees never cache what the window already evicted.
-        swa_evict_floor = req.kv.swa_evict_floor
+        window_evict_floor = req.kv.window_evict_floor
         key_limit = (
-            ceil_align(swa_evict_floor, self.page_size) if swa_evict_floor > 0 else None
+            ceil_align(window_evict_floor, self.page_size)
+            if window_evict_floor > 0
+            else None
         )
         radix_key, _, _ = self._insert_cache(
             req, token_ids, key_limit=key_limit, split_prompt=True
@@ -536,7 +580,7 @@ class RadixCache(BasePrefixCache):
         # With page_size > 1 the partial page stays in the request's row but not
         # in the tree; cache_protected_len marks the tree-owned part so the next
         # checkpoint or release_kv_cache frees the rest.
-        req.kv.cache_protected_len = len(new_indices)
+        req.kv.protect_prefix(len(new_indices))
 
         self.unlock(req.lock)
         req.lock = self.lock(new_last_node)
