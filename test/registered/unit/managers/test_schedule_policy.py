@@ -3,13 +3,16 @@ from array import array
 from unittest.mock import patch
 
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
+    CacheAwarePolicy,
     SchedulePolicy,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -28,6 +31,41 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestSchedulePolicyMediaIdentity(CustomTestCase):
+    def test_in_batch_prefix_uses_complete_media_identity_and_caller_salt(self):
+        policy = SchedulePolicy(
+            policy="lpm",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        waiting = []
+        for rid, digest, salt in (
+            ("first", b"a" * 32, "tenant"),
+            ("duplicate", b"a" * 32, "tenant"),
+            ("different-image", b"b" * 32, "tenant"),
+            ("other-tenant", b"a" * 32, "other"),
+        ):
+            item = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 4)])
+            item.set_identity(digest)
+            # A deliberately shared one-token placeholder must not collapse two
+            # distinct media histories or the plain text that follows them.
+            req = _make_req(rid, "", [1, 2, 3, 4, 1000001] + [5] * 63, cache_salt=salt)
+            req.media_prefix_enabled = True
+            req.extend_image_inputs(
+                MultimodalInputs(mm_items=[item], causal_media_prefix=True)
+            )
+            waiting.append(req)
+        self.assertEqual(
+            policy._compute_prefix_matches(waiting, CacheAwarePolicy.LPM), {"duplicate"}
+        )
+        self.assertEqual(
+            [req.rid for req in policy.calc_priority(waiting)],
+            ["first", "different-image", "other-tenant", "duplicate"],
+        )
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):

@@ -8,7 +8,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +45,21 @@ def handle_hicache(server_args: Any):
         raise ValueError("--enable-linker-mla-dedup requires the Mooncake linker.")
     if cfg.enable_unified_cache_external_linker:
         if cfg.pp_size > 1:
-            raise ValueError(
-                "--enable-unified-cache-external-linker does not support "
-                "pipeline parallelism; use --pp-size 1."
-            )
+            if cfg.disaggregation_mode != "prefill":
+                raise ValueError(
+                    "--enable-unified-cache-external-linker with --pp-size > 1 "
+                    "requires --disaggregation-mode prefill."
+                )
+            if attn_dp_enabled_of(cfg):
+                raise ValueError(
+                    "--enable-unified-cache-external-linker with --pp-size > 1 "
+                    "does not support DP attention."
+                )
+            if cfg.unified_cache_external_linker_backend != "mooncake":
+                raise ValueError(
+                    "--enable-unified-cache-external-linker with --pp-size > 1 "
+                    "requires the Mooncake backend."
+                )
         if cfg.disable_radix_cache or cfg.radix_cache_backend is not None:
             raise ValueError(
                 "--enable-unified-cache-external-linker requires the default "
