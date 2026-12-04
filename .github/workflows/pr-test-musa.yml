@@ -124,7 +124,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -159,7 +159,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -193,7 +193,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -221,7 +221,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
