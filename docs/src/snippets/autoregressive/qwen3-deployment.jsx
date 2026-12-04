@@ -337,9 +337,8 @@ export const Qwen3Deployment = () => {
       cmd += ' \\\n  --tool-call-parser qwen';
     }
 
-    // Without mixed chunking the scheduler runs every queued prefill before any decode step, so the first
-    // visible token waits for the whole prefill wave. Measured on H200 at concurrency 32: median TTFT
-    // 26.1 s -> 7.6 s, at a higher TPOT (33.7 ms -> 53.4 ms). See Configuration Tips.
+    // Measured on H200: without mixed chunking the scheduler drains the prefill queue before any decode
+    // step, so with a reasoning parser the first visible token waits for the whole wave.
     if (modelsize === '32b' && hardware === 'h200') {
       cmd += ' \\\n  --enable-mixed-chunk';
     }
