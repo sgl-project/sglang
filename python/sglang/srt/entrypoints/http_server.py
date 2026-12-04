@@ -1881,7 +1881,10 @@ async def continue_generation(
     obj: Annotated[ContinueGenerationReqInput, Body()], request: Request
 ):
     """Continue generation."""
-    await _global_state.tokenizer_manager.continue_generation(obj)
+    try:
+        await _global_state.tokenizer_manager.continue_generation(obj)
+    except ValueError as e:
+        return _create_error_response(e)
     return ORJSONResponse(
         content={"message": "Generation continued successfully.", "status": "ok"},
         status_code=200,

@@ -1008,7 +1008,7 @@ class TokenizerControlMixin:
             return
         out = await self._call_checkpoint(CheckpointReqType.STATE)
         if out.state != CheckpointState.RUNNING:
-            raise RuntimeError("Cannot continue generation during a process checkpoint")
+            raise ValueError("Cannot continue generation during a process checkpoint")
 
     async def check_weights(
         self: TokenizerManager,
