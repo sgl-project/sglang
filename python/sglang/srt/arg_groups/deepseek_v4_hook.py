@@ -443,6 +443,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        # LoRA's segments cover every row of the extend; the late layers run its tail.
+        ("LoRA", _lora_requested(cfg)),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
