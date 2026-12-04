@@ -86,7 +86,9 @@ def _split_lora_named_tensors(named_tensors):
     tensor without one is a sender bug, not base data."""
     base_tensors, lora_tensors = [], []
     for name, tensor in named_tensors:
-        if ":" in name:
+        prefix, sep, _ = name.partition(":")
+        # An expert slab `<stack>[first:end]` has its colon inside the brackets.
+        if sep and "[" not in prefix:
             lora_tensors.append((name, tensor))
         else:
             assert ".lora_A." not in name and ".lora_B." not in name, (

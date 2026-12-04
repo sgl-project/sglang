@@ -73,6 +73,14 @@ class TestSplitLoraNamedTensors(CustomTestCase):
         self.assertEqual(len(base), 1)
         self.assertEqual(lora, [])
 
+    def test_expert_slab_range_is_base(self):
+        slab = "layers.3.feed_forward.up_proj[32:33]"
+        base, lora = _split_lora_named_tensors(
+            [(slab, torch.zeros(1)), (f"miles_lora:{slab}", torch.zeros(1))]
+        )
+        self.assertEqual([n for n, _ in base], [slab])
+        self.assertEqual([n for n, _ in lora], [f"miles_lora:{slab}"])
+
 
 class TestLoraStash(CustomTestCase):
     def test_stash_groups_by_adapter(self):
