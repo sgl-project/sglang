@@ -54,7 +54,30 @@ __global__ void count_and_sort_expert_tokens_kernel(
     size_t numel) {
   const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = blockDim.x * gridDim.x;
-
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if (numel >= 2048) {
+    const int lane = threadIdx.x & 31;
+    const size_t loop_end = ((numel + stride - 1) / stride) * stride;
+    for (size_t i = tid; i < loop_end; i += stride) {
+      const bool valid = (i < numel);
+      const int32_t expert_id = valid ? static_cast<int32_t>(topk_ids[i] + 1) : -1;
+      const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid);
+      if (valid) {
+        const uint32_t peers = __match_any_sync(valid_mask, expert_id);
+        const int rank_in_grp = __popc(peers & ((1u << lane) - 1u));
+        const int grp_count = __popc(peers);
+        const int leader = __ffs(peers) - 1;
+        int32_t base = 0;
+        if (lane == leader) {
+          base = atomicAdd(&cumsum_buffer[expert_id], grp_count);
+        }
+        base = __shfl_sync(peers, base, leader);
+        sorted_token_ids[base + rank_in_grp] = static_cast<int32_t>(i);
+      }
+    }
+    return;
+  }
+#endif
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id = topk_ids[i] + 1;
     int32_t rank_post_pad = atomicAdd(&cumsum_buffer[expert_id], 1);
@@ -71,7 +94,30 @@ __global__ void count_and_sort_checked_expert_tokens_kernel(
     int32_t num_buckets) {
   const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = blockDim.x * gridDim.x;
-
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if (numel >= 2048) {
+    const int lane = threadIdx.x & 31;
+    const size_t loop_end = ((numel + stride - 1) / stride) * stride;
+    for (size_t i = tid; i < loop_end; i += stride) {
+      const bool valid = (i < numel);
+      const int32_t expert_id = valid ? sentinel_expert_bucket(topk_ids[i], num_buckets) : -1;
+      const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid);
+      if (valid) {
+        const uint32_t peers = __match_any_sync(valid_mask, expert_id);
+        const int rank_in_grp = __popc(peers & ((1u << lane) - 1u));
+        const int grp_count = __popc(peers);
+        const int leader = __ffs(peers) - 1;
+        int32_t base = 0;
+        if (lane == leader) {
+          base = atomicAdd(&cumsum_buffer[expert_id], grp_count);
+        }
+        base = __shfl_sync(peers, base, leader);
+        sorted_token_ids[base + rank_in_grp] = static_cast<int32_t>(i);
+      }
+    }
+    return;
+  }
+#endif
   for (size_t i = tid; i < numel; i += stride) {
     const int32_t expert_id = sentinel_expert_bucket(topk_ids[i], num_buckets);
     const int32_t rank_post_pad = atomicAdd(&cumsum_buffer[expert_id], 1);
@@ -126,6 +172,40 @@ __global__ void moe_align_block_size_kernel(
 
   __syncthreads();
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if (numel >= 2048) {
+    const int h_lane = static_cast<int>(tid & 31);
+    const size_t h_loop_end = ((numel + stride - 1) / stride) * stride;
+    for (size_t i = tid; i < h_loop_end; i += stride) {
+      const bool valid = (i < numel);
+      int32_t expert_id = -1;
+      if (valid) {
+        if constexpr (kMapInvalidExpertsToSentinel) {
+          expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
+        } else {
+          expert_id = static_cast<int32_t>(topk_ids[i] + 1);
+        }
+      }
+      const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid);
+      if (valid) {
+        const uint32_t peers = __match_any_sync(valid_mask, expert_id);
+        if (h_lane == __ffs(peers) - 1) {
+          atomicAdd(&shared_counts[expert_id], __popc(peers));
+        }
+      }
+    }
+  } else {
+    for (size_t i = tid; i < numel; i += stride) {
+      int expert_id;
+      if constexpr (kMapInvalidExpertsToSentinel) {
+        expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
+      } else {
+        expert_id = topk_ids[i] + 1;
+      }
+      atomicAdd(&shared_counts[expert_id], 1);
+    }
+  }
+#else
   for (size_t i = tid; i < numel; i += stride) {
     int expert_id;
     if constexpr (kMapInvalidExpertsToSentinel) {
@@ -135,6 +215,7 @@ __global__ void moe_align_block_size_kernel(
     }
     atomicAdd(&shared_counts[expert_id], 1);
   }
+#endif
 
   __syncthreads();
 
