@@ -7,6 +7,7 @@ from __future__ import annotations
 # ruff: noqa: SIM117
 import collections
 import concurrent.futures
+import copy
 import dataclasses
 import fnmatch
 import gc
@@ -78,6 +79,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
     ConnectorType,
     create_remote_connector,
@@ -92,6 +94,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.modelopt_utils import QUANT_CFG_CHOICES
 from sglang.srt.layers.moe.utils import (
     resolve_shared_experts_config,
+    shared_experts_fusion_reads_quant_config,
 )
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
@@ -308,16 +311,48 @@ def built_quant_config(
     return own_quant_config(model_config.hf_config, quant_config)
 
 
+def model_build_quant_config(
+    model_config: ModelConfig, load_config: LoadConfig
+) -> Optional[QuantizationConfig]:
+    """The quant config a model is constructed with when ``load_config`` loads
+    it, as the loader that format selects decides it."""
+    # Loader selection may adjust the model config, and some loaders rewrite
+    # the load config they are given; use copies so the caller's own loader
+    # selection still sees what it asked for.
+    model_config = copy.copy(model_config)
+    load_config = copy.copy(load_config)
+    return get_model_loader(load_config, model_config).model_quant_config(model_config)
+
+
+def resolve_model_shared_experts(
+    model_config: ModelConfig, load_config: LoadConfig
+) -> SharedExpertsConfig:
+    """The shared-expert layout of the model ``load_config`` loads, decided by
+    its class from its checkpoint and the current MoE choices. The quant config
+    is built only for a class whose fusion gate reads it."""
+    model_class, _ = get_model_architecture(model_config)
+    quant_config = (
+        model_build_quant_config(model_config, load_config)
+        if shared_experts_fusion_reads_quant_config(model_class)
+        else None
+    )
+    return resolve_shared_experts_config(
+        model_class, model_config.hf_config, quant_config
+    )
+
+
 def _initialize_model(
     model_config: ModelConfig,
     load_config: LoadConfig,
     quant_config: Optional[QuantizationConfig] = None,
 ) -> nn.Module:
-    """Initialize a model with the given configurations."""
+    """Initialize a model with the given configurations.
+
+    The caller selects the model's shared-expert layout
+    (``get_model().shared_experts``): a runner through its model scope, a
+    loader caller without a runner by binding ``resolve_model_shared_experts``.
+    """
     model_class, _ = get_model_architecture(model_config)
-    shared_experts = resolve_shared_experts_config(
-        model_class, model_config.hf_config, quant_config
-    )
     kwargs = {
         "config": model_config.hf_config,
         "quant_config": quant_config,
@@ -331,10 +366,8 @@ def _initialize_model(
     if load_config.draft_model_idx is not None:
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
-    with get_model().override(shared_experts=shared_experts):
-        model = model_class(**kwargs)
-        check_stage_producers(model)
-    model.shared_experts_config = shared_experts
+    model = model_class(**kwargs)
+    check_stage_producers(model)
     return model
 
 
@@ -368,6 +401,12 @@ class BaseModelLoader(ABC):
 
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
+
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        """The quant config this loader constructs ``model_config``'s model with."""
+        return _get_quantization_config(model_config, self.load_config)
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:
@@ -897,7 +936,7 @@ class DefaultModelLoader(BaseModelLoader):
     ) -> nn.Module:
         """Build the final model structure and GPU parameter storage."""
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(
@@ -1065,7 +1104,7 @@ class DefaultModelLoader(BaseModelLoader):
             return model.eval()
 
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(
@@ -1173,7 +1212,7 @@ class LayeredModelLoader(DefaultModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             # Create model on meta device
@@ -1562,7 +1601,7 @@ class DummyModelLoader(BaseModelLoader):
                 self, model_config=model_config, device_config=device_config
             )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -1691,7 +1730,7 @@ class ShardedStateLoader(BaseModelLoader):
             model_config.model_path, model_config.revision
         )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -1971,7 +2010,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 del _ROPE_DICT[k]
 
         try:
-            quant_config = _get_quantization_config(model_config, self.load_config)
+            quant_config = self.model_quant_config(model_config)
             with set_default_torch_dtype(model_config.dtype):
                 with torch.device("meta"):
                     meta_model = _initialize_model(
@@ -2192,7 +2231,7 @@ class PreshardedModelLoader(DefaultModelLoader):
     ) -> nn.Module:
         self._ensure_presharded_dir_writable(presharded_dir)
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
@@ -2547,7 +2586,7 @@ class PreshardedModelLoader(DefaultModelLoader):
         presharded_dir: str,
     ) -> nn.Module:
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
@@ -3080,7 +3119,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(
@@ -3201,7 +3240,7 @@ class GGUFModelLoader(BaseModelLoader):
                 local_model_path, gguf_weights_map
             ):
                 model_config.hf_config.update({"tie_word_embeddings": True})
-            quant_config = _get_quantization_config(model_config, self.load_config)
+            quant_config = self.model_quant_config(model_config)
             weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
@@ -3268,7 +3307,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"load format {load_config.load_format}"
         )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
@@ -3577,7 +3616,7 @@ class RemoteModelLoader(BaseModelLoader):
         if hasattr(model_config, "model_weights"):
             model_weights = model_config.model_weights
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -3606,7 +3645,7 @@ def load_model_with_cpu_quantization(
     device_config: DeviceConfig,
 ) -> nn.Module:
     target_device = torch.device(device_config.device)
-    quant_config = _get_quantization_config(model_config, self.load_config)
+    quant_config = self.model_quant_config(model_config)
     with set_default_torch_dtype(model_config.dtype):
         model = _initialize_model(
             model_config,
@@ -3638,6 +3677,16 @@ class IncModelLoader(DefaultModelLoader):
     Model loader that applies Intel AutoRound quantization
     """
 
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        # An unquantized checkpoint is quantized by AutoRound, which builds its
+        # own model rather than one of sglang's model classes, so no sglang
+        # quant config applies.
+        if not model_config._is_already_quantized():
+            return None
+        return super().model_quant_config(model_config)
+
     def load_model(
         self,
         *,
@@ -3665,7 +3714,7 @@ class IncModelLoader(DefaultModelLoader):
             return quant_model.eval()
 
         model_config.hf_config = quant_model.config
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
@@ -3738,6 +3787,16 @@ class ModelOptModelLoader(DefaultModelLoader):
     """
     Model loader that applies NVIDIA Model Optimizer quantization
     """
+
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        # An unquantized checkpoint is calibrated and exported as a Transformers
+        # model, not built from sglang's model classes, so no sglang quant
+        # config applies (and its ModelOpt metadata does not exist yet).
+        if not model_config._is_already_quantized():
+            return None
+        return super().model_quant_config(model_config)
 
     def _setup_modelopt_quantization(
         self,
@@ -4241,7 +4300,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             self.target_device_str = "cpu"
 
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(

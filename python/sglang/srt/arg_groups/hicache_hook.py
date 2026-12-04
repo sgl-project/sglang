@@ -143,7 +143,10 @@ def handle_hicache_ratio_default(server_args: Any):
     enough to cover the write backlog plus parked prefetches.
 
     A decode server keeps the ratio unset here: kv_cache_builder resolves
-    it against the retraction-backup backend (1.0 for host_pool, else 2.0).
+    it against the retraction-backup backend: a host_pool used only as the
+    retraction backup gets 0.2 (raised, when --hicache-size is unset, to fit
+    one maximum-length request, or two when
+    --disaggregation-decode-host-receive-threshold is below 1); otherwise 2.0.
 
     An explicit --hicache-ratio or --hicache-size is honored as given, so it
     resolves --hicache-host-memory-fraction to None (auto-sizing off).
