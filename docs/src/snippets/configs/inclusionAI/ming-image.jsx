@@ -10,11 +10,11 @@ export const config = {
       scope: "base",
       default: "text",
       description:
-        "Design serves generation and editing. Decomposition uses the separate Design-Layer checkpoint.",
+        "Design serves generation and editing. Decomposition uses the separate Design-Layer 0.2 checkpoint.",
       options: [
         { id: "text", label: "Design: generation" },
         { id: "edit", label: "Design: edit" },
-        { id: "layer", label: "Design-Layer: decompose" },
+        { id: "layer", label: "Design-Layer 0.2: decompose" },
       ],
     },
     {
@@ -152,7 +152,7 @@ export const config = {
         (s.mode !== "layer" || Number(s.layers) === 2);
       const model =
         s.mode === "layer"
-          ? "inclusionAI/Ming-Image-0.1-Design-Layer"
+          ? "inclusionAI/Ming-Image-0.2-Design-Layer"
           : "inclusionAI/Ming-Image-0.1-Design";
       const flags = [`--model-path ${model}`];
       if (world > 1)
