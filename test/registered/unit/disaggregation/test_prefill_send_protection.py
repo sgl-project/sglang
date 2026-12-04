@@ -64,9 +64,6 @@ class _Sender:
         self.in_flight = set()
         self.sends = []
 
-    def get_max_transfer_tokens(self):
-        return None
-
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
         self.in_flight.update(pages)
