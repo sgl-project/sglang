@@ -115,6 +115,7 @@ class TestMoriDCP(unittest.TestCase):
         manager.dcp_rank = 0
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
+        manager.exchange_aux_item_lens = False
         manager.kv_args = SimpleNamespace(
             page_size=64, kv_item_lens=[4096], num_draft_entries=0, aux_data_ptrs=[]
         )
