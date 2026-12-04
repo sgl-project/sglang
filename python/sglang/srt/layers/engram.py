@@ -1344,6 +1344,12 @@ class EngramEmbedding(nn.Module):
             }
             if any(storage.get(k) != v for k, v in expected.items()):
                 raise ValueError(f"Unsupported Engram embedding storage: {storage}")
+            if config.lookup == EngramLookup.PEER_READ:
+                raise ValueError("INT8 Engram does not support peer_read lookup.")
+            if config.placement == EngramPlacement.CPU and not npu_host:
+                raise ValueError(
+                    "INT8 Engram CPU placement requires an Ascend A2/A3 NPU."
+                )
             if npu_host and config.replication != EngramReplication.NONE:
                 raise ValueError("Ascend INT8 host tables require replication='none'.")
         self.lookup = config.lookup
