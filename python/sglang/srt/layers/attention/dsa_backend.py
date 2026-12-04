@@ -141,6 +141,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.buffers import _grouped_foreach_copy_
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
@@ -540,6 +541,31 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
     return backend in ("trtllm", "prims_ts")
 
 
+def _can_replay_draft_seqlens_only(
+    *,
+    seed_dsa_topk_from_draft_extend: bool,
+    use_fused_topk: bool,
+    dsa_decode_impl: _DSA_IMPL_T,
+    attn_dcp_size: int,
+    dsa_shards_index_k: bool,
+    hisparse_coordinator: object,
+    draft_decode_len: int,
+    requires_eager_metadata: bool,
+) -> bool:
+    # Seeded fused-topk raw-FP8 decode kernels only read cache_seqlens_int32
+    # from DSAMetadata during graph replay when no indexer runs in the graph.
+    return (
+        seed_dsa_topk_from_draft_extend
+        and use_fused_topk
+        and uses_raw_fp8_dsa_kv_layout(dsa_decode_impl)
+        and attn_dcp_size == 1
+        and not dsa_shards_index_k
+        and hisparse_coordinator is None
+        and draft_decode_len == 0
+        and not requires_eager_metadata
+    )
+
+
 # Largest head count the kernel has been measured at. Above it BLOCK_H=64/128
 # makes the [BLOCK_H, 512] fp32 accumulator spill or miss SM120's smem budget.
 _TRITON_SPARSE_MLA_MAX_HEADS = 32
@@ -821,6 +847,7 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    _can_replay_seqlens_only: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1119,6 +1146,18 @@ class DeepseekSparseAttnBackend(
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_step_id = speculative_step_id
         self.use_fused_topk = should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend)
+        self.decode_cuda_graph_metadata: Dict = {}
+        self._decode_graph_indexer_bs: set[int] = set()
+        self._can_replay_seqlens_only = _can_replay_draft_seqlens_only(
+            seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
+            use_fused_topk=self.use_fused_topk,
+            dsa_decode_impl=self.dsa_decode_impl,
+            attn_dcp_size=self.attn_dcp_size,
+            dsa_shards_index_k=self.dsa_shards_index_k,
+            hisparse_coordinator=self.hisparse_coordinator,
+            draft_decode_len=self.draft_decode_len,
+            requires_eager_metadata=self.requires_eager_metadata,
+        )
         if envs.SGLANG_DSA_FUSE_TOPK.get() and not self.use_fused_topk:
             print_warning_once(
                 "Disabling fused DSA top-k for IndexShare under PD disaggregation."
@@ -2288,6 +2327,7 @@ class DeepseekSparseAttnBackend(
                     device=self.device,
                 )
             )
+        self._decode_graph_indexer_bs = set()
         self.decode_cuda_graph_metadata: Dict = {
             "cache_seqlens": torch.ones(
                 max_num_tokens, dtype=torch.int32, device=self.device
@@ -5420,6 +5460,13 @@ class DeepseekSparseAttnBackend(
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> DSAIndexerMetadata:
+        if (
+            self._can_replay_seqlens_only
+            and forward_batch.forward_mode.is_decode_or_idle()
+            and self.forward_metadata
+            is self.decode_cuda_graph_metadata.get(forward_batch.batch_size)
+        ):
+            self._decode_graph_indexer_bs.add(forward_batch.batch_size)
         force_unfused = (
             not self.use_fused_topk
             or (
@@ -5538,8 +5585,41 @@ class DeepseekSparseAttnMultiStepBackend:
                 if backend.requires_eager_metadata:
                     backend.init_kernel_metadata(inner_fb)
 
+    def _seqlens_only_replay_targets(
+        self, bs: int
+    ) -> Optional[list[tuple[DeepseekSparseAttnBackend, DSAMetadata]]]:
+        if not self.attn_backends:
+            return None
+        targets: list[tuple[DeepseekSparseAttnBackend, DSAMetadata]] = []
+        for backend in self.attn_backends:
+            if (
+                not backend._can_replay_seqlens_only
+                or bs in backend._decode_graph_indexer_bs
+            ):
+                return None
+            metadata = backend.decode_cuda_graph_metadata.get(bs)
+            if metadata is None:
+                return None
+            targets.append((backend, metadata))
+        return targets
+
     def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
+        if forward_batch.forward_mode.is_decode_or_idle():
+            seqlens_only_targets = self._seqlens_only_replay_targets(bs)
+            if seqlens_only_targets is not None:
+                seq_lens = forward_batch.seq_lens[:bs]
+                dsts = [
+                    metadata.cache_seqlens_int32 for _, metadata in seqlens_only_targets
+                ]
+                for backend, metadata in seqlens_only_targets:
+                    backend.forward_metadata = metadata
+                if len(dsts) == 1:
+                    dsts[0].copy_(seq_lens)
+                else:
+                    _grouped_foreach_copy_(dsts, [seq_lens] * len(dsts))
+                return
+
         # Chain steps have different KV lengths and cannot share replay metadata.
         if self.attn_backends[0].draft_decode_len:
             for backend in self.attn_backends:
