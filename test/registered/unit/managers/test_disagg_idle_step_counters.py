@@ -23,6 +23,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import (
     metrics_reporter as metrics_reporter_module,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
@@ -741,6 +742,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.decode_moment_totals = [0.0] * 6
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = None
+        scheduler.inflight_steps = InflightSteps()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler._pending_chunked_abort_req = None
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
