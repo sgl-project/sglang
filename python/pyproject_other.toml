@@ -110,7 +110,7 @@ diffusion_common = [
 ]
 
 tracing = [
-  "opentelemetry-api",
+  "opentelemetry-api<1.46",  # 1.46 makes get_logger options keyword-only; FastAPI 0.165.1 passes them positionally
   "opentelemetry-exporter-otlp",
   "opentelemetry-exporter-otlp-proto-grpc",
   "opentelemetry-sdk",
