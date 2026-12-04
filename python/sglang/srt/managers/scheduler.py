@@ -1777,11 +1777,15 @@ class Scheduler(
         # A DFLASH draft KV ring is sent as its own state, not as draft KV pages.
         draft_kv_ring = None
         draft_token_to_kv_pool = None
+        corrector_context = None
+        corrector_on_wire = False
         if self.draft_worker is not None:
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:
                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
+            corrector_context = getattr(self.draft_worker, "corrector_context", None)
+            corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
 
         if self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the
@@ -1852,6 +1856,8 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+                corrector_context=corrector_context,
+                corrector_on_wire=corrector_on_wire,
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -1883,6 +1889,8 @@ class Scheduler(
                 scheduler_stage_metrics=self.scheduler_stage_metrics,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+                corrector_context=corrector_context,
+                corrector_on_wire=corrector_on_wire,
             )
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
