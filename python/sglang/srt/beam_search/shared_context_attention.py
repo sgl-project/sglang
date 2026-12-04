@@ -65,7 +65,8 @@ class BeamAttentionMetadata(msgspec.Struct):
     num_rows: int
     qsa_full_context: bool = False
     qsa_keep_indexer_state: bool = True
-    qsa_graph_compatible: bool = False
+    qsa_graph_width: Optional[int] = None
+    qsa_decode_len: int = 0
 
 
 def enabled() -> bool:
@@ -103,6 +104,7 @@ def has_shared_context(forward_batch: ForwardBatch) -> bool:
     return (
         forward_batch.beam is not None
         and forward_batch.beam.attention_metadata is not None
+        and not forward_batch.beam.attention_metadata.qsa_full_context
     )
 
 
@@ -138,13 +140,16 @@ def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
     )
     if qsa:
         if (
-            type(pool.full_kv_pool) is not MHATokenToKVPool
+            not get_platform().is_sm90
+            or pool.qsa_block_topk != 512
+            or type(pool.full_kv_pool) is not MHATokenToKVPool
             or pool.full_kv_pool.use_hnd
             or pool.full_kv_pool.is_quantized_kv_cache
             or is_batch_invariant_mode_enabled()
         ):
             return (
-                "shared QSA needs an unquantized NHD KV pool and non-deterministic mode"
+                "unpruned QSA needs Hopper, top-512 block selection, an unquantized "
+                "NHD KV pool, and non-deterministic mode"
             )
     elif relative_bias:
         if not get_platform().is_sm90:
@@ -231,16 +236,31 @@ def build_metadata(
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
     pool = model_runner.token_to_kv_pool_allocator.get_kvcache()
-    qsa = isinstance(pool, QSATokenToKVPool)
-    if qsa and any(
-        not qsa_covers_full_context(
-            seq_len=int(batch.seq_lens_cpu[entry.leader_idx]),
+    if isinstance(pool, QSATokenToKVPool):
+        lengths = [int(batch.seq_lens_cpu[entry.leader_idx]) for entry in entries]
+        final_len = max(
+            entry.group.prompt_len + entry.group.max_new_tokens - 1 for entry in entries
+        )
+        if not qsa_covers_full_context(
+            seq_len=max(final_len, *lengths),
             budget=pool.qsa_token_topk,
             compress_ratio=pool.qsa_compress_ratio,
+        ):
+            return None
+        graph_width = widths[0] if all(width == widths[0] for width in widths) else None
+        return BeamAttentionMetadata(
+            buckets=[],
+            num_rows=len(batch.seq_lens),
+            qsa_full_context=True,
+            qsa_keep_indexer_state=any(
+                not entry.group.next_step_is_final() for entry in entries
+            ),
+            qsa_graph_width=graph_width,
+            qsa_decode_len=max(
+                length - entry.group.prompt_len
+                for entry, length in zip(entries, lengths, strict=True)
+            ),
         )
-        for entry in entries
-    ):
-        return None
 
     num_base_rows = batch.beam_tail.num_base_rows
     req_to_token = model_runner.req_to_token_pool.req_to_token
@@ -286,22 +306,7 @@ def build_metadata(
             BeamAttentionBucket.from_packed(packed, private, beam_width=beam_width)
         )
 
-    return BeamAttentionMetadata(
-        buckets=buckets,
-        num_rows=len(batch.seq_lens),
-        qsa_full_context=qsa,
-        qsa_keep_indexer_state=not qsa
-        or any(not entry.group.next_step_is_final() for entry in entries),
-        qsa_graph_compatible=qsa
-        and all(
-            qsa_covers_full_context(
-                seq_len=entry.group.prompt_len + entry.group.max_new_tokens - 1,
-                budget=pool.qsa_token_topk,
-                compress_ratio=pool.qsa_compress_ratio,
-            )
-            for entry in entries
-        ),
-    )
+    return BeamAttentionMetadata(buckets=buckets, num_rows=len(batch.seq_lens))
 
 
 def forward(

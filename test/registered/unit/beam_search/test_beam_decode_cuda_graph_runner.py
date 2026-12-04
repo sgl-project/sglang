@@ -177,7 +177,9 @@ class TestFixedWidthSharedContextInput(CustomTestCase):
         self.assertFalse(graph.can_replay(metadata, graph_size=4))
         metadata.qsa_full_context = True
         self.assertFalse(graph.can_replay(metadata, graph_size=4))
-        metadata.qsa_graph_compatible = True
+        metadata.buckets = []
+        metadata.qsa_graph_width = 2
+        metadata.qsa_decode_len = 2
         self.assertTrue(graph.can_replay(metadata, graph_size=4))
 
     def test_a_smaller_graph_captures_on_its_own_values(self):

@@ -110,6 +110,9 @@ class FixedWidthSharedContextInput:
     ):
         self.config = config
         self.qsa_full_context = qsa_full_context
+        if qsa_full_context:
+            self._packed_buffer = self._decode_slots_buffer = None
+            return
         max_groups = max_rows // config.beam_width
         int32 = {"dtype": torch.int32, "device": device}
         self._packed_buffer = torch.zeros(self._packed_capacity(max_groups), **int32)
@@ -191,6 +194,7 @@ class FixedWidthSharedContextInput:
         )
 
     def _graph_bucket(self, num_groups: int) -> BeamAttentionBucket:
+        assert self._packed_buffer is not None and self._decode_slots_buffer is not None
         return BeamAttentionBucket.from_packed(
             self._packed_buffer[: self._packed_capacity(num_groups)],
             self._decode_slots_buffer[:num_groups],
@@ -201,41 +205,51 @@ class FixedWidthSharedContextInput:
         return graph_size % self.config.beam_width == 0
 
     def prepare_capture_inputs(self, graph_size: int) -> BeamAttentionMetadata:
+        if self.qsa_full_context:
+            return BeamAttentionMetadata(
+                buckets=[], num_rows=graph_size, qsa_full_context=True
+            )
         num_groups = graph_size // self.config.beam_width
         graph_bucket = self._graph_bucket(num_groups)
         # Each size writes its own values: a smaller graph reads the packed buffer
         # at other offsets.
-        rows = torch.arange(graph_size, device=self._packed_buffer.device)
+        rows = torch.arange(graph_size, device=graph_bucket.packed.device)
         graph_bucket.row_indices.copy_(rows.view_as(graph_bucket.row_indices))
         graph_bucket.context_cu_seqlens.copy_(rows[: num_groups + 1])
         graph_bucket.decode_lens.fill_(self.config.max_decode_len)
         graph_bucket.context_slots.zero_()
         graph_bucket.decode_slots.zero_()
-        return BeamAttentionMetadata(
-            buckets=[graph_bucket],
-            num_rows=graph_size,
-            qsa_full_context=self.qsa_full_context,
-        )
+        return BeamAttentionMetadata(buckets=[graph_bucket], num_rows=graph_size)
 
     def can_replay(
         self, metadata: Optional[BeamAttentionMetadata], *, graph_size: int
     ) -> bool:
-        # One bucket per beam width among the requests.
-        if metadata is None or len(metadata.buckets) != 1:
+        if (
+            metadata is None
+            or metadata.num_rows != graph_size
+            or metadata.qsa_full_context != self.qsa_full_context
+        ):
+            return False
+        if self.qsa_full_context:
+            return (
+                metadata.qsa_graph_width == self.config.beam_width
+                and 0 < metadata.qsa_decode_len <= self.config.max_decode_len
+            )
+        if len(metadata.buckets) != 1:
             return False
         batch_bucket = metadata.buckets[0]
         decode_width = batch_bucket.decode_slots.shape[1]
         return (
             batch_bucket.beam_width == self.config.beam_width
-            and metadata.num_rows == graph_size
-            and metadata.qsa_full_context == self.qsa_full_context
-            and (not self.qsa_full_context or metadata.qsa_graph_compatible)
             and batch_bucket.packed.numel()
             <= self._packed_capacity(graph_size // self.config.beam_width)
             and decode_width <= self.config.beam_width * self.config.max_decode_len
         )
 
     def load_replay_inputs(self, metadata: BeamAttentionMetadata) -> None:
+        if self.qsa_full_context:
+            return
+        assert self._packed_buffer is not None and self._decode_slots_buffer is not None
         # Slots past the batch's lengths keep an earlier batch's values; the kernel
         # reads no slot past a length.
         batch_bucket = metadata.buckets[0]
@@ -469,7 +483,6 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         if (
             self.model_runner.decode_attention_backend_str == "flashinfer"
             and shared_context_attention.has_shared_context(forward_batch)
-            and shared_context_attention.qsa_shared_context(forward_batch) is None
         ):
             return
         super()._init_replay_attn_metadata(forward_batch, **kwargs)

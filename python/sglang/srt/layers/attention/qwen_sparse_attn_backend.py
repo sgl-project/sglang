@@ -247,6 +247,7 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     fa2_valid_counts: Optional[torch.Tensor] = None
     fa2_cu_seqlens_k: Optional[torch.Tensor] = None
     fa2_cu_seqlens_q: Optional[torch.Tensor] = None
+    unpruned_indices: Optional[torch.Tensor] = None
     # This field references the live request-pool table used by graph fallback
     # instead of the placeholder. Updates must preserve its storage for replay.
     req_to_token: Optional[torch.Tensor] = None
@@ -948,7 +949,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if forward_batch.forward_mode.is_idle():
             self.forward_metadata = None
             return
-        metadata = self._metadata_from_forward_batch(forward_batch)
+        metadata = self._with_unpruned_indices(
+            self._metadata_from_forward_batch(forward_batch), forward_batch
+        )
         if sharded_extend:
             metadata = msgspec.structs.replace(
                 metadata,
@@ -957,6 +960,27 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ).to(torch.int32),
             )
         self.forward_metadata = metadata
+
+    def _with_unpruned_indices(self, metadata, forward_batch):
+        if shared_context_attention.qsa_shared_context(forward_batch) is None:
+            return metadata
+        assert self.qsa_profile is not None
+        lengths = metadata.sequence_lengths
+        columns = torch.arange(
+            self.qsa_profile.budget + self.compress_ratio - 1,
+            dtype=torch.int32,
+            device=lengths.device,
+        )
+        return msgspec.structs.replace(
+            metadata,
+            unpruned_indices=torch.where(columns < lengths[:, None], columns, -1),
+        )
+
+    def init_forward_metadata_in_graph(self, forward_batch):
+        if shared_context_attention.qsa_shared_context(forward_batch) is not None:
+            self.forward_metadata = self._with_unpruned_indices(
+                self._resolve_metadata(forward_batch), forward_batch
+            )
 
     def init_forward_metadata_out_graph(
         self,
@@ -2240,23 +2264,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         if shared_context_attention.qsa_shared_context(forward_batch) is not None:
-            kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-            if save_kv_cache:
-                self.kv_layers.layer(layer.layer_id).store(
-                    layer, forward_batch.out_cache_loc, k, v
-                )
-            from sglang.kernels.ops.attention.beam_shared_context import (
-                shared_context_attention as shared_attention_kernel,
-            )
-
-            return shared_context_attention.forward(
-                q=q,
-                layer=layer,
-                forward_batch=forward_batch,
-                k_buffer=kv.key(),
-                v_buffer=kv.value(),
-                shared_context_kernel=shared_attention_kernel,
-            )
+            topk_indices = self._resolve_metadata(forward_batch).unpruned_indices
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         if save_kv_cache:
