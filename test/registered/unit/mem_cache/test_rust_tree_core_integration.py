@@ -236,6 +236,19 @@ def test_insert_then_match_back_returns_the_exact_indices(backend):
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+def test_match_holds_no_export_of_the_callers_array_once_it_returns(backend):
+    core = _tree_core(backend, page_size=2)
+    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
+    token_ids = array("q", [1, 2, 3, 4, 5])
+
+    matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids)))
+    pinned = core.match_full_device_prefix(RadixKey(token_ids))
+
+    assert matched.device_prefix_len == pinned[0] == 4
+    token_ids.append(6)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 def test_match_reports_split_prefix_and_zero_match_clears_walk_facts(backend):
     core = _tree_core(backend)
     leaf = _insert(core, [1, 2, 3], [10, 11, 12]).last_device_node

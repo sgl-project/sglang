@@ -169,5 +169,46 @@ def test_wrong_device_errors_leave_the_core_usable(core_class, is_eagle):
     assert indices.tolist() == [10, 11][: 1 if is_eagle else 2]
 
 
+@pytest.mark.parametrize("is_eagle", [False, True])
+def test_borrowed_match_key_reads_the_callers_buffer_in_place(core_class, is_eagle):
+    core = _raw_binding(core_class, is_eagle)
+    native = core_class._bindings
+    token_ids = array("q", [1, 2, 3, 4])
+    core.insert(
+        native.InsertParamsBinding(
+            key=token_ids, value=torch.tensor([10, 11, 12, 13], dtype=torch.int64)
+        )
+    )
+
+    copied = native.MatchParamsBinding(token_ids)
+    borrowed = native.MatchParamsBinding(token_ids, borrow_key=True)
+    capped = native.MatchParamsBinding(memoryview(token_ids)[:2], borrow_key=True)
+
+    assert borrowed.key == copied.key == [1, 2, 3, 4]
+    assert capped.key == [1, 2]
+    expected = core.match_prefix(copied)
+    assert (
+        core.match_prefix(borrowed).last_device_node_id == expected.last_device_node_id
+    )
+    assert core.match_full_device_prefix(borrowed) == core.match_full_device_prefix(
+        copied
+    )
+    assert core.match_full_device_prefix(capped)[0] == (1 if is_eagle else 2)
+
+    # A borrowed key keeps a buffer export, so the array cannot be resized
+    # under it; a copied key holds nothing.
+    with pytest.raises(BufferError):
+        token_ids.append(5)
+    del capped
+    borrowed.key = [7, 8]
+    assert borrowed.key == [7, 8]
+    token_ids.append(5)
+
+
+def test_borrowed_match_key_accepts_an_empty_key(core_class):
+    native = core_class._bindings
+    assert native.MatchParamsBinding(array("q"), borrow_key=True).key == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

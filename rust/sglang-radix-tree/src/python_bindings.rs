@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
@@ -225,6 +225,41 @@ fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i
         ));
     }
     buffer.to_vec(py)
+}
+
+/// A lookup key read in place from a Python int64 buffer.
+///
+/// `view` aliases the exporter's memory as a `Vec` only because the core's key
+/// type is `Vec<i64>`; it is never mutated, grown, or dropped. `_buffer` keeps
+/// the export alive, which also stops `array.array` from resizing under it.
+/// The caller must not write to the buffer while a match that uses it runs.
+struct BorrowedKey {
+    view: std::mem::ManuallyDrop<Vec<i64>>,
+    _buffer: PyBuffer<i64>,
+}
+
+/// Borrow a Python int64 buffer as a key; `None` for an empty key.
+fn py_array_borrow_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<BorrowedKey>> {
+    if key.len().map(|n| n == 0).unwrap_or(false) {
+        return Ok(None);
+    }
+    let buffer = key.extract::<PyBuffer<i64>>()?;
+    if !buffer.is_c_contiguous() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "Unexpected key received, expected a C-contiguous int64 buffer \
+             (e.g. array.array('q'))",
+        ));
+    }
+    let len = buffer.item_count();
+    let ptr = buffer.buf_ptr() as *mut i64;
+    // SAFETY: extracting PyBuffer<i64> checked the item size and alignment, the
+    // buffer is C-contiguous with `len` items, and `_buffer` outlives `view`.
+    // ManuallyDrop keeps the Vec from freeing memory it does not own.
+    let view = std::mem::ManuallyDrop::new(unsafe { Vec::from_raw_parts(ptr, len, len) });
+    Ok(Some(BorrowedKey {
+        view,
+        _buffer: buffer,
+    }))
 }
 
 mod cache_action;
@@ -541,29 +576,61 @@ impl TreeCoreInitParamsBinding {
 }
 
 /// Python-visible match params; converts into MatchPrefixParams.
-#[pyclass(get_all, set_all, from_py_object)]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct MatchParamsBinding {
-    pub key: Vec<i64>,
+    /// The owned key; empty when `borrowed` holds it.
+    key: Vec<i64>,
+    /// The key read in place from the caller's buffer (`borrow_key=True`).
+    borrowed: Option<Arc<BorrowedKey>>,
+    #[pyo3(get, set)]
     pub extra_key: Option<String>,
+    #[pyo3(get, set)]
     pub cache_salt: Option<String>,
+}
+
+impl MatchParamsBinding {
+    fn key_ref(&self) -> &Vec<i64> {
+        match &self.borrowed {
+            Some(borrowed) => &borrowed.view,
+            None => &self.key,
+        }
+    }
 }
 
 #[pymethods]
 impl MatchParamsBinding {
     #[new]
-    #[pyo3(signature = (key, extra_key = None, cache_salt = None))]
+    #[pyo3(signature = (key, extra_key = None, cache_salt = None, borrow_key = false))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
         extra_key: Option<String>,
         cache_salt: Option<String>,
+        borrow_key: bool,
     ) -> PyResult<Self> {
+        let (key, borrowed) = if borrow_key {
+            (Vec::new(), py_array_borrow_i64(key)?.map(Arc::new))
+        } else {
+            (py_array_to_vec_i64(py, key)?, None)
+        };
         Ok(MatchParamsBinding {
-            key: py_array_to_vec_i64(py, key)?,
+            key,
+            borrowed,
             extra_key,
             cache_salt,
         })
+    }
+
+    #[getter]
+    fn key(&self) -> Vec<i64> {
+        self.key_ref().clone()
+    }
+
+    #[setter]
+    fn set_key(&mut self, key: Vec<i64>) {
+        self.borrowed = None;
+        self.key = key;
     }
 }
 
@@ -1106,7 +1173,7 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_from(Cow::Borrowed(params.key_ref()));
                 let key = key.as_ref();
                 let params = MatchPrefixParams {
                     key,
@@ -1125,7 +1192,7 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> (usize, NodeId, usize) {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_from(Cow::Borrowed(params.key_ref()));
                 let key = key.as_ref();
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
@@ -1139,7 +1206,7 @@ macro_rules! tree_core_methods {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_from(Cow::Borrowed(params.key_ref()));
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 py.detach(|| {
@@ -1157,7 +1224,7 @@ macro_rules! tree_core_methods {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_from(Cow::Borrowed(params.key_ref()));
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 let swa_values = swa_values.0;
