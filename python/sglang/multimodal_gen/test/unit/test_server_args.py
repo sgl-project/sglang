@@ -1152,6 +1152,27 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertEqual(server_args.warmup_mode, "request")
 
 
+class TestRocmDefaultAttentionBackend(unittest.TestCase):
+    def _default_backend(self, *, gfx1151: bool) -> str | None:
+        platform = "sglang.multimodal_gen.runtime.platforms.current_platform"
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            mock_cuda_platform(),
+            patch(f"{platform}.is_cuda", return_value=False),
+            patch(f"{platform}.is_rocm", return_value=True),
+            patch(f"{platform}.is_gfx1151", return_value=gfx1151),
+        ):
+            return ServerArgs.from_dict(
+                {"model_path": "/data/my-model"}
+            ).attention_backend
+
+    def test_gfx1151_sets_no_global_default(self):
+        self.assertIsNone(self._default_backend(gfx1151=True))
+
+    def test_other_rocm_archs_keep_aiter(self):
+        self.assertEqual(self._default_backend(gfx1151=False), "aiter")
+
+
 class TestWarmupModeNormalization(unittest.TestCase):
     """`_adjust_warmup` resolves the canonical warmup mode."""
 
@@ -3432,6 +3453,35 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ["text_encoder", "image_encoder"],
         )
         self.assertFalse(args.vae_cpu_offload)
+
+    def test_explicit_kv_gather_degree_limits_auto_cfg_parallel(self):
+        # kv_gather_degree must equal the SP group left after CFG parallel.
+        qwen = (QwenImagePipelineConfig, "Qwen/Qwen-Image")
+        # SANA-WM also takes the automatic FSDP policy
+        sana_wm = (SanaWMPipelineConfig, "Efficient-Large-Model/SANA-WM_bidirectional")
+        cases = (
+            (*qwen, 4, 4, False, False),
+            (*qwen, 4, 2, True, False),
+            (*sana_wm, 2, 2, False, True),
+            (*sana_wm, 4, 2, True, True),
+        )
+        for config_cls, model_path, num_gpus, kv_gather_degree, cfg, fsdp in cases:
+            with self.subTest(
+                model_path=model_path, num_gpus=num_gpus, kv_gather=kv_gather_degree
+            ):
+                args = self._from_dict_with_pipeline_config(
+                    config_cls(),
+                    kwargs={
+                        "model_path": model_path,
+                        "num_gpus": num_gpus,
+                        "kv_gather_degree": kv_gather_degree,
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.enable_cfg_parallel, cfg)
+                self.assertEqual(args.use_fsdp_inference, fsdp)
+                self.assertEqual(args.sp_degree, kv_gather_degree)
 
     def test_auto_multi_gpu_zimage_base_prefers_fsdp(self):
         args = self._from_dict_with_pipeline_config(
