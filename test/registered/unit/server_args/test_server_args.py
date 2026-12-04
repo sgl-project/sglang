@@ -1922,12 +1922,25 @@ class TestKV4Compatibility(unittest.TestCase):
         handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
-    def test_sm100_native_nvfp4_rejects_host_tiered_cache(self):
-        for option in ("enable_hierarchical_cache", "enable_lmcache"):
-            with self.subTest(option=option):
-                args = self._make_nvfp4_args(**{option: True})
-                with self.assertRaisesRegex(ValueError, "host pools"):
+    def test_sm100_native_nvfp4_rejects_unsupported_host_tiered_cache(self):
+        for overrides in (
+            {"enable_lmcache": True},
+            {"enable_hierarchical_cache": True, "hicache_mem_layout": "layer_first"},
+            {"enable_hierarchical_cache": True, "hicache_io_backend": "direct"},
+        ):
+            with self.subTest(**overrides):
+                args = self._make_nvfp4_args(**overrides)
+                with self.assertRaisesRegex(ValueError, "hierarchical KV cache"):
                     handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_sm100_native_nvfp4_allows_page_first_kernel_hicache(self):
+        args = self._make_nvfp4_args(
+            enable_hierarchical_cache=True,
+            hicache_mem_layout="page_first",
+            hicache_io_backend="kernel",
+        )
+        handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_sm100_native_nvfp4_rejects_pd_disaggregation(self):

@@ -208,6 +208,8 @@ class KVScaleLayout(Enum):
     TOKEN = "token"
     MXFP8_INTERLEAVED = "mxfp8_interleaved"
     MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL = "mxfp8_modelslim_k_dynamic_v_per_channel"
+    # TRT-LLM native NVFP4 scales: pages on axis 0, V swizzle within a page.
+    NVFP4_NATIVE = "nvfp4_native"
 
 
 class KVScaleBuffers(msgspec.Struct, frozen=True, kw_only=True):

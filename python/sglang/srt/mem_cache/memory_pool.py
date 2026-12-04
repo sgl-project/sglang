@@ -68,6 +68,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, maybe_dcp_kernel_indices
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    NVFP4KVCacheMethod,
     UnquantizedKVCacheMethod,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -2662,7 +2663,13 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         from sglang.srt.mem_cache.device_pool_info import KVScaleBuffers, KVScaleLayout
 
         if self.k_scale_buffer is None:
-            return None
+            if self.native_k_scale_buffer is None:
+                return None
+            return KVScaleBuffers(
+                k=tuple(self.native_k_scale_buffer),
+                v=tuple(self.native_v_scale_buffer),
+                layout=KVScaleLayout.NVFP4_NATIVE,
+            )
         return KVScaleBuffers(
             k=tuple(self.k_scale_buffer),
             v=tuple(self.v_scale_buffer),
@@ -2673,14 +2680,22 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         from sglang.srt.mem_cache.device_pool_info import MHABufferInfo
 
         buffers = self._mha_buffers()
+        head_num = (
+            self.row_dim // self.head_dim
+            if self.head_dim == self.v_head_dim
+            else self.head_num
+        )
+        head_dim, v_head_dim = self.head_dim, self.v_head_dim
+        if isinstance(self.quant_method, NVFP4KVCacheMethod):
+            # Packed FP4 rows hold two values per byte: report the stored width.
+            head_num, head_dim = self.k_buffer[0].shape[1:]
+            v_head_dim = self.v_buffer[0].shape[-1]
         return MHABufferInfo(
             buffers=buffers,
             page_size=self.page_size,
-            head_num=self.row_dim // self.head_dim
-            if self.head_dim == self.v_head_dim
-            else self.head_num,
-            head_dim=self.head_dim,
-            v_head_dim=self.v_head_dim,
+            head_num=head_num,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
             dtype=self.store_dtype,
             device=buffers.k[0].device if len(buffers.k) else torch.device(self.device),
             scales=self._mha_scale_buffers(),
