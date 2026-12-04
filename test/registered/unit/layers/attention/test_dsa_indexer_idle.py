@@ -65,6 +65,39 @@ class TestDSAIndexerIdle(unittest.TestCase):
         self.assertEqual(result.shape, (8, 4))
         self.assertTrue(torch.all(result == -1))
 
+    def test_merged_k_gate_keeps_graph_storage_on_reload(self):
+        indexer = SimpleNamespace(
+            rocm_nope_prologue=None,
+            bf16_head_gate=True,
+            skip_rope=True,
+            use_dsa_indexer_fusion=False,
+            head_dim=4,
+            n_heads=2,
+            _wk_gate_weight=None,
+            wk=torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16),
+            weights_proj=torch.nn.Linear(8, 2, bias=False, dtype=torch.bfloat16),
+        )
+        with (
+            patch(f"{_INDEXER}._is_cuda", True),
+            patch(
+                "sglang.kernels.ops.gemm.tiny_gemm.can_use_tiny_gemm", return_value=True
+            ),
+            torch.no_grad(),
+        ):
+            Indexer.prepare_merged_k_gate(indexer)
+            captured = indexer._wk_gate_weight
+            indexer.wk.weight.data.fill_(2)
+            indexer.weights_proj.weight.data = torch.full_like(
+                indexer.weights_proj.weight, 3
+            )
+            Indexer.prepare_merged_k_gate(indexer)
+        self.assertIs(captured, indexer._wk_gate_weight)
+        self.assertTrue(torch.all(captured[:4] == 2))
+        self.assertTrue(torch.all(captured[4:] == 3))
+        self.assertEqual(
+            indexer.weights_proj.weight.data_ptr(), captured[4:].data_ptr()
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,7 +256,12 @@ def _broadcast_indexer_topk_from_rank0(
 ) -> Optional[torch.Tensor]:
     # Sync only the finalized indexer output. Internal topk_transform calls can
     # be chunked differently across ranks, which would make collectives diverge.
-    if topk_indices is None or not envs.SGLANG_DSA_TOPK_BROADCAST.get():
+    # A top-k capture returns rank 0's selection for every head, so while one is
+    # installed all ranks must attend that selection, not their own.
+    if topk_indices is None or not (
+        envs.SGLANG_DSA_TOPK_BROADCAST.get()
+        or get_global_indexer_capturer() is not None
+    ):
         return topk_indices
 
     if is_in_tc_piecewise_cuda_graph():
@@ -686,7 +691,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         n, k = self.head_dim + self.n_heads, self.wk.weight.shape[1]
         if not can_use_tiny_gemm(n, k):
             return
-        merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
+        merged = self._wk_gate_weight
+        if merged is None:
+            merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
+        else:
+            # Keep the buffer address stable for graph replay after weight reloads;
+            # a reload normally writes through the views already
+            for dst, src in (
+                (merged[: self.head_dim], self.wk.weight.data),
+                (merged[self.head_dim :], self.weights_proj.weight.data),
+            ):
+                if dst.data_ptr() != src.data_ptr():
+                    dst.copy_(src)
         self.wk.weight.data = merged[: self.head_dim]
         self.weights_proj.weight.data = merged[self.head_dim :]
         self._wk_gate_weight = merged
@@ -2703,7 +2719,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             result = _broadcast_indexer_topk_from_rank0(
                 topk_result if return_indices else None
             )
-            return maybe_capture_indexer_topk(layer_id, result)
+            # The split op recorded sequence-relative indices before the page-table transform.
+            return result
 
         elif (
             self.fp4_index_k

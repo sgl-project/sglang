@@ -32,6 +32,31 @@ def _routed(pool):
 
 
 class TestDSABackendDPPadding(CustomTestCase):
+    def test_sparse_prefill_pads_twelve_heads_with_their_sink(self):
+        q = torch.ones(2, 12, 4)
+        sink = torch.arange(12)
+
+        def kernel(*, q, attn_sink, **kwargs):
+            self.assertEqual(q.shape, (2, 64, 4))
+            self.assertTrue(torch.all(q[:, 12:] == 0))
+            torch.testing.assert_close(attn_sink[:12], sink)
+            self.assertTrue(torch.all(attn_sink[12:] == 0))
+            return q, None, None
+
+        backend = SimpleNamespace(
+            device_sm_major=9, _sink_pad_cache={}, _call_flash_mla_sparse_fwd=kernel
+        )
+        out = DeepseekSparseAttnBackend._forward_flashmla_sparse(
+            backend,
+            q,
+            torch.empty(0),
+            4,
+            torch.zeros(2, 1, dtype=torch.int32),
+            1.0,
+            attn_sink=sink,
+        )
+        torch.testing.assert_close(out, q)
+
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
             patch(

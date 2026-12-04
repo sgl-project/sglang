@@ -95,6 +95,7 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    is_moe_input_scattered_across_dp_ranks,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
@@ -3695,6 +3696,7 @@ class KimiK3LinearForCausalLM(nn.Module):
         logit_scale = getattr(config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(config=config, logit_scale=logit_scale)
         self.capture_aux_hidden_states = False
+        self._dsa_indexer_load_checked = False
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -3998,7 +4000,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         return loaded_params
 
     def _check_dsa_indexer_loaded(self, loaded_params: set[str]) -> None:
-        if self.config.dsa_config is None:
+        # The first complete load validates the checkpoint. Online reloads may contain only one bucket.
+        if self.config.dsa_config is None or self._dsa_indexer_load_checked:
             return
         start, end = self.model.start_layer, self.model.end_layer
         num_dsa_layers = sum(
@@ -4021,6 +4024,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             f"Kimi-K3.1: {len(missing)} DSA indexer params were not loaded, "
             f"e.g. {missing[:4]}"
         )
+        self._dsa_indexer_load_checked = True
 
     def post_load_weights(self):
         # Also invoked by loader post-load hooks (DummyModelLoader,
@@ -4213,6 +4217,11 @@ class KimiK3ForConditionalGeneration(nn.Module):
             "block_sparse_moe": "mlp",
         },
     )
+
+    @staticmethod
+    def lora_inputs_whole_under_attn_tp() -> bool:
+        # LoRA can route DP-local and TP-global rows, but not a token shard within an attention-TP group.
+        return not is_moe_input_scattered_across_dp_ranks()
 
     @staticmethod
     def get_lora_target_module_name(name: str) -> str:

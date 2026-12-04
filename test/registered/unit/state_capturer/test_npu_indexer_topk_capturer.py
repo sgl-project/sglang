@@ -111,5 +111,32 @@ class TestIndexerTopkNpuSupport(CustomTestCase):
         )
 
 
+class TestKimiIndexerSlots(CustomTestCase):
+    def test_capture_and_output_store_splits_use_compact_slots(self):
+        from sglang.srt.configs.kimi_linear import KimiLinearConfig
+        from sglang.srt.configs.model_config import (
+            get_num_indexer_layers,
+            indexer_slots_at,
+            kimi_indexer_layer_ids,
+        )
+
+        config = KimiLinearConfig(
+            num_hidden_layers=8,
+            linear_attn_config={
+                "full_attn_layers": [4, 8, 12],
+                "kda_layers": [1, 2, 3, 5, 6, 7],
+            },
+            dsa_config={
+                "dsa_layers": [4, 8, 12],
+                "index_topk": 8,
+                "index_num_heads": 2,
+                "index_head_dim": 128,
+            },
+        )
+        self.assertEqual(kimi_indexer_layer_ids(config), [3, 7])
+        self.assertEqual(get_num_indexer_layers(config), 2)
+        self.assertEqual(indexer_slots_at(config, [0, 3, 4, 7, 8]), [0, 0, 1, 1, 2])
+
+
 if __name__ == "__main__":
     unittest.main()

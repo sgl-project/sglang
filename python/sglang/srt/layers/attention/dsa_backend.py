@@ -2704,7 +2704,6 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -3132,7 +3131,6 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -3434,13 +3432,9 @@ class DeepseekSparseAttnBackend(
         need_padding = num_heads % required_padding != 0
 
         if need_padding:
-            assert use_small_heads or required_padding % num_heads == 0, (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
-            )
-
-            # Pad q to required size
-            q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
+            # Zero heads up to the next multiple, e.g. Kimi-K3.1's 96 heads at TP8 (12 -> 64)
+            padded_heads = -(-num_heads // required_padding) * required_padding
+            q_padded = q_all.new_zeros((num_tokens, padded_heads, head_dim))
             q_padded[:, :num_heads, :] = q_all
             q_input = q_padded
         else:
@@ -3448,10 +3442,10 @@ class DeepseekSparseAttnBackend(
 
         sink_input = attn_sink
         if need_padding and attn_sink is not None:
-            key = (attn_sink.data_ptr(), required_padding)
+            key = (attn_sink.data_ptr(), padded_heads)
             sink_input = self._sink_pad_cache.get(key)
             if sink_input is None:
-                sink_input = attn_sink.new_zeros(required_padding)
+                sink_input = attn_sink.new_zeros(padded_heads)
                 self._sink_pad_cache[key] = sink_input
             sink_input[:num_heads].copy_(attn_sink)
 
@@ -4116,7 +4110,6 @@ class DeepseekSparseAttnBackend(
         cu_seqlens_k = metadata.cu_seqlens_k
         max_seqlen_k = metadata.max_seq_len_k
         causal = True
-
         # Verify batch sizes match (length of cu_seqlens should be batch_size + 1)
         assert len(cu_seqlens_q) == len(cu_seqlens_k), (
             f"batch_size mismatch: cu_seqlens_q has {len(cu_seqlens_q) - 1} requests, "
@@ -4162,6 +4155,11 @@ class DeepseekSparseAttnBackend(
             return out
 
         # Use FA3 for SM90 (Hopper/H200)
+        # MLP-sync padding follows the real KV rows. Nonfinite padded values in FA3's
+        # final tile would contaminate real outputs even with a zero attention weight.
+        if self.plans_padded_extend_rows and _is_cuda:
+            num_k_rows = int(forward_batch.seq_lens_cpu.sum())
+            k, v = k[:num_k_rows], v[:num_k_rows]
         return flash_attn_varlen_func(
             q=q,
             k=k,
