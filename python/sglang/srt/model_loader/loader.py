@@ -1612,6 +1612,16 @@ def _checkpoint_shard_rank() -> int:
     return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
+def _warn_legacy_store(load_format: str) -> None:
+    """Stores written before snapshot loading keep their own loaders (#50943 B4)."""
+    logger.warning(
+        "--load-format %s keeps its own store format and re-runs or skips "
+        "post-processing on its own terms; it is deprecated in favor of "
+        "--load-format snapshot_store, which installs a validated snapshot.",
+        load_format,
+    )
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
@@ -1704,6 +1714,7 @@ class ShardedStateLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
+        _warn_legacy_store("sharded_state")
         from safetensors.torch import safe_open
 
         local_model_path = self._prepare_weights(
@@ -1843,6 +1854,7 @@ class PreshardedModelLoader(DefaultModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
+        _warn_legacy_store("presharded")
         shard_config = self._collect_shard_config(
             model_config, torch.device(device_config.device)
         )
@@ -3468,6 +3480,7 @@ class RemoteModelLoader(BaseModelLoader):
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights from remote storage."""
         assert get_connector_type(client) == ConnectorType.KV
+        _warn_legacy_store("remote")  # a key-value store of post-processed shards
         rank = _checkpoint_shard_rank()
         return client.weight_iterator(rank)
 
@@ -4269,6 +4282,14 @@ def get_model_loader(
 
     if isinstance(load_config.load_format, type):
         return load_config.load_format(load_config)
+
+    # A snapshot source asked for by name comes before the routing of raw
+    # loads by quantization: that routing applies to its checkpoint load, and
+    # the snapshot policy decides which models read a snapshot at all.
+    if load_config.load_format == LoadFormat.SNAPSHOT_STORE:
+        from sglang.srt.weight_cache.store_loader import StoreSnapshotLoader
+
+        return StoreSnapshotLoader(load_config)
 
     if model_config and model_config.quantization in ["auto-round-int8"]:
         logger.info("Using IncModelLoader due to AutoRound quantization config.")

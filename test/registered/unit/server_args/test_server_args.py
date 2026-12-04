@@ -597,6 +597,23 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 handle_load_format(args)
 
+    def test_a_snapshot_store_refuses_what_the_weight_cache_refuses(self):
+        store = {"model_path": "dummy", "load_format": "snapshot_store"}
+        refused = {
+            "--enable-eplb": {"enable_eplb": True},
+            "--dwdp-size": {"dwdp_size": 2},
+            "--cpu-offload-gb": {"cpu_offload_gb": 4},
+            "elastic EP": {"elastic_ep_backend": "mooncake"},
+            "two snapshot sources": {"weight_cache_mode": "client"},
+        }
+        for message, setting in refused.items():
+            with (
+                self.subTest(setting=setting),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                handle_load_format(ServerArgs(**store, **setting))
+        handle_load_format(ServerArgs(**store))
+
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
             return ServerArgs(

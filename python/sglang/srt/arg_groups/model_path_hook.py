@@ -330,6 +330,39 @@ def handle_load_format(server_args: Any):
             "from its daemon. Disable one of them (--weight-cache-mode off)."
         )
 
+    # A snapshot store installs a snapshot as the weight cache does, so it
+    # refuses what the weight cache refuses above, for the same reasons.
+    if cfg.load_format == "snapshot_store":
+        if cfg.weight_cache_mode != "off":
+            raise ValueError(
+                "--load-format snapshot_store and --weight-cache-mode name two "
+                "snapshot sources for one load: use one of them."
+            )
+        refused = {
+            "speculative decoding (--speculative-algorithm)": (
+                cfg.speculative_algorithm is not None
+            ),
+            "elastic EP (--elastic-ep-backend)": cfg.elastic_ep_backend is not None,
+            "--enable-eplb": cfg.enable_eplb,
+            "--dwdp-size": cfg.dwdp_size > 1,
+            "--cpu-offload-gb or --offload-group-size": (
+                cfg.cpu_offload_gb > 0 or cfg.offload_group_size > 0
+            ),
+            # The encoder loads through the public get_model helper, which runs
+            # no vote on the lookup.
+            "an encoder-only server (--encoder-only)": bool(
+                getattr(cfg, "encoder_only", False)
+            ),
+        }
+        for what, on in refused.items():
+            if on:
+                raise ValueError(
+                    f"--load-format snapshot_store is not supported together with "
+                    f"{what}: it loads, moves or rewrites weights that a snapshot "
+                    f"installs as they were published. Use a checkpoint load "
+                    f"format for this configuration."
+                )
+
 
 def validate_transfer_engine(server_args: Any):
     cfg = resolving_view(server_args)

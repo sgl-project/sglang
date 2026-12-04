@@ -90,7 +90,14 @@ class Model(msgspec.Struct):
             "presharded_path (target) and draft_presharded_path (speculative "
             "draft); each replaces <model_path>/presharded and still gets a "
             "config subfolder appended. Use a writable path when model_path "
-            "is read-only (e.g. HF cache mounts).",
+            "is read-only (e.g. HF cache mounts). "
+            '"snapshot_store" loads this rank\'s weight snapshot (the loaded and '
+            "post-processed weights, installed without post-processing and "
+            "checked against the load that published them) from the store named "
+            'by model_loader_extra_config "store" (a directory shared by the '
+            "ranks and nodes). On a miss it loads the checkpoint "
+            '("fallback_load_format", default auto) and, unless "publish" is '
+            "false, publishes the snapshot before serving.",
             choices=LOAD_FORMAT_CHOICES,
         ),
     ] = "auto"
