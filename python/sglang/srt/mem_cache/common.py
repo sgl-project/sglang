@@ -154,6 +154,7 @@ def _req_radix_key(
         key_limit,
         req.cache_salt,
         req._user_cache_salt,
+        req.media_prefix_identity,
     )
 
 
