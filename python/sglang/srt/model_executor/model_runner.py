@@ -1287,6 +1287,10 @@ class ModelRunner:
         backends = build_attention_backends(model_runner=self)
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
+        if self.device == "npu" and get_exec().kernel.enable_npu_megakernel:
+            from sglang.srt.kernel_plugins.npu.binding import install_megakernels
+
+            self.npu_binding = install_megakernels(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
