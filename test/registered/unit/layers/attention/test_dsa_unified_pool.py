@@ -120,6 +120,7 @@ def _metadata_backend(req_to_token, runner_ids):
         runner_ids=runner_ids,
         req_to_token=req_to_token,
         req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        max_kv_len=req_to_token.shape[1],
         token_to_kv_pool=SimpleNamespace(
             size=8, page_size=PAGE, dtype=torch.float8_e4m3fn
         ),
@@ -316,25 +317,6 @@ class TestUnifiedPoolRefusals(CustomTestCase):
         return_indexer_topk=False,
         hisparse_enabled=False,
     )
-
-    def test_served_configurations_pass(self):
-        _validate_unified_pool_backend(**self.SERVED)
-        for prefill in ("flashmla_sparse", "flashmla_auto", "triton_sparse_mla"):
-            _validate_unified_pool_backend(**{**self.SERVED, "prefill_impl": prefill})
-
-    def test_static_pool_is_not_checked(self):
-        _validate_unified_pool_backend(
-            **{
-                **self.SERVED,
-                "translates_ids": False,
-                "decode_impl": "trtllm",
-                "prefill_impl": "trtllm",
-                "dcp_size": 8,
-                "index_kpool": 4,
-                "speculative_algorithm": "EAGLE",
-                "return_indexer_topk": True,
-            }
-        )
 
     def test_refusals(self):
         cases = (

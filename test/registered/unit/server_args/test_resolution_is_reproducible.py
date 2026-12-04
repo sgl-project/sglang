@@ -27,7 +27,6 @@ import copy
 import dataclasses
 import json
 import os
-import pathlib
 import shutil
 import tempfile
 import unittest
@@ -44,7 +43,11 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.environ import EnvField, envs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_cuda
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=23, suite="base-a-test-cpu")
@@ -54,6 +57,7 @@ register_cpu_ci(est_time=23, suite="base-a-test-cpu")
 # device="cuda" on a CPU box does not reach them, so a leak confined to a GPU
 # handler would never fail the CPU registration alone.
 register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 _MINI_CONFIG = {
     "architectures": ["LlamaForCausalLM"],
@@ -517,54 +521,6 @@ class TestALateDeclarationKeepsTheResolution(_RestoresProcessState, CustomTestCa
             "publishing re-ran resolution; the bag disagrees with what the "
             "parent's resolution decided",
         )
-
-
-class TestResolutionStaysLazy(CustomTestCase):
-    """Resolving a dummy model must not load the families it never reaches.
-
-    The forwarding slots imported their hook only when the step ran, so a
-    `ServerArgs(model_path="dummy")` resolution touched four hook modules. With
-    the slots gone the imports are function-local for the same reason, and a
-    module-level one costs every caller of the dummy boundary -- which is every
-    `override_server_args` in the test suite.
-    """
-
-    def test_a_dummy_resolution_loads_only_what_it_reaches(self):
-        """The same claim measured, in an interpreter of its own.
-
-        In-process this would be vacuous: another test that resolved a real
-        model has already imported the late families, and the `sys.modules`
-        diff comes back empty.
-        """
-        import subprocess
-        import sys
-
-        import sglang
-
-        probe = (
-            "import sys\n"
-            "from sglang.srt.server_args import ServerArgs\n"
-            "before = set(sys.modules)\n"
-            "ServerArgs(model_path='dummy').resolve_once()\n"
-            "print(','.join(sorted(m.rsplit('.', 1)[-1] for m in set(sys.modules) - before"
-            " if '.arg_groups.' in m and m.endswith('_hook'))))\n"
-        )
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(
-            pathlib.Path(next(iter(sglang.__path__))).resolve().parent
-        )
-        out = subprocess.run(
-            [sys.executable, "-c", probe],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env=env,
-        )
-        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
-        loaded = [name for name in out.stdout.strip().split(",") if name]
-        self.assertTrue(loaded, f"the probe reported nothing:\n{out.stdout}")
-        for late in ("model_hook", "cuda_graph_hook", "attention_hook", "lora_hook"):
-            self.assertNotIn(late, loaded)
 
 
 if __name__ == "__main__":

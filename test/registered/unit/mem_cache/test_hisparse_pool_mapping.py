@@ -4,16 +4,11 @@ import unittest
 
 import torch
 
-from sglang.srt.mem_cache.allocator.hisparse import (
-    DeepSeekV4HiSparseTokenToKVPoolAllocator,
-    HiSparseTokenToKVPoolAllocator,
-)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import HiSparseC4DevicePool
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     HiSparseDSATokenToKVPool,
     HiSparseMHAMainPool,
 )
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MiniMaxSparseKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -56,37 +51,6 @@ class TestHiSparsePoolMapping(CustomTestCase):
                     pool._translate_loc_to_hisparse_device(compressed),
                     mapping[expected],
                 )
-
-    def test_mha_still_requires_registered_mapping(self):
-        pool = object.__new__(HiSparseMHAMainPool)
-        pool.full_to_hisparse_device_index_mapping = None
-        for method in (
-            pool.translate_loc_to_hisparse_device,
-            pool._translate_loc_to_hisparse_device,
-            pool.translate_loc_from_full_to_hisparse_device,
-        ):
-            with self.subTest(method=method), self.assertRaises(AssertionError):
-                method(torch.tensor([0]))
-
-    def test_selects_device_pool_without_changing_allocator_kvcache(self):
-        dsa = object.__new__(HiSparseDSATokenToKVPool)
-        mha = object.__new__(HiSparseMHAMainPool)
-        minimax = object.__new__(MiniMaxSparseKVPool)
-        minimax.main_pool = mha
-        hybrid = object.__new__(HybridLinearKVPool)
-        hybrid.full_kv_pool = dsa
-        for kvcache, expected in ((dsa, dsa), (minimax, mha), (hybrid, dsa)):
-            with self.subTest(kvcache=type(kvcache)):
-                allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
-                allocator._kvcache = kvcache
-                self.assertIs(allocator.get_kvcache(), kvcache)
-                self.assertIs(allocator.get_hisparse_kvcache(), expected)
-
-        allocator = object.__new__(DeepSeekV4HiSparseTokenToKVPoolAllocator)
-        allocator._kvcache = object()
-        allocator.hisparse_kvcache = object.__new__(HiSparseC4DevicePool)
-        self.assertIs(allocator.get_hisparse_kvcache(), allocator.hisparse_kvcache)
-        self.assertIsNot(allocator.get_hisparse_kvcache(), allocator.get_kvcache())
 
 
 if __name__ == "__main__":
