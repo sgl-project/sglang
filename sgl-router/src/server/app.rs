@@ -307,7 +307,9 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
         )
         .route(
             "/flush_cache",
-            post(crate::server::routes::cache::flush_cache),
+            // SGLang serves both methods; its test kits flush with GET.
+            post(crate::server::routes::cache::flush_cache)
+                .get(crate::server::routes::cache::flush_cache),
         )
         .route(
             crate::state::kv_events::bootstrap::SNAPSHOT_PATH,
