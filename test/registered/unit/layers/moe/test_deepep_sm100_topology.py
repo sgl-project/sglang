@@ -78,6 +78,7 @@ class TestDeepEPSM100Topology(CustomTestCase):
             patch.object(
                 deepep,
                 "Config",
+                create=True,
                 side_effect=lambda *args: ("cfg", args),
             ),
             patch.object(deepep.dist, "get_rank", return_value=0),
