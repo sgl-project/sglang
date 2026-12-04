@@ -628,6 +628,7 @@ class TestForwardPassMetrics(unittest.TestCase):
                 # No unified pool: nothing keeps freed pages on the forward.
                 receiver._on_step_forward_recorded = lambda forward_done: False
                 receiver._pp_spec_relay = speculative
+                receiver.enable_unified_cache_external_linker = False
                 receiver.forward_stream_ctx = nullcontext()
                 receiver.forward_stream = Mock()
                 receiver.schedule_stream = object()
