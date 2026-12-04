@@ -26,11 +26,13 @@ from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_mps, is_npu
+from sglang.srt.utils.common import is_mlu
 from sglang.srt.utils.profile_merger import ProfileMerger
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
+_is_mlu = is_mlu()
 _is_npu = is_npu()
 _is_mps = is_mps()
 if _is_npu:
@@ -193,6 +195,8 @@ class SchedulerProfilerManager:
                 )
         if hasattr(torch.profiler.ProfilerActivity, "XPU"):
             activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
+        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
+            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
         torchprof_activities = [
             activity_map[a] for a in activities if a in activity_map
         ]
@@ -265,9 +269,14 @@ class SchedulerProfilerManager:
             self.profile_in_progress = True
 
         if "MEM" in activities:
-            torch.cuda.memory._record_memory_history(
-                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
-            )
+            if _is_mlu:
+                torch.mlu.memory._record_memory_history(
+                    max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+                )
+            else:
+                torch.cuda.memory._record_memory_history(
+                    max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+                )
             self.profile_in_progress = True
 
         if "CUDA_PROFILER" in activities:
@@ -382,8 +391,12 @@ class SchedulerProfilerManager:
                 + stage_suffix
                 + ".pickle",
             )
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
+            if _is_mlu:
+                torch.mlu.memory._dump_snapshot(memory_profile_path)
+                torch.mlu.memory._record_memory_history(enabled=None)
+            else:
+                torch.cuda.memory._dump_snapshot(memory_profile_path)
+                torch.cuda.memory._record_memory_history(enabled=None)
 
         if "CUDA_PROFILER" in self.profiler_activities:
             if get_device().gpu_id == get_device().base_gpu_id:
