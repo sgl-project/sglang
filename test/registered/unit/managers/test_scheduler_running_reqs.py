@@ -541,6 +541,10 @@ class TestRunningReqsHooks(CustomTestCase):
 
 
 class TestRequeuePreempted(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+
     def test_queue_check_agrees_with_the_queue_limit(self):
         """Preemption releases only requests the queue takes back, so the check
         must say yes exactly when `_abort_on_queued_limit` then queues them all,
