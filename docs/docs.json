@@ -1783,6 +1783,7 @@
                     "pages": [
                       "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
+                      "cookbook/diffusion/Tencent/HunyuanVideo-1.5",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
                   },

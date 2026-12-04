@@ -243,6 +243,20 @@ export const DiffusionModelCatalog = ({ category }) => {
       ],
     },
     {
+      name: "HunyuanVideo-1.5",
+      modelIds: [
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v_distilled",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_i2v",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_distilled",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_i2v_distilled",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled",
+      ],
+      cookbook: "/cookbook/diffusion/Tencent/HunyuanVideo-1.5",
+    },
+    {
       name: "LongLive 2.0",
       modelIds: [
         "Rabinovich/LongLive-2.0-5B-Diffusers",
