@@ -82,6 +82,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.runtime_context import (
     get_context,
+    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -1856,6 +1857,8 @@ def engram_gate(
     input_ids: Optional[torch.Tensor] = None,
     image_token_id: Optional[int] = None,
     gate_basis: torch.Tensor | None = None,
+    *,
+    forward_batch: ForwardBatch | None = None,
 ) -> torch.Tensor:
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
@@ -1875,6 +1878,38 @@ def engram_gate(
         return fused_engram_gate(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )
+    if (
+        x.device.type == "npu"
+        and get_disagg().disaggregation_mode == "decode"
+        and gate_basis is None
+        and forward_batch is not None
+        and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        and x.shape[1:] == (4, 5120)
+        and x.dtype == kv.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and kv.is_contiguous()
+    ):
+        from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+            get_tile_kernels_op,
+        )
+
+        op = get_tile_kernels_op(x.device, "engram", "engram_gate_fwd")
+        if op is not None:
+            image_mask = None if input_ids is None else input_ids == image_token_id
+            return op(
+                x,
+                kv.view(x.shape[0], 5, 5120),
+                q_weight.float() * k_weight.float(),
+                None,
+                eps,
+                clamp_value,
+                save_for_backward=False,
+                image_token_mask=image_mask,
+                inplace=False,
+            )[0]
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
@@ -1993,6 +2028,7 @@ class Engram(nn.Module):
             image_ids,
             self.image_token_id,
             gate_basis,
+            forward_batch=forward_batch,
         )
 
     def embed_rows(
