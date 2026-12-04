@@ -21,12 +21,14 @@ from sglang.srt.managers.mm_utils import (
     MultiModalityDataPaddingPatternTokenPairs,
     embed_mm_inputs,
     get_new_expanded_mm_items,
+    pad_mm_tokens,
 )
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
     MultimodalInputs,
 )
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.cache import snapshot_media
 from sglang.srt.multimodal.kimi_k3_image_processing import (
@@ -40,6 +42,8 @@ from sglang.srt.multimodal.processors.kimi_common import (
     KimiLoadedImage,
     kimi_image_identity,
 )
+from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -76,6 +80,67 @@ class _LoadingProcessor(KimiGridMMDataMixin, BaseMultimodalProcessor):
 
 
 class TestKimiImageIdentity(CustomTestCase):
+    def test_kimi_k3_epd_appended_image_keeps_the_kv_prefix(self):
+        """A prefill fed by an EPD encoder must reuse the turns before an appended image.
+
+        The rebuilt prompt carries each embedding's identity in its padding, so the
+        request needs no namespace naming its whole media list.
+        """
+        processor = object.__new__(KimiK3ImageProcessor)
+        processor.processor_fingerprint = "sha256:" + "ef" * 32
+        processor.hf_config = SimpleNamespace(
+            vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
+        )
+        processor.mm_tokens = SimpleNamespace(image_token_id=99)
+        control_tokens = {
+            "<|media_begin|>image 1536x1024<|media_content|>": [10, 11],
+            "<|media_begin|>image 1024x1536<|media_content|>": [12, 13],
+            "<|media_end|>": [14],
+        }
+        processor._tokenizer = SimpleNamespace(
+            encode=lambda text, *, allowed_special: control_tokens[text]
+        )
+        embeddings = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+        grids, sizes = [[1, 4, 8], [1, 4, 8]], [[1536, 1024], [1024, 1536]]
+
+        def prefill_request(prompt, num_images, rows):
+            output = processor.get_validated_mm_data(
+                prompt,
+                {Modality.IMAGE: rows},
+                img_grid_thw=torch.tensor(grids[:num_images]),
+                original_image_sizes=sizes[:num_images],
+            )
+            mm_inputs = MultimodalInputs.from_processor_output(output)
+            req = Req(
+                "epd",
+                None,
+                pad_mm_tokens(array("q", output.input_ids), mm_inputs),
+                SamplingParams(),
+                cache_salt="tenant",
+            )
+            req.extend_image_inputs(mm_inputs)
+            return req
+
+        first = prefill_request([1, 99, 2], 1, embeddings[:8])
+        appended = prefill_request([1, 99, 2, 99, 3], 2, embeddings)
+        replaced = prefill_request([1, 99, 2], 1, embeddings[8:])
+
+        assert (
+            first.cache_salt == appended.cache_salt == replaced.cache_salt == "tenant"
+        )
+        assert appended.origin_input_ids[: len(first.origin_input_ids)] == (
+            first.origin_input_ids
+        )
+        image_start = first.multimodal_inputs.mm_items[0].offsets[0][0]
+        assert (
+            replaced.origin_input_ids[:image_start]
+            == first.origin_input_ids[:image_start]
+        )
+        assert (
+            replaced.origin_input_ids[image_start]
+            != first.origin_input_ids[image_start]
+        )
+
     def test_wide_padding_reaches_embedding_scatter(self):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
