@@ -876,6 +876,7 @@ class USPAttention(nn.Module):
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
         capture_dense_attention: bool = False,
+        capture_cudnn_attention: bool = False,
         global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
@@ -901,6 +902,7 @@ class USPAttention(nn.Module):
         """
         super().__init__()
         self.capture_dense_attention = capture_dense_attention
+        self.capture_cudnn_attention = capture_cudnn_attention
         if softmax_scale is None:
             self.softmax_scale = head_size**-0.5
         else:
@@ -2542,6 +2544,26 @@ def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
+def _captures_cudnn_attention(layer, args, kwargs):
+    if not getattr(layer, "capture_cudnn_attention", False) or len(args) != 3:
+        return False
+    q, k, v = args
+    if (
+        kwargs.get("attn_mask") is not None
+        or q.dtype != torch.bfloat16
+        or get_request_skip_softmax_params() is not None
+        or get_forward_context().attn_metadata is not None
+    ):
+        return False
+    if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
+        return True
+    # Dynamic SDPA may route sub-tile shapes to FA4 during BCG warmup.
+    return (
+        layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+        and layer.attn_impl._use_cudnn_sdpa(q, k, v)
+    )
+
+
 def _make_breakable_attention_forward(forward_method):
     """Wrap a DiT attention module's ``forward`` so it becomes a breakable
     CUDA graph (BCG) break point.
@@ -2568,7 +2590,10 @@ def _make_breakable_attention_forward(forward_method):
             # Opt-in for model paths with fixed-shape dense attention. SP,
             # varlen and other backends retain the normal eager break points.
             capture_dense = (
-                getattr(self, "capture_dense_attention", False)
+                (
+                    getattr(self, "capture_dense_attention", False)
+                    or _captures_cudnn_attention(self, args, kwargs)
+                )
                 and get_sequence_parallel_world_size() == 1
                 and kwargs.get("seq_lens") is None
                 and kwargs.get("attn_mask_meta") is None

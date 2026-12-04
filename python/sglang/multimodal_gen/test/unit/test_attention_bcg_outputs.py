@@ -71,6 +71,27 @@ class TestAttentionBCGOutputs(unittest.TestCase):
             self.assertIsNone(graph._break_fns[0]())
         return captured
 
+    def test_flux_cudnn_capture_follows_the_dynamic_backend(self):
+        q = torch.zeros(1, 32, 2, 128, dtype=torch.bfloat16)
+        attention = _attention(layer.USPAttention)
+        attention.capture_cudnn_attention = True
+        attention.backend = AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+        with (
+            patch.object(layer, "get_request_skip_softmax_params", return_value=None),
+            patch.object(layer, "get_forward_context") as context,
+            patch.object(attention.attn_impl, "_use_cudnn_sdpa", create=True) as use,
+        ):
+            context.return_value.attn_metadata = None
+            use.return_value = False
+            self.assertFalse(layer._captures_cudnn_attention(attention, (q, q, q), {}))
+            use.return_value = True
+            self.assertTrue(layer._captures_cudnn_attention(attention, (q, q, q), {}))
+            self.assertFalse(
+                layer._captures_cudnn_attention(attention, (q, q, q), {"attn_mask": q})
+            )
+            attention.backend = AttentionBackendEnum.FA
+            self.assertFalse(layer._captures_cudnn_attention(attention, (q, q, q), {}))
+
     def test_local_attention_replays_into_captured_output(self):
         q = torch.zeros(1, 4, 2, 3)
         output = self._capture_and_replay(_attention(layer.LocalAttention), q, q, q)

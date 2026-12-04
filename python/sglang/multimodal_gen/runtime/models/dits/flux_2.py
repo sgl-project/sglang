@@ -50,6 +50,7 @@ from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
+    get_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     build_shard_plan,
@@ -779,6 +780,12 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
+            capture_cudnn_attention=(
+                quant_config is None
+                and capability is not None
+                and (capability.major, capability.minor) == (10, 0)
+                and get_world_size() == 1
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1042,6 +1049,12 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
+            capture_cudnn_attention=(
+                quant_config is None
+                and capability is not None
+                and (capability.major, capability.minor) == (10, 0)
+                and get_world_size() == 1
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
