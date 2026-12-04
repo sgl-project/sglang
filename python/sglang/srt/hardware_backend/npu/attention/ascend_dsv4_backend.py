@@ -388,7 +388,6 @@ class CompressorAscendBackendMixin:
                 req_to_token_pool=self.req_to_token_pool,
                 out_cache_loc_dsv4=forward_batch.out_cache_loc_dsv4,
             )
-
             for k, v in result.items():
                 setattr(fm, k, v)
             if is_decode:
@@ -1988,7 +1987,6 @@ class LowRatioCompressAscendBackendMixin:
 
         if n == t:
             return seq_lens > 0
-        mode = getattr(forward_batch, "forward_mode", None)
         if n > 0 and t % n == 0 and mode is not None and mode.is_target_verify():
             # Verify rows repeat each request's window in request-major order.
             w = getattr(getattr(forward_batch, "spec_info", None), "draft_token_num", 0)
@@ -2219,7 +2217,6 @@ class LowRatioCompressAscendBackendMixin:
                         torch.int32
                     ),
                 )
-
             attn_out, _ = _dsv41_a3_ops().attention(
                 attention_q,
                 ori_kv=pool.get_swa_buffer(layer.layer_id),
