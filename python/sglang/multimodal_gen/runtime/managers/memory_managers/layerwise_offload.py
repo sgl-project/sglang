@@ -3810,6 +3810,11 @@ class LayerwiseUsageTracker:
     been configured yet or was disabled by a resident placement. Observe the
     declared layer groups directly and remove every hook before returning, so
     ordinary serving requests pay no counter or hook-dispatch cost.
+
+    One module-global hook dispatches by layer identity instead of a hook per
+    layer: models choose fast paths that require hook-free blocks, and a
+    calibration warmup must run, and so compile and verify, the path serving
+    takes.
     """
 
     def __init__(
@@ -3819,6 +3824,7 @@ class LayerwiseUsageTracker:
         stage_name_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self._handles: list[Any] = []
+        self._recorders: dict[int, Callable[..., None]] = {}
         self._counts: dict[str, dict[str, list[int]]] = {}
         self._counts_by_stage: dict[str, dict[str, dict[str, list[int]]]] = {}
         self._stage_name_provider = stage_name_provider
@@ -3862,9 +3868,20 @@ class LayerwiseUsageTracker:
                         )
                         layer_stage_counts[target_index] += 1
 
-                    self._handles.append(layer.register_forward_pre_hook(record_use))
+                    self._recorders[id(layer)] = record_use
             if component_counts:
                 self._counts[component_name] = component_counts
+        if self._recorders:
+            recorders = self._recorders
+
+            def dispatch(module, inputs) -> None:
+                record_use = recorders.get(id(module))
+                if record_use is not None:
+                    record_use(module, inputs)
+
+            self._handles.append(
+                torch.nn.modules.module.register_module_forward_pre_hook(dispatch)
+            )
 
     def finish(self) -> dict[str, dict[str, tuple[int, ...]]]:
         counts, _ = self.finish_with_stages()
@@ -3879,6 +3896,7 @@ class LayerwiseUsageTracker:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        self._recorders.clear()
         counts = {
             component_name: {
                 layer_name: tuple(counts)
