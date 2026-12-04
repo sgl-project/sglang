@@ -213,7 +213,7 @@ def _weak_ref_if_tensor(x):
             weak_ref_tensors,
         )
 
-        return weak_ref_tensors(x.detach() if x.requires_grad else x)
+        return weak_ref_tensors(x)
     if isinstance(x, tuple):
         return tuple(_weak_ref_if_tensor(e) for e in x)
     if isinstance(x, list):
@@ -459,8 +459,7 @@ class BreakableCUDAGraphCapture:
 
     def __exit__(self, *args: object):
         try:
-            if self._current_graph is not None:
-                self._end_current_segment()
+            self._end_current_segment()
         finally:
             _forked_streams_var.reset(self._forked_token)
             _current_stream_var.reset(self._stream_token)
@@ -537,7 +536,6 @@ class BreakableCUDAGraphCapture:
         # no-op. Torch warns about it on every such capture_end; expected here.
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
-            warnings.filterwarnings("ignore", message="The XPU Graph is empty")
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)

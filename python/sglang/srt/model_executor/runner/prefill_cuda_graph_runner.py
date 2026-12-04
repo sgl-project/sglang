@@ -693,17 +693,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         self._full_cg_raw_num_tokens_gpu = (
             torch.zeros((1,), dtype=torch.int32, device=self.device)
-            if self._is_full_backend
+            if self._is_full_backend and is_xpu()
             else None
         )
         self._full_cg_row_indices_gpu = (
             torch.arange(self.max_num_tokens, dtype=torch.int32, device=self.device)
-            if self._is_full_backend
+            if self._is_full_backend and is_xpu()
             else None
         )
         self._full_cg_pad_mask_gpu = (
             torch.zeros(self.max_num_tokens, dtype=torch.bool, device=self.device)
-            if self._is_full_backend
+            if self._is_full_backend and is_xpu()
             else None
         )
         # This flag controls whether the model dispatches through the distinct

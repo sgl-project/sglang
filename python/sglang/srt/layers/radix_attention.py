@@ -262,7 +262,4 @@ class RadixAttention(nn.Module):
                 _zero_padded_tokens(idx_output, raw)
             if lse_output is not None:
                 lse_output[: lse.shape[0]].copy_(lse)
-                if is_in_full_prefill_graph():
-                    _zero_padded_tokens(lse_output, raw)
-                else:
-                    lse_output[lse.shape[0] :].zero_()
+                lse_output[lse.shape[0] :].zero_()
