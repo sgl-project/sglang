@@ -522,6 +522,9 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             clamp_limit=self.moe_runner_config.swiglu_limit,
             activation=activation,
             workspace=layer.workspace,
+            apply_router_weight_on_input=(
+                self.moe_runner_config.apply_router_weight_on_input
+            ),
         )
         return StandardCombineInput(hidden_states=output)
 
@@ -537,8 +540,6 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "is_triton_converted", False):
             return
-
-        num_experts = layer.w13_weight_packed.shape[0]
 
         # Convert w13 weights: [E, K//8, N] int32 -> [E, N, K//2] uint8
         w13 = layer.w13_weight_packed.data
