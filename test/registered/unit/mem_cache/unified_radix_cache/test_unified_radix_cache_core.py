@@ -1895,6 +1895,56 @@ class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
             self.assertEqual(hit.device_prefix_len, len(history))
         cache.sanity_check()
 
+    def test_capped_chunk_states_take_their_windows(self):
+        """A chunk window whose state the path cap drops can serve no match;
+        it must leave the window pool instead of competing with live windows."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        first, _ = self._make_inflight_req(
+            cache, allocator, pool, range(192), allocated=True
+        )
+        self._checkpoint(cache, first, 128)
+        self._checkpoint(cache, first, 192)
+        tokens = list(range(1000, 1384))
+        other, _ = self._make_inflight_req(
+            cache, allocator, pool, tokens, allocated=True
+        )
+        chunks = [self._checkpoint(cache, other, end) for end in (128, 256, 384)]
+
+        capped = [
+            node
+            for node in chunks[:-1]
+            if node_device_value(cache, node, ComponentType.MAMBA) is None
+        ]
+        self.assertTrue(capped)
+        for node in capped:
+            self.assertIsNone(node_device_value(cache, node, ComponentType.SWA))
+        hit = match_prefix(cache, tokens + [3000])
+        self.assertEqual(hit.device_prefix_len, len(tokens))
+        cache.sanity_check()
+
+
+class TestSWAOnlyChunkWindows(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        components=(ComponentType.FULL, ComponentType.SWA),
+        sliding_window_size=128,
+        kv_size=1024,
+    )
+
+    def test_chunk_windows_still_serve_a_fork(self):
+        """With no states, every chunk window is a match endpoint and must stay."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, range(384), allocated=True
+        )
+        for end in (128, 256, 384):
+            cache.checkpoint(req, up_to=end)
+
+        for end in (128, 256, 384):
+            hit = match_prefix(cache, list(range(end)) + [3000])
+            self.assertEqual(hit.device_prefix_len, end)
+        cache.sanity_check()
+
 
 class TestUnifiedMambaLRUMatchRefresh(
     UnifiedMambaLRUMatchRefreshFixtures, CustomTestCase
