@@ -508,7 +508,7 @@ class TestNpuCompactExecution(CustomTestCase):
                 prefix_lens=prefix,
                 draft_tokens=candidates[:, 1:],
             )
-            self.assertEqual(accepted.commit_lens.tolist(), lengths)
+            self.assertEqual(accepted.accept_lens.tolist(), lengths)
             self.assertEqual(
                 accepted.new_seq_lens.tolist(),
                 (prefix + torch.tensor(lengths)).tolist(),
@@ -519,23 +519,23 @@ class TestNpuCompactExecution(CustomTestCase):
                 hidden_strided=hidden,
                 verify_window=SimpleNamespace(kv_loc_plan=None, iteration_ids=None),
                 logits_output=result.logits_output,
-                commit_lens=accepted.commit_lens,
+                commit_lens=accepted.accept_lens,
                 bs=2,
                 run_compact=True,
             )
             committed = injector.inject_ragged.call_args.kwargs
             self.assertIs(committed["layout"], layout)
-            self.assertIs(committed["commit_lens"], accepted.commit_lens)
+            self.assertIs(committed["commit_lens"], accepted.accept_lens)
             for row, length in enumerate(lengths):
                 self.assertEqual(
                     hidden.view(2, 4, 2)[row, :length, 0].tolist(),
                     candidates[row, :length].float().tolist(),
                 )
                 self.assertEqual(
-                    accepted.out_tokens[row, :length].tolist(),
+                    accepted.tokens[row, :length].tolist(),
                     list(range(int(anchors[row]) + 1, int(anchors[row]) + length + 1)),
                 )
-            prefix, anchors = accepted.new_seq_lens, accepted.bonus
+            prefix, anchors = accepted.new_seq_lens, accepted.bonus_tokens
         self.assertEqual(seen_lengths, [[1, 4], [4, 5]])
         self.assertEqual(prefix.tolist(), [20, 35])
         self.assertEqual(anchors.tolist(), [6, 9])
