@@ -5,11 +5,7 @@ from typing import Optional, Tuple
 
 
 def resolve_expert_weight(name: str) -> Optional[Tuple[str, int, str]]:
-    """Map separate checkpoint projections to FusedMoE storage.
-
-    Expert ownership and TP slices belong to the production FusedMoE loader.
-    Shared experts are separate dense MLPs and must bypass this mapping.
-    """
+    """Map a checkpoint projection to FusedMoE storage; shared experts bypass it."""
     match = re.fullmatch(
         r"(.*\.mlp\.)experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight", name
     )
@@ -25,11 +21,7 @@ def resolve_expert_weight(name: str) -> Optional[Tuple[str, int, str]]:
 
 
 def load_unlimited_ocr_expert_weight(params_dict, name, loaded_weight):
-    """Load a checkpoint expert into FusedMoE's own TP/EP weight loader.
-
-    A None return leaves the legacy per-expert ModuleList loader untouched.
-    Nonlocal EP experts are intentionally handled by the FusedMoE loader.
-    """
+    """Load via FusedMoE's TP/EP loader; None keeps the legacy loader."""
     mapping = resolve_expert_weight(name)
     if mapping is None:
         return None

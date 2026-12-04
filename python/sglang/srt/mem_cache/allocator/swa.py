@@ -783,6 +783,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         device: str,
         kvcache: BaseSWAKVPool,
         need_sort: bool,
+        page_major: bool = False,
     ):
         assert isinstance(kvcache, BaseSWAKVPool)
 
@@ -790,6 +791,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         self.dtype = dtype
         self.device = device
         self.need_sort = need_sort
+        self.page_major = page_major
         self._size_full = self._size_swa = size_swa
 
         if page_size == 1:
@@ -797,9 +799,9 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
                 size_swa, dtype, device, kvcache.swa_kv_pool, need_sort
             )
         else:
-            # Ascend page-major pools have no token-granular allocator, so the
-            # pure-SWA pool needs the paged one.
-            assert _is_npu, "PureSWA page_size > 1 requires NPU"
+            assert page_major and _is_npu, (
+                "PureSWA page_size > 1 requires the Ascend page-major pool"
+            )
             self.swa_attn_allocator = NPUPagedTokenToKVPoolAllocator(
                 size_swa, page_size, dtype, device, kvcache.swa_kv_pool, need_sort
             )
@@ -867,17 +869,18 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         )
 
     def alloc(self, need_size: int):
+        assert self.page_size == 1 or self.page_major
         return self.swa_attn_allocator.alloc(need_size)
 
     def alloc_extend(self, *args, **kwargs):
-        if self.page_size == 1:
+        if not self.page_major:
             raise NotImplementedError(
                 "PureSWATokenToKVPoolAllocator does not support page_size > 1."
             )
         return self.swa_attn_allocator.alloc_extend(*args, **kwargs)
 
     def alloc_decode(self, *args, **kwargs):
-        if self.page_size == 1:
+        if not self.page_major:
             raise NotImplementedError(
                 "PureSWATokenToKVPoolAllocator does not support page_size > 1."
             )

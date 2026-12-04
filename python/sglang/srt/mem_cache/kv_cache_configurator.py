@@ -719,11 +719,7 @@ class KVCacheConfigurator:
         return get_schedule().page_size * self.loc_space_scale
 
     def _install_ring_swa_regions(self, allocator, pool) -> None:
-        """Attach the per-request prompt+ring region allocator to the SWA pool.
-
-        Generated tokens past the window never occupy KV, so a region is sized
-        by its own prompt, not by the context length.
-        """
+        """Attach the per-request prompt+ring region allocator to the SWA pool."""
         from sglang.srt.hardware_backend.npu.ring_swa import (
             RingRegionAllocator,
             ring_swa_requested,
@@ -3237,10 +3233,8 @@ class KVCacheConfigurator:
                 or self.hybrid_gdn_config is not None
             ):
                 if self.is_hybrid_swa:
-                    # Ascend Unlimited-OCR has no full-attention side, so the
-                    # pure-SWA allocator drives the paged pool directly. Both
-                    # checkpoint spellings: the re-saved revision renamed the
-                    # top-level model_type to "unlimited_ocr".
+                    # Unlimited-OCR has no full-attention side; both checkpoint
+                    # spellings of model_type reach this branch.
                     if sizes.full_max_total_num_tokens == 0 and (
                         self.model_config.hf_config.model_type
                         in ("unlimited-ocr", "unlimited_ocr")
@@ -3252,6 +3246,7 @@ class KVCacheConfigurator:
                             device=self.device,
                             kvcache=token_to_kv_pool,
                             need_sort=need_sort,
+                            page_major=True,
                         )
                         return token_to_kv_pool_allocator
                     # DSV4 on NPU: SWA allocator subclass that also drives the

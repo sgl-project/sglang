@@ -1,19 +1,11 @@
 """Per-request KV regions for Unlimited-OCR's prefill-aware sliding window.
 
-Each request owns one page-aligned contiguous region sized for its own prompt:
-
     base .. base+R-1        prompt KV, written once by prefill
     base+R .. base+R+W-1    ring for the last W generated tokens
 
 Decode writes generated token t to ``base + R + (t mod W)`` and attends over
-``[base, base + R + min(t+1, W))``. Every ring slot is older than the single
-decode query, so decode needs no attention mask; ring order after a wrap does
-not matter because attention is permutation-invariant over keys. This mirrors
-the reference implementation, which gives every sequence its own contiguous
-``[prompt][ring]`` cache.
-
-Generated tokens past the window never occupy KV, so the region is sized by the
-prompt, not by the context length.
+``[base, base + R + min(t+1, W))``, so it needs no mask. A region is sized by
+its prompt and one window, not by the context length.
 """
 
 from __future__ import annotations
@@ -22,12 +14,7 @@ import msgspec
 
 
 def ring_swa_requested() -> bool:
-    """Whether --uocr-ring-swa is on.
-
-    The flag is Ascend-only; other platforms parse it but must not enter the
-    ring allocation paths. Unit tests and helper processes run without
-    published config namespaces, so treat those as off too.
-    """
+    """Whether --uocr-ring-swa is on (Ascend only; off without config namespaces)."""
     from sglang.srt.runtime_context import get_mm
     from sglang.srt.utils import is_npu
 
@@ -40,13 +27,7 @@ def ring_swa_requested() -> bool:
 
 
 class RingRegionAllocator(msgspec.Struct):
-    """First-fit allocator of contiguous KV page runs.
-
-    The pool is one address space: free intervals live in a sorted list and a
-    run is page-aligned, so ``logical position -> base + position`` holds inside
-    it. Requests are long-lived and released whole, so the interval list stays
-    short and merges back on release.
-    """
+    """First-fit allocator of page-aligned contiguous KV runs, released whole."""
 
     page_size: int
     window: int
@@ -116,11 +97,7 @@ class RingRegionAllocator(msgspec.Struct):
 
 
 def extend_locs(*, bases, prefix_lens, seq_lens, page_size, device):
-    """Physical slots for the newly extended positions, in request order.
-
-    Prompt writes stay linear inside the region, so ``slot = base + position``.
-    Only decode wraps into the ring.
-    """
+    """Physical slots for the newly extended positions, in request order."""
     import torch
 
     bases = bases.to(torch.int64)
@@ -138,11 +115,7 @@ def extend_locs(*, bases, prefix_lens, seq_lens, page_size, device):
 
 
 def ring_write_slots(*, cache_loc, region_base, prompt_lens, window: int):
-    """Map logical decode slots (``base + p``) to ring slots (``base + R + t%W``).
-
-    ``cache_loc``, ``region_base`` and ``prompt_lens`` hold one entry per token
-    and are aligned element-wise; a decode step writes one token per request.
-    """
+    """Map one decode token per request from ``base + p`` to the ring slot."""
     import torch
 
     offset = cache_loc.to(torch.int64) - region_base.to(torch.int64)

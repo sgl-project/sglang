@@ -572,7 +572,6 @@ def alloc_for_extend(
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
     if ring_window is not None:
-        # Every request owns a prompt-sized region; prompt tokens fill it linearly.
         if reuse_kv is not None and any(reuse_kv):
             raise RuntimeError("ring SWA does not support KV reuse")
         out_cache_loc = ring_extend_locs(
@@ -868,8 +867,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
 
     fused_write = False
     if ring_window is not None:
-        # The new token's logical position is the length before the increment;
-        # base + position keeps req_to_token and the block table linear.
+        # Position of the new token is the length before the increment.
         if token_per_req != 1:
             raise RuntimeError("ring SWA decode supports one token per request")
         bases = batch.req_to_token_pool.req_to_token[batch.req_pool_indices, 0].to(

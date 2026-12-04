@@ -92,10 +92,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         # Event of the last replay; the next rebind waits on it so the device is
         # done reading the host-side seq_lens array before we rewrite it.
         self._rebind_fence = None
-        # Update submitted by the previous replay, drained at the start of the
-        # next one rather than right after its own launch, so the main thread
-        # can run the step's CPU work while the update thread is still busy.
-        self._pending_update = None
 
     @property
     def supports_shared_read_events(self) -> bool:
@@ -229,8 +225,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         if not forward_batch.forward_mode.is_decode_or_idle():
             return seq_lens
         references = attn.reference_lens
-        # The metadata pass already paid this D2H; reuse its host copy as long
-        # as it came from this step's row buffer.
+        # Reuse the metadata pass's host rows when they came from this step.
         indices = None
         rows_ptr = getattr(attn, "_ring_rows_src", None)
         if rows_ptr == forward_batch.req_pool_indices.data_ptr():
@@ -478,9 +473,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 post_warmup_hook()
 
         runner = self._decode_runner
-        if runner is not None:
-            # The warmups just ran attention eagerly; drop what they cached so
-            # capture records fresh tensors instead of reusing eager ones.
+        if runner is not None and getattr(runner.attn_backend, "ring_triton", False):
+            # The warmups just ran the ring path eagerly; drop what it cached
+            # so capture records fresh tensors instead of reusing eager ones.
             runner.attn_backend.reset_decode_graph_cache()
 
         graph = torch.npu.NPUGraph()
@@ -619,6 +614,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> Any:
         """Rebind seq_lens on the recorded NPU graph, then replay.
 
+        NPUGraph.update must complete before replay can consume the updated
+        KV lengths. Used when the model is not deepseek-nsa.
+
         Two calling conventions:
         1. (legacy) seq_lens + attr_name + attr_type:
            Constructs cpu_update_input=[{attr_name: seq_lens}] internally.
@@ -632,41 +630,22 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         graph = self._graphs[shape_key]
 
-        # Enqueue order, not a host wait, keeps the new KV lengths ahead of the
-        # replay's attention reads: the update is submitted before graph.replay
-        # below. The host wait is deferred to the next step so it overlaps that
-        # step's CPU work; draining it here also serializes the update thread
-        # and raises an update failure before this replay consumes its result.
-        if self._pending_update is not None:
-            self._pending_update.result()
-            self._pending_update = None
         if self._rebind_fence is not None:
             self._rebind_fence.synchronize()
-            # The copies this fence guarded are now visible and nothing writes
-            # them again until the next real update.
-            self._rebind_fence = None
 
         update_future = self._update_executor.submit(
-            self._run_update, graph, cpu_update_input
+            graph.update, cpu_update_input=cpu_update_input
         )
-        # Track it before the launch so a replay failure still leaves the
-        # update observable to the next drain / cleanup instead of dropped.
-        self._pending_update = update_future
         graph.replay()
+        update_future.result()
 
         fence = self._device_module.Event()
         fence.record()
         self._rebind_fence = fence
         return self._outputs[shape_key]
 
-    def _run_update(self, graph, cpu_update_input):
-        graph.update(cpu_update_input=cpu_update_input)
-
     def cleanup(self) -> None:
         self._update_executor.shutdown(wait=True, cancel_futures=True)
-        if self._pending_update is not None:
-            self._pending_update.result()
-            self._pending_update = None
         if self._rebind_fence is not None:
             self._rebind_fence.synchronize()
             self._rebind_fence = None

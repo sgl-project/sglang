@@ -191,9 +191,8 @@ class AscendTorchNativeAttnBackend:
                 per_req_value = per_req_value.to(per_req_query.dtype)
 
             if reference_lens is not None:
-                # Re-prefill after retraction can include generated tokens.
-                # They keep their original R-SWA mask, rather than becoming
-                # part of a new globally visible prompt.
+                # Generated tokens in a re-prefill keep their R-SWA mask; they
+                # do not become part of a new globally visible prompt.
                 key_pos = torch.arange(seq_len_kv, device=query.device)
                 query_pos = torch.arange(
                     prefill_seq_len_q, seq_len_kv, device=query.device
@@ -336,9 +335,8 @@ class AscendTorchNativeAttnBackend:
             req_pool_idx = req_pool_indices[seq_idx]
             per_req_tokens = req_to_token[req_pool_idx, atten_start_kv:atten_end_kv]
             if reference_lens is not None:
-                # R-SWA keeps the entire prompt, then the latest W generated
-                # tokens (including the current query). Do not duplicate the
-                # prompt when the generated suffix is shorter than W.
+                # Prompt, then the latest W generated tokens; do not duplicate
+                # the prompt when the suffix is shorter than W.
                 reference_len = int(reference_lens[seq_idx].item())
                 window_start = max(reference_len, seq_len_kv - sliding_window_size)
                 per_req_tokens = torch.cat(

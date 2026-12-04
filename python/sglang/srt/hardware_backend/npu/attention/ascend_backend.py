@@ -45,7 +45,11 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     build_dcp_extend_gather_plan,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
-from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+from sglang.srt.hardware_backend.npu.ring_swa import (
+    attn_len,
+    ring_swa_requested,
+    ring_write_slots,
+)
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparsity_driven_kv_offload_sparse_context_len,
     is_sparsity_driven_kv_offload_enabled,
@@ -464,15 +468,11 @@ class AscendAttnBackend(AttentionBackend):
             # The DCP read (dsa_dcp) passes no tile_size.
             self.dcp_fp8_sparse_attention = kv_quant_sparse_flash_attention
         self.prefill_aware_swa = getattr(model_runner, "prefill_aware_swa", False)
-        # Ring layout: prompt and the fixed window ring share one per-request
-        # region, so decode needs no mask and no moving page-table bound.
         self.ring_swa = self.prefill_aware_swa and ring_swa_requested()
-        # The Triton paged decode takes device lengths, so the ring arithmetic
-        # can live in the captured graph instead of the per-step metadata.
-        # UOCR_RING_TRITON=0 falls back to the FIA path for A/B.
+        # UOCR_RING_TRITON=0 keeps the FIA decode path for A/B.
         self.ring_triton = self.ring_swa and get_bool_env_var("UOCR_RING_TRITON", "1")
-        # Per-bs batch signature of the last block-table fill, and the request
-        # rows of the last replay (host side, shared with the graph runner).
+        # Last block-table fill signature (per bs) and the replay's request rows
+        # (host, read by the graph runner).
         self._ring_block_key = {}
         self.ring_rows_host = None
         self._ring_rows_src = None
@@ -480,21 +480,16 @@ class AscendAttnBackend(AttentionBackend):
             if self.use_mla:
                 raise ValueError("Ascend reference SWA requires MHA KV storage.")
             self.sliding_window_size = model_runner.sliding_window_size
-            # Slot zero is reserved; slot IDs are not batch-row IDs. This CPU
-            # mirror is consumed by the eager native attention path.
+            # Slot zero is reserved; slot IDs are not batch-row IDs.
             self.reference_lens = torch.zeros(
                 model_runner.req_to_token_pool.size + 1, dtype=torch.int32
             )
-            # Device mirrors of the per-row prompt length and region base; the
-            # captured decode graph reads these to derive its ring write slot.
             num_rows = model_runner.req_to_token_pool.size + 1
             self.reference_lens_dev = torch.zeros(
                 num_rows, dtype=torch.int64, device=self.device
             )
             self.base_dev = torch.zeros_like(self.reference_lens_dev)
-            # One ring loc pair per captured forward; every layer of the same
-            # capture reads the same tensors instead of recording the
-            # arithmetic again.
+            # Shared by the layers of one captured forward.
             self._ring_loc_cache = None
         self.graph_mode = False
         self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
@@ -832,8 +827,7 @@ class AscendAttnBackend(AttentionBackend):
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
 
         if self.ring_swa and forward_batch.forward_mode.is_decode_or_idle():
-            # Ring layout: attention never reads past prompt + window, and the
-            # skipped mask is what used to encode that bound.
+            # Ring layout: attention never reads past prompt + window.
             prompt_lens = self.reference_lens[
                 forward_batch.req_pool_indices.cpu().long()
             ]
@@ -1373,11 +1367,7 @@ class AscendAttnBackend(AttentionBackend):
         return metadata
 
     def _sync_ring_rows(self, rows, prompt_lens):
-        """Mirror the per-row region base and prompt length onto the device.
-
-        Only extends change them, so the decode graph can treat both as static
-        buffers and the per-step metadata never touches them.
-        """
+        """Mirror the per-row region base and prompt length onto the device."""
         if not self.ring_swa:
             return
         row_dev = rows.to(self.device)
@@ -1393,12 +1383,7 @@ class AscendAttnBackend(AttentionBackend):
         )
 
     def _ring_graph_locs(self, forward_batch: ForwardBatch):
-        """Ring write slot and visible KV length for this decode step.
-
-        Built from the graph's static row and length buffers, so the captured
-        decode graph owns the ring arithmetic and the per-step metadata prepares
-        no host tensors for it. Padded rows carry length 0 and keep slot 0.
-        """
+        """Ring write slot and visible KV length, from the graph's static buffers."""
         n = forward_batch.out_cache_loc.shape[0]
         key = (
             n,
@@ -1411,10 +1396,16 @@ class AscendAttnBackend(AttentionBackend):
         rows = forward_batch.req_pool_indices[:n]
         lens = forward_batch.seq_lens[:n]
         prompt = self.reference_lens_dev[rows]
-        base = self.base_dev[rows]
-        slots = base + prompt + (lens - 1 - prompt) % self.sliding_window_size
+        slots = ring_write_slots(
+            cache_loc=forward_batch.out_cache_loc[:n],
+            region_base=self.base_dev[rows],
+            prompt_lens=prompt,
+            window=self.sliding_window_size,
+        )
         slots = torch.where(lens > 0, slots, torch.zeros_like(slots))
-        visible = torch.minimum(lens, prompt + self.sliding_window_size)
+        visible = attn_len(
+            prompt_lens=prompt, seq_lens=lens, window=self.sliding_window_size
+        )
         self._ring_loc_cache = (key, slots, visible)
         return slots, visible
 
@@ -1459,40 +1450,39 @@ class AscendAttnBackend(AttentionBackend):
         )
 
     def _ring_write_slots(self, rows_host, seq_lens_cpu, n):
-        """Ring write slot per decode token, straight from the host mirrors.
-
-        ``rows_host`` and ``seq_lens_cpu`` are already on the host each step, so
-        this costs one small H2D and no device arithmetic. Returns None when the
-        region bookkeeping is unavailable, leaving the caller on the legacy path.
-        """
+        """Ring write slot per decode token; None falls back to the legacy path."""
         regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
         if regions is None or seq_lens_cpu is None:
             return None
-        window = self.sliding_window_size
         lens = seq_lens_cpu.tolist()
         rows = min(n, len(rows_host), len(lens))
         if rows == 0:
             return None
-        slots = []
+        device = self.cuda_graph_swa_out_cache_loc.device
+        bases, prompts, positions = [], [], []
         for i in range(rows):
             row = int(rows_host[i])
             length = int(lens[i])
             if length == 0:
-                # Padded graph row: it owns no region and its out_cache_loc is
-                # zeroed. Keep the sentinel slot instead of dropping the whole
-                # batch onto the linear map, which wraps out of the region once
-                # the length passes the window.
-                slots.append(0)
+                # Padded graph row: owns no region and keeps the sentinel slot.
+                bases.append(0)
+                prompts.append(0)
+                positions.append(0)
                 continue
             base = regions.base_by_row.get(row)
             if base is None:
                 return None
-            prompt = int(self.reference_lens[row])
-            # out_cache_loc is base + position; the position of this step's
-            # token is the length before the increment.
-            slots.append(base + prompt + (length - 1 - prompt) % window)
-        out = torch.tensor(
-            slots, dtype=torch.int64, device=self.cuda_graph_swa_out_cache_loc.device
+            bases.append(base)
+            prompts.append(int(self.reference_lens[row]))
+            # Position of this step's token is the length before the increment.
+            positions.append(length - 1)
+        base_t = torch.tensor(bases, dtype=torch.int64, device=device)
+        out = ring_write_slots(
+            cache_loc=base_t
+            + torch.tensor(positions, dtype=torch.int64, device=device),
+            region_base=base_t,
+            prompt_lens=torch.tensor(prompts, dtype=torch.int64, device=device),
+            window=self.sliding_window_size,
         )
         if n > rows:
             out = torch.cat([out, out.new_zeros(n - rows)])
@@ -1516,8 +1506,7 @@ class AscendAttnBackend(AttentionBackend):
         """
         metadata = self.graph_metadata[bs]
 
-        # One host round trip per step: the ring write target, the visibility
-        # bound and the block-table reuse test all key off the request rows.
+        # One host round trip per step; the other ring decisions reuse it.
         ring_rows = None
         if self.ring_swa and forward_mode.is_decode_or_idle():
             ring_rows = req_pool_indices[:bs].cpu().tolist()
@@ -1746,8 +1735,7 @@ class AscendAttnBackend(AttentionBackend):
             device_kv_lens = seq_lens + self.speculative_step_offset_npu
 
         if ring_rows is not None and not self.ring_triton:
-            # Visibility stops at prompt + window; the ring slots past it hold
-            # older generations and must not be read as a growing sequence.
+            # Visibility stops at prompt + window; ring slots past it are older.
             caps = torch.tensor(
                 [
                     int(self.reference_lens[int(row)]) + self.sliding_window_size
@@ -4482,9 +4470,8 @@ class AscendAttnBackend(AttentionBackend):
                 block_tables = self.forward_metadata.block_tables
                 attn_mask = None
             if self.ring_triton:
-                # Ring regions are contiguous and mask-free, so the Triton paged
-                # decode kernel can take device lengths and table; FIA's per-step
-                # host tiling then disappears from the replay path.
+                # Mask-free contiguous regions let this kernel take device
+                # lengths and skip FIA's per-step host tiling.
                 from sgl_kernel_npu.attention.decode_attention import decode_gqa
 
                 q_tri = q.reshape(
