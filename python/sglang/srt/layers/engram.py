@@ -16,7 +16,6 @@ import logging
 import mmap
 import os
 import re
-import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -650,41 +649,88 @@ def _huge_pages_backing(addr: int) -> tuple[int, int]:
     return mapped, huge
 
 
-# Checkpoint dtypes whose bytes are the host table's bytes.
-_SAFETENSORS_DTYPES = {
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E8M0": torch.float8_e8m0fnu,
-    "U8": torch.uint8,
-    "I8": torch.int8,
-}
 _PREAD_CHUNK_BYTES = 32 << 20
 _PREAD_THREADS = 8
+_MAPS_REGION = re.compile(
+    r"^([0-9a-f]+)-([0-9a-f]+) \S+ ([0-9a-f]+) ([0-9a-f]+):([0-9a-f]+) (\d+) +(.*)$"
+)
+_PAGEMAP_PRESENT, _PAGEMAP_SWAPPED, _PAGEMAP_FILE = 1 << 63, 1 << 62, 1 << 61
 
 
-def _checkpoint_tensor(
-    model_path: str, name: str
-) -> Optional[tuple[str, int, tuple[int, ...], str]]:
-    """(file, byte offset of the data, shape, dtype) of ``name`` in a local
-    safetensors checkpoint, or None."""
-    index = os.path.join(model_path, "model.safetensors.index.json")
+def _pages_unwritten(lo: int, hi: int) -> bool:
+    """Whether no page of [lo, hi) in a private file mapping has been written:
+    a written page is copy-on-write anonymous memory (present without the
+    file-page bit, or swapped out)."""
+    page = mmap.PAGESIZE
+    first, last = lo // page, (hi - 1) // page
+    step = 1 << 20  # pages per read: 8 MiB of pagemap
+    with open("/proc/self/pagemap", "rb") as f:
+        for start in range(first, last + 1, step):
+            n = min(step, last + 1 - start)
+            f.seek(start * 8)
+            entries = np.frombuffer(f.read(n * 8), dtype=np.uint64)
+            if entries.size != n:
+                return False
+            anon = (entries & np.uint64(_PAGEMAP_PRESENT | _PAGEMAP_FILE)) == np.uint64(
+                _PAGEMAP_PRESENT
+            )
+            if anon.any() or (entries & np.uint64(_PAGEMAP_SWAPPED)).any():
+                return False
+    return True
+
+
+def _file_backing(t: torch.Tensor) -> Optional[tuple[str, int]]:
+    """(path, byte offset) of the file whose mapping holds the contiguous CPU
+    tensor ``t`` unchanged, or None.
+
+    safetensors' ``safe_open`` maps the whole file privately and slices its
+    tensors from that mapping, so the mapping names the exact file behind a
+    loaded weight. None when ``t`` is not in a file mapping (a tensor update, a
+    loader that read the file into memory), when a page under ``t`` has been
+    written (copy-on-write), or when the path no longer names the mapped file."""
+    if t.device.type != "cpu" or not t.is_contiguous() or t.numel() == 0:
+        return None
+    lo = t.data_ptr()
+    hi = lo + t.numel() * t.element_size()
+    # [start, end, file offset, (dev major, dev minor), inode, path]
+    regions = []
     try:
-        if os.path.isfile(index):
-            with open(index) as f:
-                file = json.load(f)["weight_map"].get(name)
-            if file is None:
-                return None
-            path = os.path.join(model_path, file)
-        else:
-            path = os.path.join(model_path, "model.safetensors")
-        with open(path, "rb") as f:
-            header_bytes = struct.unpack("<Q", f.read(8))[0]
-            meta = json.loads(f.read(header_bytes)).get(name)
-    except (OSError, ValueError, KeyError):
+        with open("/proc/self/maps") as f:
+            for line in f:
+                m = _MAPS_REGION.match(line.rstrip("\n"))
+                if m and int(m[1], 16) < hi and int(m[2], 16) > lo:
+                    dev = (int(m[4], 16), int(m[5], 16))
+                    regions.append(
+                        [
+                            int(m[1], 16),
+                            int(m[2], 16),
+                            int(m[3], 16),
+                            dev,
+                            int(m[6]),
+                            m[7],
+                        ]
+                    )
+    except OSError:
         return None
-    if meta is None:
+    if not regions or regions[0][0] > lo or regions[-1][1] < hi:
         return None
-    offset = 8 + header_bytes + meta["data_offsets"][0]
-    return path, offset, tuple(meta["shape"]), meta["dtype"]
+    first = regions[0]
+    for prev, cur in zip(regions, regions[1:]):
+        if cur[0] != prev[1] or cur[2] - prev[2] != cur[0] - prev[0]:
+            return None
+    if first[4] == 0 or any(r[3:6] != first[3:6] for r in regions):
+        return None
+    path = first[5]
+    try:
+        st = os.stat(path)
+        if (st.st_ino, os.major(st.st_dev), os.minor(st.st_dev)) != (
+            first[4],
+            *first[3],
+        ) or not _pages_unwritten(lo, hi):
+            return None
+    except OSError:
+        return None
+    return path, first[2] + (lo - first[0])
 
 
 def _pread_into(path: str, offset: int, dst: torch.Tensor) -> None:
@@ -1519,41 +1565,35 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        if not (self.host_table is not None and self._read_host_rows(param, dst)):
+        if not (self.host_table is not None and self._read_host_rows(param, src, dst)):
             dst.copy_(src)
         if self.host_table is not None:
             self.host_table.dirty = True
 
-    def _read_host_rows(self, param: nn.Parameter, dst: torch.Tensor) -> bool:
-        """Read this rank's rows of a host table straight from the checkpoint file.
-        Copying from the safetensors mmap faults the file in one page at a time
-        (about 20 minutes for two 94 GiB tables on a network filesystem). Returns
-        False, reading nothing, when the tensor is not in a local checkpoint as
-        stored here, so the caller copies instead."""
-        try:
-            model_path = get_model().model_path
-        except (ValueError, AttributeError):
-            return False
-        kind = "weight" if param is self.weight else "scale"
-        name = f"layers.{self.layer_id}.engram.embed.{kind}"
-        found = _checkpoint_tensor(model_path, name)
-        if found is None:
-            return False
-        path, offset, shape, dtype = found
-        if (
-            _SAFETENSORS_DTYPES.get(dtype) != dst.dtype
-            or shape[0] < self.row_start + dst.shape[0]
-            or tuple(shape[1:]) != tuple(dst.shape[1:])
-            or not dst.is_contiguous()
-        ):
+    def _read_host_rows(
+        self, param: nn.Parameter, src: torch.Tensor, dst: torch.Tensor
+    ) -> bool:
+        """Fill this rank's rows of a host table (``dst``) from the file that
+        backs ``src``, its rows of the loaded weight, with preadv. Copying from
+        the safetensors mmap faults the file in one page at a time (about 20
+        minutes for two 94 GiB tables on a network filesystem). Returns False
+        when ``src`` isn't an unmodified file mapping whose bytes can be read as
+        they are, or when the read fails or ends early; the caller then copies
+        all of ``src``, including rows a failed read already wrote."""
+        if src.dtype != dst.dtype or src.shape != dst.shape or not dst.is_contiguous():
             return False
         if dst.numel() == 0:
             return True
-        row_bytes = dst.stride(0) * dst.element_size()
+        found = _file_backing(src)
+        if found is None:
+            return False
+        path, offset = found
+        kind = "weight" if param is self.weight else "scale"
+        name = f"layers.{self.layer_id}.engram.embed.{kind}"
         start = time.perf_counter()
         try:
-            _pread_into(path, offset + self.row_start * row_bytes, dst)
-        except OSError as e:
+            _pread_into(path, offset, dst)
+        except (OSError, EOFError) as e:
             logger.warning("engram %s: preadv failed (%s), copying instead", name, e)
             return False
         logger.info(
