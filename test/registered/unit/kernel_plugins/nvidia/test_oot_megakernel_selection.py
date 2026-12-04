@@ -53,7 +53,8 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         )
         self.provider = SimpleNamespace(
             SPEC=replace(
-                SPEC, requires=replace(SPEC.requires, isas=frozenset({TARGET}))
+                SPEC,
+                requires=replace(SPEC.requires, device_targets=frozenset({TARGET})),
             )
         )
         stack = self.enterContext(ExitStack())
