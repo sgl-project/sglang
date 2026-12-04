@@ -743,8 +743,8 @@ def test_contig_post_quant_infinite_scale(round_bf16, scale_ue8m0, transposed):
 
     hidden = 512
     x = torch.ones((3, 2 * hidden), device="cuda", dtype=torch.bfloat16)
-    # One infinite product must not saturate the other 127 finite products.
-    x[:, hidden + 17] = float("inf")
+    # Overflow one product with finite BF16 inputs.
+    x[:, 17] = x[:, hidden + 17] = torch.finfo(x.dtype).max
     q = torch.empty((3, hidden), device="cuda", dtype=fp8_dtype)
     s = create_per_token_group_quant_fp8_output_scale(
         x_shape=q.shape,
@@ -789,14 +789,14 @@ def test_contig_post_quant_infinite_scale(round_bf16, scale_ue8m0, transposed):
         torch.testing.assert_close(s, ref_s)
     actual = q.float()
     finite_columns = torch.arange(128, device="cuda") != 17
-    if not scale_ue8m0:
+    if not scale_ue8m0 or not round_bf16:
         assert (actual[:, :128][:, finite_columns] == 0).all()
         if round_bf16:
             assert torch.isnan(actual[:, 17]).all()
         else:
             assert (actual[:, 17] == 448).all()
     else:
-        # Shared inv_scale_ue8m0(255) yields -Inf, saturating positive values to -448.
+        # Preserve the standalone quantizer's behavior on the rounded path.
         assert (actual[:, :128] == -448).all()
     if scale_ue8m0 and transposed:
         assert (_decode_packed_exp(s, hidden // 128)[:, 0] == 255).all()
