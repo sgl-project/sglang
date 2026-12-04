@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 PROVIDERS = (
     "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
     "sglang.srt.layers.attention.dsa.dsa_topk_backend:dsa_topk_jit_prewarm_builders",
+    "sglang.srt.layers.attention.dsa.dsa_metadata_manager:dsa_metadata_copy_jit_prewarm_builders",
     "sglang.srt.layers.activation:activation_jit_prewarm_builders",
     "sglang.srt.speculative.eagle_utils:eagle_tree_jit_prewarm_builders",
 )
