@@ -8,8 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -345,7 +346,6 @@ class _SpecRequest:
         )
         result.num_correct_drafts_per_req_cpu = [accept_len - 1]
         result.num_non_draft_tokens_per_req = 1
-        result.grammar_retained_tokens = None
         self.processor._handle_finish_state_updated_req(
             req, batch, result, 0, None, accept_len
         )

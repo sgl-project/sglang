@@ -83,8 +83,8 @@ class TestPenaltyIndexExit(CustomTestCase):
         req.penalty_index = None
         req.sampling_params = SamplingParams(presence_penalty=1.0)
         req.output_ids = []
-        pool.penalty_status_pool.alloc([req])
-        return retirer, req, pool.penalty_status_pool
+        pool.penalty_state_pool.alloc([req])
+        return retirer, req, pool.penalty_state_pool
 
     def test_release_frees_the_index(self):
         retirer, req, penalties = self._penalized(FINISH_LENGTH(length=0))
