@@ -5052,6 +5052,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
+    fused_dsa_kv_store = False
 
     def __init__(
         self,
@@ -5088,6 +5089,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             use_dsa
             and dtype == torch.float8_e4m3fn
             and override_kv_cache_dim is not None
+        )
+        # gfx950 fused DSA prologue KV writer, chosen once (the switch is process-wide)
+        self.fused_dsa_kv_store = (
+            _is_hip
+            and self.dsa_kv_cache_store_fp8
+            and dsa_prologue_hip.part_enabled("kv")
         )
         # When override_kv_cache_dim is provided with dsa model, we assume the
         # override kv cache dim is correct and use it directly.
@@ -5315,13 +5322,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
-        elif (
-            _is_hip
-            and self.dsa_kv_cache_store_fp8
-            and self.use_dsa
-            and dsa_prologue_hip.fp8_ds_mla_store(
-                self, dst_buffer, loc, cache_k_nope, cache_k_rope
-            )
+        elif self.fused_dsa_kv_store and dsa_prologue_hip.fp8_ds_mla_store(
+            self, dst_buffer, loc, cache_k_nope, cache_k_rope
         ):
             # gfx950 fused DSA prologue: tile quant + DCP-owner scatter in one launch
             pass
