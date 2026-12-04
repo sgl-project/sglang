@@ -27,10 +27,11 @@ def _channel_rmsnorm_finish_kernel(
     norm_index = index // (CHANNELS * SPATIAL) * SPATIAL + index % SPATIAL
     value = tl.load(x_ptr + index, mask, 0).to(tl.float32)
     norm = tl.load(norm_ptr + norm_index, mask, 1)
-    if PROPAGATE_NAN:
-        norm = tl.maximum(norm, 1.0e-12, propagate_nan=tl.PropagateNan.ALL)
-    else:
-        norm = tl.maximum(norm, 1.0e-12)
+    # Kandinsky's FP32 F.normalize propagates a NaN to the whole column.
+    nan_mode: tl.constexpr = (
+        tl.PropagateNan.ALL if PROPAGATE_NAN else tl.PropagateNan.NONE
+    )
+    norm = tl.maximum(norm, 1.0e-12, propagate_nan=nan_mode)
     weight = tl.load(weight_ptr + channel, mask, 0).to(tl.float32)
     # F.normalize divides in FP32, then the original module rounds both the
     # normalized activation and its scale multiply before applying gamma.

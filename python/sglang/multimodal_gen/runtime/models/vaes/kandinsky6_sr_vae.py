@@ -81,7 +81,7 @@ class _K6RMSNorm(WanRMS_norm):
             and not torch.compiler.is_compiling()
             and self.channel_first
             and isinstance(self.bias, (int, float))
-            and self.bias == 0.0
+            and self.bias == 0
         ):
             from sglang.kernels.ops.diffusion.norm.channel_rmsnorm_preserve_reduction import (
                 can_use_channel_rmsnorm,

@@ -24,8 +24,10 @@ def test_kandinsky_channel_norm_rounds_like_native(dtype):
     ref = F.normalize(x.float(), dim=1).to(dtype) * scale * gamma + 0.0
     actual = channel_rmsnorm_preserve_reduction(x, gamma, scale, propagate_nan=True)
     assert torch.equal(actual.isnan(), ref.isnan())
-    finite = ref.isfinite()
-    assert torch.equal(actual[finite].view(torch.int16), ref[finite].view(torch.int16))
+    non_nan = ~ref.isnan()
+    assert torch.equal(
+        actual[non_nan].view(torch.int16), ref[non_nan].view(torch.int16)
+    )
 
     # Existing callers omit the keyword. The same finite values and signed zero
     # must continue to match across both modes.
@@ -33,3 +35,36 @@ def test_kandinsky_channel_norm_rounds_like_native(dtype):
     legacy = channel_rmsnorm_preserve_reduction(x, gamma, scale)
     strict = channel_rmsnorm_preserve_reduction(x, gamma, scale, propagate_nan=True)
     assert torch.equal(legacy.view(torch.int16), strict.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA"
+)
+@pytest.mark.parametrize("case", ["grad", "strided", "learned_bias"])
+def test_kandinsky_keeps_reference_for_unsupported_norms(case, monkeypatch):
+    from sglang.kernels.ops.diffusion.norm import (
+        channel_rmsnorm_preserve_reduction as ops,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.kandinsky6_sr_vae import _K6RMSNorm
+
+    layer = _K6RMSNorm(16, images=False, bias=case == "learned_bias").to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    data = torch.randn((1, 16, 1, 4, 8), device="cuda", dtype=torch.bfloat16)
+    if case == "strided":
+        data = data.transpose(-1, -2)
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("fallback case launched the fused channel norm")
+
+    monkeypatch.setattr(ops, "channel_rmsnorm_preserve_reduction", unexpected)
+    with torch.set_grad_enabled(case == "grad"):
+        actual = layer(data)
+        expected = (
+            F.normalize(data.float(), dim=1).to(data.dtype) * layer.scale * layer.gamma
+            + layer.bias
+        )
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert not calls
