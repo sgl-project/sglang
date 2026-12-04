@@ -384,14 +384,23 @@ class TestDSATritonPrefillBackendAdapter(CustomTestCase):
                 index_kpool=1,
                 has_attention_sinks=True,
             )
-        # Sink-free 8-head FP8 GLM with union=2 is allowed (falls back to BF16 gather).
+        # Sink-free 8-head scaled FP8 GLM with union=2 is allowed (falls back to BF16 gather).
         _validate_triton_sparse_mla_backend(
             device_sm_major=12,
             num_q_heads=8,
             union=2,
             index_kpool=1,
             has_attention_sinks=False,
+            is_raw_fp8_kv=False,
         )
+        with self.assertRaisesRegex(ValueError, "raw \\(unscaled\\) FP8 KV cache"):
+            _validate_triton_sparse_mla_backend(
+                device_sm_major=10,
+                num_q_heads=16,
+                union=2,
+                index_kpool=1,
+                is_raw_fp8_kv=True,
+            )
         with self.assertRaisesRegex(ValueError, "requires SM90"):
             _validate_triton_sparse_mla_backend(
                 device_sm_major=8,

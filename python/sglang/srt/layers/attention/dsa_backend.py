@@ -552,6 +552,7 @@ def _validate_triton_sparse_mla_backend(
     union: int,
     index_kpool: int,
     has_attention_sinks: bool = False,
+    is_raw_fp8_kv: bool = False,
 ) -> None:
     if _is_hip:
         raise ValueError(
@@ -582,6 +583,10 @@ def _validate_triton_sparse_mla_backend(
         if has_attention_sinks:
             raise ValueError(
                 "--dsa-triton-union is not supported with learnable attention sinks."
+            )
+        if is_raw_fp8_kv:
+            raise ValueError(
+                "--dsa-triton-union is not supported with raw (unscaled) FP8 KV cache."
             )
         # tl.arange needs a power of two and tl.dot needs M >= 16; the tuned
         # union tiles stop at 32 rows.
@@ -1210,6 +1215,10 @@ class DeepseekSparseAttnBackend(
                         "learnable_sink",
                         False,
                     )
+                ),
+                is_raw_fp8_kv=(
+                    self.kv_cache_dtype in (torch.uint8, torch.float8_e4m3fn)
+                    and not self.dsa_kv_cache_store_fp8
                 ),
             )
             if self.dsa_decode_impl == "triton_sparse_mla":
