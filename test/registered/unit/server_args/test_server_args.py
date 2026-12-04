@@ -356,11 +356,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 patch.dict(os.environ),
                 envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.override(kernels),
             ):
-                os.environ.pop("SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH", None)
+                os.environ.pop("NCCL_CUMEM_ENABLE", None)
                 self.resolve(env_out=env, **options)
-                self.assertEqual(
-                    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH" in env, expected
-                )
+                self.assertEqual("NCCL_CUMEM_ENABLE" in env, expected)
 
     def test_deterministic_inference_keeps_the_stock_hopper_path(self):
         """The Hopper kernels choose kernels and KV splits by batch shape, so
