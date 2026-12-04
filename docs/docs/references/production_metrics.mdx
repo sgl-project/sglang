@@ -156,7 +156,15 @@ Each pool reports its usage as a ratio from 0 to 1: used entries, excluding evic
 | `sglang:mamba_usage` | The Mamba state pool of hybrid SSM models (Granite 4.0-H, Qwen3-Next, Nemotron-H, ...), in state slots rather than tokens. |
 | `sglang:token_usage` | The highest of the above: the pool closest to full. |
 
-`sglang:token_usage` is the scheduler's admission signal, not a KV cache gauge. On a hybrid SSM model the Mamba state pool usually has far fewer entries than the KV pool, so it fills first and `sglang:token_usage` follows `sglang:mamba_usage`. For example, Granite 4.0-H Micro on one 16 GB GPU, with 11 requests running, reported `sglang:token_usage` 0.56, `sglang:mamba_usage` 0.56 and `sglang:full_token_usage` 0.007. To watch KV cache pressure, use `sglang:full_token_usage` and `sglang:window_token_usage`.
+On a hybrid SSM model, `sglang:token_usage` can follow the Mamba state pool while the KV cache is nearly empty. The Mamba pool holds far fewer entries than the KV pool, so it fills first. For example, Granite 4.0-H Micro on one 16 GB GPU had 59 state slots and 627,342 KV tokens. With 11 requests running, it reported:
+
+| Metric | Value |
+|---|---|
+| `sglang:token_usage` | 0.56 |
+| `sglang:mamba_usage` | 0.56 |
+| `sglang:full_token_usage` | 0.007 |
+
+To watch KV cache pressure, use `sglang:full_token_usage` and `sglang:window_token_usage` instead of `sglang:token_usage`.
 
 ## Request-level time per output token (TPOT)
 
