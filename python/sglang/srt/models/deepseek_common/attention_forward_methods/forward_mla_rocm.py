@@ -20,11 +20,13 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+    dcp_a2a_lse_reduce_or_fallback_hip,
+)
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
-    dcp_a2a_lse_reduce,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -1271,7 +1273,7 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
-                    attn_bmm_output = dcp_a2a_lse_reduce(
+                    attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
                         self._dcp_project_partials(attn_output),
                         lse.contiguous(),
                         get_parallel().dcp_group,
@@ -1286,7 +1288,7 @@ class DeepseekMLARocmForwardMixin:
                     return output, topk_indices
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A2A exchange of head partials + LSE, then local Triton combine.
-                    attn_output = dcp_a2a_lse_reduce(
+                    attn_output = dcp_a2a_lse_reduce_or_fallback_hip(
                         attn_output.contiguous(),
                         lse.contiguous(),
                         get_parallel().dcp_group,
