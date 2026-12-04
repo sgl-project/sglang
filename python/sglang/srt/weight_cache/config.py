@@ -52,7 +52,8 @@ def _hf_config_hash(hf_config: PretrainedConfig) -> str:
 def path_checkpoint_id() -> str:
     """Encode the requested model path and revision as a JSON pair.
 
-    ModelConfig may swap in a base model (Kev adapters), so read the request.
+    ModelConfig serves a Kev LoRA checkpoint as the base backbone its head.pt
+    pins (load_pointer_adapter), so read the request, not ModelConfig.
     """
     model = get_model()
     path = model.model_path
@@ -63,11 +64,15 @@ def path_checkpoint_id() -> str:
 
 def weight_files_of(path: str, revision, load_format: str) -> str:
     """A digest of the weight files ``load_format`` reads from the local
-    checkpoint directory ``path`` (names, sizes, modification times), as the
-    loader's own selection picks them; empty for a path that is not a local
-    directory. A format that selects no checkpoint file (a store such as
-    presharded or sharded_state, a remote source, dummy) gives the digest of
-    its name alone: two such loads match when their formats do."""
+    checkpoint directory ``path`` (their names and sizes), as the loader's own
+    selection picks them; empty for a path that is not a local directory.
+
+    It records which files a load reads, not what they hold: checkpoint_id
+    identifies the checkpoint, so a re-downloaded or rsynced copy matches. A
+    format that selects no checkpoint file (a store such as presharded or
+    sharded_state, a remote source, dummy) gives the digest of its name alone:
+    two such loads match when their formats do. A format that finds none of
+    its files here raises the loader's error, as the load would."""
     if not os.path.isdir(path):
         return ""
 
@@ -81,14 +86,12 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
             _, files, _ = DefaultModelLoader(load_config)._prepare_weights(
                 path, revision, fall_back_to_pt=True
             )
-    except RuntimeError:  # no weight file of this format here: the load fails
-        files = []
     except ValueError:  # this format does not read the checkpoint's files
         files = []
     digest = hashlib.sha256(load_format.encode())
     for name in sorted(os.path.relpath(f, path) for f in files):
-        stat = os.stat(os.path.join(path, name))
-        digest.update(f"\n{name}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+        size = os.stat(os.path.join(path, name)).st_size
+        digest.update(f"\n{name}:{size}".encode())
     return digest.hexdigest()
 
 

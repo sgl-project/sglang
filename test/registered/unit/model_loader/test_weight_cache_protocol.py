@@ -244,6 +244,7 @@ class TestLoadSpec(CustomTestCase):
         self.addCleanup(checkpoint.cleanup)
         with open(os.path.join(checkpoint.name, "hf_quant_config.json"), "w") as f:
             f.write("{}")
+        Path(checkpoint.name, "model.safetensors").touch()
         other = _make_load_spec(
             _model_config(
                 model_path=checkpoint.name,
@@ -281,6 +282,7 @@ class TestLoadSpec(CustomTestCase):
     def test_quantization_config_files_of_a_local_checkpoint_are_hashed(self):
         def spec(recipe, name="hf_quant_config.json", quantization="modelopt_fp8"):
             with tempfile.TemporaryDirectory() as checkpoint:
+                Path(checkpoint, "model.safetensors").touch()
                 if recipe is not None:
                     with open(os.path.join(checkpoint, name), "w") as f:
                         f.write(recipe)
@@ -324,9 +326,16 @@ class TestLoadSpec(CustomTestCase):
                         with open(os.path.join(checkpoint, name), "w") as f:
                             f.write(content)
                 method = SimpleNamespace(get_config_filenames=lambda: method_files)
-                with mock.patch(
-                    "sglang.srt.weight_cache.config.get_quantization_config",
-                    return_value=method,
+                with (
+                    mock.patch(
+                        "sglang.srt.weight_cache.config.get_quantization_config",
+                        return_value=method,
+                    ),
+                    # only the quantization files count here (the loader cannot
+                    # glob a directory named like "ckpt[1]")
+                    mock.patch(
+                        "sglang.srt.weight_cache.config._weight_files", return_value=""
+                    ),
                 ):
                     return _make_load_spec(
                         _model_config(model_path=checkpoint, quantization="fp8")
@@ -1067,19 +1076,21 @@ class TestLoadSpecRecordsTheExpertPlacement(CustomTestCase):
 
 
 class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
-    def test_the_files_a_load_format_reads(self):
-        """A daemon reading the .bin files of a directory and an engine that
-        would read its .safetensors files load other weights."""
-        from sglang.srt.runtime_context import get_context
-        from sglang.srt.weight_cache.config import weight_files_of
-
+    def setUp(self):
+        super().setUp()
         published = get_context().override_server_args(model_path="dummy")
         published.install()
         self.addCleanup(published.restore)
+
+    def test_the_files_a_load_format_reads(self):
+        """A daemon reading the .pt files of a directory and an engine that
+        would read its .safetensors files load other weights."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
         with tempfile.TemporaryDirectory() as folder:
             for name, data in (
                 ("model.safetensors", b"s" * 8),
-                ("pytorch_model.bin", b"b" * 8),
+                ("model.pt", b"p" * 8),
             ):
                 with open(os.path.join(folder, name), "wb") as f:
                     f.write(data)
@@ -1091,6 +1102,35 @@ class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
                 f.write(b"more")
             self.assertNotEqual(auto, weight_files_of(folder, None, "auto"))
         self.assertEqual(weight_files_of("org/model", None, "auto"), "")
+
+    def test_a_copy_of_the_same_files_matches(self):
+        """A re-downloaded or rsynced checkpoint keeps the names and sizes of
+        its files, not their modification times."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as copy,
+        ):
+            for folder, mtime in ((first, 1_000_000_000), (copy, 2_000_000_000)):
+                path = Path(folder, "model.safetensors")
+                path.write_bytes(b"s" * 8)
+                os.utime(path, ns=(mtime, mtime))
+            self.assertEqual(
+                weight_files_of(first, None, "auto"),
+                weight_files_of(copy, None, "auto"),
+            )
+
+    def test_a_format_that_finds_none_of_its_files_fails_as_the_load_would(self):
+        """Unlike a format that reads no checkpoint file, which has the
+        fingerprint of its name alone."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "model.safetensors").write_bytes(b"s" * 8)
+            with self.assertRaisesRegex(RuntimeError, "Cannot find any model weights"):
+                weight_files_of(folder, None, "pt")
+            self.assertTrue(weight_files_of(folder, None, "dummy"))
 
 
 class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
