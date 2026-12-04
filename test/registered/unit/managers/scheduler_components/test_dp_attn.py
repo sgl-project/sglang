@@ -506,7 +506,6 @@ class TestDPStepCounter(CustomTestCase):
             tree_cache=None,
             offload_tags=set(),
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
         )
