@@ -8,6 +8,8 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import is_gfx95_supported
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -541,6 +543,220 @@ def _resolve_prefill_slots(
     tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
 
 
+# The warm-up passes max_q=1; not specializing on it compiles the served variant.
+@triton.jit(do_not_specialize=["max_q"])
+def _sparse_gqa_paged_prefill_fp8q(
+    q,
+    k,
+    v,
+    out,
+    slots,
+    cu_q,
+    kv_lens,
+    scale,
+    topk,
+    max_q,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sk_d: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    sv_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    ss_m: tl.constexpr,
+    ss_n: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PV_FP8: tl.constexpr,
+):
+    # Q is rounded to e4m3 per (row, head), scale amax/448; K/V are the pool's raw,
+    # unscaled e4m3 values (caller checks e4m3fn). Slots load two tiles ahead, K/V one.
+    pid = tl.program_id(0)
+    query_relative = (pid % max_q).to(tl.int64)
+    batch_group = pid // max_q
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_n = tl.arange(0, BLOCK_N)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    slot_row = slots + query * ss_m
+    # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
+    slot0 = tl.load(slot_row + offs_n * ss_n, mask=offs_n < row_limit, other=-1).to(
+        tl.int64
+    )
+    slot1 = tl.load(
+        slot_row + (BLOCK_N + offs_n) * ss_n,
+        mask=BLOCK_N + offs_n < row_limit,
+        other=-1,
+    ).to(tl.int64)
+    valid = slot0 >= 0
+    keys = tl.load(
+        k_base + slot0[None, :] * sk_n + offs_d[:, None] * sk_d,
+        mask=valid[None, :],
+        other=0.0,
+    )
+    values = tl.load(
+        v_base + slot0[:, None] * sv_n + offs_d[None, :] * sv_d,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    q_values = tl.load(
+        q
+        + query * sq_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+        + offs_d[None, :] * sq_d,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    q_amax = tl.maximum(tl.max(tl.abs(q_values), 1), 1e-12)
+    q_values = (q_values * (448.0 / q_amax)[:, None]).to(k.dtype.element_ty)
+    row_scale = q_amax * (scale * 1.4426950408 / 448.0)
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    for start in range(0, row_limit, BLOCK_N):
+        cur_keys = keys
+        cur_values = values
+        cur_valid = valid
+        nxt = start + 2 * BLOCK_N + offs_n
+        slot2 = tl.load(slot_row + nxt * ss_n, mask=nxt < row_limit, other=-1).to(
+            tl.int64
+        )
+        valid = slot1 >= 0
+        keys = tl.load(
+            k_base + slot1[None, :] * sk_n + offs_d[:, None] * sk_d,
+            mask=valid[None, :],
+            other=0.0,
+        )
+        values = tl.load(
+            v_base + slot1[:, None] * sv_n + offs_d[None, :] * sv_d,
+            mask=valid[:, None],
+            other=0.0,
+        )
+        slot1 = slot2
+        scores = tl.dot(q_values, cur_keys) * row_scale[:, None]
+        scores = tl.where(cur_valid[None, :], scores, -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        if PV_FP8:
+            accumulator = tl.dot(
+                (probabilities * 448.0).to(cur_values.dtype),
+                cur_values,
+                accumulator * alpha[:, None],
+            )
+        else:
+            accumulator = tl.dot(
+                probabilities.to(tl.bfloat16),
+                cur_values.to(tl.bfloat16),
+                accumulator * alpha[:, None],
+            )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    if PV_FP8:
+        normalizer = normalizer * 448.0
+    output = accumulator / normalizer[:, None]
+    tl.store(
+        out
+        + query * so_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        output,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+    )
+
+
+def _fp8_query_mode() -> int:
+    mode = envs.SGLANG_OPTIN_QSA_PREFILL_FP8_QUERY.get()
+    if mode not in (0, 1, 2):
+        raise ValueError(
+            "SGLANG_OPTIN_QSA_PREFILL_FP8_QUERY must be 0 (off), 1 (QK^T and PV on "
+            f"FP8) or 2 (QK^T on FP8); got {mode}"
+        )
+    return mode
+
+
+# Modes in environ.py (SGLANG_OPTIN_QSA_PREFILL_FP8_QUERY), read once at import.
+# Mode -> (BLOCK_N, warps), tuned on MI355X on served prefill chunks of more than
+# _FP8Q_MIN_ROWS query rows (summed over the call's requests), the only regime taken.
+_FP8Q_MODE = _fp8_query_mode()
+_FP8Q_TILE = {1: (32, 2), 2: (16, 1)}
+_FP8Q_MIN_ROWS = 512
+
+
+def _fp8q_takes(q, k_cache, v_cache) -> bool:
+    return (
+        _FP8Q_MODE != 0
+        and is_gfx95_supported()
+        and not is_batch_invariant_mode_enabled()
+        and q.shape[0] > _FP8Q_MIN_ROWS
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.float8_e4m3fn
+        and v_cache.dtype == torch.float8_e4m3fn
+    )
+
+
+def _launch_fp8q(q, k_cache, v_cache, out, slots, cu_q, kv_lens, scale, max_q):
+    num_q_heads, head_dim = q.shape[1], q.shape[2]
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    block_n, warps = _FP8Q_TILE[_FP8Q_MODE]
+    _sparse_gqa_paged_prefill_fp8q[(max_q * (cu_q.shape[0] - 1) * num_kv_heads,)](
+        q,
+        k_cache,
+        v_cache,
+        out,
+        slots,
+        cu_q,
+        kv_lens,
+        scale,
+        slots.shape[-1],
+        max_q,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        slots.stride(0),
+        slots.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=max(16, triton.next_power_of_2(group_size)),
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        PV_FP8=_FP8Q_MODE == 1,
+        num_warps=warps,
+        num_stages=1,
+    )
+    return out
+
+
 def sparse_gqa_paged_prefill_triton(
     q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
 ):
@@ -590,6 +806,18 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    if _fp8q_takes(q, k_cache, v_cache):
+        return _launch_fp8q(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            out=out,
+            slots=slots,
+            cu_q=cu_q,
+            kv_lens=kv_lens,
+            scale=scale,
+            max_q=max_q,
+        )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(
         total_q, is_fp8=k_cache.element_size() == 1
