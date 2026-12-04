@@ -1344,6 +1344,23 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def normalize_skip_weight_names(skip_weight_names: Iterable[str]) -> frozenset[str]:
+    error = "skip_weight_names must be an iterable of strings"
+    if isinstance(skip_weight_names, (str, bytes)):
+        raise TypeError(error)
+    try:
+        names = (
+            skip_weight_names
+            if isinstance(skip_weight_names, frozenset)
+            else tuple(skip_weight_names)
+        )
+    except TypeError as exc:
+        raise TypeError(error) from exc
+    if any(not isinstance(name, str) for name in names):
+        raise TypeError(error)
+    return frozenset(names)
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
@@ -1351,9 +1368,10 @@ def safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     *,
-    skip_weight_names: frozenset[str] = frozenset(),
+    skip_weight_names: Iterable[str] = frozenset(),
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
+    skip_weight_names = normalize_skip_weight_names(skip_weight_names)
     if skip_weight_names and (disable_mmap or prefetch):
         raise ValueError(
             "Externally supplied checkpoint weights require mmap without whole-file prefetch"
@@ -1376,6 +1394,7 @@ def safetensors_weights_iterator(
         bar_format=BAR_FORMAT,
         position=tqdm._get_free_pos(),
     ):
+        loaded_tensor = False
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
@@ -1385,8 +1404,9 @@ def safetensors_weights_iterator(
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
                     if name not in skip_weight_names:
+                        loaded_tensor = True
                         yield name, f.get_tensor(name)
-        if drop_cache_after_load:
+        if drop_cache_after_load and (not skip_weight_names or loaded_tensor):
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
         prefetch_handle.stop()
@@ -1590,7 +1610,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
     *,
-    skip_weight_names: frozenset[str] = frozenset(),
+    skip_weight_names: Iterable[str] = frozenset(),
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1603,6 +1623,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     yielded is not counted, and with ``disable_mmap`` a shard is held as
     bytes and then as tensors (measured 2-3x with ``disable_mmap``).
     """
+    skip_weight_names = normalize_skip_weight_names(skip_weight_names)
     if skip_weight_names and (disable_mmap or prefetch):
         raise ValueError(
             "Externally supplied checkpoint weights require mmap without whole-file prefetch"
@@ -1676,8 +1697,9 @@ def buffered_multi_thread_safetensors_weights_iterator(
 
                 for name in sorted(state_dict.keys()):
                     yield name, state_dict[name]
+                loaded_tensor = bool(state_dict)
                 del state_dict
-                if drop_cache_after_load:
+                if drop_cache_after_load and (not skip_weight_names or loaded_tensor):
                     # DONTNEED reduces page-cache pressure after copying weights,
                     # but later mmap-backed tensor access may fault pages again.
                     _drop_file_cache_after_load(st_file)

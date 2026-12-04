@@ -28,6 +28,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Collection,
     Dict,
     Generator,
     Iterable,
@@ -131,6 +132,7 @@ from sglang.srt.model_loader.weight_utils import (
     instanttensor_weights_iterator,
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
+    normalize_skip_weight_names,
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
@@ -503,11 +505,20 @@ class DefaultModelLoader(BaseModelLoader):
         """The model configuration (for checking architecture, etc)."""
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
-        skip_weight_names: frozenset[str] = frozenset()
+        skip_weight_names: Collection[str] = frozenset()
         """Raw checkpoint keys explicitly supplied by another source for this load."""
 
+        def __post_init__(self) -> None:
+            self.skip_weight_names = normalize_skip_weight_names(self.skip_weight_names)
+
         @classmethod
-        def init_new(cls, model_config: ModelConfig, model):
+        def init_new(
+            cls,
+            model_config: ModelConfig,
+            model,
+            *,
+            skip_weight_names: Collection[str] = frozenset(),
+        ):
             return cls(
                 model_config.model_path,
                 model_config.revision,
@@ -520,6 +531,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                skip_weight_names=skip_weight_names,
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -701,6 +713,15 @@ class DefaultModelLoader(BaseModelLoader):
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
 
+        if source.skip_weight_names and self.load_config.load_format not in (
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+            LoadFormat.MISTRAL,
+        ):
+            raise ValueError(
+                "Externally supplied checkpoint weights require the mmap safetensors loader"
+            )
+
         if resolved_source is None:
             hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
                 source.model_or_path,
@@ -720,23 +741,10 @@ class DefaultModelLoader(BaseModelLoader):
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
-        if source.skip_weight_names and (
-            not use_safetensors
-            or self.load_config.load_format
-            in (
-                LoadFormat.NPCACHE,
-                LoadFormat.INSTANTTENSOR,
-                LoadFormat.FASTSAFETENSORS,
-            )
-        ):
+        if source.skip_weight_names and not use_safetensors:
             raise ValueError(
                 "Externally supplied checkpoint weights require the mmap safetensors loader"
             )
-
-        _checkpoint_files[(source.model_or_path, source.revision)] = (
-            hf_folder,
-            tuple(hf_weights_files),
-        )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -754,17 +762,27 @@ class DefaultModelLoader(BaseModelLoader):
                 load_group=self.load_config.load_group,
             )
         elif use_safetensors:
-            weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
-            configured_prefetch = get_model().weight_loader_prefetch_checkpoints
+            model_runtime = get_model()
+            weight_loader_disable_mmap = model_runtime.weight_loader_disable_mmap
+            configured_prefetch = model_runtime.weight_loader_prefetch_checkpoints
+            if source.skip_weight_names and (
+                weight_loader_disable_mmap
+                or configured_prefetch
+                or startup_prefetch_started
+                or startup_prefetch_active
+            ):
+                raise ValueError(
+                    "Externally supplied checkpoint weights require mmap without whole-file prefetch"
+                )
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
             concurrent_prefetch_active = (
                 startup_prefetch_active or start_iterator_prefetch
             )
-            prefetch_num_threads = get_model().weight_loader_prefetch_num_threads
+            prefetch_num_threads = model_runtime.weight_loader_prefetch_num_threads
             weight_loader_drop_cache_after_load = (
-                get_model().weight_loader_drop_cache_after_load
+                model_runtime.weight_loader_drop_cache_after_load
             )
 
             # Prefetch and multi-threaded loading both read the same shards,
@@ -846,6 +864,11 @@ class DefaultModelLoader(BaseModelLoader):
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)
 
+        _checkpoint_files[(source.model_or_path, source.revision)] = (
+            hf_folder,
+            tuple(hf_weights_files),
+        )
+
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(
                 weights_iterator, source.prefix, self.load_config.draft_model_idx
@@ -902,6 +925,10 @@ class DefaultModelLoader(BaseModelLoader):
                 getattr(model, "secondary_weights", ()),
             )
         )
+        if any(source.skip_weight_names for source in sources):
+            raise ValueError(
+                "Externally supplied checkpoint weights cannot use whole-file prefetch"
+            )
 
         resolved_sources = []
         for source in sources:
