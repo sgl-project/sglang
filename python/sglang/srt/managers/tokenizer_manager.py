@@ -1830,6 +1830,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
             if (
                 obj.return_sampling_mask
+                and get_parallel().enable_token_parallel_sampling
+            ):
+                raise ValueError(
+                    "return_sampling_mask is not supported with "
+                    "--enable-token-parallel-sampling."
+                )
+            if (
+                obj.return_sampling_mask
                 and obj.custom_logit_processor
                 and not supports_sampling_mask(obj.custom_logit_processor)
             ):

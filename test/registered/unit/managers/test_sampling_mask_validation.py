@@ -243,6 +243,18 @@ class TestSamplingMaskValidation(CustomTestCase):
                 None, return_sampling_mask=False, return_flat_raw_sampling_mask=True
             )
 
+    def test_rejects_sampling_mask_with_token_parallel_sampling(self):
+        with get_context().override_server_args(
+            tp_size=2, enable_token_parallel_sampling=True
+        ):
+            self._validate(None, return_sampling_mask=False)
+            with self.assertRaisesRegex(
+                ValueError,
+                "return_sampling_mask is not supported with "
+                "--enable-token-parallel-sampling",
+            ):
+                self._validate(None, return_sampling_mask=True)
+
 
 if __name__ == "__main__":
     unittest.main()
