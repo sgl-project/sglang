@@ -337,7 +337,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       }
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+        if (i != r) has_zero |= Lamport::has_pos_zero(vec[i].data());
       }
       if (!has_zero) break;
     } while (true);
@@ -671,13 +671,12 @@ struct AllReduceKernel {
       };
 #ifndef USE_ROCM
       const bool has_mc = params.ws.mc_workspace != nullptr;
-      // Multicast broadcast on the push plane wins for large world sizes (W >= 8);
-      // at smaller W (e.g. W = 4) unicast is faster.
+      // Push-plane multicast wins at W >= 8 on MNNVL (GB300 W=8, next-gen W=8/16);
+      // unicast stays faster at W <= 4.
       const bool mc_bcast = (kWorldSize >= 8) && has_mc;
-      // Split 2-shot push (scatter + owner-first 128-thread finish with PDL overlap)
-      // beats monolithic 2-shot push up to 16 MiB at W >= 8 and up to 4 MiB at W < 8.
-      // Requires PDL for scatter/finish overlap and >1 block (keeps max_push_blocks=1
-      // on the single-block monolithic kernel).
+      // Split 2-shot push (scatter + 128-thread finish with PDL overlap): tuned on
+      // MNNVL (W=4 up to 4 MiB, W=8/16 up to 16 MiB). Requires PDL and >1 block
+      // (keeps max_push_blocks=1 on the single-block monolithic kernel).
       if constexpr (kUsePDL) {
         if (two_shot && push.default_blocks > 1 && nbytes <= 16 * 1024 * 1024 &&
             (kWorldSize >= 8 || nbytes <= 4 * 1024 * 1024)) {
@@ -693,7 +692,7 @@ struct AllReduceKernel {
           return out;
         }
       }
-      const bool one_shot_mc = !two_shot && mc_bcast && nbytes <= 2 * 1024 * 1024;
+      const bool one_shot_mc = !two_shot && mc_bcast && nbytes <= 1024 * 1024;
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
                                    : (one_shot_mc ? all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, true>
                                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, false>);
