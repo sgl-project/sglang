@@ -1492,6 +1492,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         PP or DSA cache layer split over a plain MLA pool uses its layer span.
         All other layouts use explicit layer IDs, or positional pairing for non-PP.
         """
+        if getattr(self.kv_args, "vpp_layers", None) is not None:
+            _, indices, _ = self.get_mla_kv_ptrs_with_pp(
+                list(range(n_src)), list(range(n_dst))
+            )
+            src_lens = self.kv_args.kv_item_lens
+            dst_lens = [peer_info.dst_kv_item_lens[j] for j in indices]
+            if list(src_lens) != dst_lens:
+                raise RuntimeError(
+                    "VPP PD decode KV cell geometry differs from prefill"
+                )
+            return indices
         use_mla_offsets = (
             n_src != n_dst
             and not self.kv_args.kv_layer_ids

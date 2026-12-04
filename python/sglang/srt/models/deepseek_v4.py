@@ -53,6 +53,7 @@ from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.distributed.vpp_layout import VPPStage
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -130,7 +131,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.layer_list import make_pp_layers
+from sglang.srt.layers.utils.layer_list import make_pp_layers, make_vpp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -148,6 +149,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
+    get_req_to_token_pool,
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -764,6 +766,7 @@ if TYPE_CHECKING:
         Fp8GridActivation,
         Mxfp8Activation,
     )
+    from sglang.srt.distributed.vpp_layout import VPPLayout
     from sglang.srt.layers.attention.deepseek_v4_backend import (
         DeepseekV4AttnBackend,
         LateLayerTail,
@@ -3918,17 +3921,29 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level default for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    vpp_layout: Optional[VPPLayout] = None
 
     def __init__(
         self,
         config: DeepSeekV4Config,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        *,
+        vpp_layout: Optional[VPPLayout] = None,
     ) -> None:
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
-        self.pp_group = get_parallel().pp_group
+        parallel = get_parallel()
+        self.pp_group = parallel.pp_group
+        self.vpp_layout = vpp_layout
+        self.vpp_stages = ()
+        if vpp_layout is not None:
+            if vpp_layout.num_hidden_layers != config.num_hidden_layers:
+                raise ValueError("VPP layout layer count must match the model")
+            if vpp_layout.physical_size != parallel.pp_size:
+                raise ValueError("VPP layout physical size must match the PP group")
+            self.vpp_stages = vpp_layout.stages_for_rank(parallel.pp_rank)
         self.hidden_size = config.hidden_size
         if self.pp_group.is_first_rank:
             embedding_quant_config = (
@@ -3984,9 +3999,9 @@ class DeepseekV4Model(nn.Module):
             else None
         )
         self.engram_layout = EngramLayout.from_config(config)
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: DeepseekV4DecoderLayer(
+
+        def layer_fn(idx, prefix):
+            return DeepseekV4DecoderLayer(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
@@ -3995,13 +4010,28 @@ class DeepseekV4Model(nn.Module):
                 engram_layout=self.engram_layout,
                 hc_stats_stream=self.hc_stats_stream,
                 moe_routed_quant_stream=self.moe_routed_quant_stream,
-            ),
+            )
+
+        layer_options = dict(
             prefix=add_prefix("layers", prefix),
             final_read=hc_boundary.FinalRead() if _is_cuda else None,
             stage_facts=functools.partial(hc_boundary.stages, config)
             if _is_cuda
             else None,
         )
+        if vpp_layout is None:
+            self.layers, self.start_layer, self.end_layer = make_pp_layers(
+                config.num_hidden_layers, layer_fn, **layer_options
+            )
+            self.layer_ids = tuple(range(self.start_layer, self.end_layer))
+        else:
+            self.layers = make_vpp_layers(
+                vpp_layout, parallel.pp_rank, layer_fn, **layer_options
+            )
+            self.layer_ids = vpp_layout.layer_ids_for_rank(parallel.pp_rank)
+            # Compatibility envelope only; VPP execution must use vpp_stages.
+            self.start_layer = self.vpp_stages[0].start_layer
+            self.end_layer = self.vpp_stages[-1].end_layer
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -4049,10 +4079,11 @@ class DeepseekV4Model(nn.Module):
             self.late_layer_start = (
                 last_source if self.tail_writes_source_kv else last_source + 1
             )
-            if self.tail_writes_source_kv:
+            if self.tail_writes_source_kv and last_source in self.layer_ids:
                 assert self.layers[last_source].engram is None, (
                     "the last kv_source layer must not carry an Engram"
                 )
+            if self.tail_writes_source_kv:
                 # The tail layers read the top-k and candidates the source layer
                 # publishes inside the tail; no earlier layer carries them over.
                 assert (
@@ -4077,7 +4108,9 @@ class DeepseekV4Model(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
         )
-        self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        self.decoder_replay_tail = (
+            DecoderReplayTail.maybe_create(self) if self.vpp_layout is None else None
+        )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4153,8 +4186,8 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        prev_pre: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
@@ -4229,7 +4262,7 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        state = mhc.HcState(hidden_states)
+        state = mhc.HcState(hidden_states, prev_pre)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -4573,6 +4606,415 @@ class DeepseekV4Model(nn.Module):
                 for child in forward_batch.tbo_children:
                     residual_batch.clear(child)
 
+    def _pp_source_page_ids(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        req_to_token = get_req_to_token_pool().req_to_token
+        page_size = get_token_to_kv_pool().page_size
+        pages = [
+            req_to_token[
+                forward_batch.req_pool_indices[index],
+                torch.arange(
+                    int(prefix) // page_size * page_size,
+                    int(length),
+                    page_size,
+                    device=req_to_token.device,
+                ),
+            ]
+            // page_size
+            for index, (prefix, length) in enumerate(
+                zip(forward_batch.extend_prefix_lens_cpu, forward_batch.seq_lens_cpu)
+            )
+            if int(length) > int(prefix)
+        ]
+        return (
+            torch.cat(pages).to(torch.int64)
+            if pages
+            else torch.empty(0, dtype=torch.int64, device=req_to_token.device)
+        )
+
+    def _export_pp_state(self, tensors: dict, forward_batch: ForwardBatch) -> None:
+        next_layer = self.end_layer
+        ratio = self.config.compress_ratios[next_layer]
+        if ratio not in (1, 2):
+            return
+        pool = get_token_to_kv_pool()
+        source = max(
+            layer
+            for layer in self.config.kv_source_layer_ids
+            if layer <= next_layer and self.config.compress_ratios[layer] == ratio
+        )
+        if source < next_layer:
+            tensors["pp_source_layer"] = source
+            tensors.update(
+                {
+                    f"pp_source_{name}": value
+                    for name, value in pool.export_source_pages(
+                        source, self._pp_source_page_ids(forward_batch)
+                    ).items()
+                }
+            )
+        metadata = get_attn_backend().forward_metadata
+        if next_layer not in self.config.index_source_layer_ids:
+            raw = metadata.core_metadata.sparse_raw_indices(ratio)
+            if raw is not None:
+                tensors[f"pp_raw_indices_{ratio}"] = raw
+        candidate = metadata.candidate_metadata
+        if candidate is not None:
+            tensors["pp_candidate_blocks"] = candidate.blocks
+            from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+                _SparsePrefillTable,
+            )
+
+            if isinstance(candidate, _SparsePrefillTable):
+                tensors["pp_candidate_dtype"] = candidate.q_dtype
+                for name in ("compress_lens", "request_ids", "valid_lens"):
+                    tensors[f"pp_candidate_{name}"] = getattr(candidate, name)
+
+    def _install_pp_state(
+        self, proxy: PPProxyTensors, forward_batch: ForwardBatch
+    ) -> None:
+        tensors = proxy.tensors
+        pool = get_token_to_kv_pool()
+        if "pp_source_layer" in tensors:
+            pool.install_source_pages(
+                tensors["pp_source_layer"],
+                self._pp_source_page_ids(forward_batch),
+                {
+                    name.removeprefix("pp_source_"): value
+                    for name, value in tensors.items()
+                    if name.startswith("pp_source_") and name != "pp_source_layer"
+                },
+            )
+        metadata = get_attn_backend().forward_metadata
+        core = metadata.core_metadata
+        for ratio in (1, 2):
+            raw = tensors.get(f"pp_raw_indices_{ratio}")
+            if raw is None:
+                continue
+            core.sparse_raw_indices(ratio).copy_(raw)
+            slots_per_page = pool.page_size // ratio
+            logical = raw.clamp_min(0).to(torch.int64)
+            pages = core.page_table.gather(1, logical // slots_per_page)
+            physical = pages * slots_per_page + logical % slots_per_page
+            core.sparse_page_indices(ratio).copy_(physical.masked_fill(raw < 0, -1))
+        blocks = tensors.get("pp_candidate_blocks")
+        if blocks is None:
+            return
+        rows_per_request = list(forward_batch.extend_seq_lens_cpu)
+        if "pp_candidate_dtype" in tensors:
+            from sglang.srt.layers.attention.dsv4.metadata import (
+                expand_index_page_table,
+            )
+            from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+                _build_prefill_table,
+            )
+
+            index_page_size = pool.index_pools[1].page_size
+            metadata.candidate_metadata = _build_prefill_table(
+                blocks=blocks,
+                compress_lens=tensors["pp_candidate_compress_lens"],
+                page_table=expand_index_page_table(
+                    core.page_table,
+                    full_page_size=pool.page_size,
+                    compress_ratio=1,
+                    index_page_size=index_page_size,
+                ),
+                page_size=index_page_size,
+                request_ids=tensors["pp_candidate_request_ids"],
+                rows_per_request=rows_per_request,
+                q_dtype=tensors["pp_candidate_dtype"],
+                valid_lens=tensors["pp_candidate_valid_lens"],
+            )
+        else:
+            from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+                BlockIds,
+            )
+
+            metadata.candidate_metadata = BlockIds(blocks, rows_per_request)
+
+    @torch.no_grad()
+    def forward_vpp_stage(
+        self,
+        stage_id: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
+        """Run one local logical stage; the caller owns ordering and transport."""
+        if self.vpp_layout is None:
+            raise ValueError("forward_vpp_stage requires a VPP layout")
+        stage = self.vpp_layout.stage(stage_id)
+        if stage not in self.vpp_stages:
+            raise ValueError(f"VPP stage {stage_id} is not owned by this rank")
+        return self._forward_pipeline_stage(
+            stage, input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+        )
+
+    def _forward_pipeline_stage(
+        self,
+        stage: VPPStage,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
+        """Execute a validated VPP stage with eager state handoff."""
+        parallel = get_parallel()
+        if not _is_cuda:
+            raise NotImplementedError("DSV4 VPP stage forward requires CUDA")
+        if parallel.attn_dp_size != 1 or parallel.attn_cp_size != 1:
+            raise NotImplementedError(
+                "DSV4 VPP stage forward requires attention DP1/CP1"
+            )
+        if get_forward().sp_active or get_attn_tp_context().input_scattered:
+            raise NotImplementedError("DSV4 VPP stage forward requires full token rows")
+        if self.dspark_layers_to_capture is not None:
+            raise NotImplementedError(
+                "DSV4 VPP auxiliary hidden-state capture is not wired"
+            )
+        if self.decoder_replay_tail is not None:
+            raise NotImplementedError("DSV4 VPP decoder replay graphs are not wired")
+        if self._can_run_tbo(forward_batch):
+            raise NotImplementedError("DSV4 VPP two-batch overlap is not wired")
+        if stage.stage_id == 0:
+            if pp_proxy_tensors is not None:
+                raise ValueError(
+                    "The first VPP stage does not accept a pipeline handoff"
+                )
+        elif pp_proxy_tensors is None or input_embeds is not None:
+            raise ValueError("A non-first VPP stage requires a pipeline handoff")
+
+        from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
+
+        tail = None
+        if (
+            self.late_layer_start is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            tail = get_attn_backend().tail_forward_metadata.late_layer_tail
+            self._check_late_layer_tail_readers(forward_batch, tail)
+        try:
+            with (
+                self._vpp_late_layer_tail_scope(forward_batch) as activate_tail,
+                mega_gate_forward_scope(forward_batch),
+            ):
+                return self._forward_vpp_stage_impl(
+                    stage,
+                    input_ids,
+                    positions,
+                    forward_batch,
+                    input_embeds,
+                    pp_proxy_tensors,
+                    tail,
+                    activate_tail,
+                )
+        finally:
+            residual_batch.clear(forward_batch)
+
+    @contextmanager
+    def _vpp_late_layer_tail_scope(self, forward_batch):
+        backend = get_attn_backend()
+        saved = None
+
+        def activate():
+            nonlocal saved
+            if saved is not None:
+                raise RuntimeError("VPP tail activated twice in one stage")
+            saved = backend.enter_late_layer_tail(forward_batch)
+
+        try:
+            yield activate
+        finally:
+            if saved is not None:
+                backend.exit_late_layer_tail(saved, forward_batch)
+
+    def _forward_vpp_stage_impl(
+        self,
+        stage: VPPStage,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+        pp_proxy_tensors: Optional[PPProxyTensors],
+        tail=None,
+        activate_tail=None,
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
+        in_tail = bool(
+            pp_proxy_tensors is not None
+            and pp_proxy_tensors.tensors.get("vpp_late_layer_tail", False)
+        )
+        if in_tail:
+            if tail is None or stage.start_layer <= self.late_layer_start:
+                raise ValueError("Unexpected compact VPP tail handoff")
+            activate_tail()
+            input_ids = tail.rows(input_ids)
+            positions = tail.positions
+        elif tail is not None and stage.start_layer > self.late_layer_start:
+            raise ValueError("A late VPP stage requires a compact tail handoff")
+        if stage.stage_id == 0:
+            from sglang.kernels.ops.layernorm.mhc import hc_broadcast
+
+            hidden_states = (
+                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            )
+            hidden_states = hc_broadcast(hidden_states, self.hc_mult)
+            state = (
+                mhc.HcState(hidden_states)
+                if self.hc_pre_from_prev_sublayer
+                else hidden_states
+            )
+        else:
+            if self.config.model_type == "deepseek_v41":
+                from sglang.srt.models.deepseek_v4_vpp_state import install_state
+
+                install_state(
+                    pp_proxy_tensors.tensors,
+                    batch=forward_batch,
+                    pool=get_token_to_kv_pool(),
+                    req_to_token=get_req_to_token_pool().req_to_token,
+                    metadata=get_attn_backend().forward_metadata,
+                )
+            hidden_states = pp_proxy_tensors["hidden_states"]
+            if hidden_states.ndim != 2 or hidden_states.shape[1] != (
+                self.hc_mult * self.hidden_size
+            ):
+                raise ValueError(
+                    "VPP hidden_states must have shape [tokens, hc * hidden]"
+                )
+            hidden_states = hidden_states.view(
+                hidden_states.shape[0], self.hc_mult, self.hidden_size
+            )
+            if self.hc_pre_from_prev_sublayer:
+                pre = pp_proxy_tensors.tensors.get("hc_pre")
+                if pre is None or pre.shape != hidden_states.shape[:2]:
+                    raise ValueError(
+                        "A lagged mHC VPP handoff requires hc_pre [tokens, hc]"
+                    )
+                state = mhc.HcState(hidden_states, pre)
+            else:
+                state = hidden_states
+        hidden_states = residual_batch.set_written(state, forward_batch)
+        input_ids_global = getattr(forward_batch, "input_ids_global", None)
+        if input_ids_global is None:
+            input_ids_global = input_ids
+        elif in_tail:
+            input_ids_global = tail.rows(input_ids_global)
+        for attr in ("freqs_cis_c4", "freqs_cis_c128"):
+            if hasattr(forward_batch, attr):
+                delattr(forward_batch, attr)
+        from sglang.srt.models.deepseek_v4_vpp_state import stage_hash_ids
+
+        hash_ids = stage_hash_ids(
+            stage.stage_id,
+            self.engram_hasher if self.hc_pre_from_prev_sublayer else None,
+            input_ids,
+            forward_batch,
+            {} if pp_proxy_tensors is None else pp_proxy_tensors.tensors,
+        )
+        for i in range(stage.start_layer, stage.end_layer):
+            layer = self.layers[i]
+            if tail is not None and i == self.late_layer_start:
+                call = hc_boundary.LayerCall(input_ids, input_ids_global)
+                next_boundary = (
+                    hc_boundary.HcRead(layer, True)
+                    .bind(forward_batch, call)
+                    .next_boundary
+                )
+                state = hc_boundary.materialize(
+                    hidden_states, forward_batch, next=next_boundary
+                )
+                if self.tail_writes_source_kv:
+                    source_x = mhc.combine(layer.attn_hc, state)
+                    get_attn_backend().write_tail_source_kv(
+                        layer=layer.self_attn,
+                        x=source_x,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                    )
+                    del source_x
+                activate_tail()
+                state = state.take_rows(tail.rows)
+                hidden_states = residual_batch.set_written(state, forward_batch)
+                input_ids = tail.rows(input_ids)
+                input_ids_global = tail.rows(input_ids_global)
+                positions = tail.positions
+                if hash_ids is not None:
+                    hash_ids = tail.rows(hash_ids)
+                in_tail = True
+            if self.hc_pre_from_prev_sublayer and layer.engram is not None:
+                state = hc_boundary.materialize(hidden_states, forward_batch)
+                streams = layer.engram(
+                    state.residual,
+                    hash_ids[:, layer.engram.layer_hash_index],
+                    forward_batch,
+                    input_ids=input_ids,
+                    cp_all_tokens=False,
+                )
+                hidden_states = residual_batch.set_written(
+                    state.with_residual(streams), forward_batch
+                )
+                del state, streams
+            ctx = (
+                nullcontext()
+                if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                else get_global_expert_distribution_recorder().with_current_layer(i)
+            )
+            with ctx:
+                hidden_states = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    input_ids=input_ids,
+                    input_ids_global=input_ids_global,
+                    allow_cross_layer_fusion=i + 1 < stage.end_layer,
+                )
+        # Complete producer work before publishing tensors. Pending reductions
+        # and Python boundary objects never cross the logical-stage seam.
+        state = residual_batch.read_output(
+            hidden_states, forward_batch, hc_boundary.FinalRead(), None
+        )
+        if self.hc_pre_from_prev_sublayer:
+            state = state.materialized(self.layers[stage.end_layer - 1].hc_cfg)
+            hidden_states, last_pre = state.residual, state.pre
+        else:
+            hidden_states, last_pre = state, None
+        if stage.stage_id != self.vpp_layout.logical_size - 1:
+            tensors = {"hidden_states": hidden_states.flatten(1)}
+            if in_tail:
+                tensors["vpp_late_layer_tail"] = True
+            if self.hc_pre_from_prev_sublayer:
+                tensors["hc_pre"] = last_pre
+            if hash_ids is not None:
+                tensors["vpp_engram_hash_ids"] = hash_ids
+            if self.config.model_type == "deepseek_v41":
+                from sglang.srt.models.deepseek_v4_vpp_state import export_state
+
+                export_state(
+                    tensors,
+                    config=self.config,
+                    next_layer=stage.end_layer,
+                    batch=forward_batch,
+                    pool=get_token_to_kv_pool(),
+                    req_to_token=get_req_to_token_pool().req_to_token,
+                    metadata=get_attn_backend().forward_metadata,
+                )
+            return PPProxyTensors(tensors)
+
+        pre_hc_head = hidden_states.flatten(1)
+        if self.hc_pre_from_prev_sublayer:
+            from sglang.kernels.ops.layernorm.mhc import mhc_combine
+
+            hidden_states = mhc_combine(
+                pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
+            )
+        else:
+            hidden_states = self.hc_head(
+                hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base
+            )
+        return self.norm(hidden_states), pre_hc_head
+
     @torch.no_grad()
     def forward(
         self,
@@ -4605,6 +5047,11 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor],
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        if self.vpp_layout is not None:
+            raise NotImplementedError(
+                "DSV4 VPP requires explicit logical-stage execution through "
+                "forward_vpp_stage"
+            )
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
@@ -4621,6 +5068,8 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = hidden_states.view(
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
+            if self.config.model_type == "deepseek_v41":
+                self._install_pp_state(pp_proxy_tensors, forward_batch)
 
         if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
@@ -4691,6 +5140,11 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                (
+                    pp_proxy_tensors.tensors.get("prev_pre")
+                    if pp_proxy_tensors is not None
+                    else None
+                ),
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4761,7 +5215,12 @@ class DeepseekV4Model(nn.Module):
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.
-            return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
+            tensors = {"hidden_states": hidden_states.flatten(1)}
+            if last_pre is not None:
+                tensors["prev_pre"] = last_pre
+            if self.config.model_type == "deepseek_v41":
+                self._export_pp_state(tensors, forward_batch)
+            return PPProxyTensors(tensors)
 
         pre_hc_head = hidden_states.flatten(1)
 
@@ -4841,6 +5300,8 @@ class DeepseekV4ForCausalLM(
         config: DeepSeekV4Config,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        *,
+        vpp_layout: Optional[VPPLayout] = None,
     ) -> None:
         super().__init__()
         # DeepseekV4 enables, by default, the CK w8a8-block GEMM (MLA proj) and the
@@ -4894,7 +5355,10 @@ class DeepseekV4ForCausalLM(
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
         self.model = DeepseekV4Model(
-            config, quant_config, prefix=add_prefix("model", prefix)
+            config,
+            quant_config,
+            prefix=add_prefix("model", prefix),
+            vpp_layout=vpp_layout,
         )
         self.pp_group = get_parallel().pp_group
         if self.pp_group.is_last_rank:
@@ -4917,14 +5381,17 @@ class DeepseekV4ForCausalLM(
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
                 layer_id: self.model.layers[layer_id].mlp.get_moe_weights()
-                for layer_id in range(self.model.start_layer, self.model.end_layer)
+                for layer_id in self.model.layer_ids
                 if isinstance(
                     self.model.layers[layer_id].mlp, deepseek_v2.DeepseekV2MoE
                 )
             }
         )
 
-        # Expose start_layer/end_layer for model_runner PP support
+        # Expose local ownership; the VPP range is only a compatibility envelope.
+        self.vpp_layout = self.model.vpp_layout
+        self.vpp_stages = self.model.vpp_stages
+        self.layer_ids = self.model.layer_ids
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer
 
@@ -5145,6 +5612,47 @@ class DeepseekV4ForCausalLM(
 
         return input_ids, input_embeds
 
+    def forward_vpp_stage(
+        self,
+        stage_id: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ):
+        """Produce a stage handoff, or logits at the final logical stage."""
+        if getattr(self, "vision", None) is not None:
+            raise NotImplementedError("DSV4 VPP vision input routing is not wired")
+        if self.capture_aux_hidden_states:
+            raise NotImplementedError(
+                "DSV4 VPP auxiliary hidden-state capture is not wired"
+            )
+        if stage_id == 0:
+            input_ids, input_embeds = self.prepare_language_model_inputs(
+                input_ids, forward_batch, input_embeds
+            )
+        with get_attn_tp_context().maybe_input_scattered(forward_batch):
+            hidden_states = self.model.forward_vpp_stage(
+                stage_id,
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds,
+                pp_proxy_tensors,
+            )
+        if stage_id != self.model.vpp_layout.logical_size - 1:
+            return hidden_states
+        tail = (
+            get_attn_backend().tail_forward_metadata.late_layer_tail
+            if self.model.late_layer_start is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            else None
+        )
+        return self._postprocess_output(
+            hidden_states, input_ids, forward_batch, tail=tail
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -5204,14 +5712,17 @@ class DeepseekV4ForCausalLM(
             hidden_states, forward_batch.input_ids, forward_batch
         )
 
-    def _postprocess_output(self, hidden_states, input_ids, forward_batch):
+    def _postprocess_output(
+        self, hidden_states, input_ids, forward_batch, *, tail=None
+    ):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
         hidden_states, pre_hc_head = hidden_states
 
         logits_metadata = forward_batch
-        tail = self._get_dspark_prefill_tail(forward_batch)
+        if tail is None:
+            tail = self._get_dspark_prefill_tail(forward_batch)
         token_indices = None
         if tail is not None:
             # CP output has been gathered into compact global request order.
@@ -5271,10 +5782,7 @@ class DeepseekV4ForCausalLM(
         if is_nextn:
             layers = [self.model.decoder]
         else:
-            layers = [
-                self.model.layers[layer_id]
-                for layer_id in range(self.model.start_layer, self.model.end_layer)
-            ]
+            layers = [self.model.layers[layer_id] for layer_id in self.model.layer_ids]
         for layer in layers:
             attn = layer.self_attn
             G = attn.n_local_groups
@@ -5405,7 +5913,7 @@ class DeepseekV4ForCausalLM(
         if is_nextn:
             return
         self._load_npu_engram_gate_basis()
-        for layer_id in range(self.model.start_layer, self.model.end_layer):
+        for layer_id in self.model.layer_ids:
             layer = self.model.layers[layer_id]
             self_attn = layer.self_attn
             if (
@@ -5706,11 +6214,8 @@ class DeepseekV4ForCausalLM(
                     layer_id = get_layer_id(name)
                     if (
                         layer_id is not None
-                        and hasattr(self.model, "start_layer")
-                        and (
-                            layer_id < self.model.start_layer
-                            or layer_id >= self.model.end_layer
-                        )
+                        and not is_nextn
+                        and layer_id not in self.model.layer_ids
                     ):
                         continue
                     if (
