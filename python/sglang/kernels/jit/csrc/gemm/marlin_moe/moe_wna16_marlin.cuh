@@ -526,6 +526,16 @@ MarlinFuncPtr get_marlin_kernel(
   if (false) {
   }
 
+#ifdef SGL_MARLIN_MOE_FE2M1_ONLY
+  // A module for E2M1 weights only: the same E2M1 cases in the same order, so
+  // it picks the kernel the full module would, at a fraction of the build time.
+  NVFP4_GET_IF(host::kFE2M1f)
+  if (std::is_same<scalar_t, nv_bfloat16>::value) {
+    if (false) {
+    }
+    MXFP4_GET_IF(host::kFE2M1f)
+  }
+#else
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
@@ -543,6 +553,7 @@ MarlinFuncPtr get_marlin_kernel(
     MXFP4_GET_IF(host::kFE2M1f)
     MXFP8_GET_IF(host::kFE4M3fn)
   }
+#endif
 
   return kernel;
 }
