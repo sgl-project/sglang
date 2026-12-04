@@ -103,13 +103,18 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     "--max-running-requests",
     64,
     "--mem-fraction-static",
-    0.82,  # 0.84 leaves <2 GiB free on PP1 and OOMs in the MoE gather
+    # 0.82 collapses the profiled KV pool to ~29k tokens (context 27.6k), so
+    # the 125k-token accuracy requests are rejected; keep the 0.84 pool.
+    0.84,
     "--quantization",
     "modelslim",
     "--max-prefill-tokens",
     70000,
+    # attn-dp divides this by 8 -> 4096 tokens per DP rank. The 8192-token
+    # chunk's MoE fp32 upcast needs ~1.9 GiB and OOMs PP1 (only ~1.7 GiB free
+    # at 0.84); 4096 halves that buffer while keeping the KV pool unchanged.
     "--chunked-prefill-size",
-    65536,
+    32768,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -224,9 +229,9 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
         # resident prefix set is ~16 * 16200 = 259k tokens, which exceeds the
         # ~140k-token prefill L1 KV pool (max_total_num_tokens per rank) and
         # makes LRU evict into L2; the evicted prefixes are read back from host.
-        # Keep input_len at 18k: 21k/24k prompts with --mem-fraction-static
-        # 0.84 OOMed prefill PP1 in the MoE activation, and 3 groups (48.6k
-        # tokens) all stay resident in L1, so the host hit rate stays at 0.
+        # Keep input_len at 18k: 3 groups (48.6k tokens) all stay resident in
+        # L1, so the host hit rate stays at 0; longer prompts only add prefill
+        # pressure (21k/24k previously OOMed prefill PP1).
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
