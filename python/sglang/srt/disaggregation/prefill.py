@@ -239,13 +239,13 @@ class _DeviceRows:
         self.ids = ids
 
 
-def dsa_suffix_pages_payload(
+def _dsa_suffix_pages_payload(
+    *,
     req_to_token: torch.Tensor,
     req_pool_idx: int,
     prefix_len: int,
     seq_len: int,
     page_size: int,
-    *,
     device_rows: bool,
 ):
     """The DSA indexer pages of tokens [prefix_len, seq_len): device rows the send
@@ -2333,19 +2333,17 @@ class SchedulerDisaggregationPrefillMixin:
                 # (decode_prefix_len, page-aligned), and its rows for a prefix
                 # still being restored point at no page yet: send only the
                 # suffix, positionally matching decode's _dsa_pages_payload.
-                return dsa_suffix_pages_payload(
-                    self.req_to_token_pool.req_to_token,
-                    req.kv.req_pool_idx,
-                    req.disagg_decode_prefix_len,
-                    seq_len,
-                    page_size,
-                    # Sharded senders read DSA pages on this thread (metrics) before
-                    # the worker waits on indices_event, and unified memory moves
-                    # rows under a transfer: both keep the host array.
+                return _dsa_suffix_pages_payload(
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    req_pool_idx=req.kv.req_pool_idx,
+                    prefix_len=req.disagg_decode_prefix_len,
+                    seq_len=seq_len,
+                    page_size=page_size,
+                    # PP sends fence the scheduler stream behind the forward just
+                    # launched. The KV-sharded transfer metric reads these pages on
+                    # this thread before a copy lands. Unified memory: untested.
                     device_rows=(
                         host_indices
-                        and envs.SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H.get()
-                        # The PP loop's ordering is the audited scope.
                         and get_parallel().pp_size > 1
                         and not get_parallel().enable_kv_cache_sharding
                         and not get_memory().enable_unified_memory
