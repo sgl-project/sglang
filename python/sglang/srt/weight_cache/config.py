@@ -52,8 +52,8 @@ def _hf_config_hash(hf_config: PretrainedConfig) -> str:
 def path_checkpoint_id() -> str:
     """Encode the requested model path and revision as a JSON pair.
 
-    ModelConfig serves a Kev LoRA checkpoint as the base backbone its head.pt
-    pins (load_pointer_adapter), so read the request, not ModelConfig.
+    ModelConfig can serve a LoRA adapter checkpoint as the base model it pins
+    (POINTER_ADAPTER_BASES), so read the request, not ModelConfig.
     """
     model = get_model()
     path = model.model_path
