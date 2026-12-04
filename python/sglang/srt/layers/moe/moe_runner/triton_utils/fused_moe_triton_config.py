@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -265,6 +266,109 @@ def get_default_config(
     return config
 
 
+# Triton (major, minor) families for which the gfx950 int4 W4A16 defaults below
+# are enabled. This is a family gate, not a list of builds: every 3.9 patch,
+# dev or fork build passes it. The defaults were measured on the ROCm build
+# 3.9.0+git0a6e13e6 only; they are not known to be optimal on other 3.9
+# builds. 3.8 and other families keep get_default_config (ROCM-33951).
+_HIP_INT4_W4A16_TRITON_FAMILIES = ((3, 9),)
+
+# (E, top_k, (w1 N, w1 K), (w2 N, w2 K)), logical K, on which those defaults
+# were measured: Kimi-K2.5 / Kimi-K2.6 routed experts (hidden 7168, moe
+# intermediate 2048, 384 experts, top-8, int4 group 32) at TP4 and TP8.
+_HIP_INT4_W4A16_MEASURED_SHAPES = frozenset(
+    {
+        (384, 8, (1024, 7168), (7168, 512)),  # TP4
+        (384, 8, (512, 7168), (7168, 256)),  # TP8
+    }
+)
+
+
+def _parse_triton_major_minor(version: str) -> Optional[Tuple[int, int]]:
+    m = re.match(r"(\d+)\.(\d+)", version)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+@functools.lru_cache(maxsize=1)
+def _is_gfx950() -> bool:
+    if not _is_hip:
+        return False
+    return torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
+
+
+def _hip_int4_w4a16_defaults_eligible(
+    E: int,
+    top_k: int,
+    w1_nk: Tuple[int, int],
+    w2_nk: Tuple[int, int],
+    dtype: Optional[str],
+    block_shape: Optional[List[int]],
+    has_zp: Optional[bool],
+) -> bool:
+    """Whether _get_hip_int4_w4a16_default_configs applies.
+
+    Only the measured scope: HIP gfx950, a Triton 3.9-family build, grouped
+    int4 W4A16 with group size 32 and no zero points (symmetric, GPTQ-style),
+    one of the measured expert shapes, deterministic inference off. has_zp is
+    None when the caller does not know; that keeps the previous policy.
+    """
+    return (
+        _is_hip
+        and dtype == "int4_w4a16"
+        and block_shape is not None
+        and block_shape[0] == 0
+        and block_shape[1] == 32
+        and has_zp is False
+        and (E, top_k, tuple(w1_nk), tuple(w2_nk)) in _HIP_INT4_W4A16_MEASURED_SHAPES
+        and not get_exec().deterministic.enable_deterministic_inference
+        and _parse_triton_major_minor(triton.__version__)
+        in _HIP_INT4_W4A16_TRITON_FAMILIES
+        and _is_gfx950()
+    )
+
+
+def _get_hip_int4_w4a16_default_configs(
+    M: int, E: int
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Untuned (up, down) configs for int4 W4A16 group-32 MoE on gfx950.
+
+    Only for the scope _hip_int4_w4a16_defaults_eligible accepts, and only
+    when no tuned config file applies. With the packed-once int4 load, one
+    warp (and mostly one stage) beat the generic 4-warp/2-stage default at
+    every measured M. Both configs share BLOCK_SIZE_M, as the two GEMMs share
+    one moe_align_block_size sort. New dicts on every call.
+    """
+    small = {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 1,
+        "num_stages": 1,
+    }
+    if M <= 4:
+        up = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 1,
+            "num_stages": 2,
+        }
+        return up, small
+    if M <= E:
+        return small, dict(small)
+    large = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 1,
+        "num_stages": 1,
+    }
+    return large, dict(large)
+
+
 def try_get_optimal_moe_config(
     w1_shape: Tuple[int, ...],
     w2_shape: Tuple[int, ...],
@@ -275,7 +379,9 @@ def try_get_optimal_moe_config(
     block_shape: Optional[List[int]] = None,
     per_channel_quant: bool = False,
     return_down_config: bool = False,
+    has_zp: Optional[bool] = None,
 ):
+    """has_zp: whether either GEMM's weights have zero points; None if unknown."""
     from sglang.srt.layers.moe.moe_runner.triton_utils import (
         get_config,
         get_config_lookup,
@@ -285,6 +391,7 @@ def try_get_optimal_moe_config(
     if lookup is not None:
         M, top_k = lookup
     down_config = None
+    default_down_config = None
     max_block_m = None
     override_config = get_config()
     if override_config:
@@ -308,6 +415,17 @@ def try_get_optimal_moe_config(
             # If an optimal configuration map has been found, look up the
             # optimal config
             config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
+        elif _hip_int4_w4a16_defaults_eligible(
+            E,
+            top_k,
+            # int4 weights are packed two values per byte along K.
+            (w1_shape[1], 2 * w1_shape[2]),
+            (w2_shape[1], 2 * w2_shape[2]),
+            dtype,
+            block_shape,
+            has_zp,
+        ):
+            config, default_down_config = _get_hip_int4_w4a16_default_configs(M, E)
         else:
             # Else use the default config
             config = get_default_config(
@@ -331,6 +449,8 @@ def try_get_optimal_moe_config(
                 max_block_m = max(
                     [cfg["BLOCK_SIZE_M"] for cfg in down_configs.values()]
                 )
+            elif default_down_config is not None:
+                down_config = default_down_config
     if return_down_config:
         if (
             down_config is not None
