@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import json
 from types import SimpleNamespace
 
 import msgpack
@@ -359,3 +360,54 @@ def test_action_unsupported_output_format_is_a_client_error(action_client):
     reply = action_client.post("/v1/actions/generations", json=payload)
     assert reply.status_code == 400
     assert "output_format" in reply.json()["detail"]
+
+
+_LIBERO_CHECKPOINT_CONFIG = {
+    "chunk_size": 50,
+    "n_action_steps": 10,
+    "max_action_dim": 32,
+    "max_state_dim": 32,
+    "empty_cameras": 1,
+    "image_resolution": [224, 224],
+    "input_features": {
+        "observation.images.image": {"type": "VISUAL", "shape": [3, 256, 256]},
+        "observation.images.image2": {"type": "VISUAL", "shape": [3, 256, 256]},
+        "observation.state": {"type": "STATE", "shape": [8]},
+    },
+    "output_features": {"action": {"type": "ACTION", "shape": [7]}},
+}
+
+
+def test_server_args_validation_adopts_checkpoint_camera_layout(tmp_path):
+    """The HTTP process routes flat OpenPI cameras by the checkpoint's names."""
+    (tmp_path / "config.json").write_text(json.dumps(_LIBERO_CHECKPOINT_CONFIG))
+    config = Pi05PipelineConfig()
+    config.validate_server_args(
+        SimpleNamespace(model_path=str(tmp_path), revision=None)
+    )
+    server_args = _server_args(config)
+
+    metadata = action_metadata(server_args)
+    assert metadata["input"]["image_keys"] == ["image", "image2", "empty_camera_0"]
+    assert metadata["input"]["state_dim"] == 8
+    assert metadata["output"]["action_dim"] == 7
+
+    image = np.zeros((224, 224, 3), dtype=np.uint8)
+    params = build_action_sampling_params(
+        {
+            "prompt": "pick up the bowl",
+            "observation.images.image": image,
+            "observation.images.image2": image,
+            "state": np.zeros(8, dtype=np.float32),
+        },
+        server_args,
+    )
+    assert sorted(params.images) == ["image", "image2"]
+
+
+def test_checkpoint_without_config_keeps_defaults(tmp_path):
+    config = Pi05PipelineConfig()
+    config.validate_server_args(
+        SimpleNamespace(model_path=str(tmp_path), revision=None)
+    )
+    assert config.image_keys == Pi05PipelineConfig().image_keys

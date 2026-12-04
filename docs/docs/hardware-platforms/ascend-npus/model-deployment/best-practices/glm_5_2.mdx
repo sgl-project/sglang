@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for GLM-5.2 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [GLM-5.2 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count for that role (the Cards column sums both roles); with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
 ### High Throughput
@@ -63,6 +63,9 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
+# Optional vendor op packages.
+source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
+source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200
@@ -89,16 +92,11 @@ do
     then
         echo "${P_IP[$i]}"
         export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-        export DEEP_USE_ALLTOALL_MODE=1
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_BUFFSIZE=128
         export HCCL_SOCKET_IFNAME=<network-interface>
-        export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
         export SGLANG_PP_LAYER_PARTITION=18,20,24,16
-        export SGLANG_ZBAL_LOCAL_MEM_SIZE=61184
         export TASK_QUEUE_ENABLE=2
-        export ZBAL_HCCL_OP=send,recv
-        export ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
         python3 -m sglang.launch_server \
         --model-path ${MODEL_PATH} \
@@ -120,14 +118,15 @@ do
         --moe-a2a-backend deepep \
         --deepep-mode normal \
         --disable-shared-experts-fusion \
-        --disable-decode-cuda-graph --disable-prefill-cuda-graph \
+        --disable-decode-cuda-graph \
+        --disable-prefill-cuda-graph \
         --dtype bfloat16 \
         --speculative-draft-model-quantization unquant \
         --enable-prefill-cp \
         --cp-strategy zigzag \
         --attn-cp-size 4 \
         --enable-dp-lm-head \
-        --moe-dense-tp 1 \
+        --moe-dense-tp-size 1 \
         --pp-size 4 \
         --speculative-algorithm NEXTN \
         --speculative-num-steps 1 \
@@ -148,9 +147,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=40
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-        export SGLANG_ENABLE_SPEC_V2=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
-        export SGLANG_SPEC_ENABLE_OVERLAP_REFLOW=1
         export TASK_QUEUE_ENABLE=0
 
         python3 -m sglang.launch_server \
@@ -205,6 +202,8 @@ sgl-router \
         http://<your decode ip>:8001 \
     --host 127.0.0.1 \
     --port 6688 \
+    --request-timeout-secs 1800 \
+    --stale-request-timeout-secs 1800 \
     --policy round_robin
 ```
 
