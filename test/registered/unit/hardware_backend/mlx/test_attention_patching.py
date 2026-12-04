@@ -7,7 +7,7 @@ import unittest
 from collections import deque
 from types import SimpleNamespace
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.test.ci.ci_register import register_mlx_ci
 
@@ -435,11 +435,10 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
         scheduler.req_to_token_pool = ReqToTokenPool(
             size=4,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
         )
-        scheduler.enable_overlap = False
 
         original_use_mlx = scheduler_module.use_mlx
         scheduler_module.use_mlx = lambda: True
@@ -703,7 +702,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         )
         runner._req_to_token_pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -763,7 +762,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         )
         runner._req_to_token_pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=128,
+            row_width=128,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -820,7 +819,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         )
         runner._req_to_token_pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=512,
+            row_width=512,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -916,7 +915,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
     def test_auxiliary_state_req_pool_maps_request_indices(self):
         pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -944,7 +943,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
     def test_auxiliary_state_req_pool_can_keep_tracked_auxiliary_slot(self):
         pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -963,7 +962,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
     def test_auxiliary_state_component_inserts_tracked_slot_and_frees_live_slot(self):
         pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -1005,7 +1004,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
     def test_auxiliary_state_component_unfinished_frees_tracked_source_slot(self):
         pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -1048,7 +1047,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
     ):
         pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -1089,7 +1088,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
     def test_auxiliary_state_component_frees_duplicate_live_slot(self):
         pool = MlxAuxiliaryStateReqToTokenPool(
             size=2,
-            max_context_len=8,
+            row_width=8,
             device="cpu",
             enable_memory_saver=False,
             auxiliary_state_size=4,
@@ -1174,12 +1173,14 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler._on_step_launch = lambda batch: None
+        scheduler._set_sampling_launch_state = lambda batch: None
         scheduler.waiting_queue = []
         scheduler.result_queue = deque()
         scheduler.future_map = SimpleNamespace(
             takes_deferred_relay=lambda batch: False, flush_deferred_relay=lambda: None
         )
         scheduler.cur_batch_for_debug = None
+        scheduler.is_generation = True
         scheduler.last_batch = None
         scheduler.running_batch = None
         scheduler.tp_worker = SimpleNamespace(
@@ -1190,9 +1191,9 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             prefill_input_ids_cpu=torch.tensor([1, 2, 3], dtype=torch.int64),
             input_ids=None,
             mix_running_indices=None,
-            enable_overlap=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             device="cpu",
+            reqs=[],
         )
         scheduler.get_next_batch_to_run = lambda running_batch, last_batch: (
             SimpleNamespace(batch_to_run=batch, running_batch=running_batch)

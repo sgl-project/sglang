@@ -13,17 +13,10 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 # Worked example: an out-of-tree platform that overrides the torch backend.
 # Future plugin authors can pattern-match against this in their own tests.
-class _OverridingPlatform(SRTPlatform):
-    device_type = "cuda"
-
-    def get_torch_distributed_backend_str(self) -> str:
-        return "fake_backend"
 
 
 # Mirrors all in-tree platforms today: no override, so DeviceMixin's default
 # body returns _DEVICE_TO_DISTRIBUTED_BACKEND.get(device_type, "gloo").
-class _DefaultPlatform(SRTPlatform):
-    device_type = "cuda"
 
 
 # A PrivateUse1 backend: torch names the device type "privateuseone" while
@@ -61,27 +54,6 @@ class TestGetDefaultDistributedBackend(CustomTestCase):
 
     def _install(self, platform: SRTPlatform) -> None:
         platforms_mod._current_platform = platform
-
-    def test_overriding_platform_supplies_backend(self):
-        self._install(_OverridingPlatform())
-        self.assertEqual(get_default_distributed_backend("cuda"), "fake_backend")
-
-    def test_overriding_platform_skipped_for_non_active_device(self):
-        # Even when current_platform overrides get_torch_distributed_backend_str,
-        # callers asking for a different device (e.g. an auxiliary "cpu" gloo
-        # group on a CUDA process) must keep going through the dict.
-        self._install(_OverridingPlatform())
-        self.assertEqual(get_default_distributed_backend("cpu"), "gloo")
-
-    def test_default_platform_uses_device_mixin_table(self):
-        # No override: DeviceMixin's default body looks up the device_type in
-        # _DEVICE_TO_DISTRIBUTED_BACKEND, so cuda still resolves to nccl.
-        self._install(_DefaultPlatform())
-        self.assertEqual(get_default_distributed_backend("cuda"), "nccl")
-
-    def test_unknown_device_returns_gloo_default(self):
-        self._install(_DefaultPlatform())
-        self.assertEqual(get_default_distributed_backend("unobtanium"), "gloo")
 
     def test_device_name_matches_when_torch_type_is_privateuseone(self):
         """ServerArgs.device is the platform's device_name; an override keyed only

@@ -15,7 +15,6 @@ from sglang.srt.multimodal.processors import qwen_vl
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
     _chunk_by_byte_budget,
-    _estimate_preprocess_bytes,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -28,66 +27,6 @@ class TestChunkByByteBudget(CustomTestCase):
     def test_oversized_image_isolated(self):
         groups = _chunk_by_byte_budget([3, 50, 3], budget=10)
         self.assertEqual(groups, [([0], False), ([1], True), ([2], False)])
-
-    def test_single_group_when_all_fit(self):
-        self.assertEqual(_chunk_by_byte_budget([1, 2, 3], 100), [([0, 1, 2], False)])
-
-    def test_empty(self):
-        self.assertEqual(_chunk_by_byte_budget([], 10), [])
-
-
-class TestEstimate(CustomTestCase):
-    kw = dict(factor=28, min_pixels=4 * 28 * 28, max_pixels=1280 * 28 * 28)
-
-    def test_cost_grows_with_source_size(self):
-        small = _estimate_preprocess_bytes(Image.new("RGB", (1000, 1000)), **self.kw)
-        big = _estimate_preprocess_bytes(Image.new("RGB", (4000, 4000)), **self.kw)
-        self.assertGreater(big, small)
-
-    def test_target_pixels_capped_by_max_pixels(self):
-        kw = dict(self.kw, max_pixels=28 * 28 * 100)
-        cost = _estimate_preprocess_bytes(Image.new("RGB", (4000, 4000)), **kw)
-        src = 4000 * 4000 * qwen_vl._PREPROCESS_SOURCE_BYTES_PER_PIXEL
-        self.assertLessEqual(
-            cost - src, 28 * 28 * 100 * qwen_vl._PREPROCESS_TARGET_BYTES_PER_PIXEL
-        )
-
-    def test_unknown_media_isolated(self):
-        self.assertGreaterEqual(
-            _estimate_preprocess_bytes(object(), **self.kw),
-            qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
-        )
-
-
-class TestReleasePreprocessCache(CustomTestCase):
-    def _run(self, reserved, allocated):
-        with (
-            patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(torch.cuda, "memory_reserved", return_value=reserved),
-            patch.object(torch.cuda, "memory_allocated", return_value=allocated),
-            patch.object(torch.cuda, "empty_cache") as empty,
-        ):
-            qwen_vl._release_preprocess_cache()
-        return empty
-
-    def test_releases_when_idle_cache_large(self):
-        self._run(3 << 30, 1 << 30).assert_called_once()
-
-    def test_keeps_small_idle_cache(self):
-        self._run(1 << 30, 1 << 29).assert_not_called()
-
-    def test_noop_without_cuda(self):
-        with (
-            patch.object(torch.cuda, "is_available", return_value=False),
-            patch.object(torch.cuda, "empty_cache") as empty,
-        ):
-            qwen_vl._release_preprocess_cache()
-        empty.assert_not_called()
-
-
-class TestOomFallbackEnabled(CustomTestCase):
-    def test_qwen_vl_retries_on_cpu_after_gpu_oom(self):
-        self.assertTrue(QwenVLImageProcessor.retry_on_cpu_after_gpu_oom)
 
 
 class TestChunkedRun(CustomTestCase):

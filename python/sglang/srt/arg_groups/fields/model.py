@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import (
     Dict,
     List,
@@ -38,10 +39,35 @@ class Model(msgspec.Struct):
         doc="Whether weight loading overlaps startup.",
     )
 
-    # Runtime-only binding: loaders/runners scope the immutable model-owned value.
+    # Runtime-only binding: a runner's model scope selects its role's resolved
+    # layout; a caller that builds a model without a runner binds it itself.
+    # None outside a model scope.
     shared_experts = Derived(
-        fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
-        doc="Shared-expert layout of the model being constructed or executed.",
+        doc="Shared-expert layout (SharedExpertsConfig) of the model being constructed or executed.",
+        default=None,
+    )
+
+    # Runtime-only: every model's resolved execution choices, by role. The
+    # scheduler installs it once, before building workers; only the runners'
+    # model scopes read it.
+    execution_configs = Derived(
+        doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
+        default=MappingProxyType({}),
+    )
+    # Runtime-only: the MoE choices (MoeBackends) of the model being built or
+    # executed, selected by a model scope. None outside one.
+    moe_backends = Derived(
+        doc="MoE runner and all-to-all choices (MoeBackends) of the current model.",
+        default=None,
+    )
+    # Runtime-only binding: a runner's model scope selects its model's entry.
+    linear_attn_backends = Derived(
+        doc=(
+            "Linear-attention kernels (LinearAttnBackends) of the model being "
+            "built or executed; None outside a model scope or for a model "
+            "without linear attention."
+        ),
+        default=None,
     )
 
     # -------------------------------------------------------------------------
@@ -159,6 +185,37 @@ class Model(msgspec.Struct):
         str,
         "A dictionary in JSON string format used to override default model configurations.",
     ] = "{}"
+    inkling2_loop_num_passes: A[
+        Optional[int],
+        Arg(
+            help=(
+                "Number of loop passes for an inkling2_loop checkpoint with "
+                "loop_config.is_varloop=true. Default: the checkpoint's num_passes."
+            ),
+        ),
+    ] = None
+    inkling2_loop_share_cache: A[
+        bool,
+        "Share one K/V cache per loop core layer across passes for an inkling2_loop "
+        "checkpoint with loop_config.is_varloop=true. Every pass writes the shared "
+        "cache, so later tokens read the last pass's K/V. By default each pass "
+        "keeps its own cache.",
+    ] = False
+    inkling2_tool_call_author_name_mode: A[
+        Optional[Literal["tool_name", "independent", "drop_name"]],
+        Arg(
+            help=(
+                "The tool-call header an inkling2 checkpoint writes, which chat "
+                "prompts render past tool calls with, between <|message_model|> and "
+                "<|content_invoke_tool_json|>. 'tool_name': the tool's name "
+                "(Inkling-2-Mini, Inkling-2-Small). 'independent': the assistant "
+                "message's own name, empty when it has none. 'drop_name': assistant "
+                "message names are dropped, so the header is always empty. Default: the "
+                "checkpoint's config.json text_config.tool_call_author_name_mode, else "
+                "'tool_name', as Inkling-2-Mini and Inkling-2-Small. Other models ignore it."
+            ),
+        ),
+    ] = None
 
     # -------------------------------------------------------------------------
     # Quantization and data type
@@ -210,7 +267,9 @@ class Model(msgspec.Struct):
                 'by the FA4 backend. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
-                "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. Out-of-tree "
+                "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
+                '"int8" stores the DSA MLA KV as a packed INT8 record and is '
+                "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
                 "platform plugins can register further values for KV cache formats "
                 "that only their KV pool implements; in-tree platforms reject them."
             ),
