@@ -350,8 +350,16 @@ class WeightCacheDaemon:
         )
 
         from sglang.srt.layers.moe import initialize_moe_config
+        from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+        from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+        from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
+        # Weight post-processing reads these process-wide kernel choices (such as
+        # the AITER expert shuffle), so set them as the scheduler does before loading.
         initialize_moe_config()
+        initialize_fp8_gemm_config()
+        initialize_fp4_gemm_config()
+        initialize_bf16_gemm_config()
 
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
