@@ -515,7 +515,7 @@ def _import_manager_module():
         )
 
 
-class TestSparseKVRequestAllocHook(unittest.TestCase):
+class TestSparseKVRequestAllocHook(CustomTestCase):
     def test_alloc_resets_slot_maps_of_newly_allocated_rows_only(self):
         """Allocating request rows through the hooked pool must reset the sparse
         slot map of each fresh row and keep the map of a request that keeps its row."""
