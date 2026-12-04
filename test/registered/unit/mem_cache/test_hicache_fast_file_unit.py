@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -283,6 +284,78 @@ class TestNamespaces(FastFileTestBase):
         self.assertEqual(b._evictor.snapshot()["entries"], 0)
         self.assertEqual(b._evictor.snapshot()["total_bytes"], 0)
         self.assertFalse(b.metadata_cache.contains(b._get_suffixed_key("owned")))
+
+    def test_clear_waits_for_an_admitted_write(self):
+        for before_rename in (False, True):
+            with self.subTest(before_rename=before_rename):
+                backend = self.make_backend(
+                    max_size=80, evict_high_watermark=1.0, enable_metadata_cache=True
+                )
+                evictor = backend._evictor
+                reserve = evictor.reserve
+                replace = os.replace
+                write_paused = threading.Event()
+                resume_write = threading.Event()
+                clear_reached_writer = threading.Event()
+                writer = threading.Lock()
+
+                def pause_writer():
+                    write_paused.set()
+                    if not resume_write.wait(timeout=5):
+                        raise TimeoutError("test did not resume writer")
+
+                def pause_after_reserve(*args, **kwargs):
+                    admitted = reserve(*args, **kwargs)
+                    if admitted:
+                        pause_writer()
+                    return admitted
+
+                def pause_before_rename(*args):
+                    pause_writer()
+                    return replace(*args)
+
+                class ObservableLock:
+                    def __enter__(self):
+                        if writer.locked():
+                            clear_reached_writer.set()
+                        return writer.__enter__()
+
+                    def __exit__(self, *exc):
+                        return writer.__exit__(*exc)
+
+                backend._write_locks = (ObservableLock(),)
+
+                def clear():
+                    try:
+                        return backend.clear()
+                    finally:
+                        clear_reached_writer.set()
+
+                pause = (
+                    mock.patch.object(os, "replace", side_effect=pause_before_rename)
+                    if before_rename
+                    else mock.patch.object(
+                        evictor, "reserve", side_effect=pause_after_reserve
+                    )
+                )
+                with pause, ThreadPoolExecutor(max_workers=2) as executor:
+                    write = executor.submit(backend.set, "page", _t(80))
+                    try:
+                        self.assertTrue(write_paused.wait(timeout=5))
+                        clearing = executor.submit(clear)
+                        self.assertTrue(clear_reached_writer.wait(timeout=5))
+                        pending_at_clear = evictor.snapshot()["pending_writes"]
+                    finally:
+                        resume_write.set()
+                    self.assertTrue(clearing.result(timeout=5))
+                    published = write.result(timeout=5)
+
+                self.assertEqual(pending_at_clear, 1)
+                self.assertTrue(published)
+                self.assertEqual(os.listdir(backend.file_path), [])
+                self.assertEqual(evictor.snapshot()["pending_writes"], 0)
+                self.assertEqual(evictor.snapshot()["total_bytes"], 0)
+                self.assertFalse(backend.exists("page"))
 
     def test_clear_reports_partial_failure(self):
         b = self.make_backend(max_size="300")
