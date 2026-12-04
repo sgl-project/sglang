@@ -616,5 +616,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_pad_verify_graph_rows",
     "speculative_use_chain_top_p_sampling",
     "enable_logits_dp_gather_multimem",
+    "disaggregation_decode_late_dp_placement",
 )
 # fmt: on
