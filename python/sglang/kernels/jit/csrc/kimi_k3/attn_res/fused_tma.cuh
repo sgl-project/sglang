@@ -315,6 +315,9 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           acc_rms[n] = warp::reduce_sum(acc_rms[n]);
           acc_dot[n] = warp::reduce_sum(acc_dot[n]);
         }
+        // Every warp must finish reading the previous chunk's partials before any warp overwrites them;
+        // the first chunk's slots were last read before the previous token's out-norm barrier.
+        if (ci > 0) ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
         if (lane_id == 0) {
 #pragma unroll
           for (uint32_t r = 0; r < an; ++r) {
@@ -323,6 +326,14 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           }
         }
         ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+#ifdef SGL_ATTN_RES_TEST_READ_DELAY_CYCLES
+        // Test-only: warp 0 reads the partials late, so the other warps run ahead into the next chunk.
+        if (warp_id == 0 && ci + 1 < kNumChunks) {
+          const auto start = clock64();
+          while (clock64() - start < SGL_ATTN_RES_TEST_READ_DELAY_CYCLES) {
+          }
+        }
+#endif
         // Lane r totals row r, then broadcasts: an*16 smem loads per warp
         // instead of per thread.
         float lane_logit = 0.f;
