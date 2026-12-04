@@ -297,7 +297,15 @@ def test_no_compile_after_prepare(monkeypatch):
 
     monkeypatch.setattr(cl, "load_jit", no_compile)
     for has_out, out_norm, quant in variants:
-        for T in range(1, _max_tokens(4, 3072, has_out, out_norm, quant) + 1):
+        max_tokens = cl.hy4_ihc_cluster_max_tokens(
+            hc_mult=4,
+            hidden_size=3072,
+            has_output=has_out,
+            out_norm=out_norm,
+            quant=quant,
+            device=torch.device("cuda"),
+        )
+        for T in range(1, max_tokens + 1):
             _call(_inputs(T, 4, 3072, has_out, out_norm, seed=T), quant=quant)
     assert len(plans_built) == len(variants)
 
