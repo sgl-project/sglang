@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
@@ -59,7 +60,7 @@ def decide_needs_confidence_relay() -> bool:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    if not algo.is_dspark():
+    if not algo.is_dflash_family():
         return False
     return read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
 
@@ -148,7 +149,10 @@ def resolve_forward_inputs(
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
-            if batch.enable_overlap and not batch.spec_algorithm.is_none():
+            if (
+                not batch.spec_algorithm.is_none()
+                and get_schedule().launches_before_result
+            ):
                 future_map.resolve_mixed_spec_tails(batch)
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
             if _DEBUG_ASSERT:
@@ -171,7 +175,7 @@ def resolve_forward_inputs(
 
     # Only the overlap path relays spec extras through the future_map; the
     # synchronous (non-overlap) V2 path installs next_draft_input directly.
-    if batch.enable_overlap and not batch.spec_algorithm.is_none():
+    if not batch.spec_algorithm.is_none() and get_schedule().launches_before_result:
         future_map._resolve_spec_extras(batch)
     return False
 
@@ -255,6 +259,12 @@ class ConfidenceRelay(msgspec.Struct):
     def scatter(self, indices: torch.Tensor, confidence: torch.Tensor) -> None:
         if not self.initialized:
             self._lazy_init(confidence)
+        elif self.copy_done is not None and self.ring_pos > 0:
+            # The last ring copy reads confidence_buf on another stream.
+            last = (self.ring_pos - 1) % CONFIDENCE_RELAY_RING_DEPTH
+            torch.get_device_module(self.device).current_stream().wait_event(
+                self.copy_done[last]
+            )
         self.confidence_buf[indices] = confidence.to(self.confidence_buf.dtype)
 
     def issue_ring_copy(self, *, stream, publish_ready) -> None:
@@ -291,8 +301,7 @@ class ConfidenceRelay(msgspec.Struct):
         if self.ring_pos < CONFIDENCE_RELAY_RING_LAG:
             return None
         slot = (self.ring_pos - CONFIDENCE_RELAY_RING_LAG) % CONFIDENCE_RELAY_RING_DEPTH
-        if not self.copy_done[slot].query():
-            return None
+        self.copy_done[slot].synchronize()
 
         idx_cpu = batch.req_pool_indices_cpu
         return ResolvedConfidence(
