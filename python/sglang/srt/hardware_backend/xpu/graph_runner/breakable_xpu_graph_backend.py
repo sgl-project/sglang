@@ -113,7 +113,6 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
         )
 
         init_xpu_graph_runtime(self)
-        self._logits_field_row_scales.clear()
         with super().capture_session(stream):
             yield
 

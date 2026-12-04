@@ -1389,6 +1389,13 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertTrue(torch.all(sliced_tv.next_token_logits == 7.0).item())
             self.assertTrue(torch.all(sliced_tv.hidden_states == 9.0).item())
 
+            # Entering another capture_session preserves _logits_field_row_scales
+            with bcg_backend.capture_session(stream=None):
+                self.assertEqual(
+                    bcg_backend._logits_field_rows("next_token_logits", 2), 6
+                )
+                self.assertEqual(bcg_backend._logits_field_rows("hidden_states", 2), 6)
+
             # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
             full_backend.cleanup()
             self.assertNotIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
