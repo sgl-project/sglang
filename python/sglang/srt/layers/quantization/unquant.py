@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import collections
-import hashlib
 import logging
 import time
 from enum import Enum
@@ -1331,21 +1330,6 @@ _TRTLLM_BF16_EPILOGUE_TILE_M = 128
 _TRTLLM_BF16_BLOCK_K = 128
 
 
-# post_load_weight_packing per (weight, expert rows, columns, gated), per process
-_TRTLLM_BF16_PACKINGS: dict = {}
-
-
-def _base256_digits(index: torch.Tensor, size: int) -> list:
-    """``index`` written in base 256, one tensor per digit, as many digits as
-    ``size`` needs, so that the digits together tell every position apart."""
-    digits, place = [], 1
-    while True:
-        digits.append(index // place % 256)
-        place *= 256
-        if place >= size:
-            return digits
-
-
 def _fused_expert_weight_name(weight_name: str) -> Optional[str]:
     """Map a checkpoint-side weight name to the fused expert parameter it loads."""
     for param_name in _FUSED_EXPERT_WEIGHT_NAMES:
@@ -1727,68 +1711,6 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 layer.intermediate_size_per_partition,
             )
         return None
-
-    def post_load_weight_shape(
-        self, layer: torch.nn.Module, param_name: str
-    ) -> Optional[tuple]:
-        """The shape process_weights_after_loading gives ``param_name`` when it
-        re-lays that weight out in place (same elements, another shape), else None.
-
-        A weight cache reader binds the owner's post-processed tensors to a model
-        it never post-processes, and checks them against this shape.
-        """
-        if not self.use_flashinfer_trtllm_moe:
-            return None
-        canonical = self._canonical_expert_weight_shape(layer, param_name)
-        if canonical is None or getattr(layer, param_name).dtype != torch.bfloat16:
-            return None
-        experts, rows, cols = canonical
-        # _apply_trtllm_bf16_block_layout: each expert's rows of cols BF16 become
-        # blocks of _TRTLLM_BF16_BLOCK_K bytes, (blocks, rows, block) in BF16.
-        block = _TRTLLM_BF16_BLOCK_K // 2
-        return (experts, cols // block, rows, block)
-
-    def post_load_weight_packing(
-        self, layer: torch.nn.Module, param_name: str
-    ) -> Optional[str]:
-        """A digest of the re-layout process_weights_after_loading gives
-        ``param_name`` (see post_load_weight_shape), None when it declares none.
-
-        The weight cache owner sends it with each such weight and a reader
-        compares it with its own: under flashinfer_trtllm it is the row
-        permutation flashinfer computes for this weight's expert tile, where its
-        block layout moves each byte of that tile, and the tile and block sizes.
-        """
-        shape = self.post_load_weight_shape(layer, param_name)
-        if shape is None:
-            return None
-        _, rows, cols = self._canonical_expert_weight_shape(layer, param_name)
-        key = (param_name, rows, cols, layer.moe_runner_config.is_gated)
-        if key not in _TRTLLM_BF16_PACKINGS:
-            from flashinfer.fused_moe.core import convert_to_block_layout
-
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            # an expert tile as bytes, as _apply_trtllm_bf16_block_layout permutes it
-            tile = torch.zeros((rows, 2 * cols), dtype=torch.uint8, device=device)
-            permutation = self._trtllm_bf16_row_permutation(layer, param_name, tile)
-            digest = hashlib.sha256(
-                permutation.to(device="cpu", dtype=torch.int64).numpy().tobytes()
-            )
-            sizes = (shape[1:], _TRTLLM_BF16_EPILOGUE_TILE_M, _TRTLLM_BF16_BLOCK_K)
-            digest.update(repr(sizes).encode())
-            # where the block layout moves each byte: tiles that number their
-            # columns, then their rows, one base-256 digit per tile
-            columns = torch.arange(2 * cols, device=device)
-            lines = torch.arange(rows, device=device)[:, None]
-            probes = [d.expand(rows, -1) for d in _base256_digits(columns, 2 * cols)]
-            probes += [d.expand(-1, 2 * cols) for d in _base256_digits(lines, rows)]
-            for probe in probes:
-                blocked = convert_to_block_layout(
-                    probe.to(torch.uint8).contiguous(), _TRTLLM_BF16_BLOCK_K
-                )
-                digest.update(blocked.contiguous().cpu().numpy().tobytes())
-            _TRTLLM_BF16_PACKINGS[key] = f"trtllm-bf16:{digest.hexdigest()[:16]}"
-        return _TRTLLM_BF16_PACKINGS[key]
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         """Restore canonical destinations for loader-free P2P/RDMA refits."""
