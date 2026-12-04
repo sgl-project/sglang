@@ -87,7 +87,11 @@ class Inkling2DecoderLayer(nn.Module):
             self.fused_norms and get_exec().deterministic.enable_deterministic_inference
         )
         self.attn = Inkling2Attention(
-            config, layer_id, self.is_local, prefix=add_prefix("attn", prefix)
+            config,
+            layer_id,
+            self.is_local,
+            prefix=add_prefix("attn", prefix),
+            quant_config=quant_config,
         )
         self.mlp = Inkling2MoE(
             config, layer_id, add_prefix("mlp", prefix), quant_config
@@ -883,6 +887,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 if f".attn.{projection}." in name:
                     name = name.replace(f".{projection}.", ".kvqr.")
                     shard = i
+                    if isinstance(self.quant_config, Inkling2QuarkLayout):
+                        name, shard = self.quant_config.attention_slot(
+                            name, projection, i
+                        )
                     break
             if (
                 shard is None
@@ -956,6 +964,8 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 if name.endswith(".weight")
                 else {QKVR_SHARD_Q}
             )
+            if isinstance(self.quant_config, Inkling2QuarkLayout):
+                expected = self.quant_config.expected_shards(name, expected)
             if not expected.issubset(shards):
                 missing.add(f"{name} shards {sorted(expected - shards)}")
         if missing:
