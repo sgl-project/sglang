@@ -73,7 +73,8 @@ peak reserved memory on the output GPU.
 | 80 GB | none | 210.5 | 76.0 / 56.4 |
 | 48 GB | `--dit-layerwise-offload true --text-encoder-cpu-offload true` | 221.7 | 40.9 / 27.1 |
 | 32 GB | `--layerwise-offload-components all` | 217.2 | 30.4 / 27.3 |
-| 12–24 GB | `--layerwise-offload-components all --vae-config.use-temporal-tiling true` (approximate) | 213.8 | 8.8 / 6.4 |
+| 16–24 GB | `--layerwise-offload-components all --vae-config.tile-sample-min-height 128 --vae-config.tile-sample-min-width 128 --vae-config.tile-sample-stride-height 96 --vae-config.tile-sample-stride-width 96` | 211.5 | 14.9 / 9.1 |
+| 12 GB | `--layerwise-offload-components all --vae-config.use-temporal-tiling true` (approximate) | 213.8 | 8.8 / 6.4 |
 
 Other checkpoints on one H200, same method:
 
@@ -86,7 +87,7 @@ Other checkpoints on one H200, same method:
 | `480p_i2v_step_distilled` (12 steps) | 30.8 | 81.0 |
 
 The 80 GB through 12 GB rows ran offline (`sglang generate`, pipeline time without
-MP4 saving) on H200 with PyTorch's allocator capped at 79, 44, 31, and 11 GiB;
+MP4 saving) on H200 with PyTorch's allocator capped at 79, 44, 31, 15, and 11 GiB;
 they have not been run on those cards. Reserved memory
 includes allocator cache that PyTorch frees before reporting out of memory, so
 allocated memory is the closer bound. Layerwise offload streams each DiT block
@@ -97,12 +98,14 @@ different convolution algorithms, which changes the output only at the
 floating-point level. Budget about 40 GB of free host RAM for the
 all-components rows.
 
-The exact decode runs each 256-pixel tile over all frames at once, which needs
-about 27 GB with everything else offloaded. Below 32 GB, add
-`--vae-config.use-temporal-tiling true` to decode overlapping frame windows
-instead. This is an approximation of the reference decoder: the video differs from
-the exact decode by 35.4 dB PSNR (SSIM 0.959) on the run above, so use it only
-when memory requires it.
+The default decode runs each 256-pixel tile over all frames at once, which needs
+about 27 GB with everything else offloaded. On GPUs with 21 GB or less, the
+official pipeline switches to 128-pixel tiles with a 0.25 overlap; the 16–24 GB
+row sets the same tiles. That video differs from the 256-pixel decode by
+38.7 dB PSNR (SSIM 0.969), the same change the official pipeline makes on such
+cards. For 12 GB, `--vae-config.use-temporal-tiling true` decodes overlapping
+frame windows instead, which the reference never does: 35.4 dB PSNR (SSIM 0.959)
+against the 256-pixel decode, so use it only when memory requires it.
 
 ## 4. Parallelism and memory
 
@@ -193,7 +196,9 @@ Add `--image-path first_frame.png` with an image-to-video checkpoint.
   identically to eager execution. Captures are keyed on the prompt's token count,
   so a request whose prompt length was not captured runs eager; the recipes above
   keep eager execution.
-- **VAE**: decoding uses 256-pixel spatial tiles with the official overlap,
-  across all frames at once; image-to-video encodes only the first frame.
+- **VAE**: decoding uses the official 256-pixel spatial tiles with a 0.125
+  overlap, across all frames at once (section 3 covers the smaller tiles the
+  official pipeline uses on GPUs of 21 GB or less); image-to-video encodes only
+  the first frame.
 - **torch.compile**: `--enable-torch-compile` fails at graph capture for this
   model's DiT blocks today; serve it eagerly.
