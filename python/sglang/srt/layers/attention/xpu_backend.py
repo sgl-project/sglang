@@ -2522,11 +2522,7 @@ class XPUAttentionBackend(AttentionBackend):
         return model is not None and hasattr(model, "prepare_attn_masks")
 
     def _is_full_prefill_graph(self) -> bool:
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-        from sglang.srt.runtime_context import get_exec
-
-        cfg = get_exec().graph.cuda_graph_config
-        return cfg is not None and cfg.prefill.backend == Backend.FULL
+        return check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
 
     def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
         """Route bidirectional-image multimodal models (Gemma 3/4) to eager
