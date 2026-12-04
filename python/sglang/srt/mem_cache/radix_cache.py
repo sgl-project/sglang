@@ -34,6 +34,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -81,6 +82,26 @@ class RadixKey:
         # Optional cap on raw tokens: behave as if token_ids were sliced to
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
+
+    @classmethod
+    def from_req(
+        cls,
+        req: Req,
+        token_ids: array[int],
+        *,
+        is_bigram: bool = False,
+        limit: Optional[int] = None,
+    ) -> RadixKey:
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
+        # Avoid keyword dispatch on the request-key hot path.
+        return cls(
+            token_ids,
+            req.extra_key,
+            is_bigram,
+            limit,
+            req.cache_salt,
+        )
 
     def _raw_len(self) -> int:
         n = len(self.token_ids)
@@ -465,11 +486,10 @@ class RadixCache(BasePrefixCache):
         kv_indices = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, : len(token_ids)
         ]
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids,
-            req.extra_key,
             is_bigram=self.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         if key_limit is not None:
             radix_key = radix_key[:key_limit]
@@ -490,11 +510,10 @@ class RadixCache(BasePrefixCache):
         if split_prompt:
             # Split the leaf at the prompt boundary so eviction can drop the
             # output KV without the prompt; a prefix re-insert only changes topology.
-            prompt_key = RadixKey(
+            prompt_key = RadixKey.from_req(
+                req,
                 token_ids[: len(req.origin_input_ids)],
-                req.extra_key,
                 is_bigram=self.is_eagle,
-                cache_salt=req.cache_salt,
             ).page_aligned(self.page_size)
             if 0 < len(prompt_key) < key_len:
                 self.insert(
