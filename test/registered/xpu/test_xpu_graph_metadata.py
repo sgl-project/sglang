@@ -1137,54 +1137,6 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertIsNone(backend.bidirectional_block_ids)
         self.assertFalse(backend.bidirectional_sliding_layers_only)
 
-    def test_full_prefill_xpu_graph_zeros_nan_padded_attention_tail(self):
-        if not torch.xpu.is_available():
-            self.skipTest("torch.xpu not available")
-
-        from sglang.srt.layers.attention.graph_utils import _zero_padded_tokens
-        from sglang.srt.model_executor.runner_utils.prefill_graph import (
-            prefill_graph_scope,
-        )
-
-        device = torch.device("xpu:0")
-        bucket = 16
-        raw_gpu = torch.tensor([bucket], dtype=torch.int32, device=device)
-        out = torch.ones((bucket, 8), dtype=torch.bfloat16, device=device)
-
-        for _ in range(2):
-            with prefill_graph_scope(
-                full_graph=True,
-                raw_num_tokens=None,
-                zero_padded_tail=True,
-                raw_num_tokens_gpu=raw_gpu,
-            ):
-                _zero_padded_tokens(out, None)
-        torch.xpu.synchronize()
-
-        graph = torch.xpu.XPUGraph()
-        with (
-            torch.xpu.graph(graph),
-            prefill_graph_scope(
-                full_graph=True,
-                raw_num_tokens=None,
-                zero_padded_tail=True,
-                raw_num_tokens_gpu=raw_gpu,
-            ),
-        ):
-            _zero_padded_tokens(out, None)
-
-        # Simulate uninitialized graph-pool memory holding NaNs on replay.
-        out[:5].fill_(2.5)
-        out[5:].fill_(float("nan"))
-        raw_gpu.fill_(5)
-
-        graph.replay()
-        torch.xpu.synchronize()
-
-        self.assertTrue(torch.isfinite(out).all())
-        self.assertTrue(torch.all(out[:5] == 2.5).item())
-        self.assertTrue(torch.all(out[5:] == 0).item())
-
     def test_forward_decode_rejects_missing_local_attn_metadata_with_irope(self):
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.attention_chunk_size = 1024

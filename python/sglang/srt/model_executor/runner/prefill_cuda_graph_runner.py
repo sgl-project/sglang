@@ -94,7 +94,6 @@ from sglang.srt.model_executor.forward_batch_info import (
     NgramEmbeddingInfo,
     PPProxyTensors,
     compute_local_num_token_non_padded,
-    compute_local_num_token_non_padded_cpu,
     enable_num_token_non_padded,
     prefill_graph_tolerates_sum_len,
 )
@@ -186,7 +185,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_npu,
-    is_xpu,
 )
 from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -403,10 +401,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     _use_draft_input_embeds = False
     _fa4_prefill = False
-    _xpu_bidirectional_mm_prefill = False
-    _full_cg_raw_num_tokens_gpu: Optional[torch.Tensor] = None
-    _full_cg_row_indices_gpu: Optional[torch.Tensor] = None
-    _full_cg_pad_mask_gpu: Optional[torch.Tensor] = None
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
@@ -450,9 +444,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._fa4_prefill = getattr(
             prefill_attn_backend, "fa_impl_ver", None
         ) == 4 or getattr(prefill_attn_backend, "fa3_upgrades_to_fa4", False)
-        self._xpu_bidirectional_mm_prefill = is_xpu() and hasattr(
-            model_runner.model, "prepare_attn_masks"
-        )
         # --- model flags ----------------------------------------------
         self.quant_config = getattr(model_runner.model, "quant_config", None)
         self.is_multimodal = model_runner.model_config.is_multimodal
@@ -689,21 +680,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._full_cg_seq_lens_cpu = (
             torch.zeros((self._capture_req_slots,), dtype=torch.int64, device="cpu")
             if self._is_full_backend
-            else None
-        )
-        self._full_cg_raw_num_tokens_gpu = (
-            torch.zeros((1,), dtype=torch.int32, device=self.device)
-            if self._is_full_backend and is_xpu()
-            else None
-        )
-        self._full_cg_row_indices_gpu = (
-            torch.arange(self.max_num_tokens, dtype=torch.int32, device=self.device)
-            if self._is_full_backend and is_xpu()
-            else None
-        )
-        self._full_cg_pad_mask_gpu = (
-            torch.zeros(self.max_num_tokens, dtype=torch.bool, device=self.device)
-            if self._is_full_backend and is_xpu()
             else None
         )
         # This flag controls whether the model dispatches through the distinct
@@ -1019,9 +995,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 full_graph=self._is_full_backend,
                 raw_num_tokens=raw_num_tokens,
                 zero_padded_tail=self._zero_padded_tail(),
-                raw_num_tokens_gpu=self._full_cg_raw_num_tokens_gpu,
-                row_indices_gpu=self._full_cg_row_indices_gpu,
-                pad_mask_gpu=self._full_cg_pad_mask_gpu,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -1172,9 +1145,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             prefill_graph_scope(
                 full_graph=self._is_full_backend,
                 zero_padded_tail=self._zero_padded_tail(),
-                raw_num_tokens_gpu=self._full_cg_raw_num_tokens_gpu,
-                row_indices_gpu=self._full_cg_row_indices_gpu,
-                pad_mask_gpu=self._full_cg_pad_mask_gpu,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -1608,14 +1578,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
-        # Keep FA4 and XPU bidirectional-image (Gemma 3/4) multimodal prefill
-        # eager until their full-graph paths are supported; both forward
-        # dispatch and the DP vote use this policy.
-        if (
-            self._is_full_backend
-            and (self._fa4_prefill or self._xpu_bidirectional_mm_prefill)
-            and contains_mm_inputs
-        ):
+        # Keep FA4 multimodal prefill eager until its full-graph path is
+        # supported; both forward dispatch and the DP vote use this policy.
+        if self._is_full_backend and self._fa4_prefill and contains_mm_inputs:
             return False
         if self._is_full_backend and batch_size > self._capture_req_slots:
             return False
@@ -1845,10 +1810,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             s["orig_seq_lens"][:bs].copy_(shape_inputs["orig_seq_lens"])
             for name in _PREFILL_STATIC_FIELDS:
                 shape_inputs[name] = s[name][:bs]
-        if self._full_cg_raw_num_tokens_gpu is not None:
-            self._full_cg_raw_num_tokens_gpu.fill_(num_tokens)
-        if self._full_cg_pad_mask_gpu is not None:
-            self._full_cg_pad_mask_gpu[:num_tokens].zero_()
 
         registry = self.buffer_registry
 
@@ -2236,30 +2197,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "Prefill CUDA graph replay was admitted without a fitting bucket"
                 )
         self.raw_num_tokens = num_tokens
-        if self._full_cg_raw_num_tokens_gpu is not None:
-            global_non_padded = (
-                int(forward_batch.global_num_token_non_padded_cpu)
-                if forward_batch.global_num_token_non_padded_cpu is not None
-                else num_tokens
-            )
-            sharded = not (
-                is_dsa_enable_prefill_cp() or is_mla_cp_enabled()
-            ) and self.model_runner.attn_tp_sequence_sharded(static_num_tokens)
-            actual_num_tokens = compute_local_num_token_non_padded_cpu(
-                global_num_token_non_padded=global_non_padded,
-                num_tokens_per_dp=static_num_tokens,
-                sharded=sharded,
-            )
-            self._full_cg_raw_num_tokens_gpu.fill_(actual_num_tokens)
-            if (
-                self._full_cg_pad_mask_gpu is not None
-                and self._full_cg_row_indices_gpu is not None
-            ):
-                torch.ge(
-                    self._full_cg_row_indices_gpu[:static_num_tokens],
-                    actual_num_tokens,
-                    out=self._full_cg_pad_mask_gpu[:static_num_tokens],
-                )
 
         if self.max_context_size is not None:
             batch_max_context_len = self._batch_max_context_len(forward_batch)
