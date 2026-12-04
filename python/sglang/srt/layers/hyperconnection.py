@@ -192,13 +192,12 @@ class GatedResidual(nn.Module):
             vecs = self.hc_count * self.hidden_size // 8
             self._split_combine_ok = (
                 self._jit_combine_ok
-                and vecs % (8 * 160) == 0
+                and (vecs % (8 * 160) == 0 or vecs % (8 * 128) == 0)
                 and (self.hidden_size // 8) % (vecs // 8) == 0
             )
             if (
                 self.hc_count == 4
-                and self.hidden_size == 2560
-                and config.hc_per_branch_norm
+                and self.hidden_size in (2048, 2560)
                 and config.params_dtype == torch.bfloat16
                 and torch.cuda.is_available()
                 and torch.cuda.get_device_capability()[0] == 10
@@ -331,7 +330,6 @@ class GatedResidual(nn.Module):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
 
         if prepared_norm is not None:
-            assert self.config.hc_per_branch_norm
             assert prepared_norm.shape == hyper_input.shape
             hyper_input_normed = prepared_norm
         elif self.config.hc_per_branch_norm:
@@ -354,7 +352,7 @@ class GatedResidual(nn.Module):
             self._jit_mix_ok
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-            and hyper_input_normed.shape[0] <= 24
+            and hyper_input_normed.shape[0] <= 32
         ):
             from sglang.kernels.ops.gemm.hc_mix_splitk import (
                 hc_mix,
@@ -408,8 +406,11 @@ class GatedResidual(nn.Module):
         stream = self._gate_stream
         if (
             stream is not None
-            and hyper_input.shape[0] == 1
+            and hyper_input.is_cuda
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= 32
             and hyper_input.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
             and not torch.compiler.is_compiling()
         ):
             from sglang.kernels.ops.elementwise.hc_combine_decode import hc_combine_gate
@@ -448,7 +449,13 @@ class GatedResidual(nn.Module):
         if (
             partials is not None
             and next_norm is not None
-            and next_norm.group_size == self.hidden_size
+            and (
+                next_norm.group_size == self.hidden_size
+                or (
+                    next_norm.group_size is None
+                    and next_norm.weight.shape[0] == self.hidden_size
+                )
+            )
             and next_norm.weight.dtype == torch.bfloat16
             and block_output.dtype == torch.bfloat16
         ):
