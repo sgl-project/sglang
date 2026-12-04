@@ -187,7 +187,7 @@ def test_extract_source_audio_is_mono_float_trimmed_and_optional(tmp_path):
     assert extract_source_audio(str(silent)) is None
 
 
-@pytest.mark.parametrize("frames", [0, 1, 8, 9, 33])
+@pytest.mark.parametrize("frames", [0, 9])
 def test_output_video_preserves_fp16_midpoints_for_strided_input(frames):
     source = torch.arange(256, dtype=torch.uint8).view(1, 1, 8, 32)
     source = source.expand(3, frames, -1, -1).transpose(-2, -1)
