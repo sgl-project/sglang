@@ -829,22 +829,8 @@ class MoriKVManager(CommonKVManager):
                 infos[transfer_info.engine_key] = transfer_info
 
                 if len(infos) >= transfer_info.required_dst_info_num:
-                    self.resolve_kv_replica_factor(infos)
-                    # All decode peers reported their dst metadata; pick a
-                    # non-None decode_prefix_len if any peer set it (they
-                    # should all agree, but be defensive). 0 means "no
-                    # prefix hit", which is the same as "feature off".
-                    chosen_prefix_len = next(
-                        (
-                            info.decode_prefix_len
-                            for info in infos.values()
-                            if info.decode_prefix_len is not None
-                        ),
-                        0,
-                    )
-                    self.req_to_decode_prefix_len[transfer_info.room] = (
-                        chosen_prefix_len
-                    )
+                    chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
+                    # 0 means "no prefix hit", which is the same as "feature off".
                     if chosen_prefix_len > 0:
                         # Surface incremental KV transfer at INFO so it's
                         # visible without bumping the global log level.
@@ -861,7 +847,6 @@ class MoriKVManager(CommonKVManager):
                             transfer_info.room,
                             len(infos),
                         )
-                    self.update_status(transfer_info.room, KVPoll.WaitingForInput)
         except Exception:
             logger.exception("Failed to parse transfer info message")
 
