@@ -16,7 +16,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=600, suite="extra-b-test-16-npu-a3")
+register_npu_ci(est_time=600, suite="extra-b-test-16-npu-a3", nightly=True)
 
 
 def decode_graph_passes():
