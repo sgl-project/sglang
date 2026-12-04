@@ -14,51 +14,13 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
-# apply_all_hf_patches() imports transformers submodules that pull in
-# accelerate, whose state module probes find_spec("torch_npu") at import
-# time; that probe raises on the torch_npu mock installed below (a
-# MagicMock has no __spec__). Run the patches while the module space is
-# still clean -- a bare `import transformers` stays lazy and never
-# reaches accelerate, so it would not cover this.
-import sglang.srt.hf_transformers  # noqa: F401
-
-# The backend imports ragged_verify at module level, so load the REAL module
-# before the stub block below shadows its package parent.
-from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, RaggedVerifyMode
-
-for mod in (
-    "torch_npu",
-    "torch_npu.contrib",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.operators",
-    "sgl_kernel_npu.operators.attention",
-    "sgl_kernel_npu.operators.indexer",
-    "sgl_kernel_npu.operators.mem_cache",
-    # pool_host/{mha,mamba}.py import this under ``if _is_npu``, so only a
-    # real-NPU environment reaches the import; a mock parent without
-    # ``__path__`` would fail the from-import before the names resolve.
-    "sgl_kernel_npu.kvcacheio",
-    "sgl_kernel_npu.attention",
-    "sgl_kernel_npu.attention.sinks_attention",
-    "sgl_kernel_npu.norm",
-    "sgl_kernel_npu.norm.add_rmsnorm_bias",
-    "sglang.srt.speculative",
-    "sglang.srt.speculative.decoupled_spec_io",
-    "sglang.srt.speculative.spec_info",
-    "sglang.srt.speculative.eagle_info",
-    "sglang.srt.speculative.base_spec_worker",
-):
-    sys.modules.setdefault(mod, MagicMock())
-
-# Stub deepseek_v2._is_hip to avoid importing the heavy model.
-_ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
-_ds2_stub._is_hip = False
-sys.modules.setdefault("sglang.srt.models.deepseek_v2", _ds2_stub)
+maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 import sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend as dsv4_backend
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -79,6 +41,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, RaggedVerifyMode
 
 
 class _Ds41Stub(ModuleType):
@@ -210,7 +173,7 @@ def _replay_decode_rows(batch, live):
     return metadata
 
 
-class TestRowLayout(unittest.TestCase):
+class TestRowLayout(CustomTestCase):
     """Row widths must match the operators' documented byte layouts.
 
     The format follows the *side* of the attention, not the layer's compress
@@ -242,7 +205,7 @@ class TestRowLayout(unittest.TestCase):
             NPUDSV4KVLayout.V41_CMP_FP4.kv_info(0, 0)
 
 
-class TestPoolFactory(unittest.TestCase):
+class TestPoolFactory(CustomTestCase):
     """Pools arrive at the NPU factory pre-tagged with their row format.
 
     ``_window_kv_layout()`` tags the non-compressed pools and
@@ -416,7 +379,7 @@ class TestPoolFactory(unittest.TestCase):
             )
 
 
-class TestPairStatePool(unittest.TestCase):
+class TestPairStatePool(CustomTestCase):
     """The ratio-2 pending-pair state must expose the physical bank the fused
     ``ds41.compressor`` reads as ``state_cache``.
 
@@ -456,7 +419,7 @@ class TestPairStatePool(unittest.TestCase):
         self.assertTrue((cache[0, :, 0] == 0).all())
 
 
-class TestIndexerBufferAccessors(unittest.TestCase):
+class TestIndexerBufferAccessors(CustomTestCase):
     """Index K and its scale live on the per-ratio index pool.
 
     ``get_index_k``/``get_index_scale`` are defined by ``DSV41NPUIndexerPool``;
@@ -503,7 +466,7 @@ class TestIndexerBufferAccessors(unittest.TestCase):
         self.assertEqual(seen["s_cid"], 0)
 
 
-class TestPdBufferEnumeration(unittest.TestCase):
+class TestPdBufferEnumeration(CustomTestCase):
     """``get_contiguous_buf_infos`` must describe the V4.1 pools, not nothing.
 
     V4.1 has no C4 pool, so keying the description off ``c4_kv_pool`` returned
@@ -596,7 +559,7 @@ class TestPdBufferEnumeration(unittest.TestCase):
         self.assertEqual((ptrs, lens, items), ([], [], []))
 
 
-class TestCompact1d(unittest.TestCase):
+class TestCompact1d(CustomTestCase):
     """``_stable_compact_1d``: compact into a fixed buffer without NonZero.
 
     The helper lives on the concrete backend since the verify/seq-metadata
@@ -625,7 +588,7 @@ class TestCompact1d(unittest.TestCase):
             )
 
 
-class TestWindowIndices(unittest.TestCase):
+class TestWindowIndices(CustomTestCase):
     def test_causal_window_is_left_clamped_and_none_padded(self):
         backend = _low_ratio_backend(window=4)
         batch = _batch(
@@ -655,7 +618,7 @@ class TestWindowIndices(unittest.TestCase):
         self.assertIs(lengths_first, lengths_second)
 
 
-class TestCompressedTopkLength(unittest.TestCase):
+class TestCompressedTopkLength(CustomTestCase):
     def test_lengths_follow_the_compressed_position_and_are_capped(self):
         backend = _low_ratio_backend()
         backend._dsv4_index_topk = 3
@@ -673,7 +636,7 @@ class TestCompressedTopkLength(unittest.TestCase):
         )
 
 
-class TestRatioMetadata(unittest.TestCase):
+class TestRatioMetadata(CustomTestCase):
     """``_build_dsv41_ratio_metadata`` derives slots as ``full_loc // ratio``."""
 
     def _build(self, ratio, batch, block_tables=None):
@@ -762,7 +725,7 @@ class TestRatioMetadata(unittest.TestCase):
         self.assertEqual(fm.c1_index_page_table.tolist(), [[14, 15, 16, 17]])
 
 
-class TestGraphBuffers(unittest.TestCase):
+class TestGraphBuffers(CustomTestCase):
     def test_init_allocates_stable_buffers_and_dispatch_tables(self):
         backend = _low_ratio_backend()
         metadata = SimpleNamespace(
@@ -966,7 +929,7 @@ class TestGraphBuffers(unittest.TestCase):
                     )
 
 
-class TestSinks(unittest.TestCase):
+class TestSinks(CustomTestCase):
     def test_missing_sink_becomes_an_explicit_zero_tensor(self):
         backend = _low_ratio_backend()
         sinks = backend._dsv41_attention_sinks(None, torch.device("cpu"), 64)
@@ -986,7 +949,7 @@ class TestSinks(unittest.TestCase):
         self.assertEqual(out.dtype, torch.float32)
 
 
-class TestForwardDispatch(unittest.TestCase):
+class TestForwardDispatch(CustomTestCase):
     def _batch_for_dispatch(self):
         return SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
 
@@ -1039,7 +1002,7 @@ class TestForwardDispatch(unittest.TestCase):
             )
 
 
-class TestIndexerRopeSource(unittest.TestCase):
+class TestIndexerRopeSource(CustomTestCase):
     """``_dsv41_index_full_topk`` gathers Q's RoPE from the LAYER, not the indexer.
 
     ``DeepseekV41Indexer`` is built without ``freqs_cis``/``rotary_emb`` (only
@@ -1122,12 +1085,15 @@ class TestIndexerRopeSource(unittest.TestCase):
         )
         with (
             patch.object(
-                sys.modules["torch_npu"],
-                "npu_dynamic_mx_quant",
-                lambda q, dst_type=None: (
-                    torch.zeros(q.shape[0], n_heads, packed, dtype=torch.uint8),
-                    torch.zeros(q.shape[0], n_heads, 4, dtype=torch.uint8),
+                dsv4_backend,
+                "npu_quant_ops",
+                SimpleNamespace(
+                    dynamic_mx_quant=lambda q, dst_type=None: (
+                        torch.zeros(q.shape[0], n_heads, packed, dtype=torch.uint8),
+                        torch.zeros(q.shape[0], n_heads, 4, dtype=torch.uint8),
+                    )
                 ),
+                create=True,
             ),
             patch.object(rope_mod, "Dsv4NpuRoPE", _RopeStub),
             patch.object(DS41, "quant_lightning_indexer_dsl", _QLI()),
@@ -1168,7 +1134,7 @@ class TestIndexerRopeSource(unittest.TestCase):
         self.assertEqual(seen["qli_kwargs"]["cmp_ratio"], 2)
 
 
-class TestLowRatioAttentionBody(unittest.TestCase):
+class TestLowRatioAttentionBody(CustomTestCase):
     """``_forward_low_ratio_attention`` wires both KV sides into MQSMLA.
 
     The window side is always present (explicit indices + the SWA page table);
@@ -1281,7 +1247,7 @@ class TestLowRatioAttentionBody(unittest.TestCase):
             self._run(ratio=2, seq_lens=[7], topk_indices=False)
 
 
-class TestCompressedRowIdentity(unittest.TestCase):
+class TestCompressedRowIdentity(CustomTestCase):
     """One flat row addresses the compressed KV pool and the indexer-K pool alike.
 
     ``fm.c{r}_loc = full_loc // ratio`` is written by both operators and
@@ -1370,7 +1336,7 @@ class TestCompressedRowIdentity(unittest.TestCase):
                 self.assertEqual(read, written, (ratio, position))
 
 
-class TestIndexStepGuards(unittest.TestCase):
+class TestIndexStepGuards(CustomTestCase):
     def test_candidate_configuration_fails_loudly(self):
         backend = _low_ratio_backend()
         layer = SimpleNamespace(
@@ -1394,7 +1360,7 @@ class TestIndexStepGuards(unittest.TestCase):
             backend._dsv41_index_k_store(layer, None)
 
 
-class TestC128ComponentGating(unittest.TestCase):
+class TestC128ComponentGating(CustomTestCase):
     """The C128 sidecar component must only attach where a C128 pool exists.
 
     DeepSeek-V4.1 keeps the NPU req pool (so ``req_to_c128_sidecar`` exists)
@@ -1465,7 +1431,7 @@ class TestC128ComponentGating(unittest.TestCase):
         self.assertNotIn(ComponentType.C128, components)
 
 
-class TestLowRatioCompressGuards(unittest.TestCase):
+class TestLowRatioCompressGuards(CustomTestCase):
     def test_ratio2_rejects_a_fused_compressor_module(self):
         """The op call reads `wkv`/`wgate`; a fused `wkv_gate` module must fail loud.
 
@@ -1484,7 +1450,7 @@ class TestLowRatioCompressGuards(unittest.TestCase):
                 backend._low_ratio_compress(layer, torch.zeros(1, 8), None, None)
 
 
-class TestEagerGraphMetadataParity(unittest.TestCase):
+class TestEagerGraphMetadataParity(CustomTestCase):
     """Eager prefill and aclgraph replay must derive the same rows.
 
     They are two independent implementations of one contract: the eager builder
@@ -1702,7 +1668,7 @@ def _dsv41_llm_pool(row_dim, dtype, layout):
     return pool
 
 
-class TestV41PoolWritePath(unittest.TestCase):
+class TestV41PoolWritePath(CustomTestCase):
     """The V4.1 pool writers must hand ``kv_compress_epilog_v2`` exactly its ABI:
     a 2-D ``[N, kvCacheCol]`` cache in the row dtype, a **bf16** ``[T, d]``
     source, an int64 slot mapping (``-1`` skips a row), and one of the three
@@ -1796,7 +1762,7 @@ class TestV41PoolWritePath(unittest.TestCase):
         self.assertEqual(recorder.call_count, 0)
 
 
-class TestV41PoolWriteDispatch(unittest.TestCase):
+class TestV41PoolWriteDispatch(CustomTestCase):
     """``set_compress_buffer`` / ``set_swa_buffer`` must pick the V4.1 row format
     by the *pool class*, never by the layer's ratio, and must not fall through
     to the V4 writer or the generic PA_ND store.
@@ -1871,7 +1837,7 @@ def _metadata_recorder(shape):
     return record, calls
 
 
-class TestKernelMetadataBuilders(unittest.TestCase):
+class TestKernelMetadataBuilders(CustomTestCase):
     """The two eager metadata builders are the only place where the backend
     config + live ``seq_lens`` become the ds41 operators' dispatch arguments,
     and the aclgraph replay refresh calls the very same functions -- so a wrong
@@ -2046,7 +2012,7 @@ def _verify_batch(
     return batch
 
 
-class TestVerifyMetadataGate(unittest.TestCase):
+class TestVerifyMetadataGate(CustomTestCase):
     """The eager low-ratio builder must serve target verify and nothing new."""
 
     def _build(self, mode, ratios=(1, 2)):
@@ -2094,7 +2060,7 @@ class TestVerifyMetadataGate(unittest.TestCase):
         self.assertFalse(hasattr(fm, "c1_loc"))
 
 
-class TestQliKvLens(unittest.TestCase):
+class TestQliKvLens(CustomTestCase):
     """QLI/QSLI's ``seqused_k`` is the FINAL KV length.
 
     ``final_len // ratio`` where final_len includes the rows this block writes.
@@ -2196,7 +2162,7 @@ class TestQliKvLens(unittest.TestCase):
         self.assertEqual(seen[1]["seqused_k"].tolist(), [3, 2])
 
 
-class TestVerifyPaddingRows(unittest.TestCase):
+class TestVerifyPaddingRows(CustomTestCase):
     """The dead-row rule must cover verify-shaped buckets (t = bs * W).
 
     A graph bucket's padding rows carry seq_lens == 0 and stale captured
@@ -2574,7 +2540,7 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertTrue((metadata.dsv41_cmp_topk_length_c2 == 3).all())
 
 
-class TestDs41OperatorResolver(unittest.TestCase):
+class TestDs41OperatorResolver(CustomTestCase):
     """The seven kernel routes retain the compressor wrapper and caching."""
 
     def test_resolver_uses_public_kernel_apis(self):

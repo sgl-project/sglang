@@ -1,6 +1,8 @@
 import importlib.util
 import io
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -156,6 +158,57 @@ def test_health_wait_fails_fast_when_the_server_exits(monkeypatch):
         assert "exited with code 1" in str(e)
     else:
         raise AssertionError("wait_for_health should fail once the server exits")
+
+
+@pytest.mark.parametrize(
+    "serve_args, output_root",
+    [("", "outputs"), ("--output-path 'model outputs'", "model outputs")],
+)
+def test_sglang_archives_perf_dumps_from_server_output_root(
+    monkeypatch, tmp_path, serve_args, output_root
+):
+    monkeypatch.chdir(tmp_path)
+    log_dir = tmp_path / "comparison-logs"
+    log_dir.mkdir()
+    monkeypatch.setattr(runner, "_cleanup_sglang_processes", lambda: None)
+    monkeypatch.setattr(runner, "_require_ports_available", lambda ports: None)
+    monkeypatch.setattr(runner, "wait_for_health", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "kill_server", lambda proc: None)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "Popen",
+        lambda *args, **kwargs: SimpleNamespace(stdout=io.StringIO()),
+    )
+
+    def record_request(*args, perf_dump_path):
+        path = Path(perf_dump_path)
+        assert path.is_relative_to(tmp_path / output_root)
+        path.write_text('{"total_duration_ms": 250}')
+        return 0.5
+
+    monkeypatch.setattr(runner, "send_request", record_request)
+    case = dict(
+        id="sample",
+        model="example/model",
+        task="text-to-image",
+        num_gpus=1,
+        prompt="test",
+    )
+    result = runner.run_single(
+        case,
+        "sglang",
+        {"serve_args": serve_args},
+        30000,
+        log_dir,
+        measurement_repeats=2,
+    )
+
+    assert result["error"] is None
+    assert result["first_request_latency_s"] == 0.5
+    assert result["server_latency_samples_s"] == [0.25, 0.25]
+    for sample in ("first", "measured", "measured_2"):
+        dump = log_dir / f"perf_sample_{sample}.json"
+        assert json.loads(dump.read_text())["total_duration_ms"] == 250
 
 
 def test_perf_dump_summary_uses_medians():

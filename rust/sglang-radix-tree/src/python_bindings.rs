@@ -24,6 +24,20 @@ use crate::unified_tree_core::{
     PoolTransfer, PoolTransferResult, Req, UnifiedTreeCore,
 };
 
+fn request_namespace<'a>(
+    extra_key: Option<&'a str>,
+    cache_salt: Option<&'a str>,
+    request_cache_salt: Option<&'a str>,
+    has_request_cache_salt: bool,
+) -> KeyNamespaceRef<'a> {
+    let namespace = KeyNamespaceRef::new(extra_key, cache_salt);
+    if has_request_cache_salt || request_cache_salt.is_some() {
+        namespace.with_request_cache_salt(request_cache_salt)
+    } else {
+        namespace
+    }
+}
+
 /// Translate only Rust panics; ordinary Python errors pass through unchanged.
 /// Keep this boundary outside the whole binding call so its MutexGuard unwinds
 /// and poisons the core before the panic is caught. A poisoned core stays unusable.
@@ -43,6 +57,60 @@ fn catch_native_panic<T>(operation: impl FnOnce() -> PyResult<T>) -> PyResult<T>
             )))
         }
     }
+}
+
+/// The tagged tuples `_kv_event_from_tagged` reads by position; every
+/// placement-event path converts through here so the layouts cannot diverge.
+fn kv_events_to_py<A>(py: Python<'_>, events: Vec<KvCacheEvent<A>>) -> PyResult<Py<PyList>>
+where
+    for<'py> Vec<A>: IntoPyObject<'py>,
+{
+    let list = PyList::empty(py);
+    for event in events {
+        let item: Py<PyAny> = match event {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium,
+                namespace,
+                has_request_cache_salt,
+                session_id,
+            } => (
+                "block_stored",
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium.as_str(),
+                namespace.cache_salt().map(str::to_string),
+                session_id.map(|session_id| session_id.to_string()),
+                namespace.extra_key().map(str::to_string),
+                if has_request_cache_salt {
+                    namespace.as_ref().request_cache_salt().map(str::to_string)
+                } else {
+                    None
+                },
+                has_request_cache_salt,
+            )
+                .into_py_any(py)?,
+            KvCacheEvent::BlockRemoved {
+                block_hashes,
+                medium,
+                extra_key,
+            } => (
+                "block_removed",
+                block_hashes,
+                medium.as_str(),
+                extra_key.map(|extra_key| extra_key.to_string()),
+            )
+                .into_py_any(py)?,
+            KvCacheEvent::AllBlocksCleared => ("all_blocks_cleared",).into_py_any(py)?,
+        };
+        list.append(item)?;
+    }
+    Ok(list.unbind())
 }
 
 /// Map a Python ComponentType value onto the Rust enum.
@@ -508,6 +576,8 @@ pub struct InsertParamsBinding {
     pub value: Py<PyAny>,
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
+    pub request_cache_salt: Option<String>,
+    pub has_request_cache_salt: bool,
     pub session_id: Option<String>,
     pub mamba_value: Option<Py<PyAny>>,
     pub mamba_host_value: Option<Py<PyAny>>,
@@ -523,7 +593,7 @@ pub struct InsertParamsBinding {
 #[pymethods]
 impl InsertParamsBinding {
     #[new]
-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false))]
+    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
@@ -541,6 +611,8 @@ impl InsertParamsBinding {
         rotation_base: Option<i64>,
         mamba_host_value: Option<Py<PyAny>>,
         allow_missing_mamba: bool,
+        request_cache_salt: Option<String>,
+        has_request_cache_salt: bool,
     ) -> PyResult<Self> {
         Ok(InsertParamsBinding {
             rotation_base,
@@ -548,6 +620,8 @@ impl InsertParamsBinding {
             value,
             extra_key,
             cache_salt,
+            request_cache_salt,
+            has_request_cache_salt,
             session_id,
             mamba_value,
             mamba_host_value,
@@ -559,6 +633,17 @@ impl InsertParamsBinding {
             priority,
             track_adopted_ranges,
         })
+    }
+}
+
+impl InsertParamsBinding {
+    fn namespace(&self) -> KeyNamespaceRef<'_> {
+        request_namespace(
+            self.extra_key.as_deref(),
+            self.cache_salt.as_deref(),
+            self.request_cache_salt.as_deref(),
+            self.has_request_cache_salt,
+        )
     }
 }
 
@@ -1122,10 +1207,7 @@ macro_rules! tree_core_methods {
                 let params = InsertParams {
                     rotation_base: params.rotation_base,
                     key,
-                    namespace: KeyNamespaceRef::new(
-                        params.extra_key.as_deref(),
-                        params.cache_salt.as_deref(),
-                    ),
+                    namespace: params.namespace(),
                     session_id: params.session_id.as_deref(),
                     value: value.0,
                     mamba_value,
@@ -1168,10 +1250,7 @@ macro_rules! tree_core_methods {
                 let params = InsertParams {
                     rotation_base: params.rotation_base,
                     key,
-                    namespace: KeyNamespaceRef::new(
-                        params.extra_key.as_deref(),
-                        params.cache_salt.as_deref(),
-                    ),
+                    namespace: params.namespace(),
                     session_id: params.session_id.as_deref(),
                     value: value.0,
                     mamba_value,
@@ -1673,6 +1752,9 @@ macro_rules! tree_core_methods {
                 host_value: PyTensor,
                 hash_value: Vec<String>,
                 cache_salt: Option<String>,
+                request_cache_salt: Option<String>,
+                has_request_cache_salt: bool,
+                rotation_base: Option<i64>,
             ) -> PyResult<InsertResultBinding> {
                 let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
                 let host_value = host_value.0;
@@ -1686,10 +1768,16 @@ macro_rules! tree_core_methods {
                     .detach(move || {
                         self.core().insert_host_in_namespace(
                             node_id,
-                            KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
+                            request_namespace(
+                                extra_key.as_deref(),
+                                cache_salt.as_deref(),
+                                request_cache_salt.as_deref(),
+                                has_request_cache_salt,
+                            ),
                             key,
                             host_value,
                             hash_value,
+                            rotation_base,
                         )
                     })
                     .map_err(tree_core_runtime_error)?;
@@ -1874,6 +1962,30 @@ macro_rules! tree_core_methods {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 py.detach(|| self.core().rotation_base_of(node_id))
+                    .map_err(node_access_error)
+            }
+
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+            ) -> PyResult<Option<i64>> {
+                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
+                py.detach(|| {
+                    self.core().rotation_base_below(
+                        node_id,
+                        KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
+                        &key,
+                    )
+                })
+                .map_err(node_access_error)
+            }
+
+            fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
+                py.detach(|| self.core().rotation_phase_of(node_id))
                     .map_err(node_access_error)
             }
 
@@ -2089,6 +2201,10 @@ macro_rules! tree_core_methods {
                 py.detach(|| self.core().set_is_write_back(is_write_back));
             }
 
+            fn set_mamba_path_cap_counts_host(&self, py: Python<'_>, enabled: bool) {
+                py.detach(|| self.core().set_mamba_path_cap_counts_host(enabled));
+            }
+
             /// The current write-back (vs write-through) policy.
             fn is_write_back(&self, py: Python<'_>) -> bool {
                 self.core_attached(py).is_write_back()
@@ -2130,60 +2246,27 @@ macro_rules! tree_core_methods {
                 py.detach(|| self.core().record_all_cleared_event());
             }
 
+            fn storage_event_metadata(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<(Vec<String>, Py<PyList>)>
+            where
+                for<'py> Vec<K::Atom>: IntoPyObject<'py>,
+            {
+                let (keys, events) = py
+                    .detach(|| self.core().storage_event_metadata(node_id))
+                    .map_err(node_access_error)?;
+                Ok((keys, kv_events_to_py(py, events)?))
+            }
+
             /// Drain the queued placement events as tagged tuples.
             fn take_events(&self, py: Python<'_>) -> PyResult<Py<PyList>>
             where
                 for<'py> Vec<K::Atom>: IntoPyObject<'py>,
             {
                 let events = py.detach(|| self.core().take_events());
-                let list = PyList::empty(py);
-                for event in events {
-                    match event {
-                        KvCacheEvent::BlockStored {
-                            block_hashes,
-                            parent_block_hash,
-                            token_ids,
-                            block_size,
-                            medium,
-                            cache_salt,
-                            session_id,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_stored",
-                                block_hashes,
-                                parent_block_hash,
-                                token_ids,
-                                block_size,
-                                medium.as_str(),
-                                cache_salt.map(|salt| salt.to_string()),
-                                session_id.map(|session_id| session_id.to_string()),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::BlockRemoved {
-                            block_hashes,
-                            medium,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_removed",
-                                block_hashes,
-                                medium.as_str(),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::AllBlocksCleared => {
-                            let item: Py<PyAny> = ("all_blocks_cleared",).into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                    }
-                }
-                Ok(list.unbind())
+                kv_events_to_py(py, events)
             }
 
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock
@@ -3152,7 +3235,7 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, rotation_base = None))]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3162,10 +3245,22 @@ macro_rules! tree_core_binding {
                 host_value: PyTensor,
                 hash_value: Vec<String>,
                 cache_salt: Option<String>,
+                request_cache_salt: Option<String>,
+                has_request_cache_salt: bool,
+                rotation_base: Option<i64>,
             ) -> PyResult<InsertResultBinding> {
                 catch_native_panic(|| {
                     self.inner.insert_host(
-                        py, node_id, extra_key, key, host_value, hash_value, cache_salt,
+                        py,
+                        node_id,
+                        extra_key,
+                        key,
+                        host_value,
+                        hash_value,
+                        cache_salt,
+                        request_cache_salt,
+                        has_request_cache_salt,
+                        rotation_base,
                     )
                 })
             }
@@ -3310,6 +3405,24 @@ macro_rules! tree_core_binding {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 catch_native_panic(|| self.inner.rotation_base_of(py, node_id))
+            }
+
+            #[pyo3(signature = (node_id, extra_key, key, cache_salt = None))]
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+            ) -> PyResult<Option<i64>> {
+                catch_native_panic(|| {
+                    self.inner.rotation_base_below(py, node_id, extra_key, key, cache_salt)
+                })
+            }
+
+            fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
+                catch_native_panic(|| self.inner.rotation_phase_of(py, node_id))
             }
 
             fn dfs_weight_order(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<Vec<usize>> {
@@ -3460,6 +3573,14 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| Ok(self.inner.is_write_back(py)))
             }
 
+            /// Make the per-path Mamba cap count and free host copies; decided at HiCache init.
+            fn set_mamba_path_cap_counts_host(&self, py: Python<'_>, enabled: bool) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_mamba_path_cap_counts_host(py, enabled);
+                    Ok(())
+                })
+            }
+
             /// Set the write-through backup hit threshold; decided at HiCache init.
             fn set_write_through_threshold(&self, py: Python<'_>, threshold: i64) -> PyResult<()> {
                 catch_native_panic(|| {
@@ -3502,6 +3623,11 @@ macro_rules! tree_core_binding {
                     self.inner.record_all_cleared_event(py);
                     Ok(())
                 })
+            }
+
+            /// Get storage keys and their placement-event metadata.
+            fn storage_event_metadata(&self, py: Python<'_>, node_id: NodeId) -> PyResult<(Vec<String>, Py<PyList>)> {
+                catch_native_panic(|| self.inner.storage_event_metadata(py, node_id))
             }
 
             /// Drain the queued placement events as tagged tuples.

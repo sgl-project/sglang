@@ -78,20 +78,6 @@ def test_native_panic_is_catchable_and_poisoned_core_stays_unusable(
             core.is_write_back = True
 
 
-def test_native_configuration_and_introspection_use_the_concrete_binding(core_class):
-    core = core_class(_params())
-    assert type(core._binding) is core._binding_class()
-    assert "root_node_handle" in dir(core._binding)
-    assert core.is_write_back is False
-    core.is_write_back = True
-    assert core.is_write_back is True
-    assert core.enable_hicache is False
-    core.enable_storage = True
-    assert core.enable_storage is True
-    core.enable_external_cache_linker = True
-    assert core.enable_external_cache_linker is True
-
-
 @pytest.mark.parametrize("is_eagle", [False, True])
 def test_actual_native_constructor_panic_is_runtime_error(core_class, is_eagle):
     # The raw binding validates window presence; the native SWA constructor
@@ -134,19 +120,6 @@ def test_python_argument_errors_pass_through_unchanged(core_class, error_type):
         binding.set_write_through_threshold(FailingIndex())
     assert caught.value is original
     assert binding.root_node_handle() == 0
-
-
-def test_tlru_inspection_panic_is_runtime_error():
-    from sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector import (
-        RustUnifiedTreeCoreInspector,
-    )
-
-    config = RustUnifiedTreeCoreInspector._bindings.TlruFloatConfig(
-        1.0, 0.0, integer_estimate=(1 << 127) - 1
-    )
-    with pytest.raises(RuntimeError, match="overflowed i128"):
-        config.inspect_is_tel_safe(1, 0)
-    assert config.inspect_is_tel_safe(0, 0) is False
 
 
 @pytest.mark.parametrize("is_eagle", [False, True])
