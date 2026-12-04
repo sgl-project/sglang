@@ -133,7 +133,7 @@ in the GitHub search bar.
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>GLM-4.5V</strong> (106B) / <strong>GLM-4.1V</strong>(9B)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>zai-org/GLM-4.5V</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>GLM-4.5V and GLM-4.1V-Thinking: Towards Versatile Multimodal Reasoning with Scalable Reinforcement Learning</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use <code>--chat-template glm-4v</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>PaddleOCR-VL</strong> (0.9B, 1.5, 1.6)</td>
@@ -169,7 +169,7 @@ in the GitHub search bar.
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>NVIDIA Nemotron Nano 2.0 VL</strong></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>NVIDIA Nemotron Nano v2 VL enables multi-image reasoning and video understanding, along with strong document intelligence, visual Q&amp;A and summarization capabilities. It builds on Nemotron Nano V2, a hybrid Mamba-Transformer LLM, in order to achieve higher inference throughput in long document and video scenarios.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use <code>--trust-remote-code</code>. You may need to adjust <code>--max-mamba-cache-size</code> [default is 512] to fit memory constraints.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use <code>--trust-remote-code</code>. You may need to adjust <code>--max-mamba-cache-size</code> to fit memory constraints.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>NVIDIA Cosmos3 Reasoner</strong> (Nano)</td>
@@ -422,6 +422,8 @@ Use this option when you have sufficient GPU memory and want to minimize latency
 
 This can reduce GPU memory usage, improve inference speed, and help to avoid OOM, but may impact model performance, thus set a proper value based on your specific use case. The config entries are passed as `images_kwargs`, `videos_kwargs`, and `audio_kwargs` to the HuggingFace processor, so each modality's settings are kept separate and do not collide. Refer to the HuggingFace documentation for your model's processor to understand the available parameters.
 
+For GLM-V models, the per-request `video_url` fields `fps`, `max_frames`, `max_tokens_per_frame`, and `max_image_tokens` can only tighten the deployment's video budget. Larger `fps`, `max_frames`, and `max_image_tokens` values are clamped to the deployment setting, and a `max_tokens_per_frame` that would exceed the video token budget is ignored. Raise the limits with `--mm-process-config` instead.
+
 ### Bidirectional Attention in Multimodal Model Serving
 **Note for serving the Gemma-3 multimodal model**:
 
@@ -434,9 +436,9 @@ python -m sglang.launch_server \
   --model-path google/gemma-3-4b-it \
   --host 0.0.0.0 --port 30000 \
   --enable-multimodal \
-  --dtype bfloat16 --triton-attention-reduce-in-fp32 \
+  --dtype bfloat16 \
   --attention-backend triton \ # Use Triton attention backend
-  --disable-cuda-graph \ # Disable Cuda Graph
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph \ # Disable Cuda Graph
   --chunked-prefill-size -1 # Disable Chunked Prefill
 ```
 

@@ -5,7 +5,6 @@ The frame hand-off itself is covered in
 python/sglang/multimodal_gen/test/unit/test_wan_vae_on_frames.py.
 """
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +23,7 @@ from sglang.multimodal_gen.configs.models.vaes.wanvae import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import HunyuanConfig
 from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
-from sglang.multimodal_gen.configs.sample.sampling_params import DataType
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.utils import _try_save_cuda_video_direct
 from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     AutoencoderKLHunyuanVideo,
@@ -34,7 +33,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import Decodin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
     EncodeWhileDecoding,
 )
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.test.test_utils import CustomTestCase
 
 FPS = 16
@@ -103,11 +101,41 @@ def _video_request(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**fields)
 
 
-@unittest.skipUnless(
-    torch.cuda.is_available() and hasattr(os, "memfd_create"),
-    "needs CUDA and memfd",
-)
+@unittest.skipUnless(condition=torch.cuda.is_available(), reason="needs CUDA")
 class TestStreamedEncode(CustomTestCase):
+    def test_nvenc_stream_muxes_the_frames_actually_written(self):
+        from sglang.multimodal_gen.runtime.entrypoints import utils
+        from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+            NvencVideoEncoder,
+        )
+
+        audio = torch.zeros(800)
+        writer = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp, "audio.mp4"))
+            stream = EncodeWhileDecoding(
+                path,
+                _video_request(num_frames=10),
+                audio=audio,
+                audio_sample_rate=16000,
+                use_nvenc=True,
+            )
+            with (
+                mock.patch.object(
+                    NvencVideoEncoder, "open", return_value=writer
+                ) as open_nvenc,
+                mock.patch.object(utils, "_maybe_mux_audio_into_mp4") as mux_audio,
+            ):
+                stream(torch.zeros((1, 3, 2, 8, 8), device="cuda"))
+                stream(torch.zeros((1, 3, 1, 8, 8), device="cuda"))
+                self.assertEqual(stream.finish(), [path])
+
+        self.assertEqual(writer.write.call_count, 2)
+        self.assertIsNone(open_nvenc.call_args.kwargs["audio"])
+        writer.close.assert_called_once()
+        self.assertEqual(len(mux_audio.call_args.kwargs["frames"]), 3)
+        self.assertIs(mux_audio.call_args.kwargs["audio"], audio)
+
     @torch.no_grad()
     def test_hunyuan_without_callback_matches_one_shot_mp4(self):
         config = HunyuanVAEConfig(
@@ -188,9 +216,7 @@ class TestStreamedEncode(CustomTestCase):
                 )
                 self.assertEqual(one_shot.read_bytes(), streamed.read_bytes())
 
-    @unittest.skipUnless(
-        current_platform.is_cuda(), "streaming is gated on the CUDA platform, not ROCm"
-    )
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA or ROCm device")
     def test_only_file_path_video_requests_stream(self):
         server_args = _server_args()
         stage = _stage(_vae(_vae_config(wan22=False)), server_args)

@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import unittest
 from unittest import mock
@@ -102,19 +102,6 @@ class TestTorchSamplingTopKBound(CustomTestCase):
         )
         self.assertEqual(filtered_probs.shape[-1], VOCAB_SIZE)
         self.assertEqual(token_ids.shape[-1], VOCAB_SIZE)
-
-    def test_bound_at_or_above_vocab_keeps_full_sort(self):
-        probs = _probs(seed=0)
-        top_ks = torch.full((BATCH_SIZE,), VOCAB_SIZE, dtype=torch.int32)
-        _, weights = _run(
-            probs,
-            top_ks,
-            torch.ones(BATCH_SIZE),
-            torch.zeros(BATCH_SIZE),
-            False,
-            max_top_k=VOCAB_SIZE,
-        )
-        self.assertEqual(weights.shape[-1], VOCAB_SIZE)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ import unittest
 
 import requests
 
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kl_multiturn_utils import (
     _extract_output_logprobs,
@@ -84,7 +85,7 @@ from sglang.test.test_utils import (
     unified_radix_tree_server_env,
 )
 
-register_cuda_ci(est_time=3140, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=610, stage="extra-a", runner_config="1-gpu-large")
 
 _MODEL_PATH = os.environ.get("INKLING_TEST_MODEL_PATH", "thinkingmachines/Inkling")
 _MODEL_REVISION = os.environ.get("INKLING_TEST_MODEL_REVISION", "test")
@@ -174,6 +175,8 @@ class TestUnifiedHybridBitExact(CustomTestCase):
     decode-region state reuse in general rather than that regression.
     """
 
+    # The one class on the Python fallback tree core; the others run the default
+    # Rust core.
     tree_core_backend = "python"
 
     @classmethod
@@ -223,7 +226,7 @@ class TestUnifiedHybridBitExact(CustomTestCase):
         self._run(assert_decode_cache_hit)
 
 
-class TestUnifiedHybridLazyBitExact(TestUnifiedHybridBitExact):
+class TestRustUnifiedHybridLazyBitExact(TestUnifiedHybridBitExact):
     """Same exactness bar on the lazy extra-buffer strategy.
 
     Lazy is a different code path, not the same code under a flag: a request
@@ -237,6 +240,8 @@ class TestUnifiedHybridLazyBitExact(TestUnifiedHybridBitExact):
     test_prefill_cache_hit here to 5.56e-06, so this is a guard for that class of
     bug on the lazy path rather than coverage of a path nothing checks.
     """
+
+    tree_core_backend = "rust"
 
     @classmethod
     def setUpClass(cls):
@@ -260,6 +265,8 @@ class TestUnifiedHybridLazyBitExact(TestUnifiedHybridBitExact):
 class TestUnifiedMemoryHybridBitExact(TestUnifiedHybridBitExact):
     """Same exactness bar on the unified memory pool (virtual mamba slot ids)."""
 
+    tree_core_backend = "rust"
+
     @classmethod
     def setUpClass(cls):
         cls.model = _MODEL_PATH
@@ -280,7 +287,7 @@ class TestUnifiedMemoryHybridBitExact(TestUnifiedHybridBitExact):
         )
 
 
-class TestUnifiedHybridHiCacheBitExact(CustomTestCase):
+class TestRustUnifiedHybridHiCacheBitExact(CustomTestCase):
     """Same exactness bar with the host tier in the loop, over interleaved
     branches so hits land at many prefix lengths rather than one aligned one.
 
@@ -293,13 +300,16 @@ class TestUnifiedHybridHiCacheBitExact(CustomTestCase):
     cannot produce a non-aligned hit length, which this regression needs.
     """
 
-    tree_core_backend = "python"
+    tree_core_backend = "rust"
 
     @classmethod
     def setUpClass(cls):
         cls.model = _MODEL_PATH
         cls.base_url = DEFAULT_URL_FOR_TEST
         other_args = _base_args() + [
+            "--hybrid-cache-checkpoints-level",
+            "3",
+            "--enable-metrics",
             "--enable-hierarchical-cache",
             "--hicache-ratio",
             "4",
@@ -367,7 +377,28 @@ class TestUnifiedHybridHiCacheBitExact(CustomTestCase):
         )
 
 
-class TestUnifiedHybridMTPBitExact(CustomTestCase):
+class TestUnifiedHybridHiCacheSlowLoadBitExact(TestRustUnifiedHybridHiCacheBitExact):
+    """A prefill CUDA graph must not replay over a host-to-device load that has not
+    landed; the delay makes the load lose that race every time."""
+
+    @classmethod
+    def setUpClass(cls):
+        with envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.override(50_000_000):
+            super().setUpClass()
+
+    def test_multiturn_decode_cache_hit_branching(self):
+        server_info = requests.get(self.base_url + "/server_info", timeout=30).json()
+        self.assertEqual(server_info["cuda_graph_config"]["prefill"]["backend"], "full")
+        graph_count = _prefill_graph_count(self.base_url)
+        super().test_multiturn_decode_cache_hit_branching()
+        self.assertGreater(
+            _prefill_graph_count(self.base_url),
+            graph_count,
+            "Delayed HiCache test did not replay the configured Full CUDA graph.",
+        )
+
+
+class TestRustUnifiedHybridMTPBitExact(CustomTestCase):
     """Same exactness bar with MTP driving the decode loop.
 
     Speculative decoding advances several tokens per forward, so a track
@@ -385,7 +416,7 @@ class TestUnifiedHybridMTPBitExact(CustomTestCase):
     environment override; a regression there surfaces here as a nonzero KL.
     """
 
-    tree_core_backend = "python"
+    tree_core_backend = "rust"
 
     @classmethod
     def setUpClass(cls):
@@ -451,18 +482,6 @@ class TestRustUnifiedHybridBitExact(TestUnifiedHybridBitExact):
     tree_core_backend = "rust"
 
 
-class TestRustUnifiedHybridLazyBitExact(TestUnifiedHybridLazyBitExact):
-    tree_core_backend = "rust"
-
-
-class TestRustUnifiedHybridHiCacheBitExact(TestUnifiedHybridHiCacheBitExact):
-    tree_core_backend = "rust"
-
-
-class TestRustUnifiedHybridMTPBitExact(TestUnifiedHybridMTPBitExact):
-    tree_core_backend = "rust"
-
-
 class TestUnifiedHybridBufferOnlyBitExact(CustomTestCase):
     """Restore FULL/SWA/Mamba from L3 and compare against recomputed logprobs.
 
@@ -510,7 +529,7 @@ class TestUnifiedHybridBufferOnlyBitExact(CustomTestCase):
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=other_args,
             env=unified_radix_tree_server_env(
-                "python", SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=cls.storage_dir
+                "rust", SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=cls.storage_dir
             ),
         )
         cls.input_ids = [

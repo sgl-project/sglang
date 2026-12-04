@@ -58,12 +58,12 @@ from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight_set_config,
     resolve_safetensors_weight_set,
 )
-from sglang.srt.model_loader.checkpoint_quantization import (
-    resolve_checkpoint_quant_spec,
-)
-from sglang.srt.utils.hf_transformers import (
+from sglang.srt.hf_transformers import (
     check_gguf_file,
     resolve_hf_gguf_reference,
+)
+from sglang.srt.model_loader.checkpoint_quantization import (
+    resolve_checkpoint_quant_spec,
 )
 
 logger = init_logger(__name__)
@@ -720,8 +720,6 @@ def resolve_transformer_quant_load_spec(
                 "Per-layer checkpoint quantization and Nunchaku are mutually exclusive"
             )
         quant_config = checkpoint_quant_config
-    elif getattr(model_cls, "handles_checkpoint_quantization", False):
-        quant_config = None
     else:
         quant_config = _resolve_quant_config(
             hf_config=hf_config,
@@ -731,6 +729,16 @@ def resolve_transformer_quant_load_spec(
             transformer_override_config_path=transformer_override_config_path,
             arch_config=arch_config,
         )
+        if quant_config is not None and not getattr(
+            model_cls, "supports_runtime_quantization", True
+        ):
+            logger.warning(
+                "%s does not support runtime %s quantization; loading the "
+                "checkpoint in its source dtype instead.",
+                model_cls.__name__,
+                _get_quant_config_name(quant_config),
+            )
+            quant_config = None
 
     if quant_config is not None:
         packed = getattr(model_cls, "packed_modules_mapping", None)
@@ -974,6 +982,17 @@ def _resolve_weight_override_quantization(
         reverse_param_names_mapping=reverse_param_names_mapping,
         quant_ignore_remap=quant_ignore_remap,
     )
+    if description_config is None and detected_quantized_tensors:
+        from sglang.multimodal_gen.runtime.layers.quantization.lightx2v_fp8 import (
+            build_lightx2v_fp8_config,
+        )
+
+        description_config = build_lightx2v_fp8_config(safetensors_list)
+        if description_config is not None:
+            logger.info(
+                "Detected LightX2V Qwen-Image rowwise FP8 checkpoint (%d layers)",
+                len(description_config.fp8_layers),
+            )
     return (
         description_config,
         detected_quantized_tensors or description_config is not None,
@@ -1056,7 +1075,8 @@ def _resolve_quant_config(
         # Online-quant convention: for `fp8`, `mxfp4` and `convrot_int8`, a
         # no-arg QuantizationConfig() selects the post-load path -- weights
         # load in source dtype and are quantized in
-        # process_weights_after_loading.
+        # process_weights_after_loading. Only those three configs take
+        # --quantization-ignored-layers.
         quant_cls = get_quantization_config(server_args.quantization)
         quant_kwargs = {}
         if server_args.quantization in {"fp8", "mxfp4", "convrot_int8"}:
