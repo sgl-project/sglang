@@ -2003,6 +2003,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # The forward indexes the prompt's hidden states with these positions;
         # an empty list or an out-of-range position crashes it.
         indices = obj.token_indices_to_pool
+        delimiters = obj.multi_item_delimiter_indices
+        if indices is not None or delimiters is not None:
+            session_params = (
+                obj.session_params if isinstance(obj, GenerateReqInput) else None
+            )
+            session_id = (
+                session_params.get("id")
+                if isinstance(session_params, dict)
+                else (
+                    session_params.id
+                    if isinstance(session_params, SessionParams)
+                    else None
+                )
+            )
+            if session_id is not None:
+                raise ValueError(
+                    "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                    "are not supported with sessions."
+                )
         if indices is None:
             return
         # Only a prompt-only request reads these positions; any other request
