@@ -1678,10 +1678,10 @@ class USPAttention(nn.Module):
         ):
             return None
         qkv_format = None
-        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT:
-            qkv_format = self.attn_impl.ulysses_qkv_format(
-                q, k, v, get_sp_group().ulysses_group
-            )
+        # duck-typed impls that are not AttentionImpl subclasses offer no format
+        offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
         world = get_ulysses_parallel_world_size()
         if (
             qkv_format is None
