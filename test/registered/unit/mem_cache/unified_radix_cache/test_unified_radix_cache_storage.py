@@ -258,6 +258,7 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(
         )
         self.assertEqual(len(decode_req.hicache_restored_kv_indices), 16)
         cache.ready_to_load_host_cache()
+        cache.cache_controller.finish_load_submissions()
         for ack in list(cache.cache_controller.ack_load_queue):
             ack.finish_event.synchronize()
         cache.loading_check()
