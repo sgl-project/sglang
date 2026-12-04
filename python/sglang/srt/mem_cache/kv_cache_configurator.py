@@ -150,7 +150,10 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
         get_disagg().disaggregation_mode != "null"
         or memory_config.enable_hierarchical_cache
     ):
-        if not envs.SGLANG_NPU_COMPACT_DSA_INDEXER.get():
+        if (
+            not envs.SGLANG_NPU_COMPACT_DSA_INDEXER.get()
+            or memory_config.enable_hisparse
+        ):
             return False
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 

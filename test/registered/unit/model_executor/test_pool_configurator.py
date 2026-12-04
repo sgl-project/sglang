@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
+    get_memory,
     get_parallel,
     get_schedule,
     get_server_args,
