@@ -23,6 +23,7 @@ from common_utils import (
 )
 from ray.experimental.tqdm_ray import tqdm
 
+from sglang.kernels.ops.moe.fused_moe_triton_kernels import clear_b_tma_desc_cache
 from sglang.srt.hf_transformers import get_config
 from sglang.srt.layers.moe.fused_moe_triton import override_config
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -89,6 +90,9 @@ def benchmark_config(
     is_gated: bool = True,
     down_config: Optional[Dict[str, Any]] = None,
 ) -> float:
+    # Weights here are per-call, so a cached TMA descriptor only pins the
+    # previous candidate's dead w1/w2; drop them before allocating new ones.
+    clear_b_tma_desc_cache()
     init_dtype = torch.float16 if use_fp8_w8a8 else dtype
     # w2 takes the activation output: half of w1's rows when gated, all of them otherwise
     down_size = shard_intermediate_size // 2 if is_gated else shard_intermediate_size
