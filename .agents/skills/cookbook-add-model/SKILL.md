@@ -229,6 +229,11 @@ diff; Docker mode wraps in `docker run` with the right image; multi-node cells e
 hints + `--nnodes N`; cURL resolves the model name; the NEW badge shows on the new page
 and is gone from same-vendor siblings; the homepage card points to the new model.
 
+**Day-0 recipes:** when a recipe uses flags from a model PR that is not on `main` yet,
+`python3 test/registered/unit/cli/test_serve_backends.py` fails on it. Add each exported
+checkpoint to `BRANCH_ONLY_CLI_MODES` in that file, with a comment naming the model PR;
+that PR removes the entries when it merges.
+
 ## Phase 4 — Interactive testing
 
 The user deploys each cell, runs the benches, and pastes results; you fill the data:
