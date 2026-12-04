@@ -86,6 +86,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
         manager.max_req_len = 100
         manager.max_req_input_len = 94
         manager.num_reserved_tokens = 0
@@ -120,6 +121,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
         manager.max_req_len = 100
         manager.max_req_input_len = 91
         manager.num_reserved_tokens = 3
@@ -491,6 +493,20 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
             await asyncio.gather(*tm._lora_release_tasks)
             self.assertNotIn(obj.rid, tm.rid_to_state)
             self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
+
+            tm.lora_ref_cache = {}
+            missing = GenerateReqInput(
+                text="prompt", rid="missing_lora_rid", lora_path="missing-adapter"
+            )
+            missing.normalize_batch_and_arguments()
+            tm._init_req_state(missing)
+            with self.assertRaisesRegex(ValueError, "missing-adapter"):
+                await tm._validate_and_resolve_lora(missing)
+            state = tm.rid_to_state[missing.rid]
+            self.assertIsNone(tm._release_lora_once(state))
+            tm._handle_abort_req(_make_abort_req(missing.rid))
+            self.assertNotIn(missing.rid, tm.rid_to_state)
+            self.assertFalse(tm._lora_release_tasks)
 
         asyncio.run(drive())
 
