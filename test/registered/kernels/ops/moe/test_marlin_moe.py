@@ -569,6 +569,126 @@ class TestFusedMarlinMoe(CustomTestCase):
                         marlin_output, torch_output, atol=5e-2, rtol=0
                     )
 
+    def test_fused_marlin_moe_expert_parallelism_remote_routes(self):
+        m_list = [1, 16, 128]
+        e_list = [8, 16]
+
+        for m in m_list:
+            for e in e_list:
+                with self.subTest(m=m, e=e):
+                    torch.manual_seed(100)
+
+                    n, k = 256, 256
+                    topk = 2
+                    ep_size = 2
+                    group_size = 128
+                    dtype = torch.bfloat16
+                    quant_type = scalar_types.uint4b8
+
+                    local_e = e // ep_size
+                    e_ids = torch.arange(local_e, device="cuda", dtype=torch.int32)
+                    e_map = torch.full((e,), -1, device="cuda", dtype=torch.int32)
+                    e_map[e_ids] = torch.arange(
+                        local_e, device="cuda", dtype=torch.int32
+                    )
+
+                    a = torch.randn((m, k), device="cuda", dtype=dtype) / 10
+                    w1_full = (
+                        torch.randn((e, 2 * n, k), device="cuda", dtype=dtype) / 20
+                    )
+                    w2_full = torch.randn((e, k, n), device="cuda", dtype=dtype) / 20
+
+                    score = torch.randn((m, e), device="cuda", dtype=dtype)
+                    score[0, e_ids] = -100.0
+
+                    w1 = w1_full[e_ids]
+                    w2 = w2_full[e_ids]
+
+                    w_ref1_l, qweight1_l, scales1_l = [], [], []
+                    for i in range(local_e):
+                        test_perm = torch.randperm(k)
+                        w_ref1, qweight1, scales1, _, _, _ = marlin_quantize(
+                            w1[i].transpose(1, 0),
+                            quant_type,
+                            group_size,
+                            False,
+                            test_perm,
+                        )
+                        w_ref1_l.append(w_ref1.T)
+                        qweight1_l.append(qweight1)
+                        scales1_l.append(scales1)
+
+                    w_ref2_l, qweight2_l, scales2_l = [], [], []
+                    for i in range(local_e):
+                        test_perm = torch.randperm(n)
+                        w_ref2, qweight2, scales2, _, _, _ = marlin_quantize(
+                            w2[i].transpose(1, 0),
+                            quant_type,
+                            group_size,
+                            False,
+                            test_perm,
+                        )
+                        w_ref2_l.append(w_ref2.T)
+                        qweight2_l.append(qweight2)
+                        scales2_l.append(scales2)
+
+                    w_ref1 = stack_and_dev(w_ref1_l)
+                    qweight1 = stack_and_dev(qweight1_l).contiguous()
+                    scales1 = stack_and_dev(scales1_l)
+
+                    w_ref2 = stack_and_dev(w_ref2_l)
+                    qweight2 = stack_and_dev(qweight2_l).contiguous()
+                    scales2 = stack_and_dev(scales2_l)
+
+                    from sglang.srt.layers.moe.topk import fused_topk_torch_native
+
+                    topk_weights, topk_ids = fused_topk_torch_native(
+                        a, score, topk, False
+                    )
+                    local_topk_ids = e_map[topk_ids].to(torch.int32)
+                    self.assertTrue((local_topk_ids == -1).any())
+                    self.assertTrue((local_topk_ids[0] == -1).all())
+
+                    w_ref1_full = w1_full.clone()
+                    w_ref2_full = w2_full.clone()
+                    w_ref1_full[e_ids] = w_ref1
+                    w_ref2_full[e_ids] = w_ref2
+
+                    torch_output = torch_moe(
+                        a,
+                        w_ref1_full,
+                        w_ref2_full,
+                        score,
+                        topk,
+                        global_num_experts=e,
+                        expert_map=e_map,
+                    )
+
+                    marlin_output = fused_marlin_moe(
+                        a,
+                        qweight1,
+                        qweight2,
+                        scales1,
+                        scales2,
+                        score,
+                        topk_weights,
+                        local_topk_ids,
+                        global_num_experts=e,
+                        expert_map=e_map,
+                        num_bits=4,
+                        is_k_full=True,
+                    )
+
+                    torch.testing.assert_close(
+                        marlin_output, torch_output, atol=5e-2, rtol=0
+                    )
+                    torch.testing.assert_close(
+                        marlin_output[0],
+                        torch.zeros_like(marlin_output[0]),
+                        atol=0,
+                        rtol=0,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
