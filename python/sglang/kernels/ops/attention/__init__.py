@@ -250,6 +250,15 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="dsv4.cute_sparse_mla_h16",
 )
+# Only Qwen4-35B-A3B's QSA prefill on SM90 (16 q / 2 KV heads, d 256, bf16 KV, 2051
+# positions per row); sparse_attn's Triton kernels serve every other configuration
+# (gate: srt qsa/sm90_prefill).
+register_op(
+    "attention.qsa_tile_union_prefill_sm90",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+    module="qsa_prefill.tile_union_sm90",
+)
 for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
     ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),
