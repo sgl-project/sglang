@@ -11,10 +11,13 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch.nn as nn
 
+from sglang.srt.configs.model_config import ModelImpl
+from sglang.srt.model_loader import utils as loader_utils
 from sglang.srt.models import registry as registry_module
 from sglang.srt.models.registry import _ModelRegistry
 from sglang.test.test_utils import CustomTestCase
@@ -85,6 +88,40 @@ class TestLazyDefaultModels(CustomTestCase):
         with self.assertRaises(ValueError):
             self.registry.register("another.models")
         self.assertEqual(self.import_calls, [DEFAULT_PACKAGE, "another.models"])
+
+
+class TestPreviouslySupportedModels(CustomTestCase):
+    def setUp(self):
+        patcher = patch.dict(
+            registry_module._PREVIOUSLY_SUPPORTED_MODELS, {"RemovedArch": "1.0.0"}
+        )
+        self.addCleanup(patcher.stop)
+        patcher.start()
+
+    def _model_config(self, model_impl):
+        return SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["RemovedArch"]),
+            quantization=None,
+            model_impl=model_impl,
+        )
+
+    def test_removed_arch_names_its_last_release(self):
+        """A removed architecture must not load on the Transformers fallback silently."""
+        with self.assertRaisesRegex(
+            ValueError, "RemovedArch was supported in SGLang until v1.0.0"
+        ):
+            loader_utils.get_model_architecture(self._model_config(ModelImpl.AUTO))
+
+    def test_removed_arch_loads_with_explicit_transformers_impl(self):
+        with patch.object(
+            loader_utils,
+            "resolve_transformers_arch",
+            return_value=["TransformersForCausalLM"],
+        ):
+            _, arch = loader_utils.get_model_architecture(
+                self._model_config(ModelImpl.TRANSFORMERS)
+            )
+        self.assertEqual(arch, "TransformersForCausalLM")
 
 
 if __name__ == "__main__":

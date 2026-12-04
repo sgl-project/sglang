@@ -15,6 +15,10 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
+# Architectures whose native model file was removed,
+# mapped to the last release that shipped it.
+_PREVIOUSLY_SUPPORTED_MODELS: Dict[str, str] = {}
+
 
 @dataclass
 class _ModelRegistry:
@@ -50,6 +54,16 @@ class _ModelRegistry:
 
     def is_arch_supported(self, architecture: str) -> bool:
         return architecture in self.models or architecture in self.get_supported_archs()
+
+    def raise_for_previously_supported(self, architectures: List[str]):
+        for arch in architectures:
+            if arch in _PREVIOUSLY_SUPPORTED_MODELS:
+                raise ValueError(
+                    f"Model architecture {arch} was supported in SGLang until "
+                    f"v{_PREVIOUSLY_SUPPORTED_MODELS[arch]} and has been removed. "
+                    "Use that version or older, or pass --model-impl transformers "
+                    "to run it on the Transformers backend."
+                )
 
     def _raise_for_unsupported(self, architectures: List[str]):
         all_supported_archs = self.get_supported_archs()

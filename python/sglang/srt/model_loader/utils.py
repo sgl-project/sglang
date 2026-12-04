@@ -228,6 +228,8 @@ def get_model_architecture(model_config: ModelConfig) -> Tuple[Type[nn.Module], 
     if model_config.model_impl == ModelImpl.MINDSPORE:
         architectures = ["MindSporeForCausalLM"]
     elif not is_native_supported or model_config.model_impl == ModelImpl.TRANSFORMERS:
+        if model_config.model_impl != ModelImpl.TRANSFORMERS:
+            ModelRegistry.raise_for_previously_supported(architectures)
         architectures = resolve_transformers_arch(model_config, architectures)
     model_cls, resolved_arch = ModelRegistry.resolve_model_cls(architectures)
     setattr(model_config, "_resolved_model_arch", resolved_arch)
