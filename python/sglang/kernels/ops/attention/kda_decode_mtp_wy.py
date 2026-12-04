@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compact SM100/SM107 verify-only KDA MTP decode kernel (1xTF32 tcgen05 WY form).
+"""Compact SM107 verify-only KDA MTP decode kernel (1xTF32 tcgen05 WY form).
 
-Implements the exact same ReplaySSM verify contract as ``kda_decode_mtp.py``
+Implements the same ReplaySSM verify contract as ``kda_decode_mtp.py``
 (read-only ``h0``, BF16 output ``o``, ReplaySSM rings + intermediate conv
 windows, optional fused gated RMSNorm), replacing the serial CUDA-core Phase 2
 recurrence with a 3-MMA 1xTF32 tcgen05 WY chunk form:
@@ -11,10 +11,12 @@ recurrence with a 3-MMA 1xTF32 tcgen05 WY chunk form:
   * Forward-sub: ``V' = (I + diag(beta) L)^-1 diag(beta) (V - U0)``
   * GEMM4: ``O_delta  = V' @ B^T``  (128 x 16), ``O = O0 + O_delta``
 
-Because state commit remains in the bit-identical ReplaySSM exact fold, no
-``S0_lo`` sweep, ``GEMM2``, TMA state store, or lagged-state protocol is needed.
-Total TMEM is 192 cols (<= 256) and SMEM is ~81 KB (<= 114 KB), so a single
-512-thread kernel runs 2 CTAs/SM natively on SM100/SM107.
+Verify outputs use 1xTF32 tensor-core arithmetic (``rel_rms < 5e-3`` vs FP32
+CUDA-core), while state commit remains in the bit-identical ReplaySSM exact
+fold so no ``S0_lo`` sweep, ``GEMM2``, TMA state store, or lagged-state
+protocol is needed. Total TMEM is 192 cols (<= 256) and SMEM is ~69-98 KB
+depending on ``num_spec`` (<= 114 KB), so a single 512-thread kernel runs 2
+CTAs/SM natively on SM107.
 """
 
 from __future__ import annotations
@@ -25,11 +27,15 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
-from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+from sglang.kernels.ops.attention.kda_decode_mtp import (
+    _cute_tensor,
+    _fits_32bit_stride,
+    _tensor_layout_key,
+)
 
 WARP_SIZE = 32
 NUM_THREADS = 512
@@ -82,13 +88,22 @@ def _tcgen05_fence_after(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def _tmem_ld_x1(taddr, *, loc=None, ip=None) -> cutlass.Float32:
+def _tmem_ld2_add(taddr0, taddr1, *, loc=None, ip=None) -> cutlass.Float32:
     return cutlass.Float32(
         llvm.inline_asm(
             T.f32(),
-            [cutlass.Int32(taddr).ir_value(loc=loc, ip=ip)],
-            "tcgen05.ld.sync.aligned.32x32b.x1.b32 {$0}, [$1];",
-            "=f,r",
+            [
+                cutlass.Int32(taddr0).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(taddr1).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n"
+            "  .reg .f32 v0, v1;\n"
+            "  tcgen05.ld.sync.aligned.32x32b.x1.b32 {v0}, [$1];\n"
+            "  tcgen05.ld.sync.aligned.32x32b.x1.b32 {v1}, [$2];\n"
+            "  tcgen05.wait::ld.sync.aligned;\n"
+            "  add.f32 $0, v0, v1;\n"
+            "}",
+            "=f,r,r",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -171,7 +186,7 @@ def kda_decode_mtp_wy_kernel(
 
     smem = cutlass.utils.SmemAllocator()
     sRegion = smem.allocate_tensor(
-        cutlass.Float32, cute.make_layout((REGION_FLOATS,)), 128
+        cutlass.Float32, cute.make_layout((REGION_FLOATS,)), 1024
     )
     sQ = smem.allocate_tensor(cutlass.Float32, cute.make_layout((T_LOOP, HEAD_DIM)), 16)
     sK = smem.allocate_tensor(cutlass.Float32, cute.make_layout((T_LOOP, HEAD_DIM)), 16)
@@ -207,10 +222,6 @@ def kda_decode_mtp_wy_kernel(
             cute.arch.mbarrier_init(mbar_ld, 1)
             cute.arch.mbarrier_init(mbar1, 1)
             cute.arch.mbarrier_init(mbar4, 1)
-        cute.arch.alloc_tmem(TMEM_COLS, tmem_holder)
-        # Release the alloc permit immediately so the SM's second CTA can
-        # allocate its 256 TMEM columns concurrently.
-        cute.arch.relinquish_tmem_alloc_permit()
     cute.arch.mbarrier_init_fence()
     cute.arch.barrier()
 
@@ -335,7 +346,7 @@ def kda_decode_mtp_wy_kernel(
                 for i in cutlass.range_constexpr(VEC_SIZE):
                     sQ[i_t, i * 32 + in_warp_tid] = r_tmp[i] * rq
                 for _a in cutlass.range_constexpr(3):
-                    nx = bos + cutlass.min(i_t + 1 + _a, T_LOOP - 1)
+                    nx = bos + cutlass.min(i_t + 1 + _a, n_tok - 1)
                     for i in cutlass.range_constexpr(VEC_SIZE):
                         xn = cutlass.Float32(x_q[0, nx, i_hv, i * 32 + in_warp_tid])
                         r_win[0 * VEC_SIZE + i] = r_win[1 * VEC_SIZE + i]
@@ -393,7 +404,7 @@ def kda_decode_mtp_wy_kernel(
                     sBeta[i_t] = bv
                     ring_beta[ring_slot, i_hv, i_t] = bv
                 for _a in cutlass.range_constexpr(3):
-                    nx = bos + cutlass.min(i_t + 1 + _a, T_LOOP - 1)
+                    nx = bos + cutlass.min(i_t + 1 + _a, n_tok - 1)
                     for i in cutlass.range_constexpr(VEC_SIZE):
                         xn = cutlass.Float32(x_k[0, nx, i_hv, i * 32 + in_warp_tid])
                         r_win[0 * VEC_SIZE + i] = r_win[1 * VEC_SIZE + i]
@@ -449,7 +460,7 @@ def kda_decode_mtp_wy_kernel(
                             cutlass.BFloat16(r_win[w * VEC_SIZE + i])
                         )
                 for _a in cutlass.range_constexpr(3):
-                    nx = bos + cutlass.min(i_t + 1 + _a, T_LOOP - 1)
+                    nx = bos + cutlass.min(i_t + 1 + _a, n_tok - 1)
                     for i in cutlass.range_constexpr(VEC_SIZE):
                         xn = cutlass.Float32(x_v[0, nx, i_hv, i * 32 + in_warp_tid])
                         r_win[0 * VEC_SIZE + i] = r_win[1 * VEC_SIZE + i]
@@ -457,6 +468,14 @@ def kda_decode_mtp_wy_kernel(
                         r_win[2 * VEC_SIZE + i] = xn
 
     # ---- Phase 2: 1xTF32 tcgen05 WY chunk form.
+    # Allocate TMEM after griddepcontrol_wait() so PDL cannot deadlock with a
+    # preceding kernel that allocates TMEM after launch_dependents.
+    if warp_idx == 0:
+        cute.arch.alloc_tmem(TMEM_COLS, tmem_holder)
+        # Release the alloc permit immediately so the SM's second CTA can
+        # allocate its 256 TMEM columns concurrently.
+        cute.arch.relinquish_tmem_alloc_permit()
+    cute.arch.barrier()
     tmem_ptr = cute.arch.retrieve_tmem_ptr(cutlass.Float32, 16, tmem_holder)
     pool = cutlass.utils.TmemBufferPool(tmem_ptr, TMEM_COLS)
     tX_frag = tiled_mma1.make_fragment_A(
@@ -729,8 +748,7 @@ def kda_decode_mtp_wy_kernel(
     for jw in cutlass.range_constexpr((T_LOOP + 3) // 4):
         t_out = wg + 4 * jw
         if cutlass.const_expr(T_LOOP % 4 == 0) or t_out < T_LOOP:
-            o_val = _tmem_ld_x1(d1q_col + t_out) + _tmem_ld_x1(d4_col + t_out)
-            cute.arch.fence_view_async_tmem_load()
+            o_val = _tmem_ld2_add(d1q_col + t_out, d4_col + t_out)
             if cutlass.const_expr(APPLY_ONORM):
                 sVall[t_out * HEAD_DIM + v_row] = o_val
             else:
@@ -853,7 +871,7 @@ def _run_kda_decode_mtp_wy(
     )
 
     t_loop = 1 + NUM_SPEC
-    smem_bytes = (REGION_FLOATS + 4 * t_loop * HEAD_DIM + t_loop) * 4 + 512
+    smem_bytes = (REGION_FLOATS + 4 * t_loop * HEAD_DIM + t_loop) * 4 + 1536
     kda_decode_mtp_wy_kernel(
         tma_atom_l,
         mS_tma,
@@ -917,37 +935,7 @@ _WY_COMPILED = get_jit_cache(
 )
 
 
-def _fits_32bit_stride(tensor):
-    max_offset = int(tensor.storage_offset())
-    for size, stride in zip(tensor.shape, tensor.stride()):
-        if abs(int(stride)) > 2**31 - 1:
-            return False
-        if size:
-            max_offset += (int(size) - 1) * abs(int(stride))
-            if max_offset > 2**31 - 1:
-                return False
-    return True
-
-
-def _cute_tensor(tensor, *, dynamic=True, fits_32bit_stride=None):
-    if tensor.requires_grad:
-        tensor = tensor.detach()
-    if fits_32bit_stride is None:
-        fits_32bit_stride = _fits_32bit_stride(tensor)
-    value = from_dlpack(
-        tensor,
-        assumed_align=16,
-        use_32bit_stride=fits_32bit_stride,
-    )
-    leading_dim = next(
-        (dim for dim, stride in enumerate(tensor.stride()) if stride == 1), None
-    )
-    if not dynamic or leading_dim is None:
-        return value
-    return value.mark_layout_dynamic(leading_dim)
-
-
-def fused_kda_decode_mtp_wy(
+def _fused_kda_decode_mtp_wy(
     *,
     x_q,
     x_k,
@@ -1039,11 +1027,7 @@ def fused_kda_decode_mtp_wy(
         float(onorm_eps) if apply_onorm else 0.0,
         float(scale),
         float(lower_bound),
-        state_bf16,
-        *(
-            (t.device, t.dtype, tuple(t.shape), tuple(t.stride()), fits)
-            for t, fits in zip(args, fits_32bit)
-        ),
+        *(_tensor_layout_key(t, fits) for t, fits in zip(args, fits_32bit)),
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     compiled = _WY_COMPILED[key] if key in _WY_COMPILED else None

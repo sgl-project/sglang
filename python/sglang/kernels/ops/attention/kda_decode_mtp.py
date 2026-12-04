@@ -1018,7 +1018,7 @@ def _run_kda_decode_mtp_dspark(
     )
 
 
-def _block_threads(*, H: int, N: int, num_spec: int = 1) -> int:
+def _block_threads(*, H: int, N: int, num_spec: int, cache_ring: bool) -> int:
     """Pick the block width for this grid.
 
     The grid is (H, N). Below one wave every SM gets a single block whatever
@@ -1029,12 +1029,12 @@ def _block_threads(*, H: int, N: int, num_spec: int = 1) -> int:
 
     Measured on GB300 (152 SMs, H=12, num_spec=5): N=1 -8.8%, N=8 -11.3%,
     but N=64 +47.3%.
-    On SM107 (VR200, 212 SMs, H=12, num_spec=7), the narrow block with
-    ld.global.nc phase-1 loads and 2x (instead of 4x) q/k conv warps beats
-    the wide block even below one wave (N=4 -5.7%, N=8 -6.5%, N=16 -5.8%).
+    On SM107 (VR200, 212 SMs, H=12, num_spec=7, ReplaySSM ring), the narrow
+    block with ld.global.nc phase-1 loads and 2x (instead of 4x) q/k conv warps
+    beats the wide block even below one wave (N=4 -5.7%, N=8 -6.5%, N=16 -5.8%).
     """
     arch = current_arch()
-    if num_spec > 0 and arch.is_sm(10, 7):
+    if cache_ring and num_spec > 0 and arch.is_sm(10, 7):
         return BLOCK_THREADS_NARROW
     return BLOCK_THREADS_WIDE if H * N <= arch.num_sms else BLOCK_THREADS_NARROW
 
@@ -1246,49 +1246,49 @@ def fused_kda_decode_mtp_dspark(
         if onorm_gate.dtype != torch.bfloat16 or onorm_weight.dtype != torch.float32:
             raise ValueError("expected output-norm gate=bf16 and weight=fp32")
     arch = current_arch()
-    if (
-        cache_ring
-        and 1 <= num_spec <= 15
-        and H * N > arch.num_sms
-        and arch.is_sm(10, 7)
-    ):
+    if cache_ring and H * N > arch.num_sms and arch.is_sm(10, 7):
         from sglang.kernels.ops.attention.kda_decode_mtp_wy import (
-            fused_kda_decode_mtp_wy,
+            MAX_NUM_SPEC,
+            _fused_kda_decode_mtp_wy,
         )
 
-        return fused_kda_decode_mtp_wy(
-            x_q=x_q,
-            x_k=x_k,
-            x_v=x_v,
-            w_q=w_q,
-            w_k=w_k,
-            w_v=w_v,
-            cs_q=cs_q,
-            cs_k=cs_k,
-            cs_v=cs_v,
-            g=g,
-            beta=beta,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            recurrent_state=recurrent_state,
-            intermediate_state_indices=intermediate_state_indices,
-            intermediate_conv_q=intermediate_conv_q,
-            intermediate_conv_k=intermediate_conv_k,
-            intermediate_conv_v=intermediate_conv_v,
-            ssm_state_indices=ssm_state_indices,
-            cu_seqlens=cu_seqlens,
-            lower_bound=lower_bound,
-            replayssm_rawv=replayssm_rawv,
-            replayssm_rawk=replayssm_rawk,
-            replayssm_g=replayssm_g,
-            replayssm_beta=replayssm_beta,
-            scale=scale,
-            onorm_gate=onorm_gate,
-            onorm_weight=onorm_weight,
-            onorm_eps=onorm_eps,
-            replayssm_ring_indices=replayssm_ring_indices,
-        )
-    block_threads = _block_threads(H=H, N=N, num_spec=num_spec)
+        if (
+            1 <= num_spec <= MAX_NUM_SPEC
+            and abs(lower_bound) * (num_spec // 2 + 1) < 64.0
+        ):
+            return _fused_kda_decode_mtp_wy(
+                x_q=x_q,
+                x_k=x_k,
+                x_v=x_v,
+                w_q=w_q,
+                w_k=w_k,
+                w_v=w_v,
+                cs_q=cs_q,
+                cs_k=cs_k,
+                cs_v=cs_v,
+                g=g,
+                beta=beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                recurrent_state=recurrent_state,
+                intermediate_state_indices=intermediate_state_indices,
+                intermediate_conv_q=intermediate_conv_q,
+                intermediate_conv_k=intermediate_conv_k,
+                intermediate_conv_v=intermediate_conv_v,
+                ssm_state_indices=ssm_state_indices,
+                cu_seqlens=cu_seqlens,
+                lower_bound=lower_bound,
+                replayssm_rawv=replayssm_rawv,
+                replayssm_rawk=replayssm_rawk,
+                replayssm_g=replayssm_g,
+                replayssm_beta=replayssm_beta,
+                scale=scale,
+                onorm_gate=onorm_gate,
+                onorm_weight=onorm_weight,
+                onorm_eps=onorm_eps,
+                replayssm_ring_indices=replayssm_ring_indices,
+            )
+    block_threads = _block_threads(H=H, N=N, num_spec=num_spec, cache_ring=cache_ring)
     out = torch.empty_like(x_v)
     args = (
         recurrent_state,
