@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.k
     extract_all_tiles,
     latent_tile_grid_from_pixel_grid,
     stitch_tiles_hanning,
+    tile_hann_window,
 )
 
 LatentUpscaleFn = Callable[[torch.Tensor], torch.Tensor]
@@ -262,6 +263,25 @@ def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
     out = torch.empty(
         (channels, frames, height * scale, width * scale), dtype=torch.uint8
     )
+    tile = tiles[0]
+    if (
+        len(tiles) == 1
+        and plan.pixel_grid.tops == (0,)
+        and plan.pixel_grid.lefts == (0,)
+        and tile.dtype == torch.uint8
+        and tile.device.type == "cpu"
+        and tile.shape[-2:] == out.shape[-2:]
+    ):
+        # FP32 windowing affects uint8 truncation even with a single tile.
+        # Repeat the reference multiply and divide, omitting the zero-filled accumulators.
+        weight = tile_hann_window(*tile.shape[-2:], tile.device)
+        divisor = weight.masked_fill(weight == 0, 1)
+        for start in range(0, frames, STITCH_FRAME_CHUNK):
+            stop = min(start + STITCH_FRAME_CHUNK, frames)
+            values = tile[:, start:stop] * weight
+            out[:, start:stop].copy_(values.div_(divisor).clamp_(0, 255))
+        return out
+
     for start in range(0, frames, STITCH_FRAME_CHUNK):
         stop = min(start + STITCH_FRAME_CHUNK, frames)
         blended = stitch_tiles_hanning(
