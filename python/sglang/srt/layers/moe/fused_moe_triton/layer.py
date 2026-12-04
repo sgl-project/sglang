@@ -502,6 +502,8 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._musa_mega_moe_canonical = False
+        self._musa_mega_moe_source_key = None
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Read at construction: the model's MoE choices carry the draft's own value.
