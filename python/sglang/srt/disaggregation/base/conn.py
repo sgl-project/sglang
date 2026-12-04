@@ -235,10 +235,6 @@ class BaseKVSender(ABC):
     def pop_decode_prefix_len(self) -> int:
         return 0
 
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        """Optional page-aligned limit for one scheduler KV send."""
-        return None
-
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
         """Return backend-specific transfer metrics for this sender."""
@@ -257,6 +253,11 @@ class BaseKVSender(ABC):
         Raise an exception if the kv cache transfer fails.
         """
         ...
+
+    def failed_by_requested_abort(self) -> bool:
+        """Whether this rank's failure is an abort the client or decode asked
+        for; read-only, unlike failure_exception, which consumes the failure."""
+        return False
 
     def clear(self):
         """

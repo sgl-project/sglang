@@ -90,7 +90,9 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_reduce,
+    dp_attn_tp_shard,
     dp_gather_replicate,
+    dp_shard_sizes,
     dp_slot_in,
     get_global_dp_buffer_len,
     is_allocation_symmetric,
@@ -393,31 +395,6 @@ def _flashinfer_hc_pre(
 
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-
-
-def _tbo_collective_sizes(
-    rank_sizes: List[int], attn_tp_size: int
-) -> Tuple[List[int], List[int]]:
-    # Collapse attention-TP replicas into DP counts and split each count into TP shards.
-    if attn_tp_size < 1 or len(rank_sizes) % attn_tp_size != 0:
-        raise ValueError(f"Invalid TBO topology: {len(rank_sizes)=}, {attn_tp_size=}")
-
-    dp_sizes = []
-    tp_sizes = []
-    for start in range(0, len(rank_sizes), attn_tp_size):
-        replicas = rank_sizes[start : start + attn_tp_size]
-        if any(size != replicas[0] for size in replicas):
-            raise ValueError(f"TBO token counts differ within attention TP: {replicas}")
-        if replicas[0] % attn_tp_size != 0:
-            raise ValueError(
-                f"TBO token count {replicas[0]} is not divisible by "
-                f"attention TP size {attn_tp_size}"
-            )
-        dp_sizes.append(replicas[0])
-        tp_sizes.extend([replicas[0] // attn_tp_size] * attn_tp_size)
-    return dp_sizes, tp_sizes
-
-
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -3271,6 +3248,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         boundary_mhc_fusions: bool = True,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.hc_stats_stream = hc_stats_stream
         self.config = config
         self.hidden_size = config.hidden_size
@@ -3673,7 +3651,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """The MoE counterpart of `_can_fuse_attn_mhc`."""
         return (
             mhc.fused_mhc_tp_ok(self.mlp.tp_size)
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and not self.mlp._shared_expert_tp1
             and not should_skip_post_experts_all_reduce(is_tp_path=True)
             and mhc.can_fuse_post(self.hc_cfg)
@@ -3856,7 +3834,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         )
         state.hidden_states_after_input_norm = hidden_states
         state.attn_x_quant = residual_batch.written_residual(forward_batch).quantized
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(
             dict(
@@ -3948,6 +3926,7 @@ class DeepseekV4Model(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.hidden_size = config.hidden_size
@@ -4337,7 +4316,7 @@ class DeepseekV4Model(nn.Module):
                     hidden_states = residual_batch.set_written(state, forward_batch)
                 input_ids = tail.rows(input_ids)
                 if not (
-                    get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
+                    get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none()
                 ):
                     input_ids_global = tail.rows(input_ids_global)
                 positions = tail.positions
@@ -4374,7 +4353,7 @@ class DeepseekV4Model(nn.Module):
                 return residual, pre, None
             if late_dp_counts is not None and i == self.late_layer_start:
                 saved_dp = enter_late_layer_dp(forward_batch, late_dp_counts)
-                if get_moe_a2a_backend().is_none():
+                if self.moe_a2a_backend.is_none():
                     # Full-prefill IDs are not indexed by this rank's tail rows.
                     input_ids_global = (
                         _gather_late_layer_ids(input_ids, late_dp_counts, forward_batch)
@@ -4471,7 +4450,7 @@ class DeepseekV4Model(nn.Module):
         from sglang.srt.layers.moe import is_tbo_enabled
 
         path_ok = not is_cp_active(forward_batch) and (
-            not get_moe_a2a_backend().is_none()
+            not self.moe_a2a_backend.is_none()
             or (
                 get_parallel().attn_cp_size == 1
                 and get_parallel().attn_dp_size > 1
@@ -4527,7 +4506,7 @@ class DeepseekV4Model(nn.Module):
         # per-rank locally (not synced). All-gather both ubatches' padded lengths
         # once across DP ranks, then populate each child's global_num_tokens +
         # global_dp_buffer_len so the gatherv/reduce_scatterv buffers size correctly.
-        if get_moe_a2a_backend().is_none() and get_parallel().attn_dp_size > 1:
+        if self.moe_a2a_backend.is_none() and get_parallel().attn_dp_size > 1:
             tp_group = get_parallel().tp_group
             world = tp_group.world_size
             attn_tp_size = get_parallel().attn_tp_size
@@ -4545,12 +4524,11 @@ class DeepseekV4Model(nn.Module):
             tp_group.all_gather_into_tensor(gathered, local_lens)
             gathered_cpu = gathered.tolist()
             dp_rank = get_parallel().attn_dp_rank
-            attn_tp_rank = get_parallel().attn_tp_rank
             parent_sizes = forward_batch.global_num_tokens_cpu
             parent_dp_offset = sum(parent_sizes[: dp_slot_in(parent_sizes)])
             for idx, child in enumerate(children):
                 rank_sizes = [gathered_cpu[r][idx] for r in range(world)]
-                dp_sizes, tp_sizes = _tbo_collective_sizes(rank_sizes, attn_tp_size)
+                dp_sizes, tp_sizes = dp_shard_sizes(rank_sizes, attn_tp_size)
                 child.global_num_tokens_cpu = dp_sizes
                 child.global_num_tokens_gpu = gathered[::attn_tp_size, idx].contiguous()
                 child.global_dp_buffer_len = sum(dp_sizes)
@@ -4570,15 +4548,14 @@ class DeepseekV4Model(nn.Module):
                     padded_ids = local_ids[:rows]
                 else:
                     padded_ids = local_ids
-                local_ids_shard = padded_ids.tensor_split(attn_tp_size)[
-                    attn_tp_rank
-                ].contiguous()
                 gids = torch.empty(
                     (sum(dp_sizes),),
                     dtype=local_ids.dtype,
                     device=local_ids.device,
                 )
-                tp_group.all_gatherv(local_ids_shard, sizes=tp_sizes, output=gids)
+                tp_group.all_gatherv(
+                    dp_attn_tp_shard(padded_ids, tp_sizes), sizes=tp_sizes, output=gids
+                )
                 child._tbo_global_input_ids = gids
 
         try:
@@ -4645,7 +4622,7 @@ class DeepseekV4Model(nn.Module):
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
 
-        if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
+        if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
                 dtype=input_ids.dtype,
@@ -5085,8 +5062,8 @@ class DeepseekV4ForCausalLM(
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """V4 only fuses when explicitly asked to, and then the checkpoint must
-        carry exactly one shared expert. Asked by the loader before any layer is
-        built."""
+        carry exactly one shared expert. Asked once per model role, before the
+        model is built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
         if quant_blocks_shared_experts_fusion(quant_config):

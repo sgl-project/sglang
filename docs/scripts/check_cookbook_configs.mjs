@@ -24,6 +24,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseFrontmatter } from "./gen_cookbook_model_index.mjs";
+
 const SNIPPETS = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "snippets");
 const CONFIGS = join(SNIPPETS, "configs");
 const DIFFUSION_COOKBOOK = join(SNIPPETS, "..", "..", "cookbook", "diffusion");
@@ -517,8 +519,12 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
 
   const where = relative(join(SNIPPETS, "..", ".."), path);
   const src = readFileSync(path, "utf8");
+  // Robot action policies (`modalities: [action]`) follow their own page layout.
+  const modalities = parseFrontmatter(src)?.modalities;
+  const isActionOnly = Array.isArray(modalities) && modalities.length === 1 && modalities[0] === "action";
   const quickStart = /^## 1\. Quick start\s*$/m.exec(src);
   const legacyIntroduction = /^## 1\. Model Introduction\s*$/m.exec(src);
+  if (isActionOnly && !quickStart && legacyIntroduction) continue;
   const sectionOne = quickStart || legacyIntroduction;
   if (!sectionOne) {
     fail(where, "missing `## 1. Quick start` or legacy `## 1. Model Introduction` heading");
@@ -561,8 +567,14 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
 
   const introStart = capabilityHeading.index + capabilityHeading[0].length;
   const rest = src.slice(introStart);
-  const boundaries = ["\n|", "\n<Warning", "\n<Note", quickStart ? "\n## 3" : "\n## 2"]
-    .map((marker) => rest.indexOf(marker))
+  const boundaries = [
+    /\n[ \t]*\|/,
+    /\n[ \t]*<table\b/i,
+    /\n[ \t]*<Warning\b/,
+    /\n[ \t]*<Note\b/,
+    quickStart ? /\n[ \t]*## 3\b/ : /\n[ \t]*## 2\b/,
+  ]
+    .map((pattern) => rest.search(pattern))
     .filter((i) => i >= 0);
   const lead = rest.slice(0, boundaries.length ? Math.min(...boundaries) : rest.length).trim();
   const paragraphs = lead.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);

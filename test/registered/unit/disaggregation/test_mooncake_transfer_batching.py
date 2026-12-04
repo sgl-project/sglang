@@ -49,12 +49,12 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             transfer_infos={room: sessions for room in rooms},
             transfer_queues=queues,
             send_record=MagicMock(),
+            _send_records={},
             note_send_enqueued=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        manager._queue_transfer_chunk = partial(
-            MooncakeKVManager._queue_transfer_chunk, manager
-        )
+        for name in ("_hold_until_transfer_info", "_queue_transfer_chunk"):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queued_rooms
 
     @staticmethod
@@ -776,7 +776,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                     trace_ctx=MagicMock(),
                     conclude_state=None,
                     _transfer_start_time=None,
-                    _early_send_wait_event=ready,
+                    _next_send_wait_event=ready,
                     _prepare_send_indices=lambda ids, state: (
                         ids,
                         slice(0, 1),
@@ -931,6 +931,61 @@ class TestMooncakeEarlySend(CustomTestCase):
                 manager, queue, MagicMock(), staging_buffer=object()
             )
         self.assertEqual(order, ["wait", "gather"])
+
+
+class TestMooncakeDcpPackWindows(CustomTestCase):
+    def test_failed_window_fails_the_last_chunk(self):
+        manager, queue = TestMooncakeEarlySend._worker(None)
+        chunk = queue.get_nowait()
+        queue.get_nowait()
+        # Request pages 2-4 hold 10 tokens; a window holds 2 pages.
+        chunk.prefill_kv_indices = np.array([7, 8, 9])
+        chunk.index_slice = slice(2, 5)
+        chunk.is_last_chunk = True
+        chunk.num_kv_tokens = 10
+        chunk.state_indices = [[3]]
+        queue.put(chunk)
+        queue.put(None)
+        vars(manager.transfer_infos[1]["peer"]).update(
+            decode_prefix_len=8, endpoint="127.0.0.1", dst_port=1
+        )
+        vars(manager.decode_kv_args_table["peer"]).update(
+            requires_dcp_relayout=True,
+            dcp_token_item_lens=[16],
+            dst_dcp_size=2,
+            dst_dcp_rank=0,
+            dst_kv_item_lens=None,
+            dst_draft_rows_dcp_collapsed=False,
+            dst_tp_rank=0,
+        )
+        manager.kv_args.page_size = 4
+
+        def conclude_failure(*, bootstrap_room, failure_reason):
+            manager.request_status[bootstrap_room] = KVPoll.Failed
+
+        vars(manager).update(
+            _dcp_pack_buffers=None,
+            _dcp_pack_max_tokens=8,
+            dsa_index_k_dcp_entries=lambda info: None,
+            send_kvcache_dcp=MagicMock(side_effect=[0, 1]),
+            session_failures=defaultdict(int),
+            _poison_unsettled_send=MagicMock(),
+            conclude_failure=conclude_failure,
+            req_to_decode_prefix_len={},
+            send_aux=MagicMock(),
+            maybe_send_extra=MagicMock(),
+        )
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+
+        calls = manager.send_kvcache_dcp.call_args_list
+        self.assertEqual([c.args[1].tolist() for c in calls], [[7, 8], [9]])
+        self.assertEqual(
+            [(c.kwargs["src_page_offset"], c.kwargs["num_kv_tokens"]) for c in calls],
+            [(2, 8), (4, 2)],
+        )
+        self.assertEqual(manager.request_status[1], KVPoll.Failed)
+        manager.maybe_send_extra.assert_not_called()
+        manager.send_aux.assert_not_called()
 
 
 if __name__ == "__main__":

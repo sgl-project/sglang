@@ -23,6 +23,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
@@ -68,10 +69,12 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
@@ -86,6 +89,10 @@ from sglang.srt.speculative.dflash_draft_ring import (
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_sparse_verify import (
+    DFlashSparseVerify,
+    SparseSupport,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -128,7 +135,6 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
@@ -277,16 +283,19 @@ class _DflashDraftSampler:
 
 
 def _resolve_dflash_embedding_module(draft_model, target_model):
-    if getattr(draft_model, "is_nemotron_35_draft", False):
-        embed_module = draft_model.get_input_embeddings()
-        if embed_module is None:
-            raise RuntimeError(
-                "Nemotron 3.5 DFLASH draft requires its checkpoint embedding."
-            )
-        return embed_module
+    with draft_model_scope():
+        if getattr(draft_model, "is_nemotron_35_draft", False):
+            embed_module = draft_model.get_input_embeddings()
+            if embed_module is None:
+                raise RuntimeError(
+                    "Nemotron 3.5 DFLASH draft requires its checkpoint embedding."
+                )
+            return embed_module
+    # The target's embedding is read in the caller's scope.
     return target_model.get_input_embeddings()
 
 
+@in_draft_model_scope
 def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
     # Row 0 is the anchor, unless shift_label: then row i drafts token i + 1.
     pred_hidden = pred_hidden[:, :-1] if draft_model.shift_label else pred_hidden[:, 1:]
@@ -702,7 +711,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.block_size,
                     model_block_size,
                 )
-        self.draft_model.set_block_size(self.block_size)
+        with draft_model_scope():
+            self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
@@ -799,6 +809,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
         )
         self._target_logits_processor = self._defer_target_verify_gather()
+        # LiLiCorr stages the same candidate ids and q rows as the selector.
+        self._sparse_verify = DFlashSparseVerify.create(
+            logits_processor=self._target_logits_processor,
+            tp_size=get_parallel().tp_group.world_size,
+            has_selector=self.selector is not None or self._lilicorr_sampling_enabled,
+            block_verification=self._block_verification,
+            lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
+        )
         self._aux_graphs = {}
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
@@ -821,7 +839,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._use_aux_graph
             and (self._runtime is None or "join_aux" in self._runtime.bindings)
             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
-            and not get_schedule().disable_overlap_schedule
+            and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
             and not get_memory().enable_hierarchical_cache
         )
@@ -925,6 +943,11 @@ class DFlashWorkerV2(BaseSpecWorker):
     def clear_info_records(self) -> None:
         self._info_dumper.clear()
 
+    @property
+    def sparse_verify_ct(self) -> Optional[int]:
+        """Verify steps accepted on the top-k support; None when it cannot run."""
+        return None if self._sparse_verify is None else self._sparse_verify.verify_ct
+
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
             module
@@ -938,9 +961,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
-        if verify.batch.return_logprob or verify.facts.edits_logits:
-            return False
         sampling_info = verify.batch.sampling_info
+        if verify.batch.return_logprob or sampling_info.facts.edits_logits:
+            return False
         # A sampling mask is captured from the full target distribution.
         if sampling_info.sampling_mask_batch_indices is not None:
             return False
@@ -1171,6 +1194,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             or not is_dflash_sampling_verify_available()
         ):
             return self.model_runner.prewarm_sampling()
+        if self._sparse_verify is not None and self.selector is not None:
+            self._sparse_verify.prewarm(
+                device=self.device,
+                block_size=int(self.block_size),
+                selector_top_k=self.selector.top_k,
+                tp_group=get_parallel().tp_group,
+            )
 
         block_size = int(self.block_size)
         vocab_size = self.model_config.vocab_size
@@ -2256,6 +2286,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._mla_ctx = MlaContextKV.for_worker(self)
         return self._mla_ctx
 
+    @in_draft_model_scope
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -2493,6 +2524,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    @in_draft_model_scope
     def _append_target_hidden_decode(
         self,
         *,
@@ -2584,6 +2616,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
 
+    @in_draft_model_scope
     def _append_target_hidden_sequential(
         self,
         ctx_hidden: torch.Tensor,
@@ -2836,6 +2869,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
+        sparse_support: Optional[SparseSupport] = None,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -2843,8 +2877,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         accept_tokens = None
         new_seq_lens = None
         cap_trim_lens = None
-        # A resolved argmax (vocab-sharded verify) means the accept is greedy.
-        if target_predict is None and self._selector_sample is not None:
+        if sparse_support is not None:
+            assert cutoff_verify_lens is None
+            selector_candidate_ids, selector_q_rows = self._selector_sample
+            num_correct_drafts, bonus_tokens = self._sparse_verify.accept(
+                candidates=candidates,
+                support=sparse_support,
+                candidate_ids=selector_candidate_ids,
+                q_rows=selector_q_rows,
+                sampling_info=sampling_info,
+                max_top_k=draft_input.max_top_k,
+            )
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
+            # The dense selector accept reports zero cutoff trims, so block_accept_lens
+            # still counts this step.
+            cap_trim_lens = torch.zeros_like(num_correct_drafts)
+        # Otherwise a resolved argmax (vocab-sharded verify) means the accept is greedy.
+        elif target_predict is None and self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
             num_correct_drafts, bonus_tokens, cap_trim_lens = (
                 self._selector_sampling_accept(
@@ -3032,7 +3082,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
@@ -3218,9 +3267,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if self._runtime is not None:
             # The bound runtime runs the whole round, or returns None for the stock one.
-            result = self._runtime.decode_round(
-                batch, on_publish=on_publish, grammar_barrier=grammar_barrier
-            )
+            result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
                 return result
 
@@ -3577,8 +3624,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
-        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(draft_tokens)
         )
         # Must stay ahead of the target verify launch below.
         host_tree = (
@@ -3666,38 +3713,66 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_lp = self._target_logits_processor
-        # Deferred vocab shard: the accept reads its argmax only, or the gather finishes.
+        # Deferred vocab shard: the accept reads its argmax only, or its top-k
+        # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
+        sparse_on_shard = False
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
         ):
             argmax_on_shard = self._can_skip_verify_logits(verify)
-            if not argmax_on_shard:
+            # A staged selector sample implies a sampled (not all-greedy) batch.
+            sparse_on_shard = (
+                not argmax_on_shard
+                and self._sparse_verify is not None
+                and layout is None
+                and self._selector_sample is not None
+                and self._sparse_verify.eligible(
+                    verify=verify,
+                    max_top_k=draft_input.max_top_k,
+                    shard_width=logits_output.next_token_logits.shape[1],
+                )
+            )
+            if not (argmax_on_shard or sparse_on_shard):
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
 
         logits, info = verify.adjust(
             logits_output,
-            draft_tokens=draft_tokens,
             host_tree=host_tree,
-            barrier=grammar_barrier,
+            barrier=self.target_worker.sampling_barrier,
         )
+        target_predict = None
+        sparse_support = None
+        if argmax_on_shard:
+            target_predict = target_lp.deferred_argmax(logits)
+        elif sparse_on_shard:
+            # Eligible batches edit no logits, so `logits` is the model's shard.
+            sparse_support = self._sparse_verify.support(
+                tp_group=get_parallel().tp_group,
+                logits_shard=logits,
+                max_top_k=draft_input.max_top_k,
+            )
+            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
+                target_predict = target_lp.deferred_argmax(logits).view(
+                    bs, int(self.block_size)
+                )
         accept = self._accept_block(
             candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard else logits,
+            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
             sampling_info=info,
             draft_input=draft_input,
             prefix_lens=prefix_lens,
             bs=bs,
-            target_predict=(
-                target_lp.deferred_argmax(logits) if argmax_on_shard else None
-            ),
+            target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            sparse_support=sparse_support,
         )
         accept = verify.commit(accept, logits_output=logits_output)
-        if argmax_on_shard:
-            # Nothing after the accept reads the shard (`_can_skip_verify_logits`).
+        if argmax_on_shard or sparse_on_shard:
+            # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
+            # `DFlashSparseVerify.eligible`).
             logits_output.next_token_logits = None
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
@@ -3932,13 +4007,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens[:, 1:],
                 bonus_tokens=bonus_tokens,
-                correct_len=num_correct_drafts,
+                num_correct_drafts=num_correct_drafts,
                 cap_trim_lens=(
                     torch.zeros_like(accept_lens)
                     if cap_trim_lens is None
                     else cap_trim_lens
                 ),
-                commit_lens=accept_lens,
+                accept_lens=accept_lens,
                 rids=[req.rid for req in batch.reqs],
             )
         )
