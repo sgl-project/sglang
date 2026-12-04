@@ -1137,6 +1137,38 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertIsNone(backend.bidirectional_block_ids)
         self.assertFalse(backend.bidirectional_sliding_layers_only)
 
+    def test_full_prefill_bidirectional_mm_routes_to_eager(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        fake_model = SimpleNamespace(prepare_attn_masks=lambda *args, **kwargs: None)
+        backend.model_runner = SimpleNamespace(model=fake_model)
+
+        with patch.object(backend, "_is_full_prefill_graph", return_value=True):
+            # 1. Multimodal forward batch should be rejected under full prefill graph
+            mm_batch = SimpleNamespace(
+                contains_mm_inputs=lambda: True,
+            )
+            self.assertFalse(backend.can_run_prefill_cuda_graph(mm_batch))
+
+            # 2. Text-only forward batch is accepted
+            text_batch = SimpleNamespace(
+                contains_mm_inputs=lambda: False,
+            )
+            self.assertTrue(backend.can_run_prefill_cuda_graph(text_batch))
+
+            # 3. Schedule batch with multimodal input votes false
+            mm_item = SimpleNamespace(contains_mm_input=lambda: True)
+            sched_batch_mm = SimpleNamespace(multimodal_inputs=[mm_item])
+            self.assertFalse(backend.vote_prefill_cuda_graph(sched_batch_mm))
+
+            # 4. Schedule batch without multimodal input votes true
+            sched_batch_text = SimpleNamespace(multimodal_inputs=[])
+            self.assertTrue(backend.vote_prefill_cuda_graph(sched_batch_text))
+
+        with patch.object(backend, "_is_full_prefill_graph", return_value=False):
+            # Under breakable prefill graph (BCG), multimodal is allowed
+            self.assertTrue(backend.can_run_prefill_cuda_graph(mm_batch))
+            self.assertTrue(backend.vote_prefill_cuda_graph(sched_batch_mm))
+
     def test_forward_decode_rejects_missing_local_attn_metadata_with_irope(self):
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.attention_chunk_size = 1024

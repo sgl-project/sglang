@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import msgspec
 import torch
@@ -265,6 +265,7 @@ class XPUAttentionBackend(AttentionBackend):
         speculative_num_steps=0,
     ):
         super().__init__()
+        self.model_runner = model_runner
 
         assert not (
             model_runner.sliding_window_size is not None
@@ -2514,6 +2515,42 @@ class XPUAttentionBackend(AttentionBackend):
             metadata_swa.cu_seqlens_k.copy_(cu_seqlens_k)
 
         metadata.swa_spec_metadata = metadata_swa
+
+    def _has_bidirectional_mm_model(self) -> bool:
+        model_runner = getattr(self, "model_runner", None)
+        model = getattr(model_runner, "model", None)
+        return model is not None and hasattr(model, "prepare_attn_masks")
+
+    def _is_full_prefill_graph(self) -> bool:
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.runtime_context import get_exec
+
+        cfg = get_exec().graph.cuda_graph_config
+        return cfg is not None and cfg.prefill.backend == Backend.FULL
+
+    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        """Route bidirectional-image multimodal models (Gemma 3/4) to eager
+        under Full prefill graph; BCG handles them via per-step eager breaks."""
+        if (
+            self._is_full_prefill_graph()
+            and self._has_bidirectional_mm_model()
+            and forward_batch.contains_mm_inputs()
+        ):
+            return False
+        return True
+
+    def vote_prefill_cuda_graph(self, batch: Any) -> bool:
+        """Schedule-time DP prefill-graph vote for bidirectional-image multimodal."""
+        if (
+            self._is_full_prefill_graph()
+            and self._has_bidirectional_mm_model()
+            and any(
+                mm is not None and mm.contains_mm_input()
+                for mm in getattr(batch, "multimodal_inputs", None) or ()
+            )
+        ):
+            return False
+        return True
 
 
 class XPUMultiStepDraftBackend:
