@@ -92,7 +92,7 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
                 tp_group=None,
             )
         )
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
+    assert scheduler.disaggregation_mode is DisaggregationMode.NULL
     for attr in (
         "enable_hierarchical_cache",
         "enable_hicache_storage",
@@ -152,7 +152,7 @@ def allocate_cpu_req(scheduler, rid="target", instance="instance-a"):
 
 class TestSchedulerCancellationRetirement(CustomTestCase):
     def setUp(self):
-        enter_scope(self, published_topology())
+        enter_scope(self, published_topology(disaggregation_mode="null"))
         enter_scope(self, envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(True))
         self.outputs = []
         self.abort_outputs = []
