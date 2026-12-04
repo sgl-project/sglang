@@ -10,17 +10,20 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
     _validate_gdn_linear_attn_backends,
-    flashinfer_gdn_prefill_default,
     validate_gdn_mis_backend,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     maybe_build_flashinfer_checkpoint_plan,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
-from sglang.srt.layers.attention.linear.utils import (
-    LinearAttnKernelBackend,
-    resolve_linear_attn_backends,
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
 )
+from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -67,20 +70,21 @@ def make_runner(
 
     return SimpleNamespace(
         server_args=args,
-        model_config=SimpleNamespace(),
-        hybrid_gdn_config=SimpleNamespace(
+        facts=LinearAttnModelFacts(
+            family=LinearAttnFamily.GDN,
             linear_key_head_dim=key_dim,
             linear_value_head_dim=value_dim,
+            state_dtype=state_dtype,
         ),
-        token_to_kv_pool=SimpleNamespace(
-            layer_router=SimpleNamespace(
-                part_view=lambda part: SimpleNamespace(
-                    mamba_cache=SimpleNamespace(
-                        temporal=SimpleNamespace(dtype=state_dtype)
-                    )
-                )
-            )
-        ),
+    )
+
+
+def configured_backends():
+    """The published flags' kernels, without a model's auto-default."""
+    return select_linear_attn_backends(
+        launch=LinearAttnLaunch.from_published(),
+        model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+        platform=LinearAttnPlatformFacts.probe(),
     )
 
 
@@ -183,22 +187,18 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         cuda_version="13.0",
         flashinfer_available=True,
     ):
-        with (
-            patch.object(
-                gdn_backend,
-                "hybrid_gdn_config",
-                return_value=runner.hybrid_gdn_config,
+        backends = select_linear_attn_backends(
+            launch=LinearAttnLaunch.from_published(),
+            model=runner.facts,
+            platform=LinearAttnPlatformFacts(
+                is_cuda=cuda,
+                is_npu=False,
+                device_capability=capability if cuda else None,
+                cuda_version=cuda_version,
+                flashinfer_gdn_prefill_available=lambda: flashinfer_available,
             ),
-            patch.object(gdn_backend, "is_cuda", return_value=cuda),
-            patch.object(torch.cuda, "get_device_capability", return_value=capability),
-            patch.object(torch.version, "cuda", cuda_version),
-            patch(
-                "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer."
-                "is_flashinfer_gdn_prefill_available",
-                return_value=flashinfer_available,
-            ),
-        ):
-            return flashinfer_gdn_prefill_default(runner)
+        )
+        return "flashinfer" if backends.prefill.is_flashinfer() else None
 
     def test_declines_when_deterministic_inference_is_enabled(self):
         """Batch-sensitive GDN prefill must not bypass deterministic inference."""
@@ -229,7 +229,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     enable_deterministic_inference=True,
                     **fields,
                 )
-                backends = resolve_linear_attn_backends()
+                backends = configured_backends()
 
                 with self.assertRaisesRegex(
                     ValueError,
@@ -244,13 +244,13 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             enable_deterministic_inference=True,
             linear_attn_prefill_backend="flydsl",
         )
-        backends = resolve_linear_attn_backends()
+        backends = configured_backends()
 
         with self.assertRaisesRegex(
             ValueError,
             "FlyDSL GDN prefill is not supported with --enable-deterministic-inference",
         ):
-            GDNAttnBackend(SimpleNamespace(linear_attn_backends=backends))
+            _validate_gdn_linear_attn_backends(backends)
 
     def test_selects_flashinfer_for_a_page_major_pool(self):
         """The unified pool runs page-major. FlashInfer prefill gathers and
