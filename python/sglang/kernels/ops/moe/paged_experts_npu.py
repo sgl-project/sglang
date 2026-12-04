@@ -587,7 +587,7 @@ def npu_copy_storage_h2d(
     src_ptr = host_src.data_ptr()
     stream = torch.npu.current_stream(gpu_dst.device)
     if non_blocking:
-        stream_ptr = int(getattr(stream, "npu_stream", stream.cuda_stream))
+        stream_ptr = int(getattr(stream, "npu_stream", None) or getattr(stream, "cuda_stream", 0))
         ret = acl.rt.memcpy_async(
             dst_ptr,
             total_bytes,
