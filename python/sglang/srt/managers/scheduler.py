@@ -3151,7 +3151,14 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            on_request_slot_released=self._on_request_slot_released,
         )
+
+    def _on_request_slot_released(self) -> None:
+        self.running_batch.batch_is_full = False
+        if get_parallel().pp_size > 1:
+            for batch in self.running_mbs:
+                batch.batch_is_full = False
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
         # gamma-Ada records the latency of every request that ends.
@@ -4952,6 +4959,27 @@ class Scheduler(
             if get_parallel().pp_size > 1:
                 running_reqs = [*running_reqs, *self._get_all_pp_reqs()]
             running_loras = {req.lora_id for req in running_reqs if not req.finished()}
+
+            # Ownership survives a requested finish/abort until result retirement;
+            # those forwards can still read their adapters on another stream.
+            running_loras.update(
+                req.lora_id
+                for reqs in (
+                    self.running_reqs,
+                    self.prefill_launched_reqs,
+                    self.chunked_reqs,
+                )
+                for req in reqs
+            )
+            # Chunk abort/retraction can drop ownership before a launched
+            # step retires; filtering its batch must not drop this protection.
+            running_loras.update(
+                req.lora_id
+                for batch in self._collect_inflight_batches()
+                if batch is not None and batch.launched_reqs is not None
+                for req in batch.launched_reqs
+                if req.inflight_steps > 0
+            )
 
             # Account for LoRAs that are already loaded in the adder, such as chunked requests
             running_loras.update(req.lora_id for req in adder.can_run_list)

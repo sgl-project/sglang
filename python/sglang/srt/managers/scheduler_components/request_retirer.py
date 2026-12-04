@@ -46,6 +46,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        on_request_slot_released: Optional[Callable[[], None]] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -54,6 +55,7 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.on_request_slot_released = on_request_slot_released
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -112,7 +114,20 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
+            free_rows = (
+                self.tree_cache.req_to_token_pool.available_size()
+                if self.on_request_slot_released is not None
+                else 0
+            )
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            # A session can keep the released request's row; only newly free
+            # rows reopen admission.
+            if (
+                self.on_request_slot_released is not None
+                and not req.kv.holds_kv
+                and self.tree_cache.req_to_token_pool.available_size() > free_rows
+            ):
+                self.on_request_slot_released()
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""

@@ -1,9 +1,10 @@
 import unittest
 from array import array
+from collections import deque
 from dataclasses import MISSING, fields
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -19,10 +20,19 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.lora.eviction_policy import LRUEvictionPolicy
+from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.lora.mem_pool import LoRAMemoryPool
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.schedule_policy import (
+    AddReqResult,
+    PrefillAdder,
+    SchedulePolicy,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -37,12 +47,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
-from sglang.srt.managers.utils import EmbeddingBatchResult
+from sglang.srt.managers.utils import EmbeddingBatchResult, GenerationBatchResult
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -426,6 +437,318 @@ class TestPrefillOnlyMerge(CustomTestCase):
         self.assertEqual(req_pool.available_size(), 2)
         self.assertEqual(allocator.available_size(), 8)
         self.assertIsNone(self.s.get_next_batch_to_run(running, last).batch_to_run)
+
+
+class _BatchBuilt(Exception):
+    pass
+
+
+class TestPendingPrefillAdmission(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+        enter_scope(self, get_context().override_server_args(pp_max_micro_batch_size=3))
+        self.s = s = _scheduler()
+        _schedule_without_admission(s)
+        s.req_to_token_pool = ReqToTokenPool(2, 16, "cpu", enable_memory_saver=False)
+        s.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            32, torch.float32, "cpu", SimpleNamespace(device="cpu"), need_sort=False
+        )
+        s.tree_cache = RadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=s.req_to_token_pool,
+                token_to_kv_pool_allocator=s.token_to_kv_pool_allocator,
+                page_size=1,
+                is_eagle=False,
+            )
+        )
+        s.grammar_manager.has_waiting_grammars = lambda: False
+        s.enable_priority_preemption = s.is_hybrid_swa = False
+        s.min_free_slots_delayer = None
+        s.policy = SchedulePolicy("fcfs", s.tree_cache, False, False, False)
+        s.chunked_prefill_size = 8
+        s.dynamic_chunk_sizer = None
+        s.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+        )
+        s.model_config = None
+        s.page_size = 1
+        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+        s.max_prefill_tokens = 32
+        s.is_mixed_chunk = False
+        s.priority_scheduling_preemption_threshold = 0
+        s.max_prefill_bs = 0
+        s.max_running_requests = 3
+        s.enable_lora = False
+        s.enable_hicache_storage = s.enable_unified_cache_external_linker = False
+        s.enable_lmcache = False
+        s.truncation_align_size = None
+        s.enable_overlap = True
+        s.last_batch = None
+        s.result_queue = deque()
+        s.enable_continuous_input_polling = False
+        s.spec_algorithm = SpeculativeAlgorithm.NONE
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0,
+            pending_member_rows_of=lambda reqs: 0,
+            retire_group=lambda req: None,
+        )
+        s.sampling_params_pool = SamplingParamsPool(
+            num_rows=3, vocab_size=4, device="cpu"
+        )
+        s.send_abort_output = Mock()
+        s.output_streamer = SimpleNamespace(stream_output=Mock())
+        s.init_request_retirer()
+
+    def _hold(self, req, owner):
+        s = self.s
+        req.sampling_params.normalize(None)
+        s.req_to_token_pool.alloc([req])
+        tokens = s.token_to_kv_pool_allocator.alloc(len(req.origin_input_ids))
+        s.req_to_token_pool.write((req.kv.req_pool_idx, slice(0, len(tokens))), tokens)
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = len(tokens)
+        move([req], owner)
+
+    def _admit(self):
+        def built(reqs, *args, **kwargs):
+            raise _BatchBuilt(reqs)
+
+        with patch.object(ScheduleBatch, "init_new", side_effect=built):
+            try:
+                batch, _ = self.s._get_new_batch_prefill_raw(None, self.s.running_batch)
+            except _BatchBuilt as built:
+                return built.args[0]
+        self.assertIsNone(batch)
+        return []
+
+    def _embedding_processor(self, *, generation=False):
+        s = self.s
+        kwargs = dict.fromkeys(
+            f.name
+            for f in fields(SchedulerBatchResultProcessor)
+            if f.default is MISSING
+        )
+        kwargs.update(
+            is_generation=generation,
+            model_config=SimpleNamespace(self_opened_think_start_ids=[]),
+            disaggregation_mode=DisaggregationMode.NULL,
+            token_to_kv_pool_allocator=s.token_to_kv_pool_allocator,
+            tree_cache=s.tree_cache,
+            req_to_token_pool=s.req_to_token_pool,
+            request_retirer=s.request_retirer,
+            still_in_batch=s.still_in_batch,
+            output_streamer=s.output_streamer,
+        )
+        s.batch_result_processor = SchedulerBatchResultProcessor(**kwargs)
+
+    def _check_retiring_prefill(self, *, pp=False):
+        """A score that retires after admission re-latches full must let the next
+        waiting request enter while the long decode continues."""
+        s = self.s
+        decode, score, waiting = (_req(x) for x in ("decode", "score", "waiting"))
+        waiting.sampling_params.max_new_tokens = 1
+        score.sampling_params.max_new_tokens = 0
+        for req, owner in ((decode, s.running_reqs), (score, s.prefill_launched_reqs)):
+            self._hold(req, owner)
+        s.running_batch = _batch([decode], ForwardMode.DECODE)
+        last = _batch([score], ForwardMode.EXTEND)
+        last.is_prefill_only = True
+        s._on_step_launch(last)
+        submitted = last.copy()
+        if pp:
+            s.running_mbs = [
+                ScheduleBatch(reqs=[], batch_is_full=True),
+                s.running_batch,
+            ]
+            s.mbs = [last, None]
+        move([waiting], s.waiting_queue)
+        s._should_defer_prefill = lambda batch: False
+        s.prefill_delayer = None
+        s.get_new_batch_prefill = lambda running: NextBatchPlan(
+            *s._get_new_batch_prefill_raw(None, running)
+        )
+        plan = s.get_next_batch_to_run(s.running_batch, last)
+        self.assertIs(plan.batch_to_run, s.running_batch)
+        self.assertTrue(s.running_batch.batch_is_full)
+        self.assertEqual(s.req_to_token_pool.available_size(), 0)
+        # A latched pass neither rechecks capacity nor scans the waiting queue.
+        with patch.object(
+            s, "get_num_allocatable_reqs", side_effect=AssertionError("capacity scan")
+        ):
+            self.assertEqual(self._admit(), [])
+        s.running_batch = plan.running_batch
+        s._on_step_launch(plan.batch_to_run)
+        self._embedding_processor()
+        s.process_batch_result(
+            submitted, EmbeddingBatchResult(embeddings=torch.tensor([[1.0, 2.0]]))
+        )
+        if pp:
+            self.assertTrue(all(not mb.batch_is_full for mb in s.running_mbs))
+        self.assertEqual(decode.inflight_steps, 1)
+        self.assertEqual(score.embedding, [1.0, 2.0])
+        self.assertIsNone(score.owner_list)
+        self.assertEqual(score.inflight_steps, 0)
+        self.assertEqual(s.req_to_token_pool.available_size(), 1)
+        self.assertEqual(s.token_to_kv_pool_allocator.available_size(), 29)
+        self.assertEqual(self._admit(), [waiting])
+        self.assertEqual(s.running_batch.reqs, [decode])
+
+    def test_retiring_prefill_reopens_a_relatched_full_decode_batch(self):
+        self._check_retiring_prefill()
+
+    def test_retiring_prefill_reopens_all_shared_pool_pp_microbatches(self):
+        with get_parallel().override(pp_size=2):
+            self._check_retiring_prefill(pp=True)
+
+    def test_session_retained_row_does_not_reopen_admission(self):
+        """Finishing a turn whose session retains its row releases no admission
+        capacity; a later unrelated retirement must still reopen it."""
+        s = self.s
+        decode, score, holder, waiting = (
+            _req(x) for x in ("decode", "score", "session", "waiting")
+        )
+        for req, owner in ((decode, s.running_reqs), (score, s.prefill_launched_reqs)):
+            self._hold(req, owner)
+        s.running_batch = _batch([decode], ForwardMode.DECODE)
+        s.running_batch.batch_is_full = True
+        move([waiting], s.waiting_queue)
+        _finish(score)
+
+        def keep_row(req):
+            holder.kv, req.kv = req.kv, ReqKvInfo()
+            return True
+
+        with patch.object(s.tree_cache, "claim_kv_row", side_effect=keep_row):
+            s.request_retirer.release(score, checkpoint=True)
+        self.assertIsNone(score.owner_list)
+        self.assertTrue(holder.kv.holds_kv)
+        self.assertEqual(s.req_to_token_pool.available_size(), 0)
+        self.assertTrue(s.running_batch.batch_is_full)
+        self.assertEqual(self._admit(), [])
+        s.request_retirer.release(holder, checkpoint=False)
+        self.assertFalse(s.running_batch.batch_is_full)
+        self.assertEqual(s.req_to_token_pool.available_size(), 1)
+
+    def _check_one_slot_lora(
+        self,
+        *,
+        finished=False,
+        chunked=False,
+        abort_before_result=False,
+        pp=False,
+        generation=False,
+    ):
+        """Loading B must not overwrite A while a prefill, including an aborted
+        or middle chunk, still has an unprocessed forward using A."""
+        s = self.s
+        a, b = _req("A"), _req("B")
+        a.lora_id, b.lora_id = "A", "B"
+        b.sampling_params.max_new_tokens = 1
+        a.sampling_params.max_new_tokens = 4 if generation else 0
+        owner = s.chunked_reqs if chunked else s.prefill_launched_reqs
+        self._hold(a, owner)
+        batch = _batch(
+            [a],
+            ForwardMode.EXTEND,
+            chunked_req=a if chunked else None,
+        )
+        batch.is_prefill_only = not generation
+        s._on_step_launch(batch)
+        submitted = batch.copy()
+        s.last_batch = batch
+        if pp:
+            s.running_mbs = [s.running_batch, ScheduleBatch(reqs=[])]
+            s.mbs = [None, batch]
+        if abort_before_result:
+            s._pending_chunked_abort_req = a
+            s.process_pending_chunked_abort = partial(
+                Scheduler.process_pending_chunked_abort, s
+            )
+            s.process_pending_chunked_abort()
+            self.assertIsNone(a.owner_list)
+            self.assertEqual(a.inflight_steps, 1)
+            batch.filter_batch()
+            self.assertEqual(batch.reqs, [])
+        if finished:
+            a.finish_outside_step(FINISH_ABORT())
+        move([b], s.waiting_queue)
+        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool.max_loras_per_batch = 1
+        pool.uid_to_buffer_id = {"A": 0}
+        pool.buffer_id_to_uid = ["A"]
+        pool.eviction_policy = LRUEvictionPolicy()
+        pool.eviction_policy.mark_used("A")
+        weights = ["A"]
+        pool.load_lora_weight_to_buffer = lambda uid, index, *args: weights.__setitem__(
+            index, uid
+        )
+        manager = LoRAManager.__new__(LoRAManager)
+        manager.device = "cpu"
+        manager.memory_pool = pool
+        manager.max_loras_per_batch = 1
+        manager.num_pinned_loras = 0
+        manager.lora_refs = {uid: SimpleNamespace(pinned=False) for uid in ("A", "B")}
+        manager.loras = {}
+        manager.lora_modules = []
+        manager.embed_tokens_module = manager.lm_head_module = None
+        manager.pending_lora_load_events = {}
+        manager._notify_lora_slots_updated = Mock()
+        device = MagicMock()
+        device.Event.return_value.query.return_value = True
+        s.enable_lora = s.enable_lora_overlap_loading = True
+        s.lora_drainer = None
+        with patch(
+            "sglang.srt.lora.lora_overlap_loader.torch.get_device_module",
+            return_value=device,
+        ):
+            s.lora_overlap_loader = LoRAOverlapLoader(manager)
+            self.assertEqual(
+                self._admit(), [a] if chunked and not abort_before_result else []
+            )
+            self.assertEqual(weights, ["A"])
+            self.assertEqual(a.inflight_steps, 1)
+            if not abort_before_result:
+                self.assertIs(a.owner_list, s.prefill_launched_reqs)
+            self._embedding_processor(generation=generation)
+            result = (
+                GenerationBatchResult(
+                    logits_output=LogitsProcessorOutput(next_token_logits=None),
+                    next_token_ids=torch.tensor([2]),
+                )
+                if generation
+                else EmbeddingBatchResult(embeddings=torch.tensor([[1.0, 2.0]]))
+            )
+            s.process_batch_result(submitted, result)
+            if generation:
+                self.assertEqual(list(a.output_ids), [2])
+            if (chunked and not abort_before_result) or generation:
+                # A middle chunk retains its row until a deferred abort.
+                s.request_retirer.abort(a)
+            self.assertEqual(a.inflight_steps, 0)
+            self.assertEqual(self._admit(), [b])
+            self.assertEqual(weights, ["B"])
+        # Reset only the admitted boundary; it allocated no row.
+        s.request_retirer.release(b, checkpoint=False)
+
+    def test_one_slot_lora_is_protected_until_pending_result_retires(self):
+        self._check_one_slot_lora()
+
+    def test_aborted_chunk_keeps_lora_after_leaving_ownership(self):
+        self._check_one_slot_lora(chunked=True, abort_before_result=True)
+
+    def test_pending_prefill_in_another_pp_microbatch_keeps_its_lora(self):
+        with get_parallel().override(pp_size=2):
+            self._check_one_slot_lora(pp=True, finished=True)
+
+    def test_pending_generation_prefill_keeps_its_lora(self):
+        self._check_one_slot_lora(generation=True)
+
+    def test_finished_pending_prefill_keeps_its_lora_until_retirement(self):
+        self._check_one_slot_lora(finished=True)
+
+    def test_chunk_result_keeps_its_lora_until_abort(self):
+        self._check_one_slot_lora(chunked=True)
 
 
 class TestRunningReqsHooks(CustomTestCase):
