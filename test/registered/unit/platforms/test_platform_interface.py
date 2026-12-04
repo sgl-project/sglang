@@ -6,10 +6,12 @@ and the platform discovery / lazy initialization mechanism.
 """
 
 import os
+from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.platforms import _load_platform_class, _resolve_platform, interface
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
@@ -21,7 +23,8 @@ from sglang.srt.platforms.device_mixin import (
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
-from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -96,6 +99,16 @@ _CUDA_ALIKE = [
 
 class TestDeviceMixin(CustomTestCase):
     """Tests for DeviceMixin base class."""
+
+    def test_sail_detection_keeps_hip_context_uninitialized(self):
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_name") as get_device_name,
+        ):
+            self.assertFalse(is_sail_available.__wrapped__())
+            self.assertFalse(is_sail.__wrapped__())
+            get_device_name.assert_not_called()
 
     def test_platform_identity_methods(self):
         """Each platform type returns True for its identity method."""
@@ -567,9 +580,10 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_cuda_available")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_activates_cuda_fallback(
-        self, mock_envs, mock_is_cuda_available, mock_load
+        self, mock_envs, _mock_is_cpu, mock_is_cuda_available, mock_load
     ):
         """When CUDA is available and no plugin activates, return CUDA defaults."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -581,9 +595,15 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_mps_available", return_value=False)
     @patch("sglang.srt.platforms._is_cuda_available")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_no_cuda_activates_base_fallback(
-        self, mock_envs, mock_is_cuda_available, _mock_is_mps_available, mock_load
+        self,
+        mock_envs,
+        _mock_is_cpu,
+        mock_is_cuda_available,
+        _mock_is_mps_available,
+        mock_load,
     ):
         """When no plugin or CUDA is available, return the abstract base platform."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -616,9 +636,10 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms.torch")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_rocm_does_not_activate_cuda_fallback(
-        self, mock_envs, mock_torch, mock_load
+        self, mock_envs, _mock_is_cpu, mock_torch, mock_load
     ):
         """ROCm exposes torch.cuda but must not use the CUDA fallback platform."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -630,6 +651,58 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
         self.assertIsInstance(result, SRTPlatform)
         self.assertNotIsInstance(result, CudaSRTPlatform)
+
+    def test_cpu_fallback_requires_the_cpu_install_or_legacy_flag(self):
+        from sglang.srt.utils.device import is_cpu
+
+        self.addCleanup(is_cpu.cache_clear)
+        cases = [
+            ("0", True, CpuSRTPlatform),
+            ("1", False, CpuSRTPlatform),
+            ("0", False, CudaSRTPlatform),
+        ]
+        for flag, cpu_installed, expected in cases:
+            with (
+                self.subTest(flag=flag, cpu_installed=cpu_installed),
+                envs.SGLANG_PLATFORM.override(""),
+                envs.SGLANG_USE_CPU_ENGINE.override(flag),
+                patch("sglang.srt.platforms.distribution") as lookup,
+                patch("sglang.srt.platforms.load_plugins_by_group", return_value={}),
+                patch("sglang.srt.platforms._is_cuda_available", return_value=True),
+                patch("sglang.srt.platforms.is_sail_available", return_value=False),
+            ):
+                if cpu_installed:
+                    lookup.return_value = MagicMock(version="0.0.1")
+                else:
+                    lookup.side_effect = PackageNotFoundError("sglang-cpu")
+                platform = _resolve_platform()
+                self.assertIsInstance(platform, expected)
+                is_cpu.cache_clear()
+                with patch("sglang.srt.utils.device.current_platform", platform):
+                    self.assertEqual(is_cpu(), expected is CpuSRTPlatform)
+
+    def test_legacy_cpu_flag_does_not_override_active_platform_plugin(self):
+        from sglang.srt.utils.device import is_cpu
+
+        activate = MagicMock(return_value="plugin.Platform")
+        with (
+            envs.SGLANG_PLATFORM.override(""),
+            envs.SGLANG_USE_CPU_ENGINE.override("1"),
+            patch(
+                "sglang.srt.platforms.load_plugins_by_group",
+                return_value={"plugin": (activate, "plugin-dist")},
+            ),
+            patch(
+                "sglang.srt.platforms._load_platform_class",
+                return_value=CudaSRTPlatform,
+            ),
+        ):
+            platform = _resolve_platform()
+        self.assertIsInstance(platform, CudaSRTPlatform)
+        is_cpu.cache_clear()
+        self.addCleanup(is_cpu.cache_clear)
+        with patch("sglang.srt.utils.device.current_platform", platform):
+            self.assertFalse(is_cpu())
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_cuda_available")
