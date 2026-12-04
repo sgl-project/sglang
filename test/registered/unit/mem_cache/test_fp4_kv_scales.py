@@ -4,10 +4,12 @@ registration and the cpu_tensor retraction backup."""
 import unittest
 from types import SimpleNamespace
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
+from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
 from sglang.srt.mem_cache.kv_cache_builder import _has_per_token_kv_scales
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -27,6 +29,10 @@ def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
     pool.page_size = PAGE
     pool.use_hnd = False
     pool.cpu_offloading_chunk_size = chunk_size
+    pool.kv_cache_layout = "nhd"
+    pool.head_num, pool.head_dim, pool.v_head_dim, pool.row_dim = 1, ROW, ROW, ROW
+    pool.store_dtype, pool.device = torch.uint8, "cpu"
+    pool.k_data_ptrs = pool.v_data_ptrs = None
     pool.k_buffer = [torch.zeros(SLOTS, ROW, dtype=torch.uint8) for _ in range(LAYERS)]
     pool.v_buffer = [torch.zeros(SLOTS, ROW, dtype=torch.uint8) for _ in range(LAYERS)]
     pool.k_scale_buffer = pool.v_scale_buffer = None
@@ -38,6 +44,25 @@ def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
             torch.zeros(SLOTS, SCALE_ROW, dtype=torch.uint8) for _ in range(LAYERS)
         ]
     return pool
+
+
+def _as(cls, pool):
+    """The same buffers under another pool class."""
+    other = object.__new__(cls)
+    other.__dict__.update(pool.__dict__)
+    return other
+
+
+class _ModelSlimLikePool(MHATokenToKVPool):
+    """Like NPUMHATokenToKVPool for ModelSlim MXFP8: the base scale buffers are
+    set, but _mha_buffer_info() reports the ModelSlim layout."""
+
+    def _mha_buffer_info(self):
+        info = super()._mha_buffer_info()
+        scales = msgspec.structs.replace(
+            info.scales, layout=KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL
+        )
+        return msgspec.structs.replace(info, scales=scales)
 
 
 def _static_storage(pool) -> StaticKVStorage:
@@ -110,6 +135,16 @@ class TestFP4KVScales(CustomTestCase):
         # resolve to the cpu_tensor backup.
         self.assertTrue(_has_per_token_kv_scales(_pool()))
         self.assertFalse(_has_per_token_kv_scales(_pool(scales=False)))
+
+
+class TestRetractionBackupScaleCheck(CustomTestCase):
+    """Only the TOKEN scale layout, which the MHA host pool rejects, may force
+    the cpu_tensor retraction backup."""
+
+    def test_modelslim_mxfp8_keeps_host_pool(self):
+        # The base scale buffers report TOKEN for this pool; reading them moved
+        # NPU ModelSlim decode to cpu_tensor, whose copy drops the K scales.
+        self.assertFalse(_has_per_token_kv_scales(_as(_ModelSlimLikePool, _pool())))
 
 
 if __name__ == "__main__":
