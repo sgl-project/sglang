@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 logger = logging.getLogger(__name__)
 
@@ -2036,13 +2037,16 @@ def setup_state_kv_args(
     window_tails: Optional[Dict[str, int]] = None,
     draft_kv_ring: Optional[DFlashDraftKVRing] = None,
     empty_draft_kv_ring: bool = False,
+    corrector_context: Optional[CorrectorContext] = None,
+    empty_corrector_context: bool = False,
 ) -> None:
     """Register the storage's state entries in its wire order, and the flags
     peers read from its token KV layout. ``window_tails`` gives the tail each
     window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
-    A DFLASH draft KV ring's rows and floor go after the storage's entries:
-    readers that zip against the storage's wire entries skip them, and the wire
-    check and the checksum filter find them there."""
+    A DFLASH corrector window's rows and floor, then a DFLASH draft KV ring's,
+    go after the storage's entries: readers that zip against the storage's wire
+    entries skip them, and the wire check and the checksum filter find them
+    there."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -2096,6 +2100,16 @@ def setup_state_kv_args(
             key_bytes,
             owner_view.index_bytes_per_token - key_bytes,
         )
+    if corrector_context is not None:
+        append_state_component(
+            kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()
+        )
+        append_state_component(
+            kv_args, StateType.REQUEST_ROW, *corrector_context.floor_buf_infos()
+        )
+    elif empty_corrector_context:
+        append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
+        append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
         append_state_component(

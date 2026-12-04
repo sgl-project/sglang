@@ -188,6 +188,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
@@ -490,6 +491,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
+    corrector_context: Optional[CorrectorContext] = None
+    corrector_on_wire: bool = False
+
     _defer_publish: bool = False
 
     def __init__(
@@ -508,6 +512,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         num_reserved_decode_tokens: int,
         transfer_backend: TransferBackend,
         draft_kv_ring: Optional[DFlashDraftKVRing],
+        corrector_context: Optional[CorrectorContext] = None,
+        corrector_on_wire: bool = False,
     ):
         parallel = get_parallel()
         self.req_to_token_pool = req_to_token_pool
@@ -515,6 +521,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.token_to_kv_pool = token_to_kv_pool_allocator.get_kvcache()
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self.draft_kv_ring = draft_kv_ring
+        self.corrector_context = corrector_context
+        self.corrector_on_wire = corrector_on_wire
         self.is_mla_backend = is_mla_backend(self.token_to_kv_pool)
         # Whether the last move_preallocated stopped on a full host staging pool.
         self.host_pool_blocked = False
@@ -941,6 +949,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
+            corrector_context=self.corrector_context,
+            empty_corrector_context=self.corrector_on_wire,
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
@@ -1411,11 +1421,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             resumed_reqs.append(req)
             req.is_retracted = False
             self._pre_alloc(req)
-            if self.draft_kv_ring is not None:
-                # Its ring rows were not backed up.
-                self.draft_kv_ring.reset_floor(
-                    int(req.kv.req_pool_idx), pre_alloc_fill_len(req)
-                )
+            # Its ring and corrector window rows were not backed up.
+            self._reset_window_floors(req)
             full_allocatable_tokens = self._allocatable_token_budgets(
                 count_retracted=False,
                 extra_reserved_reqs=len(resumed_reqs),
@@ -1974,12 +1981,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_len,
                 total_prefix_len,
             )
-            if self.draft_kv_ring is not None and _is_fake_transfer(decode_req.req):
-                # No prefill sends this request's floor.
-                self.draft_kv_ring.reset_floor(
-                    int(decode_req.req.kv.req_pool_idx),
-                    pre_alloc_fill_len(decode_req.req),
-                )
+            if (
+                self.draft_kv_ring is not None or self.corrector_context is not None
+            ) and _is_fake_transfer(decode_req.req):
+                # No prefill sends this request's floors.
+                self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
             hisparse_req_budget -= 1
             # Recompute from actual pool state for the next queue entry.
@@ -2250,6 +2256,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 int(decode_req.req.kv.req_pool_idx), seq_len
             )
 
+        def _corrector_ring_payload():
+            if self.corrector_context is None:
+                return None
+            return self.corrector_context.transfer_rows(
+                int(decode_req.req.kv.req_pool_idx), seq_len
+            )
+
         def _request_row_payload():
             return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
 
@@ -2272,6 +2285,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
             StateType.SWA_RING: _swa_ring_payload,
             StateType.DRAFT_RING: _draft_ring_payload,
+            StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
             StateType.BLOCK_SCALE: _full_kv_pages_payload,
@@ -2975,6 +2989,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> np.ndarray:
         # int32 for ZMQ serialization -- from_zmq reads np.int32.
         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
+
+    def _reset_window_floors(self, req: Req) -> None:
+        for window in (self.draft_kv_ring, self.corrector_context):
+            if window is not None:
+                window.reset_floor(int(req.kv.req_pool_idx), pre_alloc_fill_len(req))
 
     def _pre_alloc(
         self,
