@@ -192,6 +192,10 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 export HCCL_BUFFSIZE=1536
+export TORCH_TRANSFER_TO_NPU=1
+export TORCHINDUCTOR_NPU_BACKEND=ascendc
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
@@ -216,6 +220,7 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --watchdog-timeout 9000 \
+    --mamba-track-interval 512 \
     --host 127.0.0.1 --port 8810
 ```
 
@@ -238,6 +243,10 @@ source /usr/local/memfabric_hybrid/set_env.sh
 
 export ASCEND_USE_FIA=1
 export HCCL_BUFFSIZE=256
+export TORCH_TRANSFER_TO_NPU=1
+export TORCHINDUCTOR_NPU_BACKEND=ascendc
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
@@ -262,6 +271,7 @@ python3 -m sglang.launch_server \
     --speculative-num-draft-tokens 5 \
     --watchdog-timeout 1200 \
     --cuda-graph-bs-decode 1 8 64 \
+    --mamba-track-interval 512 \
     --host 127.0.0.1 --port 8810
 ```
 
