@@ -36,6 +36,8 @@ class NativePrompt(msgspec.Struct, frozen=True, kw_only=True):
     namespace_names: dict[str, tuple[str, str]] = {}
     """The call name of each namespace member, mapped to its namespace and the
     name the request gives it there."""
+    resolved_search_results: dict[int, list[dict[str, Any]]] = {}
+    """Resolved Responses tool definitions by input index, for history storage."""
 
 
 class ChatOutputHooks(msgspec.Struct, frozen=True, kw_only=True):
@@ -241,6 +243,7 @@ class NativeRequestEncoder(Protocol):
         thinking: bool,
         effort: Union[str, int, float, None],
         response_schema: Optional[dict[str, Any]],
+        resolved_input_prefix: int = 0,
     ) -> NativePrompt:
         """``body`` carries the request's conversation, tools and, for
         ``tool_choice="none"``, its choice; ``thinking`` and ``effort`` are the
@@ -510,6 +513,18 @@ def _build_deepseek_recipe(
     )
 
 
+def _build_ernie55(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter]:
+    if ctx.tokenizer is None:
+        return None  # --skip-tokenizer-init: the server encodes no chat prompts.
+    from sglang.srt.entrypoints.openai.serving_ernie55 import (
+        Ernie55ChatEncodingAdapter,
+    )
+
+    return Ernie55ChatEncodingAdapter(
+        tokenizer=ctx.tokenizer, chat_hooks=ctx.chat_hooks
+    )
+
+
 _BUILDERS: dict[
     str,
     dict[
@@ -520,6 +535,7 @@ _BUILDERS: dict[
     "inkling": {"builtin": _build_inkling},
     "kimi_k3": {"builtin": _build_kimi_k3},
     "inkling2": {"builtin": _build_inkling2},
+    "ernie5_5": {"builtin": _build_ernie55},
     "dsv4": {"builtin": _build_deepseek_recipe},
     "dsv41": {"builtin": _build_deepseek_recipe},
 }

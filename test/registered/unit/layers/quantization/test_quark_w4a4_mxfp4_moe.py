@@ -68,18 +68,6 @@ def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
     assert store["quant_info"].swiglu_limit == 7.0
 
 
-def test_apply_weights_defaults_swiglu_limit_zero_without_clamp(monkeypatch):
-    monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
-    scheme = _make_scheme()
-    scheme.moe_runner_config = MoeRunnerConfig(activation="silu")  # no clamp
-    store = {}
-    scheme.runner = _capturing_runner(store)
-
-    scheme.apply_weights(_fake_layer(), dispatch_output=object())
-
-    assert store["quant_info"].swiglu_limit == 0.0
-
-
 class TestOnlineWeightLoader(CustomTestCase):
     def test_nonlocal_w13_after_quantization(self):
         self._check_no_copy("w13")

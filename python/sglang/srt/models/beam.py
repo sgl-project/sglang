@@ -43,6 +43,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -289,9 +290,10 @@ class BeamMoE(nn.Module):
         self.tp_size = get_parallel().moe_tp_size
         self.ep_size = get_parallel().moe_ep_size
         backend = get_moe_runner_backend()
+        a2a_backend = get_moe_a2a_backend()
         quant_scheme = get_beam_quantization(quant_config)
         supported_runners = get_beam_supported_moe_runners(quant_scheme)
-        if get_moe_a2a_backend().is_flashinfer_megamoe():
+        if a2a_backend.is_flashinfer_megamoe():
             # MegaMOE dispatches each DP rank's own tokens and combines them back
             # complete, so the post-experts all-reduces below are skipped.
             # Only the ModelOpt NVFP4 MoE method has MegaMOE weight hooks.
@@ -304,14 +306,11 @@ class BeamMoE(nn.Module):
                     "Beam supports the flashinfer_megamoe all-to-all only for "
                     "ModelOpt NVFP4 with the flashinfer_megamoe runner"
                 )
-        elif (
-            backend.value not in supported_runners
-            or not get_moe_a2a_backend().is_none()
-        ):
+        elif backend.value not in supported_runners or not a2a_backend.is_none():
             raise ValueError(
-                "Beam supports the auto or triton MoE runner for BF16/FP8 "
-                "and flashinfer_trtllm for NVFP4, with no MoE all-to-all; "
-                "NVFP4 also supports the flashinfer_megamoe all-to-all"
+                f"Beam {quant_scheme} MoE got runner {backend.value!r} "
+                f"with all-to-all {a2a_backend.value!r}. "
+                f"Standard dispatch accepts {supported_runners}."
             )
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -830,7 +829,7 @@ class BeamDecoderLayer(nn.Module):
         when `next_norm_weight` is None, on the last layer of a pipeline stage
         that does not own the final norm) and the new residual stream.
         Each boundary takes at most one replacement for its TP all-reduce:
-        `*_beam_ar_comm` fuses the all-reduce and norm in `beam_all_reduce_norm`
+        `*_beam_ar_comm` fuses the all-reduce and norm in `all_reduce_sandwich_norm`
         (`mlp_beam_ar_topk_comm` also sums the top-k expert outputs, and wins
         when it applies); `*_flashinfer_ar` runs FlashInfer's all-reduce ahead
         of the unfused norm.
@@ -900,11 +899,7 @@ class BeamDecoderLayer(nn.Module):
         """Reduce `branch` by the given replacement (or not at all, when it was
         reduced already) and apply the sandwich norm and residual combine."""
         if beam_ar_comm is not None:
-            from sglang.kernels.ops.communication.beam_all_reduce import (
-                beam_all_reduce_norm,
-            )
-
-            return beam_all_reduce_norm(
+            combined, normalized = ar_fusion.all_reduce_sandwich_norm(
                 beam_ar_comm,
                 branch,
                 residual,
@@ -914,6 +909,7 @@ class BeamDecoderLayer(nn.Module):
                 scales,
                 routed_scale=routed_scale,
             )
+            return normalized, combined
         if flashinfer_ar is not None:
             branch = flashinfer_ar(branch)
         return self.sandwich_residual_norm(
@@ -1269,9 +1265,9 @@ def get_beam_quantization(quant_config: Optional[QuantizationConfig]) -> Optiona
 
 def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ...]:
     return {
-        "bf16": ("auto", "triton"),
-        "fp8": ("auto", "triton"),
-        "nvfp4": ("flashinfer_trtllm",),
+        "bf16": ("auto", "triton", "lora_cutedsl", "lora_triton"),
+        "fp8": ("auto", "triton", "lora_marlin", "lora_cutedsl", "lora_triton"),
+        "nvfp4": ("flashinfer_trtllm", "lora_marlin", "lora_cutedsl"),
     }.get(quant_scheme, ())
 
 
@@ -1321,13 +1317,16 @@ class BeamForCausalLM(nn.Module):
                 "Beam has not been validated with expert relocation or "
                 "redundant experts; use trivial expert placement"
             )
-        if (get_lora().enable_lora or get_lora().lora_paths) and (
-            quant_scheme == "nvfp4"
-            or get_lora().lora_backend not in ("csgmv", "triton")
+        lora = get_lora()
+        if (lora.enable_lora or lora.lora_paths) and not (
+            lora.lora_backend == "triton_v2"
+            or (quant_scheme != "nvfp4" and lora.lora_backend in ("csgmv", "triton"))
         ):
             raise NotImplementedError(
-                "Beam LoRA supports BF16 or compressed-tensors FP8 with "
-                "--lora-backend csgmv or triton and --moe-runner-backend triton"
+                "Beam LoRA supports --lora-backend triton_v2 with a lora_* MoE "
+                "runner (BF16, compressed-tensors FP8 or NVFP4), or BF16 and "
+                "compressed-tensors FP8 with --lora-backend csgmv or triton and "
+                "--moe-runner-backend triton"
             )
         self.config = config
         self.model = BeamModel(config, quant_config, prefix=add_prefix("model", prefix))
