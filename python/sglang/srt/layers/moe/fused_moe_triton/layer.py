@@ -634,9 +634,15 @@ class FusedMoE(torch.nn.Module):
         qwen4_bf16_deferred = (
             isinstance(self.quant_method, UnquantizedFusedMoEMethod)
             and params_dtype == torch.bfloat16
-            and hidden_size == 2560
-            and num_experts == 512
-            and top_k == 10
+            and (
+                (hidden_size == 2560 and num_experts == 512 and top_k == 10)
+                or (
+                    hidden_size == 2048
+                    and num_experts == 256
+                    and top_k == 8
+                    and intermediate_size == 512
+                )
+            )
         )
         self.supports_deferred_finalize = False
 

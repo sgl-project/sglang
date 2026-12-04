@@ -324,6 +324,151 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         self.assertEqual(events, [ready_ev])
         self.assertEqual(recorded, [("q", cur_stream), ("sf", cur_stream)])
 
+    def test_tiny_router_disables_pdl_only_when_pre_quant_active(self):
+        """tiny_gemm_bf16 triggers PDL before its store epilogue, so it must
+        disable PDL when pre_quant runs concurrently and keep PDL otherwise."""
+        from sglang.kernels.ops.gemm import tiny_gemm as tiny_gemm_mod
+
+        fake_x = SimpleNamespace(
+            shape=(16, 128),
+            dtype=torch.bfloat16,
+            ndim=2,
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 64,
+            clone=lambda: fake_x,
+        )
+        fake_w = SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 64,
+        )
+        fake_fp8 = flashinfer_trtllm.Fp8GroupQuantInputPreQuant(
+            torch.zeros(16, 128, dtype=torch.float8_e4m3fn),
+            torch.ones(1, 16, dtype=torch.float32),
+        )
+        trace = []
+        seen = []
+        moe, cur_stream, alt_stream, cur_event, alt_event, _ = _make_fake_moe(
+            ("fp8_group", 128), seen
+        )
+        moe._tiny_router_max_tokens = 16
+        moe.gate = SimpleNamespace(weight=fake_w)
+        alt_stream.wait_stream = lambda s: trace.append(("alt_wait", s is cur_stream))
+        alt_stream.record_event = lambda: (
+            trace.append(("record_event",)),
+            alt_event,
+        )[1]
+        cur_stream.record_event = lambda: (
+            trace.append(("cur_record_event",)),
+            cur_event,
+        )[1]
+        cur_stream.wait_stream = lambda s: trace.append(("cur_wait", s is alt_stream))
+
+        def _fake_quant(h, block_k):
+            trace.append(("pre_quant", block_k))
+            return fake_fp8
+
+        def _fake_tiny_gemm(x, w, *, out_dtype=None, enable_pdl=None):
+            trace.append(("tiny_gemm", enable_pdl))
+            return torch.zeros(x.shape[0], 4, dtype=out_dtype)
+
+        exec_cfg = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(
+                qwen2_moe, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(qwen2_moe, "get_exec", return_value=exec_cfg),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm, "quantize_fp8_group_input", side_effect=_fake_quant
+            ),
+            patch.object(tiny_gemm_mod, "tiny_gemm_bf16", side_effect=_fake_tiny_gemm),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, fake_x, defer_finalize=True
+            )
+            self.assertEqual(
+                trace,
+                [
+                    ("alt_wait", True),
+                    ("pre_quant", 128),
+                    ("record_event",),
+                    ("tiny_gemm", False),
+                    ("cur_wait", True),
+                ],
+            )
+            self.assertEqual(len(seen), 1)
+            self.assertIs(seen[0][1].ready, alt_event)
+
+            trace.clear()
+            seen.clear()
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, fake_x, defer_finalize=False
+            )
+            self.assertEqual(
+                trace,
+                [
+                    ("alt_wait", True),
+                    ("pre_quant", 128),
+                    ("cur_record_event",),
+                    ("tiny_gemm", False),
+                    ("cur_wait", True),
+                ],
+            )
+            self.assertEqual(len(seen), 1)
+            self.assertIs(seen[0][1].ready, cur_event)
+
+        # With overlap disabled, pre_quant is None and tiny_gemm keeps enable_pdl=True.
+        trace.clear()
+        seen.clear()
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(False),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(
+                qwen2_moe, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(qwen2_moe, "get_exec", return_value=exec_cfg),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(tiny_gemm_mod, "tiny_gemm_bf16", side_effect=_fake_tiny_gemm),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, fake_x, defer_finalize=True
+            )
+
+        self.assertEqual(
+            trace,
+            [
+                ("alt_wait", True),
+                ("tiny_gemm", True),
+                ("cur_wait", True),
+            ],
+        )
+        self.assertEqual(seen, [("deferred", None)])
+
+    def test_tiny_gemm_use_pdl_respects_override(self):
+        from sglang.kernels.ops.gemm import tiny_gemm as tiny_gemm_mod
+
+        with patch.object(tiny_gemm_mod, "is_arch_support_pdl", return_value=True):
+            self.assertTrue(tiny_gemm_mod._use_pdl(None))
+            self.assertTrue(tiny_gemm_mod._use_pdl(True))
+            self.assertFalse(tiny_gemm_mod._use_pdl(False))
+
+        with patch.object(tiny_gemm_mod, "is_arch_support_pdl", return_value=False):
+            self.assertFalse(tiny_gemm_mod._use_pdl(None))
+            self.assertFalse(tiny_gemm_mod._use_pdl(True))
+            self.assertFalse(tiny_gemm_mod._use_pdl(False))
+
 
 if __name__ == "__main__":
     unittest.main()
