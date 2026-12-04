@@ -778,10 +778,29 @@ class TestQwen4ReasoningParser(CustomTestCase):
         """stream_reasoning=False sends no reasoning until the block closes."""
         parser = ReasoningParser("qwen4", stream_reasoning=False, force_reasoning=True)
         self.assertEqual(parser.parse_stream_chunk("step one, "), ("", ""))
+        self.assertEqual(parser.parse_stream_chunk("step two</thi"), ("", ""))
+        self.assertEqual(parser.detector._buffer, "</thi")
         self.assertEqual(
-            parser.parse_stream_chunk("step two</think>done"),
+            parser.parse_stream_chunk("nk>done"),
             ("step one, step two", "done"),
         )
+        self.assertEqual(parser.parse_stream_end(), ("", ""))
+
+    def test_buffered_reasoning_is_promoted_once_when_truncated(self):
+        detector = Qwen4ReasoningDetector(
+            stream_reasoning=False, force_reasoning=True, force_nonempty_content=True
+        )
+        for chunk in ("<th", "ink>step one, ", "step two</thi"):
+            result = detector.parse_streaming_increment(chunk)
+            self.assertEqual((result.reasoning_text, result.normal_text), ("", ""))
+
+        result = detector.finish()
+        self.assertEqual(
+            (result.reasoning_text, result.normal_text),
+            ("", "step one, step two</thi"),
+        )
+        result = detector.finish()
+        self.assertEqual((result.reasoning_text, result.normal_text), ("", ""))
 
 
 class TestReasoningParser(CustomTestCase):

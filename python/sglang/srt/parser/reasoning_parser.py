@@ -609,6 +609,8 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
         )
         # An echoed opening token is dropped only at the very start of the output.
         self._at_output_start = not self.previous_content
+        # Keep completed fragments out of the delimiter scan.
+        self._pending_reasoning: list[str] = []
 
     def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
         if not self._in_reasoning:
@@ -644,16 +646,29 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
             self._buffer = ""
             self._in_reasoning = False
             return StreamingParseResult(
-                reasoning_text=reasoning_text, normal_text=normal_text
+                reasoning_text=self._drain_pending_reasoning(reasoning_text),
+                normal_text=normal_text,
             )
-        if not self.stream_reasoning:
-            self._buffer = current_text
-            return StreamingParseResult()
         holdback = self._ends_with_partial_token(current_text, self.think_end_token)
         self._buffer = current_text[len(current_text) - holdback :]
-        return StreamingParseResult(
-            reasoning_text=current_text[: len(current_text) - holdback]
-        )
+        reasoning_text = current_text[: len(current_text) - holdback]
+        if not self.stream_reasoning:
+            if reasoning_text:
+                self._pending_reasoning.append(reasoning_text)
+            return StreamingParseResult()
+        return StreamingParseResult(reasoning_text=reasoning_text)
+
+    def _drain_pending_reasoning(self, tail: str) -> str:
+        if not self._pending_reasoning:
+            return tail
+        self._pending_reasoning.append(tail)
+        text = "".join(self._pending_reasoning)
+        self._pending_reasoning.clear()
+        return text
+
+    def finish(self) -> StreamingParseResult:
+        self._buffer = self._drain_pending_reasoning(self._buffer)
+        return super().finish()
 
 
 class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
