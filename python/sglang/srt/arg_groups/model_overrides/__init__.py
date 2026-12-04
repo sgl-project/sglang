@@ -38,6 +38,7 @@ from sglang.srt.arg_groups.model_overrides import minicpm  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import minicpmv  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import minimax_m2  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import minimax_m3  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import molmo2  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import moss_vl  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import muse_glimmer  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron3_embedding  # noqa: F401
