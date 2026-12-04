@@ -3414,7 +3414,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _release_cancel_retirement_wait(
         self, cancellation_id: str, instance_id: str
     ) -> None:
-        if self._cancel_retirement_wait_instance_ids.get(instance_id) == cancellation_id:
+        if (
+            self._cancel_retirement_wait_instance_ids.get(instance_id)
+            == cancellation_id
+        ):
             self._cancel_retirement_wait_instance_ids.pop(instance_id)
             self._cancel_retirement_abort_marks.pop(cancellation_id, None)
             self._cancel_retirement_deferred_aborts.pop(instance_id, None)
