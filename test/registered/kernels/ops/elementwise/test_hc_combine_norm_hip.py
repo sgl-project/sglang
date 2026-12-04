@@ -5,7 +5,10 @@ import unittest
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.elementwise.hc_triton import hc_combine_norm, hc_combine_norm_supported
+from sglang.kernels.ops.elementwise.hc_triton import (
+    hc_combine_norm,
+    hc_combine_norm_supported,
+)
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
