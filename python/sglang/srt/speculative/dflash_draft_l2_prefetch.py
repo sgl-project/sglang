@@ -37,7 +37,7 @@ def draft_l2_prefetch_tensors(draft_model) -> List[torch.Tensor]:
                 continue
             for t in _own_tensors(module):
                 add(t)
-    for module in draft_model.norm.modules():
+    for module in (draft_model.norm or draft_model.hc_mixer).modules():
         for t in _own_tensors(module):
             add(t)
     return tensors

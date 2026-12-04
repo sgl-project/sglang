@@ -2329,6 +2329,15 @@ ALL_DECODER_LAYER_TYPES = {
 
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
+    capture_final_mix = False
+
+    def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
+        num_layers = self.config.num_hidden_layers
+        self.capture_final_mix = num_layers in layers_to_capture
+        super().set_dflash_layers_to_capture(
+            [layer_id for layer_id in layers_to_capture if layer_id != num_layers]
+        )
+        self.layers_to_capture = layers_to_capture
 
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
@@ -2483,6 +2492,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             forward_batch,
             _MixStreams(self.hyper_connection_mixer, normalized_input),
         )
+        if self.capture_final_mix:
+            aux_hidden_states.capture(hidden_states)
         if shards_rows:
             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
             # Only hidden-state capture reads the streams; gather them for it.
@@ -2569,6 +2580,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
+    capture_hc_with_aux = False
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
@@ -2619,12 +2631,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         hc_hidden_states = self.model.last_hc_hidden_states
-        if (
-            hc_hidden_states is not None
-            and not self.capture_aux_hidden_states
-            and isinstance(output, LogitsProcessorOutput)
-        ):
-            output.hidden_states = hc_hidden_states
+        if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
+            if not self.capture_aux_hidden_states:
+                output.hidden_states = hc_hidden_states
+            elif self.capture_hc_with_aux and output.hidden_states is not None:
+                output.hidden_states = torch.cat(
+                    (output.hidden_states, hc_hidden_states), dim=-1
+                )
         return output
 
     def _load_qwen4_exp_ple_buffer(
