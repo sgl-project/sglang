@@ -24,6 +24,9 @@ _TRITON_KERNELS = [
     ("dflash", "compute_dflash_correct_drafts_and_bonus"),
     ("dflash", "dflash_commit_block"),
     ("dflash", "dflash_chain_accept_indices"),
+    ("dflash_sparse_verify", "pack_shard_topk"),
+    ("dflash_sparse_verify", "merge_shard_topk"),
+    ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
@@ -87,6 +90,21 @@ register_kernel(
         target="sglang.kernels.ops.speculative.pack_verify_mask:pack_verify_mask_into",
     )
 )
+
+for _fn in (
+    "corrector_history_attention",
+    "corrector_context_attention",
+    "corrector_draw",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.domino_corrector:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
 
 # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
 # H100.

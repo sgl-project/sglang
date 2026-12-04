@@ -37,6 +37,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
+    KVBufferLayout,
     KVScaleLayout,
     MHABufferInfo,
 )
@@ -100,15 +101,54 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+# Small pages stage up to this many tokens per write-back round, within
+# _WRITE_BACK_STAGING_MAX_BYTES of K+V scratch. The scratch is GPU memory that
+# sits outside the KV budget unless post-capture KV sizing is on.
+_WRITE_BACK_STAGING_TOKENS = 4096
+_WRITE_BACK_STAGING_MAX_BYTES = 64 << 20
+
+
+def mha_bytes_per_token(buffer_info: MHABufferInfo, layer_num: int) -> int:
+    """K+V bytes of one token over ``layer_num`` layers: the staging row, and
+    the payload part of the host pool's size per token."""
+    return (
+        (buffer_info.head_dim + buffer_info.v_head_dim)
+        * buffer_info.head_num
+        * layer_num
+        * buffer_info.dtype.itemsize
+    )
+
+
+def write_back_staging_page_chunk(page_size: int, bytes_per_token: int) -> int:
+    """Pages per write-back staging round: 64 pages, or more for small pages
+    up to the token and byte caps, so page size 1 does not stage 64 tokens."""
+    tokens = min(
+        _WRITE_BACK_STAGING_TOKENS, _WRITE_BACK_STAGING_MAX_BYTES // bytes_per_token
+    )
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, tokens // page_size)
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """K/V scratch of the staged write-back, or None when it will not run.
+
+    ``page_capacity`` bounds it by the host pool's pages; None leaves only the
+    per-round chunk.
+    """
     if not (_is_cuda or _is_hip) or layer_num == 0:
+        return None
+    # The staged kernel reads whole packed device pages; strided rows (unified
+    # pool views) take the stride-aware copy and never touch this scratch.
+    if not all(
+        buffer.is_contiguous()
+        for buffer in (*buffer_info.buffers.k, *buffer_info.buffers.v)
+    ):
         return None
     head_num = buffer_info.head_num
     if not all(
@@ -118,7 +158,12 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    page_num = write_back_staging_page_chunk(
+        page_size, mha_bytes_per_token(buffer_info, layer_num)
+    )
+    if page_capacity is not None:
+        page_num = min(page_capacity, page_num)
+    token_capacity = page_num * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -137,6 +182,14 @@ def prepare_mha_write_back_staging(
             ):
                 raise ValueError("HiCache staging geometry changed after preparation")
     return staging
+
+
+def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
+    """HiCache moves whole pages, so an HND page [heads, page_size, dim] moves as
+    page_size rows of heads * dim, keeping the device byte order."""
+    if info.buffers.layout != KVBufferLayout.HND:
+        return buffer
+    return buffer.view(-1, buffer.shape[1], buffer.shape[3])
 
 
 class MHATokenToKVPoolHost(HostKVCache):
@@ -178,6 +231,16 @@ class MHATokenToKVPoolHost(HostKVCache):
                     f"KV scale layout {info.scales.layout.value!r}."
                 )
             info.validate()
+            # HND moves whole pages (see _transfer_rows); page_head and
+            # page_unified split host pages by head, HiSparse moves single tokens.
+            if info.buffers.layout == KVBufferLayout.HND and (
+                layout in ("page_head", "page_unified")
+                or isinstance(self, HiSparseHostPoolMixin)
+            ):
+                raise ValueError(
+                    f"{pool_label}: HiCache layout {layout!r} does not support "
+                    "the HND KV layout (SGLANG_USE_HND_KVCACHE)."
+                )
             if info.transfer_buffers is None and (
                 info.buffers.k_data_ptrs is None or info.buffers.v_data_ptrs is None
             ):
@@ -234,8 +297,15 @@ class MHATokenToKVPoolHost(HostKVCache):
             pool_label=pool_label,
             host_token_capacity=host_token_capacity,
         )
-        self.device_k_buffers = tuple(b for info in infos for b in info.buffers.k)
-        self.device_v_buffers = tuple(b for info in infos for b in info.buffers.v)
+        # HND host pages hold device page bytes: key them apart from NHD in L3.
+        if buffer_info.buffers.layout == KVBufferLayout.HND:
+            self.storage_format_tag = "hnd"
+        self.device_k_buffers = tuple(
+            _transfer_rows(b, info) for info in infos for b in info.buffers.k
+        )
+        self.device_v_buffers = tuple(
+            _transfer_rows(b, info) for info in infos for b in info.buffers.v
+        )
         if buffer_info.transfer_buffers is None:
             self.device_k_data_ptrs = (
                 torch.cat([info.buffers.k_data_ptrs for info in infos])
@@ -388,19 +458,21 @@ class MHATokenToKVPoolHost(HostKVCache):
         # The staged kernel reads whole device pages, so it needs packed rows.
         if self.layout != "page_first" or not self.device_rows_packed:
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
             page_size=self.page_size,
-            page_capacity=page_capacity,
+            page_capacity=self.page_num,
             staging=write_back_staging,
         )
         if staging is None:
             return
         self.can_use_write_back_jit = True
-        self.staging_page_capacity = page_capacity
-        self.staging_token_capacity = page_capacity * self.page_size
+        # Scratch prepared before KV sizing may cover more pages than remain.
+        self.staging_page_capacity = min(
+            self.page_num, staging[0].shape[0] // self.page_size
+        )
+        self.staging_token_capacity = self.staging_page_capacity * self.page_size
         self.staging_k_buffer, self.staging_v_buffer = (
             buffer[: self.staging_token_capacity] for buffer in staging
         )
