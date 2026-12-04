@@ -108,20 +108,26 @@ class TokenParallelRows(msgspec.Struct, frozen=True):
         real = list(items[self.start : self.stop])
         return real + [fill] * (self.per_rank - len(real))
 
-    def _slice_penalties(self, penalties: PenaltyRows) -> PenaltyRows:
+    def _slice_penalties(self, penalties: PenaltyRows) -> Optional[PenaltyRows]:
         keep = (penalties.rows >= self.start) & (penalties.rows < self.stop)
+        rows = penalties.rows[keep] - self.start
+        if rows.numel() == 0:
+            return None
         return PenaltyRows(
             pool=penalties.pool,
             batch_size=self.per_rank,
-            rows=penalties.rows[keep] - self.start,
+            rows=rows,
             penalty_indices=penalties.penalty_indices[keep],
             kinds=penalties.kinds,
         )
 
-    def _slice_logit_bias(self, bias: LogitBiasRows) -> LogitBiasRows:
+    def _slice_logit_bias(self, bias: LogitBiasRows) -> Optional[LogitBiasRows]:
         keep = (bias.rows >= self.start) & (bias.rows < self.stop)
+        rows = bias.rows[keep] - self.start
+        if rows.numel() == 0:
+            return None
         return LogitBiasRows(
-            rows=bias.rows[keep] - self.start,
+            rows=rows,
             token_ids=bias.token_ids[keep],
             values=bias.values[keep],
         )
@@ -135,18 +141,21 @@ class TokenParallelRows(msgspec.Struct, frozen=True):
             tensor = getattr(sampling_info, name, None)
             if tensor is not None:
                 setattr(local, name, self.slice_tensor(tensor))
+        fact_updates = {}
         if sampling_info.penalties is not None:
             local.penalties = self._slice_penalties(sampling_info.penalties)
+            fact_updates["penalties"] = local.penalties is not None
         if sampling_info.logit_bias is not None:
             local.logit_bias = self._slice_logit_bias(sampling_info.logit_bias)
+            fact_updates["logit_bias"] = local.logit_bias is not None
         if sampling_info.grammars is not None:
             local_grammars = self.slice_list(sampling_info.grammars, None)
             # Clear an all-None slice so ranks with only plain-text rows skip
             # grammar masking instead of passing an empty grammar list.
             local.grammars = local_grammars if any(local_grammars) else None
-            local.facts = msgspec.structs.replace(
-                local.facts, grammar=local.grammars is not None
-            )
+            fact_updates["grammar"] = local.grammars is not None
+        if fact_updates:
+            local.facts = msgspec.structs.replace(local.facts, **fact_updates)
         return local
 
     def local_forward_batch(self, forward_batch: ForwardBatch) -> ForwardBatch:
@@ -182,7 +191,11 @@ class TokenParallelRows(msgspec.Struct, frozen=True):
         # Source-major [world * per_rank, width] -> row-major [per_rank, world * width].
         world_size = self.group.world_size
         rows = out.view(world_size, self.per_rank, width).permute(1, 0, 2)
-        return rows.reshape(self.per_rank, world_size * width)[:, :vocab_size]
+        logits = rows.reshape(self.per_rank, world_size * width)[:, :vocab_size]
+        # Cast after the all-to-all so BF16/FP16 shards stay half-width on the wire.
+        if logits.dtype != torch.float32:
+            logits = logits.float()
+        return logits
 
     def gather(self, local: torch.Tensor) -> torch.Tensor:
         """``[per_rank, ...]`` per rank -> ``[total, ...]``."""
