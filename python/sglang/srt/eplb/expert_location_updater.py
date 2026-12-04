@@ -28,7 +28,7 @@ from sglang.srt.eplb.expert_location import (
 )
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import get_bool_env_var, is_npu
-from sglang.srt.weight_cache.guard import assert_weight_cache_inactive
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 _is_npu = is_npu()
 if _is_npu:

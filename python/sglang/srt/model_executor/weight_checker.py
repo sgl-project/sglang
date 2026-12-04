@@ -18,7 +18,7 @@ from sglang.srt.model_executor.weight_checker_comparator import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.weight_cache.guard import assert_weight_cache_inactive
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 logger = logging.getLogger(__name__)
 

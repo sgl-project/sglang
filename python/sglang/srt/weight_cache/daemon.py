@@ -74,7 +74,6 @@ from .protocol import (
     get_ready_path,
     get_socket_path,
     load_spec_mismatches,
-    post_load_packing,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
@@ -85,6 +84,7 @@ from .transport import (
     create_daemon_transport_backend,
     resolve_daemon_transport,
 )
+from .utils import post_load_packing
 
 logger = logging.getLogger(__name__)
 

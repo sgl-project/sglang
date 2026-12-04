@@ -170,7 +170,7 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         module = weight_updater.__name__
         with (
             patch(
-                "sglang.srt.weight_cache.guard.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
             patch(f"{module}.LoadConfig"),
@@ -212,7 +212,7 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                 },
             ),
             patch(
-                "sglang.srt.weight_cache.guard.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
         ):

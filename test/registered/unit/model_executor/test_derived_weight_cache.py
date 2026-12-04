@@ -34,7 +34,7 @@ class TestDerivedWeightCache(unittest.TestCase):
             get_model_runner=lambda: None,
         )
         with patch(
-            "sglang.srt.weight_cache.guard.get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
         ):
             self.assertEqual(

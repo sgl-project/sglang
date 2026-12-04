@@ -93,7 +93,7 @@ class TestNpuDeviceBarrier(CustomTestCase):
                 lambda model: events.append(("export", None)),
             ),
             patch(
-                "sglang.srt.weight_cache.guard.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 lambda: SimpleNamespace(weight_cache_mode="off"),
             ),
             patch.object(
@@ -131,7 +131,7 @@ class TestNpuDeviceBarrier(CustomTestCase):
                 lambda model, state: events.append(("import", None)),
             ),
             patch(
-                "sglang.srt.weight_cache.guard.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 lambda: SimpleNamespace(weight_cache_mode="off"),
             ),
             patch.object(

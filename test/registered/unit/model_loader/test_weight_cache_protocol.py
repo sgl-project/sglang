@@ -1320,7 +1320,7 @@ class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
         )
 
     def test_writers_run_while_the_weight_cache_is_off(self):
-        from sglang.srt.weight_cache.guard import assert_weight_cache_inactive
+        from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
         with self._weight_cache("off"):
             assert_weight_cache_inactive("reset_tensors")

@@ -33,11 +33,9 @@ from .protocol import (
     get_socket_path,
     handshake_with_daemon,
     load_spec_mismatches,
-    post_load_packing,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
-    weight_quant_method,
 )
 from .transport import (
     AUTO_BACKEND,
@@ -46,6 +44,7 @@ from .transport import (
     check_served_transport,
     get_client_transport_backend,
 )
+from .utils import post_load_packing, weight_quant_method
 
 logger = logging.getLogger(__name__)
 
