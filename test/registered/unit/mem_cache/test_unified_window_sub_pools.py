@@ -334,7 +334,8 @@ class TestSeveralWindowsAllocate(CustomTestCase):
 class TestTwoTargetWindowsRetire(CustomTestCase):
     def test_decode_retires_each_window_by_its_length(self):
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
             InsertParams,
@@ -531,7 +532,7 @@ class TestThreeWindowTree(CustomTestCase):
         stays until the request's final unlock."""
         from types import SimpleNamespace
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.base_prefix_cache import (
             InsertParams,
             MatchPrefixParams,

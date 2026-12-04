@@ -6,6 +6,7 @@ import json
 import os
 from contextlib import nullcontext
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
 
@@ -23,6 +24,7 @@ from sglang.multimodal_gen.runtime.entrypoints.action.ws_utils import (
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     flatten_extra_params,
+    sanitize_upload_filename,
     save_image_to_path,
     temp_dir_if_disabled,
 )
@@ -116,14 +118,15 @@ def _is_probably_video_upload(value: Any) -> bool:
 
 async def _save_action_upload(
     upload: Any,
-    request_id: str,
     uploads_dir: str,
     *,
-    fallback_name: str,
+    fallback_name: str = "upload.bin",
 ) -> str:
-    filename = getattr(upload, "filename", None) or fallback_name
-    target_path = os.path.join(uploads_dir, f"{request_id}_{filename}")
-    return await save_image_to_path(upload, target_path)
+    safe_name = sanitize_upload_filename(upload.filename or "", fallback_name)
+    ext = os.path.splitext(safe_name)[1]
+    os.makedirs(uploads_dir, exist_ok=True)
+    target_path = os.path.join(uploads_dir, f"{uuid4().hex}{ext}")
+    return await save_image_to_path(upload, target_path, uploads_root=uploads_dir)
 
 
 async def _multipart_action_payload(request: Request, uploads_dir: str) -> dict:
@@ -156,7 +159,6 @@ async def _multipart_action_payload(request: Request, uploads_dir: str) -> dict:
             continue
         saved_path = await _save_action_upload(
             upload,
-            str(request_id),
             uploads_dir,
             fallback_name=field_name,
         )
