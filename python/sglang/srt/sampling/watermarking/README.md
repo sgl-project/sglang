@@ -66,7 +66,7 @@ The [operator guide's detector specification](../../../../../docs/docs/advanced_
 - **Greedy bypass.** Rows normalized to `top_k <= 1`, including `temperature=0`, use ordinary greedy selection and are not recorded.
 - **Entropy gate.** A row uses ordinary sampling when its largest truncated probability exceeds the server's `max_probability`. Skipped contexts remain eligible for a later higher-entropy occurrence.
 - **Speculative decoding.** NGRAM, EAGLE, EAGLE3, NEXTN, and DSPARK reconstruct verify-row contexts from the committed ring tail, tree mask, draft tokens, and positions. DSPARK verifies a linear chain, so its rows use a lower-triangular mask, and its rejection-sampling accept emits the forced token on every forced row. Normal decode preserves a clone for logprobs while speculative decode forces a clone, so both report the pre-watermark target distribution. Fused kernels admit contexts and append only accepted tokens.
-- **Selector paths.** Finite `top_k <= 8,192` uses `torch.topk`, canonicalizes boundary ties, and performs small-k truncation. Unlimited top-k retains full-vocabulary sorting. Both paths use the same hash and selection contract.
+- **Selector paths.** Finite `top_k <= 8,192` uses `torch.topk`, canonicalizes boundary ties, and performs small-k truncation. Unlimited top-k without min-p or the entropy gate takes its top-p support from the sampler's own top-p renorm (none when no row truncates) and selects in one unsorted pass over the vocabulary; that renorm keeps every token tied at the cutoff. Other batches retain full-vocabulary sorting. All paths use the same hash and selection contract.
 - **Disabled-batch exit.** Each launch builds the step's rows, with a host-side candidate bit per row, from the step's requests. Fully disabled or greedy-only batches skip prompt initialization, verify cloning, selector work, and append kernels.
 - **Retraction and slot reuse.** Re-prefill rebuilds the distinct-context history from accepted output. A new request resets all state for a reused request-pool slot.
 - **Dual key.** A deterministic per-context coin chooses key A with probability `P` and key B otherwise:
@@ -173,7 +173,7 @@ result = detector.detect_tokens(completion_ids, prompt_token_ids=prompt_ids)
 - The 32-bit Murmur-derived hash is not a cryptographic PRF. A key holder can detect and forge the watermark.
 - Detection requires the generation key, context window, tokenizer, and preferably the exact prompt and completion token IDs.
 - Generation stops forcing after its context-history budget. Rare 32-bit context-hash collisions and conservative cross-sibling suppression in wide speculative trees can only reduce signal.
-- Unlimited top-k sorts the full vocabulary. Its throughput cost and speculative overhead depend on model, hardware, and workload.
+- Unlimited top-k combined with min-p or the entropy gate sorts the full vocabulary. Its throughput cost and speculative overhead depend on model, hardware, and workload.
 - Unsupported combinations fail closed. The operator guide maintains the compatibility matrix.
 
 ## Attribution

@@ -4,7 +4,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops.sampling import textseal_selector
+from sglang.srt.layers import sampling_renorm
+from sglang.srt.layers.sampling_renorm import top_p_renorm_prob
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import (
@@ -16,6 +20,10 @@ from sglang.srt.sampling.watermarking.gumbel.adapter import (
     GumbelPrefill,
     GumbelRows,
     build_prefill,
+)
+from sglang.srt.sampling.watermarking.gumbel.algorithm import (
+    hash_contexts,
+    select_watermark_tokens_torch,
 )
 from sglang.srt.sampling.watermarking.gumbel.detector import hash_context
 from sglang.srt.sampling.watermarking.gumbel.state import WatermarkState
@@ -62,6 +70,232 @@ def _force(state, logits, req_pool_indices, sampling_info, rows):
         rows.context_windows,
         rows.enabled,
     )
+
+
+def _untruncated_top_k_sampling_info(batch_size, top_ps, *, need_min_p=False):
+    return SimpleNamespace(
+        temperatures=torch.linspace(0.7, 1.3, batch_size, device="cuda").view(-1, 1),
+        top_ks=torch.full((batch_size,), TOP_K_ALL, dtype=torch.int32, device="cuda"),
+        top_ps=torch.tensor(top_ps, device="cuda"),
+        min_ps=torch.full((batch_size,), 0.05 if need_min_p else 0.0, device="cuda"),
+        facts=SamplingFacts.from_top_ks(
+            TOP_K_ALL,
+            TOP_K_ALL,
+            need_top_p=any(top_p < 1.0 for top_p in top_ps),
+            need_min_p=need_min_p,
+        ),
+    )
+
+
+def _sort_free_reference(
+    logits, sampling_info, rows_per_config, hashes, eligible, keys, keys_b, thresholds
+):
+    batch_size, vocab_size = sampling_info.temperatures.shape[0], logits.shape[1]
+    probabilities = torch.softmax(
+        logits.view(batch_size, rows_per_config, vocab_size)
+        / sampling_info.temperatures.view(batch_size, 1, 1),
+        dim=-1,
+    ).view(-1, vocab_size)
+    top_ps = sampling_info.top_ps.repeat_interleave(rows_per_config)
+    if sampling_info.facts.need_top_p:
+        probabilities = top_p_renorm_prob(probabilities, top_ps, deterministic=True)
+    rows = eligible.nonzero(as_tuple=True)[0]
+    config_rows = rows // rows_per_config
+    expected_logits = logits.clone()
+    expected_logits[rows] = -torch.inf
+    expected_logits[
+        rows,
+        select_watermark_tokens_torch(
+            probabilities[rows].float(),
+            hashes[rows],
+            keys[config_rows],
+            None if keys_b is None else keys_b[config_rows],
+            None if thresholds is None else thresholds[config_rows],
+        ),
+    ] = 0.0
+    return expected_logits
+
+
+@pytest.fixture
+def sort_free_renorm(monkeypatch):
+    """Pins the renorm to its deterministic variant (as on TP > 1) and records each
+    renorm call, so a test can check that untruncated batches skip it."""
+    calls = []
+
+    def recording_renorm(probabilities, top_ps):
+        calls.append(top_ps)
+        return top_p_renorm_prob(probabilities, top_ps, deterministic=True)
+
+    monkeypatch.setattr(sampling_renorm, "top_p_renorm_prob", recording_renorm)
+    return calls
+
+
+@pytest.mark.parametrize("dual_key", [False, True])
+@pytest.mark.parametrize("top_ps", [[0.9, 1.0], [1.0, 1.0]])
+def test_sort_free_decode_matches_tensor_reference(sort_free_renorm, dual_key, top_ps):
+    vocab_size = 20000
+    req_pool_indices = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    state = WatermarkState(
+        max_num_reqs=3,
+        context_window=2,
+        max_contexts_per_req=8,
+        device="cuda",
+        key_b="fedcba9876543210" if dual_key else None,
+    )
+    state.init_from_prompt(req_pool_indices, [[10, 11], [20, 21]])
+    sampling_info = _untruncated_top_k_sampling_info(2, top_ps)
+    rows = _server_rows(2, 2)
+    # Row 1 is uniform: with no truncation every token stays a candidate, and
+    # the winner is wherever the keyed hash peaks.
+    logits = torch.randn(
+        (2, vocab_size),
+        generator=torch.Generator("cuda").manual_seed(13),
+        device="cuda",
+    )
+    logits[1] = 0.0
+
+    contexts, context_lengths = state.contexts_tail(
+        req_pool_indices, rows.context_windows
+    )
+    hashes = hash_contexts(contexts, context_lengths)
+    keys_b, thresholds = state._dual_key_rows(req_pool_indices)
+    expected_logits = _sort_free_reference(
+        logits,
+        sampling_info,
+        1,
+        hashes,
+        torch.ones(2, dtype=torch.bool, device="cuda"),
+        rows.keys,
+        keys_b,
+        thresholds,
+    )
+
+    _force(state, logits, req_pool_indices, sampling_info, rows)
+
+    assert torch.equal(logits, expected_logits)
+    assert len(sort_free_renorm) == (1 if sampling_info.facts.need_top_p else 0)
+    assert state.num_watermarked_contexts[req_pool_indices.long()].tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("dual_key", [False, True])
+@pytest.mark.parametrize("top_ps", [[0.9, 0.99], [1.0, 1.0]])
+def test_sort_free_verify_matches_tensor_reference(sort_free_renorm, dual_key, top_ps):
+    draft_token_num = 3
+    vocab_size = 20000
+    req_pool_indices = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    states = [
+        WatermarkState(
+            max_num_reqs=3,
+            context_window=3,
+            max_contexts_per_req=8,
+            device="cuda",
+            key_b="fedcba9876543210" if dual_key else None,
+        )
+        for _ in range(2)
+    ]
+    for state in states:
+        state.init_from_prompt(req_pool_indices, [[10, 11, 12], [20, 21]])
+    sampling_info = _untruncated_top_k_sampling_info(2, top_ps)
+    rows = _server_rows(2, 3)
+    rows.context_windows[1] = 1
+    # With a one-token window row 5 repeats row 4's context, so it is not forced.
+    draft_tokens = torch.tensor(
+        [[30, 31, 32], [40, 40, 40]], dtype=torch.int64, device="cuda"
+    ).flatten()
+    custom_mask = states[0].chain_mask(draft_token_num)[:2].reshape(-1)
+    positions = torch.arange(3, 6, device="cuda").repeat(2)
+    logits = torch.randn(
+        (2 * draft_token_num, vocab_size),
+        generator=torch.Generator("cuda").manual_seed(17),
+        device="cuda",
+    )
+
+    contexts, context_lengths = states[0].speculative_contexts(
+        req_pool_indices,
+        draft_tokens,
+        custom_mask,
+        positions,
+        draft_token_num,
+        False,
+        rows.context_windows,
+    )
+    reference_hashes, reference_selected = states[0].force_speculative(
+        logits.clone(),
+        req_pool_indices,
+        contexts,
+        context_lengths,
+        sampling_info,
+        draft_token_num,
+        rows.keys,
+        rows.enabled,
+    )
+    keys_b, thresholds = states[0]._dual_key_rows(req_pool_indices)
+    expected_logits = _sort_free_reference(
+        logits,
+        sampling_info,
+        draft_token_num,
+        reference_hashes,
+        reference_selected,
+        rows.keys,
+        keys_b,
+        thresholds,
+    )
+    sort_free_renorm.clear()
+
+    actual_logits = logits.clone()
+    hashes, selected = states[1].force_speculative_from_tree(
+        actual_logits,
+        req_pool_indices,
+        draft_tokens,
+        custom_mask,
+        positions,
+        sampling_info,
+        draft_token_num,
+        False,
+        rows.keys,
+        rows.context_windows,
+        rows.enabled,
+    )
+
+    assert torch.equal(hashes, reference_hashes)
+    assert torch.equal(selected, reference_selected)
+    assert selected.tolist() == [True, True, True, True, True, False]
+    assert torch.equal(actual_logits, expected_logits)
+    assert len(sort_free_renorm) == (1 if sampling_info.facts.need_top_p else 0)
+
+
+@pytest.mark.parametrize("case", ["top_k", "min_p", "entropy_gate"])
+def test_sort_free_skips_rows_needing_sorted_candidates(monkeypatch, case):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("sort-free selector used")
+
+    monkeypatch.setattr(
+        textseal_selector, "force_watermark_tokens_sort_free_triton", unexpected
+    )
+    state = WatermarkState(
+        max_num_reqs=1,
+        context_window=2,
+        max_contexts_per_req=8,
+        device="cuda",
+        max_probability=0.99 if case == "entropy_gate" else 1.0,
+    )
+    req_pool_indices = torch.tensor([0], dtype=torch.int32, device="cuda")
+    state.init_from_prompt(req_pool_indices, [[10, 11]])
+    sampling_info = _untruncated_top_k_sampling_info(
+        1, [1.0], need_min_p=case == "min_p"
+    )
+    if case == "top_k":
+        sampling_info.top_ks.fill_(10000)
+        sampling_info.facts = SamplingFacts.from_top_ks(
+            10000, 10000, need_top_p=False, need_min_p=False
+        )
+    logits = torch.randn(
+        (1, 20000), generator=torch.Generator("cuda").manual_seed(19), device="cuda"
+    )
+
+    _force(state, logits, req_pool_indices, sampling_info, _server_rows(1, 2))
+
+    assert torch.isfinite(logits).sum().item() == 1
 
 
 def test_repeated_context_and_greedy_bypass():
