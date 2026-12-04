@@ -455,6 +455,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     reports_transfer_latency = True
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    supports_early_bootstrap_registration = True
     enable_unified_memory: bool = False
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = nixl_v1.BODIES
@@ -3546,10 +3547,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room
 
-        room_active = (
-            room_to_be_aborted in self.request_status
-            and self.check_status(room_to_be_aborted) != KVPoll.Success
-        )
+        with self._status_lock:
+            status = self.request_status.get(room_to_be_aborted)
+            if status is None and self.deferred_bootstrap is not None:
+                # Decode can time out before the prefill sender is created.
+                self.deferred_bootstrap.cancel(room_to_be_aborted)
+        room_active = status is not None and status != KVPoll.Success
         if room_active:
             self._mark_aborted_by_decode(room_to_be_aborted)
             logger.debug(
@@ -3563,6 +3566,34 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         self._handle_deferred_abort_ack(notification)
+
+    def _handle_transfer_metadata(self, info: TransferInfo) -> None:
+        room = info.room
+        with self._status_lock:
+            status = self.request_status.get(room)
+            if status == KVPoll.Success:
+                return  # A duplicate must not fail other ranks still finishing.
+            if status != KVPoll.Failed and (
+                self.deferred_bootstrap is None
+                or not self.deferred_bootstrap.is_failed(room)
+            ):
+                infos = self.transfer_infos.setdefault(room, {})
+                infos[info.agent_name] = info
+                if len(infos) == info.required_dst_info_num:
+                    self._on_transfer_info_ready(room)
+                return
+
+        # A late destination must not recreate the status or register pointers.
+        with self.failure_lock:
+            reason = self.failure_records.get(
+                room, "Prefill bootstrap room has already ended"
+            )
+        self.send_kv_status_message(
+            targets=[(info.endpoint, info.dst_port)],
+            bootstrap_room=room,
+            status=KVPoll.Failed,
+            failure_reason=reason,
+        )
 
     def _handle_deferred_abort_ack(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room
@@ -3638,22 +3669,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._add_remote_peer(body)
             logger.debug(f"Register KVArgs from {body.agent_name} successfully")
         elif isinstance(body, TransferInfo):
-            self._on_transfer(body)
+            self._handle_transfer_metadata(body)
         else:
             logger.error(
                 "Dropping unexpected %s on a prefill rank", type(body).__name__
             )
-
-    def _on_transfer(self, info: TransferInfo) -> None:
-        room, agent_name = info.room, info.agent_name
-        if room not in self.transfer_infos:
-            self.transfer_infos[room] = {}
-        self.transfer_infos[room][agent_name] = info
-        required_dst_info_num = info.required_dst_info_num
-        logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
-        if len(self.transfer_infos[room]) == required_dst_info_num:
-            logger.debug(f"{room=} is bootstrapped")
-            self._on_transfer_info_ready(room)
 
     def _parse_decode_inbound(
         self, msg: List[bytes]
@@ -3816,7 +3836,24 @@ class NixlKVSender(CommonKVSender):
 
 
 class NixlKVReceiver(CommonKVReceiver):
-    pass
+    def __init__(self, mgr, bootstrap_addr, bootstrap_room=None):
+        super().__init__(mgr, bootstrap_addr, bootstrap_room)
+        started = time.monotonic()
+        # Do not give an old request a fresh WAITING_TIMEOUT when a slot opens.
+        self._handoff_deadline = started + mgr.waiting_timeout
+        self._prealloc_deadline = min(
+            started + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get(),
+            self._handoff_deadline,
+        )
+
+    def _waiting_timeout_reason(self, status: KVPoll) -> Optional[str]:
+        pending = self.init_time is None
+        deadline = self._prealloc_deadline if pending else self._handoff_deadline
+        if time.monotonic() < deadline:
+            return None
+
+        phase = "preallocation" if pending else "KV handoff"
+        return f"Decode {phase} deadline exceeded"
 
 
 class NixlKVBootstrapServer(CommonKVBootstrapServer):

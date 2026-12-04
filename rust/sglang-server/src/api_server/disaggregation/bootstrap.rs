@@ -29,6 +29,8 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    early_bootstrap_registration: Option<bool>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -226,6 +228,8 @@ struct Route {
     rank_ip: String,
     #[serde(deserialize_with = "parse_int")]
     rank_port: i64,
+    #[serde(default)]
+    early_bootstrap_registration: Option<bool>,
     #[serde(deserialize_with = "parse_int")]
     page_size: i64,
     #[serde(default)]
@@ -331,6 +335,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                early_bootstrap_registration: body.early_bootstrap_registration,
             },
         );
         topo.registered_count += 1;

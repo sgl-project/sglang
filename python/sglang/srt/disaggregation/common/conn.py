@@ -13,6 +13,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -234,6 +235,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    early_bootstrap_registration: bool = False
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -271,6 +273,7 @@ class CommonKVManager(BaseKVManager):
     # without teardown never flips it.
     _stopped: bool = False
     defer_decode_allocation: bool = False
+    supports_early_bootstrap_registration: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
@@ -436,7 +439,11 @@ class CommonKVManager(BaseKVManager):
         logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
-        self._status_lock = threading.Lock()
+        self._status_lock = (
+            threading.RLock()
+            if self.supports_early_bootstrap_registration
+            else threading.Lock()
+        )
         self._socket_cache: Dict[str, zmq.Socket] = {}
         self._monitor_cache: Dict[str, zmq.Socket] = {}
         self._socket_send_locks: Dict[str, threading.Lock] = {}
@@ -460,11 +467,13 @@ class CommonKVManager(BaseKVManager):
                 raise ValueError(
                     "prefill_complete currently supports full-attention and DSA KV pools only"
                 )
-            if disaggregation_mode == DisaggregationMode.PREFILL:
-                self.deferred_bootstrap = DeferredBootstrap(
-                    envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                    + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
-                )
+        if disaggregation_mode == DisaggregationMode.PREFILL and (
+            self.defer_decode_allocation or self.supports_early_bootstrap_registration
+        ):
+            self.deferred_bootstrap = DeferredBootstrap(
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+            )
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
@@ -1112,7 +1121,14 @@ class CommonKVManager(BaseKVManager):
             for i, (src, dst) in enumerate(zip(src_item_lens, dst_item_lens))
         )
 
-    def update_status(self, bootstrap_room: int, status: KVPoll):
+    def update_status(
+        self,
+        bootstrap_room: int,
+        status: KVPoll,
+        *,
+        failure_targets: Optional[Sequence[Tuple[str, int]]] = (),
+    ):
+        reason = None
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
             current = self.request_status.get(bootstrap_room)
@@ -1134,11 +1150,29 @@ class CommonKVManager(BaseKVManager):
                     # Failed is terminal and sorts lowest, so max() must not see it.
                     self.request_status[bootstrap_room] = max(current, status)
                 return
+            early = (
+                self.supports_early_bootstrap_registration
+                and self.deferred_bootstrap is not None
+            )
+            if early and current in (KVPoll.Failed, KVPoll.Success):
+                return
             self.request_status[bootstrap_room] = KVPoll.Failed
             if self.deferred_bootstrap is None:
                 return
             notification = self.deferred_bootstrap.fail(bootstrap_room)
-        self._notify_bootstrap(bootstrap_room, notification)
+            if early:
+                # None includes peers that published metadata without registering.
+                if failure_targets is None:
+                    failure_targets = self._room_notify_targets(bootstrap_room)
+                endpoints = notification[0] if notification is not None else []
+                targets = list(dict.fromkeys((*endpoints, *failure_targets)))
+                notification = (targets, True) if targets else None
+                if notification is not None:
+                    with self.failure_lock:
+                        reason = self.failure_records.get(
+                            bootstrap_room, "Prefill bootstrap failed"
+                        )
+        self._notify_bootstrap(bootstrap_room, notification, failure_reason=reason)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -1173,17 +1207,28 @@ class CommonKVManager(BaseKVManager):
         if self._send_records is not None:
             self._send_records.pop(bootstrap_room, None)
 
-    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
+    def _notify_bootstrap(
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        *,
+        failure_reason: Optional[str] = None,
+    ) -> None:
         if notification is None:
             return
         endpoints, failed = notification
+        if failed and failure_reason is None:
+            with self.failure_lock:
+                failure_reason = self.failure_records.get(
+                    room, "Prefill bootstrap failed"
+                )
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
             targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
+            failure_reason=failure_reason,
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
@@ -1445,22 +1490,39 @@ class CommonKVManager(BaseKVManager):
                 failure_reason = self.failure_records.setdefault(
                     bootstrap_room, failure_reason or "KV transfer failed"
                 )
+            if (
+                self.supports_early_bootstrap_registration
+                and self.deferred_bootstrap is not None
+            ):
+                self.update_status(bootstrap_room, status, failure_targets=targets)
+                return status
 
         if targets is None:
             targets = self._room_notify_targets(bootstrap_room)
-        self.update_status(bootstrap_room, status)
         # Commit before decode hears it, so a retraction recompute of this room
         # waits for the sender's release (see PrefillBootstrapQueue.add); a
         # failure that won the race owns decode's notification instead.
         if (
             status == KVPoll.Success
+            and self.supports_early_bootstrap_registration
             and self.deferred_bootstrap is not None
-            and not self.deferred_bootstrap.conclude(bootstrap_room)
         ):
-            # cancel() marks only the room table; fail the request too, before
-            # this worker's cleanup lets the scheduler latch Success.
-            self.update_status(bootstrap_room, KVPoll.Failed)
-            return KVPoll.Failed
+            with self._status_lock:
+                committed = self.deferred_bootstrap.conclude(bootstrap_room)
+                if committed:
+                    self.update_status(bootstrap_room, status)
+            if not committed:
+                self.update_status(bootstrap_room, KVPoll.Failed)
+                return KVPoll.Failed
+        else:
+            self.update_status(bootstrap_room, status)
+            if (
+                status == KVPoll.Success
+                and self.deferred_bootstrap is not None
+                and not self.deferred_bootstrap.conclude(bootstrap_room)
+            ):
+                self.update_status(bootstrap_room, KVPoll.Failed)
+                return KVPoll.Failed
         self.send_kv_status_message(
             targets=targets,
             bootstrap_room=bootstrap_room,
@@ -2250,6 +2312,8 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
+        if self.supports_early_bootstrap_registration:
+            payload["early_bootstrap_registration"] = True
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
@@ -2875,7 +2939,10 @@ class CommonKVSender(BaseKVSender):
         )
 
     def mark_prefill_complete(self) -> None:
-        if self.kv_mgr.deferred_bootstrap is None:
+        if (
+            self.kv_mgr.deferred_bootstrap is None
+            or not self.kv_mgr.defer_decode_allocation
+        ):
             return
         # Give decode admission a fresh budget, excluding prefill queue/compute.
         if self._prefill_complete_time is None:
@@ -3115,23 +3182,23 @@ class CommonKVSender(BaseKVSender):
 
     def clear(self) -> None:
         notification = None
-        if self.kv_mgr.deferred_bootstrap is not None:
-            if not self._owns_bootstrap_room:
-                return
-            notification = self.kv_mgr.deferred_bootstrap.close(
-                self.bootstrap_room,
-                self,
-                success=self.kv_mgr.request_status.get(self.bootstrap_room)
-                == KVPoll.Success,
-            )
-            self._owns_bootstrap_room = False
-        if self.conclude_state is None:
-            status = self.kv_mgr.request_status.get(self.bootstrap_room)
-            if status in (KVPoll.Success, KVPoll.Failed):
-                self.conclude_state = status
-        # Serialized with update_status and, under PP, the staging counter's _sync
-        # (same lock order), so neither writes the room back after the pop.
+        # Close the room and drop destination metadata atomically with the
+        # NIXL bootstrap thread's acceptance of new destinations.
         with self.kv_mgr._status_lock:
+            status = self.kv_mgr.request_status.get(self.bootstrap_room)
+            if self.kv_mgr.deferred_bootstrap is not None:
+                if not self._owns_bootstrap_room:
+                    return
+                notification = self.kv_mgr.deferred_bootstrap.close(
+                    self.bootstrap_room, self, success=status == KVPoll.Success
+                )
+                self._owns_bootstrap_room = False
+            if self.conclude_state is None and status in (
+                KVPoll.Success,
+                KVPoll.Failed,
+            ):
+                self.conclude_state = status
+            # Under PP, serialize with the staging counter's _sync too.
             if isinstance(self.kv_mgr.request_status, PPConsensusStore):
                 with self.kv_mgr._staging_lock:
                     self.kv_mgr.request_status.pop(self.bootstrap_room, None)
@@ -3143,9 +3210,11 @@ class CommonKVSender(BaseKVSender):
                     )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
+            self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
         self._retire_sends()
-        self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
-        self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
+        # Only a failure: the transfer worker already sent Success.
+        self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
         with self.kv_mgr.failure_lock:
             self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
         # A sender can be cleared while a counted transfer is still writing:
@@ -3157,8 +3226,6 @@ class CommonKVSender(BaseKVSender):
             for key in list(staging_ctx.prefetch_requested):
                 if key[0] == self.bootstrap_room:
                     staging_ctx.prefetch_requested.discard(key)
-        # Only a failure: the transfer worker already sent Success.
-        self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
@@ -3327,11 +3394,21 @@ class CommonKVReceiver(BaseKVReceiver):
         if self.conclude_state == KVPoll.Failed:
             return
         if policy == "early":
+            if (
+                self.kv_mgr.supports_early_bootstrap_registration
+                and self.kv_mgr.enable_deferred_decode_kv_release
+            ):
+                self._register_bootstrap_endpoints(early=True)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        self._register_bootstrap_endpoints(early=False)
+
+    def _register_bootstrap_endpoints(self, *, early: bool) -> None:
         try:
             for info in self.bootstrap_infos:
+                if early and not info.get("early_bootstrap_registration", False):
+                    continue
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
                     sock.send_multipart(
@@ -3357,7 +3434,8 @@ class CommonKVReceiver(BaseKVReceiver):
         status = self.kv_mgr.check_status(self.bootstrap_room)
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
-        elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
+            return status
+        if status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
             if time.time() - self._prefill_wait_start >= self.kv_mgr.waiting_timeout:
                 self.abort()
                 self.kv_mgr.record_failure(
@@ -3370,9 +3448,10 @@ class CommonKVReceiver(BaseKVReceiver):
             if self._prefill_wait_start is not None:
                 self._prefill_wait_start = None
                 self.init_time = time.time()
-            timeout = self._check_waiting_timeout()
-            if timeout is not None:
-                return timeout
+        timeout = self._check_waiting_timeout(status)
+        if timeout is not None:
+            self.conclude_state = timeout
+            return timeout
         return status
 
     def _setup_bootstrap_infos(self):
@@ -3661,8 +3740,8 @@ class CommonKVReceiver(BaseKVReceiver):
 
         self.init_time = time.time()
 
-    def _check_waiting_timeout(self) -> Optional[KVPoll]:
-        if self.init_time is None:
+    def _waiting_timeout_reason(self, status: KVPoll) -> Optional[str]:
+        if status != KVPoll.WaitingForInput or self.init_time is None:
             return None
         elapsed = time.time() - self.init_time
         if elapsed < self.kv_mgr.waiting_timeout:
@@ -3671,20 +3750,21 @@ class CommonKVReceiver(BaseKVReceiver):
             "Some requests fail to receive KV Cache transfer done signal after bootstrapping. "
             "If a greater mean TTFT is acceptable, you can 'export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=600' (10 minutes) to relax the timeout condition. "
         )
-        self.kv_mgr.record_failure(
-            self.bootstrap_room,
+        return (
             f"Request {self.bootstrap_room} timed out after {elapsed:.1f}s "
-            f"in KVPoll.WaitingForInput",
+            "in KVPoll.WaitingForInput"
         )
+
+    def _check_waiting_timeout(
+        self, status: KVPoll = KVPoll.WaitingForInput
+    ) -> Optional[KVPoll]:
+        reason = self._waiting_timeout_reason(status)
+        if reason is None:
+            return None
+        self.kv_mgr.record_failure(self.bootstrap_room, reason)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         self.invalidate_cached_bootstrap_infos()
-        if (
-            not self.abort_notified
-            and hasattr(self, "bootstrap_infos")
-            and self.bootstrap_infos is not None
-        ):
-            self._send_abort_notification()
-            self.abort_notified = True
+        self.ensure_abort_notified()
         return KVPoll.Failed
 
     def clear(self) -> None:
@@ -4018,6 +4098,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                early_bootstrap_registration=bool(
+                    data.get("early_bootstrap_registration", False)
+                ),
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4123,7 +4206,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if not payload["early_bootstrap_registration"]:
+            del payload["early_bootstrap_registration"]
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()
