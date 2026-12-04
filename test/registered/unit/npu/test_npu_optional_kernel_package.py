@@ -170,6 +170,34 @@ def test_installed_package_missing_a_symbol_still_raises(tmp_path) -> None:
 
 
 class TestNpuOpBinding(CustomTestCase):
+    def test_situ_and_mul_npu_dispatch_without_package(self):
+        proc = _run(
+            BLOCK_PACKAGE
+            + """
+blocker = sys.meta_path[0]
+from unittest.mock import patch
+
+import torch
+from sglang.kernels import fused_op
+from sglang.srt.layers.activation import SituAndMul
+
+x = torch.tensor([[1., 2., 3., 4.]])
+fused_op.enable_fused_op_trace()
+with patch.object(blocker, "find_spec", wraps=blocker.find_spec) as find:
+    with patch.object(fused_op, "_platform_key", return_value="npu"):
+        for beta in (1., 2.):
+            op = SituAndMul(beta=beta)
+            expected = op.forward_native(x)
+            torch.testing.assert_close(SituAndMul.forward_npu(op, x), expected)
+            torch.testing.assert_close(op(x), expected)
+    attempts = [c for c in find.call_args_list if c.args[0] == "sgl_kernel_npu"]
+    assert len(attempts) == 1, attempts
+labels = [r.backend for r in fused_op.get_fused_op_trace()]
+assert labels == ["npu", "npu"], labels
+"""
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+
     def test_partial_wheel_preserves_from_import_error(self):
         """One absent tuple member must not hide a real op or lose the import error."""
         with TemporaryDirectory() as tmp:

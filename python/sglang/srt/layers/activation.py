@@ -55,6 +55,8 @@ _is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_UNSET = object()
+_npu_situ_and_mul = _UNSET
 
 
 # The jit act-and-mul kernel requires the per-rank hidden size to be a
@@ -229,19 +231,13 @@ class SituAndMul(BaseFusedOp):
 
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
-    @property
-    def forward_npu(self):
-        # BaseFusedOp resolves this on first NPU use and caches the callable.
-        # Replace the property too, so subsequent instances bind it directly.
-        op = optional_npu_ops("activation", "situ_and_mul")
-        if op is None:
-            SituAndMul.forward_npu = SituAndMul._forward_npu_native
-            return self._forward_npu_native
-        SituAndMul.forward_npu = staticmethod(op)
-        return op
-
-    def _forward_npu_native(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward_native(x)
+    def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        global _npu_situ_and_mul
+        if _npu_situ_and_mul is _UNSET:
+            _npu_situ_and_mul = optional_npu_ops("activation", "situ_and_mul")
+        if _npu_situ_and_mul is None:
+            return self.forward_native(x)
+        return _npu_situ_and_mul(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward_native(x)
