@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
     XPUOnlineFp8MoEMethod,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
 from sglang.srt.utils import is_xpu
@@ -154,12 +155,7 @@ class _BackendMocked(CustomTestCase):
     def setUp(self):
         backend = mock.patch(
             f"{FP8_MODULE}.get_moe_runner_backend",
-            return_value=SimpleNamespace(
-                is_cutlass=lambda: False,
-                is_flashinfer_trtllm=lambda: False,
-                is_flashinfer_trtllm_routed=lambda: False,
-                is_hpc_ops=lambda: False,
-            ),
+            return_value=MoeRunnerBackend.AUTO,
         )
         backend.start()
         self.addCleanup(backend.stop)
