@@ -895,6 +895,7 @@ class DeepseekSparseAttnBackend(
         self._trtllm_fused_q = (
             _is_cuda
             and kimi_k31
+            and model_runner.kv_cache_dtype == torch.float8_e4m3fn
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
@@ -4155,12 +4156,19 @@ class DeepseekSparseAttnBackend(
             return out
 
         # Use FA3 for SM90 (Hopper/H200)
-        # MLP-sync padding follows the real KV rows. Nonfinite padded values in FA3's
-        # final tile would contaminate real outputs even with a zero attention weight.
+        # MLP-sync padding follows the real Q and KV rows. Nonfinite padded KV values in FA3's
+        # final tile would contaminate real outputs even with a zero attention weight, and FA3
+        # requires q.shape[0] == cu_seqlens_q[-1] so boundary blocks do not corrupt the last real
+        # query or leave padded output rows uninitialized.
+        padded_q_rows = 0
         if self.plans_padded_extend_rows and _is_cuda:
             num_k_rows = int(forward_batch.seq_lens_cpu.sum())
             k, v = k[:num_k_rows], v[:num_k_rows]
-        return flash_attn_varlen_func(
+            real = forward_batch.global_num_token_non_padded_cpu
+            if real is not None and 0 < real < q.shape[0]:
+                padded_q_rows = q.shape[0] - real
+                q = q[:real]
+        out = flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
@@ -4171,6 +4179,11 @@ class DeepseekSparseAttnBackend(
             softmax_scale=layer.scaling,
             causal=causal,
         )
+        if padded_q_rows:
+            full = out.new_zeros((out.shape[0] + padded_q_rows, *out.shape[1:]))
+            full[: out.shape[0]] = out
+            return full
+        return out
 
     def _forward_tilelang(
         self,

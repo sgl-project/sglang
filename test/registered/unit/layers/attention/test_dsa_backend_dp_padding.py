@@ -407,6 +407,58 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertTrue(torch.all(output[:2] == 1))
         self.assertTrue(torch.all(output[2:] == 0))
 
+    def test_standard_mha_sm90_slices_padded_q_and_zero_pads_output(self):
+        """FA3 requires q.shape[0] == cu_seqlens_q[-1]; padded extend rows are sliced out and zero-filled back."""
+        captured = {}
+
+        def fake_fa3(**kwargs):
+            captured["q_rows"] = kwargs["q"].shape[0]
+            captured["k_rows"] = kwargs["k"].shape[0]
+            captured["v_rows"] = kwargs["v"].shape[0]
+            return torch.ones((kwargs["q"].shape[0], 2, 4), dtype=torch.bfloat16)
+
+        backend = SimpleNamespace(device_sm_major=9, plans_padded_extend_rows=True)
+        layer = SimpleNamespace(
+            tp_q_head_num=2,
+            tp_k_head_num=2,
+            tp_v_head_num=2,
+            head_dim=6,
+            v_head_dim=4,
+            scaling=1.0,
+        )
+        metadata = SimpleNamespace(
+            cu_seqlens_q=torch.tensor([0, 3], dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 5], dtype=torch.int32),
+            max_seq_len_q=3,
+            max_seq_len_k=5,
+        )
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([5], dtype=torch.int32),
+            global_num_token_non_padded_cpu=3,
+        )
+        with (
+            patch("sglang.srt.layers.attention.dsa_backend._is_cuda", True),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.flash_attn_varlen_func",
+                side_effect=fake_fa3,
+                create=True,
+            ),
+        ):
+            out = DeepseekSparseAttnBackend._forward_standard_mha(
+                backend,
+                q=torch.randn((8, 2, 6), dtype=torch.bfloat16),
+                k=torch.randn((8, 2, 6), dtype=torch.bfloat16),
+                v=torch.randn((8, 2, 4), dtype=torch.bfloat16),
+                layer=layer,
+                forward_batch=batch,
+                metadata=metadata,
+            )
+
+        self.assertEqual(captured, {"q_rows": 3, "k_rows": 5, "v_rows": 5})
+        self.assertEqual(out.shape, (8, 2, 4))
+        self.assertTrue(torch.all(out[:3] == 1))
+        self.assertTrue(torch.all(out[3:] == 0))
+
 
 if __name__ == "__main__":
     unittest.main()

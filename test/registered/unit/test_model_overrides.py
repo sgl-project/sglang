@@ -3042,6 +3042,11 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     _view(kv_cache_dtype="bfloat16", dsa_prefill_backend="flashmla_kv")
                 )
 
+            with self.assertRaisesRegex(ValueError, "DCP"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", dcp_size=2)
+                )
+
     def test_dsa_split_backend_resolution_pass(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _dsa_split_backend_resolution

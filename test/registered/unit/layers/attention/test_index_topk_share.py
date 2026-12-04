@@ -243,13 +243,7 @@ def test_invalid_ragged_indices_are_not_clamped(invalid, path):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
-
-
 def test_mha_runs_indexer_for_rollout_capture_without_mtp_seed():
-    from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
-
     batch = SimpleNamespace(spec_info=None)
     for capturer in (None, object()):
         indexer = Mock()
@@ -264,3 +258,7 @@ def test_mha_runs_indexer_for_rollout_capture_without_mtp_seed():
                 forward_batch=batch,
             )
         assert indexer.call_args.kwargs["return_indices"] is (capturer is not None)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

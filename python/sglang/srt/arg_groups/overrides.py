@@ -682,6 +682,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     if kimi_k31:
         if view.enable_hisparse:
             raise ValueError("Kimi-K3.1 BF16 KV does not support --enable-hisparse.")
+        if (getattr(view, "dcp_size", 1) or 1) > 1:
+            raise ValueError("Kimi-K3.1 BF16 KV does not support DCP (dcp_size > 1).")
         if "flashmla_kv" in (view.dsa_prefill_backend, view.dsa_decode_backend):
             raise ValueError(
                 "Kimi-K3.1 flashmla_kv requires --kv-cache-dtype fp8_e4m3."
