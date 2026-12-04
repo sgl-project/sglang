@@ -305,12 +305,11 @@ bool is_valid_config(
     GROUP_BLOCKS,                                                                                                     \
     NUM_THREADS,                                                                                                      \
     IS_ZP_FLOAT)                                                                                                      \
-  else if (                                                                                                           \
-      q_type == W_TYPE && s_type == S_TYPE && thread_m_blocks == THREAD_M_BLOCKS &&                                   \
+  if (q_type == W_TYPE && s_type == S_TYPE && thread_m_blocks == THREAD_M_BLOCKS &&                                   \
       thread_n_blocks == THREAD_N_BLOCKS && thread_k_blocks == THREAD_K_BLOCKS && m_block_size_8 == M_BLOCK_SIZE_8 && \
       group_blocks == GROUP_BLOCKS && num_threads == NUM_THREADS && is_zp_float == IS_ZP_FLOAT) {                     \
     constexpr auto kSType = S_TYPE;                                                                                   \
-    kernel = Marlin<                                                                                                  \
+    return Marlin<                                                                                                    \
         scalar_t,                                                                                                     \
         W_TYPE.id(),                                                                                                  \
         kSType.id(),                                                                                                  \
@@ -521,30 +520,28 @@ MarlinFuncPtr get_marlin_kernel(
     int group_blocks,
     int num_threads,
     bool is_zp_float) {
-  int num_bits = q_type.size_bits();
-  auto kernel = MarlinDefault;
-  if (false) {
-  }
-
+  // Each case returns its kernel; the cases are disjoint, so their order does not
+  // matter. An E2M1-only module skips the other formats' instantiations.
+  NVFP4_GET_IF(host::kFE2M1f)
+#ifndef SGL_MARLIN_MOE_FE2M1_ONLY
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
-
-  NVFP4_GET_IF(host::kFE2M1f)
 
   BIGGROUP_GET_IF(host::kFE4M3fn)
   FP8G32_GET_IF(host::kFE4M3fn)
 
   ACT_GET_IF(host::kU4B8)
   ACT_GET_IF(host::kU8B128)
+#endif
   if (std::is_same<scalar_t, nv_bfloat16>::value) {
-    if (false) {
-    }
     MXFP4_GET_IF(host::kFE2M1f)
+#ifndef SGL_MARLIN_MOE_FE2M1_ONLY
     MXFP8_GET_IF(host::kFE4M3fn)
+#endif
   }
 
-  return kernel;
+  return MarlinDefault;
 }
 
 template <

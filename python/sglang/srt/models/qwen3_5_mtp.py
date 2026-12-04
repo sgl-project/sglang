@@ -114,12 +114,22 @@ def _mtp_quant_config(quant_config):
     return quant_config
 
 
+_MTP_EMBED_WEIGHT_NAMES = frozenset(
+    ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
+)
+
+
 class Qwen3_5ForCausalLMMTP(nn.Module):
     # The loader reads this off the model class and hands it to the quant
     # config, which needs it to expand fused module names (qkv_proj ->
     # q/k/v_proj) before matching them against an exclude list. Without it an
     # excluded attention projection is not recognised as excluded.
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+
+    @staticmethod
+    def checkpoint_weight_filter(name: str) -> bool:
+        # The only checkpoint weights load_weights consumes; the loader skips the rest.
+        return "mtp" in name or name in _MTP_EMBED_WEIGHT_NAMES
 
     @staticmethod
     def own_quant_config(hf_config, quant_config):
@@ -378,10 +388,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             # The last-stage MTP draft cannot share the target embedding on PP0.
             # Load the checkpoint embedding into its retained local copy instead
             # of leaving the torch.empty() allocation uninitialized.
-            if name in (
-                "model.embed_tokens.weight",
-                "model.language_model.embed_tokens.weight",
-            ):
+            if name in _MTP_EMBED_WEIGHT_NAMES:
                 param_name = "model.embed_tokens.weight"
                 if param_name in params_dict:
                     param = params_dict[param_name]
