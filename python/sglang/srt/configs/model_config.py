@@ -1808,9 +1808,6 @@ class ModelConfig:
                     ):
                         setattr(self.hf_text_config, "head_dim", self.head_dim)
 
-            elif "BaichuanForCausalLM" in self.hf_config.architectures:
-                self.use_alibi = self.hf_config.hidden_size != 4096
-
             # Pure Mamba SSMs have no attention (head_dim set to 0 above).
             if is_pure_ssm:
                 self.attention_arch = AttentionArch.SSM

@@ -45,9 +45,6 @@ HF_MODEL_WEIGHTS_DIR = "/root/.cache/huggingface/hub/"
 
 # LLM model weights path
 AFM_4_5B_BASE_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "arcee-ai/AFM-4.5B-Base")
-BAICHUAN2_13B_CHAT_WEIGHTS_PATH = os.path.join(
-    MODEL_WEIGHTS_DIR, "baichuan-inc/Baichuan2-13B-Chat"
-)
 C4AI_COMMAND_R_V01_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "CohereForAI/c4ai-command-r-v01"
 )
