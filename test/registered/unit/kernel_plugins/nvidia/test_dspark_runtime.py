@@ -82,6 +82,7 @@ class TestDSparkRuntime(CustomTestCase):
         worker._draft_is_moe = False
         worker._observers = Mock()
         worker._verify_planner = Mock()
+        worker._target_worker = SimpleNamespace(sampling_barrier=Mock(return_value={}))
         worker.device = "cpu"
         worker.verify_num_draft_tokens = 5
         return worker
@@ -232,7 +233,8 @@ class TestDSparkRuntime(CustomTestCase):
         worker._block_pos_offsets = torch.arange(5)
         worker.model_runner = SimpleNamespace()
         worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(model=object(), sampling_pipeline=Mock())
+            model_runner=SimpleNamespace(model=object(), sampling_pipeline=Mock()),
+            sampling_barrier=None,
         )
         worker._draft_context = nullcontext
         worker._observers.segment.side_effect = lambda *a: nullcontext()
@@ -353,7 +355,11 @@ class TestDSparkRuntime(CustomTestCase):
             spec_info=None,
         )
         worker = self._worker(dispatch)
-        self.assertIs(worker.forward_batch_generation(batch), result)
+        with patch.object(runtime, "decode_round", wraps=runtime.decode_round) as decode:
+            self.assertIs(worker.forward_batch_generation(batch), result)
+        self.assertIs(
+            decode.call_args.kwargs["grammar_barrier"], worker.target_worker.sampling_barrier
+        )
         self.assertTrue(runtime.pending)
         stock_result = GenerationBatchResult()
         worker._decode_idle_result = Mock(

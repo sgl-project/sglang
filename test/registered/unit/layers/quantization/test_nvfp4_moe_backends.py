@@ -196,6 +196,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
             if not isinstance(out, torch.Tensor):
                 out = out[0] if isinstance(out, tuple) else out.hidden_states
 
+            backend_used = layer.quant_method.get_moe_runner_backend(layer)
             ref = self._torch_moe_reference(
                 x,
                 topk_weights,
@@ -208,6 +209,8 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 # activation scale of 1.
                 act_scale=1.0 if is_w4a16 else act_scale,
                 apply_router_weight_on_input=apply_router_weight_on_input,
+                # Marlin keeps 16-bit activations.
+                fp4_activations=not backend_used.is_marlin(),
             )
             assert_output_close(self, out, ref)
             if check_magnitude:
@@ -228,10 +231,13 @@ class TestNvFp4MoeBackends(CustomTestCase):
         swiglu_limit,
         act_scale=1.0 / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX),
         apply_router_weight_on_input=False,
+        fp4_activations=True,
     ):
         from flashinfer import fp4_quantize
 
         def quant_roundtrip(t2d, gs):
+            if not fp4_activations:
+                return t2d.to(torch.bfloat16).float()
             q, sf = fp4_quantize(t2d.to(torch.bfloat16), gs)
             return dequantize_nvfp4_to_dtype(q, sf, gs, torch.float32)
 
@@ -247,7 +253,9 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 weight = float(topk_weights[t, j])
                 x_t = x[t : t + 1].float()
                 if apply_router_weight_on_input:
-                    # The runner scales the BF16 input before quantizing it.
+                    # The runner scales the BF16 input before quantizing it;
+                    # Marlin weights GEMM1's output rows, which equals weighting
+                    # the input up to rounding.
                     x_t = (x_t * weight).to(torch.bfloat16).float()
                     weight = 1.0
                 x_dq = quant_roundtrip(x_t, act_gs)[0]
@@ -292,6 +300,16 @@ class TestNvFp4MoeBackends(CustomTestCase):
             self.assertIsNone(layer.dispatcher.quant_config["input_global_scale"])
             layer = self._run_backend("flashinfer_cutlass")
             self.assertIsNotNone(layer.dispatcher.quant_config["input_global_scale"])
+
+    def test_marlin_router_weight_on_input(self):
+        """Marlin applies a router-on-input layer's weight (Llama 4) in its
+        first GEMM, also when the router returns BF16 weights."""
+        self._run_backend(
+            "marlin",
+            top_k=1,
+            apply_router_weight_on_input=True,
+            check_magnitude=True,
+        )
 
     def test_auto_w4a16(self):
         """W4A16 layers resolve under auto like W4A4 ones: TRT-LLM on SM100,
