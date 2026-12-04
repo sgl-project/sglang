@@ -114,8 +114,9 @@ def test_breakable_requires_explicit_opt_in():
 
 def test_full_recapture_order():
     runner = Runner()
-    with patch.dict(sys.modules, setup_stubs(runner.events)), patch(
-        "torch.cuda.synchronize"
+    with (
+        patch.dict(sys.modules, setup_stubs(runner.events)),
+        patch("torch.cuda.synchronize"),
     ):
         p.recapture_prefill_and_decode(runner, expected_backend="full")
     assert runner.events == [
@@ -126,38 +127,67 @@ def test_full_recapture_order():
     ]
 
 
-def test_breakable_resets_segments_and_graph_pool():
+def _breakable_recapture(env):
     runner = Runner("breakable")
     old_graph = runner.prefill_cuda_graph_runner.backend.graph
     cache = []
     with (
-        patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1"}),
+        patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1", **env}),
         patch.dict(sys.modules, setup_stubs(runner.events)),
         patch("torch.cuda.synchronize"),
         patch("torch.cuda.empty_cache", side_effect=lambda: cache.append("device")),
-        patch("sglang_forward_hot_reload.prefill_recapture.gc.collect",
-              side_effect=lambda: cache.append("gc")),
-        patch.object(torch._C, "_host_emptyCache",
-                     lambda: cache.append("host"), create=True),
+        patch(
+            "sglang_forward_hot_reload.prefill_recapture.gc.collect",
+            side_effect=lambda: cache.append("gc"),
+        ),
+        patch.object(
+            torch._C, "_host_emptyCache", lambda: cache.append("host"), create=True
+        ),
     ):
         p.recapture_prefill_and_decode(runner, expected_backend="breakable")
+    return runner, old_graph, cache
+
+
+def test_breakable_resets_segments_and_keeps_graph_pool():
+    runner, old_graph, cache = _breakable_recapture({})
     assert runner.events == [
-        "cleanup-decode", "dedup-close", "reset-first", "reset-second",
-        "cleanup-prefill", ("reset-pool", None), "init-prefill",
+        "cleanup-decode",
+        "dedup-close",
+        "reset-first",
+        "reset-second",
+        "cleanup-prefill",
+        "init-prefill",
         "recapture-decode",
     ]
-    assert cache == ["gc", "device", "host"]
+    assert cache == ["gc"]
     assert old_graph._segments == []
     assert old_graph._break_fns == []
     assert old_graph._hicache_wait_nodes == []
 
 
+def test_fresh_graph_pool_is_opt_in():
+    runner, _, cache = _breakable_recapture({p.FRESH_POOL_OPT_IN: "1"})
+    assert runner.events == [
+        "cleanup-decode",
+        "dedup-close",
+        "reset-first",
+        "reset-second",
+        "cleanup-prefill",
+        ("reset-pool", None),
+        "init-prefill",
+        "recapture-decode",
+    ]
+    assert cache == ["gc", "device", "host"]
+
+
 def test_dedup_segments_already_reset_by_close():
     backend = Backend([])
+
     class Dedup:
         def __init__(self):
             self.registry = object()
             self.original_graph = None
+
     backend.graph._segments = [Dedup()]
     p._release_breakable_segments(backend)
     assert backend.graph._segments == []

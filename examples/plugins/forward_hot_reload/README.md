@@ -125,12 +125,26 @@ def make_layer_forward(original):
 
 This draft now explicitly resets the old Breakable CUDA Graph segments before
 tearing down the backend, drops their eager-break callbacks, releases Decode
-graphs, and creates a **fresh shared graph pool generation**. It also performs
-device-cache and optional host-cache housekeeping before recapturing Prefill
-and Decode. The procedure is intentionally aligned with the cleanup concerns
-reported in [SGLang #44284](https://github.com/sgl-project/sglang/issues/44284)
-and proposed [#44296](https://github.com/sgl-project/sglang/pull/44296);
-it is **not** validated against every ROCm/PyTorch allocator combination.
+graphs, and recaptures Prefill and Decode in the **same graph pool**, as
+[#44296](https://github.com/sgl-project/sglang/pull/44296) does for segment
+release. A fresh pool generation with device/host cache housekeeping is opt-in
+(`SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL=1`) for PyTorch builds that hit
+[#44284](https://github.com/sgl-project/sglang/issues/44284). Under tensor
+parallelism it leaks: custom all-reduce registers every recapture's new buffer
+addresses as IPC handles, and the other ranks keep the freed ones mapped, so on
+DeepSeek-V4.1-Flash TP2 (MI355X) each recapture of the default prefill shapes
+held about 3.8 GB outside PyTorch's accounting and the fourth cycle ran out of
+memory. With the pool kept, free memory stayed between 49 and 52 GiB per GPU
+over 14 cycles of the same shapes.
+
+Recapture has a second limit under custom all-reduce: every capture registers
+each captured all-reduce call site in a fixed-size table that nothing clears
+(aiter's `register_graph_buffers` only advances it). On DeepSeek-V4.1-Flash TP2
+one engine allows about 44 recaptures of the default prefill shapes; the swap
+that overflows it fails with `Rank data buffer is overflowed`, its rollback
+fails the same way, and the engine stops. Decode-only recapture registers far
+fewer call sites per capture but has the same kind of budget. Recreating the
+custom all-reduce before each recapture would clear it; this plugin does not.
 
 MI355X is capable of running BREAKABLE graphs, but HIP/ROCm prefill Graphs
 are not enabled by default on all setups. Explicitly select the backend:
@@ -161,6 +175,7 @@ enable this combination blindly on upstream main.
 python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
 ```
 
-The CPU unit tests cover segment release, fresh pool selection, cleanup order,
+The CPU unit tests cover segment release, graph pool reuse and the fresh-pool
+opt-in, cleanup order,
 opt-in gating, and failure paths. The full plugin integration and MI355X E2E
 remain **unverified** until run in the target image.

@@ -1,10 +1,11 @@
 """Opt-in, plugin-only FULL/BREAKABLE prefill graph recapture.
 
-BREAKABLE is a research adapter, not a production-safe serving API. A
-SGLang/PyTorch combination failed when reusing a drained graph-pool handle:
-https://github.com/sgl-project/sglang/issues/44284. Release/reset follows
-the relevant steps of proposed upstream fix #44296 without changing Core.
-Real GPU and allocator tests are required before removing safeguards.
+BREAKABLE is a research adapter, not a production-safe serving API. Segment
+release follows the relevant steps of proposed upstream fix #44296 without
+changing Core; recapture keeps the graph pool unless
+SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL=1, for PyTorch builds that fail
+when reusing a drained graph-pool handle:
+https://github.com/sgl-project/sglang/issues/44284.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 import torch
 
 BREAKABLE_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE"
+FRESH_POOL_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL"
 SUPPORTED_BACKENDS = frozenset(("full", "breakable"))
 
 
@@ -95,18 +97,24 @@ def _release_breakable_segments(backend) -> None:
                 value.clear()
 
 
-def _refresh_breakable_pool() -> None:
-    """Mint a fresh pool id and clear allocator caches before BCG recapture.
+def _prepare_breakable_pool() -> None:
+    """Collect the released graphs before BCG recapture, keeping the graph pool.
 
-    This is an experimental workaround, not proof that no other graph holds
-    an allocation in the previous pool generation.
+    A fresh pool and an emptied allocator cache put each recapture's buffers at
+    new addresses, which custom all-reduce registers as new IPC handles while
+    the other ranks keep the freed ones mapped: the device memory behind them
+    is never returned, outside PyTorch's accounting. The fresh pool is only for
+    PyTorch builds that refuse to revive a drained pool (#44284), and leaks
+    that way under custom all-reduce.
     """
+    gc.collect()
+    if os.getenv(FRESH_POOL_OPT_IN) != "1":
+        return
     from sglang.srt.model_executor.runner_utils.pool import (
         set_global_graph_memory_pool,
     )
 
     set_global_graph_memory_pool(None)
-    gc.collect()
     torch.cuda.empty_cache()
     host_empty_cache = getattr(torch._C, "_host_emptyCache", None)
     if callable(host_empty_cache):
@@ -155,12 +163,10 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
     torch.cuda.synchronize()
 
     if expected_backend == "breakable":
-        _refresh_breakable_pool()
+        _prepare_breakable_pool()
 
     runner.init_prefill_cuda_graph()
     if active_prefill_backend(runner) != expected_backend:
-        raise RuntimeError(
-            f"prefill graph was not restored as {expected_backend!r}"
-        )
+        raise RuntimeError(f"prefill graph was not restored as {expected_backend!r}")
     runner.recapture_decode_cuda_graph()
     torch.cuda.synchronize()
