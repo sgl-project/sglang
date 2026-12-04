@@ -79,10 +79,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv = Mock()
-        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            init_sender=Mock(),
-            kv_manager=SimpleNamespace(_dcp_pack_max_tokens=None),
-        )
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -154,7 +151,6 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         req.customized_info = payload
         req.disagg_kv_sender = Mock()
         req.disagg_kv_sender.supports_host_tensor_indices = False
-        req.disagg_kv_sender.get_max_transfer_tokens.return_value = None
 
         scheduler._send_kv(req, 1)
 
