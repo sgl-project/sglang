@@ -1,7 +1,7 @@
 import copy
 import logging
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_conf
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     OnlineQuantizationComponentLoader,
 )
-from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_weights_iterator
+from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
     comfy_quant_key_filter,
     inspect_minimax_h3_safetensors,
@@ -52,6 +52,20 @@ from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import get_log_level, init_logger
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _class_param_names_mapping(model_cls, mapping: dict | None):
+    """Load with ``mapping``; weight loading reads it off the model class."""
+    if mapping is None:
+        yield
+        return
+    original = model_cls.param_names_mapping
+    model_cls.param_names_mapping = mapping
+    try:
+        yield
+    finally:
+        model_cls.param_names_mapping = original
 
 
 def _resolve_checkpoint_load_device(
@@ -590,7 +604,10 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
 
         # Model construction resolves attention implementations, so apply the
         # quantization-specific default around FSDP initialization and loading.
-        with attn_backend_context:
+        with (
+            attn_backend_context,
+            _class_param_names_mapping(model_cls, quant_spec.gguf_param_names_mapping),
+        ):
             model = self.load_state_dict_model(
                 model_cls=model_cls,
                 init_params=init_params,
@@ -602,12 +619,12 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 weight_load_plan=weight_load_plan,
                 checkpoint_key_filter=checkpoint_key_filter,
                 weights_iterator=(
-                    gguf_weights_iterator(
-                        quant_spec.gguf_file,
-                        quant_spec.quant_config.tensor_meta,
+                    gguf_runtime_weights(
+                        quant_spec.gguf_layout,
+                        quant_spec.quant_config.selected,
                         key_filter=checkpoint_key_filter,
                     )
-                    if quant_spec.gguf_file is not None
+                    if quant_spec.gguf_layout is not None
                     else None
                 ),
                 replicated_group=replicated_group,
