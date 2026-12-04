@@ -12,6 +12,7 @@ from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -22,7 +23,7 @@ def _init_mla_graph_state(backend):
     )
 
 
-class TestFlashInferCudaGraphMetadataReuse(unittest.TestCase):
+class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
     def test_variants_share_wrappers_until_the_graph_state_is_reinitialized(self):
         for mode in (
             ForwardMode.DECODE,
@@ -34,11 +35,13 @@ class TestFlashInferCudaGraphMetadataReuse(unittest.TestCase):
                 backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
                 backend.decode_cuda_graph_metadata = {}
                 backend.prefill_cuda_graph_metadata = {}
+                backend.dllm_graph_ragged_wrappers = []
                 backend.draft_extend_cuda_graph_metadata = {}
                 backend.num_wrappers = 1
                 backend.max_kv_len = 4
                 backend.skip_prefill = True
                 backend.use_sliding_window_kv_pool = False
+                backend.use_paged = False
                 backend.init_cuda_graph_state(
                     4, 4, kv_indices_buf=torch.zeros(16, dtype=torch.int32)
                 )
@@ -62,6 +65,21 @@ class TestFlashInferCudaGraphMetadataReuse(unittest.TestCase):
                 )
                 backend._prepare_cuda_graph_metadata(2, 2, mode, None)
                 self.assertIsNot(getattr(backend.forward_metadata, field), first)
+
+    def test_dllm_graph_metadata_matches_paged_prefill_mode(self):
+        for use_paged in (False, True):
+            with self.subTest(use_paged=use_paged):
+                backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
+                backend.prefill_cuda_graph_metadata = {}
+                backend.dllm_graph_ragged_wrappers = []
+                backend.use_paged = use_paged
+                backend._create_prefill_wrappers = lambda bs, use_custom_mask=False: [
+                    object()
+                ]
+                backend._prepare_cuda_graph_metadata(
+                    2, 8, ForwardMode.DLLM_EXTEND, None
+                )
+                self.assertEqual(backend.forward_metadata.use_ragged, not use_paged)
 
     def test_mla_replay_refreshes_shared_wrappers_until_the_state_is_reinitialized(
         self,
