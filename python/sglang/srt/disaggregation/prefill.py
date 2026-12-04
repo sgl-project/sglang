@@ -1088,9 +1088,8 @@ class SchedulerDisaggregationPrefillMixin:
         waiting_for_batch_result = False
         # Avoid retrying failed batch preparation after every copy poll.
         skip_batch_creation = False
-        # Keep the newer forward's sampling context across unfinished-result passes.
+        # Keep the newer forward's batch across unfinished-result passes.
         batch = None
-        batch_result = None
         war_barrier_pending = False
 
         while True:
@@ -1163,8 +1162,6 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         self._apply_war_barrier()
                     self.result_queue.append((batch.copy(), batch_result))
-                else:
-                    batch_result = None
 
             if self.last_batch:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
@@ -1217,10 +1214,6 @@ class SchedulerDisaggregationPrefillMixin:
                 self._apply_war_barrier()
                 war_barrier_pending = False
 
-            # Run sample of the current batch
-            # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
-            self.launch_batch_sample_if_needed(batch_result, batch)
-
             # Update last_batch and scheduler status
             self._sched_idled = batch is None
             self.last_batch = batch
@@ -1232,12 +1225,9 @@ class SchedulerDisaggregationPrefillMixin:
         batch_result: GenerationBatchResult,
         batch_result_completion_status: torch.Tensor,
     ) -> bool:
-        # 0: sampling/copy has not been submitted, so polling cannot make progress.
+        # 0: the copy has not been submitted, so polling cannot make progress.
         state = 0
-        if (
-            batch_result.copy_done is not None
-            and batch_result.delay_sample_func is None
-        ):
+        if batch_result.copy_done is not None:
             # 1: copy unfinished; 2: copy finished locally.
             state = 2 if batch_result.copy_done.query() else 1
         if self.dp_tp_group.world_size > 1:
@@ -1249,7 +1239,7 @@ class SchedulerDisaggregationPrefillMixin:
             )
             state = batch_result_completion_status.item()
         if state == 0:
-            # Every rank must submit delayed sampling before entering this wait.
+            # Every rank must submit its copy before entering this wait.
             raise RuntimeError("Prefill result copy must be submitted before polling")
         return state == 2
 
@@ -1370,7 +1360,8 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 req.output_ids.append(next_token_id)
-                if req.grammar is not None:
+                # A prefill-only batch sampled no token for its grammar to accept.
+                if req.grammar is not None and not batch.is_prefill_only:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -1791,15 +1782,9 @@ class SchedulerDisaggregationPrefillMixin:
             return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, unified memory may
-        move the rows a held send pins, and a DCP relayout bounds each send by
-        the pack buffer, which only decode's transfer info tells."""
-        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
-        return (
-            get_parallel().pp_size == 1
-            and not get_memory().enable_unified_memory
-            and kv_manager._dcp_pack_max_tokens is None
-        )
+        """PP resolves parked requests on a cross-stage poll, and unified memory
+        may move the rows a held send pins."""
+        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
 
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
@@ -2251,21 +2236,15 @@ class SchedulerDisaggregationPrefillMixin:
             ledger_state_indices = [_rows_on_device(p) for p in state_indices]
             state_indices = [_rows_on_host(p) for p in state_indices]
 
-        transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
             # counter marks only the final sub-send of the request's last send
             # as is_last, routing aux/state correctly.
-            transfer_chunk_tokens = staging_grid_tokens(
-                get_schedule().chunked_prefill_size, page_size
-            )
-        if transfer_chunk_tokens is not None:
-            # Prefill cache hits can leave more KV to transfer than the DCP pack buffer holds.
             segments = compute_grid_segments(
                 start_idx,
                 end_idx,
                 req.disagg_decode_prefix_len,
-                transfer_chunk_tokens,
+                staging_grid_tokens(get_schedule().chunked_prefill_size, page_size),
             )
         else:
             segments = [(start_idx, end_idx)]
