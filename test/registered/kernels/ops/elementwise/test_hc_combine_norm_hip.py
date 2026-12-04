@@ -5,7 +5,7 @@ import unittest
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.layers.hc_triton import hc_combine_norm, hc_combine_norm_supported
+from sglang.kernels.ops.elementwise.hc_triton import hc_combine_norm, hc_combine_norm_supported
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -46,7 +46,7 @@ class TestHcCombineNormHip(CustomTestCase):
                 inject = (torch.randn(HC, HC * HS, device=device) * 0.02).to(
                     torch.bfloat16
                 )
-                weight = torch.zeros(HC * HS, dtype=torch.bfloat16, device=device)
+                weight = (torch.randn(HC * HS, device=device) * 0.02).to(torch.bfloat16)
                 self.assertTrue(hc_combine_norm_supported(block, residual, normed, HS))
                 got_c, got_n = hc_combine_norm(
                     block, residual, normed, inject, weight, EPS, HC, HS

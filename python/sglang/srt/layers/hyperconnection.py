@@ -14,7 +14,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.layers.hc_triton import (
+from sglang.kernels.ops.elementwise.hc_triton import (
     hc_combine_norm,
     hc_combine_norm_supported,
     hc_mix_prefill,
