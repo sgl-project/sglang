@@ -46,11 +46,11 @@ import torch
 import torch.distributed as dist
 
 from . import custom_allreduce
-from .process_state_guard import ProcessStateGuard
 from .prefill_recapture import (
     recapture_prefill_and_decode,
     validate_prefill_backend,
 )
+from .process_state_guard import ProcessStateGuard
 
 ORIGINAL = "original"
 BUILD_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S"
@@ -193,6 +193,7 @@ def _recapture(runner, *, prefill_backend=None) -> None:
     with custom_allreduce.copy_in():
         runner.recapture_decode_cuda_graph()
 
+
 def _all_ranks(scheduler, check):
     """Run ``check`` on every TP rank; raise on every rank if one raised or the
     ranks returned different values, so that no rank goes on alone."""
@@ -262,6 +263,7 @@ def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
     if not scheduler.is_fully_idle():
         raise RuntimeError("the engine is serving requests")
     return slot.active
+
 
 def _check_layout(runner, slot):
     if parameter_layout(runner.model) != slot.layout:
@@ -359,9 +361,7 @@ def hot_reload_forward(
         )
 
     def preflight():
-        active = _preflight(
-            scheduler, runner, slot, prefill_graphs=prefill_graphs
-        )
+        active = _preflight(scheduler, runner, slot, prefill_graphs=prefill_graphs)
         if active == ORIGINAL:
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
