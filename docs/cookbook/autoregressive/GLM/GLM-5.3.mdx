@@ -372,6 +372,87 @@ sglang serve \
   --watchdog-timeout 1800
 ```
 
+### H200 FP8 deployment with HiCache
+
+Official FP8 checkpoint `zai-org/GLM-5.3` on one 8×H200 node with EAGLE MTP, an FP8 E4M3 KV cache and HiCache, run with the InferenceX AgentX harness (`agentx-harness==1.0.14`) on `lmsysorg/sglang:v0.5.23-cu130` (`sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f`): TP8·EP1 at concurrency 1–12. Concurrency counts live sessions, not requests, because subagent branches fan out within one session.
+
+- **DSA backends on Hopper.** With `--kv-cache-dtype fp8_e4m3`, v0.5.23 auto-selects the `trtllm` DSA backends, which only run on Blackwell; on H200 CUDA-graph capture fails with `TllmGenFmhaRunner ... Unsupported architecture`. Set `--dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --page-size 64` (the server log then reports `prefill=flashmla_kv, decode=flashmla_kv`).
+- **About 603K tokens per request on 8×H200.** On CUDA, DSA decode context parallel (`--dcp-size > 1`) is only implemented in the Blackwell `trtllm` backend in this release, so every TP rank holds the full MLA KV and one request can use at most the GPU KV pool, well below GLM-5.3's 1M context. With 755.6 GB of weights, `--mem-fraction-static 0.88` gives about 603K tokens (0.85 gives about 522K); longer requests are rejected. In the AgentX trace replay the over-limit turns exceeded the 10% error gate at concurrency 4 with 0.85 (10.1%), and stayed at or below 0.43% of profiled requests across concurrency 1–12 with 0.88. HiCache does not raise this limit.
+- **Chunked prefill.** Keep `--chunked-prefill-size 8192`; 16384 runs out of prefill activation memory at 0.88.
+- **HiCache.** `--hicache-size` is the host tier in GB per rank and every TP rank keeps its own copy, so 135 GB per rank used about 1,185 GiB of host memory per node at peak, including the DSA indexer host pool. Reduce it on hosts with less memory. With `--hicache-write-policy write_back`, evicted prefixes of returning turns are reloaded from host memory instead of recomputed.
+- **Batch limits.** At concurrency 1–4, set `--max-running-requests` and `--cuda-graph-max-bs-decode` to twice the concurrency. At 6 and above, set both to the concurrency and add `--prefill-decode-interval 32 --prefill-decode-interval-min-bs 0 --schedule-policy shortest-prefill-first`, so 32 decode rounds run after every prefill batch and long prefills do not stall running requests.
+
+```bash TP8·EP1 with HiCache (concurrency 4 shown)
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3 \
+  --tp-size 8 \
+  --ep-size 1 \
+  --trust-remote-code \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --page-size 64 \
+  --tool-call-parser auto \
+  --reasoning-parser auto \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --mem-fraction-static 0.88 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --max-running-requests 8 \
+  --cuda-graph-max-bs-decode 8 \
+  --enable-hierarchical-cache \
+  --hicache-size 135 \
+  --hicache-write-policy write_back \
+  --hicache-io-backend direct \
+  --hicache-mem-layout page_first_direct \
+  --model-loader-extra-config '{"enable_multithread_load":true}' \
+  --weight-loader-prefetch-checkpoints \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+```bash TP8·EP1 with HiCache (concurrency 12 shown)
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3 \
+  --tp-size 8 \
+  --ep-size 1 \
+  --trust-remote-code \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --page-size 64 \
+  --tool-call-parser auto \
+  --reasoning-parser auto \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --mem-fraction-static 0.88 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --max-running-requests 12 \
+  --cuda-graph-max-bs-decode 12 \
+  --prefill-decode-interval 32 \
+  --prefill-decode-interval-min-bs 0 \
+  --schedule-policy shortest-prefill-first \
+  --enable-hierarchical-cache \
+  --hicache-size 135 \
+  --hicache-write-policy write_back \
+  --hicache-io-backend direct \
+  --hicache-mem-layout page_first_direct \
+  --model-loader-extra-config '{"enable_multithread_load":true}' \
+  --weight-loader-prefetch-checkpoints \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
 ## 1. Model Introduction
 
 **GLM-5.3** is Z.ai's flagship Mixture-of-Experts model built on **DeepSeek Sparse Attention (DSA)**: a lightning indexer selects a sparse set of key tokens per query (top-2048), so attention cost stays near-constant as context grows. It keeps the same base architecture while updating post-training for complex coding and long-horizon tasks. It ships in two precisions — **FP8** (`zai-org/GLM-5.3`) and full **BF16** (`zai-org/GLM-5.3-BF16`) — both with **78 transformer layers**, **256 routed experts** (8 active per token), a **1M-token context window**, and a single **MTP (Multi-Token Prediction)** layer for built-in EAGLE-style speculative decoding. FP8 is the recommended deployment; BF16 (~1.5 TB) needs an 8×B300 node or a multi-node setup. For Blackwell, RadixArk publishes an **experimental NVFP4** build (`RadixArk/GLM-5.3-NVFP4`, Model Optimizer) that quantizes only the routed experts' linear weights and activations to 4-bit (attention, shared experts, dense layers, MTP, embeddings, and the LM head stay unquantized), cutting the weight footprint to ~0.45 TB so a 4-GPU GB300 node can serve it with TP4. **The NVFP4 cells are experimental** — benchmark data (accuracy / throughput) is still pending; treat them as provisional until the benchmark cards fill in.
