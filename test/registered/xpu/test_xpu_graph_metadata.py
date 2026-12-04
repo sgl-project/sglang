@@ -27,7 +27,12 @@ from sglang.srt.layers.attention.xpu_backend import (
     _decode_layer_shapes,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    Phase,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
@@ -490,7 +495,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(variants_small_page.capture_labels, ("short", "long"))
         self.assertEqual(variants_small_page.graph_limits, (("short", 2048),))
 
-        # 5. MLA, encoder-decoder, and fixed num_splits (1 or >1) opt out of tiers.
+        # 5. MLA, encoder-decoder, breakable decode, and fixed num_splits (1 or >1) opt out of tiers.
         backend.use_mla = True
         backend.page_size = 128
         backend.max_kv_len = 32768
@@ -501,6 +506,14 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
 
         backend.is_encoder_decoder = False
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend.check_cuda_graph_backend",
+            side_effect=lambda phase, be: (
+                phase == Phase.DECODE and be == Backend.BREAKABLE
+            ),
+        ):
+            self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
         backend.num_splits = 1
         self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
         backend.num_splits = 4
@@ -1237,6 +1250,17 @@ class TestXPUGraphMetadata(CustomTestCase):
 
         # 2. DRAFT_EXTEND_V2 variable extend_seq_lens_tensor updates cu_seqlens_q
         backend.topk = 1
+        plain_decode_capture_bs1 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens=torch.tensor([23], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode_capture_bs1, in_capture=True)
+        m1 = backend.decode_cuda_graph_metadata[1]
+
         draft_extend_capture = SimpleNamespace(
             batch_size=3,
             forward_mode=ForwardMode.DRAFT_EXTEND_V2,
@@ -1275,7 +1299,23 @@ class TestXPUGraphMetadata(CustomTestCase):
             torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 9], dtype=torch.int32))
         )
 
-        # 3. Switching back to plain DECODE restores identity ramp [0, 1, 2, 3]
+        # 3. Switching back to plain DECODE:
+        # First replay bs=1, which must fully restore the underlying identity ramp.
+        plain_decode_bs1 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens=torch.tensor([23], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode_bs1, in_capture=False)
+        self.assertEqual(m1.max_seq_len_q, 1)
+        self.assertTrue(
+            torch.equal(m1.cu_seqlens_q, torch.tensor([0, 1], dtype=torch.int32))
+        )
+
+        # Next replay bs=3: slots [2..3] must not contain stale values [5, 9] from DRAFT_EXTEND!
         plain_decode = SimpleNamespace(
             batch_size=3,
             forward_mode=ForwardMode.DECODE,

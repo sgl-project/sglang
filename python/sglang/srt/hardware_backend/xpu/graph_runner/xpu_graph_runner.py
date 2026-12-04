@@ -63,7 +63,12 @@ def register_fake_ops() -> None:
         if qual_name not in all_op_names and op is None:
             return
         if require_void_return:
-            if op is None or len(op.default._schema.returns) != 0:
+            default_op = getattr(op, "default", None)
+            if (
+                default_op is None
+                or not hasattr(default_op, "_schema")
+                or len(default_op._schema.returns) != 0
+            ):
                 return
         if torch._C._dispatch_has_kernel_for_dispatch_key(qual_name, "Meta"):
             return
