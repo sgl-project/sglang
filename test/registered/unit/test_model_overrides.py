@@ -97,6 +97,86 @@ class TestBoundaryParallelismResolution(CustomTestCase):
                 )
 
 
+class TestV4BoundaryReduction(CustomTestCase):
+    def test_auto_preserves_v4_defaults_without_changing_other_families(self):
+        from sglang.srt.arg_groups.boundary_reduction import model_boundary_reduction
+
+        for fixed_rs in (False, True):
+            v4_default = "rs+rsv" if fixed_rs else "rsv"
+            cases = [
+                (SimpleNamespace(model_type="deepseek_v4"), v4_default),
+                (SimpleNamespace(model_type="deepseek_v41"), v4_default),
+                (
+                    SimpleNamespace(
+                        text_config=SimpleNamespace(model_type="deepseek_v41")
+                    ),
+                    v4_default,
+                ),
+                (SimpleNamespace(model_type="qwen3"), "ar"),
+                (SimpleNamespace(model_type="deepseek_v3"), "rs+rsv"),
+            ]
+            with envs.SGLANG_DP_USE_REDUCE_SCATTER.override(fixed_rs):
+                for config, expected in cases:
+                    with self.subTest(fixed_rs=fixed_rs, config=config):
+                        self.assertEqual(model_boundary_reduction(config), expected)
+
+    def test_explicit_policy_and_independent_draft_defaults(self):
+        from sglang.srt.arg_groups import boundary_reduction as reduction
+
+        view = SimpleNamespace(
+            model_path="target",
+            speculative_draft_model_path="draft",
+            speculative_algorithm="STANDALONE",
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+            speculative_draft_model_revision=None,
+            json_model_override_args="{}",
+            boundary_reduction="auto",
+        )
+        for fixed_rs in (False, True):
+            v4_default = "rs+rsv" if fixed_rs else "rsv"
+            for target_type, draft_type, defaults in (
+                ("deepseek_v4", "qwen3", (v4_default, "ar")),
+                ("qwen3", "deepseek_v41", ("ar", v4_default)),
+            ):
+                with (
+                    envs.SGLANG_DP_USE_REDUCE_SCATTER.override(fixed_rs),
+                    patch.object(
+                        reduction,
+                        "model_config_of",
+                        return_value=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type=target_type)
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.hf_transformers.get_config",
+                        return_value=SimpleNamespace(model_type=draft_type),
+                    ),
+                ):
+                    for requested in ("auto", "ar", "rs", "rsv", "rs+rsv"):
+                        view.boundary_reduction = requested
+                        with self.subTest(
+                            fixed_rs=fixed_rs, target=target_type, requested=requested
+                        ):
+                            resolved = reduction.resolve_boundary_reduction(view)
+                            self.assertEqual(
+                                (
+                                    resolved["boundary_reduction"],
+                                    resolved["speculative_boundary_reduction"],
+                                ),
+                                defaults
+                                if requested == "auto"
+                                else (requested, requested),
+                            )
+                    view.boundary_reduction = "auto"
+                    view.speculative_draft_model_path = view.model_path
+                    resolved = reduction.resolve_boundary_reduction(view)
+                    self.assertEqual(
+                        resolved["speculative_boundary_reduction"], defaults[0]
+                    )
+                    view.speculative_draft_model_path = "draft"
+
+
 class TestModelOverridableWhitelist(CustomTestCase):
     def test_whitelist_derivation_from_annotated_metadata(self):
         self.assertEqual(
