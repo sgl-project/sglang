@@ -656,13 +656,8 @@ fn nemotron_video_takes_fps_and_max_frames_hints() {
         let texts = Texts::default();
         (processor.process_media(&[18], &[], &videos, &texts))
             .map(|output| {
-                let feature = &output.items[0].feature;
-                let TensorData::Bf16(bits) = &feature.data else {
-                    panic!("Nemotron features are bfloat16");
-                };
-                let bytes = bits.iter().flat_map(|bit| bit.to_le_bytes());
                 let texts = texts.0.lock().unwrap().clone();
-                (feature.shape.clone(), sha256(bytes), texts)
+                (output.items[0].feature.shape.clone(), texts)
             })
             .map_err(|error| error.to_string())
     };

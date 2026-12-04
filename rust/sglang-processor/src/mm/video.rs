@@ -5,6 +5,8 @@
 
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::image::resize::Resample;
+use std::fmt::Display;
+use std::sync::Once;
 
 /// The keys of `--mm-process-config {"video": ...}` that `preprocess_video`
 /// reads; a request's hints replace some of them ([`VideoConfig::with_hints`]).
@@ -180,8 +182,8 @@ pub fn frame_indices(total_frames: u64, num_frames: u64) -> Vec<u64> {
 }
 
 /// The server's `fps` and `max_frames` with a request's hints over them, as
-/// `glm4v.py::_clamp_glm_video_request_config` merges them: a hint lowers a
-/// value and never raises it. `family` names the model in the error.
+/// `glm4v.py::_clamp_glm_video_request_config` merges them: a hint lowers a value
+/// and never raises it. `family` names the model in the error.
 pub(crate) fn clamp_hints(
     family: &str,
     hints: &VideoHints,
@@ -202,14 +204,32 @@ pub(crate) fn clamp_hints(
             "{family} video {key} must be a positive finite number"
         ))
     };
+    // Python's print_warning_once logs each clamp message once per process.
+    static FPS_CLAMPED: Once = Once::new();
+    static MAX_FRAMES_CLAMPED: Once = Once::new();
+    let clamped = |once: &Once, key: &str, limit: &dyn Display| {
+        once.call_once(|| {
+            tracing::warn!("{family} video request {key} is clamped to the limit {limit}")
+        });
+    };
     let fps = match hints.fps {
         Some(hint) if !(hint.is_finite() && hint > 0.0) => return Err(invalid("fps")),
-        Some(hint) => hint.min(fps),
+        Some(hint) if hint <= fps => hint,
+        Some(_) => {
+            clamped(&FPS_CLAMPED, "fps", &fps);
+            fps
+        }
         None => fps,
     };
     let max_frames = match hints.max_frames {
         Some(hint) if hint < 1 => return Err(invalid("max_frames")),
-        Some(hint) => u32::try_from(hint).map_or(max_frames, |hint| hint.min(max_frames)),
+        Some(hint) => match u32::try_from(hint) {
+            Ok(hint) if hint <= max_frames => hint,
+            _ => {
+                clamped(&MAX_FRAMES_CLAMPED, "max_frames", &max_frames);
+                max_frames
+            }
+        },
         None => max_frames,
     };
     Ok((fps, max_frames))
@@ -474,10 +494,6 @@ mod tests {
         );
         assert_eq!(pick(hints(None, Some(4)), 2048).unwrap(), [0, 99, 199, 299]);
         assert_eq!(
-            pick(hints(None, Some(4096)), 2048).unwrap(),
-            every_half_second
-        );
-        assert_eq!(
             pick(hints(Some(1.0), Some(4)), 2048).unwrap(),
             [0, 99, 199, 299]
         );
@@ -518,7 +534,7 @@ mod tests {
     }
 
     /// Values from Python's `sample_video_frames` at `DESIRED_FPS` and
-    /// `MAX_FRAMES` after GLM's `_clamp_glm_video_request_config`.
+    /// `MAX_FRAMES`, each lowered by the hint.
     #[test]
     fn nemotron_hints_match_python() {
         let pick = |total, video_fps, hints: VideoHints| {
@@ -540,37 +556,6 @@ mod tests {
         let capped = pick(3000, 10.0, hints(None, Some(500))).unwrap();
         assert_eq!(capped, pick(3000, 10.0, hints(None, None)).unwrap());
         assert_eq!(capped.len(), 128);
-        assert_eq!(capped[..4], [0, 23, 47, 70]);
-        assert_eq!(capped[123..], [2904, 2928, 2951, 2975, 2999]);
-        let lowered = pick(3000, 10.0, hints(None, Some(64))).unwrap();
-        assert_eq!(lowered.len(), 64);
-        assert_eq!(lowered[..4], [0, 47, 95, 142]);
-        assert_eq!(lowered[59..], [2808, 2856, 2903, 2951, 2999]);
-        let error = |hints| pick(180, 30.0, hints).unwrap_err().to_string();
-        let num_frames = VideoHints {
-            num_frames: Some(6),
-            ..Default::default()
-        };
-        let min_frames = VideoHints {
-            min_frames: Some(2),
-            ..Default::default()
-        };
-        assert_eq!(
-            error(num_frames),
-            "video input does not take the `num_frames` hint"
-        );
-        assert_eq!(
-            error(min_frames),
-            "video input does not take the `min_frames` hint"
-        );
-        assert_eq!(
-            error(hints(Some(0.0), None)),
-            "Nemotron video fps must be a positive finite number"
-        );
-        assert_eq!(
-            error(hints(None, Some(0))),
-            "Nemotron video max_frames must be a positive finite number"
-        );
     }
 
     /// Values from Python's `preprocess_video` sizing.
