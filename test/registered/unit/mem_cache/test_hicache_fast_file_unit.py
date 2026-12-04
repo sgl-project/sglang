@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -608,6 +609,59 @@ class TestCapEviction(FastFileTestBase):
         snapshot = b._evictor.snapshot()
         self.assertEqual(snapshot["entries"], 0)
         self.assertEqual(snapshot["total_bytes"], 0)
+
+    def test_delayed_missing_read_keeps_a_published_page_accounted(self):
+        for metadata_cache in (False, True):
+            with self.subTest(metadata_cache=metadata_cache):
+                backend = self.make_backend(
+                    max_size="128",
+                    evict_high_watermark=1.0,
+                    enable_metadata_cache=metadata_cache,
+                )
+                stem = backend._get_suffixed_key("page")
+                path = backend._page_path(stem)
+                observed_miss = threading.Event()
+                release_reader = threading.Event()
+                original_open = os.open
+
+                def pause_missing_open(name, flags, *args, **kwargs):
+                    try:
+                        return original_open(name, flags, *args, **kwargs)
+                    except FileNotFoundError:
+                        if name == path and flags == os.O_RDONLY:
+                            observed_miss.set()
+                            if not release_reader.wait(timeout=5):
+                                raise TimeoutError("reader was not released")
+                        raise
+
+                page = _t(64, fill=7)
+                with (
+                    mock.patch("os.open", side_effect=pause_missing_open),
+                    ThreadPoolExecutor(max_workers=1) as reader,
+                ):
+                    missing = reader.submit(backend.get, "page", _t(64))
+                    try:
+                        self.assertTrue(observed_miss.wait(timeout=5))
+                        self.assertTrue(backend.set("page", page))
+                    finally:
+                        release_reader.set()
+                    self.assertIsNone(missing.result(timeout=5))
+
+                charged = backend._evictor.snapshot()["total_bytes"]
+                cached = (
+                    backend.metadata_cache.contains(stem) if metadata_cache else None
+                )
+                self.assertTrue(backend.set("other", _t(128, fill=9)))
+                with os.scandir(backend.file_path) as entries:
+                    disk_bytes = sum(
+                        entry.stat().st_size
+                        for entry in entries
+                        if entry.name.endswith(".bin")
+                    )
+                self.assertEqual((disk_bytes, charged), (128, 64))
+                if metadata_cache:
+                    self.assertTrue(cached)
+                self.assertFalse(os.path.exists(path))
 
     def test_wrong_sized_page_is_a_miss_and_is_removed(self):
         for target_bytes in (200, 50):

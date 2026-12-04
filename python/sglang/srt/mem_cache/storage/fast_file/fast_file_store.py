@@ -402,9 +402,7 @@ class HiCacheFastFile(HiCacheFile):
             finally:
                 os.close(fd)
         except FileNotFoundError:
-            if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
-            self._evictor.forget(suffixed)
+            self._forget_missing_page(suffixed, tensor_path)
             logger.warning("Failed to fetch %s from HiCacheFastFile storage.", key)
             return False
         except _CorruptPageError as exc:
@@ -420,6 +418,26 @@ class HiCacheFastFile(HiCacheFile):
         if self.metadata_cache is not None:
             self.metadata_cache.add(suffixed)
         return True
+
+    def _forget_missing_page(self, suffixed: str, tensor_path: str) -> None:
+        if self.metadata_cache is None and not self._evictor.enabled:
+            return
+        lock = self._write_lock_for(suffixed)
+        # The miss can race publication. Keep prefetch nonblocking while a write
+        # holds the stripe, and confirm absence under that stripe before forgetting.
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            os.stat(tensor_path)
+        except FileNotFoundError:
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed)
+            self._evictor.forget(suffixed)
+        except OSError:
+            # A failed stat does not establish that the page is absent.
+            pass
+        finally:
+            lock.release()
 
     def _remove_corrupt_page(
         self, suffixed: str, tensor_path: str, expected_bytes: int
