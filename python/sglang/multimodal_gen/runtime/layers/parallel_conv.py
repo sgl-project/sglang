@@ -598,7 +598,6 @@ def _spatial_parallel_conv_forward(
     # trim the output to original shape
     return _trim_conv_output_height(
         out,
-        local_height=x.shape[-2],
         global_height=global_height,
         global_start=global_start,
         height_halo_size=module.height_halo_size,
@@ -940,7 +939,6 @@ class SpatialParallelZeroPad2d(nn.Module):
 def _trim_conv_output_height(
     out: torch.Tensor,
     *,
-    local_height: int,
     global_height: int,
     global_start: int,
     height_halo_size: int,
