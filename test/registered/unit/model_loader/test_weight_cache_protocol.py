@@ -163,9 +163,11 @@ class TestProtocolFraming(CustomTestCase):
 
 
 class TestTransportBackend(CustomTestCase):
-    def test_default_transport_is_torch_ipc(self):
+    def test_default_transport_is_vmm_fd_off_npu(self):
+        from sglang.srt.weight_cache.transport import VMM_FD_BACKEND
+
         for requested in (None, ""):
-            self.assertEqual(resolve_daemon_transport(requested), TORCH_IPC_BACKEND)
+            self.assertEqual(resolve_daemon_transport(requested), VMM_FD_BACKEND)
 
     def test_unknown_transport_raises(self):
         with self.assertRaises(ValueError):
@@ -174,7 +176,10 @@ class TestTransportBackend(CustomTestCase):
             create_daemon_transport_backend("does_not_exist", 0)
 
     def test_torch_ipc_needs_no_export_backend(self):
-        self.assertIsNone(create_daemon_transport_backend(TORCH_IPC_BACKEND, 0))
+        self.assertEqual(
+            create_daemon_transport_backend(TORCH_IPC_BACKEND, 0),
+            (TORCH_IPC_BACKEND, None),
+        )
 
 
 class TestLoadSpec(CustomTestCase):

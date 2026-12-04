@@ -454,7 +454,9 @@ class Model(msgspec.Struct):
             "'vmm_fd' (CUDA VMM allocations passed as file descriptors; the "
             "engine maps them at addresses it reserves and keeps them if the "
             "daemon exits). The daemon's setting picks the transport, and "
-            "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "
+            "'auto' means vmm_fd there (engines map it read-only), or torch_ipc "
+            "on NPU or where CUDA VMM cannot share memory by file descriptor. "
+            "On an engine, 'auto' accepts "
             "whatever the daemon serves, while 'torch_ipc' or 'vmm_fd' refuses "
             "a daemon serving the other.",
             choices=["auto", "torch_ipc", "vmm_fd"],

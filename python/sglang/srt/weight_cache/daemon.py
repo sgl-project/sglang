@@ -262,6 +262,7 @@ class WeightCacheDaemon:
         self.load_format = cfg.load_format
         self.model_loader_extra_config = cfg.model_loader_extra_config
         self.dist_init_method = dist_init_method
+        self.transport_requested = cfg.weight_cache_transport
         self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
 
         device_uuid = current_platform.get_device_uuid(gpu_id)
@@ -356,15 +357,15 @@ class WeightCacheDaemon:
         # expandable_segments makes torch's caching allocator hand out memory
         # that cannot be exported via _share_cuda_, so the IPC export below would
         # die mid-way with an opaque CUDA error. Fail fast with an actionable
-        # message before touching the device. vmm_fd copies the weights into
+        # message before loading. vmm_fd copies the weights into
         # allocations of its own, so it works with either allocator setting.
-        if self.transport_name == TORCH_IPC_BACKEND:
-            self._assert_ipc_compatible_allocator()
         current_platform.set_device(current_platform.get_device(self.gpu_id))
         # Pick the transport before loading, so an unusable one fails fast.
-        self.transport_backend = create_daemon_transport_backend(
-            self.transport_name, self.gpu_id
+        self.transport_name, self.transport_backend = create_daemon_transport_backend(
+            self.transport_name, self.gpu_id, requested=self.transport_requested
         )
+        if self.transport_name == TORCH_IPC_BACKEND:
+            self._assert_ipc_compatible_allocator()
 
         # Reduce thread contention during multi-process loading
         torch.set_num_threads(1)
@@ -467,7 +468,9 @@ class WeightCacheDaemon:
 
         # A load the snapshot policy refuses cannot be served: fail before
         # reading the checkpoint.
-        refusal = snapshot_support(self.load_spec, settings=snapshot_settings())
+        refusal = snapshot_support(
+            self.load_spec, settings=snapshot_settings(model_config)
+        )
         if refusal is not None:
             raise ValueError(f"[WeightCacheDaemon] Cannot serve this load: {refusal}")
 

@@ -138,6 +138,11 @@ def _prefix_offsets(sizes: Sequence[int]) -> List[int]:
     return offsets
 
 
+class VmmFdUnavailable(RuntimeError):
+    """This GPU, driver or installation cannot share CUDA VMM memory by file
+    descriptor; nothing was allocated."""
+
+
 class WeightTransport(ABC):
     """Moves one rank's storages from an owner to a reader, and withdraws them.
 
@@ -304,7 +309,22 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             make_device_allocation_prop,
         )
 
-        drv = _get_cuda_driver()
+        try:
+            drv = _get_cuda_driver()
+        except ImportError as e:
+            raise VmmFdUnavailable(str(e)) from e
+        device = check_drv(drv.cuDeviceGet(device_id), "cuDeviceGet(vmm_fd probe)")
+        attributes = drv.CUdevice_attribute
+        for attribute in (
+            attributes.CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+            attributes.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED,
+        ):
+            supported = check_drv(
+                drv.cuDeviceGetAttribute(attribute, device),
+                "cuDeviceGetAttribute(vmm_fd probe)",
+            )
+            if not supported:
+                raise VmmFdUnavailable(f"GPU {device_id} lacks {attribute.name}")
         posix_fd = (
             drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
         )
@@ -570,18 +590,34 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
 def resolve_daemon_transport(requested: Optional[str]) -> str:
     """The backend a daemon serves for ``--weight-cache-transport``."""
     if requested in (None, "", AUTO_BACKEND):
-        # auto stays on torch_ipc until vmm_fd has GPU parity results.
-        return TORCH_IPC_BACKEND
+        # vmm_fd: engines map it read-only, which CUDA IPC cannot, and it works
+        # with expandable_segments. NPU has no CUDA VMM. A GPU or driver that
+        # cannot export it falls back in the daemon (create_daemon_transport_backend).
+        return TORCH_IPC_BACKEND if is_npu() else VMM_FD_BACKEND
     if requested in (TORCH_IPC_BACKEND, VMM_FD_BACKEND):
         return requested
     raise ValueError(f"Unknown weight cache transport {requested!r}")
 
 
 def create_daemon_transport_backend(
-    name: str, device_id: int
-) -> Optional["VmmFdTransportBackend"]:
-    """The export backend a daemon makes before it loads, so that an unusable
-    transport fails first: vmm_fd's; torch_ipc needs none."""
+    name: str, device_id: int, *, requested: Optional[str] = None
+) -> tuple[str, Optional["VmmFdTransportBackend"]]:
+    """The transport and export backend a daemon makes before it loads, so that
+    an unusable transport fails first: vmm_fd's; torch_ipc needs none. Under
+    'auto' (``requested``), a vmm_fd that this GPU, driver or installation does
+    not support (VmmFdUnavailable) falls back to torch_ipc."""
+    if name == VMM_FD_BACKEND and requested in (None, "", AUTO_BACKEND):
+        try:
+            return create_daemon_transport_backend(name, device_id, requested=name)
+        except VmmFdUnavailable as e:  # any other failure is the daemon's to report
+            logger.warning(
+                "[weight_cache] vmm_fd cannot share memory here (%s); 'auto' "
+                "falls back to torch_ipc.",
+                e,
+            )
+            return create_daemon_transport_backend(
+                TORCH_IPC_BACKEND, device_id, requested=TORCH_IPC_BACKEND
+            )
     if name == VMM_FD_BACKEND:
         if is_npu():
             raise RuntimeError(
@@ -594,7 +630,7 @@ def create_daemon_transport_backend(
     else:
         raise ValueError(f"Unknown weight cache transport {name!r}")
     logger.info("[weight_cache] Using transport: %s", name)
-    return backend
+    return name, backend
 
 
 def check_served_transport(requested: Optional[str], served: str) -> None:

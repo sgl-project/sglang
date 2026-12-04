@@ -1238,8 +1238,10 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
 
 class TestTransportSelection(CustomTestCase):
     def test_daemon_resolution(self):
-        self.assertEqual(resolve_daemon_transport("auto"), TORCH_IPC_BACKEND)
-        self.assertEqual(resolve_daemon_transport(None), TORCH_IPC_BACKEND)
+        self.assertEqual(resolve_daemon_transport("auto"), VMM_FD_BACKEND)
+        self.assertEqual(resolve_daemon_transport(None), VMM_FD_BACKEND)
+        with mock.patch("sglang.srt.weight_cache.transport.is_npu", return_value=True):
+            self.assertEqual(resolve_daemon_transport("auto"), TORCH_IPC_BACKEND)
         self.assertEqual(resolve_daemon_transport("torch_ipc"), TORCH_IPC_BACKEND)
         self.assertEqual(resolve_daemon_transport("vmm_fd"), VMM_FD_BACKEND)
         with self.assertRaises(ValueError):
@@ -1247,9 +1249,33 @@ class TestTransportSelection(CustomTestCase):
 
     def test_daemon_backend_creation(self):
         # torch_ipc needs no export backend: TorchIpcTransport serializes handles.
-        self.assertIsNone(create_daemon_transport_backend(TORCH_IPC_BACKEND, 0))
+        self.assertEqual(
+            create_daemon_transport_backend(TORCH_IPC_BACKEND, 0),
+            (TORCH_IPC_BACKEND, None),
+        )
         with self.assertRaises(ValueError):
             create_daemon_transport_backend("auto", 0)
+
+    def test_auto_falls_back_to_torch_ipc_only_where_vmm_fd_is_unsupported(self):
+        from sglang.srt.weight_cache.transport import VmmFdUnavailable
+
+        probe = "sglang.srt.weight_cache.transport.VmmFdTransportBackend.for_export"
+        unsupported = VmmFdUnavailable("GPU 0 lacks POSIX fd handles")
+        with mock.patch(probe, side_effect=unsupported):
+            self.assertEqual(
+                create_daemon_transport_backend(VMM_FD_BACKEND, 0, requested="auto"),
+                (TORCH_IPC_BACKEND, None),
+            )
+            # Asked for by name, vmm_fd fails instead.
+            with self.assertRaises(VmmFdUnavailable):
+                create_daemon_transport_backend(
+                    VMM_FD_BACKEND, 0, requested=VMM_FD_BACKEND
+                )
+        # Out of memory, a failed release or a driver fault is not a capability:
+        # it stops the daemon under 'auto' too.
+        with mock.patch(probe, side_effect=RuntimeError("cuMemRelease failed")):
+            with self.assertRaisesRegex(RuntimeError, "cuMemRelease"):
+                create_daemon_transport_backend(VMM_FD_BACKEND, 0, requested="auto")
 
     def test_engine_accepts_auto_or_a_match_and_refuses_a_mismatch(self):
         for requested, served in (

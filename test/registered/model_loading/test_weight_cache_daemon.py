@@ -52,6 +52,7 @@ PROMPTS = [
 # --weight-cache-transport vmm_fd, for the daemons and the servers of the vmm_fd
 # variants at the end of this file.
 VMM_FD_ARGS = ["--weight-cache-transport", "vmm_fd"]
+TORCH_IPC_ARGS = ["--weight-cache-transport", "torch_ipc"]
 
 # Greedy completions of PROMPTS from every fixture that came up in this process,
 # keyed by its configuration. A vmm_fd variant compares its outputs with those
@@ -565,9 +566,15 @@ class _VmmFdVariant:
         model = getattr(cls, "model_override", None) or DEFAULT_MODEL
         daemon_args = [*cls.daemon_args, *cls.extra_args()]
         server_args = [*cls.server_args, *cls.extra_args()]
-        key = _config_key(model, cls.tp_size, daemon_args, server_args)
+        # The reference serves torch_ipc by name: 'auto' serves vmm_fd now.
+        reference_daemon_args = daemon_args + TORCH_IPC_ARGS
+        reference_server_args = server_args + TORCH_IPC_ARGS
+        key = _config_key(
+            model, cls.tp_size, reference_daemon_args, reference_server_args
+        )
         if key not in _GREEDY_OUTPUTS:
-            cls.daemon_args, cls.server_args = daemon_args, server_args
+            cls.daemon_args = reference_daemon_args
+            cls.server_args = reference_server_args
             super().setUpClass()
             super().tearDownClass()
         cls.reference_outputs = _GREEDY_OUTPUTS[key]
