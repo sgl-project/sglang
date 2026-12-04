@@ -240,6 +240,12 @@ impl RetainedGenerations {
             .map(|_| entry.published)
     }
 
+    #[cfg(test)]
+    pub(crate) fn replay_capacity(&self, handle: &api::GenerationHandle) -> usize {
+        let id = Uuid::parse_str(&handle.id).unwrap();
+        self.state.lock().unwrap().executions[&id].frames.capacity()
+    }
+
     pub(super) async fn reap_periodically(&self) {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -351,6 +357,7 @@ impl RetainedGenerations {
         let released = before - entry.bytes;
         let tombstone = entry.tombstone();
         if tombstone {
+            entry.frames = VecDeque::new();
             entry.expires_at = Some(Instant::now() + self.limits.terminal_retention);
             state.occupied_slots -= 1;
         }

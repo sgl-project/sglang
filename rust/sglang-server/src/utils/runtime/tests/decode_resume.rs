@@ -531,6 +531,13 @@ fn grpc_resume_terminal_replays_after_disconnect_and_ack_is_idempotent() {
         assert_eq!(next_frame(&mut stream, 2).await, (vec![11, 12], true));
         drop(next.ack_generation(ack(&lease, 2)).await.unwrap());
         assert!(stream.message().await.unwrap().is_none());
+        assert_eq!(
+            rt.resume_registry
+                .as_ref()
+                .unwrap()
+                .replay_capacity(lease.handle.as_ref().unwrap()),
+            0,
+        );
         let mut empty = next
             .resume_generate(resume(&lease, 2))
             .await
