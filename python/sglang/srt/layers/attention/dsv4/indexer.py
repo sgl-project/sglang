@@ -433,7 +433,7 @@ def topk_transform_flashinfer_fused(
 
     flashinfer.top_k_page_table_transform(
         scores,
-        page_tables.contiguous(),
+        page_tables,
         seq_lens.contiguous(),
         out_page_indices.shape[1],
         deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
@@ -463,58 +463,6 @@ def topk_transform_paged_bf16(
         end=seq_lens.reshape(-1).to(torch.int32),
         output_idx=out_page_indices,
     )
-
-
-def topk_transform_paged_from_metadata(
-    logits: torch.Tensor,
-    metadata,
-    page_indices: torch.Tensor,
-    raw_indices: Optional[torch.Tensor] = None,
-    *,
-    rows: Optional[slice] = None,
-    topk_metadata: Optional[torch.Tensor] = None,
-) -> None:
-    """Pool slots into ``page_indices`` (``-1`` past the valid count) and, when given,
-    positions into ``raw_indices``; ``metadata`` is a ``PagedIndexerMetadata``."""
-    if rows is None:
-        seq_lens = metadata.compressed_seq_lens
-        page_table = metadata.page_table
-        out_page_indices = page_indices
-        out_raw_indices = raw_indices
-    else:
-        seq_lens = metadata.compressed_seq_lens[rows]
-        page_table = metadata.page_table[rows]
-        out_page_indices = page_indices[rows]
-        out_raw_indices = raw_indices[rows] if raw_indices is not None else None
-    if logits.dtype == torch.bfloat16:
-        assert out_raw_indices is None
-        topk_transform_paged_bf16(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-        )
-        return
-    if metadata.use_topk_v2:
-        topk_transform_paged_v2(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-            metadata.topk_metadata if topk_metadata is None else topk_metadata,
-            out_raw_indices,
-        )
-    else:
-        topk_transform_paged(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-            out_raw_indices,
-        )
 
 
 class C4IndexerBackendMixin:
