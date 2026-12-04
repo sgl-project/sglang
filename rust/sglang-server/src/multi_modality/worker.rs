@@ -176,8 +176,8 @@ pub trait MmProcessor: Send + Sync {
     /// Publish one request's item features in the processor's own transport
     /// (e.g. a device memory pool the scheduler reads) instead of the worker's
     /// inline or shm buffers: one entry per item, in order, `None` for a
-    /// feature it leaves to the worker (the default, for all of them). Once
-    /// any feature is published, the rest travel inline. Runs on the worker
+    /// feature it leaves to the worker (the default, for all of them), which
+    /// the worker lays out as if nothing were published. Runs on the worker
     /// after [`try_processed`](Self::try_processed); `Err` fails the request
     /// (500).
     fn publish_features(
@@ -353,9 +353,10 @@ fn aux_meta(name: &str, tensor: Tensor) -> Result<MmMetaValue, String> {
 /// Shared state of the multimodal path, built once at worker startup.
 pub struct MmContext {
     pub processor: Arc<dyn MmProcessor>,
-    /// Place feature tensors in POSIX shm. Set by the Python launcher
-    /// (`RustMmProcessor._use_feature_shm`) exactly when the scheduler broadcasts
-    /// across TP ranks and will unwrap `ShmPointerMMData`.
+    /// Place the feature tensors the processor does not publish in POSIX
+    /// shm. Set by the Python launcher (`RustMmProcessor._use_feature_shm`,
+    /// or an embedding package's own rule) exactly when the scheduler
+    /// broadcasts across ranks and will unwrap `ShmPointerMMData`.
     pub feature_shm: bool,
     /// The intake limits for the expanded ids (`None`: unchecked).
     pub limits: Option<Limits>,
@@ -447,30 +448,48 @@ fn place_features(
         .collect()
 }
 
-/// Each item's feature as `mm.feature.{i}` with its tensor's shape: the
-/// processor's published buffer, else the tensor inline.
+/// Each item's feature as `mm.feature.{i}` with its tensor's shape, in item
+/// order: the processor's published buffer, else the tensor as
+/// [`place_features`] lays out the unpublished ones (in shm under `shm`).
 fn published_features(
     features: Vec<Tensor>,
     published: Vec<Option<Box<dyn ExternalBuffer>>>,
+    shm: bool,
+    segment_name: impl FnMut(usize) -> String,
 ) -> Vec<Buffer> {
-    features
+    let mut unpublished = Vec::new();
+    let slots: Vec<Option<Buffer>> = features
         .into_iter()
         .zip(published)
         .enumerate()
-        .map(|(i, (feature, external))| Buffer {
-            name: format!("mm.feature.{i}"),
-            shape: feature.shape,
-            store: match external {
-                Some(external) => BufferStore::External(external),
-                None => BufferStore::Inline(tensor_data(feature.data)),
-            },
+        .map(|(i, (feature, external))| match external {
+            Some(external) => Some(Buffer {
+                name: format!("mm.feature.{i}"),
+                shape: feature.shape,
+                store: BufferStore::External(external),
+            }),
+            None => {
+                unpublished.push((i, feature));
+                None
+            }
         })
+        .collect();
+    let (indices, tensors): (Vec<usize>, Vec<Tensor>) = unpublished.into_iter().unzip();
+    let mut placed = place_features(tensors, shm, segment_name)
+        .into_iter()
+        .zip(indices)
+        .map(|(buffer, i)| Buffer {
+            name: format!("mm.feature.{i}"),
+            ..buffer
+        });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.or_else(|| placed.next()))
         .collect()
 }
 
-/// The ring's named buffers for one result: the per-item features (those
-/// `processor` publishes, see [`published_features`], else see
-/// [`place_features`]), the M-RoPE positions, and the `mm.meta` sidecar --
+/// The ring's named buffers for one result: the per-item features (see
+/// [`published_features`]), the M-RoPE positions, and the `mm.meta` sidecar --
 /// always last, so a reader that finds it knows the rest is present.
 fn make_buffers(
     entry: MmEncodedEntry,
@@ -488,13 +507,9 @@ fn make_buffers(
         ));
     }
     let features: Vec<Tensor> = items.into_iter().map(|item| item.feature).collect();
-    let mut buffers = if published.iter().any(Option::is_some) {
-        published_features(features, published)
-    } else {
-        place_features(features, feature_shm, |_| {
-            crate::utils::shm::unique_name("mm")
-        })
-    };
+    let mut buffers = published_features(features, published, feature_shm, |_| {
+        crate::utils::shm::unique_name("mm")
+    });
     if let Some(mrope) = mrope {
         let len = mrope.positions.len() / 3;
         buffers.push(Buffer::inline_shaped(
@@ -1067,35 +1082,41 @@ mod tests {
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
-    /// A feature the processor leaves travels inline beside the published
-    /// ones, even under `feature_shm`; with none published the worker's own
-    /// layout applies; a wrong entry count fails the request and drops (frees)
-    /// what was published.
+    /// A feature the processor leaves is laid out beside the published ones
+    /// as if nothing were published: in its own shm segment under
+    /// `feature_shm`, else inline, under its own name and shape in item
+    /// order. A wrong entry count fails the request and drops (frees) what
+    /// was published.
     #[test]
-    fn unpublished_features_travel_inline_and_a_miscount_fails() {
+    fn unpublished_features_take_the_worker_layout_and_a_miscount_fails() {
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_only = Publishing::new(|i| i == 0, &dropped);
-        let buffers = make_buffers(qwen_entry(), true, &first_only).unwrap();
-        assert!(matches!(
-            find(&buffers, "mm.feature.0").unwrap().store,
-            BufferStore::External(_)
-        ));
-        let second = find(&buffers, "mm.feature.1").unwrap();
-        assert!(matches!(
-            second.store,
-            BufferStore::Inline(BufferData::F32(_))
-        ));
-        assert_eq!(second.shape, [1, 2]);
+        let second_only = Publishing::new(|i| i == 1, &dropped);
+        let buffers = make_buffers(qwen_entry(), true, &second_only).unwrap();
+        let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
+        );
+        let BufferStore::Shm { segment, .. } = &buffers[0].store else {
+            panic!("under feature_shm the unpublished feature parks in shm");
+        };
+        let segment = segment.name().to_owned();
+        assert_eq!(buffers[0].shape, [2, 2]);
+        assert_eq!(
+            std::fs::read(shm_path(&segment)).unwrap(),
+            bytemuck::cast_slice::<f32, u8>(&[1.0, 2.0, 3.0, 4.0])
+        );
+        assert!(matches!(buffers[1].store, BufferStore::External(_)));
         drop(buffers);
+        assert!(!shm_path(&segment).exists(), "drop unlinks");
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-        let none = Publishing::new(|_| false, &dropped);
-        let buffers = make_buffers(qwen_entry(), false, &none).unwrap();
-        assert!(
-            buffers
-                .iter()
-                .all(|b| matches!(b.store, BufferStore::Inline(_)))
-        );
+        let buffers = make_buffers(qwen_entry(), false, &second_only).unwrap();
+        assert!(matches!(
+            &find(&buffers, "mm.feature.0").unwrap().store,
+            BufferStore::Inline(BufferData::F32(v)) if v == &[1.0, 2.0, 3.0, 4.0]
+        ));
+        drop(buffers);
 
         let short = Publishing {
             entries: Some(1),
@@ -1106,7 +1127,7 @@ mod tests {
             error.contains("published 1 entries for 2 features"),
             "{error}"
         );
-        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     /// Inline: one shaped `mm.feature.{i}` per item owning its own tensor, the
