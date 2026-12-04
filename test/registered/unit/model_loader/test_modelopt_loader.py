@@ -852,53 +852,115 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
 
     def test_mixed_precision_with_block_fp8_or_mxfp8_layers_uses_modelopt_mixed(self):
         model_config = ModelConfig.__new__(ModelConfig)
-        model_config.hf_config = MagicMock()
-        model_config.hf_config.model_type = "qwen4_exp"
-        model_config.hf_config.architectures = ["Qwen4ExpForConditionalGeneration"]
 
-        for block_algo in ("FP8_PB_WO", "FP8_BLOCK_SCALES", "MXFP8", "FP8"):
-            with self.subTest(block_algo=block_algo):
-                layer_cfg = {"quant_algo": block_algo}
-                if block_algo in ("FP8_PB_WO", "FP8_BLOCK_SCALES"):
-                    layer_cfg["group_size"] = 128
-                elif block_algo == "MXFP8":
-                    layer_cfg["group_size"] = 32
+        for layer_algo in (
+            "FP8_PB_WO",
+            "FP8_BLOCK_SCALES",
+            "MXFP8",
+            "FP8",
+            "fp8_pb_wo",
+        ):
+            for include_none in (False, True):
+                with self.subTest(layer_algo=layer_algo, include_none=include_none):
+                    layer_cfg = {"quant_algo": layer_algo}
+                    if layer_algo.upper() in ("FP8_PB_WO", "FP8_BLOCK_SCALES"):
+                        layer_cfg["group_size"] = 128
+                    elif layer_algo.upper() == "MXFP8":
+                        layer_cfg["group_size"] = 32
+                    quantized_layers = {
+                        "model.language_model.layers.0.mlp.experts": layer_cfg,
+                        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {
+                            "quant_algo": "FP8",
+                        },
+                    }
+                    if include_none:
+                        quantized_layers["lm_head"] = {"quant_algo": "NONE"}
+                    result = model_config._parse_modelopt_quant_config(
+                        {
+                            "quantization": {
+                                "quant_algo": "MIXED_PRECISION",
+                                "quantized_layers": quantized_layers,
+                            }
+                        }
+                    )
+                    self.assertEqual(result["quant_method"], "modelopt_mixed")
+
+    def test_mixed_precision_with_w4a8_awq_and_fp8_stays_w4afp8(self):
+        model_config = ModelConfig.__new__(ModelConfig)
+
+        for fp8_algo in ("FP8", "FP8_PB_WO", "FP8_BLOCK_SCALES"):
+            with self.subTest(fp8_algo=fp8_algo):
                 result = model_config._parse_modelopt_quant_config(
                     {
                         "quantization": {
                             "quant_algo": "MIXED_PRECISION",
                             "quantized_layers": {
-                                "model.language_model.layers.0.mlp.experts": layer_cfg,
-                                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {
-                                    "quant_algo": "FP8",
+                                "model.layers.0.self_attn.q_a_proj": {
+                                    "quant_algo": fp8_algo,
                                 },
+                                "model.layers.3.mlp.experts.0.gate_proj": {
+                                    "quant_algo": "W4A8_AWQ",
+                                    "group_size": 128,
+                                },
+                                "lm_head": {"quant_algo": "NONE"},
                             },
                         }
                     }
                 )
-                self.assertEqual(result["quant_method"], "modelopt_mixed")
+                self.assertEqual(result["quant_method"], "w4afp8")
 
-    def test_mixed_precision_with_w4a8_awq_and_fp8_stays_w4afp8(self):
+    def test_mixed_precision_empty_or_malformed_quantized_layers_stays_w4afp8(self):
+        model_config = ModelConfig.__new__(ModelConfig)
+
+        cases = [
+            ("empty_dict", {}),
+            ("only_none", {"lm_head": {"quant_algo": "NONE"}}),
+            ("non_dict_layers", ["FP8_PB_WO"]),
+            (
+                "non_dict_layer_entry",
+                {"l0": {"quant_algo": "FP8_PB_WO"}, "l1": "FP8"},
+            ),
+            (
+                "missing_quant_algo",
+                {"l0": {"quant_algo": "FP8_PB_WO"}, "l1": {}},
+            ),
+            (
+                "none_quant_algo",
+                {"l0": {"quant_algo": "FP8_PB_WO"}, "l1": {"quant_algo": None}},
+            ),
+        ]
+        for name, quantized_layers in cases:
+            with self.subTest(case=name):
+                result = model_config._parse_modelopt_quant_config(
+                    {
+                        "quantization": {
+                            "quant_algo": "MIXED_PRECISION",
+                            "quantized_layers": quantized_layers,
+                        }
+                    }
+                )
+                self.assertEqual(result["quant_method"], "w4afp8")
+
+    def test_flat_config_json_mixed_precision_block_fp8_routes_to_modelopt_mixed(self):
         model_config = ModelConfig.__new__(ModelConfig)
         model_config.hf_config = MagicMock()
-        model_config.hf_config.model_type = "deepseek_v3"
-        model_config.hf_config.architectures = ["DeepseekV3ForCausalLM"]
+        model_config.hf_config.architectures = ["Qwen4ExpForConditionalGeneration"]
+        model_config.hf_config.quantization_config = {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.experts": {
+                    "quant_algo": "FP8_PB_WO",
+                    "group_size": 128,
+                },
+                "lm_head": {"quant_algo": "NONE"},
+            },
+        }
+        model_config.hf_config.compression_config = None
 
-        result = model_config._parse_modelopt_quant_config(
-            {
-                "quantization": {
-                    "quant_algo": "MIXED_PRECISION",
-                    "quantized_layers": {
-                        "model.layers.0.self_attn.q_a_proj": {"quant_algo": "FP8"},
-                        "model.layers.3.mlp.experts.0.gate_proj": {
-                            "quant_algo": "W4A8_AWQ",
-                            "group_size": 128,
-                        },
-                    },
-                }
-            }
-        )
-        self.assertEqual(result["quant_method"], "w4afp8")
+        result = model_config._parse_quant_hf_config()
+        self.assertEqual(result["quant_method"], "modelopt_mixed")
+        self.assertEqual(result["quant_algo"], "MIXED_PRECISION")
 
     def test_flat_hf_quant_config_without_quantization_key(self):
         """Diffusion/unified ModelOpt exports use a flat hf_quant_config.json.

@@ -107,6 +107,19 @@ SWA_SINK_ARCHS = frozenset(
     }
 )
 
+# Layer algorithms supported by ModelOptMixedPrecisionConfig.get_quant_method.
+_MODELOPT_NVFP4_LAYER_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4"})
+_MODELOPT_MIXED_LAYER_ALGOS = frozenset(
+    {
+        "NVFP4",
+        "W4A16_NVFP4",
+        "FP8",
+        "MXFP8",
+        "FP8_PB_WO",
+        "FP8_BLOCK_SCALES",
+    }
+)
+
 
 def _quant_config_to_dict(quant_config):
     if quant_config is not None and not isinstance(quant_config, dict):
@@ -2194,16 +2207,13 @@ class ModelConfig:
                 if isinstance(quantized_layers, dict)
                 else set()
             )
-            has_modelopt_nvfp4_layers = bool(layer_algos & {"NVFP4", "W4A16_NVFP4"})
-            is_modelopt_mixed_layers = bool(layer_algos) and layer_algos.issubset(
-                {
-                    "NVFP4",
-                    "W4A16_NVFP4",
-                    "FP8",
-                    "MXFP8",
-                    "FP8_PB_WO",
-                    "FP8_BLOCK_SCALES",
-                }
+            # Preserve routing when any NVFP4 layer is present, and also route
+            # non-NVFP4 MIXED_PRECISION configs whose active (non-"NONE") layers
+            # are all supported by ModelOptMixedPrecisionConfig.
+            active_algos = layer_algos - {"NONE"}
+            has_modelopt_nvfp4_layers = bool(layer_algos & _MODELOPT_NVFP4_LAYER_ALGOS)
+            is_modelopt_mixed_layers = bool(active_algos) and active_algos.issubset(
+                _MODELOPT_MIXED_LAYER_ALGOS
             )
             if has_modelopt_nvfp4_layers or is_modelopt_mixed_layers:
                 return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}
