@@ -740,6 +740,47 @@ class TestCapEviction(FastFileTestBase):
 
 
 class TestMinFreeSpace(FastFileTestBase):
+    def test_reprobes_free_space_if_an_evicted_page_was_truncated(self):
+        backend = self.make_backend(min_free="100")
+        self.assertTrue(backend.set("truncated", _t(80)))
+        self.assertTrue(backend.set("victim", _t(60)))
+        truncated = backend._page_path(backend._get_suffixed_key("truncated"))
+        with open(truncated, "r+b") as page:
+            page.truncate(1)
+
+        capacity = 171
+        probes = []
+
+        def available():
+            used = sum(
+                entry.stat().st_size
+                for entry in os.scandir(backend.file_path)
+                if entry.is_file()
+            )
+            free = capacity - used
+            probes.append(free)
+            return capacity, free
+
+        with mock.patch.object(backend._evictor, "_fs_stats", side_effect=available):
+            self.assertTrue(backend.set("replacement", _t(60)))
+
+        self.assertEqual(probes, [110, 111, 171])
+        self.assertFalse(backend.exists("truncated"))
+        self.assertFalse(backend.exists("victim"))
+        self.assertEqual(available()[1], 111)
+        self.assertEqual(backend._evictor.snapshot()["total_bytes"], 60)
+
+    def test_free_space_eviction_stops_when_the_probe_shows_no_progress(self):
+        backend = self.make_backend(min_free="100")
+        self.assertTrue(backend.set("oldest", _t(80)))
+        self.assertTrue(backend.set("keep", _t(60)))
+        with mock.patch.object(backend._evictor, "_fs_stats", return_value=(171, 110)):
+            self.assertFalse(backend.set("replacement", _t(60)))
+
+        self.assertFalse(backend.exists("oldest"))
+        self.assertTrue(backend.exists("keep"))
+        self.assertEqual(backend._evictor.snapshot()["total_bytes"], 60)
+
     def test_missing_filesystem_statistics_fail_closed(self):
         with mock.patch.object(LRUFileEvictor, "_fs_stats", return_value=None):
             with self.assertRaisesRegex(OSError, "cannot enforce min_free_space"):
