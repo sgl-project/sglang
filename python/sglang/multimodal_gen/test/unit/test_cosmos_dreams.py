@@ -1828,7 +1828,7 @@ class TestCosmosDreamsRolloutStreams(unittest.TestCase):
             first = stage._decode_queue(torch.device("cuda"), batch)
             batch.sampling_params.quality = "lossless"
             second = stage._decode_queue(torch.device("cuda"), batch)
-            self.assertEqual((first.fast_path, second.fast_path), (False, True))
+            self.assertEqual((first.quality, second.quality), ("exact", "lossless"))
             self.assertIs(first.stream, second.stream)
             self.assertEqual(make_stream.call_count, 1)
 
