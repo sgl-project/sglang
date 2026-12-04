@@ -54,6 +54,8 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # Layout of the host pool that actually serializes the page for storage.
+    storage_page_layout: Optional[str] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -867,14 +869,16 @@ class HiCacheFile(HiCacheStorage):
         shard_suffix = ""
         if storage_config.pp_size > 1:
             shard_suffix += f"_{storage_config.pp_size}_{storage_config.pp_rank}"
-        # The controller already folds the logical KV dtype and any
-        # storage_format_tag into model_name. The remaining layout differences
-        # belong in the suffix alongside the sharding markers:
-        # - is_page_first_layout changes the byte order within a page
-        # - extra_backend_tag lets a deployment isolate a directory across any
-        #   other backend-specific format change
-        if storage_config.is_page_first_layout:
+        # A non-page-first page is not one format: for example, MHA
+        # layer_first and page_head serialize layer and head in different order.
+        # Never reuse the old ambiguous, untagged files for a known layout.
+        layout = storage_config.storage_page_layout
+        if layout == "page_first" or (
+            layout is None and storage_config.is_page_first_layout
+        ):
             shard_suffix += "_page1st"
+        elif layout is not None:
+            shard_suffix += f"_layout_{layout}"
         extra_backend_tag = (storage_config.extra_config or {}).get("extra_backend_tag")
         if extra_backend_tag is not None:
             shard_suffix += f"_bkt{extra_backend_tag}"

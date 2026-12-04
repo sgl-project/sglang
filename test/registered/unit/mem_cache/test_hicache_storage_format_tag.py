@@ -140,7 +140,9 @@ class TestStorageModelName(CustomTestCase):
         controller = SimpleNamespace(
             enable_storage_metrics=False,
             mem_pool_host=SimpleNamespace(layout="page_first"),
-            storage_host_pool=LogicalHostPool(size=4, page_size=2),
+            storage_host_pool=LogicalHostPool(
+                size=4, page_size=2, layout="layer_first"
+            ),
             get_attn_cp_rank_and_size=lambda: (0, 1),
             _build_unified_plan=lambda *_: None,
         )
@@ -185,6 +187,7 @@ class TestStorageModelName(CustomTestCase):
                             config = cache_controller.HiCacheController._generate_storage_config(
                                 controller, "org/model"
                             )
+                            self.assertEqual(config.storage_page_layout, "layer_first")
                             self.assertEqual(
                                 config.model_name,
                                 storage_model_name("org/model", HostKVCache, dtype),

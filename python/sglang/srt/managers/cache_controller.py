@@ -981,6 +981,7 @@ class HiCacheController:
             rank_replicated=is_rank_replicated,
             enable_storage_metrics=self.enable_storage_metrics,
             is_page_first_layout=self.mem_pool_host.layout == "page_first",
+            storage_page_layout=self.storage_host_pool.layout,
             model_name=model_name,
             tp_lcm_size=tp_lcm_size,
             should_split_heads=should_split_heads,

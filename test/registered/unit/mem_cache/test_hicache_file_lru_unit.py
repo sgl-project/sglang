@@ -251,7 +251,7 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
             extra_config={"max_size": "1000", "min_free_space": "0"},
         )
         # Files must end with the expected suffix for the rank/model.
-        suffix = f"_seedmodel_0_1"
+        suffix = "_seedmodel_0_1_page1st"
         # Create older "old.bin" first, then newer "new.bin".
         old_path = os.path.join(d, f"old{suffix}.bin")
         new_path = os.path.join(d, f"new{suffix}.bin")
@@ -467,7 +467,7 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
             model="seedmodel",
             extra_config={"metadata_ttl": 5.0, "enable_metadata_cache": True},
         )
-        suffix = f"_seedmodel_0_1"
+        suffix = "_seedmodel_0_1_page1st"
 
         # Pre-create a suffixed bin file on disk
         with open(os.path.join(d, f"k1{suffix}.bin"), "wb") as f:
@@ -596,9 +596,8 @@ class TestDcpStorage(unittest.TestCase):
                     key = backend._get_suffixed_key("page")
                     keys.append(key)
                     if dcp == 1:
-                        self.assertEqual(
-                            key, "page_test-model" + ("" if mla else f"_{rank}_{tp}")
-                        )
+                        shard = "" if mla else f"_{rank}_{tp}"
+                        self.assertEqual(key, f"page_test-model{shard}_page1st")
                     elif rank >= dcp:
                         self.assertEqual(key, keys[rank % dcp])
                 self.assertEqual(len(set(keys)), dcp if mla else tp)
@@ -914,6 +913,46 @@ class TestLayoutTagSuffix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             b = HiCacheFile(cfg, file_path=d)
             return b.config_suffix, b.tp_config_suffix
+
+    def test_file_round_trip_isolated_by_storage_layout(self):
+        base = replace(_make_config(), is_page_first_layout=False)
+        # Same token hash, model, dtype, ranks and byte count; only the
+        # serialization order differs. Do not supply an extra_backend_tag.
+        layer_page = torch.arange(24, dtype=torch.float16).reshape(2, 2, 3, 2, 1)
+        head_page = layer_page.transpose(1, 3).contiguous()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(directory),
+        ):
+
+            def open_backend(layout):
+                return HiCacheFile(
+                    replace(base, storage_page_layout=layout), file_path=directory
+                )
+
+            layer = open_backend("layer_first")
+            head = open_backend("page_head")
+            legacy = HiCacheFile(base, file_path=directory)
+            self.assertTrue(
+                legacy.set("prefix", torch.zeros_like(layer_page.flatten()))
+            )
+            for reader in (layer, head):
+                self.assertIsNone(
+                    reader.get("prefix", torch.empty_like(layer_page.flatten()))
+                )
+            self.assertTrue(layer.set("prefix", layer_page.flatten()))
+            self.assertIsNone(head.get("prefix", torch.empty_like(head_page.flatten())))
+            self.assertTrue(head.set("prefix", head_page.flatten()))
+            for layout, expected in (
+                ("layer_first", layer_page),
+                ("page_head", head_page),
+            ):
+                with self.subTest(layout=layout):
+                    actual = open_backend(layout).get(
+                        "prefix", torch.empty_like(expected)
+                    )
+                    self.assertIsNotNone(actual)
+                    self.assertTrue(torch.equal(actual, expected))
 
     def test_page_first_layout_marks_suffix(self):
         plain_suffix, plain_tp_suffix = self._suffix_with(is_page_first_layout=False)
