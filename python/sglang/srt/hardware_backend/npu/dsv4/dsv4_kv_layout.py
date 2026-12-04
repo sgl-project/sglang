@@ -58,7 +58,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_BF16: None,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
-            NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_bf16",
+            NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_e8m0",
             NPUDSV4KVLayout.V41_CMP_FP4: "mxfp4_bf16",
         }[self]
 
@@ -74,7 +74,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_BF16: None,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
-            NPUDSV4KVLayout.V41_SWA_FP8: 32,
+            NPUDSV4KVLayout.V41_SWA_FP8: 16,
             NPUDSV4KVLayout.V41_CMP_FP4: 32,
         }[self]
 
@@ -100,7 +100,14 @@ class NPUDSV4KVLayout(str, enum.Enum):
         head = nope_dim + rope_dim
         assert head > 0, head
         data = head // 2 if self is NPUDSV4KVLayout.V41_CMP_FP4 else head
-        raw = data + 2 * -(-head // self.quant_group)
+        # The A5 window row stores one ue8m0 scale byte per 32 values (528 B);
+        # the compressed fp4 row keeps 16-bit scale words.
+        scale_bytes = (
+            -(-head // self.quant_group)
+            if self is NPUDSV4KVLayout.V41_SWA_FP8
+            else 2 * -(-head // self.quant_group)
+        )
+        raw = data + scale_bytes
         align = self.row_alignment
         dtype = (
             torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn

@@ -1094,6 +1094,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
+        if layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            self._write_dsv41_e8m0_kv(
+                buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
+            )
+            return
         quant_mode, quant_group_size = layout.quant
         kv_compress_epilog_v2(
             buf.view(-1, buf.shape[-1]),
@@ -1104,6 +1109,50 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             round_scale=True,
             x_scale=1.0,
         )
+
+    def _write_dsv41_e8m0_kv(
+        self,
+        *,
+        buf: torch.Tensor,
+        cache_2d: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Quantize bf16 rows into the 528-byte ue8m0 window row.
+
+        The released MXFP8 writer emits 16-bit scale words (544 B rows); the
+        fused ``v41f_qkv_lora`` kernel writes one ue8m0 byte per group instead.
+        Reuse the validated writer into a scratch 544-byte row, then compact the
+        16 scale words to their exponent bytes and scatter the 528-byte rows.
+        """
+        rows = cache_2d.shape[0]
+        scratch = torch.empty(
+            (rows, 544), dtype=torch.float8_e4m3fn, device=cache_2d.device
+        )
+        # ``slot_mapping`` addresses the whole pool, so it cannot index the
+        # rows-sized scratch. Pack rows densely with a local mapping, then
+        # scatter the compacted rows to their real slots.
+        slots = slot_mapping.reshape(-1).to(torch.int64)
+        valid = slots >= 0
+        local = torch.where(
+            valid,
+            torch.arange(rows, dtype=slots.dtype, device=slots.device),
+            torch.full_like(slots, -1),
+        )
+        kv_compress_epilog_v2(
+            scratch,
+            cache_2d,
+            local,
+            quant_group_size=32,
+            quant_mode="mxfp8_bf16",
+            round_scale=True,
+            x_scale=1.0,
+        )
+        raw = scratch.view(torch.uint8)
+        words = raw[:, 512:544].contiguous().view(torch.uint16)
+        exponents = (words.to(torch.int32) >> 7).to(torch.uint8)
+        compact = torch.cat((raw[:, :512], exponents), dim=1)
+        flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
+        flat[slots[valid]] = compact[valid]
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,

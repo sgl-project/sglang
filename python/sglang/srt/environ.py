@@ -1324,6 +1324,12 @@ class Envs:
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    # Fuse the V4.1-Flash decode QKV-LoRA chain (x->qkv_a, q_a norm, kv
+    # norm+RoPE+cache write, q_b + q RMSNorm+RoPE) into the DeepGEMM
+    # experimental.v41f_qkv_lora kernel. Requires the 528-byte ue8m0 window
+    # row and a full 32-core Ascend 950; layers that own an indexer keep the
+    # two-step path.
+    SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
