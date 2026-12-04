@@ -479,6 +479,16 @@ def rocm_absorb_v_bmm(
     return attn_bmm_output
 
 
+def _fused_kv_write_slots(out_cache_loc: torch.Tensor) -> torch.Tensor:
+    """``out_cache_loc`` as the device KV rows an AITER fused writer indexes."""
+    kv_pool = get_token_to_kv_pool()
+    if isinstance(kv_pool, HiSparseDSATokenToKVPool):
+        # The fused write bypasses set_mla_kv_buffer()'s logical-to-device mapping.
+        out_cache_loc = kv_pool.translate_loc_to_hisparse_device(out_cache_loc)
+    # AITER reads slot_mapping with stride 1, including on the resident path.
+    return out_cache_loc.contiguous()
+
+
 def _fused_rope_cat_and_cache(
     attn: DeepseekV2AttentionMLA,
     q_nope_out: torch.Tensor,
@@ -511,19 +521,13 @@ def _fused_rope_cat_and_cache(
         cos, sin = attn.rotary_emb.cos_sin_cache.chunk(2, dim=-1)
     else:
         cos, sin = attn.rotary_emb.cos_cache, attn.rotary_emb.sin_cache
-    kv_pool = get_token_to_kv_pool()
-    if isinstance(kv_pool, HiSparseDSATokenToKVPool):
-        # The fused write bypasses set_mla_kv_buffer()'s logical-to-device mapping.
-        out_cache_loc = kv_pool.translate_loc_to_hisparse_device(out_cache_loc)
-    # AITER reads slot_mapping with stride 1, including on the resident path.
-    out_cache_loc = out_cache_loc.contiguous()
     return fused_qk_rope_cat_and_cache_mla(
         q_nope_out,
         q_pe,
         k_nope,
         k_pe,
-        kv_pool.layer_router.read(attn.attn_mqa.layer_id).key(),
-        out_cache_loc,
+        get_token_to_kv_pool().layer_router.read(attn.attn_mqa.layer_id).key(),
+        _fused_kv_write_slots(out_cache_loc),
         positions,
         cos,
         sin,
@@ -644,7 +648,7 @@ def _fused_bmm_rope_cat_and_cache(
         k_nope,
         k_pe,
         get_kv_layers().read(attn.attn_mqa.layer_id).key(),
-        out_cache_loc,
+        _fused_kv_write_slots(out_cache_loc),
         positions,
         attn.rotary_emb.cos_cache,
         attn.rotary_emb.sin_cache,
