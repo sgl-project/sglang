@@ -34,7 +34,6 @@ from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarObject,
     GrammarRow,
     InvalidGrammarObject,
-    register_vocab_mask_buffer,
 )
 from sglang.srt.constrained.json_schema_validation import (
     JSONSchemaCircularRef,
@@ -250,18 +249,6 @@ class GuidanceBackend(BaseGrammarBackend):
         # Initialize the shared executor here so the first batched mask fill
         # does not pay its one-time setup cost on the request path.
         _get_or_init_mask_executor()
-
-    def initialize_vocab_mask_buffer(
-        self,
-        name: str,
-        vocab_size: int,
-        max_rows: int,
-        device,
-    ) -> torch.Tensor:
-        vocab_mask = allocate_token_bitmask(
-            max_rows, self.llguidance_tokenizer.vocab_size
-        )
-        return register_vocab_mask_buffer(name, vocab_mask, max_rows)
 
     @staticmethod
     def set_token_filter(
