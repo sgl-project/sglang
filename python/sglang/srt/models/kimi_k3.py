@@ -122,6 +122,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+    is_in_partial_weight_update,
     maybe_remap_kv_scale_name,
     sharded_weight_loader,
 )
@@ -3696,7 +3697,6 @@ class KimiK3LinearForCausalLM(nn.Module):
         logit_scale = getattr(config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(config=config, logit_scale=logit_scale)
         self.capture_aux_hidden_states = False
-        self._dsa_indexer_load_checked = False
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -4000,8 +4000,9 @@ class KimiK3LinearForCausalLM(nn.Module):
         return loaded_params
 
     def _check_dsa_indexer_loaded(self, loaded_params: set[str]) -> None:
-        # The first complete load validates the checkpoint. Online reloads may contain only one bucket.
-        if self.config.dsa_config is None or self._dsa_indexer_load_checked:
+        # Full checkpoint loads (startup and update_weights_from_disk) must load every DSA
+        # indexer parameter; online partial-bucket updates deliver a subset per call.
+        if self.config.dsa_config is None or is_in_partial_weight_update():
             return
         start, end = self.model.start_layer, self.model.end_layer
         num_dsa_layers = sum(
@@ -4024,7 +4025,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             f"Kimi-K3.1: {len(missing)} DSA indexer params were not loaded, "
             f"e.g. {missing[:4]}"
         )
-        self._dsa_indexer_load_checked = True
 
     def post_load_weights(self):
         # Also invoked by loader post-load hooks (DummyModelLoader,

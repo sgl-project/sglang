@@ -19,7 +19,11 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestKimiK3PipelineLayers(CustomTestCase):
-    def test_partial_weight_reload_after_validating_the_first_indexer_load(self):
+    def test_partial_weight_reload_skips_indexer_check_while_full_loads_enforce_it(
+        self,
+    ):
+        from sglang.srt.model_loader.weight_utils import partial_weight_update
+
         name = "model.layers.0.self_attn.indexer.wk.weight"
         attn = kimi_k3.KimiK3MLAAttention.__new__(kimi_k3.KimiK3MLAAttention)
         torch.nn.Module.__init__(attn)
@@ -30,13 +34,17 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
             ),
             named_parameters=lambda: [(name, None)],
-            _dsa_indexer_load_checked=False,
         )
         check = kimi_k3.KimiK3LinearForCausalLM._check_dsa_indexer_loaded
+        # Online partial buckets succeed even before any full load (e.g. after DummyModelLoader).
+        with partial_weight_update():
+            check(model, set())
+        # Full checkpoint loads (startup and later update_weights_from_disk) always validate.
         with self.assertRaisesRegex(AssertionError, "were not loaded"):
             check(model, set())
         check(model, {name})
-        check(model, set())
+        with self.assertRaisesRegex(AssertionError, "were not loaded"):
+            check(model, set())
 
     def _build_text_model(self, start, end):
         with (
