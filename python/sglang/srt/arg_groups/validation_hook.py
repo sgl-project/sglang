@@ -256,6 +256,9 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
         conflicts.append("two- or single-batch overlap")
     if cfg.disaggregation_mode != "null":
         conflicts.append("PD disaggregation")
+    if cfg.true_on_policy_contract is not None:
+        # Some models (e.g. Qwen3-MoE) then pick experts with torch.topk, outside select_experts.
+        conflicts.append("a true-on-policy contract")
     if attn_tp_size_of(cfg) > 1 and (
         cfg.moe_a2a_backend != "none"
         or cfg.dwdp_size > 1

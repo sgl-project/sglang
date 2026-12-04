@@ -4844,6 +4844,7 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
             ("speculative decoding", {"speculative_algorithm": "EAGLE"}),
             ("batch overlap", {"enable_single_batch_overlap": True}),
             ("PD disaggregation", {"disaggregation_mode": "prefill"}),
+            ("true-on-policy contract", {"true_on_policy_contract": "fsdp"}),
             (split, {"tp_size": 2, "moe_a2a_backend": "deepep"}),
             (split, {"tp_size": 2, "enable_attn_tp_input_scattered": True}),
             (split, {"tp_size": 2, "moe_dense_tp_size": 1}),
