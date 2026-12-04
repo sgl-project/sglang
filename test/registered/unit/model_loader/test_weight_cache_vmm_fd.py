@@ -436,6 +436,49 @@ class TestVmmExportAndImport(CustomTestCase):
         backend.close()
         self.assertEqual(reservation.close_calls, 1)
 
+    def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+
+        def model_on(device):
+            model = torch.nn.Module()
+            for name in ("w13_weight", "w2_weight", "dense"):
+                weight = torch.arange(4, dtype=torch.bfloat16, device=device)
+                model.register_parameter(name, torch.nn.Parameter(weight))
+            return model
+
+        owner = model_on(CPU)
+        owner.w13_weight.is_shuffled = True
+        owner.dense.is_shuffled = True  # unrelated parameter metadata stays local
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        daemon = _make_daemon(owner, backend)
+        del owner
+
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        loader._transport_backend = backend
+        with (
+            _host_vmm(),
+            mock.patch.object(
+                ipc_loader, "_initialize_model", return_value=model_on("meta")
+            ),
+        ):
+            daemon._export_state(preserve_aiter_shuffle=True)
+            model = loader._load_zero_copy_mode(
+                SimpleNamespace(dtype=torch.bfloat16), None, daemon.state_entries, None
+            )
+        try:
+            self.assertTrue(model.w13_weight.is_shuffled)
+            self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
+            self.assertFalse(hasattr(model.dense, "is_shuffled"))
+            for weight in model.parameters():
+                torch.testing.assert_close(
+                    weight, torch.arange(4, dtype=torch.bfloat16)
+                )
+        finally:
+            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+            backend.close()
+
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
 

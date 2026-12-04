@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import array
+import hashlib
 import logging
 import os
 import socket
@@ -18,7 +19,7 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
 
-from .protocol import UnsupportedQuantForIPCError, send_msg
+from .protocol import UnsupportedQuantForIPCError, hash_quant_config, send_msg
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
@@ -586,6 +587,26 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
         f"--weight-cache-transport {requested}, or start the engine with "
         f"--weight-cache-transport auto."
     )
+
+
+def weight_cache_quant_hash(quant_method: str, quant_config: Any) -> str:
+    """Fingerprint ROCm's same-shape unquantized expert weight layouts."""
+    from sglang.srt.platforms import current_platform
+
+    config_hash = hash_quant_config(quant_config)
+    if quant_method or not current_platform.is_rocm():
+        return config_hash
+
+    from sglang.srt.layers.quantization.unquant import (
+        aiter_unquantized_moe_preshuffle_enabled,
+    )
+
+    # AUTO can choose either layout. Per-layer CK eligibility is determined by
+    # the model, but this packing switch can differ between the two processes.
+    layout = (
+        "aiter_16x16" if aiter_unquantized_moe_preshuffle_enabled() else "row_major"
+    )
+    return hashlib.sha256(f"{config_hash}:{layout}".encode()).hexdigest()
 
 
 def check_hip_vmm_support(transport: str, quant_method: str) -> None:

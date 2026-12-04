@@ -34,7 +34,6 @@ from .protocol import (
     get_quant_method_name,
     get_socket_path,
     handshake_with_daemon,
-    hash_quant_config,
     recv_msg,
     send_msg,
 )
@@ -45,6 +44,7 @@ from .transport import (
     check_hip_vmm_support,
     check_served_transport,
     get_client_transport_backend,
+    weight_cache_quant_hash,
 )
 
 logger = logging.getLogger(__name__)
@@ -341,7 +341,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
     @staticmethod
-    def _set_module_tensor(model, name, tensor, is_param=True):
+    def _set_module_tensor(model, name, tensor, is_param=True, *, aiter_shuffled=False):
         """Replace or register a parameter/buffer in the model by its full dotted name.
 
         This is necessary because setting param.data on a meta-device tensor
@@ -363,6 +363,8 @@ class WeightCacheModelLoader(BaseModelLoader):
             # be treated as read-only, and SGLang is inference-only, so autograd
             # must never write into it.
             new_param = nn.Parameter(tensor, requires_grad=False)
+            if aiter_shuffled:
+                new_param.is_shuffled = True
             setattr(obj, leaf_name, new_param)
         else:
             # register_buffer raises KeyError if the name already exists as a
@@ -450,7 +452,13 @@ class WeightCacheModelLoader(BaseModelLoader):
                     continue
 
             # Replace or register the tensor in the model
-            self._set_module_tensor(model, name, imported_tensor, is_param=is_param)
+            self._set_module_tensor(
+                model,
+                name,
+                imported_tensor,
+                is_param=is_param,
+                aiter_shuffled=entry.get("aiter_shuffled") is True,
+            )
             imported_refs.append(imported_tensor)
             imported_count += 1
 
@@ -620,7 +628,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 moe_a2a_backend=get_exec().moe.moe_a2a_backend,
                 moe_runner_backend=get_exec().moe.moe_runner_backend,
                 quant_method=quant_method,
-                quant_config_hash=hash_quant_config(quant_config),
+                quant_config_hash=weight_cache_quant_hash(quant_method, quant_config),
                 dtype=str(model_config.dtype),
                 revision=model_config.revision or "",
                 **compute_env_stamp(),

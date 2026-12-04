@@ -45,6 +45,7 @@ from sglang.srt.weight_cache.protocol import (
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     TorchIpcTransportBackend,
+    weight_cache_quant_hash,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -261,6 +262,52 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(response["config"], self.daemon.config.to_dict())
         self.assertEqual(response["entries"], {})
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
+
+    def test_rocm_bf16_moe_mismatch_precedes_weight_transfer(self):
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.platforms import current_platform
+
+        def config_for(runner, use_aiter, deterministic=False):
+            with mock.patch.multiple(
+                unquant,
+                _use_aiter=use_aiter,
+                _skip_aiter_unquant=deterministic,
+                get_moe_runner_backend=mock.Mock(return_value=runner),
+            ):
+                return _make_cache_config(
+                    dtype="torch.bfloat16",
+                    moe_runner_backend=runner.value,
+                    quant_config_hash=weight_cache_quant_hash("", None),
+                )
+
+        with mock.patch.object(current_platform, "is_rocm", return_value=True):
+            aiter_auto = config_for(MoeRunnerBackend.AUTO, True)
+            triton_auto = config_for(MoeRunnerBackend.AUTO, False)
+            self.assertEqual(
+                triton_auto, config_for(MoeRunnerBackend.AUTO, True, deterministic=True)
+            )
+            for daemon_config, engine_config in (
+                (aiter_auto, triton_auto),
+                (
+                    config_for(MoeRunnerBackend.AITER, True),
+                    config_for(MoeRunnerBackend.TRITON, True),
+                ),
+            ):
+                with self.subTest(runner=daemon_config.moe_runner_backend):
+                    self.daemon.config = daemon_config
+                    response = self._exchange(
+                        {
+                            "type": "fetch_state",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "config": engine_config.to_dict(),
+                        }
+                    )
+                    self.assertNotEqual(
+                        daemon_config.quant_config_hash, engine_config.quant_config_hash
+                    )
+                    self.assertEqual(response["status"], "mismatch")
+            self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
 
     def test_loader_fetches_from_the_daemon(self):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat

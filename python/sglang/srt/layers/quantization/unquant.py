@@ -90,6 +90,13 @@ _is_gfx115 = _is_hip and is_gfx115_supported()
 _skip_aiter_unquant = False
 
 
+def aiter_unquantized_moe_preshuffle_enabled() -> bool:
+    if not _use_aiter or _skip_aiter_unquant:
+        return False
+    runner_backend = get_moe_runner_backend()
+    return runner_backend.is_auto() or runner_backend.is_aiter()
+
+
 def _gfx1250_try_gfx95() -> bool:
     if os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1" or not _is_hip:
         return False
@@ -1437,17 +1444,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        _should_use_aiter_moe = (
-            _use_aiter
-            and not _skip_aiter_unquant
-            and (
-                get_moe_runner_backend().is_auto()
-                or get_moe_runner_backend().is_aiter()
-            )
+        if (
+            aiter_unquantized_moe_preshuffle_enabled()
             and self._aiter_ck_moe_supported(layer)
             and not layer._skip_aiter_moe_shuffle
-        )
-        if _should_use_aiter_moe:
+        ):
             copy_or_rebind_param(
                 layer, "w13_weight", shuffle_weight(layer.w13_weight.data, (16, 16))
             )
