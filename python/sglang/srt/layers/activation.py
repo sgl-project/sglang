@@ -24,6 +24,7 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -124,12 +125,7 @@ if _use_aiter:
 
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators import activation as npu_activation_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_activation_ops = None
+    npu_activation_ops = optional_npu_ops("activation")
 
 if is_mlu():
     import torch_mlu_ops
@@ -233,15 +229,19 @@ class SituAndMul(BaseFusedOp):
 
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
-    def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        try:
-            from sgl_kernel_npu.operators.activation import situ_and_mul
-        except ModuleNotFoundError as exc:
-            if exc.name != "sgl_kernel_npu":
-                raise
-            return self.forward_native(x)
+    @property
+    def forward_npu(self):
+        # BaseFusedOp resolves this on first NPU use and caches the callable.
+        # Replace the property too, so subsequent instances bind it directly.
+        op = optional_npu_ops("activation", "situ_and_mul")
+        if op is None:
+            SituAndMul.forward_npu = SituAndMul._forward_npu_native
+            return self._forward_npu_native
+        SituAndMul.forward_npu = staticmethod(op)
+        return op
 
-        return situ_and_mul(x)
+    def _forward_npu_native(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_native(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward_native(x)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
@@ -152,6 +153,20 @@ def softmax_sample(
     return softmax_jit.softmax_sample(logits, temperatures, top_ks=top_ks, out=out)
 
 
+def _torch_row_argmax(logits: torch.Tensor) -> torch.Tensor:
+    import torch
+
+    return torch.argmax(logits, dim=-1)
+
+
+def _npu_row_argmax(logits: torch.Tensor) -> torch.Tensor:
+    # This operator group is imported for metadata even on non-NPU hosts.
+    global _npu_row_argmax
+    op = optional_npu_ops("sample", "row_argmax")
+    _npu_row_argmax = _torch_row_argmax if op is None else op
+    return _npu_row_argmax(logits)
+
+
 def argmax(logits: torch.Tensor) -> torch.Tensor:
     """Row-wise int64 argmax of ``[rows, vocab]``; a value tie takes the lowest index.
 
@@ -171,15 +186,7 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
             )
             and logits.shape[1] >= 4096
         ):
-            try:
-                from sgl_kernel_npu.operators.sample import row_argmax
-            except ModuleNotFoundError as exc:
-                if exc.name != "sgl_kernel_npu":
-                    raise
-                row_argmax = None
-
-            if row_argmax is not None:
-                return row_argmax(logits)
+            return _npu_row_argmax(logits)
         return torch.argmax(logits, dim=-1)
 
     from sglang.kernels.ops.sampling import argmax_jit

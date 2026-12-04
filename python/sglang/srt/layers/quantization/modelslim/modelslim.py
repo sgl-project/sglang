@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, Uni
 
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     _NPULinearMethodBase,
 )
@@ -41,12 +42,7 @@ from sglang.srt.utils import apply_module_patch
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    try:
-        from sgl_kernel_npu.operators import norm as npu_norm_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_norm_ops = None
+    npu_norm_ops = required_npu_ops("norm", feature="ModelSlim RMSNorm")
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -84,18 +80,10 @@ def npu_wrapper_rmsnorm_forward(func):
         if not x.is_contiguous():
             x = x.contiguous()
         if residual is not None:
-            try:
-                from sgl_kernel_npu.operators.norm import add_rmsnorm_bias
-            except ModuleNotFoundError as exc:
-                if exc.name != "sgl_kernel_npu":
-                    raise
-                raise RuntimeError(
-                    "ModelSlim RMSNorm with residual requires sgl_kernel_npu on Ascend"
-                ) from None
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
 
-            out, residual_out = add_rmsnorm_bias(
+            out, residual_out = _add_rmsnorm_bias(
                 x,
                 residual,
                 self.weight.data,
@@ -104,13 +92,20 @@ def npu_wrapper_rmsnorm_forward(func):
             )
             return out.to(x.dtype), residual_out
 
-        if npu_norm_ops is None:
-            raise RuntimeError("ModelSlim RMSNorm requires sgl_kernel_npu on Ascend")
         out = npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
         out = out + self.bias
         return out.to(x.dtype)
 
     return _rmsnorm_forward_oot
+
+
+def _add_rmsnorm_bias(*args):
+    # This symbol was only required once the residual path was exercised.
+    global _add_rmsnorm_bias
+    _add_rmsnorm_bias = required_npu_ops(
+        "norm", "add_rmsnorm_bias", feature="ModelSlim RMSNorm with residual"
+    )
+    return _add_rmsnorm_bias(*args)
 
 
 _rmsnorm_bias_patched = False
