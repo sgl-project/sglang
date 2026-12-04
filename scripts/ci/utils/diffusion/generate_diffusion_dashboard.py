@@ -302,6 +302,7 @@ def generate_dashboard(
         for run in history
         if run.get("methodology") == current.get("methodology")
         and run.get("warmup_requests") == current.get("warmup_requests")
+        and run.get("benchmark_ref") == current.get("benchmark_ref")
     ]
     lines: list[str] = []
     lines.append("# SGLang-Diffusion Nightly Performance Dashboard\n")
@@ -322,7 +323,7 @@ def generate_dashboard(
     if excluded_runs:
         lines.append(
             f"*Excluded {excluded_runs} historical run(s) from baselines and trends "
-            "because their measurement methodology or warmup count differs. "
+            "because their benchmark ref, measurement methodology or warmup count differs. "
             "Missing metadata is not treated as matching explicit metadata.*\n"
         )
 

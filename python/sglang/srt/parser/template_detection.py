@@ -486,6 +486,14 @@ def _is_step3p5(ctx):
     )
 
 
+def _is_step5(ctx):
+    return (
+        _is_step3p5(ctx)
+        and ctx.has_text("preserve_thinking")
+        and ctx.has_pattern(r"\{%-?\s*generation\s*-?%\}")
+    )
+
+
 def _is_step3(ctx):
     return ctx.has_text("<steptml:invoke") or (
         ctx.has_text("<｜tool_calls_begin｜>") and ctx.has_text("<｜tool_sep｜>")
@@ -561,6 +569,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
     DetectionRule(name="minimax", value="minimax", predicate=_is_minimax),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
@@ -608,6 +617,7 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="minicpm5", value="minicpm5", predicate=_is_minicpm5),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
@@ -862,6 +872,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
     if "KimiK3" in arch or model_type == "kimi_k3":
         reasoning_parser, tool_call_parser = "kimi_k3", "kimi_k3"
+    elif "Ernie5_5" in arch or model_type == "ernie5_5_moe":
+        reasoning_parser, tool_call_parser = "ernie55", "ernie55"
     elif arch == "IQuestQ1ForCausalLM":
         reasoning_parser, tool_call_parser = "iquest_q1", "iquest_q1"
     elif arch in (
@@ -900,12 +912,12 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
 
 def _architecture_parser_defaults(server_args) -> Dict[str, str]:
-    """Parser defaults implied by an architecture when the caller omitted them."""
+    """Parser settings implied by an architecture for omitted or auto fields."""
     cfg = resolving_view(server_args)
     missing = tuple(
         attr
         for attr in ("reasoning_parser", "tool_call_parser")
-        if getattr(cfg, attr) is None
+        if getattr(cfg, attr) in (None, "auto")
     )
     if not missing:
         return {}
@@ -916,10 +928,14 @@ def _architecture_parser_defaults(server_args) -> Dict[str, str]:
     config = model_config.hf_config
     architectures = getattr(config, "architectures", None) or []
     arch = architectures[0] if architectures else ""
-    if arch != "MuseSparkForConditionalGeneration":
+    if arch == "MuseSparkForConditionalGeneration":
+        parser, unresolved = "muse", None
+    elif arch in ("GigaChat4ForCausalLM", "GigaChat4ForCausalLMNextN"):
+        parser, unresolved = "gigachat4", "auto"
+    else:
         return {}
 
-    defaults = {attr: "muse" for attr in missing}
+    defaults = {attr: parser for attr in missing if getattr(cfg, attr) == unresolved}
     for attr, value in defaults.items():
         logger.info(
             "Defaulting --%s to '%s' for model architecture '%s'",

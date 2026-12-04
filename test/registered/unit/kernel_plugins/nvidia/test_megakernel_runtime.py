@@ -304,6 +304,7 @@ class _DFlashWorker:
 
     block_size = 8
     _selector_sampling_enabled = True
+    corrector = None
 
     def __getattr__(self, name):
         return f"target worker's {name}"
@@ -379,6 +380,34 @@ class TestDFlashBinding(CustomTestCase):
         ):
             self.assertIsNone(self._bind(names, _selector_sampling_enabled=False))
 
+    def test_a_corrector_draft_binds_only_a_runtime_that_serves_one(self):
+        """The runtime's own round proposes without the corrector, so a runtime
+        that does not name the guard runs stock for such a draft."""
+        names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
+        with self.assertLogs(kimi_k31_dflash_binding.logger, "WARNING") as logs:
+            self.assertIsNone(self._bind(names, corrector=object()))
+        self.assertIn("corrector is True, expected False", "".join(logs.output))
+        serves = type(
+            "Runtime",
+            (FakeDFlashRuntime,),
+            {
+                "guards": {**FakeDFlashRuntime.guards, "corrector": True},
+                "bindings": frozenset({"corrector", "corrector_context"}),
+            },
+        )
+        self.assertIsNone(self._bind(names, runtime=serves))
+        corrector = kimi_k31_dflash_binding.TransformerCorrector(
+            4,
+            {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},
+            1e-5,
+        )
+        runtime = self._bind(
+            names, runtime=serves, corrector=corrector, corrector_context=None
+        )
+        self.assertIsInstance(runtime, serves)
+        self.assertIs(runtime.binding.pull("corrector"), corrector)
+        self.assertIsNone(runtime.binding.pull("corrector_context"))
+
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
 
@@ -404,3 +433,30 @@ class TestDFlashBinding(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "guard values differ"),
         ):
             kimi_k31_dflash_binding.bind_dflash_runtime(_DFlashWorker(), Lm())
+
+    def test_every_binding_names_a_member_the_worker_defines(self):
+        """A runtime pulls each name from the worker without its target-worker
+        fallback, so a member the worker lost would fail only at a GPU startup."""
+        import ast
+
+        from sglang.srt.speculative import dflash_worker_v2
+
+        tree = ast.parse(Path(dflash_worker_v2.__file__).read_text())
+        (worker,) = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "DFlashWorkerV2"
+        ]
+        # what __init__ and the rest assign on the instance; the class has the others
+        assigned = {
+            node.attr
+            for node in ast.walk(worker)
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+        }
+        missing = {
+            name: member.attr
+            for name, member in kimi_k31_dflash_binding.BINDINGS.items()
+            if member.attr not in assigned
+            and not hasattr(dflash_worker_v2.DFlashWorkerV2, member.attr)
+        }
+        self.assertEqual(missing, {})
