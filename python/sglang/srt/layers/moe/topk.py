@@ -60,7 +60,9 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     RoutingMethodType,
+    current_shared_experts,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
 )
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -68,10 +70,8 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_lora,
-    get_model,
     get_parallel,
     get_server_args,
 )
@@ -749,12 +749,10 @@ class TopK(BaseFusedOp):
             assert num_expert_group is not None and topk_group is not None
 
         self.layer_id = layer_id
-        self.is_draft = (
-            get_flags().moe.in_speculative_scope if is_draft is None else is_draft
-        )
+        self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
 
-        shared_experts = get_model().shared_experts
+        shared_experts = current_shared_experts()
         self.enable_waterfill = shared_experts.use_waterfill
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots
@@ -1566,6 +1564,16 @@ def grouped_topk_xpu(
     )
 
 
+def _add_correction_bias(
+    scores: torch.Tensor, correction_bias: torch.Tensor
+) -> torch.Tensor:
+    """Add a shared [E] or per-token [T, E] bias to routing scores."""
+    bias = (
+        correction_bias.unsqueeze(0) if correction_bias.ndim == 1 else correction_bias
+    )
+    return scores + bias
+
+
 @_compile_unless_batch_invariant(
     dynamic=True, backend=get_compiler_backend(), disable=_is_npu
 )
@@ -1589,12 +1597,9 @@ def biased_topk_impl(
     elif scoring_func == "sqrtsoftplus":
         scores = torch.nn.functional.softplus(gating_output).sqrt()
 
-    num_token = scores.shape[0]
     num_experts = scores.shape[1]
 
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.view(
-        -1, num_experts
-    )
+    scores_for_choice = _add_correction_bias(scores, correction_bias)
     _, topk_ids = torch.topk(
         scores_for_choice,
         k=topk,
@@ -1787,9 +1792,7 @@ def biased_grouped_topk_impl(
     scores = gating_output.sigmoid()
     num_token = scores.shape[0]
     num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.view(
-        -1, num_experts
-    )
+    scores_for_choice = _add_correction_bias(scores, correction_bias)
     group_scores = (
         scores_for_choice.view(num_token, num_expert_group, -1)
         .topk(2, dim=-1)[0]
