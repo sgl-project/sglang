@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
@@ -25,6 +26,7 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 def _handle_pd_request(mode, req):
     scheduler = Scheduler.__new__(Scheduler)
+    scheduler.live_rids = LiveRids()
     scheduler.enable_session_radix_cache = False
     scheduler.model_config = SimpleNamespace(
         hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=120
@@ -121,6 +123,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         for name in ("sampling_mask", "dllm"):
             with self.subTest(rejection=name):
                 scheduler = Scheduler.__new__(Scheduler)
+                scheduler.live_rids = LiveRids()
                 scheduler.enable_session_radix_cache = False
                 scheduler.model_config = SimpleNamespace(
                     hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128

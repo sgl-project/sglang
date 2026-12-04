@@ -195,6 +195,57 @@ class TestDetokenizeState(CustomTestCase):
         self.assertEqual(out.http_worker_ipcs, ["worker-b"])
         self.assertEqual(list(detok.detokenize_state_table.get("r").decode_ids), [6, 7])
 
+    def test_release_for_old_incarnation_leaves_reused_rid_intact(self):
+        detok = _detokenizer()
+        sent = {}
+        header = _header([6], ipc="worker-b")
+        first = _output(sent, [("r", [7], header, False)])
+        first.detokenize_ids = ["new"]
+        detok.handle_batch_token_id_out(first)
+
+        detok.handle_detokenize_release_req(
+            DetokenizeReleaseReq(rid="r", detokenize_id="old")
+        )
+        final = _output(sent, [("r", [8], None, True)], ipc="worker-b")
+        final.detokenize_ids = ["new"]
+        out = detok.handle_batch_token_id_out(final)
+
+        self.assertEqual(out.output_strs, ["8."])
+        self.assertEqual(out.http_worker_ipcs, ["worker-b"])
+        self.assertIsNone(detok.detokenize_state_table.get(("r", "new")))
+
+    def test_concurrent_same_rid_with_distinct_detokenize_ids_stay_isolated(self):
+        """Two ranks holding the same rid (e.g. explicit routed_dp_rank pins)
+        never merge state or cross-route rows when detokenize_ids differ."""
+        detok = _detokenizer()
+        sent_a, sent_b = {}, {}
+
+        a1 = _output(sent_a, [("r", [3], _header([1], ipc="worker-a"), False)])
+        a1.detokenize_ids = ["id-a"]
+        b1 = _output(sent_b, [("r", [4], _header([2], ipc="worker-b"), False)])
+        b1.detokenize_ids = ["id-b"]
+        a2 = _output(sent_a, [("r", [5], None, False)])
+        a2.detokenize_ids = ["id-a"]
+        b2 = _output(sent_b, [("r", [6], None, True)], ipc="worker-b")
+        b2.detokenize_ids = ["id-b"]
+        a3 = _output(sent_a, [("r", [7], None, True)], ipc="worker-a")
+        a3.detokenize_ids = ["id-a"]
+
+        delivered = _deliver(detok, [a1, b1, a2, b2, a3])
+
+        self.assertEqual(
+            delivered,
+            [
+                ("worker-a", "r", "3.", False),
+                ("worker-b", "r", "4.", False),
+                ("worker-a", "r", "5.", False),
+                ("worker-b", "r", "6.", True),
+                ("worker-a", "r", "7.", True),
+            ],
+        )
+        self.assertIsNone(detok.detokenize_state_table.get(("r", "id-a")))
+        self.assertIsNone(detok.detokenize_state_table.get(("r", "id-b")))
+
     def test_a_row_without_state_drops_only_its_text(self):
         """A row still in flight when its request was released (overlap scheduling)
         loses only its own text."""
