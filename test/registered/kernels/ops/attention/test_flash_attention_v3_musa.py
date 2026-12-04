@@ -8,7 +8,7 @@ from sglang.kernels.ops.attention.flash_attention_v3 import (
 )
 from sglang.test.ci.ci_register import register_musa_ci
 
-register_musa_ci(est_time=1, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_musa_ci(est_time=1, suite="nightly-test-1-gpu-musa", nightly=True)
 
 
 def _varlen_sdpa_reference(
