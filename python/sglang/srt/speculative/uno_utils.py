@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from flashinfer import top_k as _flashinfer_top_k
 
+from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
 )
@@ -15,8 +15,42 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.speculative.spec_utils import fast_sample
+from sglang.srt.utils import is_cpu, is_flashinfer_available, is_npu, is_xpu
 
 _SPARSE_TOP_K_LIMIT = 128
+_is_cpu = is_cpu()
+_is_npu = is_npu()
+_is_xpu = is_xpu()
+
+if is_flashinfer_available():
+    _flashinfer_top_k = LazyImport("flashinfer", "top_k")
+else:
+    _flashinfer_top_k = None
+
+
+def _resolve_flashinfer_top_k():
+    """Return the callable FlashInfer top_k op, or None if unavailable."""
+    global _flashinfer_top_k
+    fn = _flashinfer_top_k
+    if fn is None:
+        return None
+    if isinstance(fn, LazyImport):
+        try:
+            return fn._load()
+        except (ImportError, AttributeError):
+            _flashinfer_top_k = None
+            return None
+    return fn
+
+
+def has_flashinfer_top_k() -> bool:
+    """Whether FlashInfer's top_k primitive is available in this runtime."""
+    return _resolve_flashinfer_top_k() is not None
+
+
+def is_16byte_row_aligned(logits: torch.Tensor) -> bool:
+    """FlashInfer top_k reads contiguous rows in 16-byte vectorized chunks."""
+    return (logits.shape[-1] * logits.element_size()) % 16 == 0
 
 
 def _normalize_sparse_topk_probs(
@@ -39,7 +73,7 @@ def _normalize_sparse_topk_probs(
     return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=_is_cpu or _is_npu or _is_xpu)
 def _sparse_rejection_from_support(
     candidates: torch.Tensor,
     target_ids: torch.Tensor,
@@ -138,16 +172,32 @@ def _build_sparse_target_support_tensors(
     batch_size: int,
     forward_width: int,
     max_top_k: int,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build compact support using the fastest available top-k primitive."""
     # Runs outside torch.compile: Dynamo cannot trace FlashInfer's stream-keyed
     # scratch-buffer lookup, which calls torch._C._cuda_getCurrentRawStream since 0.7.4.
-    topk_logits, topk_ids = _flashinfer_top_k(
-        next_token_logits.contiguous(),
-        max_top_k,
-        sorted=True,
-        deterministic=False,
+    flashinfer_top_k = (
+        _resolve_flashinfer_top_k()
+        if next_token_logits.is_cuda
+        and is_16byte_row_aligned(next_token_logits)
+        and next_token_logits.shape[-1] >= max_top_k
+        else None
     )
+    if flashinfer_top_k is not None:
+        topk_logits, topk_ids = flashinfer_top_k(
+            next_token_logits.contiguous(),
+            max_top_k,
+            sorted=True,
+            deterministic=deterministic,
+        )
+    else:
+        topk_logits, topk_ids = torch.topk(
+            next_token_logits,
+            max_top_k,
+            dim=-1,
+            sorted=True,
+        )
     return _sparse_target_support_from_topk(
         topk_logits=topk_logits,
         topk_ids=topk_ids,
@@ -161,7 +211,7 @@ def _build_sparse_target_support_tensors(
     )
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=_is_cpu or _is_npu or _is_xpu)
 def _sparse_target_support_from_topk(
     *,
     topk_logits: torch.Tensor,

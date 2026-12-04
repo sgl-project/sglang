@@ -32,7 +32,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
@@ -66,7 +66,6 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
-_COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
 
 LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
@@ -665,19 +664,43 @@ def _verify_uses_greedy(
 def _can_use_sparse_uno_tree_target_sampling(
     max_top_k: Optional[int],
     sampling_info: SamplingBatchInfo,
+    next_token_logits: Optional[torch.Tensor] = None,
 ) -> bool:
-    if max_top_k is None:
+    if max_top_k is None or not _is_cuda:
         return False
 
-    from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
-
-    return bool(
-        _is_cuda
-        and max_top_k <= _SPARSE_TOP_K_LIMIT
-        and not sampling_info.facts.seeded
-        and not sampling_info.facts.need_min_p
-        and not get_spec().speculative_use_rejection_sampling
+    from sglang.srt.speculative.uno_utils import (
+        _SPARSE_TOP_K_LIMIT,
+        has_flashinfer_top_k,
+        is_16byte_row_aligned,
     )
+
+    if (
+        max_top_k > _SPARSE_TOP_K_LIMIT
+        or sampling_info.facts.seeded
+        or sampling_info.facts.need_min_p
+    ):
+        return False
+
+    spec = get_spec()
+    if (
+        spec.speculative_use_rejection_sampling
+        or spec.speculative_accept_threshold_single != 1.0
+        or spec.speculative_accept_threshold_acc != 1.0
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return False
+
+    if not has_flashinfer_top_k():
+        return False
+
+    if next_token_logits is not None and (
+        not is_16byte_row_aligned(next_token_logits)
+        or next_token_logits.shape[-1] < max_top_k
+    ):
+        return False
+
+    return True
 
 
 def _apply_joint_top_k_top_p(
@@ -703,11 +726,16 @@ def _apply_joint_top_k_top_p(
     return probs
 
 
-def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
+def compact_verify_max_top_k(batch: Optional[ScheduleBatch]) -> Optional[int]:
     """The support for eagle_sample's compact top-k branch under
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING, or None for the dense branch: every
     request must sample with a finite top-k within the compact limit."""
-    if not _COMPACT_VERIFY_SAMPLING or batch.forward_mode.is_idle():
+    if (
+        not _is_cuda
+        or not envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
+        or batch is None
+        or batch.forward_mode.is_idle()
+    ):
         return None
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
@@ -891,10 +919,6 @@ def _tree_accept(
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
     )
-    sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
-        uno_target_max_top_k,
-        sampling_info,
-    )
     sharded_predict = None
     if vocab_shard is not None:
         temperatures = None
@@ -917,6 +941,15 @@ def _tree_accept(
             # in its original order.
             next_token_logits = logits_output.gather_vocab_shard()
             vocab_shard = None
+    sparse = (
+        not greedy
+        and sharded_predict is None
+        and _can_use_sparse_uno_tree_target_sampling(
+            uno_target_max_top_k,
+            sampling_info,
+            next_token_logits=next_token_logits,
+        )
+    )
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
         verify_input=verify_input,
