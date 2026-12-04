@@ -93,8 +93,6 @@ DEEPSEEK_V4_FLASH_FP8_4P_OTHER_ARGS = [
     "breakable",
     "--cuda-graph-bs-prefill",
     128,
-    512,
-    1024,
     "--reasoning-parser",
     "deepseek-v4",
     "--speculative-algorithm",
