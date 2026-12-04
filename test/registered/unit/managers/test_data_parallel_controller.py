@@ -42,6 +42,10 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.prefill_session_placement import (
+    PrefillQueueLoad,
+    PrefillSessionPlacement,
+)
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -706,6 +710,195 @@ class TestTotalRequestsScheduler(CustomTestCase):
             2,
             "DPBudget must record the dispatch by incrementing the counter",
         )
+
+
+class TestPrefillSessionTokens(CustomTestCase):
+    def make_controller(self, **options):
+        ctl = _make_controller(2)
+        ctl.load_balance_method = LoadBalanceMethod.PREFILL_SESSION_TOKENS
+        ctl.prefill_sessions = PrefillSessionPlacement(2, **options)
+        ctl.dp_budget.update_budget(
+            [_load(dp_rank=r, timestamp=1, max_total_num_tokens=90) for r in range(2)]
+        )
+        return ctl
+
+    def dispatch(self, ctl, sid, size, output=0, force=None):
+        req = _req(routed_dp_rank=force, input_ids=[0] * size)
+        req.session_id = sid
+        req.sampling_params = SimpleNamespace(max_new_tokens=output)
+        calls = [w.send_pyobj.call_count for w in ctl.workers]
+        ctl.prefill_session_tokens_scheduler(req)
+        targets = [
+            r for r, w in enumerate(ctl.workers) if w.send_pyobj.call_count != calls[r]
+        ]
+        self.assertEqual(len(targets), 1)
+        return targets[0]
+
+    def test_burst_counts_explicit_and_unacknowledged_sends_once(self):
+        ctl = self.make_controller(slots_per_rank=0)
+        ctl.dp_budget = DPBudget(2, track_dispatches=True)
+        queue = ctl.dp_budget.prefill_queue = PrefillQueueLoad(2)
+        ctl.dp_budget.update_budget([_load(dp_rank=r, timestamp=1) for r in range(2)])
+        for _ in range(4):
+            self.dispatch(ctl, None, 10, force=0)
+        self.assertEqual(queue.waiting, [4, 0])
+        ctl.dp_budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=3,
+                    num_waiting_reqs=1,
+                    num_waiting_uncached_tokens=10,
+                    dp_dispatch_ack_seq=1,
+                    dp_dispatch_ack_cum_tokens=10,
+                )
+            ]
+        )
+        self.assertEqual((queue.waiting[0], queue.uncached[0]), (4, 40))
+        ctl.dp_budget.update_budget([_load(dp_rank=0, timestamp=2)])
+        self.assertEqual(queue.waiting[0], 4)
+        ctl.dp_budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=4,
+                    dp_dispatch_ack_seq=4,
+                    dp_dispatch_ack_cum_tokens=40,
+                )
+            ]
+        )
+        self.assertEqual((queue.waiting[0], queue.uncached[0]), (0, 0))
+
+    def test_thresholds_apply_after_cold_slot_selection(self):
+        for ratio, gap, expected in [(3, 4, 0), (2, 4, 1), (2, 6, 0)]:
+            placement = PrefillSessionPlacement(3, skew_ratio=ratio, skew_min_gap=gap)
+            queue = PrefillQueueLoad(3)
+            queue.waiting[:] = [8, 3, 3]
+            for sid in (None, "first"):
+                rank = placement.select(
+                    sid, 10, 0, [0, 1, 2], [0] * 3, [0] * 3, [100] * 3, queue=queue
+                )
+                self.assertEqual(rank, expected)
+            self.assertEqual(placement.sessions["first"].rank, expected)
+            self.assertEqual(placement.retained[expected], 10)
+            self.assertEqual(sum(map(len, placement.occupied)), 1)
+
+    def test_existing_session_spills_only_for_strict_predicted_gain(self):
+        placement = PrefillSessionPlacement(3)
+        queue = PrefillQueueLoad(3)
+
+        def pick(size, forced=None):
+            return placement.select(
+                "key",
+                size,
+                0,
+                [0, 1, 2],
+                [0] * 3,
+                [0] * 3,
+                [1000] * 3,
+                forced_rank=forced,
+                queue=queue,
+            )
+
+        self.assertEqual(pick(100, 0), 0)
+        queue.waiting[:] = [12, 1, 1]
+        queue.uncached[:] = [150, 100, 150]
+        self.assertEqual(pick(100), 0)  # No service rate yet.
+        queue.us_per_token[:] = [1, 1, 1]
+        self.assertEqual(pick(100), 0)  # 150 us home versus 200 us away.
+        queue.uncached[0] = 200
+        self.assertEqual(pick(100), 0)  # Preserve affinity on a tie.
+        queue.uncached[0] += 1
+        self.assertEqual(pick(100), 1)
+        self.assertEqual(placement.retained, [0, 100, 0])
+        self.assertEqual(pick(100, 0), 0)
+
+    def test_zero_median_and_constrained_alternatives(self):
+        queue = PrefillQueueLoad(3)
+        placement = PrefillSessionPlacement(3, slots_per_rank=0)
+
+        def pick(capacity):
+            return placement.select(
+                None, 10, 0, [0, 1, 2], [0, 11, 12], [0] * 3, capacity, queue=queue
+            )
+
+        queue.waiting[:] = [3, 0, 0]
+        self.assertEqual(pick([100] * 3), 0)
+        queue.waiting[0] = 4
+        self.assertEqual(pick([100] * 3), 1)
+        self.assertEqual(pick([100, 15, 16]), 0)
+        for ratio in (float("nan"), float("inf"), 0.5):
+            with self.assertRaises(ValueError):
+                PrefillSessionPlacement(3, skew_ratio=ratio)
+
+    def test_cold_slots_and_follow_up_growth_use_online_information(self):
+        ctl = self.make_controller()
+        self.assertEqual(self.dispatch(ctl, "a", 16, 4), 0)
+        self.assertEqual(self.dispatch(ctl, "b", 16, 4), 1)
+        self.assertEqual(self.dispatch(ctl, "c", 40), 0)
+        self.assertEqual(ctl.prefill_sessions.occupied, [{0, 2}, {0}])
+        ctl.dp_budget.total_tokens[0] = 90
+        self.assertEqual(self.dispatch(ctl, "a", 25, 4), 0)
+        # The new 25-token prompt grew by 9. Charge the new footprint once.
+        self.assertEqual(ctl.prefill_sessions.retained, [40 + 25 + 9 + 4, 20])
+
+    def test_override_rebinds_and_inactive_rank_is_forgotten(self):
+        ctl = self.make_controller()
+        self.assertEqual(self.dispatch(ctl, "a", 20), 0)
+        self.assertEqual(self.dispatch(ctl, "a", 24, force=1), 1)
+        self.assertEqual(self.dispatch(ctl, "a", 25), 1)
+        self.assertEqual(ctl.prefill_sessions.retained[0], 0)
+        ctl.status[1] = False
+        ctl._refresh_active_workers()
+        self.assertEqual(ctl.prefill_sessions.retained, [0, 0])
+        with self.assertRaisesRegex(DPRoutingUnavailable, "not active"):
+            self.dispatch(ctl, "a", 26, force=1)
+        self.assertEqual(self.dispatch(ctl, "a", 26), 0)
+
+    def test_draining_rank_is_excluded_from_session_placement(self):
+        ctl = self.make_controller()
+        self.assertEqual(self.dispatch(ctl, "a", 20, force=1), 1)
+        ctl._draining_slots = {1}
+        self.assertEqual(self.dispatch(ctl, "a", 21), 0)
+
+    def test_lru_and_expiry_release_charges_and_slots(self):
+        ctl = self.make_controller(max_sessions=2, idle_seconds=30)
+        with patch(
+            "sglang.srt.managers.prefill_session_placement.time.monotonic",
+            return_value=1,
+        ):
+            for sid in ("a", "b", "c"):
+                self.dispatch(ctl, sid, 20)
+        self.assertEqual(list(ctl.prefill_sessions.sessions), ["b", "c"])
+        self.assertEqual(sum(ctl.prefill_sessions.retained), 40)
+        with patch(
+            "sglang.srt.managers.prefill_session_placement.time.monotonic",
+            return_value=32,
+        ):
+            self.dispatch(ctl, "d", 15)
+        self.assertEqual(sum(ctl.prefill_sessions.retained), 15)
+        self.assertEqual(sum(map(len, ctl.prefill_sessions.occupied)), 1)
+
+    def test_capacity_fallback_and_soft_slots(self):
+        ctl = self.make_controller(slots_per_rank=1)
+        ctl.dp_budget.capacity = [30, 100]
+        self.assertEqual(self.dispatch(ctl, "long", 31), 1)
+        self.assertEqual(self.dispatch(ctl, "longer", 42), 1)
+        self.assertIsNone(ctl.prefill_sessions.sessions["longer"].slot)
+        ctl.dp_budget.capacity = [0, 100]
+        ctl.dp_budget.total_tokens = [100, 0]
+        self.assertEqual(self.dispatch(ctl, None, 8), 1)
+        self.assertEqual(len(ctl.prefill_sessions.sessions), 2)
+
+    def test_embedding_rows_without_session_and_no_active_workers(self):
+        ctl = self.make_controller(slots_per_rank=0)
+        ctl._active_workers = [1]
+        ctl.prefill_session_tokens_scheduler(_req(input_embeds=[[0.0] * 4] * 3))
+        self.assertEqual(ctl.dp_budget.total_tokens, [0, 3])
+        self.assertFalse(ctl.prefill_sessions.sessions)
+        ctl._active_workers = []
+        with self.assertRaisesRegex(RuntimeError, "No active DP"):
+            self.dispatch(ctl, "a", 8)
 
 
 class TestUpdateActiveRanks(CustomTestCase):

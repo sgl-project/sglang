@@ -900,6 +900,10 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
+    # Advisory size classes for cold placement with prefill_session_tokens.
+    SGLANG_PREFILL_SESSION_SLOTS_PER_RANK = EnvInt(3)
+    SGLANG_PREFILL_DP_SKEW_RATIO = EnvFloat(3.0)
+    SGLANG_PREFILL_DP_SKEW_MIN_GAP = EnvInt(4)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
