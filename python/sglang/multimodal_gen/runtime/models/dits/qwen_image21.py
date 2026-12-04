@@ -285,6 +285,7 @@ def apply_modulation(x, norm, scale):
         )
     return norm(x) * (1 + scale)
 
+
 class QwenImage21ZeroCenterRMSNorm(nn.Module):
     def __init__(self, dim, eps):
         super().__init__()
