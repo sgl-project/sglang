@@ -153,7 +153,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-ratio",
-    1.5,
+    1.2,
     "--hicache-write-policy",
     "write_through",
     "--hicache-mem-layout",
@@ -264,7 +264,7 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_GPQA(TestNpuAccuracyMultiNodePdSepTestCa
                 "master_metrics_port": 9003,
                 "metadata_server": "P2PHANDSHAKE",
                 "protocol": "ascend",
-                "global_segment_size": "16gb",
+                "global_segment_size": "2gb",
                 "local_hostname": resolve_local_ip(),
                 "extra_backend_tag": "GLM-NEXT-L3",
             }
