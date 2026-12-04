@@ -2391,18 +2391,6 @@ class LowRatioCompressAscendBackendMixin:
             n = min(n, query_tokens)
         positions, out_loc = positions[:n], out_loc[:n]
         bs = int(forward_batch.batch_size)
-        if (
-            is_a3_verify
-            and getattr(forward_batch, "ragged_verify_layout", None) is None
-        ):
-            # A3 verification uses fixed-width blocks. Keep ghost request rows
-            # out of both compressed pools without a device-side indptr search.
-            width = int(forward_batch.spec_info.draft_token_num)
-            rows = torch.arange(n, device=device)
-            req = rows // width
-            safe_req = req.clamp(max=bs - 1)
-            valid = (req < bs) & (rows % width < fm.seqused[safe_req])
-            out_loc = torch.where(valid, out_loc, torch.zeros_like(out_loc))
         keep, pos_values, slot_values = self._dsv41_ratio_row_values(
             positions, out_loc, ratio, int(self.page_size)
         )
