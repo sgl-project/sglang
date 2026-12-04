@@ -1,5 +1,10 @@
+import contextlib
 import inspect
 import logging
+import math
+import os
+import tempfile
+import threading
 from typing import Optional, Tuple
 
 import torch
@@ -242,6 +247,135 @@ if is_flashinfer_available():
 # are rejected. Either mnnvl or trtllm can be requested explicitly on
 # single-node systems, and mnnvl additionally on Blackwell multi-node.
 
+# Inclusive per-rank input payload limit (MiB) for Blackwell MNNVL 2-shot
+# all-reduce workspaces, keyed by (compute_capability_int, world_size, nnodes).
+# On 4xB300 (SM103 TP4), MNNVL 2-shot beats NCCL Ring LL across both decode
+# and 16k prefill (84 MiB covers 16,640 tokens at hidden_dim=2560 bf16 with
+# ~488 MiB per-rank symmetric workspace).
+_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
+    (100, 4, 1): 84,
+    (100, 8, 1): 128,
+    (100, 8, 2): 128,
+    (103, 4, 1): 84,
+    (103, 8, 1): 128,
+    (103, 8, 2): 128,
+    (103, 16, 4): 8,
+}
+
+# FlashInfer MNNVL oneshot heuristic threshold (bytes) from
+# flashinfer.comm.allreduce.MNNVL_ONE_SHOT_THRESHOLD (1 MiB).
+_MNNVL_ONE_SHOT_THRESHOLD_BYTES = 1 * 1024 * 1024
+_MNNVL_NUM_LAMPORT_BUFFERS = 3
+
+# Linux AF_UNIX sun_path is capped at 107 NUL-terminated bytes. FlashInfer's
+# fd_exchange creates `<tempdir>/cuda_fd_bcast_<pid>_<rank>_XXXXXXXX/fd.sock`.
+_AF_UNIX_SAFE_PATH_LIMIT = 100
+_TEMPDIR_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _short_af_unix_tempdir(world_size: int):
+    """Temporarily point tempfile.tempdir to /tmp when TMPDIR is too deep for AF_UNIX.
+
+    FlashInfer SymmDeviceMemory workspace creation exchanges CUDA memory file
+    descriptors over local AF_UNIX sockets in ``tempfile.TemporaryDirectory()``.
+    When ``TMPDIR`` is a long directory path (> ~60 chars), ``socket.bind()``
+    fails with ``AF_UNIX path too long`` and permanently disables allreduce
+    fusion.
+    """
+    with _TEMPDIR_LOCK:
+        saved_tempdir = tempfile.tempdir
+        try:
+            current_tempdir = tempfile.gettempdir()
+            probe_path = os.path.join(
+                current_tempdir,
+                f"cuda_fd_bcast_{os.getpid()}_{world_size}_00000000",
+                "fd.sock",
+            )
+            probe_len = len(probe_path.encode("utf-8"))
+            if probe_len > _AF_UNIX_SAFE_PATH_LIMIT:
+                if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+                    tempfile.tempdir = "/tmp"
+                else:
+                    logger.warning(
+                        "Temporary directory %r yields an AF_UNIX socket path "
+                        "of %d bytes (limit %d) for FlashInfer fd_exchange and "
+                        "/tmp is unavailable or not writable; workspace "
+                        "creation may fail.",
+                        current_tempdir,
+                        probe_len,
+                        _AF_UNIX_SAFE_PATH_LIMIT,
+                    )
+            yield
+        finally:
+            tempfile.tempdir = saved_tempdir
+
+
+def _dtype_itemsize(dtype: Optional[torch.dtype]) -> int:
+    if dtype is None:
+        return torch.bfloat16.itemsize
+    return dtype.itemsize
+
+
+def _normalize_fusion_backend(backend: str, *, is_multi_node: bool = False) -> str:
+    """Resolve ``"auto"`` to a concrete backend before preflight/tempdir gating."""
+    if backend != "auto":
+        return backend
+    try:
+        configured = get_exec().comm.flashinfer_allreduce_fusion_backend
+    except ValueError:
+        configured = None
+    if configured is not None:
+        resolved = resolve_flashinfer_allreduce_fusion_backend()
+        if resolved is not None:
+            return resolved
+    return _resolve_backend("auto", is_multi_node)
+
+
+def resolve_flashinfer_allreduce_max_token_num(
+    base_max_token_num: int,
+    hidden_dim: int,
+    dtype: Optional[torch.dtype],
+    *,
+    backend: Optional[str] = None,
+    world_size: Optional[int] = None,
+    nnodes: Optional[int] = None,
+    prefill_token_budget: Optional[int] = None,
+) -> int:
+    """Resolve workspace max_token_num for pre-initialization.
+
+    For Blackwell MNNVL workspaces, size up to the tuned per-rank byte cap
+    (bounded by ``prefill_token_budget`` when provided) so both decode and
+    prefill batches run through MNNVL 2-shot all-reduce instead of falling back
+    to NCCL above ``FUSE_ALLREDUCE_MAX_BATCH_SIZE``.
+    """
+    if backend is None:
+        resolved_backend = resolve_flashinfer_allreduce_fusion_backend()
+    elif backend == "auto":
+        resolved_backend = _normalize_fusion_backend(
+            backend, is_multi_node=(nnodes is not None and nnodes > 1)
+        )
+    else:
+        resolved_backend = backend
+    if resolved_backend != "mnnvl" or hidden_dim <= 0:
+        return base_max_token_num
+
+    device_sm = get_platform().device_sm
+    if not device_sm:
+        return base_max_token_num
+
+    ws = world_size if world_size is not None else get_parallel().tp_size
+    nodes = nnodes if nnodes is not None else get_parallel().nnodes
+    max_size_mb = _MNNVL_ALLREDUCE_MAX_SIZE_MB.get((int(device_sm), ws, nodes))
+    if max_size_mb is None:
+        return base_max_token_num
+
+    elem_size = _dtype_itemsize(dtype)
+    cap_tokens = int(max_size_mb * (1 << 20)) // (hidden_dim * elem_size)
+    if prefill_token_budget is not None and prefill_token_budget > 0:
+        cap_tokens = min(cap_tokens, prefill_token_budget)
+    return max(base_max_token_num, cap_tokens)
+
 
 def is_flashinfer_allreduce_unavailable() -> bool:
     return _flashinfer_allreduce_unavailable
@@ -266,56 +400,25 @@ def _make_flashinfer_workspace_allocation_prop(cuda_driver):
     return prop
 
 
-def _flashinfer_trtllm_workspace_allocation_sizes(
+def _align_symm_device_alloc_sizes(
     cuda_driver,
     prop,
     world_size: int,
-    max_token_num: int,
-    hidden_dim: int,
-    dtype: torch.dtype,
-    use_symm_device_memory: bool = True,
+    buffer_sizes,
+    signal_pad_size: int = 2048,
 ) -> list[int]:
-    """Mirror FlashInfer TRTLLM workspace local allocation sizes.
-
-    Without SymmDeviceMemory (under Confidential Computing) FlashInfer uses torch
-    symmetric memory, so no VMM or multicast granularity applies and
-    ``cuda_driver`` and ``prop`` are unused.
-    """
-    elem_size = 4 if dtype == torch.float32 else 2
-    buffer_size = world_size * max_token_num * hidden_dim * elem_size
-    flag_size = world_size * 256 * 4
-
-    max_comm_size = 2147483647 & ~((1 << 21) - 1)
-    lamport_comm_size = min(
-        world_size * max_token_num * hidden_dim * elem_size,
-        max_comm_size,
+    err, alloc_granularity = cuda_driver.cuMemGetAllocationGranularity(
+        prop,
+        cuda_driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
     )
-    lamport_buffer_size = lamport_comm_size * 3
+    if err != cuda_driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            "cuMemGetAllocationGranularity failed for FlashInfer "
+            f"workspace preflight: {err}"
+        )
 
-    # trtllm_create_ipc_workspace_for_all_reduce_fusion rounds each logical
-    # buffer to 2 MiB before passing it to SymmDeviceMemory.
-    buffer_sizes = (
-        ceil_align(size, 1 << 21)
-        for size in (buffer_size, flag_size, lamport_buffer_size)
-    )
-    if not use_symm_device_memory:
-        # Symmetric memory adds a signal pad and rounds each buffer up to its
-        # allocation granularity; a 2 MiB margin per buffer covers both.
-        return [size + (1 << 21) for size in buffer_sizes]
-
-    signal_pad_size = 2048
     allocation_sizes = []
     for buffer_size in buffer_sizes:
-        err, alloc_granularity = cuda_driver.cuMemGetAllocationGranularity(
-            prop,
-            cuda_driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-        )
-        if err != cuda_driver.CUresult.CUDA_SUCCESS:
-            raise RuntimeError(
-                "cuMemGetAllocationGranularity failed for FlashInfer "
-                f"workspace preflight: {err}"
-            )
-
         allocation_size = ceil_align(buffer_size + signal_pad_size, alloc_granularity)
 
         mc_prop = cuda_driver.CUmulticastObjectProp()
@@ -338,6 +441,92 @@ def _flashinfer_trtllm_workspace_allocation_sizes(
     return allocation_sizes
 
 
+def _flashinfer_trtllm_workspace_allocation_sizes(
+    cuda_driver,
+    prop,
+    world_size: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    use_symm_device_memory: bool = True,
+) -> list[int]:
+    """Mirror FlashInfer TRTLLM workspace local allocation sizes.
+
+    Without SymmDeviceMemory (under Confidential Computing) FlashInfer uses torch
+    symmetric memory, so no VMM or multicast granularity applies and
+    ``cuda_driver`` and ``prop`` are unused.
+    """
+    elem_size = _dtype_itemsize(dtype)
+    buffer_size = world_size * max_token_num * hidden_dim * elem_size
+    flag_size = world_size * 256 * 4
+
+    max_comm_size = 2147483647 & ~((1 << 21) - 1)
+    lamport_comm_size = min(
+        world_size * max_token_num * hidden_dim * elem_size,
+        max_comm_size,
+    )
+    lamport_buffer_size = lamport_comm_size * 3
+
+    # trtllm_create_ipc_workspace_for_all_reduce_fusion rounds each logical
+    # buffer to 2 MiB before passing it to SymmDeviceMemory.
+    buffer_sizes = [
+        ceil_align(size, 1 << 21)
+        for size in (buffer_size, flag_size, lamport_buffer_size)
+    ]
+    if not use_symm_device_memory:
+        # Symmetric memory adds a signal pad and rounds each buffer up to its
+        # allocation granularity; a 2 MiB margin per buffer covers both.
+        return [size + (1 << 21) for size in buffer_sizes]
+
+    return _align_symm_device_alloc_sizes(
+        cuda_driver, prop, world_size, buffer_sizes, signal_pad_size=2048
+    )
+
+
+def _flashinfer_mnnvl_workspace_allocation_sizes(
+    cuda_driver,
+    prop,
+    world_size: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    use_symm_device_memory: bool = True,
+    use_oneshot: Optional[bool] = None,
+) -> list[int]:
+    """Mirror FlashInfer MNNVL workspace local allocation size.
+
+    MNNVL 2-shot allocates ``NUM_LAMPORT_BUFFERS`` (3) buffers each sized to
+    ``2 * ceil(max_token_num / world_size) * world_size * hidden_dim * elem_size``
+    (or the oneshot buffer size up to the 1 MiB threshold, or full oneshot when
+    ``use_oneshot=True``). Unlike TRTLLM, 2-shot memory does not scale with
+    ``world_size``.
+    """
+    elem_size = _dtype_itemsize(dtype)
+    if use_oneshot:
+        oneshot_bytes = max_token_num * hidden_dim * world_size * elem_size
+        per_lamport_bytes = ceil_align(oneshot_bytes, 32)
+    else:
+        denom = max(world_size * elem_size * hidden_dim, 1)
+        oneshot_tokens = min(_MNNVL_ONE_SHOT_THRESHOLD_BYTES // denom, max_token_num)
+        oneshot_bytes = oneshot_tokens * hidden_dim * world_size * elem_size
+        twoshot_bytes = (
+            2
+            * math.ceil(max_token_num / max(world_size, 1))
+            * world_size
+            * hidden_dim
+            * elem_size
+        )
+        per_lamport_bytes = ceil_align(max(oneshot_bytes, twoshot_bytes), 32)
+    total_bytes = _MNNVL_NUM_LAMPORT_BUFFERS * per_lamport_bytes
+
+    if not use_symm_device_memory:
+        return [total_bytes + (1 << 21)]
+
+    return _align_symm_device_alloc_sizes(
+        cuda_driver, prop, world_size, [total_bytes], signal_pad_size=2048
+    )
+
+
 def _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop) -> bool:
     handles = []
     try:
@@ -352,42 +541,21 @@ def _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop) -> bool:
             cuda_driver.cuMemRelease(handle)
 
 
-def _preflight_check_workspace_memory(
+def _compute_workspace_allocation_sizes(
+    *,
+    cuda_driver,
+    prop,
     world_size: int,
     max_token_num: int,
     hidden_dim: int,
     dtype: torch.dtype,
-    cpu_group: Optional["torch.distributed.ProcessGroup"] = None,
+    backend: str,
     use_symm_device_memory: bool = True,
-) -> bool:
-    """Collectively decide whether to enter FlashInfer workspace creation.
-
-    FlashInfer TRTLLM workspaces allocate several SymmDeviceMemory buffers and
-    then exchange handles across ranks. If one rank fails local cuMemCreate and
-    exits while peers enter handle exchange, peers can hang until the watchdog
-    aborts. Probe the same handle type and allocation sequence first, then vote
-    on a CPU group so all ranks proceed or skip together.
-
-    Under Confidential Computing FlashInfer allocates torch symmetric memory
-    instead and CC blocks the cuMemCreate probe, so the probe checks free device
-    memory; the vote still runs.
-    """
-    import torch.distributed as dist
-
-    group = cpu_group
-    if group is None:
-        tp_group = get_parallel().tp_group
-        if tp_group.world_size <= 1:
-            return True
-        group = tp_group.cpu_group
-
-    allocation_sizes = []
-    try:
-        cuda_driver = prop = None
-        if use_symm_device_memory:
-            cuda_driver = get_cuda_driver_bindings()
-            prop = _make_flashinfer_workspace_allocation_prop(cuda_driver)
-        allocation_sizes = _flashinfer_trtllm_workspace_allocation_sizes(
+    use_oneshot: Optional[bool] = None,
+) -> list[int]:
+    resolved_backend = _normalize_fusion_backend(backend)
+    if resolved_backend == "mnnvl":
+        return _flashinfer_mnnvl_workspace_allocation_sizes(
             cuda_driver,
             prop,
             world_size,
@@ -395,11 +563,111 @@ def _preflight_check_workspace_memory(
             hidden_dim,
             dtype,
             use_symm_device_memory=use_symm_device_memory,
+            use_oneshot=use_oneshot,
         )
-        if use_symm_device_memory:
-            local_ok = _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop)
+    return _flashinfer_trtllm_workspace_allocation_sizes(
+        cuda_driver,
+        prop,
+        world_size,
+        max_token_num,
+        hidden_dim,
+        dtype,
+        use_symm_device_memory=use_symm_device_memory,
+    )
+
+
+def _preflight_check_workspace_memory(
+    world_size: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    cpu_group: Optional["torch.distributed.ProcessGroup"] = None,
+    use_symm_device_memory: bool = True,
+    backend: str = "trtllm",
+    use_oneshot: Optional[bool] = None,
+    extra_specs: Optional[
+        list[tuple[int, int, int, torch.dtype, str, Optional[bool]]]
+    ] = None,
+    extra_cpu_groups: Optional[list[Optional["torch.distributed.ProcessGroup"]]] = None,
+) -> bool:
+    """Collectively decide whether to enter FlashInfer workspace creation.
+
+    FlashInfer workspaces allocate SymmDeviceMemory buffers and then exchange
+    handles across ranks. If one rank fails local cuMemCreate and exits while
+    peers enter handle exchange, peers can hang until the watchdog aborts.
+    Probe the same handle type and allocation sequence first, then vote on a
+    CPU group so all ranks proceed or skip together.
+
+    When ``extra_specs`` is provided (e.g. distinct MoE and attention fusion
+    groups), all workspaces' allocations are probed simultaneously before any
+    workspace is committed, and the vote runs across all participating CPU
+    groups.
+
+    Under Confidential Computing FlashInfer allocates torch symmetric memory
+    instead and CC blocks the cuMemCreate probe, so the probe checks free device
+    memory; the vote still runs.
+    """
+    import torch.distributed as dist
+
+    vote_groups = []
+    if cpu_group is not None:
+        vote_groups.append(cpu_group)
+    if extra_cpu_groups:
+        for extra_group in extra_cpu_groups:
+            if extra_group is not None and all(
+                extra_group is not existing for existing in vote_groups
+            ):
+                vote_groups.append(extra_group)
+    if not vote_groups:
+        tp_group = get_parallel().tp_group
+        if tp_group.world_size <= 1:
+            return True
+        vote_groups.append(tp_group.cpu_group)
+
+    allocation_sizes = []
+    try:
+        specs = [
+            spec
+            for spec in (
+                (world_size, max_token_num, hidden_dim, dtype, backend, use_oneshot),
+                *(extra_specs or ()),
+            )
+            if spec[0] > 0 and spec[1] > 0
+        ]
+        if not specs:
+            local_ok = True
         else:
-            local_ok = torch.cuda.mem_get_info()[0] >= sum(allocation_sizes)
+            cuda_driver = prop = None
+            if use_symm_device_memory:
+                cuda_driver = get_cuda_driver_bindings()
+                prop = _make_flashinfer_workspace_allocation_prop(cuda_driver)
+            for (
+                spec_ws,
+                spec_tokens,
+                spec_hidden,
+                spec_dtype,
+                spec_backend,
+                spec_oneshot,
+            ) in specs:
+                allocation_sizes.extend(
+                    _compute_workspace_allocation_sizes(
+                        cuda_driver=cuda_driver,
+                        prop=prop,
+                        world_size=spec_ws,
+                        max_token_num=spec_tokens,
+                        hidden_dim=spec_hidden,
+                        dtype=spec_dtype,
+                        backend=spec_backend,
+                        use_symm_device_memory=use_symm_device_memory,
+                        use_oneshot=spec_oneshot,
+                    )
+                )
+            if use_symm_device_memory:
+                local_ok = _probe_cumem_create_sequence(
+                    cuda_driver, allocation_sizes, prop
+                )
+            else:
+                local_ok = torch.cuda.mem_get_info()[0] >= sum(allocation_sizes)
     except Exception as e:
         logger.warning(
             "FlashInfer workspace preflight probe failed (%s). "
@@ -409,12 +677,13 @@ def _preflight_check_workspace_memory(
         local_ok = False
 
     flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
-    dist.all_reduce(flag, op=dist.ReduceOp.BAND, group=group)
+    for vote_group in vote_groups:
+        dist.all_reduce(flag, op=dist.ReduceOp.BAND, group=vote_group)
 
     logger.debug(
         "FlashInfer workspace preflight [rank %s]: probe=%.2f GB, "
         "local_probe=%s, vote=%s",
-        dist.get_rank(group=group),
+        dist.get_rank(group=vote_groups[0]),
         sum(allocation_sizes) / 1e9,
         "OK" if local_ok else "FAIL",
         "PROCEED" if flag.item() == 1 else "SKIP",
@@ -482,30 +751,28 @@ class FlashInferWorkspaceManager:
         use_oneshot: Optional[bool] = None,
         device_group: Optional["torch.distributed.ProcessGroup"] = None,
         cpu_group: Optional["torch.distributed.ProcessGroup"] = None,
+        fallback_max_token_num: Optional[int] = None,
     ):
         """Initialize workspace using FlashInfer's unified API."""
         global _flashinfer_allreduce_unavailable
 
-        # Track the high-water mark so allocations only grow
-        self._max_token_num_seen = max(max_token_num, self._max_token_num_seen or 0)
-        self._max_hidden_dim_seen = max(hidden_dim, self._max_hidden_dim_seen or 0)
+        effective_dtype = dtype or torch.bfloat16
+        group_key = (device_group, cpu_group)
 
         # Reuse existing workspace if it already covers this problem size
         if (
             self.initialized
             and self.world_size == world_size
+            and self.rank == rank
+            and self.group == group_key
             and self.is_buffer_size_sufficient(
                 token_num=max_token_num,
                 hidden_dim=hidden_dim,
-                dtype=dtype or torch.bfloat16,
+                dtype=effective_dtype,
                 use_oneshot=use_oneshot,
             )
         ):
             return
-
-        # Same world_size but buffer too small: free old workspace before creating new
-        if self.initialized and self.world_size == world_size:
-            self.cleanup()
 
         if _flashinfer_comm is None or _create_allreduce_fusion_workspace is None:
             logger.warning(
@@ -521,12 +788,14 @@ class FlashInferWorkspaceManager:
         if node_pg is not None:
             gpus_per_node = sum(in_the_same_node_as(node_pg, source_rank=0))
 
+        is_multi_node = gpus_per_node is not None and gpus_per_node < world_size
+        backend = _normalize_fusion_backend(backend, is_multi_node=is_multi_node)
+
         # Fabric handles are only importable within one NVLink clique, and
         # is_mnnvl_fabric_supported() is per-GPU, so gate cross-node groups here.
         if (
             backend == "mnnvl"
-            and gpus_per_node is not None
-            and gpus_per_node < world_size
+            and is_multi_node
             and not is_one_nvlink_clique(
                 group=node_pg,
                 device=torch.device("cuda", torch.cuda.current_device()),
@@ -545,14 +814,52 @@ class FlashInferWorkspaceManager:
             self.initialized = False
             return
 
-        if not _preflight_check_workspace_memory(
+        # Compute high-water dimensions before preflight so the probe checks
+        # the exact allocation size, but commit the high-water marks only after
+        # creation succeeds (so an enlarged OOM fallback stays at the smaller
+        # token cap).
+        alloc_token_num = max(max_token_num, self._max_token_num_seen or 0)
+        alloc_hidden_dim = max(hidden_dim, self._max_hidden_dim_seen or 0)
+        use_symm_device_memory = not is_confidential_compute()
+
+        preflight_ok = _preflight_check_workspace_memory(
             world_size=world_size,
-            max_token_num=max_token_num,
-            hidden_dim=hidden_dim,
-            dtype=dtype,
+            max_token_num=alloc_token_num,
+            hidden_dim=alloc_hidden_dim,
+            dtype=effective_dtype,
             cpu_group=cpu_group,
-            use_symm_device_memory=not is_confidential_compute(),
+            use_symm_device_memory=use_symm_device_memory,
+            backend=backend,
+            use_oneshot=use_oneshot,
+        )
+        if (
+            not preflight_ok
+            and fallback_max_token_num is not None
+            and fallback_max_token_num > 0
         ):
+            fallback_alloc_token_num = max(
+                fallback_max_token_num, self._max_token_num_seen or 0
+            )
+            if fallback_alloc_token_num < alloc_token_num:
+                logger.warning(
+                    "FlashInfer workspace preflight failed for enlarged "
+                    "max_token_num=%d; retrying with fallback_max_token_num=%d "
+                    "so decode allreduce fusion remains available.",
+                    alloc_token_num,
+                    fallback_alloc_token_num,
+                )
+                alloc_token_num = fallback_alloc_token_num
+                preflight_ok = _preflight_check_workspace_memory(
+                    world_size=world_size,
+                    max_token_num=alloc_token_num,
+                    hidden_dim=alloc_hidden_dim,
+                    dtype=effective_dtype,
+                    cpu_group=cpu_group,
+                    use_symm_device_memory=use_symm_device_memory,
+                    backend=backend,
+                    use_oneshot=use_oneshot,
+                )
+        if not preflight_ok:
             _flashinfer_allreduce_unavailable = True
             self.workspace = None
             self.initialized = False
@@ -571,15 +878,13 @@ class FlashInferWorkspaceManager:
             comm_backend = _mnnvl_comm_backend(group)
 
         try:
-            alloc_token_num = max(max_token_num, self._max_token_num_seen or 0)
-            alloc_hidden_dim = max(hidden_dim, self._max_hidden_dim_seen or 0)
             create_kw = dict(
                 backend=backend,
                 world_size=world_size,
                 rank=rank,
                 max_token_num=alloc_token_num,
                 hidden_dim=alloc_hidden_dim,
-                dtype=dtype or torch.bfloat16,
+                dtype=effective_dtype,
                 gpus_per_node=gpus_per_node,
             )
             if (
@@ -597,14 +902,22 @@ class FlashInferWorkspaceManager:
                 create_kw["force_oneshot_support"] = bool(use_oneshot)
             if use_fp32_lamport:
                 create_kw["use_fp32_lamport"] = True
-            self.workspace = _create_allreduce_fusion_workspace(**create_kw)
+            tempdir_ctx = (
+                _short_af_unix_tempdir(world_size)
+                if use_symm_device_memory
+                else contextlib.nullcontext()
+            )
+            with tempdir_ctx:
+                self.workspace = _create_allreduce_fusion_workspace(**create_kw)
             self._configure_workspace_size_check()
+            self._max_token_num_seen = alloc_token_num
+            self._max_hidden_dim_seen = alloc_hidden_dim
             self.world_size = world_size
             self.rank = rank
-            self.group = (device_group, cpu_group)
+            self.group = group_key
             self.max_token_num = alloc_token_num
             self.hidden_dim = alloc_hidden_dim
-            self.dtype = dtype or torch.bfloat16
+            self.dtype = effective_dtype
             self.backend = self.workspace.backend
             self.use_fp32_lamport = (
                 self.workspace.metadata["use_fp32_lamport"]
@@ -703,21 +1016,214 @@ class FlashInferWorkspaceManager:
                 self._logged_init = False
 
 
-def _get_workspace_manager(use_attn_tp_group: bool) -> FlashInferWorkspaceManager:
-    """The per-group fusion workspace manager; the instances live on
-    ``ctx.resources`` (one per comm group, created lazily)."""
+class _SharedWorkspaceView:
+    """Non-owning read-only view of a group-keyed FlashInferWorkspaceManager.
 
-    buffers = get_resources().buffers
-    name = (
-        "flashinfer_fusion_attn_tp_workspace"
-        if use_attn_tp_group
-        else "flashinfer_fusion_moe_tp_workspace"
+    Role slots (attn_tp / moe) hold distinct views rather than aliasing the
+    same mutable manager object, so rebinding or cleaning up one role never
+    mutates or destroys another role's live CUDA-graph workspace.
+    """
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: FlashInferWorkspaceManager):
+        self._owner = owner
+
+    @property
+    def workspace(self):
+        return self._owner.workspace
+
+    @property
+    def world_size(self):
+        return self._owner.world_size
+
+    @property
+    def rank(self):
+        return self._owner.rank
+
+    @property
+    def group(self):
+        return self._owner.group
+
+    @property
+    def max_token_num(self):
+        return self._owner.max_token_num
+
+    @property
+    def hidden_dim(self):
+        return self._owner.hidden_dim
+
+    @property
+    def dtype(self):
+        return self._owner.dtype
+
+    @property
+    def backend(self):
+        return self._owner.backend
+
+    @property
+    def use_fp32_lamport(self):
+        return self._owner.use_fp32_lamport
+
+    @property
+    def initialized(self):
+        return self._owner.initialized
+
+    def is_buffer_size_sufficient(
+        self,
+        token_num: int,
+        hidden_dim: int,
+        dtype: torch.dtype,
+        use_oneshot: Optional[bool] = None,
+    ) -> bool:
+        return self._owner.is_buffer_size_sufficient(
+            token_num=token_num,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            use_oneshot=use_oneshot,
+        )
+
+    def cleanup(self):
+        """Non-owning view: never destroy the underlying workspace owner."""
+        return
+
+
+_ATTN_WORKSPACE_BUFFER_KEY = "flashinfer_fusion_attn_tp_workspace"
+_MOE_WORKSPACE_BUFFER_KEY = "flashinfer_fusion_moe_tp_workspace"
+_GROUP_WORKSPACES_BUFFER_KEY = "flashinfer_fusion_workspaces_by_group"
+
+
+def _workspace_buffer_key(use_attn_tp_group: bool) -> str:
+    return (
+        _ATTN_WORKSPACE_BUFFER_KEY if use_attn_tp_group else _MOE_WORKSPACE_BUFFER_KEY
     )
+
+
+def _group_registry_key(
+    group_key: Tuple[Optional[ProcessGroup], Optional[ProcessGroup]],
+):
+    try:
+        hash(group_key)
+        return group_key
+    except TypeError:
+        return (id(group_key[0]), id(group_key[1]))
+
+
+def _get_workspace_manager(use_attn_tp_group: bool) -> FlashInferWorkspaceManager:
+    """The per-role fusion workspace manager (or read-only view of a shared
+    group owner); instances live on ``ctx.resources.buffers``."""
+    buffers = get_resources().buffers
+    name = _workspace_buffer_key(use_attn_tp_group)
     manager = buffers.get(name)
     if manager is None:
         manager = FlashInferWorkspaceManager()
         buffers[name] = manager
     return manager
+
+
+def _bind_shared_role_slot(
+    *,
+    use_attn_tp_group: bool,
+    group_key: Tuple[Optional[ProcessGroup], Optional[ProcessGroup]],
+) -> None:
+    """Bind a role slot to a distinct non-owning view of the group's owner."""
+    buffers = get_resources().buffers
+    group_registry = buffers.get(_GROUP_WORKSPACES_BUFFER_KEY)
+    owner = None
+    if isinstance(group_registry, dict):
+        candidate = group_registry.get(_group_registry_key(group_key))
+        if (
+            candidate is not None
+            and candidate.initialized
+            and candidate.group == group_key
+        ):
+            owner = candidate
+    if owner is None:
+        other = buffers.get(_workspace_buffer_key(not use_attn_tp_group))
+        if isinstance(other, _SharedWorkspaceView):
+            other = other._owner
+        if (
+            isinstance(other, FlashInferWorkspaceManager)
+            and other.initialized
+            and other.group == group_key
+        ):
+            owner = other
+    if owner is not None:
+        buffers[_workspace_buffer_key(use_attn_tp_group)] = _SharedWorkspaceView(owner)
+
+
+def _resolve_group_nnodes(
+    world_size: int,
+    cpu_group: Optional[ProcessGroup],
+) -> int:
+    """Infer how many nodes a fusion group spans."""
+    parallel_nnodes = max(int(get_parallel().nnodes or 1), 1)
+    if parallel_nnodes == 1:
+        return 1
+    if world_size <= 1 or cpu_group is None:
+        return parallel_nnodes
+    try:
+        gpus_per_node = sum(in_the_same_node_as(cpu_group, source_rank=0))
+    except Exception as e:
+        logger.debug(
+            "Failed to probe per-group node count (%s); "
+            "falling back to parallel.nnodes=%d",
+            e,
+            parallel_nnodes,
+        )
+        return parallel_nnodes
+    if gpus_per_node <= 0:
+        return parallel_nnodes
+    return max(1, math.ceil(world_size / gpus_per_node))
+
+
+def _sync_max_token_num_across_group(
+    max_token_num: int,
+    cpu_group: Optional[ProcessGroup],
+) -> int:
+    """Take the cross-rank MIN of max_token_num on cpu_group so every rank in
+    the fusion group probes and allocates the exact same workspace size."""
+    if cpu_group is None or not dist.is_initialized():
+        return max_token_num
+    val = torch.tensor([int(max_token_num)], dtype=torch.int64)
+    dist.all_reduce(val, op=dist.ReduceOp.MIN, group=cpu_group)
+    return int(val.item())
+
+
+def _dedup_cpu_groups(
+    *cpu_groups: Optional[ProcessGroup],
+) -> list[ProcessGroup]:
+    unique: list[ProcessGroup] = []
+    for group in cpu_groups:
+        if group is not None and all(group is not existing for existing in unique):
+            unique.append(group)
+    return unique
+
+
+def _get_tp_cpu_group() -> Optional[ProcessGroup]:
+    try:
+        tp_group = get_parallel().tp_group
+        if tp_group is not None and tp_group.world_size > 1:
+            return tp_group.cpu_group
+    except Exception:
+        pass
+    return None
+
+
+def _sync_flag_across_groups(
+    flag: bool,
+    cpu_groups: list[ProcessGroup],
+    *,
+    op,
+) -> bool:
+    """Synchronize a boolean decision across all participating CPU groups so
+    every rank takes the exact same branch before issuing further collectives."""
+    if not cpu_groups or not dist.is_initialized():
+        return bool(flag)
+    val = torch.tensor([1 if flag else 0], dtype=torch.int32)
+    for group in cpu_groups:
+        dist.all_reduce(val, op=op, group=group)
+    return bool(val.item())
 
 
 def resolve_fusion_world_size(*, use_attn_tp_group: bool) -> int:
@@ -787,6 +1293,9 @@ def ensure_workspace_initialized(
     token_num: Optional[int] = None,
     use_oneshot: Optional[bool] = None,
     use_attn_tp_group: bool = True,
+    fallback_max_token_num: Optional[int] = None,
+    allow_resize: bool = True,
+    sync_unavailable: bool = True,
 ):
     """Ensure workspace is initialized."""
     if _flashinfer_allreduce_unavailable or uses_cutedsl_ar_fusion():
@@ -809,7 +1318,6 @@ def ensure_workspace_initialized(
     if world_size <= 1:
         return False
 
-    workspace_manager = _get_workspace_manager(use_attn_tp_group)
     token_num = token_num or max_token_num
     group_key = (device_group, cpu_group)
     effective_dtype = dtype or torch.bfloat16
@@ -817,19 +1325,78 @@ def ensure_workspace_initialized(
     if backend is None:
         return False
 
-    if (
-        not workspace_manager.initialized
-        or workspace_manager.world_size != world_size
-        or workspace_manager.rank != rank
-        or workspace_manager.group != group_key
-        or not workspace_manager.is_buffer_size_sufficient(
-            token_num=token_num,
-            hidden_dim=hidden_dim,
-            dtype=effective_dtype,
-            use_oneshot=use_oneshot,
-        )
+    buffers = get_resources().buffers
+    group_registry = buffers.setdefault(_GROUP_WORKSPACES_BUFFER_KEY, {})
+    reg_key = _group_registry_key(group_key)
+    role_key = _workspace_buffer_key(use_attn_tp_group)
+
+    owner = group_registry.get(reg_key)
+    if owner is not None and owner.group != group_key:
+        owner = None
+
+    if owner is None:
+        role_mgr = buffers.get(role_key)
+        other_mgr = buffers.get(_workspace_buffer_key(not use_attn_tp_group))
+        if (
+            isinstance(role_mgr, FlashInferWorkspaceManager)
+            and role_mgr is not other_mgr
+            and (not role_mgr.initialized or role_mgr.group == group_key)
+            and all(v is not role_mgr for v in group_registry.values())
+        ):
+            owner = role_mgr
+        else:
+            if (
+                not allow_resize
+                and role_mgr is not None
+                and role_mgr.initialized
+                and role_mgr.group != group_key
+            ):
+                # Do not allocate a new workspace or rebind the role slot from
+                # a runtime fused op when another group's workspace is already
+                # live (e.g. a draft worker under a narrowed draft_tp_context).
+                return False
+            # Create a fresh owner for this group so an already-initialized
+            # manager belonging to another group or shared with the other role
+            # is never mutated or destroyed (protecting captured CUDA graphs).
+            owner = FlashInferWorkspaceManager()
+
+    same_binding = (
+        owner.initialized
+        and owner.world_size == world_size
+        and owner.rank == rank
+        and owner.group == group_key
+    )
+    if not same_binding or not owner.is_buffer_size_sufficient(
+        token_num=token_num,
+        hidden_dim=hidden_dim,
+        dtype=effective_dtype,
+        use_oneshot=use_oneshot,
     ):
-        workspace_manager.initialize(
+        if same_binding and not allow_resize:
+            # Never destroy and reallocate an already-initialized workspace
+            # from a runtime fused op (e.g. a standalone draft with a wider
+            # hidden state after target CUDA graphs were captured): graph
+            # replay holds raw pointers to the live workspace. Fall back for
+            # this shape instead.
+            logger.debug(
+                "Skipping FlashInfer workspace resize for already-initialized "
+                "group (requested token_num=%d, hidden_dim=%d, dtype=%s; "
+                "live max_token_num=%s, hidden_dim=%s, dtype=%s).",
+                token_num,
+                hidden_dim,
+                effective_dtype,
+                owner.max_token_num,
+                owner.hidden_dim,
+                owner.dtype,
+            )
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            logger.debug(
+                "Skipping FlashInfer workspace initialization during CUDA "
+                "graph capture."
+            )
+            return False
+        owner.initialize(
             world_size=world_size,
             rank=rank,
             max_token_num=max_token_num,
@@ -841,11 +1408,29 @@ def ensure_workspace_initialized(
             use_oneshot=use_oneshot,
             device_group=device_group,
             cpu_group=cpu_group,
+            fallback_max_token_num=fallback_max_token_num,
         )
 
-        _sync_allreduce_unavailable_across_tp()
+        if sync_unavailable:
+            _sync_allreduce_unavailable_across_tp()
+            if _flashinfer_allreduce_unavailable and owner.initialized:
+                owner.cleanup()
+                return False
 
-    return workspace_manager.initialized
+    if not owner.initialized or _flashinfer_allreduce_unavailable:
+        return False
+
+    group_registry[reg_key] = owner
+    existing_role = buffers.get(role_key)
+    if not (
+        existing_role is owner
+        or (
+            isinstance(existing_role, _SharedWorkspaceView)
+            and existing_role._owner is owner
+        )
+    ):
+        buffers[role_key] = _SharedWorkspaceView(owner)
+    return True
 
 
 def fake_flashinfer_allreduce_residual_rmsnorm(
@@ -928,6 +1513,7 @@ def flashinfer_allreduce_residual_rmsnorm(
         token_num=input_tensor.shape[0],
         use_oneshot=use_oneshot,
         use_attn_tp_group=use_attn_tp_group,
+        allow_resize=False,
     ):
         logger.debug("FlashInfer workspace not available")
         return None, None
@@ -1087,6 +1673,8 @@ def pre_initialize_workspaces(
     hidden_dim: int,
     dtype: torch.dtype,
     use_oneshot: Optional[bool] = None,
+    prefill_token_budget: Optional[int] = None,
+    moe_prefill_token_budget: Optional[int] = None,
 ):
     """Pre-initialize flashinfer workspaces before CUDA graph capture.
 
@@ -1094,35 +1682,277 @@ def pre_initialize_workspaces(
     (broadcasts, barriers) inside the graph capture context, which can
     deadlock with custom_all_reduce.register_graph_buffers.
     """
+    global _flashinfer_allreduce_unavailable
     if _flashinfer_allreduce_unavailable or _flashinfer_comm is None:
         return
 
-    # Initialize MoE workspace
-    ensure_workspace_initialized(
-        max_token_num=max_token_num,
-        hidden_dim=hidden_dim,
-        dtype=dtype,
-        use_oneshot=use_oneshot,
-        use_attn_tp_group=False,
+    backend = resolve_flashinfer_allreduce_fusion_backend()
+    if backend is None:
+        return
+
+    attn_ws, attn_rank, attn_coord = resolve_fusion_group(use_attn_tp_group=True)
+    moe_ws, moe_rank, moe_coord = resolve_fusion_group(use_attn_tp_group=False)
+    same_group = (
+        attn_ws == moe_ws
+        and attn_rank == moe_rank
+        and attn_coord.device_group is moe_coord.device_group
+        and attn_coord.cpu_group is moe_coord.cpu_group
+    )
+    effective_dtype = dtype or torch.bfloat16
+
+    def _plan_group(ws: int, coord, token_budget: Optional[int]) -> tuple[int, str]:
+        group_nnodes = _resolve_group_nnodes(ws, coord.cpu_group)
+        group_backend = _normalize_fusion_backend(
+            backend, is_multi_node=(group_nnodes > 1)
+        )
+        group_max_token_num = max_token_num
+        if token_budget is not None:
+            group_max_token_num = resolve_flashinfer_allreduce_max_token_num(
+                base_max_token_num=max_token_num,
+                hidden_dim=hidden_dim,
+                dtype=dtype,
+                backend=group_backend,
+                world_size=ws,
+                nnodes=group_nnodes,
+                prefill_token_budget=token_budget,
+            )
+        group_max_token_num = _sync_max_token_num_across_group(
+            group_max_token_num, coord.cpu_group
+        )
+        return group_max_token_num, group_backend
+
+    def _group_needs_alloc(ws: int, rank: int, coord, target_tokens: int) -> bool:
+        if ws <= 1:
+            return False
+        group_key = (coord.device_group, coord.cpu_group)
+        group_registry = get_resources().buffers.get(_GROUP_WORKSPACES_BUFFER_KEY)
+        owner = (
+            group_registry.get(_group_registry_key(group_key))
+            if isinstance(group_registry, dict)
+            else None
+        )
+        return not (
+            owner is not None
+            and owner.initialized
+            and owner.world_size == ws
+            and owner.rank == rank
+            and owner.group == group_key
+            and owner.is_buffer_size_sufficient(
+                token_num=target_tokens,
+                hidden_dim=hidden_dim,
+                dtype=effective_dtype,
+                use_oneshot=use_oneshot,
+            )
+        )
+
+    def _init_group(
+        use_attn_tp_group: bool, ws: int, coord, group_max_token_num: int
+    ) -> bool:
+        if ws <= 1:
+            return False
+        fallback = max_token_num if group_max_token_num > max_token_num else None
+        ok = ensure_workspace_initialized(
+            max_token_num=group_max_token_num,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            use_oneshot=use_oneshot,
+            use_attn_tp_group=use_attn_tp_group,
+            fallback_max_token_num=fallback,
+            sync_unavailable=False,
+        )
+        # Always synchronize availability across the full TP group even when a
+        # subgroup reuses its existing owner (e.g. repeated warmup after an OOM
+        # fallback where only some heterogeneous subgroups retry enlarging), so
+        # reusing ranks never skip the collective while resizing peers wait.
+        _sync_allreduce_unavailable_across_tp()
+        if _flashinfer_allreduce_unavailable:
+            cleanup_flashinfer_workspace()
+            return False
+        return ok
+
+    if same_group:
+        # When attention-TP and MoE share the exact same communicator group,
+        # allocate one group-keyed workspace and expose a distinct non-owning
+        # view on the MoE slot to halve MNNVL symmetric-memory overhead without
+        # mutable aliasing between role slots.
+        if attn_ws <= 1:
+            return
+        shared_budget = prefill_token_budget
+        if moe_prefill_token_budget is not None:
+            shared_budget = (
+                moe_prefill_token_budget
+                if shared_budget is None
+                else max(shared_budget, moe_prefill_token_budget)
+            )
+        attn_target, _ = _plan_group(attn_ws, attn_coord, shared_budget)
+        if not _init_group(True, attn_ws, attn_coord, attn_target):
+            return
+        _bind_shared_role_slot(
+            use_attn_tp_group=False,
+            group_key=(attn_coord.device_group, attn_coord.cpu_group),
+        )
+        return
+
+    effective_moe_budget = (
+        moe_prefill_token_budget
+        if moe_prefill_token_budget is not None
+        else prefill_token_budget
+    )
+    moe_target, moe_backend = (
+        _plan_group(moe_ws, moe_coord, effective_moe_budget)
+        if moe_ws > 1
+        else (max_token_num, backend)
+    )
+    attn_target, attn_backend = (
+        _plan_group(attn_ws, attn_coord, prefill_token_budget)
+        if attn_ws > 1
+        else (max_token_num, backend)
     )
 
+    moe_needs_alloc = _group_needs_alloc(moe_ws, moe_rank, moe_coord, moe_target)
+    attn_needs_alloc = _group_needs_alloc(attn_ws, attn_rank, attn_coord, attn_target)
+    if moe_ws > 1 and attn_ws > 1:
+        extra_vote_groups = _dedup_cpu_groups(attn_coord.cpu_group, _get_tp_cpu_group())
+        joint_vote_groups = _dedup_cpu_groups(moe_coord.cpu_group, *extra_vote_groups)
+        if _sync_flag_across_groups(
+            moe_needs_alloc and attn_needs_alloc,
+            joint_vote_groups,
+            op=dist.ReduceOp.BAND,
+        ):
+            # Budget both distinct groups simultaneously before committing
+            # either workspace so an enlarged MoE allocation cannot starve the
+            # base attention decode workspace (which would disable fusion
+            # globally while leaving the MoE workspace resident).
+            # Agree across all participating groups on which probe stages run
+            # so heterogeneous attention subgroups (e.g. TP12 + DP3 across two
+            # 6-GPU nodes where outer TP4 groups enlarge while middle ranks
+            # stay at base) never diverge into mismatched collectives.
+            use_symm_device_memory = not is_confidential_compute()
+            moe_base_needs_alloc = _group_needs_alloc(
+                moe_ws, moe_rank, moe_coord, max_token_num
+            )
+            attn_base_needs_alloc = _group_needs_alloc(
+                attn_ws, attn_rank, attn_coord, max_token_num
+            )
+            any_moe_enlarged = _sync_flag_across_groups(
+                moe_target > max_token_num,
+                joint_vote_groups,
+                op=dist.ReduceOp.BOR,
+            )
+            any_attn_enlarged = _sync_flag_across_groups(
+                attn_target > max_token_num,
+                joint_vote_groups,
+                op=dist.ReduceOp.BOR,
+            )
+
+            def _joint_probe(probe_moe: int, probe_attn: int) -> bool:
+                return _preflight_check_workspace_memory(
+                    world_size=moe_ws if probe_moe > 0 else 0,
+                    max_token_num=probe_moe,
+                    hidden_dim=hidden_dim,
+                    dtype=effective_dtype,
+                    cpu_group=moe_coord.cpu_group,
+                    use_symm_device_memory=use_symm_device_memory,
+                    backend=moe_backend,
+                    use_oneshot=use_oneshot,
+                    extra_specs=[
+                        (
+                            attn_ws if probe_attn > 0 else 0,
+                            probe_attn,
+                            hidden_dim,
+                            effective_dtype,
+                            attn_backend,
+                            use_oneshot,
+                        )
+                    ],
+                    extra_cpu_groups=extra_vote_groups,
+                )
+
+            preflight_ok = False
+            if any_moe_enlarged or any_attn_enlarged:
+                preflight_ok = _joint_probe(
+                    moe_target
+                    if (moe_target > max_token_num or moe_base_needs_alloc)
+                    else 0,
+                    attn_target
+                    if (attn_target > max_token_num or attn_base_needs_alloc)
+                    else 0,
+                )
+            if not preflight_ok and any_moe_enlarged and any_attn_enlarged:
+                # Try preserving MoE prefill fusion with a base attention
+                # workspace before shrinking both groups to base.
+                if _joint_probe(
+                    moe_target
+                    if (moe_target > max_token_num or moe_base_needs_alloc)
+                    else 0,
+                    max_token_num if attn_base_needs_alloc else 0,
+                ):
+                    logger.warning(
+                        "FlashInfer joint workspace preflight failed for "
+                        "enlarged MoE (ws=%d, max_token_num=%d) + Attention "
+                        "(ws=%d, max_token_num=%d); falling back Attention to "
+                        "base max_token_num=%d while keeping MoE enlarged.",
+                        moe_ws,
+                        moe_target,
+                        attn_ws,
+                        attn_target,
+                        max_token_num,
+                    )
+                    attn_target = max_token_num
+                    preflight_ok = True
+            if not preflight_ok:
+                if any_moe_enlarged or any_attn_enlarged:
+                    logger.warning(
+                        "FlashInfer joint workspace preflight failed for "
+                        "enlarged MoE (ws=%d, max_token_num=%d) + Attention "
+                        "(ws=%d, max_token_num=%d); falling back both groups "
+                        "to base max_token_num=%d so decode allreduce fusion "
+                        "remains available.",
+                        moe_ws,
+                        moe_target,
+                        attn_ws,
+                        attn_target,
+                        max_token_num,
+                    )
+                    moe_target = max_token_num
+                    attn_target = max_token_num
+                # On repeated warmup after a prior base fallback, live base
+                # owners may already cover max_token_num; do not require memory
+                # for a duplicate pair before falling back to reusing them.
+                any_base_needs_alloc = _sync_flag_across_groups(
+                    moe_base_needs_alloc or attn_base_needs_alloc,
+                    joint_vote_groups,
+                    op=dist.ReduceOp.BOR,
+                )
+                if any_base_needs_alloc and not _joint_probe(
+                    max_token_num if moe_base_needs_alloc else 0,
+                    max_token_num if attn_base_needs_alloc else 0,
+                ):
+                    _flashinfer_allreduce_unavailable = True
+                    _sync_allreduce_unavailable_across_tp()
+                    cleanup_flashinfer_workspace()
+                    return
+
+    # Initialize MoE workspace
+    _init_group(False, moe_ws, moe_coord, moe_target)
+    if _flashinfer_allreduce_unavailable:
+        return
+
     # Initialize attention workspace
-    ensure_workspace_initialized(
-        max_token_num=max_token_num,
-        hidden_dim=hidden_dim,
-        dtype=dtype,
-        use_oneshot=use_oneshot,
-        use_attn_tp_group=True,
-    )
+    _init_group(True, attn_ws, attn_coord, attn_target)
 
 
 def cleanup_flashinfer_workspace():
-
     buffers = get_resources().buffers
-    for name in (
-        "flashinfer_fusion_attn_tp_workspace",
-        "flashinfer_fusion_moe_tp_workspace",
-    ):
-        manager = buffers.get(name)
-        if manager is not None:
+    seen: set[int] = set()
+    group_registry = buffers.pop(_GROUP_WORKSPACES_BUFFER_KEY, None)
+    if isinstance(group_registry, dict):
+        for manager in group_registry.values():
+            if manager is not None and id(manager) not in seen:
+                seen.add(id(manager))
+                manager.cleanup()
+    for name in (_ATTN_WORKSPACE_BUFFER_KEY, _MOE_WORKSPACE_BUFFER_KEY):
+        manager = buffers.pop(name, None)
+        if manager is not None and id(manager) not in seen:
+            seen.add(id(manager))
             manager.cleanup()
