@@ -338,6 +338,57 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertFalse(req.finished())
         self.assertEqual(scheduler.req_to_token_pool.available_size(), 8)
 
+    def test_waitable_abort_does_not_resume_through_decode_retraction(self):
+        """A canceled request must not re-enter prefill during decode retraction."""
+        scheduler = self._scheduler()
+        scheduler.max_queued_requests = None
+        scheduler.enable_priority_scheduling = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.processed_tokens_counter = 0
+        req = self._req(scheduler)
+        survivor = self._req(scheduler, "survivor", "instance-b")
+        survivor.output_ids = array("q", [20])
+        req.sampling_params.presence_penalty = 1.0
+        scheduler.sampling_params_pool.penalty_state_pool.alloc([req])
+        batch = ScheduleBatch(reqs=[req, survivor])
+        batch.model_config = SimpleNamespace(is_encoder_decoder=False)
+        batch.tree_cache = scheduler.tree_cache
+        batch.token_to_kv_pool_allocator = scheduler.token_to_kv_pool_allocator
+        batch.device = "cpu"
+        batch.req_pool_indices = torch.arange(2)
+        batch.req_pool_indices_cpu = torch.arange(2)
+        batch.seq_lens = torch.full((2,), 3)
+        batch.orig_seq_lens = torch.full((2,), 3)
+        batch.seq_lens_cpu = torch.full((2,), 3)
+        batch.add_inflight_step()
+        scheduler.running_batch = batch
+        move([req, survivor], scheduler.running_reqs)
+        self._cancel(scheduler, req)
+
+        self.assertEqual(batch._get_decode_retraction_order(batch.reqs)[-1], 0)
+        pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
+        self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
+
+        with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
+            retracted, _, to_abort = batch.retract_decode(scheduler.request_retirer)
+        for aborted in to_abort:
+            scheduler.request_retirer.abort_retracted(aborted, reason=aborted.to_finish)
+        for resumed in retracted:
+            scheduler._add_request_to_queue(resumed, is_retracted=True)
+
+        self.assertNotIn(req, retracted)
+        self.assertEqual(to_abort, [req])
+        self.assertNotIn(req, scheduler.waiting_queue)
+        self.assertIsNone(req.finished_reason)
+        self.assertIsInstance(req.to_finish, FINISH_ABORT)
+        self.assertTrue(req.retraction_aborted)
+        self.assertIsNone(req.penalty_index)
+        self.assertEqual(self.outputs, [])
+        self.assertEqual(scheduler.req_to_token_pool.available_size(), 7)
+        self.assertEqual(scheduler.token_to_kv_pool_allocator.available_size(), 5)
+        scheduler._on_step_processed(batch, None)
+        self.assertEqual([out.status for out, _ in self.outputs], ["retired"])
+
     def test_parked_chunked_abort_releases_real_resources_before_receipt(self):
         scheduler = self._scheduler()
         req = self._req(scheduler)
