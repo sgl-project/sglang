@@ -65,7 +65,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`torch_cudnn_sdpa` / `cudnn_sdpa`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`TORCH_CUDNN_SDPA`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>PyTorch SDPA forced to the cuDNN kernel. CUDA-only. <code>cudnn_sdpa</code> is normalized to <code>torch_cudnn_sdpa</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>PyTorch SDPA forced to the cuDNN kernel. CUDA-only. The short name <code>cudnn_sdpa</code> is accepted only in <code>--component-attention-backends</code>, where it is normalized to <code>torch_cudnn_sdpa</code>; <code>--attention-backend</code> requires <code>torch_cudnn_sdpa</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`dynamic_cudnn_sdpa`</td>
@@ -462,6 +462,8 @@ Hybrid window attention constraints:
   `torch.compile`, and breakable CUDA graph execution are rejected.
 
 **V-MoBA (`vmoba_attn`)**
+
+These keys are read from the nested `moba_config` object, for example `--attention-backend-config '&#123;"moba_config": &#123;"temporal_chunk_size": 2&#125;&#125;'`. Keys placed at the top level are ignored.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
