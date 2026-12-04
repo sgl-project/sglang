@@ -781,16 +781,8 @@ def _get_b_tma_desc_cached(B: torch.Tensor, block_n: int, block_k: int):
     """
     Cache TensorDescriptor for constant weight B.
     Keyed by tensor identity + storage ptr + shape/stride/dtype + tile shape.
-    Offloaded/staged weights skip the cache so temporary CUDA copies can be freed.
+    Offloaded/staged weights skip cache insertion so temporary CUDA copies can be freed.
     """
-    if not _should_cache_b_tma_desc(B):
-        return TensorDescriptor(
-            B,
-            B.shape,
-            B.stride(),
-            [1, block_n, block_k],
-        )
-
     key = (
         # offload can rebind a Parameter while another tensor reuses its address
         id(B),
@@ -815,10 +807,11 @@ def _get_b_tma_desc_cached(B: torch.Tensor, block_n: int, block_k: int):
         [1, block_n, block_k],
     )
 
-    _B_DESC_CACHE[key] = desc
-    _B_DESC_CACHE.move_to_end(key)
-    if len(_B_DESC_CACHE) > _B_DESC_CACHE_MAX:
-        _B_DESC_CACHE.popitem(last=False)
+    if _should_cache_b_tma_desc(B):
+        _B_DESC_CACHE[key] = desc
+        _B_DESC_CACHE.move_to_end(key)
+        if len(_B_DESC_CACHE) > _B_DESC_CACHE_MAX:
+            _B_DESC_CACHE.popitem(last=False)
 
     return desc
 
