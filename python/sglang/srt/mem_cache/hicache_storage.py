@@ -1203,7 +1203,9 @@ class HiCacheFile(HiCacheStorage):
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
             return target_location
-        except OSError:
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError):
+                self._evictor.forget_if_missing(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.remove(suffixed)
             logger.warning(f"Failed to fetch {suffixed} from HiCacheFile storage.")

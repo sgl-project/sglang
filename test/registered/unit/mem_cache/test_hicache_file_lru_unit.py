@@ -19,8 +19,10 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -211,6 +213,73 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertTrue(b.set("a", _t(100)))
         self.assertEqual(b._evictor._total_bytes, 100)
         self.assertEqual(len(b._evictor._lru), 1)
+
+    def test_read_of_externally_deleted_page_preserves_healthy_eviction_victim(self):
+        backend = self.make_backend(max_size="80", eviction_ratio=1.0)
+        self.assertTrue(backend.set("healthy", _t(40, fill=1)))
+        self.assertTrue(backend.set("removed", _t(40, fill=2)))
+        stem = backend._get_suffixed_key("removed")
+        path = Path(backend.file_path) / f"{stem}.bin"
+        path.unlink()
+
+        self.assertIsNone(backend.get("removed", _t(40)))
+        self.assertTrue(backend.set("new", _t(40, fill=3)))
+
+        self.assertIn(backend._get_suffixed_key("healthy"), backend._evictor._lru)
+        self.assertEqual(backend._evictor._total_bytes, 80)
+        torch.testing.assert_close(backend.get("healthy", _t(40)), _t(40, fill=1))
+
+    def test_delayed_missing_read_keeps_republished_file_accounted(self):
+        backend = self.make_backend(max_size="128")
+        self.assertTrue(backend.set("page", _t(64)))
+        stem = backend._get_suffixed_key("page")
+        path = Path(backend.file_path) / f"{stem}.bin"
+        path.unlink()
+        observed_miss, release = threading.Event(), threading.Event()
+        original_open = open
+
+        def delayed_open(name, mode, *args, **kwargs):
+            try:
+                return original_open(name, mode, *args, **kwargs)
+            except FileNotFoundError:
+                if Path(name) == path and mode == "rb":
+                    observed_miss.set()
+                    if not release.wait(timeout=5):
+                        raise TimeoutError("reader was not released")
+                raise
+
+        with (
+            mock.patch("builtins.open", side_effect=delayed_open),
+            ThreadPoolExecutor(max_workers=1) as reader,
+        ):
+            read = reader.submit(backend.get, "page", _t(64))
+            try:
+                self.assertTrue(observed_miss.wait(timeout=5))
+                self.assertTrue(backend.set("page", _t(64, fill=7)))
+            finally:
+                release.set()
+            self.assertIsNone(read.result(timeout=5))
+
+        self.assertEqual(backend._evictor._lru[stem], 64)
+        self.assertEqual(backend._evictor._total_bytes, 64)
+        self.assertEqual(path.read_bytes(), bytes([7]) * 64)
+
+    def test_missing_read_keeps_unpublished_reservation(self):
+        backend = self.make_backend(max_size="128")
+        original_replace = os.replace
+        stem = backend._get_suffixed_key("pending")
+
+        def read_before_publish(src, dst):
+            self.assertIsNone(backend.get("pending", _t(64)))
+            self.assertIn(stem, backend._evictor._pending_writes)
+            self.assertEqual(backend._evictor._total_bytes, 64)
+            return original_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=read_before_publish):
+            self.assertTrue(backend.set("pending", _t(64, fill=1)))
+
+        self.assertEqual(backend._evictor._total_bytes, 64)
+        torch.testing.assert_close(backend.get("pending", _t(64)), _t(64, fill=1))
 
     def test_clear_resets_state(self):
         b = self.make_backend(max_size="300")
