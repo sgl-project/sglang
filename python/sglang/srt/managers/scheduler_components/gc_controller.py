@@ -15,26 +15,52 @@ HEAP_GROWTH_WARN_RATIO = 1.5
 NO_AUTOMATIC_FULL_GC = 10**9
 
 
+class _CPythonFullGCRule:
+    """CPython's rule for starting a full collection, with the counts it keeps
+    internally and does not expose, tracked through gc.callbacks."""
+
+    def __init__(self) -> None:
+        self._long_lived_pending = 0
+        self._long_lived_total = 0
+        self._young_objects = 0
+
+    def due(self, threshold: int) -> bool:
+        return (
+            gc.get_count()[2] > threshold
+            and self._long_lived_pending >= self._long_lived_total // 4
+        )
+
+    def track(self, phase: str, info: dict) -> None:
+        # As the generational collector counts: a generation-1 pass moves its
+        # survivors to the old generation; a full pass recounts the unfrozen old one.
+        generation = info["generation"]
+        if generation == 1 and phase == "start":
+            self._young_objects = len(gc.get_objects(0)) + len(gc.get_objects(1))
+        elif generation == 1:
+            self._long_lived_pending += self._young_objects - info["collected"]
+        elif generation == 2 and phase == "stop":
+            self._long_lived_pending = 0
+            self._long_lived_total = len(gc.get_objects(2))
+
+
 class GCController:
     def __init__(self, *, freeze_on_idle_secs: float, sync_full_gc: bool = False):
         self._freeze_on_idle_secs = freeze_on_idle_secs
-        # Python 3.14.0-3.14.4 uses incremental GC and ignores the third threshold.
-        self._sync_full_gc = sync_full_gc and not (
-            (3, 14) <= sys.version_info < (3, 14, 5)
-        )
-        # CPython's own counts for its full-collection rule, which it does not expose.
-        self._full_gc_threshold = 0
-        self._long_lived_pending = 0
-        self._long_lived_total = 0
-        self._young = 0
-        if self._sync_full_gc:
-            gc.callbacks.append(self._on_gc)
         self._seen_forward_ct = -1
         self._next_freeze = math.inf
         now = time.monotonic()
         self._next_heap_check = now + GC_CHECK_INTERVAL_SECS
         self._next_garbage_check = now + GC_CHECK_INTERVAL_SECS
         self._heap_warn_above = None
+
+        # Python 3.14.0-3.14.4 uses incremental GC and ignores the third threshold.
+        self._sync_full_gc = sync_full_gc and not (
+            (3, 14) <= sys.version_info < (3, 14, 5)
+        )
+        self._full_gc_threshold = 0
+        self._full_gc_rule = _CPythonFullGCRule()
+        if self._sync_full_gc:
+            gc.callbacks.append(self._full_gc_rule.track)
 
     def on_cache_reset(self) -> None:
         if self._freeze_on_idle_secs > 0:
@@ -69,22 +95,7 @@ class GCController:
             # The first vote, or --gc-threshold applied again by /freeze_gc.
             self._full_gc_threshold = threshold2
             gc.set_threshold(threshold0, threshold1, NO_AUTOMATIC_FULL_GC)
-        return (
-            gc.get_count()[2] > self._full_gc_threshold
-            and self._long_lived_pending >= self._long_lived_total // 4
-        )
-
-    def _on_gc(self, phase: str, info: dict) -> None:
-        # As the generational collector counts: a generation-1 pass moves its
-        # survivors to the old generation; a full pass recounts the unfrozen old one.
-        generation = info["generation"]
-        if generation == 1 and phase == "start":
-            self._young = len(gc.get_objects(0)) + len(gc.get_objects(1))
-        elif generation == 1:
-            self._long_lived_pending += self._young - info["collected"]
-        elif generation == 2 and phase == "stop":
-            self._long_lived_pending = 0
-            self._long_lived_total = len(gc.get_objects(2))
+        return self._full_gc_rule.due(self._full_gc_threshold)
 
     def _freeze(self, now: float) -> None:
         if now >= self._next_garbage_check:

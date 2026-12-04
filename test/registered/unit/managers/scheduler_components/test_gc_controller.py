@@ -64,7 +64,7 @@ class TestFullGCVote(CustomTestCase):
         thresholds = gc.get_threshold()
         # Created before the heap is frozen, as the scheduler creates it at init.
         controller = GCController(freeze_on_idle_secs=0.0, sync_full_gc=True)
-        self.addCleanup(gc.callbacks.remove, controller._on_gc)
+        self.addCleanup(gc.callbacks.remove, controller._full_gc_rule.track)
         self._reset_heap(frozen=frozen)
         callbacks = controller.full_gc_vote_callbacks()
         state, votes = [], 0
@@ -98,7 +98,7 @@ class TestFullGCVote(CustomTestCase):
 
     def test_a_third_threshold_applied_again_is_held_off(self):
         controller = GCController(freeze_on_idle_secs=0.0, sync_full_gc=True)
-        self.addCleanup(gc.callbacks.remove, controller._on_gc)
+        self.addCleanup(gc.callbacks.remove, controller._full_gc_rule.track)
         vote = controller.full_gc_vote_callbacks()["get_full_gc_vote"]
         vote()
         self.assertEqual(gc.get_threshold()[2], NO_AUTOMATIC_FULL_GC)

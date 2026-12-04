@@ -3047,11 +3047,11 @@ class Scheduler(
     def init_gc_controller(self) -> None:
         """Freeze the heap when idle; warn on heap growth and frozen garbage; with
         attention-DP gathers, run full collections on every rank at once."""
-        num_dp_ranks = get_parallel().num_dp_ranks
         self.gc_controller = GCController(
             freeze_on_idle_secs=get_device().gc_freeze_on_idle_secs,
-            sync_full_gc=num_dp_ranks > 1
-            and not should_skip_scheduler_all_gather(num_dp_ranks),
+            sync_full_gc=not should_skip_scheduler_all_gather(
+                get_parallel().num_dp_ranks
+            ),
         )
 
     def init_rank_consensus_checker(self) -> None:
