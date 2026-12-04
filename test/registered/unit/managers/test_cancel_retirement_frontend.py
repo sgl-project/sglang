@@ -307,8 +307,8 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         state = self._state()
         other = self._state(rid="other", instance="instance-b")
         self.tm._cancel_retirement_abort_marks["other-wait"] = other
-        self.tm._cancel_retirement_abort_mark_ids["other-wait"] = (
-            other.request_instance_id
+        self.tm._cancel_retirement_wait_instance_ids[other.request_instance_id] = (
+            "other-wait"
         )
 
         class NoValueScans(dict):
@@ -316,8 +316,8 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             def values(self):
                 raise AssertionError("abort must not scan wait-owned states")
 
-        self.tm._cancel_retirement_abort_mark_ids = NoValueScans(
-            self.tm._cancel_retirement_abort_mark_ids
+        self.tm._cancel_retirement_wait_instance_ids = NoValueScans(
+            self.tm._cancel_retirement_wait_instance_ids
         )
         self.tm._cancel_retirement_abort_marks = NoValueScans(
             self.tm._cancel_retirement_abort_marks
@@ -330,9 +330,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
 
         self.tm._cancel_retirement_abort_marks["current-wait"] = state
-        self.tm._cancel_retirement_abort_mark_ids["current-wait"] = (
-            state.request_instance_id
-        )
         self.tm._cancel_retirement_wait_instance_ids[state.request_instance_id] = (
             "current-wait"
         )
@@ -390,8 +387,34 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
         )
         self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_abort_mark_ids
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
+        await self._no_request()
+
+    async def test_ordinary_prefix_abort_is_not_absorbed_by_exact_wait(self):
+        """An exact retirement must not swallow an ordinary RID-prefix fan-out."""
+        state = self._state(rid="job")
+        self._state(rid="job-child", instance="instance-child")
+        pending = await self._cancel(rid="job")
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+
+        self.tm.abort_request("job")
+        ordinary = await self._next_request()
+        self.assertIsInstance(ordinary, AbortReq)
+        self.assertTrue(ordinary.matches("job"))
+        self.assertTrue(ordinary.matches("job-child"))
+        self.assertNotIn(
+            state.request_instance_id,
+            self.tm._cancel_retirement_deferred_aborts,
+        )
+
+        # A successful exact wait must neither clear nor replay this fan-out.
+        self._receipt(control)
+        await asyncio.sleep(0)
+        self.assertTrue(state.abort_sent)
+        await self._no_request()
+        self.tm.abort_request("job")
         await self._no_request()
 
     async def test_unknown_capacity_restores_plain_abort_for_same_instance(self):
@@ -410,9 +433,9 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertIsInstance(replayed, AbortReq)
         self.assertEqual(replayed.rid, state.obj.rid)
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
-        self.assertFalse(self.tm._cancel_retirement_abort_mark_ids)
+        self.assertFalse(self.tm._cancel_retirement_abort_marks)
         self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_abort_mark_ids
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
         self.assertNotIn(
             state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
@@ -622,6 +645,47 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(retired.json()["status"], "retired")
         await self._no_request()
 
+    async def test_reused_rid_does_not_rebind_retry_or_accept_old_receipt(self):
+        self._state()
+        self.assertEqual((await self._cancel("old-operation")).status_code, 202)
+        old_request = await self._next_request()
+
+        new_state = self._state(instance="instance-b")
+        self.assertEqual((await self._cancel("new-operation")).status_code, 202)
+        new_request = await self._next_request()
+        self.assertNotEqual(
+            old_request.request_instance_id, new_request.request_instance_id
+        )
+
+        self._receipt(new_request, instance=old_request.request_instance_id)
+        self._receipt(old_request)
+        self.assertEqual((await self._cancel("old-operation")).status_code, 200)
+        self.assertEqual((await self._cancel("new-operation")).status_code, 202)
+        self.assertIs(self.tm.rid_to_state["request"], new_state)
+        await self._no_request()
+
+        self._receipt(new_request)
+        self.assertEqual((await self._cancel("new-operation")).status_code, 200)
+        conflict = await self._cancel("old-operation", rid="different-request")
+        self.assertEqual(conflict.status_code, 400)
+        self.assertIn("another request", conflict.text)
+        await self._no_request()
+
+    async def test_disconnected_http_waiter_does_not_cancel_shared_receipt(self):
+        self._state()
+        waiter = asyncio.create_task(self._cancel(timeout=30))
+        self.tasks.append(waiter)
+        request = await self._next_request()
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+
+        self._receipt(request)
+        retry = await self._cancel()
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.json()["status"], "retired")
+        await self._no_request()
+
     async def test_enqueue_failure_replays_deferred_disconnect(self):
         loop = asyncio.get_running_loop()
         state = self._state()
@@ -655,11 +719,13 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 self.tm._cancel_retirement_abort_marks,
             )
             self.assertNotIn(
-                state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
+                state.request_instance_id,
+                self.tm._cancel_retirement_wait_instance_ids,
             )
             self.tm.abort_request(state.obj.rid)
             self.assertNotIn(
-                state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+                state.request_instance_id,
+                self.tm._cancel_retirement_deferred_aborts,
             )
             await self._no_request()
 
@@ -738,76 +804,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 self.assertEqual(response.status_code, 409)
                 self.assertEqual(response.json()["status"], "unknown")
                 self.assertEqual(len(dispatched), 2)
-
-    async def test_terminal_enqueue_failures_bind_unknown_receipt(self):
-        self._state()
-
-        def enqueue(req):
-            if req.cancellation_id == "raise":
-                raise OSError("enqueue failed")
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-            if req.cancellation_id == "already-failed":
-                future.set_exception(OSError("enqueue failed"))
-            else:
-                loop.call_soon(future.cancel)
-            return future
-
-        with patch.object(
-            self.tm, "_dispatch_to_scheduler", side_effect=enqueue
-        ) as send:
-            for key, timeout in (("raise", 0), ("already-failed", 0), ("cancelled", 1)):
-                with self.subTest(cancellation_id=key):
-                    answer = await self._cancel(key, timeout=timeout)
-                    self.assertEqual(answer.status_code, 409)
-                    self.assertEqual(answer.json()["status"], "unknown")
-                    self.assertEqual(
-                        answer.json()["reason"],
-                        "Cancellation dispatch failed; retirement is unknown",
-                    )
-                    self.assertEqual((await self._cancel(key)).json(), answer.json())
-            self.assertEqual(send.call_count, 3)
-
-    async def test_reused_rid_does_not_rebind_retry_or_accept_old_receipt(self):
-        self._state()
-        self.assertEqual((await self._cancel("old-operation")).status_code, 202)
-        old_request = await self._next_request()
-
-        new_state = self._state(instance="instance-b")
-        self.assertEqual((await self._cancel("new-operation")).status_code, 202)
-        new_request = await self._next_request()
-        self.assertNotEqual(
-            old_request.request_instance_id, new_request.request_instance_id
-        )
-
-        self._receipt(new_request, instance=old_request.request_instance_id)
-        self._receipt(old_request)
-        self.assertEqual((await self._cancel("old-operation")).status_code, 200)
-        self.assertEqual((await self._cancel("new-operation")).status_code, 202)
-        self.assertIs(self.tm.rid_to_state["request"], new_state)
-        await self._no_request()
-
-        self._receipt(new_request)
-        self.assertEqual((await self._cancel("new-operation")).status_code, 200)
-        conflict = await self._cancel("old-operation", rid="different-request")
-        self.assertEqual(conflict.status_code, 400)
-        self.assertIn("another request", conflict.text)
-        await self._no_request()
-
-    async def test_disconnected_http_waiter_does_not_cancel_shared_receipt(self):
-        self._state()
-        waiter = asyncio.create_task(self._cancel(timeout=30))
-        self.tasks.append(waiter)
-        request = await self._next_request()
-        waiter.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await waiter
-
-        self._receipt(request)
-        retry = await self._cancel()
-        self.assertEqual(retry.status_code, 200)
-        self.assertEqual(retry.json()["status"], "retired")
-        await self._no_request()
 
     async def test_negative_results_remain_bound_after_rid_reuse(self):
         cases = (
@@ -928,6 +924,56 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(expired.json()["status"], "unknown")
         self.assertIn("expired", expired.json()["reason"].lower())
 
+    async def test_unresolved_expiry_restores_deferred_abort(self):
+        self.tm._cancel_retirement_registry = CancellationRetirementRegistry(
+            capacity=1, ttl_seconds=0
+        )
+        state = self._state()
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        await self._next_request()
+        self.tm._release_req_states_on_failure({state.obj.rid: state})
+        await self._no_request()
+        other = await self._cancel("other-operation", rid="missing")
+        self.assertEqual(other.status_code, 409)
+        replayed = await self._next_request()
+        self.assertIsInstance(replayed, AbortReq)
+        self.assertEqual(replayed.rid, state.obj.rid)
+        self.assertTrue(state.abort_metric_recorded)
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
+        )
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+        )
+
+    async def test_expiry_does_not_replay_into_reused_rid(self):
+        self.tm._cancel_retirement_registry = CancellationRetirementRegistry(
+            capacity=1, ttl_seconds=0
+        )
+        old_state = self._state(instance="instance-a")
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        await self._next_request()
+        self.tm.abort_request(old_state.obj.rid)
+        await self._no_request()
+        new_state = self._state(instance="instance-b")
+        other = await self._cancel("other-operation", rid="missing")
+        self.assertEqual(other.status_code, 409)
+        for _ in range(10):
+            if old_state.request_instance_id not in (
+                self.tm._cancel_retirement_deferred_aborts
+            ):
+                break
+            await asyncio.sleep(0)
+        self.assertIs(self.tm.rid_to_state[old_state.obj.rid], new_state)
+        self.assertNotIn(
+            old_state.request_instance_id,
+            self.tm._cancel_retirement_deferred_aborts,
+        )
+        self.assertFalse(new_state.abort_sent)
+        await self._no_request()
+
     async def test_registry_expiry_stops_at_the_oldest_live_receipt(self):
         registry = CancellationRetirementRegistry(ttl_seconds=10)
         clock = SimpleNamespace(now=0.0)
@@ -1026,6 +1072,35 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         response = await asyncio.wait_for(waiter, 1)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "retired")
+
+    async def test_terminal_enqueue_failures_bind_unknown_receipt(self):
+        self._state()
+
+        def enqueue(req):
+            if req.cancellation_id == "raise":
+                raise OSError("enqueue failed")
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            if req.cancellation_id == "already-failed":
+                future.set_exception(OSError("enqueue failed"))
+            else:
+                loop.call_soon(future.cancel)
+            return future
+
+        with patch.object(
+            self.tm, "_dispatch_to_scheduler", side_effect=enqueue
+        ) as send:
+            for key, timeout in (("raise", 0), ("already-failed", 0), ("cancelled", 1)):
+                with self.subTest(cancellation_id=key):
+                    answer = await self._cancel(key, timeout=timeout)
+                    self.assertEqual(answer.status_code, 409)
+                    self.assertEqual(answer.json()["status"], "unknown")
+                    self.assertEqual(
+                        answer.json()["reason"],
+                        "Cancellation dispatch failed; retirement is unknown",
+                    )
+                    self.assertEqual((await self._cancel(key)).json(), answer.json())
+            self.assertEqual(send.call_count, 3)
 
 
 if __name__ == "__main__":

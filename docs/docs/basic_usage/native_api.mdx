@@ -71,6 +71,7 @@ While a `/generate` request with a caller-supplied `rid` is active, send:
 
 ```bash
 curl -sS http://localhost:30000/abort_request \
+  -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" \
   -H 'Content-Type: application/json' \
   -d '{"rid":"example-request","wait_for_retirement":true,"cancellation_id":"example-cancel-1","timeout_seconds":1.0}'
 ```

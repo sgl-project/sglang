@@ -3366,28 +3366,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             cancellation_id
                         )
 
-                        def _release_abort_mark(_):
-                            self._cancel_retirement_abort_marks.pop(
-                                cancellation_id, None
-                            )
-                            marked_instance_id = (
-                                self._cancel_retirement_abort_mark_ids.pop(
-                                    cancellation_id, None
+                        def _release_abort_mark(fut: asyncio.Future) -> None:
+                            replay = False
+                            output = fut.result()
+                            if output.status != "retired":
+                                marked_state = self._cancel_retirement_abort_marks.get(
+                                    cancellation_id
                                 )
-                            )
-                            if marked_instance_id is not None:
-                                if (
-                                    self._cancel_retirement_wait_instance_ids.get(
-                                        marked_instance_id
+                                if marked_state is state:
+                                    replay = self._restore_rejected_abort(
+                                        rid, instance_id, state
                                     )
-                                    == cancellation_id
-                                ):
-                                    self._cancel_retirement_wait_instance_ids.pop(
-                                        marked_instance_id, None
-                                    )
-                                self._cancel_retirement_deferred_aborts.pop(
-                                    marked_instance_id, None
-                                )
+                            self._release_cancel_retirement_wait(cancellation_id)
+                            if replay:
+                                self._replay_deferred_abort(rid)
 
                         # Bound marker ownership to the same five-minute receipt,
                         # including local expiry if a scheduler reply is lost.
@@ -3430,6 +3422,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Failed to replay ordinary abort for rejected retirement %s", rid
             )
 
+    def _release_cancel_retirement_wait(self, cancellation_id: str) -> None:
+        self._cancel_retirement_abort_marks.pop(cancellation_id, None)
+        instance_id = self._cancel_retirement_abort_mark_ids.pop(cancellation_id, None)
+        if (
+            instance_id is not None
+            and self._cancel_retirement_wait_instance_ids.get(instance_id)
+            == cancellation_id
+        ):
+            self._cancel_retirement_wait_instance_ids.pop(instance_id)
+            self._cancel_retirement_deferred_aborts.pop(instance_id, None)
+
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
         marks = getattr(self, "_cancel_retirement_abort_marks", None)
         marked_state = (
@@ -3444,17 +3447,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             replay = self._restore_rejected_abort(
                 recv_obj.rid, recv_obj.request_instance_id, marked_state
             )
-        marked_instance_id = self._cancel_retirement_abort_mark_ids.pop(
-            recv_obj.cancellation_id, None
-        )
-        if (
-            marked_instance_id is not None
-            and self._cancel_retirement_wait_instance_ids.get(marked_instance_id)
-            == recv_obj.cancellation_id
-        ):
-            self._cancel_retirement_wait_instance_ids.pop(marked_instance_id, None)
-        if marked_instance_id is not None:
-            self._cancel_retirement_deferred_aborts.pop(marked_instance_id, None)
+        self._release_cancel_retirement_wait(recv_obj.cancellation_id)
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is not None:
             registry.resolve(recv_obj)
@@ -3479,13 +3472,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if not self.enable_cancel_retirement_receipts:
                         return
                     instance_id = state.request_instance_id
-                    if instance_id in self._cancel_retirement_deferred_aborts:
-                        # An existing wait owns this instance; remember the
-                        # ordinary disconnect until it resolves or is refused.
-                        self._cancel_retirement_deferred_aborts[instance_id] = state
-                    elif instance_id in self._cancel_retirement_wait_instance_ids:
-                        self._cancel_retirement_deferred_aborts[instance_id] = state
-                    return
+                    if instance_id in self._cancel_retirement_wait_instance_ids:
+                        prefix_matches_remain = any(
+                            other is not state and other.obj.rid.startswith(rid)
+                            for other in self.rid_to_state.values()
+                        )
+                        if not prefix_matches_remain:
+                            # An exact wait covers this instance until it resolves
+                            # or is refused; preserve independent disconnect intent.
+                            self._cancel_retirement_deferred_aborts[instance_id] = state
+                            return
+                        # The ordinary AbortReq also covers prefix-related RIDs,
+                        # which the exact-instance retirement does not own.
+                        cancellation_id = self._cancel_retirement_wait_instance_ids.pop(
+                            instance_id
+                        )
+                        if (
+                            self._cancel_retirement_abort_marks.get(cancellation_id)
+                            is state
+                        ):
+                            self._cancel_retirement_abort_marks.pop(cancellation_id)
+                        self._cancel_retirement_deferred_aborts.pop(instance_id, None)
+                    else:
+                        return
                 newly_aborted = True
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:

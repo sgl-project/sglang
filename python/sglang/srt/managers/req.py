@@ -305,6 +305,9 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    # Class defaults keep ordinary requests free of feature-only instance writes.
+    request_instance_id: Optional[str] = None
+    retraction_aborted: bool = False
     dllm_config: Optional[DllmConfig] = None
     # Class defaults keep ordinary requests free of feature-only instance writes.
     request_instance_id: Optional[str] = None

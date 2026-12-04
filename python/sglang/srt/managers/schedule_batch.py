@@ -1466,25 +1466,31 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             if self.release_req(idx, len(sorted_indices), request_retirer):
                 retracted_reqs.append(req)
             else:
-                # No backup or rebuild exists and the device KV is already freed.
-                if get_disagg().disaggregation_mode != "decode":
-                    message = unresumable_abort_message()
-                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                elif (
-                    get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-                ):
-                    message = "Retraction host KV pool exhausted. Aborting the request."
-                    status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-                else:
-                    message = (
-                        "Retracted under decode memory pressure without a KV "
-                        "backup. Retry later."
-                    )
-                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                req.request_finish(FINISH_ABORT(message, status_code=status_code))
+                if req.to_finish is None:
+                    # No backup or rebuild exists and the device KV is already freed.
+                    if get_disagg().disaggregation_mode != "decode":
+                        message = unresumable_abort_message()
+                        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+                    elif (
+                        get_disagg().disaggregation_decode_retraction_backup
+                        == "host_pool"
+                    ):
+                        message = (
+                            "Retraction host KV pool exhausted. Aborting the request."
+                        )
+                        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+                    else:
+                        message = (
+                            "Retracted under decode memory pressure without a KV "
+                            "backup. Retry later."
+                        )
+                        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+                    req.request_finish(FINISH_ABORT(message, status_code=status_code))
                 reqs_to_abort.append(req)
                 logger.warning(
-                    "retract_decode: aborted request %s: %s", req.rid, message
+                    "retract_decode: aborted request %s: %s",
+                    req.rid,
+                    req.to_finish.message,
                 )
 
         if len(sorted_indices) <= 1 and not self.check_decode_mem(

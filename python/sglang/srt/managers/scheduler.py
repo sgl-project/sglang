@@ -113,7 +113,10 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
 )
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
@@ -806,14 +809,22 @@ class Scheduler(
         # its ingress transport.
         self.maybe_init_rust_server(port_args)
 
-        # Init prefill-decodedisaggregation
-        self.init_disaggregation()
-
         # Init overlap schedule
         self.init_overlap()
 
         # Init Unlimited-OCR document-window hooks and crop transfer
         self.maybe_init_uocr_runtime()
+
+        self.init_output_streamer()
+
+        self.init_beam_coordinator()
+
+        self.init_request_retirer()
+
+        self.maybe_wire_uniboost_gamma_ada()
+
+        # Init PD disaggregation; its queues take the request retirer.
+        self.init_disaggregation()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -854,14 +865,6 @@ class Scheduler(
         self.init_load_inquirer()
 
         self.init_kv_weight_version_tracker()
-
-        self.init_output_streamer()
-
-        self.init_beam_coordinator()
-
-        self.init_request_retirer()
-
-        self.maybe_wire_uniboost_gamma_ada()
 
         self.init_deferred_responses()
 
@@ -1573,7 +1576,9 @@ class Scheduler(
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
-        self._pending_chunked_abort_target = None
+        # Whether the deferred chunk abort captured one object: a receipt's
+        # cancellation retries against it, legacy dispatch prefix-matches.
+        self._pending_chunked_abort_targeted = False
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -1775,6 +1780,10 @@ class Scheduler(
 
         configure_gc_logging("Scheduler")
 
+    @property
+    def disaggregation_mode(self) -> DisaggregationMode:
+        return current_disaggregation_mode()
+
     def init_disaggregation(self):
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
@@ -1784,7 +1793,6 @@ class Scheduler(
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
 
-        self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -1809,11 +1817,15 @@ class Scheduler(
         # A DFLASH draft KV ring is sent as its own state, not as draft KV pages.
         draft_kv_ring = None
         draft_token_to_kv_pool = None
+        corrector_context = None
+        corrector_on_wire = False
         if self.draft_worker is not None:
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:
                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
+            corrector_context = getattr(self.draft_worker, "corrector_context", None)
+            corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
 
         if self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the
@@ -1865,6 +1877,7 @@ class Scheduler(
                 req_to_metadata_buffer_idx_allocator=self.req_to_metadata_buffer_idx_allocator,
                 metadata_buffers=self.disagg_metadata_buffers,
                 scheduler=self,
+                request_retirer=self.request_retirer,
                 tree_cache=self.tree_cache,
             )
 
@@ -1876,6 +1889,7 @@ class Scheduler(
                 req_to_metadata_buffer_idx_allocator=self.req_to_metadata_buffer_idx_allocator,
                 metadata_buffers=self.disagg_metadata_buffers,
                 scheduler=self,
+                request_retirer=self.request_retirer,
                 transfer_queue=self.disagg_decode_transfer_queue,
                 tree_cache=self.tree_cache,
                 gpu_id=get_device().gpu_id,
@@ -1884,6 +1898,8 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+                corrector_context=corrector_context,
+                corrector_on_wire=corrector_on_wire,
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -1912,9 +1928,12 @@ class Scheduler(
                 bootstrap_port=get_disagg().disaggregation_bootstrap_port,
                 max_total_num_tokens=self.max_total_num_tokens,
                 scheduler=self,
+                request_retirer=self.request_retirer,
                 scheduler_stage_metrics=self.scheduler_stage_metrics,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+                corrector_context=corrector_context,
+                corrector_on_wire=corrector_on_wire,
             )
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
@@ -3035,7 +3054,6 @@ class Scheduler(
 
     def init_invariant_checker(self) -> None:
         self.invariant_checker = SchedulerInvariantChecker(
-            disaggregation_mode=self.disaggregation_mode,
             page_size=self.logical_page_size,
             tree_cache=self.tree_cache,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -3115,7 +3133,6 @@ class Scheduler(
         if is_cp_sharded_padded():
             global_tokens = from_cp_sharded(global_tokens)
         self.load_inquirer = SchedulerLoadInquirer(
-            disaggregation_mode=self.disaggregation_mode,
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
             max_running_requests=self.max_running_requests,
@@ -3178,7 +3195,6 @@ class Scheduler(
             server_args=self.server_args,
             is_generation=self.is_generation,
             spec_algorithm=self.spec_algorithm,
-            disaggregation_mode=self.disaggregation_mode,
             skip_tokenizer_init=self.skip_tokenizer_init,
             enable_hicache_storage=lambda: (
                 self.enable_hicache_storage or self.enable_lmcache
@@ -3192,7 +3208,6 @@ class Scheduler(
 
     def init_deferred_responses(self) -> None:
         self.deferred_responses = DeferredResponses(
-            disaggregation_mode=self.disaggregation_mode,
             output_streamer=self.output_streamer,
             request_retirer=self.request_retirer,
             send_abort=lambda req, finished_reason: self.send_abort_output(
@@ -3249,7 +3264,6 @@ class Scheduler(
         processor_class = get_batch_result_processor_class()
         self.batch_result_processor = processor_class(
             is_generation=self.is_generation,
-            disaggregation_mode=self.disaggregation_mode,
             model_config=self.model_config,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
@@ -4547,19 +4561,17 @@ class Scheduler(
             # it. Drop the marker once the request is actually gone.
             if req.finished() or not req.kv.holds_kv:
                 self._pending_chunked_abort_req = None
-                self._pending_chunked_abort_target = None
+                self._pending_chunked_abort_targeted = False
                 if self.enable_cancel_retirement_receipts:
                     self._check_cancellation_retirements()
                 return
             # The request moved to another scheduler queue after abort_request
             # deferred it, so retry against its current location.
             target = (
-                req
-                if getattr(self, "_pending_chunked_abort_target", None) is req
-                else None
+                req if getattr(self, "_pending_chunked_abort_targeted", False) else None
             )
             self._pending_chunked_abort_req = None
-            self._pending_chunked_abort_target = None
+            self._pending_chunked_abort_targeted = False
             # Only receipt cancellation captures an object. Legacy prefix and
             # PD transport dispatch retain their existing retry semantics.
             self.abort_request(AbortReq(rid=req.rid), target=target)
@@ -4577,7 +4589,7 @@ class Scheduler(
         )
 
         self._pending_chunked_abort_req = None
-        self._pending_chunked_abort_target = None
+        self._pending_chunked_abort_targeted = False
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
         if self.enable_cancel_retirement_receipts:
             self._check_cancellation_retirements()
@@ -5061,7 +5073,6 @@ class Scheduler(
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
-            request_retirer=self.request_retirer,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
@@ -5176,7 +5187,7 @@ class Scheduler(
 
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                    req, self.request_retirer
                 ):
                     break
 
@@ -7267,8 +7278,9 @@ class Scheduler(
                     entry, now + CANCELLATION_RETIREMENT_RETRY_S
                 )
 
-        for entry in list(self._cancellation_retirement_pending.values()):
-            self._check_cancellation_retirement(entry, now)
+        if self._cancellation_retirement_pending:
+            for entry in list(self._cancellation_retirement_pending.values()):
+                self._check_cancellation_retirement(entry, now)
 
     def _iter_cancellation_retirement_candidates(self):
         for requests in self.request_lists().values():
@@ -7433,7 +7445,7 @@ class Scheduler(
                 else recv_req.matches(chunked_req.rid)
             ):
                 self._pending_chunked_abort_req = chunked_req
-                self._pending_chunked_abort_target = target
+                self._pending_chunked_abort_targeted = target is not None
 
     def abort_request(
         self,
@@ -7441,10 +7453,10 @@ class Scheduler(
         target: Optional[Req] = None,
         check_retirements: bool = True,
     ):
-        # Encoder waiters were already aborted in arrival order by
-        # mm_receiver.process_waiting_requests; scanning them again here would
-        # also hit requests that arrived after this AbortReq.
         if target is None:
+            # Encoder waiters were already aborted in arrival order by
+            # mm_receiver.process_waiting_requests; scanning them again here would
+            # also hit requests that arrived after this AbortReq.
             for request_list in self.request_lists().values():
                 request_list.abort(recv_req)
         else:
@@ -7902,22 +7914,6 @@ class Scheduler(
 
     def handle_pd_role_switch(self, recv_req: PdRoleSwitchReqInput):
         return role_switch.handle_pd_role_switch(self, recv_req)
-
-    def _sync_disaggregation_mode_to_subcomponents(self):
-        # Push the (possibly flipped) mode into sub-components that cache it.
-        # object.__setattr__ because some are frozen dataclasses.
-        for name in (
-            "invariant_checker",
-            "load_inquirer",
-            "output_streamer",
-            "batch_result_processor",
-            "deferred_responses",
-        ):
-            comp = getattr(self, name, None)
-            if comp is not None and hasattr(comp, "disaggregation_mode"):
-                object.__setattr__(
-                    comp, "disaggregation_mode", self.disaggregation_mode
-                )
 
     def expert_distribution_handle(self, recv_req: ExpertDistributionReq):
         action = recv_req.action
