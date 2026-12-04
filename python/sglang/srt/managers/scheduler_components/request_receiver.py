@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -110,6 +111,15 @@ class SchedulerRequestReceiver:
 
     def wait_for_progress(self) -> None:
         pass
+
+    def wait_for_input(self, timeout_ms: int) -> None:
+        """Block until the tokenizer socket has input or timeout_ms passes;
+        without a zmq socket, only yield."""
+        if isinstance(self.recv_from_tokenizer, zmq.Socket):
+            self.recv_from_tokenizer.poll(timeout_ms)
+        else:
+            # A sleep here could not be ended by a request on the Rust ring.
+            time.sleep(0)
 
     def close(self) -> None:
         pass
