@@ -848,22 +848,25 @@ def _ulysses_attention_pipelined(
 def _pipelined_qkv_all_to_all(attention, x, x_fp8, group, qkv_chunks, o_chunks):
     """Per QKV chunk: projection on the main stream, its q|k|v all-to-all on the side stream straight into
     ``recv`` [world, rows, q|k|v] (the unchunked all-to-all's layout); the gate is kept per output chunk
-    as [world, chunk rows, gate]."""
+    as [world, chunk rows, gate].
+
+    The side stream's buffers are allocated on the main stream and kept referenced until the main stream
+    waits for the side stream, so their frees are stream-ordered without ``record_stream`` on them."""
     world, rows = group.world_size, x.shape[0]
     qkv_width = attention.q_size + 2 * attention.kv_size
     xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
     main, comm = torch.cuda.current_stream(), _sp_comm_stream()
     recv = x.new_empty((world, rows, qkv_width))
-    recv.record_stream(comm)
     gates = [x.new_empty((world, hi - lo, attention.q_size)) for lo, hi in o_chunks]
+    sends = []
     for lo, hi in qkv_chunks:
         qkv = fp8_prefill_gemm(xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8)
         qkv = qkv.view(hi - lo, world, -1)
         send = qkv.new_empty((world, hi - lo, qkv_width))
+        sends.append(send)
         _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
         comm.wait_stream(main)
         with torch.cuda.stream(comm):
-            send.record_stream(comm)
             # Sender s's chunk rows land at recv[s, lo:hi], each a contiguous block.
             dist.all_to_all(
                 list(recv[:, lo:hi].unbind(0)),
@@ -883,17 +886,21 @@ def _pipelined_qkv_all_to_all(attention, x, x_fp8, group, qkv_chunks, o_chunks):
 
 def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
     """Output all-to-all of ``out`` [world * rows, this rank's heads] per row chunk on the side stream; each
-    chunk's norm-gate + O projection runs on the main stream as soon as it lands."""
+    chunk's norm-gate + O projection runs on the main stream as soon as it lands.
+
+    The receive buffers are allocated on the main stream, which waits for every chunk before it uses or frees
+    ``out`` and ``heads`` (stream-ordered frees, as in ``_pipelined_qkv_all_to_all``)."""
     world = group.world_size
     out = out.view(world, -1, out.shape[-1])
     main, comm = torch.cuda.current_stream(), _sp_comm_stream()
     result = out.new_empty((out.shape[1], hidden))
+    heads_chunks = [
+        out.new_empty((world, hi - lo, out.shape[-1])) for lo, hi in o_chunks
+    ]
     comm.wait_stream(main)
     received = []
     with torch.cuda.stream(comm):
-        out.record_stream(comm)
-        for lo, hi in o_chunks:
-            heads = out.new_empty((world, hi - lo, out.shape[-1]))
+        for (lo, hi), heads in zip(o_chunks, heads_chunks):
             dist.all_to_all(
                 list(heads.unbind(0)),
                 list(out[:, lo:hi].unbind(0)),
@@ -902,7 +909,6 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
             received.append((heads, comm.record_event()))
     for (lo, hi), (heads, ready), gate in zip(o_chunks, received, gates):
         main.wait_event(ready)
-        heads.record_stream(main)
         xq, xs = quantize_head_rows_fp8(_gated_heads(attention, heads, gate))
         # Written in place: a per-chunk copy runs at a sixth of its speed next to the RCCL kernels.
         _fp8_prefill_gemm_into(result[lo:hi], xq, xs, attention.ulysses_o_fp8)
