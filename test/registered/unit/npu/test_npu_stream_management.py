@@ -14,7 +14,6 @@ class TestNpuStreamManagement(unittest.TestCase):
     def setUp(self):
         sm.cmo_stream = None
         sm.share_stream = None
-        sm.routed_stream = None
         sm.indexer_weight_stream = None
 
     def test_share_stream_lifecycle(self):
@@ -23,17 +22,15 @@ class TestNpuStreamManagement(unittest.TestCase):
         self.assertIs(sm.get_share_stream(), fake)
         sm.wait_share_stream()  # should not raise when stream set
 
-    def test_routed_stream_lifecycle(self):
-        fake = MagicMock(name="routed_stream")
-        sm.set_routed_stream(fake)
-        self.assertIs(sm.get_routed_stream(), fake)
-
     def test_cmo_stream_setters(self):
         fake = MagicMock(name="cmo_stream")
         sm.set_cmo_stream(fake)
         self.assertIs(sm.get_cmo_stream(), fake)
 
-    @patch("sglang.srt.hardware_backend.npu.stream_management.torch.npu")
+    @patch(
+        "sglang.srt.hardware_backend.npu.stream_management.torch.npu",
+        create=True,
+    )
     def test_get_indexer_weight_stream_lazy_init(self, mock_npu):
         mock_npu.Stream.return_value = MagicMock(name="idx_stream")
         s1 = sm.get_indexer_weight_stream()

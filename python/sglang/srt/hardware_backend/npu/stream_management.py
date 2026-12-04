@@ -7,7 +7,6 @@ import torch
 
 cmo_stream = None
 share_stream = None
-routed_stream = None
 indexer_weight_stream = None
 
 
@@ -67,7 +66,7 @@ def wait_cmo_stream():
         torch.npu.current_stream().wait_stream(stream)
 
 
-# --- Shared / routed expert streams ---
+# --- Shared expert streams ---
 
 
 def get_share_stream():
@@ -79,23 +78,8 @@ def set_share_stream(stream):
     share_stream = stream
 
 
-def get_routed_stream():
-    return routed_stream
-
-
-def set_routed_stream(stream):
-    global routed_stream
-    routed_stream = stream
-
-
 def wait_share_stream():
     stream = get_share_stream()
-    if stream is not None:
-        _device_module().current_stream().wait_stream(stream)
-
-
-def wait_routed_stream():
-    stream = get_routed_stream()
     if stream is not None:
         _device_module().current_stream().wait_stream(stream)
 
@@ -111,18 +95,7 @@ def process_shared_expert(hidden_states, forward_func):
         return forward_func(hidden_states)
 
 
-def process_routed_expert(hidden_states, topk_output, forward_func):
-    stream = get_routed_stream()
-    dev = _device_module()
-    if stream is None:
-        stream = dev.Stream()
-        set_routed_stream(stream)
-    stream.wait_stream(dev.current_stream())
-    with dev.stream(stream):
-        return forward_func(hidden_states, topk_output)
-
-
-# Backward-compatible alias used by qwen2_moe via cmo.py
+# Backward-compatible alias used by qwen2_moe
 shared_expert_on_independent_stream = process_shared_expert
 
 

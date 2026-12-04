@@ -1023,7 +1023,7 @@ class C4IndexerAscendBackendMixin:
         q_lora_ready,
         skip_compressor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from sglang.srt.hardware_backend.npu.utils import (
+        from sglang.srt.hardware_backend.npu.stream_management import (
             get_indexer_weight_stream,
         )
 
