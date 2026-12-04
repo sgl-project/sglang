@@ -290,6 +290,12 @@ for _mod, _fn in (
     register_op(f"attention.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
 register_op(
+    "attention.dsa_union_dedup",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.attention.dsa.union_dedup:union_dedup",
+)
+register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )
 # Exactly the architectures DeepSelect and the Step5 block selector target.

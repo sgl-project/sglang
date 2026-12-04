@@ -38,6 +38,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.attention.dsa.union_dedup import (
+    union_dedup,
+    union_dedup_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,84 +129,10 @@ def _sparse_mla_prefill_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Union path: G adjacent tokens share one gathered KV set. Per group, the G*K
-# selected rows are sorted and deduplicated on the device, and an ownership bit
-# per unique row lets the kernel below restore each token's own softmax
-# support. The cost is O(G*K*log K) per group whatever the KV span, so
-# nothing here depends on the index range, reads back to the host, or
-# persists across calls.
+# Union path: G adjacent tokens share one gathered KV set. Per group, union_dedup
+# collects the distinct selected rows and an ownership bit per row, which lets the
+# kernel below restore each token's own softmax support.
 # ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _union_dedup_kernel(
-    sorted_ptr,
-    uidx_ptr,
-    ubits_ptr,
-    ulen_ptr,
-    K: tl.constexpr,
-    G: tl.constexpr,
-    LOG_K: tl.constexpr,
-):
-    # One program per group of G tokens whose K selected rows are each sorted
-    # ascending (-1 pads sort first). Token i emits row v if no earlier token
-    # selected it; its ownership bits OR in every token that did. Membership is
-    # a vectorised lower_bound over the other token's list, which stays in L1.
-    g = tl.program_id(0).to(tl.int64)
-    grp = sorted_ptr + g * G * K
-    n = tl.arange(0, K)
-    cursor = tl.zeros([], tl.int32)
-    for i in tl.static_range(G):
-        v = tl.load(grp + i * K + n)
-        valid = v >= 0
-        bits = tl.where(valid, 1 << i, 0).to(tl.int32)
-        first = valid
-        for j in tl.static_range(G):
-            if j != i:
-                lst = grp + j * K
-                lo = tl.zeros([K], tl.int32)
-                hi = tl.full([K], K, tl.int32)
-                for _ in tl.static_range(LOG_K):
-                    mid = (lo + hi) // 2
-                    m = tl.load(lst + mid, mask=mid < K, other=2147483647)
-                    lt = m < v
-                    lo = tl.where(lt, mid + 1, lo)
-                    hi = tl.where(lt, hi, mid)
-                found = (tl.load(lst + lo, mask=lo < K, other=-2) == v) & valid
-                bits |= tl.where(found, 1 << j, 0).to(tl.int32)
-                if j < i:
-                    first = first & (found == 0)
-        wpos = cursor + tl.cumsum(first.to(tl.int32), axis=0) - first.to(tl.int32)
-        tl.store(uidx_ptr + g * (G * K) + wpos, v, mask=first)
-        tl.store(ubits_ptr + g * (G * K) + wpos, bits, mask=first)
-        cursor += tl.sum(first.to(tl.int32))
-    tl.store(ulen_ptr + g, cursor)
-
-
-# Per-group unique rows and ownership bits for [NG*G, K] indices: uidx [NG, G*K]
-# int32 holds each group's distinct rows in its first ulen[g] slots (token-major,
-# each token's new rows ascending, the rest unspecified), ubits [NG, G*K] int32
-# has bit i set when token i selected the row, ulen [NG] int32. torch sorts each
-# K-wide row in shared memory; one Triton pass does the cross-token membership.
-def _union_dedup(idx_main, G):
-    T_main, K = idx_main.shape
-    NG = T_main // G
-    srt = torch.sort(idx_main, dim=1)[0]
-    uidx = torch.empty(NG, G * K, dtype=torch.int32, device=idx_main.device)
-    ubits = torch.empty_like(uidx)
-    ulen = torch.empty(NG, dtype=torch.int32, device=idx_main.device)
-    _union_dedup_kernel[(NG,)](
-        srt,
-        uidx,
-        ubits,
-        ulen,
-        K=K,
-        G=G,
-        # log2(K) + 1 halvings: the last one resolves a one-element interval.
-        LOG_K=K.bit_length(),
-        num_warps=16 if G == 4 else 8,  # swept on SM90 at K=2048
-    )
-    return uidx, ubits, ulen
 
 
 @triton.jit
@@ -283,13 +213,13 @@ def _union_path(*, q, kv, indices, sm_scale, d_v, out, G, union_config):
     # stop at 32 rows. The backend validator rejects the same shapes at startup.
     if G < 2 or rows < 16 or rows > 32 or rows & (rows - 1):
         return False
-    if K & (K - 1):  # the dedup kernel tiles each token's list with tl.arange(0, K)
+    if not union_dedup_supported(group=G, topk=K, num_rows=kv.shape[0]):
         return False
     T_main = (T // G) * G
     if T_main == 0:
         return False
     NG = T_main // G
-    uidx, ubits, ulen = _union_dedup(idx_main=indices[:T_main], G=G)
+    uidx, ubits, ulen = union_dedup(indices[:T_main], G)
     U_STRIDE = G * K
     if union_config is not None:
         bn, warps, stages = union_config

@@ -10,9 +10,9 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
     _FIT_TILE,
-    _union_dedup,
     sparse_mla_prefill,
 )
+from sglang.kernels.ops.attention.dsa.union_dedup import union_dedup
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -170,7 +170,7 @@ class TestDSATritonSparseMLAPrefill(CustomTestCase):
         idx = _overlapping_indices(3 * G, K, S, g)
         idx[1, 40:] = -1  # a ragged row in the first group
         idx[9, :] = -1  # a token with no selection at all
-        uidx, ubits, ulen = _union_dedup(idx, G)
+        uidx, ubits, ulen = union_dedup(idx, G)
         self.assertEqual(tuple(uidx.shape), (3, G * K))
         for grp in range(3):
             rows = {}
