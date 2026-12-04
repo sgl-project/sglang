@@ -2,8 +2,9 @@
 
 Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
-SM90 (Hopper): full support — decode, prefill, MTP.  State dtype: fp32.
+SM90 (Hopper): full support — decode, prefill, MTP.
 SM100 (Blackwell): full support — decode, prefill, MTP.
+MTP verify runs FlashInfer's fp32-state or bf16-state kernel, by the pool dtype.
 
 Requires flashinfer >= 0.6.14.
 """
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 
@@ -233,6 +234,42 @@ def is_flashinfer_gdn_prefill_available() -> bool:
     return bool(available and prefill_fn is not None)
 
 
+def _adapt_bf16_mtp_fn(mtp_bf16_fn):
+    """Give the bf16-state MTP kernel the fp32 kernel's call signature."""
+
+    def _mtp_bf16_adapted(
+        q,
+        k,
+        v,
+        initial_state,
+        initial_state_indices,
+        A_log,
+        a,
+        dt_bias,
+        b,
+        use_qk_l2norm=True,
+        **kw,
+    ):
+        out = mtp_bf16_fn(
+            A_log=A_log.float(),
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=initial_state,
+            initial_state_indices=initial_state_indices,
+            use_qk_l2norm_in_kernel=use_qk_l2norm,
+            **kw,
+        )
+        return out, None
+
+    return _mtp_bf16_adapted
+
+
 # ---------------------------------------------------------------------------
 # Kernel implementation
 # ---------------------------------------------------------------------------
@@ -256,7 +293,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         (
             available,
             self._prefill_fn,
-            self._mtp_fn,
+            self._mtp_fp32_fn,
             self._decode_fn,
             mtp_bf16_fn,
         ) = _get_flashinfer_gdn_kernels()
@@ -291,42 +328,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
         if sm_major == 9 and self._prefill_fn is None:
             raise RuntimeError("FlashInfer GDN prefill kernel is unavailable.")
-        if self._mtp_fn is None:
+        if self._mtp_fp32_fn is None:
             raise RuntimeError("FlashInfer GDN MTP (verify) kernel is unavailable.")
-
-        if self.use_state_pool and mtp_bf16_fn is not None:
-            # Adapt bf16 kernel to fp32 kernel interface so target_verify needs no branching.
-            def _mtp_bf16_adapted(
-                q,
-                k,
-                v,
-                initial_state,
-                initial_state_indices,
-                A_log,
-                a,
-                dt_bias,
-                b,
-                use_qk_l2norm=True,
-                **kw,
-            ):
-                out = mtp_bf16_fn(
-                    A_log=A_log.float(),
-                    a=a,
-                    dt_bias=dt_bias,
-                    softplus_beta=1.0,
-                    softplus_threshold=20.0,
-                    q=q,
-                    k=k,
-                    v=v,
-                    b=b,
-                    initial_state_source=initial_state,
-                    initial_state_indices=initial_state_indices,
-                    use_qk_l2norm_in_kernel=use_qk_l2norm,
-                    **kw,
-                )
-                return out, None
-
-            self._mtp_fn = _mtp_bf16_adapted
+        self._mtp_bf16_fn = (
+            None if mtp_bf16_fn is None else _adapt_bf16_mtp_fn(mtp_bf16_fn)
+        )
 
         logger.info("Using FlashInfer GDN kernels")
 
@@ -415,6 +421,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 self._alignment_fallback_warned = True
             return False
         return True
+
+    def _select_mtp_fn(self, state_dtype: torch.dtype) -> tuple[Callable, bool]:
+        # FlashInfer's fp32 MTP entry point asserts a float32 pool and the
+        # bf16-state kernel a bfloat16 one, on SM90 and SM100 alike.
+        if state_dtype == torch.bfloat16 and self._mtp_bf16_fn is not None:
+            return self._mtp_bf16_fn, True
+        return self._mtp_fp32_fn, False
 
     def _prepare_verify_intermediate_buffer(
         self,
@@ -841,12 +854,12 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 "FlashInfer GDN MTP kernel requires a, b, A_log, dt_bias."
             )
 
+        mtp_fn, uses_bf16_mtp = self._select_mtp_fn(ssm_states.dtype)
         intermediate_states_buffer_mtp = intermediate_states_buffer
         copy_verify_intermediate_back = False
-        if intermediate_states_buffer is not None and (
-            self.use_state_pool or stable_rows
-        ):
-            # FlashInfer writes positional rows; isolate them in exact-B scratch.
+        # FlashInfer writes positional rows; isolate them in exact-B scratch.
+        # The bf16 kernel asserts an exact-B workspace, the fp32 one only >= B.
+        if intermediate_states_buffer is not None and (uses_bf16_mtp or stable_rows):
             (
                 intermediate_states_buffer_mtp,
                 copy_verify_intermediate_back,
@@ -901,7 +914,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             "verify_cache_indices", cache_indices
         )
 
-        output_fi, _ = self._mtp_fn(
+        output_fi, _ = mtp_fn(
             q=query_mtp,
             k=key_mtp,
             v=value_mtp,
