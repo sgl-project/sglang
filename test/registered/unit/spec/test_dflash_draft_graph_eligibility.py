@@ -33,6 +33,7 @@ class TestDSpineDraftGraphEligibility(unittest.TestCase):
         worker._tp_sync.available_memory_gb.return_value = 2.0
         worker.draft_parallel_layout = None
         worker.draft_model = SimpleNamespace(requires_draft_sampler_for_graph=True)
+        worker.corrector = None
         worker._draft_worker = Mock()
         worker.draft_model_runner = SimpleNamespace(capture_tail_hooks=[])
         with (
