@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import weakref
 from copy import copy
 from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
@@ -23,6 +24,11 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     prepare_kv_shard_forward,
 )
 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profile
+from sglang.srt.layers.attention.qsa.flashinfer_prefill import (
+    QSAFlashInferPrefillCache,
+    is_flashinfer_qsa_prefill_supported,
+    qsa_sparse_paged_prefill_flashinfer,
+)
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -415,12 +421,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         config = getattr(model_config, "hf_text_config", None)
         if config is None:
             config = getattr(model_config, "hf_config", None)
+        text_cfg = getattr(config, "text_config", None) or config
         self.qsa_profile = parse_qsa_profile(config)
         req_pool = getattr(runner, "req_to_token_pool", None)
         self.compress_ratio = (
             self.qsa_profile.compress_ratio
             if self.qsa_profile is not None
-            else int(getattr(config, "indexer_compress_ratio", 4))
+            else int(getattr(text_cfg, "indexer_compress_ratio", 4))
         )
         self.req_to_token = getattr(req_pool, "req_to_token", None)
         self.req_to_token_pool = req_pool
@@ -453,6 +460,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
+        self._flashinfer_prefill_cache = QSAFlashInferPrefillCache()
+        self._flashinfer_prefill_step_cache = None
+        self._flashinfer_prefill_tp_q_heads = self._resolve_flashinfer_tp_q_heads(
+            runner, model_config, text_cfg
+        )
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1074,8 +1086,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             compress_group_ring_locs=compress_group_ring_locs,
             extend_rope_matrix=extend_rope_matrix,
             defer_block_expansion=(
-                self._can_defer_block_expansion(forward_batch.forward_mode)
-                and decode_logical_positions is not None
+                (
+                    self._can_defer_block_expansion(forward_batch.forward_mode)
+                    and decode_logical_positions is not None
+                )
+                or self._can_defer_extend_block_expansion(forward_batch)
             ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
             prefill_row_starts=prefill_row_starts,
@@ -1098,6 +1113,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def init_forward_metadata(self, forward_batch):
+        self._flashinfer_prefill_step_cache = None
         if self._cp_kv_pending is not None:
             # Left by a forward that failed before its attention: join it
             # before this stream issues further collectives on the CP group.
@@ -1120,12 +1136,41 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ).to(torch.int32),
             )
         self.forward_metadata = metadata
+        if (
+            metadata.indexer_metadata.defer_block_expansion
+            and forward_batch.forward_mode.is_extend()
+            and not self._is_speculative_paged_mode(forward_batch.forward_mode)
+            and self.token_to_kv_pool is not None
+            and self.req_to_token_pool is not None
+            and getattr(forward_batch, "extend_seq_lens_cpu", None) is not None
+            and getattr(forward_batch, "seq_lens_cpu", None) is not None
+        ):
+            extend_cpu = forward_batch.extend_seq_lens_cpu
+            num_extend_reqs = (
+                extend_cpu.numel()
+                if isinstance(extend_cpu, torch.Tensor)
+                else len(extend_cpu)
+            )
+            num_valid_rows = int(sum(int(x) for x in extend_cpu))
+            if (
+                num_extend_reqs == metadata.sequence_lengths.numel()
+                and 0 < num_valid_rows <= metadata.token_to_batch_idx.numel()
+            ):
+                page_size = self._get_kv_page_size()
+                self._get_or_build_flashinfer_prefill_step(
+                    forward_batch,
+                    metadata,
+                    forward_batch.seq_lens.device,
+                    num_valid_rows,
+                    page_size,
+                )
 
     def init_forward_metadata_out_graph(
         self,
         forward_batch,
         in_capture: bool = False,
     ):
+        self._flashinfer_prefill_step_cache = None
         if in_capture:
             num_tokens = (
                 forward_batch.input_ids.shape[0]
@@ -1747,6 +1792,101 @@ class QwenSparseAttnBackend(AttentionBackend):
             and (forward_mode.is_decode() or forward_mode.is_target_verify())
         )
 
+    @staticmethod
+    def _resolve_flashinfer_tp_q_heads(runner, model_config, text_cfg) -> int:
+        try:
+            attn_tp_size = int(get_parallel().attn_tp_size)
+        except (AttributeError, RuntimeError, ValueError):
+            attn_tp_size = int(getattr(runner, "tp_size", 1) or 1)
+        if attn_tp_size <= 0:
+            attn_tp_size = 1
+        if model_config is not None and callable(
+            getattr(model_config, "get_num_attention_heads", None)
+        ):
+            if (
+                not hasattr(model_config, "num_attention_heads")
+                or (getattr(model_config, "num_attention_heads") or 0) > 0
+            ):
+                return int(model_config.get_num_attention_heads(attn_tp_size))
+        total_q_heads = int(
+            getattr(text_cfg, "num_attention_heads", 0)
+            or getattr(model_config, "num_attention_heads", 0)
+            or 0
+        )
+        if total_q_heads <= 0:
+            return 0
+        return max(1, total_q_heads // attn_tp_size)
+
+    def _get_kv_storage(self):
+        pool = self.token_to_kv_pool
+        if pool is None:
+            return None
+        if type(pool) in (HybridLinearKVPool, QSATokenToKVPool):
+            return pool.full_kv_pool
+        return pool
+
+    def _get_kv_page_size(self) -> int:
+        pool = self.token_to_kv_pool
+        if pool is None:
+            return 1
+        storage = self._get_kv_storage()
+        return int(
+            getattr(pool, "page_size", None) or getattr(storage, "page_size", None) or 1
+        )
+
+    def _get_flashinfer_prefill_pool_geometry(self):
+        storage = self._get_kv_storage()
+        if storage is None or getattr(storage, "use_hnd", False):
+            return None
+        return (
+            storage.dtype,
+            int(getattr(storage, "head_dim", 0)),
+            int(getattr(storage, "head_num", 0)),
+            self._get_kv_page_size(),
+        )
+
+    def _can_defer_extend_block_expansion(self, forward_batch) -> bool:
+        """Whether extend keeps compact block indices for FlashInfer prefill."""
+        if (
+            not self._fused_kv_pool_eligible
+            or self.qsa_profile is None
+            or self._kv_shard_pool is not None
+            or self._mtp_shared_sparse_indices is not None
+            or self.req_to_token_pool is None
+            or _is_npu
+            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        ):
+            return False
+        mode = forward_batch.forward_mode
+        if not mode.is_extend() or self._is_speculative_paged_mode(mode):
+            return False
+        if getattr(
+            forward_batch, "attn_cp_metadata", None
+        ) is not None and is_cp_active(forward_batch):
+            return False
+        storage = self._get_kv_storage()
+        if storage is None or getattr(storage, "use_hnd", False):
+            return False
+        geom = self._get_flashinfer_prefill_pool_geometry()
+        if geom is None:
+            return False
+        kv_dtype, head_dim, kv_heads, page_size = geom
+        q_heads = self._flashinfer_prefill_tp_q_heads
+        if q_heads <= 0:
+            return False
+        runner_dtype = getattr(self.runner, "dtype", None)
+        q_dtype = runner_dtype if isinstance(runner_dtype, torch.dtype) else None
+        return is_flashinfer_qsa_prefill_supported(
+            kv_dtype=kv_dtype,
+            block_size=self.compress_ratio,
+            block_topk=self.qsa_profile.block_topk,
+            head_dim=head_dim,
+            num_q_heads=q_heads,
+            num_kv_heads=kv_heads,
+            page_size=page_size,
+            q_dtype=q_dtype,
+        )
+
     def _uses_block_indices(self, indices):
         return (
             self.qsa_profile is not None
@@ -1832,6 +1972,158 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
+    @staticmethod
+    def _resolve_extend_seq_lens_cpu(
+        forward_batch,
+        metadata: Optional[QwenSparseAttnMetadata] = None,
+    ) -> Tuple[List[int], List[int]]:
+        extend_seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if extend_seq_lens_cpu is not None:
+            extend_vals = (
+                extend_seq_lens_cpu.tolist()
+                if isinstance(extend_seq_lens_cpu, torch.Tensor)
+                else extend_seq_lens_cpu
+            )
+            extend_lens = [int(x) for x in extend_vals]
+        else:
+            extend_seq_lens = getattr(forward_batch, "extend_seq_lens", None)
+            if extend_seq_lens is None:
+                raise ValueError(
+                    "QSA extend requires extend_seq_lens or extend_seq_lens_cpu"
+                )
+            extend_lens = [int(x) for x in extend_seq_lens.cpu().tolist()]
+        num_reqs = len(extend_lens)
+        if metadata is not None and num_reqs != metadata.sequence_lengths.numel():
+            raise ValueError(
+                "QSA extend request count mismatch: "
+                f"extend_seq_lens={num_reqs}, "
+                f"metadata={metadata.sequence_lengths.numel()}"
+            )
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if seq_lens_cpu is not None:
+            seq_vals = (
+                seq_lens_cpu.tolist()
+                if isinstance(seq_lens_cpu, torch.Tensor)
+                else seq_lens_cpu
+            )
+            sequence_lens = [int(x) for x in seq_vals[:num_reqs]]
+        else:
+            seq_lens_src = getattr(forward_batch, "seq_lens", None)
+            if seq_lens_src is None and metadata is not None:
+                seq_lens_src = metadata.sequence_lengths
+            if seq_lens_src is None:
+                raise ValueError("QSA extend requires seq_lens or seq_lens_cpu")
+            sequence_lens = [int(x) for x in seq_lens_src[:num_reqs].cpu().tolist()]
+        if len(sequence_lens) != num_reqs:
+            raise ValueError(
+                "QSA extend sequence length count mismatch: "
+                f"seq_lens={len(sequence_lens)}, extend_seq_lens={num_reqs}"
+            )
+        return extend_lens, sequence_lens
+
+    def _get_or_build_flashinfer_prefill_step(
+        self,
+        forward_batch,
+        metadata: QwenSparseAttnMetadata,
+        device: torch.device,
+        num_valid_rows: int,
+        page_size: int,
+    ):
+        """Hoist per-step FlashInfer QSA prefill metadata once across all QSA layers."""
+        key = (device, num_valid_rows, page_size)
+        cached = self._flashinfer_prefill_step_cache
+        if cached is not None:
+            ref, cached_key, state = cached
+            if ref() is forward_batch and cached_key == key:
+                return state
+
+        extend_lens, sequence_lens = self._resolve_extend_seq_lens_cpu(
+            forward_batch, metadata
+        )
+        num_reqs = len(extend_lens)
+        cu_seqlens_q_cpu = torch.tensor([0] + extend_lens, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        if getattr(forward_batch, "extend_seq_lens", None) is not None:
+            extend_lens_gpu = forward_batch.extend_seq_lens[:num_reqs].to(
+                device=device, dtype=torch.int32
+            )
+        else:
+            extend_lens_gpu = torch.tensor(
+                extend_lens, dtype=torch.int32, device=device
+            )
+        if getattr(forward_batch, "seq_lens", None) is not None:
+            seq_lens_gpu = (
+                forward_batch.seq_lens[:num_reqs]
+                .to(device=device, dtype=torch.int32)
+                .contiguous()
+            )
+        else:
+            seq_lens_gpu = torch.tensor(sequence_lens, dtype=torch.int32, device=device)
+        prefix_lens_gpu = (seq_lens_gpu - extend_lens_gpu).clamp_min(0)
+        cu_seqlens_q = F.pad(extend_lens_gpu.cumsum(0), (1, 0)).contiguous()
+
+        req_indices = forward_batch.req_pool_indices[:num_reqs].long()
+        max_seq = max(sequence_lens, default=1)
+        raw_pages = max(1, (max_seq + page_size - 1) // page_size)
+        req_to_token = self.req_to_token_pool.req_to_token
+        max_avail_pages = req_to_token.shape[1] // page_size
+        # Bucket page-table width to 64-page (4096-token) boundaries so repeat
+        # prefills of similar lengths hit the cached FlashInfer wrapper plan.
+        bucket_pages = ((raw_pages + 63) // 64) * 64
+        num_pages = (
+            min(max_avail_pages, bucket_pages)
+            if max_avail_pages >= raw_pages
+            else raw_pages
+        )
+        block_table = (
+            (
+                req_to_token[
+                    req_indices, : num_pages * page_size : page_size
+                ].clamp_min(0)
+                // page_size
+            )
+            .to(torch.int32)
+            .contiguous()
+        )
+
+        token_to_req = (
+            metadata.token_to_batch_idx[:num_valid_rows]
+            .to(device=device, dtype=torch.int32)
+            .contiguous()
+        )
+        token_to_req_long = token_to_req.long()
+        logical_positions = (
+            torch.arange(num_valid_rows, device=device, dtype=torch.int32)
+            - cu_seqlens_q.index_select(0, token_to_req_long)
+            + prefix_lens_gpu.index_select(0, token_to_req_long)
+        ).contiguous()
+        qo_indptr = self._flashinfer_prefill_cache.prepare_qo_indptr(
+            cu_seqlens_q_cpu,
+            num_valid_rows,
+            device=device,
+        )
+        skip_zero_partial_tail = all(
+            s % self.compress_ratio == 0 for s in sequence_lens
+        )
+        state = (
+            block_table,
+            seq_lens_gpu,
+            token_to_req,
+            logical_positions,
+            qo_indptr,
+            skip_zero_partial_tail,
+        )
+        try:
+            self._flashinfer_prefill_step_cache = (
+                weakref.ref(forward_batch),
+                key,
+                state,
+            )
+        except TypeError:
+            self._flashinfer_prefill_step_cache = None
+        return state
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1883,6 +2175,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
         q = q[:num_valid_rows]
+        if num_valid_rows == 0:
+            return self._pad_extend_output(
+                q.new_empty((0, layer.tp_q_head_num * layer.head_dim)),
+                num_output_rows,
+            )
         if layout is None and self._is_speculative_paged_mode(
             forward_batch.forward_mode
         ):
@@ -1926,8 +2223,76 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+        if (
+            save_kv_cache
+            and self._kv_shard_pool is None
+            and self._fused_kv_pool_eligible
+            and self.req_to_token_pool is not None
+            and self._uses_block_indices(topk_indices)
+        ):
+            pool = self.token_to_kv_pool
+            k_buffer = pool.layer_router.read(layer.layer_id).key()
+            v_buffer = pool.layer_router.read(layer.layer_id).value()
+            page_size = self._get_kv_page_size()
+            if (
+                q.ndim == 3
+                and q.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+                and k_buffer.ndim == 3
+                and v_buffer.shape == k_buffer.shape
+                and v_buffer.dtype == k_buffer.dtype
+                and k_buffer.is_contiguous()
+                and v_buffer.is_contiguous()
+                and k_buffer.shape[0] >= page_size
+                and k_buffer.shape[2] == layer.head_dim
+                and is_flashinfer_qsa_prefill_supported(
+                    kv_dtype=k_buffer.dtype,
+                    block_size=self.compress_ratio,
+                    block_topk=topk_indices.shape[1],
+                    head_dim=layer.head_dim,
+                    num_q_heads=layer.tp_q_head_num,
+                    num_kv_heads=k_buffer.shape[1],
+                    page_size=page_size,
+                    q_dtype=q.dtype,
+                )
+            ):
+                metadata = self._resolve_metadata(forward_batch)
+                (
+                    block_table,
+                    seq_lens_tensor,
+                    token_to_req,
+                    logical_positions,
+                    qo_indptr,
+                    skip_zero_partial_tail,
+                ) = self._get_or_build_flashinfer_prefill_step(
+                    forward_batch,
+                    metadata,
+                    q.device,
+                    num_valid_rows,
+                    page_size,
+                )
+                # QSA stores K/V unscaled across all paths (matching
+                # _forward_trtllm_sparse, _forward_extend_cp, and sparse_attn.py).
+                output = qsa_sparse_paged_prefill_flashinfer(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    block_table,
+                    seq_lens_tensor,
+                    topk_indices,
+                    token_to_req,
+                    logical_positions,
+                    page_size=page_size,
+                    block_size=self.compress_ratio,
+                    scale=layer.scaling,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    qo_indptr=qo_indptr,
+                    prefill_cache=self._flashinfer_prefill_cache,
+                    skip_zero_partial_tail=skip_zero_partial_tail,
+                )
+                return self._pad_extend_output(output, num_output_rows)
+
+        extend_lens, sequence_lens = self._resolve_extend_seq_lens_cpu(forward_batch)
         prefix_lens = [
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
@@ -1937,6 +2302,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             ),
             (1, 0),
         ).contiguous()
+        if self._uses_block_indices(topk_indices):
+            metadata = self._resolve_metadata(forward_batch)
+            token_to_req = metadata.token_to_batch_idx[:num_valid_rows].long()
+            seq_lens_tensor = torch.tensor(
+                sequence_lens, dtype=torch.int32, device=q.device
+            )
+            prefix_lens_tensor = torch.tensor(
+                prefix_lens, dtype=torch.int32, device=q.device
+            )
+            logical_positions = (
+                torch.arange(num_valid_rows, device=q.device, dtype=torch.int32)
+                - cu_seqlens_q.index_select(0, token_to_req)
+                + prefix_lens_tensor.index_select(0, token_to_req)
+            )
+            row_seq_lens = seq_lens_tensor.index_select(0, token_to_req)
+            topk_indices = expand_qsa_block_indices(
+                topk_indices,
+                logical_positions,
+                row_seq_lens,
+                self.compress_ratio,
+                self.qsa_profile.budget,
+            )
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
@@ -2182,7 +2569,8 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _pad_extend_output(output: torch.Tensor, num_rows: int) -> torch.Tensor:
-        output = output.reshape(output.shape[0], -1)
+        if output.ndim != 2:
+            output = output.reshape(output.shape[0], math.prod(output.shape[1:]))
         if output.shape[0] == num_rows:
             return output
         if output.shape[0] > num_rows:

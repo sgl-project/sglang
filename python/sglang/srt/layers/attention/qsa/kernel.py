@@ -13,6 +13,107 @@ from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
 
+_FLASHINFER_GVR2_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
+_FLASHINFER_GVR2_SUPPORTED_K = frozenset({512, 1024, 2048})
+_UNINITIALIZED = object()
+_flashinfer_gvr2_topk_fn = _UNINITIALIZED
+_flashinfer_gvr2_check_fn = None
+_device_capability_cache: dict[int, tuple[int, int]] = {}
+
+
+def _get_cuda_device_capability(device: torch.device) -> Optional[tuple[int, int]]:
+    if device.type == "cuda":
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        cached = _device_capability_cache.get(dev_idx)
+        if cached is not None:
+            return cached
+        try:
+            cc = torch.cuda.get_device_capability(dev_idx)
+        except Exception:
+            return None
+        _device_capability_cache[dev_idx] = cc
+        return cc
+    try:
+        return torch.cuda.get_device_capability(device)
+    except Exception:
+        return None
+
+
+def _get_flashinfer_gvr2_topk():
+    """Lazily import FlashInfer's self-sampling GVR V2 varlen top-K entrypoint."""
+    global _flashinfer_gvr2_topk_fn, _flashinfer_gvr2_check_fn
+    if _flashinfer_gvr2_topk_fn is _UNINITIALIZED:
+        try:
+            from flashinfer.topk_varlen import topk_varlen as _fi_topk_varlen
+
+            _flashinfer_gvr2_topk_fn = getattr(_fi_topk_varlen, "top_k_varlen", None)
+            _flashinfer_gvr2_check_fn = getattr(
+                _fi_topk_varlen, "_gvr2_top_k_varlen_check", None
+            )
+        except Exception:
+            _flashinfer_gvr2_topk_fn = None
+            _flashinfer_gvr2_check_fn = None
+    return _flashinfer_gvr2_topk_fn, _flashinfer_gvr2_check_fn
+
+
+def can_use_flashinfer_gvr2_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+) -> bool:
+    """Return whether FlashInfer ``top_k_varlen(..., backend='gvr_2')`` can run.
+
+    ``gvr_2`` requires datacenter Blackwell/Rubin (SM100/103/107), CuTe DSL,
+    zero-based row offsets, fp32 2-D contiguous-inner logits with 16-byte
+    alignment and 4-element row stride alignment, and K in {512, 1024, 2048}.
+    Batch-invariant mode stays on ``top_k_ragged_transform(deterministic=True)``.
+    """
+    if (
+        _is_npu
+        or is_hip()
+        or not logits.is_cuda
+        or is_batch_invariant_mode_enabled()
+        or logits.dtype != torch.float32
+        or topk not in _FLASHINFER_GVR2_SUPPORTED_K
+        or logits.ndim != 2
+        or logits.shape[0] <= 0
+        or logits.shape[1] <= 0
+        or logits.stride(1) != 1
+        or lengths.ndim != 1
+        or lengths.shape[0] != logits.shape[0]
+        or lengths.dtype != torch.int32
+        or lengths.device != logits.device
+        or not lengths.is_contiguous()
+    ):
+        return False
+    if logits.shape[0] > 1 and logits.stride(0) < logits.shape[1]:
+        return False
+    npad = logits.stride(0) if logits.shape[0] > 1 else logits.shape[1]
+    if npad % 4 != 0 or (logits.data_ptr() & 15) != 0:
+        return False
+
+    cc = _get_cuda_device_capability(logits.device)
+    if cc not in _FLASHINFER_GVR2_CCS:
+        return False
+
+    topk_fn, check_fn = _get_flashinfer_gvr2_topk()
+    if topk_fn is None or check_fn is None:
+        return False
+    try:
+        return bool(
+            check_fn(
+                logits,
+                lengths,
+                topk,
+                compress_ratio=1,
+                backend="gvr_2",
+            )
+        )
+    except Exception:
+        return False
+
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
     """FP32-average complete key groups shaped ``[groups, ratio, kv_heads, dim]``."""
@@ -95,6 +196,61 @@ def qsa_fast_topk(
                 logits[row, start : start + length], width
             ).indices.to(torch.int32)
     return output
+
+
+def qsa_fast_topk_zero_start(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+) -> torch.Tensor:
+    """Zero-based row top-K for QSA decode and relative prefill.
+
+    On datacenter Blackwell/Rubin (SM100/103/107) in regular mode, dispatches
+    to FlashInfer's self-sampling ``top_k_varlen(..., backend='gvr_2')`` kernel
+    (with ``compress_ratio=1`` because ``lengths`` are already in compressed
+    block units). Like SGLang's JIT ``fast_topk``, ``gvr_2`` skips score reads
+    for short rows (``length <= topk``) and emits ``0..length-1`` plus ``-1``
+    padding, preserving the ``min_scored_len`` contract in ``qsa_mqa_decode``.
+    """
+    if logits.shape[0] == 0 or logits.shape[1] == 0:
+        return torch.full(
+            (logits.shape[0], topk),
+            -1,
+            dtype=torch.int32,
+            device=logits.device,
+        )
+    lengths_i32 = lengths.to(device=logits.device, dtype=torch.int32).contiguous()
+    if not _is_npu and logits.is_cuda:
+        if is_batch_invariant_mode_enabled() and not is_hip():
+            from flashinfer import TopKTieBreak, top_k_ragged_transform
+
+            zeros = torch.zeros_like(lengths_i32)
+            return top_k_ragged_transform(
+                logits,
+                zeros,
+                lengths_i32,
+                topk,
+                deterministic=True,
+                tie_break=TopKTieBreak.SMALL,
+                dsa_graph_safe=True,
+                row_starts=zeros,
+            )
+        if can_use_flashinfer_gvr2_topk(logits, lengths_i32, topk):
+            topk_fn, _ = _get_flashinfer_gvr2_topk()
+            return topk_fn(
+                logits,
+                lengths_i32,
+                topk,
+                compress_ratio=1,
+                backend="gvr_2",
+            )[0]
+        if topk == 512:
+            from sglang.kernels.ops.attention.fast_topk import fast_topk
+
+            return fast_topk(logits, lengths_i32, topk=512, row_starts=None)
+
+    row_starts = torch.zeros_like(lengths_i32)
+    return qsa_fast_topk(logits, row_starts, lengths_i32, topk=topk)
 
 
 def torch_expand_qsa_block_indices(
@@ -459,11 +615,13 @@ def qsa_sparse_attention_reference(
 
 __all__ = [
     "average_pool_qsa_keys",
+    "can_use_flashinfer_gvr2_topk",
     "expand_qsa_block_indices",
     "gather_qsa_compressed_keys",
     "torch_expand_qsa_block_indices",
     "triton_expand_qsa_block_indices",
     "qsa_fast_topk",
+    "qsa_fast_topk_zero_start",
     "qsa_sparse_attention",
     "qsa_sparse_attention_reference",
 ]
