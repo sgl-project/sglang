@@ -103,10 +103,12 @@ class LightDecoder(nn.Module):
         latents_mean: torch.Tensor | None = None,
         latents_std: torch.Tensor | None = None,
         spatial_parallel: bool = False,
+        temporal_chunking: bool = True,
     ):
         super().__init__()
         self.arch = arch
         self.spatial_parallel = spatial_parallel
+        self.temporal_chunking = temporal_chunking
         self.net = net
         self.is_video = isinstance(net, TinyVideoDecoder)
         # set for a VAE-space checkpoint, to undo the diffusion normalization
@@ -158,6 +160,8 @@ class LightDecoder(nn.Module):
                 f"{self.arch} decodes {self.net.latent_channels}-channel latents, "
                 f"got shape {tuple(latents.shape)}"
             )
+        if not self.temporal_chunking:
+            return self.net.decode(latents, chunk_frames=None)
         # The last stage holds 64 channels at 8x the latent size, four frames
         # per latent frame (eight for LTX-2).
         h, w = latents.shape[-2:]
@@ -197,6 +201,7 @@ def load_light_decoder(
     latents_mean=None,
     latents_std=None,
     spatial_parallel: bool = False,
+    temporal_chunking: bool = True,
 ) -> LightDecoder:
     """``latents_mean``/``latents_std`` are the model's VAE latent statistics,
     needed by the VAE-space architectures."""
@@ -232,7 +237,13 @@ def load_light_decoder(
     )
     net = net.eval().requires_grad_(False).to(device=device, dtype=dtype)
     stats = {name: value.to(device) for name, value in stats.items()}
-    return LightDecoder(arch, net, spatial_parallel=spatial_parallel, **stats)
+    return LightDecoder(
+        arch,
+        net,
+        spatial_parallel=spatial_parallel,
+        temporal_chunking=temporal_chunking,
+        **stats,
+    )
 
 
 # component name -> light decoder loaded beside that VAE
@@ -274,6 +285,7 @@ def maybe_load_light_decoder(server_args, component_name: str) -> None:
         latents_mean=getattr(vae_arch, "latents_mean", None),
         latents_std=getattr(vae_arch, "latents_std", None),
         spatial_parallel=pipeline_config.light_decoder_spatial_parallel,
+        temporal_chunking=pipeline_config.light_decoder_temporal_chunking,
     )
     register_light_decoder(component_name, decoder)
     logger.info(
