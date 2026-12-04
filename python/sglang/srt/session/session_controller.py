@@ -204,7 +204,16 @@ class Session:
             )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
-            if self._inflight:
+            sampling_params = req.sampling_params
+            if sampling_params.n > 1 and (sampling_params.beam_width or 1) <= 1:
+                # Each sample is a turn of its own and only one can hold the
+                # session. Refuse them all: accepting the first one (or the
+                # prefix warmup) commits a turn the client is told was refused.
+                abort = True
+                abort_message = (
+                    "Streaming sessions do not support parallel sampling (n > 1)."
+                )
+            elif self._inflight:
                 abort = True
                 abort_message = "Streaming session already has an active request."
             elif session_params.drop_previous_output:
