@@ -177,10 +177,15 @@ if TYPE_CHECKING:
         FlashinferDispatchOutput,
     )
 
-if is_flashinfer_available():
+
+@functools.cache
+def _get_fp4_quantize():
+    if not is_flashinfer_available():
+        return None
     from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
-else:
-    fp4_quantize = None
+
+    return fp4_quantize
+
 
 _flashinfer_trtllm_shuffle_row_indices_cache_mxfp8: dict[
     tuple, dict[str, torch.Tensor]
@@ -1228,10 +1233,16 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
             assert a_sf_t.dtype == torch.uint8
             assert a_sf_t.shape[1] == hidden_states.shape[1] // 32
         else:
-            a_q, a_sf = per_token_group_quant_fp8(
-                hidden_states, quant_info.weight_block_k, column_major_scales=True
-            )
-            a_sf_t = a_sf.t()
+            pre_quant = dispatch_output.hidden_states_pre_quant
+            if isinstance(pre_quant, Fp8GroupQuantInputPreQuant):
+                assert pre_quant.x_q.shape[0] == hidden_states.shape[0]
+                _consume_pre_quant_ready(pre_quant, pre_quant.x_q, pre_quant.x_sf_t)
+                a_q, a_sf_t = pre_quant.x_q, pre_quant.x_sf_t
+            else:
+                a_q, a_sf = per_token_group_quant_fp8(
+                    hidden_states, quant_info.weight_block_k, column_major_scales=True
+                )
+                a_sf_t = a_sf.t()
 
         symm_output = None
         if not defer_finalize:
@@ -1916,6 +1927,33 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     gemm1_clamp_limit: Optional[torch.Tensor] = None
 
 
+class Fp8GroupQuantInputPreQuant(NamedTuple):
+    """Pre-quantized block-FP8 activation and the producing stream's ready event."""
+
+    x_q: torch.Tensor
+    x_sf_t: torch.Tensor
+    ready: Optional[torch.cuda.Event] = None
+
+
+def quantize_fp8_group_input(
+    hidden_states: torch.Tensor,
+    weight_block_k: int,
+) -> Fp8GroupQuantInputPreQuant:
+    """Group-quantized FP8 activation of the TRTLLM-Gen routed input."""
+    a_q, a_sf = per_token_group_quant_fp8(
+        hidden_states, weight_block_k, column_major_scales=True
+    )
+    return Fp8GroupQuantInputPreQuant(a_q, a_sf.t())
+
+
+class Nvfp4InputPreQuant(NamedTuple):
+    """Pre-quantized static-scale NVFP4 activation and the producing stream's ready event."""
+
+    x_fp4: torch.Tensor
+    x_sf: torch.Tensor
+    ready: Optional[torch.cuda.Event] = None
+
+
 class Nvfp4PerTokenInputPreQuant(NamedTuple):
     """``quantize_nvfp4_per_token_input`` of the routed input, made ahead of the
     MoE call. ``ready`` is recorded on the producing stream; the consumer waits on
@@ -1925,6 +1963,14 @@ class Nvfp4PerTokenInputPreQuant(NamedTuple):
     x_sf: torch.Tensor
     per_token_scale: torch.Tensor
     ready: Optional[torch.cuda.Event] = None
+
+
+def _consume_pre_quant_ready(pre_quant: Any, *tensors: torch.Tensor) -> None:
+    if pre_quant.ready is not None:
+        current_stream = torch.cuda.current_stream()
+        current_stream.wait_event(pre_quant.ready)
+        for tensor in tensors:
+            tensor.record_stream(current_stream)
 
 
 def quantize_nvfp4_per_token_input(
@@ -1962,6 +2008,15 @@ def quantize_nvfp4_per_token_input(
     )
 
 
+def quantize_nvfp4_static_input(
+    hidden_states: torch.Tensor,
+    input_scale_quant: torch.Tensor,
+) -> Nvfp4InputPreQuant:
+    """Static-scale NVFP4 activation quant of the TRTLLM-Gen routed input."""
+    hs_fp4, hs_sf = quantize_hidden_states_fp4(hidden_states, input_scale_quant)
+    return Nvfp4InputPreQuant(hs_fp4, hs_sf)
+
+
 def quantize_hidden_states_fp4(
     hidden_states: torch.Tensor,
     input_scale_quant: torch.Tensor,
@@ -1977,7 +2032,8 @@ def quantize_hidden_states_fp4(
 
     # flashinfer.fp4_quantize returns (packed_uint8, scale_fp8)
     # Only the block scales are computed at runtime
-    hs_fp4_bytes, hs_sf_bytes = fp4_quantize(
+    fp4_q = _get_fp4_quantize()
+    hs_fp4_bytes, hs_sf_bytes = fp4_q(
         hidden_states,
         input_scale_quant,
         16,  # sf_vec_size
@@ -2073,23 +2129,25 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             assert (
                 hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
             )
-            if pre_quant.ready is not None:
-                current_stream = torch.cuda.current_stream()
-                current_stream.wait_event(pre_quant.ready)
-                for tensor in (
-                    pre_quant.x_fp4,
-                    pre_quant.x_sf,
-                    pre_quant.per_token_scale,
-                ):
-                    tensor.record_stream(current_stream)
+            _consume_pre_quant_ready(
+                pre_quant, pre_quant.x_fp4, pre_quant.x_sf, pre_quant.per_token_scale
+            )
         else:
             pre_quant = quantize_nvfp4_per_token_input(hidden_states)
         hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
         per_token_scale = pre_quant.per_token_scale
     else:
-        hs_fp4, hs_scale_linear = quantize_hidden_states_fp4(
-            hidden_states, quant_info.w13_input_scale_quant
-        )
+        pre_quant = dispatch_output.hidden_states_pre_quant
+        if isinstance(pre_quant, Nvfp4InputPreQuant):
+            assert (
+                hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
+            )
+            _consume_pre_quant_ready(pre_quant, pre_quant.x_fp4, pre_quant.x_sf)
+            hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
+        else:
+            hs_fp4, hs_scale_linear = quantize_hidden_states_fp4(
+                hidden_states, quant_info.w13_input_scale_quant
+            )
     hs_scale = hs_scale_linear.view(torch.float8_e4m3fn).reshape(
         *hs_scale_linear.shape[:-1], -1
     )

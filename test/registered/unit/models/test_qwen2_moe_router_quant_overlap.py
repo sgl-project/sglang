@@ -1,0 +1,329 @@
+"""CPU unit tests for Qwen2MoeSparseMoeBlock routed-input quant overlap."""
+
+import unittest
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+from sglang.srt.layers.moe.topk import BypassedTopKOutput
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.models import qwen2_moe
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class _FakeStreamCtx:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *args):
+        return False
+
+
+def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
+    alt_event = object()
+    cur_event = object()
+    waits = []
+    alt_stream = SimpleNamespace(
+        wait_stream=lambda s: waits.append(("alt_wait", s)),
+        record_event=lambda: alt_event,
+    )
+    cur_stream = SimpleNamespace(
+        wait_stream=lambda s: waits.append(("cur_wait", s)),
+        record_event=lambda: cur_event,
+    )
+
+    class _ExpertsCallable:
+        def __init__(self):
+            self.w13_input_scale_quant = torch.tensor([1.0], dtype=torch.float32)
+
+        def __call__(self, h, topk, pre_quant_input=None):
+            seen_pre_quant.append(("normal", pre_quant_input))
+            return torch.zeros(h.shape, dtype=h.dtype)
+
+        def forward_deferred_finalize(self, h, topk, pre_quant_input=None):
+            seen_pre_quant.append(("deferred", pre_quant_input))
+            return SimpleNamespace(gemm2_out=torch.zeros(h.shape, dtype=h.dtype))
+
+    moe = SimpleNamespace(
+        alt_stream=alt_stream,
+        shared_expert=shared_expert,
+        shared_expert_gate=None,
+        supports_deferred_finalize=True,
+        enable_shared_expert_fusion=False,
+        _tiny_router_max_tokens=0,
+        _tiny_router_align=32,
+        _router_quant_overlap_spec=overlap_spec,
+        gate=lambda h: (torch.zeros(h.shape[0], 4), None),
+        topk=lambda h, logits: BypassedTopKOutput(
+            hidden_states=h,
+            raw_router_logits=logits,
+            topk_config=None,
+        ),
+        experts=_ExpertsCallable(),
+        _forward_shared_experts=lambda h, apply_gate=True: torch.zeros(
+            h.shape, dtype=h.dtype
+        ),
+        _gate_shared_output_out_of_place=lambda h, s: s,
+    )
+    moe._can_overlap_router_quant = partial(
+        qwen2_moe.Qwen2MoeSparseMoeBlock._can_overlap_router_quant, moe
+    )
+    moe._pre_quant_routed_input = partial(
+        qwen2_moe.Qwen2MoeSparseMoeBlock._pre_quant_routed_input, moe
+    )
+    moe._forward_router_experts = partial(
+        qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts, moe
+    )
+    return moe, cur_stream, alt_stream, cur_event, alt_event, waits
+
+
+def _make_spec_probe_moe(*, quant_method, hidden_size=256, fp4_allgather=False):
+    dispatcher = object.__new__(StandardDispatcher)
+    dispatcher.fp4_allgather = fp4_allgather
+
+    experts = object.__new__(FusedMoE)
+    experts._use_ascend_fuseep = False
+    experts._mega_moe_nvfp4 = False
+    experts.dispatcher = dispatcher
+    experts.quant_method = quant_method
+    experts.hidden_size = hidden_size
+    experts.trtllm_padded_hidden_size = None
+    experts.w13_input_scale_quant = torch.tensor([1.0], dtype=torch.float32)
+
+    moe = SimpleNamespace(
+        alt_stream=object(),
+        _use_mega_moe=False,
+        moe_a2a_backend=SimpleNamespace(is_none=lambda: True),
+        experts=experts,
+    )
+    return moe, experts
+
+
+class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
+    def test_fp8_group_overlap_deferred_and_normal_streams(self):
+        x = torch.ones(4, 128, dtype=torch.bfloat16)
+        fake_fp8 = flashinfer_trtllm.Fp8GroupQuantInputPreQuant(
+            torch.zeros(4, 128, dtype=torch.float8_e4m3fn),
+            torch.ones(1, 4, dtype=torch.float32),
+        )
+        seen = []
+        moe, cur_stream, alt_stream, cur_event, alt_event, waits = _make_fake_moe(
+            ("fp8_group", 128), seen
+        )
+
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_fp8_group_input",
+                return_value=fake_fp8,
+            ),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=False
+            )
+
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][0], "deferred")
+        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Fp8GroupQuantInputPreQuant)
+        self.assertIs(seen[0][1].ready, alt_event)
+
+        self.assertEqual(seen[1][0], "normal")
+        self.assertIsInstance(seen[1][1], flashinfer_trtllm.Fp8GroupQuantInputPreQuant)
+        self.assertIs(seen[1][1].ready, cur_event)
+        self.assertEqual(
+            waits,
+            [
+                ("alt_wait", cur_stream),
+                ("cur_wait", alt_stream),
+                ("alt_wait", cur_stream),
+                ("cur_wait", alt_stream),
+            ],
+        )
+
+    def test_nvfp4_static_and_per_token_and_piecewise_skip(self):
+        x = torch.ones(2, 64, dtype=torch.bfloat16)
+        fake_static = flashinfer_trtllm.Nvfp4InputPreQuant(
+            torch.zeros(2, 32, dtype=torch.uint8),
+            torch.zeros(2, 4, dtype=torch.uint8),
+        )
+        fake_pt = flashinfer_trtllm.Nvfp4PerTokenInputPreQuant(
+            torch.zeros(2, 32, dtype=torch.uint8),
+            torch.zeros(2, 4, dtype=torch.uint8),
+            torch.ones(2, dtype=torch.float32),
+        )
+        seen = []
+        moe, cur_stream, _, _, alt_event, _ = _make_fake_moe(
+            ("nvfp4_static", None), seen
+        )
+
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_nvfp4_static_input",
+                return_value=fake_static,
+            ),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4InputPreQuant)
+        self.assertIs(seen[0][1].ready, alt_event)
+
+        seen.clear()
+        moe._router_quant_overlap_spec = ("nvfp4_per_token", None)
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_nvfp4_per_token_input",
+                return_value=fake_pt,
+            ),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4PerTokenInputPreQuant)
+        self.assertIs(seen[0][1].ready, alt_event)
+
+        # Under TC piecewise CUDA graph, pre_quant must be skipped.
+        seen.clear()
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=True),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_nvfp4_per_token_input",
+                side_effect=AssertionError("should not pre-quant under TC piecewise"),
+            ),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+        self.assertEqual(seen, [("deferred", None)])
+
+    def test_resolve_spec_accepts_and_rejects_configurations(self):
+        fp8_method = object.__new__(Fp8MoEMethod)
+        fp8_method.get_moe_runner_backend = lambda _: MoeRunnerBackend.FLASHINFER_TRTLLM
+        fp8_method.weight_block_size = [128, 128]
+        fp8_method.block_quant = True
+        fp8_method.use_mxfp8 = False
+        fp8_method.is_fp4_expert = False
+        moe, experts = _make_spec_probe_moe(quant_method=fp8_method, hidden_size=256)
+
+        with (
+            patch.object(qwen2_moe, "_is_cuda", True),
+            patch.object(qwen2_moe, "_is_hip", False),
+            patch.object(
+                qwen2_moe,
+                "get_platform",
+                return_value=SimpleNamespace(is_blackwell=True),
+            ),
+            patch.object(
+                qwen2_moe,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(enable_paged_experts=False)
+                ),
+            ),
+            patch.object(
+                qwen2_moe,
+                "get_lora",
+                return_value=SimpleNamespace(enable_lora=False, lora_paths=None),
+            ),
+        ):
+            resolve = (
+                qwen2_moe.Qwen2MoeSparseMoeBlock._resolve_router_quant_overlap_spec
+            )
+            self.assertEqual(resolve(moe), ("fp8_group", 128))
+
+            fp8_method.use_mxfp8 = True
+            self.assertFalse(resolve(moe))
+            fp8_method.use_mxfp8 = False
+
+            experts.dispatcher.fp4_allgather = True
+            self.assertFalse(resolve(moe))
+            experts.dispatcher.fp4_allgather = False
+
+            nvfp4_method = object.__new__(ModelOptNvFp4FusedMoEMethod)
+            nvfp4_method.get_moe_runner_backend = lambda _: (
+                MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED
+            )
+            nvfp4_method.quant_config = SimpleNamespace(use_per_token_activation=False)
+            experts.quant_method = nvfp4_method
+            self.assertEqual(resolve(moe), ("nvfp4_static", None))
+
+            nvfp4_method.quant_config.use_per_token_activation = True
+            self.assertEqual(resolve(moe), ("nvfp4_per_token", None))
+
+            experts.trtllm_padded_hidden_size = 512
+            self.assertFalse(resolve(moe))
+
+    def test_consume_pre_quant_ready_waits_and_records_streams(self):
+        events = []
+        recorded = []
+
+        class _TensorStub:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def record_stream(self, stream):
+                recorded.append((self.tag, stream))
+
+        cur_stream = SimpleNamespace(wait_event=lambda ev: events.append(ev))
+        ready_ev = object()
+        pre_quant = flashinfer_trtllm.Fp8GroupQuantInputPreQuant(
+            _TensorStub("q"), _TensorStub("sf"), ready=ready_ev
+        )
+        with patch.object(torch.cuda, "current_stream", return_value=cur_stream):
+            flashinfer_trtllm._consume_pre_quant_ready(
+                pre_quant, pre_quant.x_q, pre_quant.x_sf_t
+            )
+            flashinfer_trtllm._consume_pre_quant_ready(
+                pre_quant._replace(ready=None), pre_quant.x_q, pre_quant.x_sf_t
+            )
+
+        self.assertEqual(events, [ready_ev])
+        self.assertEqual(recorded, [("q", cur_stream), ("sf", cur_stream)])
+
+
+if __name__ == "__main__":
+    unittest.main()
