@@ -301,11 +301,11 @@ jobs:
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
       test_timeout_minutes: '180'
 
-  # Re-enabled in the temporary PR rerun pipeline to re-measure the qwen3.6-27b
-  # GPQA cases after restoring HCCL_DETERMINISTIC=true.
+  # Disabled in the temporary PR rerun pipeline so the run only exercises the
+  # GLM-5.3-Flash 1P1D 16P multi-node cases.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:

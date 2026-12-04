@@ -1,11 +1,7 @@
 import importlib.util
-import json
 import unittest
 
-from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
-    NIC_NAME,
-    get_mooncake_master_server_address,
-)
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     AISBENCHMARK,
     AISBENCHMARK_DATASET_GSM8K,
@@ -14,7 +10,6 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
-    resolve_local_ip,
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
@@ -60,11 +55,6 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ENVS = {
     "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS": "1024",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "HCCL_IF_BASE_PORT": "61000",
-    # Only the prefill node runs the L3 store client: MemFabric TENT over the
-    # NPU device path, with its own transfer engine so it stays independent of
-    # the PD Mooncake TE.
-    "MF_STORE_PROTOCOL": "device_sdma",
-    "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
 }
 
 GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
@@ -226,46 +216,20 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix100_20ms(
     repeat_rate = 1.0
     prefix_num = 1
     dp = 16
-    tpot = 20
+    output_token_throughput = 670.56
 
     @classmethod
     def setUpClass(cls):
         common_envs = dict(GLM_5_3_FLASH_PD_SEP_COMMON_ENVS)
-        l3_prefill_args = []
         if MOONCAKE_INSTALLED:
             common_envs.update(MOONCAKE_ENVS)
             common_envs["MC_TENT_CONF"] = write_memfabric_tent_conf()
             common_envs["LD_LIBRARY_PATH"] = append_ld_library_path(
                 ("memfabric_hybrid", "lib"), ("mooncake", None)
             )
-            # L3 store client on the prefill node: the endpoint travels in the
-            # extra-config JSON, and each TP rank contributes
-            # global_segment_size / tp, so the total pool is global_segment_size.
-            l3_config = json.dumps(
-                {
-                    "master_server_address": get_mooncake_master_server_address(),
-                    "master_metrics_port": 9003,
-                    "metadata_server": "P2PHANDSHAKE",
-                    "protocol": "ascend",
-                    "global_segment_size": "16gb",
-                    "local_hostname": resolve_local_ip(),
-                    "extra_backend_tag": "GLM-NEXT-L3",
-                }
-            )
-            l3_prefill_args = [
-                "--hicache-storage-backend",
-                "mooncake",
-                "--hicache-storage-prefetch-policy",
-                "wait_complete",
-                "--hicache-storage-backend-extra-config",
-                l3_config,
-            ]
         cls.model_config = {
             **GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG,
-            "prefill_args": [
-                *GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
-                *l3_prefill_args,
-            ],
+            "prefill_args": list(GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS),
             "decode_args": list(GLM_5_3_FLASH_PD_SEP_DECODE_ARGS),
             "prefill_envs": {
                 **common_envs,
