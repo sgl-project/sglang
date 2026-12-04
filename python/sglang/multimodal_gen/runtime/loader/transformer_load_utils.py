@@ -11,6 +11,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from functools import partial
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import torch
@@ -18,7 +19,10 @@ from safetensors import safe_open
 from torch import nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig
-from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
+from sglang.multimodal_gen.runtime.layers.quantization import (
+    ONLINE_QUANTIZATIONS,
+    QuantizationConfig,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
 )
@@ -33,7 +37,8 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     _patch_nunchaku_scales,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
-    gguf_runtime_layout,
+    GGUFRuntimeLayout,
+    build_gguf_runtime_layout,
     names_gguf_checkpoint,
     read_gguf_tensor_meta,
 )
@@ -160,7 +165,10 @@ class TransformerQuantLoadSpec:
     post_load_hooks: list[PostLoadHook] = field(default_factory=list)
     # Set instead of ``safetensors_list`` when the transformer comes from GGUF.
     gguf_file: Optional[str] = None
-    gguf_shard_plan: dict[str, tuple[str, int, int]] = field(default_factory=dict)
+    gguf_layout: Optional[GGUFRuntimeLayout] = None
+    # Names the checkpoint uses when they are not the model's own (a ComfyUI
+    # spec's), applied to the model class for the duration of the load.
+    gguf_param_names_mapping: Optional[dict] = None
 
     @property
     def runtime_quant_config(self) -> Optional[object]:
@@ -800,24 +808,37 @@ def _resolve_gguf_quant_load_spec(
 ) -> TransformerQuantLoadSpec:
     """Build the load plan for a GGUF transformer checkpoint."""
     from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
+        effective_param_names_mapping,
+        find_gguf_naming_spec,
+    )
 
     _validate_gguf_runtime_support(server_args, component_name)
 
-    tensor_meta = read_gguf_tensor_meta(gguf_file)
-    mapping = (
+    # Community GGUFs keep the names of the checkpoint they were converted
+    # from (diffusers, the original repo, or ComfyUI). Quantization lookup
+    # happens on runtime names, so map every tensor before the model is built.
+    config_mapping = (
         getattr(arch_config, "param_names_mapping", None)
-        or vars(model_cls).get("param_names_mapping")
-        or {}
+        or model_cls.param_names_mapping
     )
-    dequantize_prefixes = vars(model_cls).get("gguf_dequantize_prefixes", ())
-    shard_plan: dict[str, tuple[str, int, int]] = {}
-    if mapping or dequantize_prefixes:
-        tensor_meta, shard_plan = gguf_runtime_layout(
-            tensor_meta,
-            mapping,
-            dequantize_prefixes=dequantize_prefixes,
-        )
-    quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=tensor_meta)
+    spec = find_gguf_naming_spec(
+        model_cls.__name__, read_gguf_tensor_meta(gguf_file).keys()
+    )
+    if spec is not None:
+        logger.info("GGUF uses ComfyUI tensor names for %s", model_cls.__name__)
+        mapping = effective_param_names_mapping(spec, config_mapping)
+        convert = spec.gguf_convert_weights
+    else:
+        mapping, convert = config_mapping, None
+    layout = build_gguf_runtime_layout(
+        gguf_file,
+        mapping,
+        convert=convert,
+        convert_context=SimpleNamespace(arch_config=arch_config),
+        dequantize_prefixes=vars(model_cls).get("gguf_dequantize_prefixes", ()),
+    )
+    quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=layout.tensor_meta)
     quant_config.validate_supported_types(current_platform)
     packed = getattr(model_cls, "packed_modules_mapping", None)
     if packed:
@@ -834,7 +855,8 @@ def _resolve_gguf_quant_load_spec(
         # whenever a quant_config is present.
         param_dtype=None,
         gguf_file=gguf_file,
-        gguf_shard_plan=shard_plan,
+        gguf_layout=layout,
+        gguf_param_names_mapping=mapping if spec is not None else None,
     )
 
 
@@ -843,7 +865,7 @@ def _needs_device_weight_postprocess(
 ) -> bool:
     """Return whether post-load weight processing needs CUDA/NPU tensors."""
     quant_name = _get_quant_config_name(quant_config)
-    if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8"):
+    if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8", "nvfp4"):
         return True
     # convrot_int8 is deliberately absent: both backends quantize each layer
     # through their own CUDA round trip, so an offloaded DiT stays on the host.
@@ -995,6 +1017,17 @@ def _resolve_weight_override_quantization(
         reverse_param_names_mapping=reverse_param_names_mapping,
         quant_ignore_remap=quant_ignore_remap,
     )
+    if description_config is None and detected_quantized_tensors:
+        from sglang.multimodal_gen.runtime.layers.quantization.lightx2v_fp8 import (
+            build_lightx2v_fp8_config,
+        )
+
+        description_config = build_lightx2v_fp8_config(safetensors_list)
+        if description_config is not None:
+            logger.info(
+                "Detected LightX2V Qwen-Image rowwise FP8 checkpoint (%d layers)",
+                len(description_config.fp8_layers),
+            )
     return (
         description_config,
         detected_quantized_tensors or description_config is not None,
@@ -1074,14 +1107,14 @@ def _resolve_quant_config(
                 "such as owner/repo:Q4_K_M)."
             )
 
-        # Online-quant convention: for `fp8`, `mxfp4` and `convrot_int8`, a
-        # no-arg QuantizationConfig() selects the post-load path -- weights
-        # load in source dtype and are quantized in
-        # process_weights_after_loading. Only those three configs take
+        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
+        # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
+        # weights load in source dtype and are quantized in
+        # process_weights_after_loading. Only those configs take
         # --quantization-ignored-layers.
         quant_cls = get_quantization_config(server_args.quantization)
         quant_kwargs = {}
-        if server_args.quantization in {"fp8", "mxfp4", "convrot_int8"}:
+        if server_args.quantization in ONLINE_QUANTIZATIONS:
             quant_kwargs["ignored_layers"] = getattr(
                 server_args, "quantization_ignored_layers", None
             )

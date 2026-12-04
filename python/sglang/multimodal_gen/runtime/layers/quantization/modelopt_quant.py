@@ -837,7 +837,9 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
                 layer, w_swapped, scales.detach().clone()
             )
 
-        _, flashinfer_backend = _get_fp4_gemm_op()
+        flashinfer_backend = getattr(layer, "fp4_gemm_backend", None)
+        if flashinfer_backend is None:
+            _, flashinfer_backend = _get_fp4_gemm_op()
         if flashinfer_backend == "trtllm":
             flashinfer_ops = _require_flashinfer()
 
@@ -966,6 +968,7 @@ def apply_nvfp4_gemm_prequantized(
         w_scale_interleaved = w_scale_interleaved.view(torch.float8_e4m3fn)
 
     fp4_gemm, flashinfer_backend = _get_fp4_gemm_op()
+    flashinfer_backend = getattr(layer, "fp4_gemm_backend", flashinfer_backend)
     if fp4_gemm is None:
         raise RuntimeError("No FP4 GEMM kernel available. Install flashinfer.")
     out = fp4_gemm(
