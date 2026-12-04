@@ -168,7 +168,9 @@ class InklingChatEncodingAdapter:
         usage: dict[str, Any] | None,
     ) -> list[str]:
         if index not in parser_dict:
-            parser_dict[index] = self._new_output_parser(request)
+            parser_dict[index] = self._new_output_parser(
+                request, stream_tool_calls=True
+            )
         parser = parser_dict[index]
         new_output_ids = select_new_output_ids(
             output_ids=content["output_ids"],
@@ -242,11 +244,14 @@ class InklingChatEncodingAdapter:
             spec=self._spec,
         )
 
-    def _new_output_parser(self, request: ChatCompletionRequest) -> InklingOutputParser:
+    def _new_output_parser(
+        self, request: ChatCompletionRequest, *, stream_tool_calls: bool = False
+    ) -> InklingOutputParser:
         return InklingOutputParser(
             separate_reasoning=self._separate_reasoning and request.separate_reasoning,
             parse_tool_calls=self._hooks.tool_call_parsing_active(request),
             stream_reasoning=request.stream_reasoning,
+            stream_tool_calls=stream_tool_calls,
             continues_text_block=bool(
                 request.continue_final_message
                 and request.messages
@@ -258,6 +263,10 @@ class InklingChatEncodingAdapter:
     def _tool_call(
         self, call: InklingToolCall, history_tool_calls_cnt: int
     ) -> ToolCall:
+        if call.name is None:
+            return ToolCall(
+                index=call.index, function=FunctionResponse(arguments=call.arguments)
+            )
         call_item = ToolCallItem(
             tool_index=call.index, name=call.name, parameters=call.arguments
         )

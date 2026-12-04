@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import codecs
 import functools
 import json
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,10 +25,20 @@ _CONTENT_KIND_NAMES = (
     "content_audio_input",
 )
 
+# A call payload's {"name": ..., "args": prefix; the brace opening the arguments
+# must follow it and stays outside the match.
+_CALL_HEAD = re.compile(
+    r'[ \t\n\r]*\{[ \t\n\r]*"name"[ \t\n\r]*:[ \t\n\r]*("(?:[^"\\]|\\.)*")'
+    r'[ \t\n\r]*,[ \t\n\r]*"args"[ \t\n\r]*:[ \t\n\r]*(?=\{)'
+)
+
 
 class InklingToolCall(msgspec.Struct, frozen=True):
+    """A whole call, or a piece of a streamed one: its first piece has the name and
+    no arguments, and each later piece has no name and extends the arguments."""
+
     index: int
-    name: str
+    name: str | None
     arguments: str
 
 
@@ -52,6 +64,7 @@ class InklingOutputParser:
         separate_reasoning: bool,
         parse_tool_calls: bool,
         stream_reasoning: bool = True,
+        stream_tool_calls: bool = False,
         continues_text_block: bool = False,
         spec: str = "inkling",
     ):
@@ -60,6 +73,7 @@ class InklingOutputParser:
         self._separate_reasoning = separate_reasoning
         self._hold_reasoning = separate_reasoning and not stream_reasoning
         self._parse_tool_calls = parse_tool_calls
+        self._stream_tool_calls = stream_tool_calls and parse_tool_calls
         _spans, self._parser = self._tml.renderer.render_for_completion([])
         self._stream = self._parser.parse_stream()
         tokenizer = self._tml.tokenizer
@@ -72,6 +86,7 @@ class InklingOutputParser:
         )
         self._end_message_id = tokenizer.encode_special("end_message")
         self._thinking_id = tokenizer.encode_special("content_thinking")
+        self._invoke_tool_json_id = tokenizer.encode_special("content_invoke_tool_json")
         self._message_ids: list[int] = []
         self._streamed = ""
         self._held_reasoning = ""
@@ -80,6 +95,10 @@ class InklingOutputParser:
         self._at_message_boundary = True
         self._in_unframed_text = False
         self._num_tool_calls = 0
+        self._streamed_call: _StreamedToolCall | None = None
+        # Streamed calls the reference parser has not accepted (open, rejected or
+        # aborted); serving_chat reads this name to withhold finish_reason tool_calls.
+        self.incomplete_tool_call_indices: set[int] = set()
         self._finished = False
         self.num_consumed_tokens = 0
         if continues_text_block:
@@ -92,8 +111,23 @@ class InklingOutputParser:
         delta = _DeltaBuilder()
         for token_id in token_ids:
             self._feed_token(token_id, delta)
+        self._release_streamed_call(delta)
         self.num_consumed_tokens += len(token_ids)
         return delta.build()
+
+    def _release_streamed_call(self, delta: _DeltaBuilder) -> None:
+        call = self._streamed_call
+        if call is None:
+            return
+        pieces = call.release()
+        if pieces is None:
+            # The reference parser will reject this call's name, so none of it
+            # streams; it ends as text like any rejected call.
+            self._streamed_call = None
+            return
+        if call.is_open:
+            self.incomplete_tool_call_indices.add(call.index)
+        delta.tool_calls.extend(pieces)
 
     def abort(self, token_ids: Sequence[int] = ()) -> InklingOutputDelta:
         # Parses tokens generated before an abort without finalizing, so an open
@@ -221,6 +255,7 @@ class InklingOutputParser:
     def _parse(self, token_id: int, delta: _DeltaBuilder) -> None:
         self._at_message_boundary = False
         self._message_ids.append(token_id)
+        call = self._streamed_call
         try:
             updates = self._stream.feed([token_id])
         except self._tml.v0.ParseError as exc:
@@ -230,12 +265,24 @@ class InklingOutputParser:
             return
         for update in updates:
             self._apply(update.update, delta)
+        # Payload bytes only: not the kind token that opened the call, nor the
+        # end_message that completed it.
+        if call is not None and call is self._streamed_call:
+            call.extend(self._tml.tokenizer.decode_bytes([token_id]))
 
     def _apply(self, update: Any, delta: _DeltaBuilder) -> None:
         chat = self._tml.chat
         if isinstance(update, chat.StreamingMessageHeader):
             self._model_authored = update.author.kind == chat.AuthorKind.Model
             self._streamed = ""
+            if (
+                self._stream_tool_calls
+                and self._model_authored
+                and self._content_kind_id() == self._invoke_tool_json_id
+            ):
+                self._streamed_call = _StreamedToolCall(
+                    index=self._num_tool_calls, header_name=update.author.name
+                )
         elif isinstance(update, chat.StreamingContent):
             if self._model_authored:
                 self._emit_text(
@@ -248,6 +295,7 @@ class InklingOutputParser:
             self._complete_message(update, delta)
             self._message_ids = []
             self._streamed = ""
+            self._streamed_call = None
             self._at_message_boundary = True
 
     def _complete_message(self, message: Any, delta: _DeltaBuilder) -> None:
@@ -266,7 +314,12 @@ class InklingOutputParser:
         elif isinstance(content, chat.ToolError):
             delta.content.append(content.text)
         elif isinstance(content, chat.InvokeTool):
-            if self._parse_tool_calls and content.text is None:
+            call = self._streamed_call
+            if call is not None and call.is_open:
+                delta.tool_calls.append(call.close())
+                self.incomplete_tool_call_indices.discard(call.index)
+                self._num_tool_calls += 1
+            elif self._parse_tool_calls and content.text is None:
                 delta.tool_calls.append(self._tool_call(message))
                 self._num_tool_calls += 1
             else:
@@ -333,6 +386,11 @@ class InklingOutputParser:
                 delta.content.append(text[len(emitted) :])
             self._held_reasoning = ""
             self._held_recovered = ""
+        if self._streamed_call is not None and self._streamed_call.is_open:
+            # The client already holds this call's pieces, so the next call takes
+            # the next index; the call stays in incomplete_tool_call_indices.
+            self._num_tool_calls += 1
+        self._streamed_call = None
         self._stream = self._parser.parse_stream()
         self._message_ids = []
         self._streamed = ""
@@ -380,6 +438,94 @@ def native_byte_ids(spec: str = "inkling") -> tuple[int, ...]:
                 byte_ids.setdefault(data[0], token_id)
         token_id += 1
     return tuple(byte_ids[byte] for byte in range(256))
+
+
+class _StreamedToolCall:
+    """One JSON call payload sent while it is sampled: the name once the payload
+    reaches the arguments, then the arguments as they arrive. The closing brace of
+    the arguments waits for `close`, which runs once the reference parser accepts
+    the call, so a call it rejects never carries complete JSON arguments."""
+
+    def __init__(self, *, index: int, header_name: str | None):
+        self.index = index
+        self._header_name = header_name
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._payload = ""
+        # Payload offset sent so far; None until the name is sent.
+        self._sent: int | None = None
+        self._scanned = 0
+        self._depth = 0
+        self._in_string = False
+        self._escaped = False
+        self._arguments_end: int | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._sent is not None
+
+    def extend(self, data: bytes) -> None:
+        self._payload += self._decoder.decode(data)
+
+    def release(self) -> list[InklingToolCall] | None:
+        """The pieces since the last release; None when the reference parser will
+        reject the call for its name."""
+        pieces = []
+        if self._sent is None:
+            head = _CALL_HEAD.match(self._payload)
+            if head is None:
+                return pieces
+            try:
+                name = json.loads(head.group(1))
+            except json.JSONDecodeError:
+                return None
+            # The parser accepts a header that is empty or names the called tool.
+            if self._header_name not in (None, name):
+                return None
+            self._sent = self._scanned = head.end()
+            pieces.append(InklingToolCall(index=self.index, name=name, arguments=""))
+        end = self._scan()
+        if end > self._sent:
+            pieces.append(
+                InklingToolCall(
+                    index=self.index,
+                    name=None,
+                    arguments=self._payload[self._sent : end],
+                )
+            )
+            self._sent = end
+        return pieces
+
+    def close(self) -> InklingToolCall:
+        self._scan()
+        return InklingToolCall(
+            index=self.index,
+            name=None,
+            arguments=self._payload[self._sent : self._arguments_end + 1],
+        )
+
+    def _scan(self) -> int:
+        """Where the arguments that can be sent end: before their closing brace once
+        it arrived, else at the end of the payload so far."""
+        payload = self._payload
+        while self._arguments_end is None and self._scanned < len(payload):
+            char = payload[self._scanned]
+            if self._in_string:
+                if self._escaped:
+                    self._escaped = False
+                elif char == "\\":
+                    self._escaped = True
+                elif char == '"':
+                    self._in_string = False
+            elif char == '"':
+                self._in_string = True
+            elif char in "{[":
+                self._depth += 1
+            elif char in "}]":
+                self._depth -= 1
+                if self._depth == 0:
+                    self._arguments_end = self._scanned
+            self._scanned += 1
+        return len(payload) if self._arguments_end is None else self._arguments_end
 
 
 class _DeltaBuilder:
