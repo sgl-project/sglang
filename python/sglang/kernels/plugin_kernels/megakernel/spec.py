@@ -54,11 +54,21 @@ class Feature(enum.Enum):
     PARTITIONED_GPU = "partitioned GPUs"
 
 
-class Requirements(msgspec.Struct, frozen=True):
+class _RequirementsMeta(type(msgspec.Struct)):
+    def __call__(cls, *args, **kwargs):
+        # Older API v4 providers construct Requirements with isas=.
+        if "isas" in kwargs:
+            targets = kwargs.pop("isas")
+            if kwargs.setdefault("device_targets", targets) != targets:
+                raise ValueError("device_targets and isas must agree")
+        return super().__call__(*args, **kwargs)
+
+
+class Requirements(msgspec.Struct, frozen=True, metaclass=_RequirementsMeta):
     """Configuration a spec needs, checked on the resolved settings at startup; an
     empty field accepts any value."""
 
-    isas: frozenset[str]  # e.g. "sm_103" or "trn3"
+    device_targets: frozenset[str]  # e.g. "sm_103" or "trn3"
     tp_sizes: frozenset[int]
     resident_blocks: int = 0  # SMs the persistent grids need
     dtypes: frozenset[str] = frozenset()
@@ -70,6 +80,11 @@ class Requirements(msgspec.Struct, frozen=True):
     hf_config: Mapping[str, Any] = {}
     # an SGLang environment variable in envs -> its required value
     env: Mapping[str, Any] = {}
+
+    @property
+    def isas(self) -> frozenset[str]:
+        """Compatibility attribute for existing API v4 providers."""
+        return self.device_targets
 
 
 class NumericsKind(enum.Enum):
@@ -464,8 +479,10 @@ def find_spec(
                     f"{label} uses megakernel API version {spec.api_version}; this "
                     f"SGLang requires version {MEGAKERNEL_API_VERSION}"
                 )
-            elif isa not in spec.requires.isas:
-                why.append(f"{label} supports {sorted(spec.requires.isas)}, not {isa}")
+            elif isa not in spec.requires.device_targets:
+                why.append(
+                    f"{label} supports {sorted(spec.requires.device_targets)}, not {isa}"
+                )
             else:
                 return spec, ""
         if exact:

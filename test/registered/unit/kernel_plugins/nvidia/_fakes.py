@@ -58,7 +58,7 @@ def _build(model, hf_config, context):
 
 SPEC = MegakernelSpec(
     name="fake",
-    requires=Requirements(isas=frozenset({ISA}), tp_sizes=frozenset({4})),
+    requires=Requirements(device_targets=frozenset({ISA}), tp_sizes=frozenset({4})),
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=Numerics(kind=NumericsKind.BITWISE),
     max_rows=8,

@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from msgspec.structs import replace
+
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.kernels.plugin_kernels.nvidia import spec as legacy_spec
 from sglang.srt.kernel_plugins.nvidia import binding
@@ -17,10 +19,12 @@ CUDA = "sm_103"
 OOT = "fake_accelerator"
 
 
-def make_spec(name, *isas):
+def make_spec(name, *targets):
     return registry.MegakernelSpec(
         name=name,
-        requires=registry.Requirements(isas=frozenset(isas), tp_sizes=frozenset()),
+        requires=registry.Requirements(
+            device_targets=frozenset(targets), tp_sizes=frozenset()
+        ),
         features=frozenset(),
         numerics=registry.Numerics(kind=registry.NumericsKind.BITWISE),
         max_rows=1,
@@ -53,6 +57,25 @@ class TestMegakernelRegistry(unittest.TestCase):
                 registry.find_spec(architectures=[OTHER_ARCH], isa=CUDA), (spec, "")
             )
         self.assertTrue(legacy_spec.spec_registered([ARCH], target=OOT))
+
+    def test_requirements_accept_legacy_device_target_keyword(self):
+        targets = frozenset({CUDA})
+        tp_sizes = frozenset({4})
+        legacy = legacy_spec.Requirements(isas=targets, tp_sizes=tp_sizes)
+        canonical = registry.Requirements(device_targets=targets, tp_sizes=tp_sizes)
+        self.assertEqual(legacy, canonical)
+        self.assertEqual(canonical.isas, targets)
+        self.assertEqual(legacy.device_targets, targets)
+        self.assertEqual(registry.Requirements(targets, tp_sizes), canonical)
+        self.assertEqual(
+            replace(canonical, device_targets=frozenset({OOT})).device_targets,
+            frozenset({OOT}),
+        )
+
+        with self.assertRaisesRegex(ValueError, "device_targets and isas must agree"):
+            registry.Requirements(
+                device_targets=targets, tp_sizes=tp_sizes, isas=frozenset({OOT})
+            )
 
     def test_registration_metadata_is_lazy_and_target_specific(self):
         with patch.object(registry.importlib, "import_module") as import_module:
