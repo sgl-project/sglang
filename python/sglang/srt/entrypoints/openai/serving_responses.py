@@ -157,6 +157,37 @@ NAMESPACE_MEMBERS_ERROR = (
 )
 
 
+def _invalid_function_call_arguments(items: Any) -> Optional[str]:
+    """Reject caller-supplied ``function_call`` arguments that are not a JSON
+    object, instead of rendering them as ``{}`` later. Items marked
+    ``status="incomplete"`` are echoes of a truncated call and stay lenient."""
+    if isinstance(items, str):
+        return None
+    for index, item in enumerate(items):
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        if item.get("status") == "incomplete":
+            continue
+        raw = item.get("arguments")
+        if raw is None or isinstance(raw, dict):
+            continue
+        if isinstance(raw, str):
+            if not raw.strip():
+                continue
+            try:
+                if isinstance(orjson.loads(raw), dict):
+                    continue
+            except orjson.JSONDecodeError:
+                pass
+        return (
+            f"input[{index}] (call_id={item.get('call_id')!r}): function_call "
+            "arguments must be a valid JSON object"
+        )
+    return None
+
+
 def _json_identity(value: Any) -> Any:
     """`value` so that equality is recipe's for tool definitions: `true` is not
     `1` and `1` is not `1.0`, while key order and the sign of a zero do not count."""
@@ -436,6 +467,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return self._make_not_found_error(prev_response_id)
         else:
             prev_response = None
+
+        arguments_error = _invalid_function_call_arguments(request.input)
+        if arguments_error is not None:
+            return self.create_error_response(arguments_error, param="input")
 
         tool_adapter = None
         if self._tool_adapter_cls is not None:
