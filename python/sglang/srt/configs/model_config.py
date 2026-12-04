@@ -2182,13 +2182,30 @@ class ModelConfig:
 
         if quant_algo == "MIXED_PRECISION":
             quantized_layers = json_quant_configs.get("quantized_layers") or {}
-            has_modelopt_nvfp4_layers = any(
-                str(layer_info.get("quant_algo", "")).upper()
-                in ("NVFP4", "W4A16_NVFP4")
-                for layer_info in quantized_layers.values()
-                if isinstance(layer_info, dict)
+            layer_algos = (
+                {
+                    (
+                        str(layer_info.get("quant_algo") or "").upper()
+                        if isinstance(layer_info, dict)
+                        else ""
+                    )
+                    for layer_info in quantized_layers.values()
+                }
+                if isinstance(quantized_layers, dict)
+                else set()
             )
-            if has_modelopt_nvfp4_layers:
+            has_modelopt_nvfp4_layers = bool(layer_algos & {"NVFP4", "W4A16_NVFP4"})
+            is_modelopt_mixed_layers = bool(layer_algos) and layer_algos.issubset(
+                {
+                    "NVFP4",
+                    "W4A16_NVFP4",
+                    "FP8",
+                    "MXFP8",
+                    "FP8_PB_WO",
+                    "FP8_BLOCK_SCALES",
+                }
+            )
+            if has_modelopt_nvfp4_layers or is_modelopt_mixed_layers:
                 return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}
             return {"quant_method": "w4afp8", "quant_algo": quant_algo}
         elif quant_algo and ("FP4" in quant_algo or "NVFP4" in quant_algo):
