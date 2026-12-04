@@ -203,7 +203,7 @@ class PreparedSubBlockSageAttention:
         heads = q_int8.shape[2]
         num_blocks = (used_sequence + BLOCK - 1) // BLOCK
         logger.info_once(
-            f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
+            f"Prepared Sage SubBlock active (fused sparse): S={used_sequence} heads={heads} "
             f"keeping {topk}/{num_blocks} key blocks per sparse query block"
         )
         block_counts = None
@@ -228,7 +228,7 @@ class PreparedSubBlockSageAttention:
         batch, heads, used_sequence, _ = q_bhsd.shape
         num_blocks = (used_sequence + BLOCK - 1) // BLOCK
         logger.info_once(
-            f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
+            f"Prepared Sage SubBlock active (unfused sparse): S={used_sequence} heads={heads} "
             f"keeping {topk}/{num_blocks} key blocks per sparse query block"
         )
         block_counts = None
