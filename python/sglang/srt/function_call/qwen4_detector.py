@@ -46,8 +46,11 @@ TOOL_CALL_CLOSE = "</tool_call>"
 # rather than the checkpoint's regex, which backtracks cubically on repeated
 # unclosed function lines.
 _FUNCTION_HEADERS = ("\n<function=", "\r\n<function=")
+_FUNCTION_CLOSE = "</function>"
 _MAX_HEADER_LEN = max(len(header) for header in _FUNCTION_HEADERS)
-_CALL_END_RE = re.compile(rf"</function>\r?\n{re.escape(TOOL_CALL_CLOSE)}")
+_CALL_END_RE = re.compile(
+    rf"{re.escape(_FUNCTION_CLOSE)}\r?\n{re.escape(TOOL_CALL_CLOSE)}"
+)
 # Characters of the body kept so closing lines split across chunks are found.
 _CALL_END_OVERLAP = len("</function>\r\n") + len(TOOL_CALL_CLOSE) - 1
 _PARAMETER_OPEN = "<parameter="
@@ -78,6 +81,13 @@ class _Block(NamedTuple):
 
     name_line: str
     body: Optional[str]
+
+
+class _BlockProgress(NamedTuple):
+    """The settled portion of a call that has not reached its closing tag."""
+
+    name_line: str
+    body: str
 
 
 def _resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
@@ -450,6 +460,129 @@ def _read_arguments(
         if split is not None and _is_valid(split[0], root_schema, root_schema):
             return split[0], split[1].repaired
     return arguments, parameters.repaired
+
+
+def _streamable_json_prefix(
+    name: str, body: str, tools: Optional[list[Tool]]
+) -> Optional[str]:
+    """Serialize the part of a call that is safe to stream so far.
+
+    A string value can be escaped incrementally. Other values wait for their
+    closing line, while the closing brace remains buffered until the call ends.
+    """
+    function = _function(name, tools)
+    root_schema = (
+        function.parameters
+        if function is not None and isinstance(function.parameters, dict)
+        else None
+    )
+    properties = get_schema_properties(root_schema)
+    additional = (root_schema or {}).get("additionalProperties")
+    declared = set(properties)
+    lines = body.replace("\r\n", "\n").split("\n")
+    entries: list[tuple[str, str, bool]] = []
+    seen_keys: set[str] = set()
+    next_nonblank: list[Optional[str]] = [None] * (len(lines) + 1)
+    for index in range(len(lines) - 1, -1, -1):
+        next_nonblank[index] = (
+            lines[index] if lines[index].strip() else next_nonblank[index + 1]
+        )
+    key: Optional[str] = None
+    value_lines: list[str] = []
+
+    def ends_parameter(index: int) -> bool:
+        next_line = next_nonblank[index]
+        return next_line is None or _parameter_key(next_line) is not None
+
+    for index, line in enumerate(lines):
+        if key is None:
+            next_key = _parameter_key(line)
+            if next_key is not None:
+                key = next_key
+                value_lines = []
+            elif line.strip():
+                return None
+            continue
+        if line == _PARAMETER_CLOSE:
+            entries.append((key, "\n".join(value_lines), True))
+            seen_keys.add(key)
+            key = None
+            continue
+        if (
+            line
+            and next_nonblank[index + 1] is None
+            and (line.startswith(_FUNCTION_CLOSE) or _FUNCTION_CLOSE.startswith(line))
+        ):
+            break
+        if (
+            line.startswith(_PARAMETER_CLOSE[:-1])
+            and line != _PARAMETER_CLOSE
+            and not _PARAMETER_CLOSE.startswith(line)
+            and ends_parameter(index + 1)
+        ):
+            entries.append((key, "\n".join(value_lines), True))
+            seen_keys.add(key)
+            key = None
+            continue
+        next_key = _parameter_key(line)
+        if (
+            next_key is not None
+            and next_key != key
+            and next_key in declared
+            and next_key not in seen_keys
+        ):
+            entries.append((key, "\n".join(value_lines), False))
+            key = None
+            break
+        if (
+            line
+            and next_nonblank[index + 1] is None
+            and (
+                _PARAMETER_CLOSE.startswith(line)
+                or (
+                    not line.endswith(">")
+                    and (
+                        _PARAMETER_OPEN.startswith(line)
+                        or line.startswith(_PARAMETER_OPEN)
+                    )
+                )
+            )
+        ):
+            break
+        value_lines.append(line)
+    if key is not None:
+        if value_lines and value_lines[-1] == "":
+            value_lines.pop()
+        entries.append((key, "\n".join(value_lines), False))
+    if not entries:
+        return None
+
+    encoded: list[str] = []
+    saw_string = False
+    for entry_key, raw, closed in entries:
+        schema = properties.get(entry_key, additional)
+        types = _schema_types(schema, root_schema)
+        if not closed:
+            if types is None or "string" not in types:
+                break
+            saw_string = True
+            encoded.append(
+                json.dumps(entry_key, ensure_ascii=False)
+                + ': "'
+                + json.dumps(raw, ensure_ascii=False)[1:-1]
+            )
+            break
+        value = _decode_value(raw, schema, root_schema)
+        if types is not None and "string" in types:
+            saw_string = True
+        encoded.append(
+            json.dumps(entry_key, ensure_ascii=False)
+            + ": "
+            + json.dumps(value, ensure_ascii=False)
+        )
+    if not saw_string:
+        return None
+    return "{" + ", ".join(encoded)
 
 
 def _decode_block(
@@ -853,8 +986,8 @@ class _CallScanner:
                 return size
         return 0
 
-    def feed(self, text: str) -> list[Union[str, _Block]]:
-        events: list[Union[str, _Block]] = []
+    def feed(self, text: str) -> list[Union[str, _Block, _BlockProgress]]:
+        events: list[Union[str, _Block, _BlockProgress]] = []
         data = self._held + text
         self._held = ""
         pos = 0
@@ -895,19 +1028,27 @@ class _CallScanner:
             call_end = _CALL_END_RE.search(data, pos)
             if call_end is None:
                 # The end of the body may be the start of the closing lines.
+                events.append(
+                    _BlockProgress(
+                        self._name_line,
+                        "".join(self._parts) + data[pos:],
+                    )
+                )
                 settled = max(pos, len(data) - _CALL_END_OVERLAP)
                 self._parts.append(data[pos:settled])
                 self._held = data[settled:]
                 return events
+            body = "".join(self._parts) + data[pos : call_end.start()]
+            events.append(_BlockProgress(self._name_line, body))
             self._parts.append(data[pos : call_end.start()])
             events.append(_Block(self._name_line, "".join(self._parts)))
             self._parts = None
             pos = call_end.end()
 
-    def finish(self) -> list[Union[str, _Block]]:
+    def finish(self) -> list[Union[str, _Block, _BlockProgress]]:
         """End of the output: what is still held is content, unless a call was
         opened, which is then a block without a body."""
-        events: list[Union[str, _Block]] = []
+        events: list[Union[str, _Block, _BlockProgress]] = []
         if self._parts is not None or self._held.startswith(TOOL_CALL_OPEN):
             events.append(_Block(self._name_line or "", None))
         elif self._held:
@@ -930,9 +1071,10 @@ class Qwen4Detector(BaseFormatDetector):
         </function>
         </tool_call>
 
-    A call is emitted whole once its closing lines arrive. A block that does
-    not become a call (the output ends inside it, or its body is not a list of
-    parameters) is never content and never a call: it is dropped,
+    A function name is emitted once its line arrives, and declared string
+    arguments stream as escaped JSON fragments. A block that does not become a
+    complete call (the output ends inside it, or its body is not a list of
+    parameters) is dropped,
     ``parse_error`` describes it, and ``incomplete_tool_call_indices`` holds
     the index an unfinished call would have had. Serving raises ``parse_error``
     when the model ended the turn itself, and keeps ``length`` otherwise.
@@ -978,40 +1120,97 @@ class Qwen4Detector(BaseFormatDetector):
     def _call(self, block: _Block, tools: list[Tool]) -> Optional[ToolCallItem]:
         self._after_block = True
         self._held_space = []
+        announced = self.current_tool_name_sent
+        tool_index = self.current_tool_id if announced else self.current_tool_id + 1
         if block.body is None:
             error = ToolCallParseError(
                 "Incomplete Qwen4 tool call: the output ended inside a "
                 f"{TOOL_CALL_OPEN} block",
                 error_type="incomplete_tool_call",
             )
-            self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
+            self.incomplete_tool_call_indices.add(tool_index)
         else:
             try:
                 call, repaired = _decode_block(block, tools)
             except ToolCallParseError as exc:
                 error = exc
             else:
-                self.current_tool_id += 1
+                self.current_tool_id = tool_index
+                self.current_tool_name_sent = False
                 self.repaired_tool_call_count += repaired
+                parameters = json.dumps(call["arguments"], ensure_ascii=False)
+                if announced:
+                    sent = self.streamed_args_for_tool[tool_index]
+                    parameters = (
+                        parameters[len(sent) :]
+                        if parameters.startswith(sent)
+                        else parameters
+                    )
+                    self.streamed_args_for_tool[tool_index] = json.dumps(
+                        call["arguments"], ensure_ascii=False
+                    )
+                else:
+                    self.streamed_args_for_tool.append(parameters)
                 item = ToolCallItem(
-                    tool_index=self.current_tool_id,
-                    name=call["name"],
-                    parameters=json.dumps(call["arguments"], ensure_ascii=False),
+                    tool_index=tool_index,
+                    name=None if announced else call["name"],
+                    parameters=parameters,
                 )
                 self.prev_tool_call_arr.append(call)
-                self.streamed_args_for_tool.append(item.parameters)
-                return item
+                return item if item.name is not None or item.parameters else None
         # Serving logs the error with its request when it raises it.
         logger.debug("%s; the block is dropped", error)
+        if announced:
+            self.current_tool_id -= 1
+            self.streamed_args_for_tool.pop()
+        self.current_tool_name_sent = False
         self.parse_error = self.parse_error or error
         return None
 
+    def _progress(self, event: _BlockProgress, tools: list[Tool]) -> list[ToolCallItem]:
+        name_line = event.name_line.removesuffix("\r")
+        name = name_line[:-1].strip() if name_line.endswith(">") else ""
+        if not self.current_tool_name_sent and name:
+            self.current_tool_id += 1
+            self.current_tool_name_sent = True
+            self.streamed_args_for_tool.append("")
+            calls = [
+                ToolCallItem(
+                    tool_index=self.current_tool_id,
+                    name=name,
+                    parameters="",
+                )
+            ]
+        else:
+            calls = []
+        if self.current_tool_name_sent:
+            prefix = _streamable_json_prefix(name, event.body, tools)
+            if prefix is not None:
+                sent = self.streamed_args_for_tool[self.current_tool_id]
+                if prefix.startswith(sent):
+                    argument_diff = prefix[len(sent) :]
+                    if argument_diff:
+                        self.streamed_args_for_tool[self.current_tool_id] += (
+                            argument_diff
+                        )
+                        calls.append(
+                            ToolCallItem(
+                                tool_index=self.current_tool_id,
+                                parameters=argument_diff,
+                            )
+                        )
+        return calls
+
     def _results(
-        self, events: list[Union[str, _Block]], tools: list[Tool]
+        self, events: list[Union[str, _Block, _BlockProgress]], tools: list[Tool]
     ) -> list[StreamingParseResult]:
         """Results in generation order; each is sent text first, then calls."""
         results: list[tuple[list[str], list[ToolCallItem]]] = [([], [])]
         for event in events:
+            if isinstance(event, _BlockProgress):
+                calls = self._progress(event, tools)
+                results[-1][1].extend(calls)
+                continue
             if isinstance(event, _Block):
                 call = self._call(event, tools)
                 if call is not None:

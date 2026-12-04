@@ -92,9 +92,11 @@ def _stream(text: str, cuts: list[int], tools: list[Tool] = TOOLS):
             arguments[call.tool_index] = (
                 arguments.get(call.tool_index, "") + call.parameters
             )
-    assert sorted(arguments) == list(range(len(arguments)))
-    # What serving would still send as the last call's remaining arguments.
+    # Name-only events for calls that are later dropped are not completed calls.
     detector = parser.detector
+    completed = range(len(detector.prev_tool_call_arr))
+    assert all(index in arguments for index in completed)
+    # What serving would still send as the last call's remaining arguments.
     if detector.prev_tool_call_arr:
         last = len(detector.prev_tool_call_arr) - 1
         expected = json.dumps(
@@ -103,7 +105,7 @@ def _stream(text: str, cuts: list[int], tools: list[Tool] = TOOLS):
         assert detector.streamed_args_for_tool[last] == expected
     return (
         normal_text,
-        [(names[index], _arguments(arguments[index])) for index in sorted(arguments)],
+        [(names[index], _arguments(arguments[index])) for index in completed],
         _dropped(parser),
     )
 
@@ -892,18 +894,89 @@ def test_call_to_an_undeclared_function_is_forwarded():
     assert _stream(text, list(range(1, len(text)))) == _non_stream(text)
 
 
-def test_call_is_sent_once_complete_and_never_as_fragments():
-    """Nothing of a call reaches the client before its closing lines do, so a
-    stream cut mid-call leaves no half-sent call behind."""
+def test_call_name_and_string_arguments_stream_before_the_call_closes():
+    """The name and string arguments stream before the closing lines, while
+    the completed call still reaches serving as one JSON value."""
     parser = FunctionCallParser(TOOLS, "qwen4")
     text = _call("test_fn", s="hello", i="12")
+    seen = []
     for char in text[:-1]:
-        assert parser.parse_stream_chunk(char) == ("", [])
+        normal_text, calls = parser.parse_stream_chunk(char)
+        assert normal_text == ""
+        seen.extend(calls)
     assert parser.detector.prev_tool_call_arr == []
+    assert any(call.name == "test_fn" for call in seen)
     normal_text, calls = parser.parse_stream_chunk(text[-1])
     assert normal_text == ""
-    assert [(call.tool_index, call.name) for call in calls] == [(0, "test_fn")]
-    assert json.loads(calls[0].parameters) == {"s": "hello", "i": 12}
+    seen.extend(calls)
+    assert json.loads("".join(call.parameters for call in seen)) == {
+        "s": "hello",
+        "i": 12,
+    }
+
+
+def test_string_argument_streams_before_the_call_closes():
+    """A client receives the function name and string argument while the XML
+    block is still open, then only the buffered JSON suffix at call end."""
+    parser = FunctionCallParser(TOOLS, "qwen4")
+
+    _, calls = parser.parse_stream_chunk("<tool_call>\n<function=write_file>\n")
+    assert [(call.name, call.parameters) for call in calls] == [("write_file", "")]
+
+    _, calls = parser.parse_stream_chunk("<parameter=path>\n")
+    assert [(call.name, call.parameters) for call in calls] == [(None, '{"path": "')]
+
+    _, calls = parser.parse_stream_chunk("src/")
+    assert [(call.name, call.parameters) for call in calls] == [(None, "src/")]
+
+    _, calls = parser.parse_stream_chunk("\n</parameter>\n</function>\n</tool_call>")
+    assert "".join(call.parameters for call in calls) == '"}'
+    assert parser.detector.streamed_args_for_tool == ['{"path": "src/"}']
+
+
+def test_partial_parameter_close_is_not_streamed_as_string_content():
+    """A closing marker split across chunks does not enter the value prefix."""
+    parser = FunctionCallParser(TOOLS, "qwen4")
+    text = _call("write_file", path="src/")
+    seen = []
+    for char in text:
+        _, calls = parser.parse_stream_chunk(char)
+        seen.extend(calls)
+
+    assert json.loads("".join(call.parameters for call in seen)) == {"path": "src/"}
+
+
+def test_repaired_parameter_boundary_is_not_streamed_as_string_content():
+    """A required parameter marker inside a value follows the repair reader."""
+    text = (
+        "<tool_call>\n<function=run>\n<parameter=code>\nhello\n"
+        "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
+    )
+    expected = ("", [("run", {"code": "hello", "days": 3})], None)
+    assert _non_stream(text, [_RUN_TOOL]) == expected
+    assert _stream(text, list(range(1, len(text))), [_RUN_TOOL]) == expected
+
+
+def test_dropped_announced_call_reuses_its_tool_index():
+    """A dropped announced call leaves indices and argument state aligned."""
+    malformed = (
+        "<tool_call>\n<function=write_file>\nnot a parameter\n</function>\n</tool_call>"
+    )
+    text = (
+        _call("write_file", path="first") + malformed + _call("write_file", path="last")
+    )
+    parser = FunctionCallParser(TOOLS, "qwen4")
+    _, calls = parser.parse_stream_chunk(text)
+    parser.parse_stream_end()
+
+    assert {call.tool_index for call in calls} == {0, 1}
+    assert len(parser.detector.prev_tool_call_arr) == 2
+    assert parser.detector.incomplete_tool_call_indices == set()
+    assert parser.detector.streamed_args_for_tool == [
+        '{"path": "first"}',
+        '{"path": "last"}',
+    ]
+    assert _dropped(parser) == MALFORMED
 
 
 def _strict(tools: list[Tool], strict: bool = True) -> list[Tool]:
