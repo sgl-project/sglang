@@ -47,12 +47,11 @@ def _rmsnorm_mxfp8_kernel(
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     if row < M:
         h = tl.arange(0, BLOCK)
         weight = tl.load(W + h, h < K, 0).to(tl.float32)
-        if USE_GDC:
-            tl.extra.cuda.gdc_wait()
         v = tl.load(X + row * SX + h, h < K, 0).to(tl.float32)
         if ORDER_8WARP:
             ss = _sumsq_8warp_order(v)
@@ -63,8 +62,6 @@ def _rmsnorm_mxfp8_kernel(
         tl.store(Y + row * K + h, y, h < K)
         mxfp8_epilogue(y, row, Q, S, K, BLOCK, GROUPS, 0, GROUPS)
     else:
-        if USE_GDC:
-            tl.extra.cuda.gdc_wait()
         # Padding scale entries are disjoint from the live rows above.
         last = (tl.cdiv(M, 128) - 1) * 128
         local = (row - M) * 512 + tl.arange(0, 512)
