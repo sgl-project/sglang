@@ -8,12 +8,17 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.speculative import eagle as eagle_ops
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+from sglang.srt.layers.attention.verify_mask import VerifyMask
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
+from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -177,6 +182,167 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+
+class _CudaSeqLensProxy:
+    is_cuda = True
+
+    def __init__(self, tensor: torch.Tensor):
+        self._tensor = tensor
+        self.shape = tensor.shape
+        self.device = tensor.device
+
+    def numel(self) -> int:
+        return self._tensor.numel()
+
+    def stride(self, dim: int) -> int:
+        return self._tensor.stride(dim)
+
+
+class _FakeChainTreeKernel:
+    def __init__(self):
+        self.launches = []
+
+    def __getitem__(self, grid):
+        def _launch(*args, **kwargs):
+            self.launches.append((grid, args, kwargs))
+
+        return _launch
+
+
+class TestBuildChainTreeMaskSkip(CustomTestCase):
+    def _run_verify_input(
+        self,
+        *,
+        bs: int,
+        num_steps: int,
+        verify_mask: VerifyMask | None,
+        watermark: bool = False,
+    ):
+        seq_lens = _CudaSeqLensProxy(torch.full((bs,), 16, dtype=torch.int64))
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            seq_lens=seq_lens,
+            seq_lens_sum=None,
+            req_pool_indices=torch.arange(bs, dtype=torch.int64),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros((bs, 32), dtype=torch.int32)
+            ),
+            multimodal_inputs=[None] * bs,
+            sampling_info=SimpleNamespace(facts=SimpleNamespace(watermark=watermark)),
+        )
+        draft_input = SimpleNamespace(bonus_tokens=torch.arange(bs, dtype=torch.int64))
+        draft_tokens = torch.arange(bs * num_steps, dtype=torch.int64).reshape(
+            bs, num_steps
+        )
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                attn_backend=SimpleNamespace(verify_mask=verify_mask),
+                model_config=SimpleNamespace(model_is_mrope=False),
+            )
+        )
+        fake_kernel = _FakeChainTreeKernel()
+        with patch.object(eagle_ops, "_build_chain_tree_kernel", fake_kernel):
+            verify_input = build_eagle_verify_input(
+                batch,
+                draft_input,
+                parent_list=torch.empty((bs, 0), dtype=torch.int64),
+                top_scores_index=torch.empty((bs, 0), dtype=torch.int64),
+                draft_tokens=draft_tokens,
+                draft_probs=None,
+                target_worker=target_worker,
+                topk=1,
+                num_steps=num_steps,
+                num_draft_tokens=num_steps + 1,
+                tree_mask_mode=TreeMaskMode.QLEN_ONLY,
+                device="cpu",
+            )
+        self.assertEqual(len(fake_kernel.launches), 1)
+        return verify_input, fake_kernel.launches[0]
+
+    def test_unread_verify_mask_skips_chain_mask_writes(self):
+        """An unread verify_mask without watermarking skips mask writes and
+        launches only bs * width threads, both within max_bs and on overflow."""
+        num_steps = 7
+        width = num_steps + 1
+        max_bs = 16
+        buf = torch.full((max_bs * width * width,), False, dtype=torch.bool)
+        verify_mask = VerifyMask(
+            buffer=buf,
+            mode=TreeMaskMode.QLEN_ONLY,
+            max_bs=max_bs,
+            is_read=False,
+        )
+
+        with self.subTest("preallocated_fits"):
+            verify_input, (grid, args, kwargs) = self._run_verify_input(
+                bs=16, num_steps=num_steps, verify_mask=verify_mask
+            )
+            self.assertIs(verify_input.custom_mask, buf)
+            self.assertEqual(grid, (1,))
+            self.assertIsNone(args[3])
+            self.assertFalse(kwargs["WRITE_MASK"])
+
+        with self.subTest("overflow_no_allocation"):
+            verify_input, (grid, args, kwargs) = self._run_verify_input(
+                bs=20, num_steps=num_steps, verify_mask=verify_mask
+            )
+            self.assertIsNone(verify_input.custom_mask)
+            self.assertEqual(grid, (2,))
+            self.assertIsNone(args[3])
+            self.assertFalse(kwargs["WRITE_MASK"])
+
+    def test_read_or_missing_verify_mask_and_watermark_write_chain_mask(self):
+        """Readers, backends without verify_mask, and watermarked batches keep
+        the full mask write and bs * width * width grid."""
+        num_steps = 7
+        width = num_steps + 1
+        bs = 16
+        buf = torch.zeros(bs * width * width, dtype=torch.bool)
+        cases = (
+            (
+                "verify_mask_is_read",
+                VerifyMask(
+                    buffer=buf,
+                    mode=TreeMaskMode.QLEN_ONLY,
+                    max_bs=bs,
+                    is_read=True,
+                ),
+                False,
+                buf,
+            ),
+            ("verify_mask_none", None, False, None),
+            (
+                "watermark_needs_mask",
+                VerifyMask(
+                    buffer=buf,
+                    mode=TreeMaskMode.QLEN_ONLY,
+                    max_bs=bs,
+                    is_read=False,
+                ),
+                True,
+                buf,
+            ),
+        )
+        for label, verify_mask, watermark, expected_buf in cases:
+            with self.subTest(label):
+                verify_input, (grid, args, kwargs) = self._run_verify_input(
+                    bs=bs,
+                    num_steps=num_steps,
+                    verify_mask=verify_mask,
+                    watermark=watermark,
+                )
+                self.assertEqual(grid, (8,))
+                self.assertTrue(kwargs.get("WRITE_MASK", True))
+                self.assertIsNotNone(args[3])
+                if expected_buf is not None:
+                    self.assertIs(verify_input.custom_mask, expected_buf)
+                    self.assertIs(args[3], expected_buf)
+                else:
+                    self.assertEqual(
+                        verify_input.custom_mask.shape, (bs * width * width,)
+                    )
+                    self.assertIs(args[3], verify_input.custom_mask)
 
 
 if __name__ == "__main__":

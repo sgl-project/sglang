@@ -147,7 +147,8 @@ def test_draft_extend_layout_graph(bs, width, mrope):
 @pytest.mark.parametrize("bs", [1, 3, 128, 256])
 @pytest.mark.parametrize("depth", [1, 3, 7])
 @pytest.mark.parametrize("preallocated", [False, True])
-def test_chain_tree_graph(bs, depth, preallocated):
+@pytest.mark.parametrize("write_mask", [True, False])
+def test_chain_tree_graph(bs, depth, preallocated, write_mask):
     from sglang.kernels.ops.speculative.eagle import build_chain_tree
     from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
     from sglang.srt.speculative.eagle_utils import build_tree_kernel_efficient
@@ -169,16 +170,16 @@ def test_chain_tree_graph(bs, depth, preallocated):
         if preallocated
         else None
     )
-    build_chain_tree(bonus, draft, seq, buf)
+    build_chain_tree(bonus, draft, seq, buf, write_mask=write_mask)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = build_chain_tree(bonus, draft, seq, buf)
+        actual = build_chain_tree(bonus, draft, seq, buf, write_mask=write_mask)
     for length in [0, 8192, 131000]:
         seq.fill_(length)
         bonus.add_(1)
         draft.add_(3)
         if buf is not None:
-            buf.fill_(False)
+            buf.fill_(not write_mask)
         graph.replay()
         expected = build_tree_kernel_efficient(
             bonus,
@@ -194,10 +195,16 @@ def test_chain_tree_graph(bs, depth, preallocated):
         )
         for i, (a, e) in enumerate(zip(actual, expected)):
             if i == 0:
+                if not write_mask:
+                    assert a is buf
+                    continue
                 a = a[: bs * width * width]
             torch.testing.assert_close(a, e, rtol=0, atol=0)
         if buf is not None:
-            assert not buf[-19:].any()
+            if write_mask:
+                assert not buf[-19:].any()
+            else:
+                assert buf.all()
 
 
 @pytest.mark.parametrize("bs", [0, 1, 3, 128])
@@ -427,7 +434,16 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
 
 @pytest.mark.parametrize(
     "operation",
-    ["cache", "commit", "commit_basic", "inputs", "lengths", "layout", "tree"],
+    [
+        "cache",
+        "commit",
+        "commit_basic",
+        "inputs",
+        "lengths",
+        "layout",
+        "tree",
+        "tree_no_mask",
+    ],
 )
 def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
     """Changing request counts must not create new eager preparation variants."""
@@ -443,6 +459,7 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
         "lengths": eagle._prepare_draft_extend_lengths_kernel,
         "layout": eagle._prepare_draft_extend_lengths_kernel,
         "tree": eagle._build_chain_tree_kernel,
+        "tree_no_mask": eagle._build_chain_tree_kernel,
     }
     kernel = kernels[operation]
     monkeypatch.setattr(kernel, "device_caches", defaultdict(kernel.create_binder))
@@ -500,6 +517,22 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
             eagle.prepare_draft_extend_lengths(seq[:bs], width, 3)
         elif operation == "layout":
             eagle.prepare_draft_extend_layout(seq[:bs], width, True)
+        elif operation == "tree_no_mask":
+            tree_mask_buf = (
+                torch.empty((bs * width * width,), dtype=torch.bool, device="cuda")
+                if i % 2 == 0
+                else None
+            )
+            eagle.build_chain_tree(
+                predict[:bs],
+                draft[:bs],
+                seq[:bs],
+                tree_mask_buf=tree_mask_buf,
+                req_pool_indices=requests[:bs],
+                req_to_token=table,
+                with_mrope=True,
+                write_mask=False,
+            )
         else:
             eagle.build_chain_tree(
                 predict[:bs],
