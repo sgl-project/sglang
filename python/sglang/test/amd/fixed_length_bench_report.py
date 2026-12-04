@@ -1,16 +1,10 @@
-"""Render one model's records of the MI35x fixed-length benchmark as markdown.
+"""Render one model's record of the MI35x fixed-length benchmark as markdown.
 
-A record is one server cell, as ``fixed_length_bench_common`` writes it: its
-GSM8K gate and the ``bench_serving`` result of each (ISL, OSL, concurrency)
-point it ran. Standard library only, so it runs on a bare runner:
-
-    python3 fixed_length_bench_report.py --recipe NAME rec1.json ... > report.md
+The record is a list with one entry per server cell, as
+``fixed_length_bench_common`` writes it: the cell's GSM8K gate and the
+``bench_serving`` result of each (ISL, OSL, concurrency) point it ran.
+Standard library only.
 """
-
-import argparse
-import json
-import sys
-from pathlib import Path
 
 POINT_HEADER = (
     "| conc | server | total tok/s/GPU | output tok/s/GPU | tok/s/user "
@@ -119,18 +113,3 @@ def render_markdown(records: list) -> str:
         if notes:
             out.append("\n" + "".join(notes))
     return "".join(out)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("records", nargs="*", type=Path)
-    parser.add_argument("--recipe", required=True, help="The model to render")
-    args = parser.parse_args()
-    records = [json.loads(path.read_text()) for path in args.records]
-    records = [r for r in records if r["recipe"] == args.recipe]
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stdout.write(render_markdown(sorted(records, key=lambda r: r["cell"])))
-
-
-if __name__ == "__main__":
-    main()
