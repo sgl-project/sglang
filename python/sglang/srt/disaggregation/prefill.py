@@ -53,6 +53,7 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_attn_tp_cp,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -129,10 +130,14 @@ from sglang.srt.utils.rank_consensus_checker import rank_consensus
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.request_retirer import (
+        RequestRetirer,
+    )
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +288,9 @@ class PrefillBootstrapQueue:
     Store the requests in bootstrapping
     """
 
+    corrector_context: Optional[CorrectorContext] = None
+    corrector_on_wire: bool = False
+
     def __init__(
         self,
         token_to_kv_pool: KVCache,
@@ -293,14 +301,19 @@ class PrefillBootstrapQueue:
         bootstrap_port: int,
         max_total_num_tokens: int,
         scheduler: Scheduler,
+        request_retirer: RequestRetirer,
         scheduler_stage_metrics: SchedulerStageMetricsRecorder,
         transfer_backend: TransferBackend,
         draft_kv_ring: Optional[DFlashDraftKVRing],
+        corrector_context: Optional[CorrectorContext] = None,
+        corrector_on_wire: bool = False,
     ):
         parallel = get_parallel()
         self.token_to_kv_pool = token_to_kv_pool
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self.draft_kv_ring = draft_kv_ring
+        self.corrector_context = corrector_context
+        self.corrector_on_wire = corrector_on_wire
         self.is_mla_backend = is_mla_backend(token_to_kv_pool)
         self.metadata_buffers = metadata_buffers
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
@@ -311,6 +324,7 @@ class PrefillBootstrapQueue:
         self.bootstrap_port = bootstrap_port
         self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
         self.scheduler = scheduler
+        self.request_retirer = request_retirer
         self.scheduler_stage_metrics = scheduler_stage_metrics
         # Each rank owns a subset of logical KV pages, so capacity widens by N.
         self.max_total_num_tokens = (
@@ -328,8 +342,8 @@ class PrefillBootstrapQueue:
         self.pp_poll_send_window = PPSyncSendWindow(
             parallel.pp_size + parallel.pp_async_batch_depth
         )
-        # Retraction recomputes whose room's previous request has not been
-        # released yet; see add().
+        # Requests whose room may still hold the previous request; see
+        # admit_room_waiters().
         self.room_waiters = IndexedReqList(
             ListKind.PD_ROOM_WAITERS,
             abort=self._abort_room_waiters,
@@ -506,6 +520,8 @@ class PrefillBootstrapQueue:
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
+            corrector_context=self.corrector_context,
+            empty_corrector_context=self.corrector_on_wire,
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -616,17 +632,14 @@ class PrefillBootstrapQueue:
         # for a one-token stub. Bootstrapping it costs a handshake, a metadata
         # buffer and a forward pass before anything unwinds it.
         if is_unadmitted_reject(req):
-            self.scheduler.request_retirer.retire_unadmitted(req)
+            self.request_retirer.retire_unadmitted(req)
             return
-        deferred = self.kv_manager.deferred_bootstrap
         if (
-            deferred is not None
+            self.kv_manager.deferred_bootstrap is not None
             and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
-            and deferred.awaits_release(req.bootstrap_room)
         ):
-            # Decode heard the previous request's Success from the transfer
-            # worker and recomputes before this side released the room. Every
-            # PP stage releases at the same loop iteration, so they agree.
+            # Its room may still hold the previous request; admit_room_waiters
+            # checks every rank in one reduce per loop iteration.
             move([(req, num_kv_heads)], self.room_waiters)
             return
         if self._check_if_req_exceed_kv_capacity(req):
@@ -635,12 +648,28 @@ class PrefillBootstrapQueue:
         move([req], self.queue)
 
     def admit_room_waiters(self) -> None:
-        """Enqueue the waiting recomputes whose rooms have been released."""
+        """Enqueue the waiters whose rooms every attention TP and CP rank has
+        released.
+
+        Decode may hear a request's Success from the transfer worker and
+        recompute it before this side released the room. Each rank's worker
+        concludes the room on its own clock, so the ranks agree here; every PP
+        stage releases at the same loop iteration.
+        """
         if not self.room_waiters:
             return
         deferred = self.kv_manager.deferred_bootstrap
-        for req, num_kv_heads in list(self.room_waiters.items()):
-            if deferred.awaits_release(req.bootstrap_room):
+        waiters = list(self.room_waiters.items())
+        released = all_reduce_attn_tp_cp(
+            [
+                int(not deferred.awaits_release(req.bootstrap_room))
+                for req, _ in waiters
+            ],
+            self.scheduler.attn_cp_cpu_group,
+            self.scheduler.attn_tp_cpu_group,
+        )
+        for (req, num_kv_heads), is_released in zip(waiters, released):
+            if not is_released:
                 continue
             # A refused request is retired out of room_waiters.
             if self._check_if_req_exceed_kv_capacity(req):
@@ -652,9 +681,7 @@ class PrefillBootstrapQueue:
         # Waiters have no sender yet and hold no KV.
         for req in [r for r in self.room_waiters if recv_req.matches(r.rid)]:
             logger.debug(f"Abort room-waiting request. {req.rid=}")
-            self.scheduler.request_retirer.abort(
-                req, finished_reason=recv_req.finished_reason
-            )
+            self.request_retirer.abort(req, finished_reason=recv_req.finished_reason)
 
     def _abort(self, recv_req: AbortReq) -> None:
         for req in self.queue:
@@ -670,7 +697,7 @@ class PrefillBootstrapQueue:
             message = f"Request {req.rid} exceeds the maximum number of tokens: {len(req.origin_input_ids)} > {self.max_input_len}"
             logger.error(message)
             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-            self.scheduler.request_retirer.retire_unadmitted(req)
+            self.request_retirer.retire_unadmitted(req)
             return True
         return False
 
@@ -1088,9 +1115,8 @@ class SchedulerDisaggregationPrefillMixin:
         waiting_for_batch_result = False
         # Avoid retrying failed batch preparation after every copy poll.
         skip_batch_creation = False
-        # Keep the newer forward's sampling context across unfinished-result passes.
+        # Keep the newer forward's batch across unfinished-result passes.
         batch = None
-        batch_result = None
         war_barrier_pending = False
 
         while True:
@@ -1163,8 +1189,6 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         self._apply_war_barrier()
                     self.result_queue.append((batch.copy(), batch_result))
-                else:
-                    batch_result = None
 
             if self.last_batch:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
@@ -1217,10 +1241,6 @@ class SchedulerDisaggregationPrefillMixin:
                 self._apply_war_barrier()
                 war_barrier_pending = False
 
-            # Run sample of the current batch
-            # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
-            self.launch_batch_sample_if_needed(batch_result, batch)
-
             # Update last_batch and scheduler status
             self._sched_idled = batch is None
             self.last_batch = batch
@@ -1232,12 +1252,9 @@ class SchedulerDisaggregationPrefillMixin:
         batch_result: GenerationBatchResult,
         batch_result_completion_status: torch.Tensor,
     ) -> bool:
-        # 0: sampling/copy has not been submitted, so polling cannot make progress.
+        # 0: the copy has not been submitted, so polling cannot make progress.
         state = 0
-        if (
-            batch_result.copy_done is not None
-            and batch_result.delay_sample_func is None
-        ):
+        if batch_result.copy_done is not None:
             # 1: copy unfinished; 2: copy finished locally.
             state = 2 if batch_result.copy_done.query() else 1
         if self.dp_tp_group.world_size > 1:
@@ -1249,7 +1266,7 @@ class SchedulerDisaggregationPrefillMixin:
             )
             state = batch_result_completion_status.item()
         if state == 0:
-            # Every rank must submit delayed sampling before entering this wait.
+            # Every rank must submit its copy before entering this wait.
             raise RuntimeError("Prefill result copy must be submitted before polling")
         return state == 2
 
@@ -1370,7 +1387,8 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 req.output_ids.append(next_token_id)
-                if req.grammar is not None:
+                # A prefill-only batch sampled no token for its grammar to accept.
+                if req.grammar is not None and not batch.is_prefill_only:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -2193,6 +2211,12 @@ class SchedulerDisaggregationPrefillMixin:
                     return None
                 return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
 
+            def _corrector_ring_payload():
+                context = self.disagg_prefill_bootstrap_queue.corrector_context
+                if context is None:
+                    return None
+                return context.transfer_rows(int(req.kv.req_pool_idx), seq_len)
+
             def _request_row_payload():
                 return np.array([req.kv.req_pool_idx], dtype=np.int32)
 
@@ -2210,6 +2234,7 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                 StateType.SWA_RING: _swa_ring_payload,
                 StateType.DRAFT_RING: _draft_ring_payload,
+                StateType.CORRECTOR_RING: _corrector_ring_payload,
                 StateType.DSV4_REQUEST_STATE: _request_state_payload,
                 StateType.REQUEST_ROW: _request_row_payload,
                 StateType.BLOCK_SCALE: _full_kv_pages_payload,
