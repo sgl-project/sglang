@@ -20,7 +20,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 )
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -177,7 +177,8 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             queue._clean_hicache_prefetch_resources = MagicMock()
             queue._commit_transfer_to_req = MagicMock()
             queue._record_transfer_failure = MagicMock()
-            scheduler = MagicMock(request_retirer=leaving_retirer())
+            queue.request_retirer = leaving_retirer()
+            scheduler = MagicMock()
             scheduler.enable_decode_hicache = True
             scheduler.enable_hisparse = False
             scheduler.metrics_reporter.enable_metrics = False
@@ -220,7 +221,7 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
         self.assertEqual(queue.move_transferred(IndexedReqList(ListKind.WAITING)), [])
         self.assertEqual(list(queue.queue.items()), [decode_req])
         mock_prepare_abort.assert_not_called()
-        queue.scheduler.request_retirer.release.assert_not_called()
+        queue.request_retirer.release.assert_not_called()
 
 
 class _PollingReceiver:
@@ -444,7 +445,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue._defer_publish = False
         recorded = []
         ready = SimpleNamespace(record=lambda stream: recorded.append(stream))
-        queue.scheduler.enable_overlap = True
         queue.scheduler.device_module = SimpleNamespace(Event=lambda: ready)
         queue.scheduler.forward_stream = object()
 
@@ -472,7 +472,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
             entry.req.bootstrap_room, entry.req.bootstrap_host = 17, "127.0.0.1"
             queue = self._deferring_queue([entry])
             queue._defer_publish = False
-            queue.scheduler.enable_overlap = True
             forward_done, readback_done = MagicMock(), MagicMock()
             forward_done.query.return_value = readback_done.query.return_value = False
             queue.scheduler.device_module = SimpleNamespace(Event=lambda: forward_done)
@@ -558,7 +557,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue._defer_publish = False
         ready = MagicMock()
         ready.query.return_value = True
-        queue.scheduler.enable_overlap = True
         queue.scheduler.device_module = SimpleNamespace(Event=lambda: ready)
         queue.scheduler.disagg_decode_prealloc_queue = queue
         # A page moves between the hold and the send.
@@ -601,7 +599,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue._defer_publish = False
         ready = MagicMock()
         ready.query.return_value = False
-        queue.scheduler.enable_overlap = True
         queue.scheduler.device_module = SimpleNamespace(Event=lambda: ready)
         queue.scheduler.disagg_decode_prealloc_queue = queue
         queue._submit_prefill_recompute = MagicMock(

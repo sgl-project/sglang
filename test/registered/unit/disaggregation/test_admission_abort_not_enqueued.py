@@ -30,8 +30,8 @@ import torch
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.disaggregation.utils import is_unadmitted_reject
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -92,6 +92,7 @@ def _make_scheduler():
 def _prefill_queue(sched):
     q = SimpleNamespace(
         scheduler=sched,
+        request_retirer=sched.request_retirer,
         queue=IndexedReqList(ListKind.PD_BOOTSTRAP),
         create_sender=MagicMock(),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
@@ -103,6 +104,7 @@ def _prefill_queue(sched):
 def _decode_queue(sched):
     q = SimpleNamespace(
         scheduler=sched,
+        request_retirer=sched.request_retirer,
         token_to_kv_pool_allocator=MagicMock(),
         retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
@@ -135,7 +137,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         # set_finish_with_abort() logs on TP rank 0, and ParallelContext.tp_rank
         # reads through to the live process group -- none exists here.
         p = patch(
-            "sglang.srt.managers.schedule_batch.get_parallel",
+            "sglang.srt.managers.req.get_parallel",
             return_value=SimpleNamespace(tp_rank=0),
         )
         p.start()
