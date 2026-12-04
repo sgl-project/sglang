@@ -377,11 +377,10 @@ def test_rpc_drain_kills_a_wedged_scheduler_and_reports_failure(monkeypatch):
 def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
     from unittest.mock import Mock
 
-    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.runtime_context import get_context
 
     scheduler = Scheduler.__new__(Scheduler)
-    scheduler.disaggregation_mode = DisaggregationMode(mode)
     prefill = Mock()
     decode = Mock()
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=prefill)
@@ -391,7 +390,8 @@ def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_s
     scheduler.rust_server.install_sigterm_drain(
         scheduler_idle=(lambda: True) if enabled else None
     )
-    scheduler._configure_pd_shutdown_drain()
+    with get_context().override_server_args(disaggregation_mode=mode):
+        scheduler._configure_pd_shutdown_drain()
     assert prefill.enable_shutdown_drain.call_count == int(
         enabled and mode == "prefill"
     )
@@ -460,12 +460,19 @@ def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
     assert fake.idle_reports == [True, False]
 
 
-def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
+@pytest.fixture
+def prefill_role():
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(disaggregation_mode="prefill"):
+        yield
+
+
+def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists(prefill_role):
     """Drain quiescence keeps PD_HELD / DEFERRED busy even when the real
     ``is_fully_idle`` skips them, and also waits on bootstrap/sending/receiving."""
     from unittest.mock import MagicMock
 
-    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.pause_state import PauseState
     from sglang.srt.managers.scheduler_components.request_list import (
@@ -486,7 +493,6 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
             has_pending=MagicMock(return_value=False)
         )
         scheduler.uocr_runtime = None
-        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         manager = SimpleNamespace(is_shutdown_quiescent=lambda: True)
         scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=manager)
         scheduler.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=manager)
