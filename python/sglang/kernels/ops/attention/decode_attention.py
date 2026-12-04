@@ -146,13 +146,13 @@ def _keep_scheduler_splits() -> bool:
     return _KEEP_SCHEDULER_SPLITS
 
 
-def _v_tokens_last(batch: int, kv_dtype: torch.dtype) -> bool:
-    # Measured with bf16 K/V on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for
-    # one request, slower for batches; with fp8 K/V it was slower at head dim 64 and 128.
+def _v_tokens_last(batch: int, kv_dtype: torch.dtype, head_dim: int) -> bool:
+    # Measured on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for one request,
+    # slower for batches; with fp8 K/V slower at head dim 64 and 128, faster at 256.
     arch = current_arch()
     return (
         batch == 1
-        and kv_dtype.itemsize > 1
+        and (kv_dtype.itemsize > 1 or head_dim >= 256)
         and (arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(10, 3))
     )
 
@@ -1020,7 +1020,8 @@ def _decode_grouped_att_m_fwd(
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
         SPLIT_STRIDE=split_stride,
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
-        V_TOKENS_LAST=not has_mla and _v_tokens_last(batch, v_buffer.dtype),
+        V_TOKENS_LAST=not has_mla
+        and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
         **extra_kargs,
     )
 
