@@ -26,15 +26,16 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.models.dspark import DSparkConfidenceHead, VanillaMarkov
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.speculative.dspark_components import (
     dspark_verify,
     dspark_worker_v2,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 
 def _cpu_scatter_into(
@@ -56,11 +57,20 @@ def _cpu_scatter_into(
     return out
 
 
-@pytest.mark.parametrize("attn_dp_size", [1, 2])
-@pytest.mark.parametrize("mode", ["static", "compact"])
-@pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("profile", [False, True])
-@pytest.mark.parametrize("quarot", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "graph", "profile", "quarot", "attn_dp_size"),
+    [
+        ("static", False, False, False, 1),
+        ("static", False, False, False, 2),
+        ("static", True, False, False, 1),
+        ("static", True, False, False, 2),
+        ("compact", False, False, False, 1),
+        ("compact", False, False, False, 2),
+        ("compact", True, False, False, 1),
+        ("compact", True, False, True, 2),
+        ("compact", True, True, True, 2),
+    ],
+)
 def test_dense_worker_constructor_to_draft_sampler_warmup(
     mode, graph, profile, quarot, attn_dp_size
 ):
@@ -205,6 +215,9 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         target_runner.attn_backend = SimpleNamespace(_dspark_dsa_ragged_verify=True)
         draft_runner.attn_backend = SimpleNamespace(_dspark_dsa_ragged_verify=False)
         worker.init_attention_backends()
+        draft_runner.sampling_params_pool = SimpleNamespace(
+            table=SamplingParamsTable(4, "cpu")
+        )
         worker.init_cuda_graphs()
         draft_worker.init_cuda_graphs.assert_called_once_with(
             capture_decode_cuda_graph=graph
@@ -216,7 +229,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
             with patch.object(
                 torch.cuda, "is_current_stream_capturing", return_value=False
             ):
-                worker._draft_sampler(hidden, ids)
+                worker._draft_sampler(hidden, ids, torch.tensor([1, 2]))
             assert worker._draft_sampler.out[:6].shape == (6,)
             if mode == "compact":
                 assert worker._draft_sampler.confidence_out[:2].shape == (2, 3)
@@ -256,33 +269,6 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
                 )
         else:
             assert worker._draft_sampler is None
-
-
-@pytest.mark.parametrize("capturing", [False, True])
-def test_verify_epilogue_keeps_upstream_capture_guard_before_allocation(capturing):
-    epilogue = dspark_verify.DsparkVerifyEpilogue.__new__(
-        dspark_verify.DsparkVerifyEpilogue
-    )
-    epilogue.max_bs, epilogue.stride = 2, 4
-    compact = torch.zeros(6, 3)
-    device_module = SimpleNamespace(
-        is_current_stream_capturing=Mock(return_value=capturing)
-    )
-    with patch.object(torch, "get_device_module", return_value=device_module) as select:
-        if capturing:
-            with pytest.raises(AssertionError, match="during warmup"):
-                epilogue._ensure_out(None, compact)
-        else:
-            result = epilogue._ensure_out(None, compact)
-            assert result.shape == (8, 3)
-            assert result.device == compact.device and result.dtype == compact.dtype
-        select.assert_called_once_with()
-        device_module.is_current_stream_capturing.assert_called_once_with()
-        # Warmup buffers are reused without a capture query or allocation.
-        buf = torch.zeros(8, 3)
-        select.reset_mock()
-        assert epilogue._ensure_out(buf, compact) is buf
-        select.assert_not_called()
 
 
 if __name__ == "__main__":

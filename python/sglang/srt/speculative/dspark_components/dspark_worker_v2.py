@@ -72,9 +72,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     alloc_verify_window,
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
-    ragged_capture_num_tokens,
     ragged_layout_exceeds_captured_grid,
-    verify_layout_graph_num_tokens_floor,
 )
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
@@ -95,7 +93,6 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
     read_ragged_verify_mode,
-    round_up_grid,
 )
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -1004,21 +1001,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if num_reqs is None:
                 return None
-            graph_num_tokens_floor = verify_layout_graph_num_tokens_floor(
-                num_reqs=num_reqs,
-                ragged_verify_mode=RaggedVerifyMode.COMPACT,
-                verify_num_draft_tokens=self.verify_num_draft_tokens,
-                model_runner=self.model_runner,
-                tier_num_tokens=dp_tier_num_tokens,
+            tier = self._verify_planner._resolve_verify_tier(
+                num_reqs=0,
+                global_num_reqs=num_reqs,
+                dp_tier_num_tokens=dp_tier_num_tokens,
+                budget=None,
             )
+            assert tier.graph_num_tokens is not None
             # GLM directs all padding to the sink KV row. The placeholder slot
             # has no real query rows.
             return RaggedVerifyLayout.from_verify_lens_device(
                 verify_lens=torch.zeros(1, dtype=torch.int32, device=self.device),
-                graph_num_tokens=round_up_grid(
-                    graph_num_tokens_floor,
-                    ragged_capture_num_tokens(model_runner=self.model_runner),
-                ),
+                graph_num_tokens=tier.graph_num_tokens,
             )
         if batch.global_num_tokens is None or not self._verify_planner.is_compact_mode:
             return None
@@ -1510,7 +1504,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
-            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            dp_tier_num_tokens=dp_tier_num_tokens,
         )
 
         next_draft_input = make_next_draft_input(

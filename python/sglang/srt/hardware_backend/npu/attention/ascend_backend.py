@@ -698,7 +698,7 @@ class AscendAttnBackend(AttentionBackend):
             forward_batch.forward_mode.is_target_verify()
             and self._dspark_dsa_ragged_verify
         ):
-            return getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            return forward_batch.ragged_verify_layout
         return None
 
     def _allocate_padded_verify_metadata(

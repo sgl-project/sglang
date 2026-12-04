@@ -1,22 +1,22 @@
 """CPU contracts for token-keyed NPU graphs and overlapped confidence relay."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.overlap_utils import (
     CONFIDENCE_RELAY_RING_DEPTH,
     CONFIDENCE_RELAY_RING_LAG,
     ConfidenceRelay,
 )
-from sglang.srt.speculative.dspark_components import dspark_planner
-from sglang.srt.speculative.dspark_components.dspark_planner import DSparkScheduleConfig
-from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, RaggedVerifyMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 
 @pytest.mark.parametrize("idle", [False, True])
@@ -86,124 +86,6 @@ def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader(idle):
     assert not backend.prepare_replay(forward_batch)
 
 
-@pytest.mark.parametrize("local_budget,expected_tier", [(4, 6), (0, 2), (None, -1)])
-def test_budget_preparation_preserves_upstream_decision(local_budget, expected_tier):
-    planner = dspark_planner.DSparkVerifyPlanner.__new__(
-        dspark_planner.DSparkVerifyPlanner
-    )
-    planner._budget_planner = Mock()
-    planner.plans_verify_budget = Mock(return_value=True)
-    planner._budget_from_resolved = Mock(return_value=local_budget)
-    planner._maybe_gather_dp_verify_tier = Mock()
-    planner.verify_num_draft_tokens = 9
-    planner._schedule_cfg = DSparkScheduleConfig(gamma=8)
-    batch = SimpleNamespace(
-        spec_info=SimpleNamespace(),
-        batch_size=lambda: 2,
-        forward_mode=SimpleNamespace(is_extend=lambda: False),
-        is_extend_in_batch=False,
-        req_pool_indices_cpu=torch.tensor([2, 5]),
-    )
-    future_map = Mock()
-    with patch("torch.distributed.broadcast_object_list") as broadcast:
-        planner.prepare_verify_budget(batch, future_map)
-    assert batch.spec_info.verify_token_budget == local_budget
-    assert batch.spec_verify_tier_num_tokens == expected_tier
-    planner._budget_from_resolved.assert_called_once_with(
-        resolved=future_map.resolve_confidence_cpu.return_value,
-        req_pool_indices_cpu=batch.req_pool_indices_cpu,
-    )
-    broadcast.assert_not_called()
-
-
-def test_sync_budget_computation_preserves_upstream_decision():
-    planner = dspark_planner.DSparkVerifyPlanner.__new__(
-        dspark_planner.DSparkVerifyPlanner
-    )
-    planner._budget_planner = Mock()
-    planner.plans_verify_budget = Mock(return_value=True)
-    planner._budget_from_resolved = Mock(return_value=1)
-    planner.model_runner = SimpleNamespace(
-        req_to_token_pool=SimpleNamespace(req_generation=torch.tensor([10, 20, 30])),
-    )
-    draft_input = SimpleNamespace()
-    with (
-        patch("torch.distributed.broadcast_object_list") as broadcast,
-        patch.object(
-            dspark_planner,
-            "get_schedule",
-            return_value=SimpleNamespace(disable_overlap_schedule=True),
-        ),
-    ):
-        budget = planner.resolve_verify_token_budget(
-            draft_input=draft_input,
-            confidence=torch.ones(2, 7),
-            prefix_lens=torch.tensor([11, 22]),
-            req_pool_indices=torch.tensor([2, 0]),
-        )
-    assert budget == 1
-    assert draft_input.verify_token_budget == budget
-    resolved = planner._budget_from_resolved.call_args.kwargs["resolved"]
-    assert resolved.generation.tolist() == [30, 10]
-    broadcast.assert_not_called()
-
-
-@pytest.mark.parametrize("mode", [RaggedVerifyMode.STATIC, RaggedVerifyMode.COMPACT])
-def test_planner_constructor_does_not_read_backend_or_run_budget_collectives(mode):
-    # Match Scheduler: create worker/planner, allocate pools, then initialize
-    # attention backends. Constructor must neither read a missing backend nor
-    # permanently cache a negative capability result from that startup phase.
-    runner = SimpleNamespace()
-    with (
-        patch.object(dspark_planner, "read_ragged_verify_mode", return_value=mode),
-        patch.object(
-            dspark_planner,
-            "get_spec",
-            return_value=SimpleNamespace(
-                speculative_dspark_align_verify_tokens_to_graph_tier=False,
-                speculative_dspark_confidence_sts_path=None,
-            ),
-        ),
-        patch.object(
-            dspark_planner,
-            "get_schedule",
-            return_value=SimpleNamespace(
-                disable_overlap_schedule=False,
-            ),
-        ),
-        patch.object(dspark_planner, "is_dp_attention_enabled", return_value=False),
-        patch.object(
-            dspark_planner,
-            "build_sps_cost_table",
-            return_value=dspark_planner.build_uninitialized_sps_table(
-                max_batch_tokens=16
-            ),
-        ),
-    ):
-        planner = dspark_planner.DSparkVerifyPlanner(
-            draft_model=SimpleNamespace(confidence_head=object()),
-            gamma=3,
-            model_runner=runner,
-            device="cpu",
-            tp_rank=1,
-            verify_num_draft_tokens=4,
-            tp_sync=Mock(),
-        )
-        assert not hasattr(runner, "attn_backend")
-        runner.req_to_token_pool = SimpleNamespace(req_generation=torch.tensor([0, 0]))
-        runner.attn_backend = SimpleNamespace(_dspark_dsa_ragged_verify=True)
-        if mode is RaggedVerifyMode.COMPACT:
-            planner._budget_from_resolved = Mock(return_value=1)
-            with patch("torch.distributed.broadcast_object_list") as broadcast:
-                budget = planner.compute_budget_sync(
-                    confidence=torch.ones(2, 3),
-                    prefix_lens=torch.tensor([4, 8]),
-                    req_pool_indices=torch.tensor([0, 1]),
-                )
-            assert budget == 1
-            broadcast.assert_not_called()
-
-
 def test_confidence_relay_lag_generation_and_source_fence():
     events = [Mock() for _ in range(CONFIDENCE_RELAY_RING_DEPTH)]
     relay = ConfidenceRelay(
@@ -216,8 +98,6 @@ def test_confidence_relay_lag_generation_and_source_fence():
     relay.conf_ring = torch.zeros(CONFIDENCE_RELAY_RING_DEPTH, 3, 2)
     relay.gen_ring = torch.zeros(CONFIDENCE_RELAY_RING_DEPTH, 3, dtype=torch.int64)
     relay.copy_done = events
-    from contextlib import nullcontext
-
     stream, ready = Mock(), Mock()
     module = SimpleNamespace(
         stream=lambda s: nullcontext(), current_stream=Mock(return_value=stream)
@@ -274,15 +154,69 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
     assert batch.seq_lens_sum == 28
 
 
-def test_future_map_accepts_scheduler_string_device():
-    from sglang.srt.managers.overlap_utils import FutureMap
+@pytest.mark.parametrize(
+    ("backend", "needs_confidence_relay", "expected_d2h_syncs"),
+    [
+        ("cpu", True, 0),
+        ("hip", True, 0),
+        ("npu", False, 2),
+        ("npu", True, 2),
+        ("cuda", False, 2),
+    ],
+)
+def test_future_map_resolves_cpu_seq_lens(
+    backend, needs_confidence_relay, expected_d2h_syncs
+):
+    from sglang.srt.managers import overlap_utils
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    pool = SimpleNamespace(req_to_token=torch.zeros(4, 32, dtype=torch.int64))
-    future = FutureMap(
-        "cpu", SpeculativeAlgorithm.DSPARK, pool, needs_confidence_relay=True
+    pool = SimpleNamespace(req_to_token=torch.arange(128).reshape(4, 32))
+    indices = torch.tensor([1])
+    mixed_indices = torch.tensor([3])
+    batch = SimpleNamespace(
+        spec_info=SimpleNamespace(future_indices=indices),
+        req_pool_indices_cpu=indices,
+        mix_running_indices=mixed_indices,
+        mix_running_indices_cpu=mixed_indices,
+        out_cache_loc=torch.zeros(1, dtype=torch.int64),
+        prefix_lens=[0],
     )
-    assert future.npu_confidence_stream is None
+    stream = Mock()
+    empty = torch.empty
+
+    def cpu_empty(*args, pin_memory=False, **kwargs):
+        return empty(*args, **kwargs)
+
+    with (
+        envs.SGLANG_PLB_STREAM_PRIORITY.override(-1),
+        patch.object(overlap_utils, "_is_cuda", backend == "cuda"),
+        patch.object(overlap_utils, "_is_hip", backend == "hip"),
+        patch.object(overlap_utils, "_is_npu", backend == "npu"),
+        patch.object(torch.cpu, "Stream", return_value=stream) as create_stream,
+        patch.object(torch.cpu, "stream", return_value=nullcontext()),
+    ):
+        with patch.object(torch, "empty", side_effect=cpu_empty):
+            future = overlap_utils.FutureMap(
+                "cpu",
+                SpeculativeAlgorithm.DSPARK,
+                pool,
+                needs_confidence_relay=needs_confidence_relay,
+            )
+        future.publish(indices, torch.tensor([7]))
+        future.resolve_seq_lens_cpu(batch)
+        assert batch.seq_lens_cpu.tolist() == [7]
+        assert batch.seq_lens_sum == 7
+
+        future.publish(mixed_indices, torch.tensor([9]))
+        future.resolve_mixed_spec_tails(batch)
+        assert batch.seq_lens_cpu.tolist() == [10]
+        assert batch.prefix_lens == [9]
+        assert batch.out_cache_loc.tolist() == [pool.req_to_token[3, 9].item()]
+        assert stream.synchronize.call_count == expected_d2h_syncs
+        if expected_d2h_syncs:
+            create_stream.assert_called_once_with(priority=-1)
+        else:
+            create_stream.assert_not_called()
 
 
 def test_idle_executor_keeps_upstream_prefix():

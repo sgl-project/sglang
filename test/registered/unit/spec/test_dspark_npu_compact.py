@@ -15,14 +15,15 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import next_power_of_2
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 
 def _cache_location_kernel_cpu_reference(
@@ -135,7 +136,7 @@ class TestNpuCompactMetadata(CustomTestCase):
                 batch_size=len(lens),
                 seq_lens=torch.tensor(prefixes),
                 req_pool_indices=torch.arange(len(lens)),
-                spec_info=SimpleNamespace(ragged_verify_layout=layout),
+                ragged_verify_layout=layout,
             )
             init(backend, batch)
             metadata = backend.forward_metadata
@@ -162,7 +163,7 @@ class TestNpuCompactMetadata(CustomTestCase):
             backend = SimpleNamespace(_dspark_dsa_ragged_verify=enabled)
             batch = SimpleNamespace(
                 forward_mode=mode,
-                spec_info=SimpleNamespace(ragged_verify_layout=request_layout),
+                ragged_verify_layout=request_layout,
             )
             expected = request_layout if enabled and mode.is_target_verify() else None
             self.assertIs(select(backend, batch), expected)
@@ -183,7 +184,7 @@ class TestNpuCompactMetadata(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=2,
-            spec_info=SimpleNamespace(ragged_verify_layout=layout),
+            ragged_verify_layout=layout,
             seq_lens=torch.tensor([10, 20]),
             req_pool_indices=torch.tensor([2, 0]),
             input_ids=torch.zeros(8, dtype=torch.int64),
@@ -226,14 +227,12 @@ class TestNpuCompactMetadata(CustomTestCase):
             req_pool_indices=torch.tensor([2, 1, 0]),
             seq_lens=torch.tensor([7, 15, 1]),
             out_cache_loc=None,
-            spec_info=SimpleNamespace(),
+            ragged_verify_layout=None,
         )
 
         def set_layout(lens, tokens):
-            batch.spec_info.ragged_verify_layout = (
-                RaggedVerifyLayout.from_verify_lens_device(
-                    verify_lens=torch.tensor(lens), graph_num_tokens=tokens
-                )
+            batch.ragged_verify_layout = RaggedVerifyLayout.from_verify_lens_device(
+                verify_lens=torch.tensor(lens), graph_num_tokens=tokens
             )
 
         fields = ("actual_seq_lengths_q", "actual_seq_lengths_kv", "block_tables")
@@ -299,9 +298,8 @@ class TestNpuCompactMetadata(CustomTestCase):
                 batch = SimpleNamespace(
                     forward_mode=ForwardMode.TARGET_VERIFY,
                     batch_size=len(lens),
-                    spec_info=SimpleNamespace(
-                        ragged_verify_layout=layout_for(lens), draft_token_num=8
-                    ),
+                    ragged_verify_layout=layout_for(lens),
+                    spec_info=SimpleNamespace(draft_token_num=8),
                     spec_algorithm=SimpleNamespace(is_dspark=lambda: True),
                     seq_lens=prefix,
                     seq_lens_cpu=expanded_cpu,
@@ -410,6 +408,7 @@ class TestNpuCompactExecution(CustomTestCase):
                     input_ids=verify_input.draft_token,
                     positions=verify_input.positions,
                     spec_info=verify_input,
+                    ragged_verify_layout=verify_input.ragged_verify_layout,
                     forward_mode=ForwardMode.TARGET_VERIFY,
                     seq_lens=batch.seq_lens,
                     seq_lens_cpu=batch.seq_lens_cpu,
@@ -423,7 +422,7 @@ class TestNpuCompactExecution(CustomTestCase):
 
         def target_forward(*, batch, forward_batch, is_verify):
             self.assertTrue(is_verify)
-            lens = forward_batch.spec_info.ragged_verify_layout.verify_lens
+            lens = forward_batch.ragged_verify_layout.verify_lens
             kv_lens = forward_batch.seq_lens + lens
             torch.testing.assert_close(forward_batch.seq_lens_cpu, kv_lens)
             torch.testing.assert_close(
@@ -503,7 +502,7 @@ class TestNpuCompactExecution(CustomTestCase):
                 draft_block=SimpleNamespace(
                     greedy_mask=torch.ones(2, dtype=torch.bool)
                 ),
-                sampling_info=None,
+                sampling_info=SamplingBatchInfo.greedy(2, vocab_size=32, device="cpu"),
                 draft_input=None,
                 layout=layout,
                 prefix_lens=prefix,

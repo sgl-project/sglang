@@ -348,11 +348,9 @@ class FutureMap:
             self.new_seq_lens_buf = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, device=self.device
             )
-        # Pinned host copy of new_seq_lens_buf + private stream for fwd-prepare
-        # D2H pulls (gated only on publish, off the schedule stream). CUDA-only:
-        # recovers occupancy lost to the WAR barrier (also CUDA-only); other
-        # platforms have no barrier and use the plain .cpu() bootstrap path.
-        if _is_cuda:
+        # CUDA and NPU update the pinned seq-lens mirror after publish
+        # on a private D2H stream, independently of the schedule stream.
+        if _is_cuda or _is_npu:
             self.new_seq_lens_cpu_pinned = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, pin_memory=True
             )
@@ -379,11 +377,6 @@ class FutureMap:
         # resolve; arm/consume strictly alternate across all batch interleavings.
         self._publish_fresh = False
 
-        self.npu_confidence_stream = (
-            torch.get_device_module(self.device).Stream()
-            if _is_npu and self.needs_confidence_relay
-            else None
-        )
         self.confidence_relay = ConfidenceRelay(
             device=self.device,
             req_pool_size=self.req_pool_size,
@@ -561,7 +554,7 @@ class FutureMap:
             return None
         return self.confidence_relay.resolve(
             batch,
-            stream=(self.npu_confidence_stream or self.fwd_prepare_d2h_stream),
+            stream=self.fwd_prepare_d2h_stream,
             publish_ready=self.publish_ready,
         )
 
@@ -778,7 +771,7 @@ class FutureMap:
             self._publish_fresh = True
         if publish_confidence:
             self.confidence_relay.issue_ring_copy(
-                stream=(self.npu_confidence_stream or self.fwd_prepare_d2h_stream),
+                stream=self.fwd_prepare_d2h_stream,
                 publish_ready=self.publish_ready,
             )
 

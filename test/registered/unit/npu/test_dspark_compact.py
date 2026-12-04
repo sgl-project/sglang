@@ -11,7 +11,7 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark import dspark_schedule as schedule
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
-    build_ragged_verify_window,
+    BuildRaggedVerifyWindow,
     scatter_compact_to_strided,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -20,7 +20,6 @@ from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=10, suite="extra-b-test-1-npu-a3")
-register_npu_ci(est_time=10, suite="nightly-test-1-npu-a3", nightly=True)
 
 pytestmark = pytest.mark.skipif(
     not (hasattr(torch, "npu") and torch.npu.is_available()),
@@ -92,10 +91,10 @@ def test_npu_pack_metadata_and_scatter_with_padding(tokens):
         batch_size=2,
         seq_lens=torch.tensor([15, 31], device="npu"),
         req_pool_indices=torch.tensor([2, 0], device="npu"),
-        spec_info=SimpleNamespace(ragged_verify_layout=layout),
+        ragged_verify_layout=layout,
     )
     candidates = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], device="npu")
-    packed = build_ragged_verify_window(
+    packed = BuildRaggedVerifyWindow.execute(
         batch=batch,
         layout=layout,
         draft_block_ids=candidates,
@@ -177,4 +176,4 @@ def test_graph_metadata_refresh_reads_new_lengths_and_idle_rows():
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    raise SystemExit(pytest.main([__file__, "-v", "-rs"]))

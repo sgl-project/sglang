@@ -16,9 +16,9 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.speculative.dspark_components import dspark_planner, dspark_worker_v2
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_npu_ci(est_time=20, suite="extra-a-test-npu")
 
 
 def _worker(*, graph=True):
@@ -281,10 +281,25 @@ def test_no_ragged_graph_uses_uniform_verify_inputs(bs):
     )
 
 
-@pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("invalid_option", [None, "lm_head", "tp", "pp", "index_kpool"])
+@pytest.mark.parametrize(
+    ("graph", "invalid_option", "dp_size", "attn_dp_size", "pd_mode"),
+    [
+        (True, None, 1, 4, "null"),
+        (True, None, 2, 1, "null"),
+        (True, None, 1, 4, "prefill"),
+        (True, None, 1, 4, "decode"),
+        (True, None, 2, 1, "prefill"),
+        (True, None, 2, 1, "decode"),
+        (False, None, 1, 4, "decode"),
+        (True, "combined_dp", 2, 4, "null"),
+        (True, "lm_head", 1, 4, "null"),
+        (True, "tp", 1, 4, "null"),
+        (True, "pp", 1, 4, "null"),
+        (True, "index_kpool", 1, 4, "null"),
+    ],
+)
 def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
-    graph, invalid_option
+    graph, invalid_option, dp_size, attn_dp_size, pd_mode
 ):
     from sglang.srt.arg_groups.parallel_hook import handle_data_parallelism
     from sglang.srt.arg_groups.speculative_hook import _handle_dspark
@@ -303,10 +318,12 @@ def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
     args.speculative_num_draft_tokens = 9
     args.tp_size = 15 if invalid_option == "tp" else 16
     args.pp_size = 2 if invalid_option == "pp" else 1
-    args.attn_dp_size = 4
+    args.dp_size = dp_size
+    args.attn_dp_size = attn_dp_size
+    args.disaggregation_mode = pd_mode
     # The generic parallel hook runs after prefill defaults are resolved.
     args.chunked_prefill_size = 2048
-    args.enable_dp_lm_head = invalid_option != "lm_head"
+    args.enable_dp_lm_head = attn_dp_size > 1 and invalid_option != "lm_head"
     args.moe_a2a_backend = "deepep"
     args.cuda_graph_config = CudaGraphConfig(
         decode=PhaseConfig(
@@ -326,6 +343,10 @@ def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
             return_value=None,
         ),
     ):
+        if invalid_option == "combined_dp":
+            with pytest.raises(ValueError, match="replicas combined with attention"):
+                handle_data_parallelism(args)
+            return
         if invalid_option == "tp":
             with pytest.raises(AssertionError):
                 handle_data_parallelism(args)

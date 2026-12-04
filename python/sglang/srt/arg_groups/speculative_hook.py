@@ -786,8 +786,6 @@ def _validate_npu_glm_dspark_compact(cfg, *, index_kpool: int) -> None:
     unsupported = []
     if cfg.cuda_graph_config.decode.backend not in ("disabled", "full"):
         unsupported.append("decode graph backend full or disabled")
-    if cfg.dp_size != 1:
-        unsupported.append("replica DP size 1 (attention DP is supported)")
     if cfg.attn_dp_size > 1:
         if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
             unsupported.append(
@@ -799,8 +797,6 @@ def _validate_npu_glm_dspark_compact(cfg, *, index_kpool: int) -> None:
         unsupported.append("attention CP size 1")
     if cfg.dcp_size != 1:
         unsupported.append("decode context parallel size 1")
-    if cfg.disaggregation_mode != "null":
-        unsupported.append("colocated serving (--disaggregation-mode null)")
     if unsupported:
         raise ValueError("NPU DSpark compact requires " + ", ".join(unsupported) + ".")
 
