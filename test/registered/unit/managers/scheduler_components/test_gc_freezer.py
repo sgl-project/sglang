@@ -5,8 +5,8 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from sglang.srt.managers.scheduler_components import gc_freezer
-from sglang.srt.managers.scheduler_components.gc_freezer import GCFreezer
+from sglang.srt.managers.scheduler_components import gc_controller
+from sglang.srt.managers.scheduler_components.gc_controller import GCController
 from sglang.srt.utils.gc_utils import refreeze_gc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -24,7 +24,7 @@ class _Node:
             parent.children.append(self)
 
 
-class TestGCFreezer(CustomTestCase):
+class TestGCController(CustomTestCase):
     def setUp(self):
         self.now = [100.0]
         self.forward_ct = [7]
@@ -38,12 +38,12 @@ class TestGCFreezer(CustomTestCase):
             ("refreeze_gc", self.gc_ops.refreeze_gc),
             ("logger", self.gc_ops.logger),
         ):
-            patcher = patch.object(gc_freezer, target, value)
+            patcher = patch.object(gc_controller, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def _freezer(self, *, freeze_on_idle_secs=0.0, **batch_trigger):
-        return GCFreezer(freeze_on_idle_secs=freeze_on_idle_secs, **batch_trigger)
+        return GCController(freeze_on_idle_secs=freeze_on_idle_secs, **batch_trigger)
 
     def _gc_calls(self):
         names = ("collect", "freeze", "freeze_gc", "refreeze_gc", "unfreeze")
@@ -115,7 +115,7 @@ class TestGCFreezer(CustomTestCase):
 
 class TestBatchFreezeAfterCacheReset(CustomTestCase):
     def test_cyclic_garbage_frozen_by_a_batch_freeze_is_freed_by_a_reset(self):
-        freezer = GCFreezer(freeze_on_idle_secs=0.0, freeze_after_batches=1)
+        freezer = GCController(freeze_on_idle_secs=0.0, freeze_after_batches=1)
         root = _Node()
         _Node(root)
         alive = weakref.ref(root)
