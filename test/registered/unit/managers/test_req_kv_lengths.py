@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from sglang.srt.managers import schedule_batch
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test import field_writes
 from sglang.test.ci.ci_register import register_cpu_ci
