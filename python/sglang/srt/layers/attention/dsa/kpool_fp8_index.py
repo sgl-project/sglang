@@ -422,177 +422,206 @@ def history_group_budget_for_topk(topk: int, kpool: int) -> int:
     return topk // kpool
 
 
-def expand_pooled_groups_to_topk(
-    group_ids: torch.Tensor,
-    group_valid: torch.Tensor,
-    topk: int,
-    kpool: int,
-    page_table: torch.Tensor | None = None,
-    topk_offsets: torch.Tensor | None = None,
-) -> torch.Tensor:
-    assert group_ids.ndim == 2
-    assert group_valid.shape == group_ids.shape
-    assert topk % kpool == 0
-    assert group_ids.shape[1] == history_group_budget_for_topk(topk, kpool)
-    assert page_table is None or topk_offsets is None
-
-    device = group_ids.device
-    offsets = torch.arange(kpool, device=device, dtype=torch.int64)
-    token_ids = group_ids.to(torch.int64).unsqueeze(-1) * kpool + offsets
-    token_ids = token_ids.reshape(group_ids.shape[0], topk)
-    valid = (
-        group_valid.unsqueeze(-1)
-        .expand(-1, -1, kpool)
-        .reshape(group_ids.shape[0], topk)
-    )
-
-    if page_table is not None:
-        assert page_table.ndim == 2
-        assert page_table.shape[0] == group_ids.shape[0]
-        safe_ids = token_ids.clamp(min=0, max=page_table.shape[1] - 1)
-        output = torch.gather(page_table, dim=1, index=safe_ids).to(torch.int32)
-    elif topk_offsets is not None:
-        if topk_offsets.ndim == 2:
-            assert topk_offsets.shape[1] == 1
-            topk_offsets = topk_offsets.squeeze(1)
-        assert topk_offsets.ndim == 1
-        output = (token_ids + topk_offsets.to(torch.int64).unsqueeze(1)).to(torch.int32)
-    else:
-        output = token_ids.to(torch.int32)
-
-    return torch.where(valid, output, torch.full_like(output, -1))
-
-
-def append_kpool_tail_to_topk(
-    topk_result: torch.Tensor,
-    seq_lens: torch.Tensor,
-    pool_lens: torch.Tensor,
-    kpool: int,
-    page_table: torch.Tensor | None = None,
-    topk_offsets: torch.Tensor | None = None,
-) -> torch.Tensor:
-    assert topk_result.dtype == torch.int32
-    assert seq_lens.ndim == 1
-    assert pool_lens.ndim == 1
-    assert seq_lens.shape[0] == topk_result.shape[0]
-    assert pool_lens.shape[0] == topk_result.shape[0]
-
-    tail_pool = kpool - 1
-    if tail_pool == 0:
-        return topk_result
-
-    rows, n_cols = topk_result.shape
-    out_cols = n_cols + tail_pool
-    out = torch.empty(
-        (rows, out_cols), dtype=topk_result.dtype, device=topk_result.device
-    )
-
-    if page_table is None:
-        page_table = topk_result
-        has_page_table = False
-        page_table_cols = 1
-    else:
-        assert page_table.ndim == 2
-        has_page_table = True
-        page_table_cols = page_table.shape[1]
-
-    if topk_offsets is None:
-        topk_offsets = seq_lens
-        has_topk_offsets = False
-    else:
-        if topk_offsets.ndim == 2:
-            assert topk_offsets.shape[1] == 1
-            topk_offsets = topk_offsets.squeeze(1)
-        assert topk_offsets.ndim == 1
-        has_topk_offsets = True
-
-    block_cols = triton.next_power_of_2(out_cols)
-    _append_kpool_tail_to_topk_kernel[(rows,)](
-        topk_result,
-        seq_lens,
-        pool_lens,
-        page_table,
-        topk_offsets,
-        out,
-        topk_result.stride(0),
-        topk_result.stride(1),
-        page_table.stride(0),
-        page_table.stride(1),
-        out.stride(0),
-        out.stride(1),
-        N_COLS=n_cols,
-        OUT_COLS=out_cols,
-        PAGE_TABLE_COLS=page_table_cols,
-        POOL_SIZE=kpool,
-        HAS_PAGE_TABLE=has_page_table,
-        HAS_TOPK_OFFSETS=has_topk_offsets,
-        BLOCK_COLS=block_cols,
-    )
-    return out
+_KPOOL_EXPAND_BLOCK_C = 512
 
 
 @triton.jit
-def _append_kpool_tail_to_topk_kernel(
-    topk_ptr,
-    seq_lens_ptr,
+def _expand_pooled_groups_to_topk_kernel(
+    group_ids_ptr,
+    starts_ptr,
     pool_lens_ptr,
+    seq_lens_ptr,
     page_table_ptr,
+    pt_row_idx_ptr,
     topk_offsets_ptr,
     out_ptr,
-    topk_stride_0,
-    topk_stride_1,
-    page_table_stride_0,
-    page_table_stride_1,
+    group_stride_0,
+    pt_stride_0,
+    pt_stride_1,
     out_stride_0,
-    out_stride_1,
-    N_COLS: tl.constexpr,
-    OUT_COLS: tl.constexpr,
-    PAGE_TABLE_COLS: tl.constexpr,
-    POOL_SIZE: tl.constexpr,
+    group_topk,
+    topk,
+    out_cols,
+    page_table_cols,
+    KPOOL: tl.constexpr,
+    HAS_STARTS: tl.constexpr,
+    HAS_SEQ_LENS: tl.constexpr,
     HAS_PAGE_TABLE: tl.constexpr,
+    HAS_PT_ROW_IDX: tl.constexpr,
     HAS_TOPK_OFFSETS: tl.constexpr,
-    BLOCK_COLS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
 ):
     row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK_COLS)
-    mask = cols < OUT_COLS
+    col_block = tl.program_id(1)
+    cols = col_block * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = cols < out_cols
 
-    seq_len = tl.load(seq_lens_ptr + row).to(tl.int32)
     pool_len = tl.load(pool_lens_ptr + row).to(tl.int32)
-    tail_start = pool_len * POOL_SIZE
-    history_len = tl.minimum(tail_start, N_COLS)
-    tail_count = seq_len % POOL_SIZE
+    tail_start = pool_len * KPOOL
+    history_len = tl.minimum(tail_start, topk)
 
-    is_history = cols < history_len
-    safe_history_cols = tl.minimum(cols, N_COLS - 1)
-    history_value = tl.load(
-        topk_ptr + row * topk_stride_0 + safe_history_cols * topk_stride_1,
-        mask=mask & is_history,
+    is_hist = cols < history_len
+    g_idx = tl.minimum(cols // KPOOL, group_topk - 1)
+    sub = cols % KPOOL
+    g_abs = tl.load(
+        group_ids_ptr + row.to(tl.int64) * group_stride_0 + g_idx,
+        mask=mask & is_hist,
         other=-1,
-    )
+    ).to(tl.int32)
+    hist_valid = is_hist & (g_abs >= 0)
+    if HAS_STARTS:
+        start = tl.load(starts_ptr + row).to(tl.int32)
+        g_local = g_abs - start
+    else:
+        g_local = g_abs
+    tok_local = g_local * KPOOL + sub
+    is_valid = hist_valid
 
-    tail_offset = cols - history_len
-    is_tail = (tail_offset >= 0) & (tail_offset < tail_count)
-    tail_raw = tail_start + tail_offset
-    tail_value = tail_raw
+    if HAS_SEQ_LENS:
+        seq_len = tl.load(seq_lens_ptr + row).to(tl.int32)
+        tail_count = seq_len % KPOOL
+        tail_off = cols - history_len
+        is_tail = (tail_off >= 0) & (tail_off < tail_count)
+        tok_local = tl.where(hist_valid, tok_local, tail_start + tail_off)
+        is_valid = hist_valid | is_tail
+
     if HAS_PAGE_TABLE:
-        safe_tail = tl.minimum(tl.maximum(tail_raw, 0), PAGE_TABLE_COLS - 1)
-        # Promote the row term before multiplication; 1M-context strides
-        # overflow int32 around row 2048.
-        tail_value = tl.load(
-            page_table_ptr
-            + row.to(tl.int64) * page_table_stride_0
-            + safe_tail * page_table_stride_1,
-            mask=mask & is_tail,
+        if HAS_PT_ROW_IDX:
+            pt_row = tl.load(pt_row_idx_ptr + row).to(tl.int64)
+        else:
+            pt_row = row.to(tl.int64)
+        safe_tok = tl.minimum(
+            tl.maximum(tok_local, 0), tl.maximum(page_table_cols - 1, 0)
+        ).to(tl.int64)
+        # Promote row term to int64 before multiplying by stride (1M-context safety).
+        val = tl.load(
+            page_table_ptr + pt_row * pt_stride_0 + safe_tok * pt_stride_1,
+            mask=mask & is_valid,
             other=-1,
         ).to(tl.int32)
-    if HAS_TOPK_OFFSETS:
-        offset = tl.load(topk_offsets_ptr + row).to(tl.int32)
-        tail_value = tail_raw + offset
+    elif HAS_TOPK_OFFSETS:
+        off = tl.load(topk_offsets_ptr + row).to(tl.int32)
+        val = tl.where(is_valid, tok_local + off, -1)
+    else:
+        val = tl.where(is_valid, tok_local, -1)
 
-    value = tl.where(is_history, history_value, -1)
-    value = tl.where(is_tail, tail_value, value)
-    tl.store(out_ptr + row * out_stride_0 + cols * out_stride_1, value, mask=mask)
+    tl.store(out_ptr + row.to(tl.int64) * out_stride_0 + cols, val, mask=mask)
+
+
+def expand_pooled_groups_to_topk(
+    group_ids: torch.Tensor,
+    pool_lens: torch.Tensor,
+    *,
+    kpool: int,
+    topk: int,
+    starts: Optional[torch.Tensor] = None,
+    seq_lens: Optional[torch.Tensor] = None,
+    page_table: Optional[torch.Tensor] = None,
+    page_table_row_index: Optional[torch.Tensor] = None,
+    topk_offsets: Optional[torch.Tensor] = None,
+    out_rows: Optional[int] = None,
+) -> torch.Tensor:
+    """Expand selected pooled group indices ``[rows, topk // kpool]`` into token
+    indices ``[out_rows or rows, topk + (kpool - 1 if seq_lens else 0)]``,
+    optionally subtracting per-row ``starts``, mapping through ``page_table``
+    (with optional ``page_table_row_index``) or adding ``topk_offsets``, and
+    appending the ``seq_lens % kpool`` tail tokens."""
+    assert group_ids.ndim == 2
+    assert pool_lens.ndim == 1
+    rows, group_topk = group_ids.shape
+    assert pool_lens.shape[0] == rows
+    assert topk > 0 and topk % kpool == 0
+    assert group_topk == history_group_budget_for_topk(topk, kpool)
+    assert page_table is None or topk_offsets is None
+    assert page_table_row_index is None or page_table is not None
+
+    out_cols = topk + (kpool - 1 if seq_lens is not None else 0)
+    if out_rows is None or out_rows == rows:
+        full = torch.empty((rows, out_cols), dtype=torch.int32, device=group_ids.device)
+    else:
+        assert out_rows > rows
+        full = torch.full(
+            (out_rows, out_cols), -1, dtype=torch.int32, device=group_ids.device
+        )
+    if rows == 0:
+        return full
+
+    group_ids = group_ids.contiguous()
+    pool_lens_i32 = pool_lens.to(torch.int32).contiguous()
+    if starts is not None:
+        starts_i32 = starts[:rows].to(torch.int32).contiguous()
+        has_starts = True
+    else:
+        starts_i32 = pool_lens_i32
+        has_starts = False
+
+    if seq_lens is not None:
+        assert seq_lens.ndim == 1 and seq_lens.shape[0] == rows
+        seq_lens_i32 = seq_lens.to(torch.int32).contiguous()
+        has_seq_lens = True
+    else:
+        seq_lens_i32 = pool_lens_i32
+        has_seq_lens = False
+
+    if page_table is not None:
+        assert page_table.ndim == 2
+        if page_table_row_index is None and page_table.shape[0] != rows:
+            page_table = page_table[:rows]
+        has_page_table = True
+        pt_stride_0, pt_stride_1 = page_table.stride(0), page_table.stride(1)
+        page_table_cols = page_table.shape[1]
+        if page_table_row_index is not None:
+            pt_row_idx = page_table_row_index[:rows].contiguous()
+            has_pt_row_idx = True
+        else:
+            pt_row_idx = pool_lens_i32
+            has_pt_row_idx = False
+    else:
+        page_table = full
+        pt_row_idx = pool_lens_i32
+        has_page_table = False
+        has_pt_row_idx = False
+        pt_stride_0, pt_stride_1, page_table_cols = 1, 1, 1
+
+    if topk_offsets is not None:
+        if topk_offsets.ndim == 2:
+            assert topk_offsets.shape[1] == 1
+            topk_offsets = topk_offsets.squeeze(1)
+        assert topk_offsets.ndim == 1
+        topk_offsets_i32 = topk_offsets[:rows].to(torch.int32).contiguous()
+        has_topk_offsets = True
+    else:
+        topk_offsets_i32 = pool_lens_i32
+        has_topk_offsets = False
+
+    out = full[:rows]
+    grid = (rows, triton.cdiv(out_cols, _KPOOL_EXPAND_BLOCK_C))
+    _expand_pooled_groups_to_topk_kernel[grid](
+        group_ids,
+        starts_i32,
+        pool_lens_i32,
+        seq_lens_i32,
+        page_table,
+        pt_row_idx,
+        topk_offsets_i32,
+        out,
+        group_ids.stride(0),
+        pt_stride_0,
+        pt_stride_1,
+        out.stride(0),
+        group_topk,
+        topk,
+        out_cols,
+        page_table_cols,
+        KPOOL=kpool,
+        HAS_STARTS=has_starts,
+        HAS_SEQ_LENS=has_seq_lens,
+        HAS_PAGE_TABLE=has_page_table,
+        HAS_PT_ROW_IDX=has_pt_row_idx,
+        HAS_TOPK_OFFSETS=has_topk_offsets,
+        BLOCK_C=_KPOOL_EXPAND_BLOCK_C,
+    )
+    return full
 
 
 def _kpool_topk_v2_enabled() -> bool:
@@ -873,10 +902,6 @@ def _kpool_topk_unfused(
     row_starts: torch.Tensor | None,
     out_rows: int | None,
 ) -> torch.Tensor:
-    assert page_table_row_index is None, (
-        "page_table_row_index requires the fused fast_kpool group_topk path"
-    )
-
     from sgl_kernel import fast_topk_v2
 
     selected_groups = fast_topk_v2(
@@ -885,40 +910,17 @@ def _kpool_topk_unfused(
         group_topk,
         row_starts=row_starts,
     )
-
-    rank = torch.arange(group_topk, device=logits.device, dtype=torch.int32)
-    max_valid_groups = min(logits.shape[1], group_topk)
-    valid_counts = torch.minimum(
-        group_lengths.to(torch.int32),
-        torch.full_like(group_lengths.to(torch.int32), max_valid_groups),
-    )
-    group_valid = rank.unsqueeze(0) < valid_counts.unsqueeze(1)
-    expanded = expand_pooled_groups_to_topk(
-        selected_groups.contiguous(),
-        group_valid,
-        topk=topk,
+    return expand_pooled_groups_to_topk(
+        selected_groups,
+        group_lengths,
         kpool=kpool,
+        topk=topk,
+        seq_lens=seq_lens,
         page_table=page_table,
+        page_table_row_index=page_table_row_index,
         topk_offsets=topk_offsets,
+        out_rows=out_rows,
     )
-    if seq_lens is None:
-        result = expanded
-    else:
-        result = append_kpool_tail_to_topk(
-            expanded,
-            seq_lens=seq_lens,
-            pool_lens=group_lengths,
-            kpool=kpool,
-            page_table=page_table,
-            topk_offsets=topk_offsets,
-        )
-    if out_rows is None or out_rows == result.shape[0]:
-        return result
-    padded = torch.full(
-        (out_rows, result.shape[1]), -1, dtype=result.dtype, device=result.device
-    )
-    padded[: result.shape[0]] = result
-    return padded
 
 
 def kpool_softmax_rotate_write_cache(

@@ -10,12 +10,8 @@ from einops import rearrange
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.dsa.flashtopk import (
-    FLASHTOPK_HEAD_DIM,
-    FLASHTOPK_HEADS,
-    FLASHTOPK_MAX_TOPK,
+    configure_flashtopk_prefill,
     flashtopk_kpool_indexer_topk,
-    flashtopk_kpool_should_use,
-    is_flashtopk_supported,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
@@ -259,13 +255,19 @@ class IndexerKPool(MultiPlatformOp):
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
         group_topk = self.index_topk // self.index_kpool
-        self.use_prefill_flashtopk = (
-            envs.SGLANG_OPT_USE_PREFILL_FLASHTOPK.get()
-            and is_flashtopk_supported()
-            and self.n_heads == FLASHTOPK_HEADS
-            and self.head_dim == FLASHTOPK_HEAD_DIM
-            and 1 <= group_topk <= FLASHTOPK_MAX_TOPK
+        self._flashtopk_config = configure_flashtopk_prefill(
+            n_heads=self.n_heads,
+            head_dim=self.head_dim,
+            topk=group_topk,
         )
+        self.use_prefill_flashtopk = self._flashtopk_config is not None
+        if self._flashtopk_config is not None:
+            print_info_once(
+                "Enabled FlashTopK KPool prefill indexer backend "
+                f"(pool top-k {group_topk}, kpool {self.index_kpool}, "
+                f"min_keys={self._flashtopk_config.min_keys}, "
+                f"min_rows={self._flashtopk_config.min_rows})."
+            )
 
     @torch.compile(dynamic=True)
     def _get_logits_head_gate(self, x: torch.Tensor, q_scale: torch.Tensor):
@@ -1125,23 +1127,17 @@ class IndexerKPool(MultiPlatformOp):
         max_pool_len: Optional[int] = None,
     ) -> torch.Tensor:
         if (
-            self.use_prefill_flashtopk
+            self._flashtopk_config is not None
             and kv_fp8 is not None
             and logits_starts is not None
-            and flashtopk_kpool_should_use(
-                max_pool_len=(
+            and self._flashtopk_config.should_use(
+                max_seq_len=(
                     kv_fp8[0].shape[0] if max_pool_len is None else max_pool_len
                 ),
                 num_keys=kv_fp8[0].shape[0],
-                group_topk=self.index_topk // self.index_kpool,
                 num_rows=pool_lens.shape[0],
-                device=q_fp8.device,
             )
         ):
-            print_info_once(
-                "Using FlashTopK KPool prefill indexer backend "
-                f"(pool top-k {self.index_topk // self.index_kpool}, kpool {self.index_kpool})."
-            )
             k_fp8, k_scale = kv_fp8
             return flashtopk_kpool_indexer_topk(
                 q_fp8=q_fp8,

@@ -1,29 +1,29 @@
-"""Correctness, determinism, and warmup tests for FlashTopK prefill top-k
+"""Correctness, determinism, and static-gating tests for FlashTopK prefill top-k
 (standard DSA `Indexer` and KPool DSA `IndexerKPool`) against DeepGEMM
 `fp8_mqa_logits` + exact reference top-k / SGLang `topk_from_pooled_history_logits`.
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import List, Sequence, Tuple
 
 import pytest
 import torch
 
+import sglang.kernels.ops.attention.dsa.flashtopk.prefill as flashtopk_prefill
 from sglang.kernels.ops.attention.dsa.flashtopk import (
-    FLASHTOPK_ADAPTIVE_MIN_KEYS,
-    FLASHTOPK_HEAD_DIM,
-    FLASHTOPK_HEADS,
+    configure_flashtopk_prefill,
     flashtopk_fp8_indexer_topk,
     flashtopk_kpool_indexer_topk,
-    flashtopk_kpool_should_use,
-    flashtopk_prunes,
-    flashtopk_should_use,
     is_flashtopk_installed,
     is_flashtopk_supported,
-    warmup_flashtopk_prefill,
 )
-from sglang.kernels.ops.attention.dsa.flashtopk.prefill import _WARMED_UP, _chunk_size
+from sglang.kernels.ops.attention.dsa.flashtopk.prefill import (
+    FLASHTOPK_HEAD_DIM,
+    FLASHTOPK_HEADS,
+    _chunk_size,
+)
 from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     topk_from_pooled_history_logits,
@@ -186,7 +186,9 @@ def test_flashtopk_fp8_indexer_ragged(topk: int, with_offsets: bool):
 @requires_flashtopk
 def test_flashtopk_fp8_indexer_adaptive_pruning_128k():
     """Exercise >= 128K keys so FlashTopK adaptive key pruning executes end-to-end."""
-    keys = FLASHTOPK_ADAPTIVE_MIN_KEYS + 2048
+    import flashtopk.plan as ftk_plan
+
+    keys = ftk_plan.ADAPTIVE_MIN_KEYS + 2048
     rows = 512
     ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
     ke = torch.arange(keys - rows + 1, keys + 1, dtype=torch.int32, device="cuda")
@@ -278,8 +280,7 @@ def test_flashtopk_kpool_matches_dense(mode: str, padded_out_rows: bool):
     """
     kpool = 4
     topk = 2048
-    group_topk = topk // kpool  # 512
-    # 4 packed requests:
+    # 4 packed requests (group_topk = 512):
     # req0: seq_len=3 (0 complete pools, 3 tail tokens -> pool_len=0!)
     # req1: seq_len=501 (125 pools < 512, tail=1)
     # req2: seq_len=4098 (1024 pools > 512, tail=2)
@@ -412,9 +413,11 @@ def test_flashtopk_kpool_matches_dense(mode: str, padded_out_rows: bool):
 @requires_flashtopk
 def test_flashtopk_kpool_adaptive_pruning_128k():
     """Exercise KPool FlashTopK past 128K pool keys (512K+ token context)."""
+    import flashtopk.plan as ftk_plan
+
     kpool = 4
     topk = 2048
-    pool_keys = FLASHTOPK_ADAPTIVE_MIN_KEYS + 1024
+    pool_keys = ftk_plan.ADAPTIVE_MIN_KEYS + 1024
     rows = 256
     device = "cuda"
     ks = torch.zeros(rows, dtype=torch.int32, device=device)
@@ -456,41 +459,181 @@ def test_flashtopk_kpool_adaptive_pruning_128k():
     assert torch.equal(got.sort(dim=1).values, ref.sort(dim=1).values)
 
 
+def test_configure_flashtopk_disabled_returns_none(monkeypatch):
+    """Unset opt-in flag returns None without importing flashtopk."""
+    monkeypatch.delenv("SGLANG_OPT_USE_PREFILL_FLASHTOPK", raising=False)
+
+    def _unexpected_import():
+        raise AssertionError("flashtopk should not be imported when opt-in is off")
+
+    monkeypatch.setattr(flashtopk_prefill, "_import_flashtopk", _unexpected_import)
+    assert (
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS,
+            head_dim=FLASHTOPK_HEAD_DIM,
+            topk=2048,
+            require_topk_div4=True,
+        )
+        is None
+    )
+
+
+def test_configure_flashtopk_fails_loudly_on_incompatible_config(monkeypatch):
+    """Explicit SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 must raise ValueError at startup
+    for configurations that structurally cannot run FlashTopK."""
+    monkeypatch.setenv("SGLANG_OPT_USE_PREFILL_FLASHTOPK", "1")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (10, 0))
+
+    # Unsupported architecture (SM80).
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (8, 0))
+    with pytest.raises(ValueError, match="SM80"):
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=2048
+        )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (10, 0))
+
+    # Head / dim / top-k / init-local / fuse_topk / FP4 mismatches.
+    with pytest.raises(ValueError, match="n_heads"):
+        configure_flashtopk_prefill(n_heads=64, head_dim=FLASHTOPK_HEAD_DIM, topk=2048)
+    with pytest.raises(ValueError, match="head_dim"):
+        configure_flashtopk_prefill(n_heads=FLASHTOPK_HEADS, head_dim=64, topk=2048)
+    with pytest.raises(ValueError, match="effective topk"):
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=8192
+        )
+    with pytest.raises(ValueError, match="divisible by 4"):
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS,
+            head_dim=FLASHTOPK_HEAD_DIM,
+            topk=514,
+            require_topk_div4=True,
+        )
+    with pytest.raises(ValueError, match="init/local"):
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS,
+            head_dim=FLASHTOPK_HEAD_DIM,
+            topk=2048,
+            num_init_tokens=16,
+        )
+    with pytest.raises(ValueError, match="SGLANG_DSA_FUSE_TOPK"):
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS,
+            head_dim=FLASHTOPK_HEAD_DIM,
+            topk=2048,
+            fuse_topk=False,
+        )
+    with pytest.raises(ValueError, match="FP4"):
+        configure_flashtopk_prefill(
+            n_heads=FLASHTOPK_HEADS,
+            head_dim=FLASHTOPK_HEAD_DIM,
+            topk=2048,
+            unsupported_reason="FP4 indexers are not supported.",
+        )
+
+
+def test_configure_flashtopk_static_thresholds_sm90_and_sm100(monkeypatch):
+    """Thresholds are resolved once from architecture and flashtopk.plan without
+    re-querying CUDA or depending on LiteTopK."""
+    monkeypatch.setenv("SGLANG_OPT_USE_PREFILL_FLASHTOPK", "1")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    fake_plan = SimpleNamespace(
+        ADAPTIVE_MIN_KEYS=131072,
+        ADAPTIVE_MIN_ROWS=512,
+        prune_costs=lambda dev_idx, bf16: (0.1683, 0.5277, 1.7035),
+    )
+    monkeypatch.setattr(
+        flashtopk_prefill, "_import_flashtopk", lambda: SimpleNamespace(plan=fake_plan)
+    )
+
+    # SM90: 32K for topk <= 1024, 64K for topk > 1024, min_rows = 1.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (9, 0))
+    cfg_sm90_512 = configure_flashtopk_prefill(
+        n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=512
+    )
+    cfg_sm90_2048 = configure_flashtopk_prefill(
+        n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=2048
+    )
+    assert cfg_sm90_512 is not None and cfg_sm90_512.min_keys == 32768
+    assert cfg_sm90_512.min_rows == 1
+    assert cfg_sm90_2048 is not None and cfg_sm90_2048.min_keys == 65536
+    assert cfg_sm90_2048.should_use(max_seq_len=65536, num_keys=65536, num_rows=1)
+    assert not cfg_sm90_2048.should_use(max_seq_len=32768, num_keys=65536, num_rows=64)
+
+    # SM100: 128K keys and 512 rows from flashtopk.plan.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (10, 0))
+    cfg_sm100 = configure_flashtopk_prefill(
+        n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=2048
+    )
+    assert cfg_sm100 is not None
+    assert cfg_sm100.arch_major == 10
+    assert cfg_sm100.min_keys == 131072
+    assert cfg_sm100.min_rows == 512
+    assert not cfg_sm100.should_use(max_seq_len=131072, num_keys=131072, num_rows=1)
+    assert not cfg_sm100.should_use(max_seq_len=65536, num_keys=131072, num_rows=1024)
+    assert cfg_sm100.should_use(max_seq_len=131072, num_keys=131072, num_rows=512)
+
+    # Higher pruning overhead shifts min_keys upward; c >= 1 disables pruning.
+    high_cost_plan = SimpleNamespace(
+        ADAPTIVE_MIN_KEYS=131072,
+        ADAPTIVE_MIN_ROWS=512,
+        prune_costs=lambda dev_idx, bf16: (0.5, 0.6, 1.0),
+    )
+    monkeypatch.setattr(
+        flashtopk_prefill,
+        "_import_flashtopk",
+        lambda: SimpleNamespace(plan=high_cost_plan),
+    )
+    cfg_high = configure_flashtopk_prefill(
+        n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=2048
+    )
+    assert cfg_high is not None and cfg_high.min_keys == 163841
+
+    disabled_plan = SimpleNamespace(
+        ADAPTIVE_MIN_KEYS=131072,
+        ADAPTIVE_MIN_ROWS=512,
+        prune_costs=lambda dev_idx, bf16: (0.1, 1.0, 1.0),
+    )
+    monkeypatch.setattr(
+        flashtopk_prefill,
+        "_import_flashtopk",
+        lambda: SimpleNamespace(plan=disabled_plan),
+    )
+    cfg_disabled = configure_flashtopk_prefill(
+        n_heads=FLASHTOPK_HEADS, head_dim=FLASHTOPK_HEAD_DIM, topk=2048
+    )
+    assert cfg_disabled is not None
+    assert not cfg_disabled.should_use(
+        max_seq_len=1 << 20, num_keys=1 << 20, num_rows=1024
+    )
+
+
 @requires_flashtopk
-def test_flashtopk_wave_aware_gate_and_small_row_128k(monkeypatch):
-    """Wave-aware gate skips 1-CTA pruning on small rows, and direct 1-row >=128K
+def test_flashtopk_small_row_128k_and_static_gate(monkeypatch):
+    """Static gate skips small-row pruning on SM100, and direct 1-row >=128K
     calls fall back internally to full-GPU Scan while staying exact."""
-    monkeypatch.delenv("SGLANG_OPT_PREFILL_FLASHTOPK_MIN_KEYS", raising=False)
-    keys = FLASHTOPK_ADAPTIVE_MIN_KEYS + 2048
+    import flashtopk.plan as ftk_plan
+
+    monkeypatch.setenv("SGLANG_OPT_USE_PREFILL_FLASHTOPK", "1")
+    keys = ftk_plan.ADAPTIVE_MIN_KEYS + 2048
     dev = torch.device("cuda", 0)
 
-    assert not flashtopk_prunes(0, 1, keys)
-    assert not flashtopk_prunes(0, 1024, FLASHTOPK_ADAPTIVE_MIN_KEYS - 1)
-    assert flashtopk_prunes(0, 1024, keys)
-
+    cfg = configure_flashtopk_prefill(
+        n_heads=FLASHTOPK_HEADS,
+        head_dim=FLASHTOPK_HEAD_DIM,
+        topk=2048,
+        require_topk_div4=True,
+        device=dev,
+    )
+    assert cfg is not None
     if torch.cuda.get_device_capability(dev)[0] >= 10:
-        assert not flashtopk_should_use(
-            max_seq_len=keys,
-            num_keys=keys,
-            topk=2048,
-            has_lite_topk=True,
-            num_rows=1,
-            device=dev,
-        )
-        assert flashtopk_should_use(
-            max_seq_len=keys,
-            num_keys=keys,
-            topk=2048,
-            has_lite_topk=True,
-            num_rows=1024,
-            device=dev,
-        )
-        assert not flashtopk_kpool_should_use(
-            max_pool_len=keys, num_keys=keys, group_topk=512, num_rows=1, device=dev
-        )
-        assert flashtopk_kpool_should_use(
-            max_pool_len=keys, num_keys=keys, group_topk=512, num_rows=1024, device=dev
-        )
+        assert not cfg.should_use(max_seq_len=keys, num_keys=keys, num_rows=1)
+        assert cfg.should_use(max_seq_len=keys, num_keys=keys, num_rows=1024)
 
     ks = torch.zeros(1, dtype=torch.int32, device=dev)
     ke = torch.tensor([keys], dtype=torch.int32, device=dev)
@@ -501,29 +644,18 @@ def test_flashtopk_wave_aware_gate_and_small_row_128k(monkeypatch):
 
 
 @requires_flashtopk
-def test_flashtopk_warmup(monkeypatch):
-    """warmup_flashtopk_prefill compiles both standard and KPool selectors cleanly."""
-    monkeypatch.setenv("SGLANG_OPT_USE_PREFILL_FLASHTOPK", "1")
-
-    class _DummyIndexer(torch.nn.Module):
-        def __init__(self, topk: int, kpool: int = 1):
-            super().__init__()
-            self.use_prefill_flashtopk = True
-            self.index_topk = topk
-            self.index_kpool = kpool
-
-    model = torch.nn.Sequential(_DummyIndexer(2048, 1), _DummyIndexer(2048, 4))
-    warmup_flashtopk_prefill(model, torch.device("cuda", 0))
-    # Verify warmup recorded both targets and multi-slice calls (> chunk_size)
-    # under torch.no_grad() leave zero persistent memory growth after returning.
-    assert (0, 2048, False, 1) in _WARMED_UP
-    assert (0, 512, True, 4) in _WARMED_UP
+def test_flashtopk_multi_slice_zero_persistent_memory():
+    """Multi-slice calls (> chunk_size) under torch.no_grad() leave zero
+    persistent GPU memory growth after returning."""
     expected_chunk = _chunk_size(0)
     rows_multi = expected_chunk + 16
     q, w, kv, sf = _gen_inputs(rows_multi, 2048, seed=7)
     ks = torch.zeros(rows_multi, dtype=torch.int32, device="cuda")
     ke = torch.full((rows_multi,), 2048, dtype=torch.int32, device="cuda")
     out = torch.empty((rows_multi, 512), dtype=torch.int32, device="cuda")
+    # Compile/warm up once before measuring steady-state memory delta.
+    with torch.no_grad():
+        flashtopk_fp8_indexer_topk(q, w, kv, sf, ks, ke, 512, out=out)
     torch.cuda.synchronize()
     mem_before = torch.cuda.memory_allocated(0)
     with torch.no_grad():
