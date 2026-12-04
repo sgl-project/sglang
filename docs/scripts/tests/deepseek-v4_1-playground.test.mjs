@@ -18,11 +18,11 @@ const playgroundSource = readFileSync(
   new URL("src/snippets/_playground.jsx", root),
   "utf8",
 );
-const speculativeHelperStart = playgroundSource.indexOf("  const applySpeculativeOption =");
+const speculativeHelperStart = playgroundSource.indexOf("  const isSpeculativeFlag =");
 const speculativeHelperEnd = playgroundSource.indexOf("\n  // Strategy a cell's flags", speculativeHelperStart);
 assert.ok(
   speculativeHelperStart >= 0 && speculativeHelperEnd > speculativeHelperStart,
-  "Could not locate applySpeculativeOption",
+  "Could not locate the speculative preset helpers",
 );
 const applySpeculativeOption = new Function(
   "cpEnabledIn",
