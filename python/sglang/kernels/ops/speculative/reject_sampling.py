@@ -61,7 +61,7 @@ def speculative_sampling_classic_kernel(
     if BLOCK_VERIFICATION:
         # Algorithm 2: https://arxiv.org/abs/2403.10444
         # Keep the short recurrence in registers; only the longest accepted prefix matters.
-        prefix_prob = 1.0
+        log_prefix = 0.0
         prefix_probs = ()
         for step in tl.static_range(1, NUM_SLOTS):
             draft_token = tl.load(cand_ptr_base + step * stride_cand_s)
@@ -77,8 +77,11 @@ def speculative_sampling_classic_kernel(
                 + (step - 1) * stride_dp_s
                 + draft_token * stride_dp_v
             )
-            q_is_prob = (q > 0.0) & (q <= 1.0)
-            prefix_prob = tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
+            valid_prob = (q > 0.0) & (q <= 1.0) & (p >= 0.0) & (p <= 1.0)
+            p = tl.where(valid_prob, p, 0.0)
+            q = tl.where(valid_prob, q, 1.0)
+            log_prefix = tl.minimum(log_prefix + tl.log(p) - tl.log(q), 0.0)
+            prefix_prob = tl.exp(log_prefix)
             prefix_probs += (prefix_prob,)
 
         for step in tl.static_range(NUM_SLOTS - 1, 0, -1):
@@ -87,7 +90,7 @@ def speculative_sampling_classic_kernel(
                 coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
                 # For normalized distributions h_i <= r_i; reject before scanning.
                 if coin < prefix_prob:
-                    accept_prob = prefix_prob
+                    passes = True
                     residual_mass = -1.0
                     if (
                         (step < NUM_SLOTS - 1)
@@ -117,10 +120,10 @@ def speculative_sampling_classic_kernel(
                             residual_mass += tl.sum(
                                 tl.maximum(prefix_prob * p_next - q_next, 0.0)
                             )
-                        accept_prob = residual_mass / (
-                            residual_mass + 1.0 - prefix_prob
+                        passes = (
+                            coin * (residual_mass + (1.0 - prefix_prob)) < residual_mass
                         )
-                    if coin < accept_prob:
+                    if passes:
                         num_accept = step
                         residual_scale = prefix_prob
                         norm_sum = residual_mass
@@ -206,9 +209,19 @@ def speculative_sampling_classic_kernel(
 
             norm_sum += tl.sum(val)
 
-    # Pass 2: CDF. Degenerate residual (norm_sum == 0, i.e. p == q everywhere on
-    # rejection) leaves the cumsum at 0 <= target_u, so final_token falls back to
-    # VOCAB_SIZE - 1; acceptable since this case is numerically near-impossible.
+    if BLOCK_VERIFICATION and norm_sum <= 0.0:
+        # A zero residual is an unreachable stopping event in exact arithmetic.
+        # Give the numerical boundary a legal target distribution, not an
+        # arbitrary vocabulary token. Positive residual weights are unchanged.
+        all_drafts_accepted = True
+        norm_sum = 0.0
+        for v_start in range(0, VOCAB_SIZE, BLOCK_V):
+            offsets = v_start + tl.arange(0, BLOCK_V)
+            norm_sum += tl.sum(
+                tl.load(tp_base_ptr + offsets * stride_tp_v, offsets < VOCAB_SIZE, 0.0)
+            )
+
+    # Pass 2: CDF.
     target_u = coin_final * norm_sum
     cum_sum = 0.0
     final_token = VOCAB_SIZE - 1
