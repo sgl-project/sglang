@@ -16,8 +16,10 @@ register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestQwen4ExpPackedInProjGfx950(CustomTestCase):
-    def test_qwen4_exp_text_is_in_rocm_packed_in_proj_types(self):
-        self.assertIn("qwen4_exp_text", q35._ROCM_PACKED_IN_PROJ_MODEL_TYPES)
+    def test_qwen4_exp_text_is_in_rocm_packed_fp8_types(self):
+        # The early ROCm gate in finalize_fused_in_proj uses this allowlist for
+        # both Quark FP8 and BF16 packed in_proj.
+        self.assertIn("qwen4_exp_text", q35._QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES)
         self.assertNotIn("qwen4_exp_text", q35._QWEN3_5_ROCM_PACKED_MODEL_TYPES)
 
     def test_rowmajor_table_covers_qwen4_35b_shapes(self):

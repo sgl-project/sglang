@@ -162,13 +162,11 @@ _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
-# qwen4_exp shares these classes; on ROCm it packs Quark FP8 and BF16 projections.
+# qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
     "qwen4_exp_text",
 )
-# Models whose GDN layers pack BF16 in_proj_qkvz and in_proj_ba into one GEMM on ROCm.
-_ROCM_PACKED_IN_PROJ_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
 _is_xpu = is_xpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 if _use_aiter:
@@ -749,11 +747,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
         if _use_aiter and self._finalize_fused_fp8_in_proj():
-            return
-        if (
-            _use_aiter
-            and self.config.model_type not in _ROCM_PACKED_IN_PROJ_MODEL_TYPES
-        ):
             return
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
