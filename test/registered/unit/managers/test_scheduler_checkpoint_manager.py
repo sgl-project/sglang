@@ -266,6 +266,19 @@ class TestCheckpointManager(unittest.TestCase):
         )
         self.assertEqual(calls, ["release", "release"])
 
+    def test_pipeline_answers_every_redelivered_restore(self):
+        """Orchestrators redeliver restore. Each delivery waiting for the same
+        pipeline step must get an answer, or its caller waits forever."""
+        managers, request, iterate, calls, replies = _pipeline({}, {})
+        request(CheckpointReqType.PREPARE)
+        iterate()
+
+        self.assertIsNone(request(CheckpointReqType.RESTORE))
+        self.assertIsNone(request(CheckpointReqType.RESTORE))
+        iterate()
+        self.assertEqual([r.state for r in replies], [CheckpointState.RUNNING] * 2)
+        self.assertEqual(calls, ["release", "release", "resume_kv", "resume_kv"])
+
     def test_pipeline_restore_answers_after_every_stage_resumed(self):
         """Generation continues once restore answers, so a stage that failed to
         resume its KV cache must make the answer a failure."""

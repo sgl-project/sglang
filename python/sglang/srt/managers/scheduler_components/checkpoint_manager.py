@@ -58,10 +58,11 @@ class SchedulerCheckpointManager:
         self._resume_memory_occupation = resume_memory_occupation
         # Over the ranks that run a control request in the same step.
         self._all_gather_object = all_gather_object
-        # Answers a restore deferred to a pipeline step.
+        # Answers the restores deferred to a pipeline step.
         self._send_output = send_output
         self._pp_rank = pp_rank
-        self._pp_restore_req: Optional[CheckpointReqInput] = None
+        # Orchestrators redeliver restore, so several can wait for one step.
+        self._pp_restore_reqs: List[CheckpointReqInput] = []
         self.state = CheckpointState.RUNNING
         self._error = ""
 
@@ -80,7 +81,7 @@ class SchedulerCheckpointManager:
             elif self.state == CheckpointState.PREPARED:
                 if self._pp_rank is not None:
                     # Answered once every stage has resumed.
-                    self._pp_restore_req = recv_req
+                    self._pp_restore_reqs.append(recv_req)
                     return None
                 self._finish(CheckpointReqType.RESTORE, self._resume())
         elif self.state == CheckpointState.RUNNING:
@@ -120,7 +121,7 @@ class SchedulerCheckpointManager:
     def pp_step(self, all_ranks: Callable[[bool], bool]) -> Optional[CheckpointReqType]:
         """On the first stage, the step to send down the pipeline this iteration.
         `all_ranks` is True only if it is True on every rank of this stage."""
-        if self._pp_restore_req is not None:
+        if self._pp_restore_reqs:
             return CheckpointReqType.RESTORE
         # The step waits on every stage, so send it only from an idle first stage.
         if self.state == CheckpointState.PREPARING and all_ranks(self._is_drained()):
@@ -145,11 +146,12 @@ class SchedulerCheckpointManager:
             return
         self._finish(step, error)
         if step == CheckpointReqType.RESTORE:
-            req, self._pp_restore_req = self._pp_restore_req, None
             out = CheckpointReqOutput(
                 success=True, message=self._error, state=self.state
             )
-            self._send_output(out, req)
+            for req in self._pp_restore_reqs:
+                self._send_output(out, req)
+            self._pp_restore_reqs = []
 
     def _release(self) -> Optional[str]:
         try:
