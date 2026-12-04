@@ -673,7 +673,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
     @register_custom_op(
         op_name="flashinfer_gemm_fp8_nt_groupwise",
         mutates_args=[],
-        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype: (
+        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype, backend: (
             q_input.new_empty((q_input.shape[0], weight.shape[0]), dtype=out_dtype)
         ),
     )
@@ -683,8 +683,8 @@ if get_platform().is_blackwell and is_flashinfer_available():
         x_scale: torch.Tensor,
         weight_scale: torch.Tensor,
         out_dtype: torch.dtype,
+        backend: str,
     ) -> torch.Tensor:
-        backend = _get_flashinfer_groupwise_backend()
         if backend == "cutlass":
             # FlashInfer CUTLASS groupwise kernel requires contiguous scale tensors
             x_scale = x_scale.contiguous()
@@ -1564,6 +1564,19 @@ def get_fp8_gemm_runner_backend() -> Fp8GemmRunnerBackend:
     return FP8_GEMM_RUNNER_BACKEND
 
 
+def _trtllm_block_fp8_prefers_cutlass(m: int, n: int, k: int) -> bool:
+    """Whether a block-FP8 GEMM routed to FlashInfer's TRT-LLM groupwise kernel
+    should run FlashInfer's CUTLASS groupwise kernel instead (same FP32 scales).
+
+    - TRT-LLM has no valid tactic for K % 256 != 0 ("unsupported tactic id"),
+      e.g. Qwen3-32B-FP8 down_proj at TP8 (K = 3200).
+    - TRT-LLM is the fastest exact-scale kernel at decode sizes, but it scales
+      poorly with M: above m * n = 2^20 CUTLASS is never slower on B200, and
+      up to 5x faster at prefill sizes (12800 x 5120, M = 4096: 1496 -> 299 us).
+    """
+    return k % 256 != 0 or m * n > (1 << 20)
+
+
 def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -1576,16 +1589,30 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
 
     input_2d = input.view(-1, input.shape[-1])
     backend = _get_flashinfer_groupwise_backend()
+    if (
+        backend == "trtllm"
+        and input_2d.dtype == torch.bfloat16
+        and weight.shape[0] % block_size[0] == 0
+        and _trtllm_block_fp8_prefers_cutlass(
+            input_2d.shape[0], weight.shape[0], input_2d.shape[1]
+        )
+    ):
+        # Decided per call, so each CUDA graph batch size gets its own kernel.
+        backend = "cutlass"
     # Fall back to triton for non-supported formats.
     # TODO: Check if flashinfer supports other output dtypes besides bf16.
     if backend == "trtllm" and (
-        input_2d.shape[1] < 256 or input_2d.dtype != torch.bfloat16
+        input_2d.shape[1] % 256 != 0 or input_2d.dtype != torch.bfloat16
     ):
         return triton_w8a8_block_fp8_linear(
             input, weight, block_size, weight_scale, input_scale, bias
         )
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
+    num_tokens = input_2d.shape[0]
+    if backend == "cutlass" and num_tokens % 4 != 0:
+        # The CUTLASS groupwise kernel needs M to be a multiple of 4.
+        input_2d = torch.nn.functional.pad(input_2d, (0, 0, 0, -num_tokens % 4))
 
     # TRTLLM uses the existing SGLang column-major scale layout.
     # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
@@ -1631,12 +1658,13 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         x_scale,
         weight_scale,
         out_dtype=input_2d.dtype,
+        backend=backend,
     )
 
     if bias is not None:
         output += bias
 
-    return output.to(dtype=input_2d.dtype).view(*output_shape)
+    return output[:num_tokens].to(dtype=input_2d.dtype).view(*output_shape)
 
 
 def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
