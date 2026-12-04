@@ -50,7 +50,10 @@ def _attention_is_tensor_parallel(cfg) -> bool:
 
 def _lora_requested(cfg) -> bool:
     # --lora-paths becomes enable_lora only later, in check_lora_server_args
-    return bool(cfg.enable_lora) or (cfg.enable_lora is None and bool(cfg.lora_paths))
+    enable_lora = getattr(cfg, "enable_lora", False)
+    return bool(enable_lora) or (
+        enable_lora is None and bool(getattr(cfg, "lora_paths", None))
+    )
 
 
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
