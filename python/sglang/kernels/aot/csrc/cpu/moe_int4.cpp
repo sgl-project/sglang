@@ -2,6 +2,20 @@
 #include "gemm.h"
 #include "moe.h"
 
+// parallel_2d rounds threads down to even and cuts small-M blocks into an uneven grid; flatten [MB, NB] instead.
+template <typename func_t>
+inline void parallel_blocks(bool small_m, int64_t MB, int64_t NB, const func_t& f) {
+  if (small_m) {
+    at::parallel_for(0, MB * NB, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t i = begin; i < end; ++i) {
+        f(i / NB, i / NB + 1, i % NB, i % NB + 1);
+      }
+    });
+  } else {
+    parallel_2d(MB, NB, f);
+  }
+}
+
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
@@ -58,11 +72,14 @@ void fused_experts_int4_w4a8_kernel_impl(
   // weight + compensation shape = [E, Nc, Kc, block_n * _block_k / 2 + block_n*sizeof(int32_t)]
   // scales/qzeros shape = [E, Nc, G, block_n]
 
+  // m_size <= M, so M <= 4 never takes the brgemm path and has no dequant cache.
+  const bool small_m = !can_use_brgemm<int8_t>(M);
+
   // The two output halves are kept separate for the gated activation.
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
+  parallel_blocks(small_m, MB, NB, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
     // get local pointers
     int tid = get_thread_num();
-    int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
+    int8_t* thread_weight_cache = small_m ? nullptr : dqB_tmp + tid * cache_size_per_thread;
     alignas(64) float As[BLOCK_M];
     uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
     float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
@@ -176,9 +193,9 @@ void fused_experts_int4_w4a8_kernel_impl(
   Kc = IC / _block_k;
   const int64_t stride_e2 = NB2 * Kc * block_stride;
   // parallel on [MB2, NB2]
-  parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
+  parallel_blocks(small_m, MB2, NB2, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
     int tid = get_thread_num();
-    int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
+    int8_t* thread_weight_cache = small_m ? nullptr : dqB_tmp + tid * cache_size_per_thread;
     float* __restrict__ C2 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
     bool is_brgemm_used = false;
     loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
