@@ -421,9 +421,10 @@ class BaseRunner(ABC):
         """Rows in the widest decode reduction, or None when no graph is captured.
 
         Same derivation the decode runner uses for its buffers, so the workspace
-        covers exactly the batches that will be issued: get_batch_sizes_to_capture
-        already applies the attention-tp alignment and the req_to_token_pool clamp,
-        which a second derivation from cuda_graph_config would miss.
+        covers exactly the batches that will be issued: max_decode_graph_num_tokens
+        already applies the attention-tp alignment (or a padded verify graph's pad
+        rows) and the req_to_token_pool clamp, which a second derivation from
+        cuda_graph_config would miss.
         """
         if get_exec().graph.cuda_graph_config is None:
             return None

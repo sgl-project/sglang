@@ -888,7 +888,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _resolve_graph_token_row_alignment(self, model_runner: ModelRunner) -> int:
-        """SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS: the attention-TP alignment a target
+        """--speculative-pad-verify-graph-rows: the attention-TP alignment a target
         verify graph rounds its token rows up to, when it applies; else 1."""
         if not (
             self.capture_forward_mode == ForwardMode.TARGET_VERIFY
@@ -913,7 +913,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         padded_bs = [bs for bs in self.capture_bs if self._pads_token_rows(bs)]
         log_info_on_rank0(
             logger,
-            f"SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS: verify graphs at bs {padded_bs} "
+            f"--speculative-pad-verify-graph-rows: verify graphs at bs {padded_bs} "
             f"pad token rows to a multiple of {self.graph_token_row_alignment}",
         )
 
