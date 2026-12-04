@@ -131,6 +131,12 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
 
 
 class SanaVideoDenoisingStage(DenoisingStage):
+    def set_profile_stage_name(self, stage_name: str) -> None:
+        # Keep legacy profiler labels alongside the registered denoising_stage name.
+        if stage_name == type(self).__name__:
+            stage_name = DenoisingStage.__name__
+        super().set_profile_stage_name(stage_name)
+
     def _run_denoising_step(self, ctx, step, batch, server_args):
         policy = ctx.cfg_policy
         pipeline = self.pipeline() if self.pipeline is not None else None
@@ -156,6 +162,7 @@ class SanaVideoDenoisingStage(DenoisingStage):
             or server_args.enable_torch_compile
             or server_args.use_fsdp_inference
             or server_args.residency_mode("transformer") != RESIDENT
+            or self._dit_streams_when_serving(step.current_model)
             or server_args.quantization
             or server_args.component_quantizations
             or pipeline is None

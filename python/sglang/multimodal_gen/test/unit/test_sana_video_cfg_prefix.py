@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
@@ -39,6 +40,10 @@ def test_pair_handoff_exists_only_within_the_native_step(monkeypatch):
     stage = object.__new__(pipeline.SanaVideoDenoisingStage)
     stage.pipeline = state.pipeline
     stage._cache_dit_enabled = False
+    stage.set_profile_stage_name("SanaVideoDenoisingStage")
+    assert stage._profile_stage_name == "DenoisingStage"
+    stage.set_profile_stage_name("denoising_stage")
+    assert stage._profile_stage_name == "denoising_stage"
     handoffs = []
 
     def native_step(self, ctx, step, batch, args):
@@ -58,8 +63,6 @@ def test_pair_handoff_exists_only_within_the_native_step(monkeypatch):
             ctx.cfg_policy is policy
             and "first_block_cfg_prefix" not in policy.branches[0].kwargs
         )
-        import pytest
-
         with pytest.raises(RuntimeError, match="cancel request"):
             stage._run_denoising_step(ctx, step, batch, args)
         assert ctx.cfg_policy is policy and handoffs[0] is not handoffs[1]
