@@ -561,7 +561,10 @@ flag or start value the router cannot read as a bool or an integer is forwarded
 without a merge. A buffered `/v1/completions` or
 `/v1/chat/completions` with `n` of 1 gets the same merge in
 `sglext.routed_experts`; with `n > 1` the engine keeps one sample's tensor and
-the router returns decode's response as is.
+the router returns decode's response as is. A chat request with
+`return_meta_info: true` gets the merge in `choices[0].meta_info.routed_experts`
+instead, whose raw `prompt_tokens` also pairs the rows of an adapter that
+under-reports `usage.prompt_tokens`.
 
 ## OpenAI over /generate
 
