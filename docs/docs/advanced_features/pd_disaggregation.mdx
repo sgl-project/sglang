@@ -107,6 +107,42 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+### Late decode DP placement
+
+With DP attention, decode ranks step in lockstep, so the rank with the most
+running requests sets every rank's step time. A rank chosen at admission
+balances requests in flight, but under a deferred policy a request waits for
+its prefill about as long as it then decodes, so the in-flight count predicts
+the running count poorly. On decode, this flag instead chooses the rank when
+prefill signals readiness:
+
+```bash
+--disaggregation-decode-late-dp-placement
+```
+
+The rank that admitted the request registers it with prefill as before. At
+readiness, before reserving KV, it hands the request back to the DP controller,
+which places it on the rank with the fewest running plus placed requests that
+is below its cap and has free KV for the prompt. When no rank has free KV, the
+request goes to the rank with the most. When every rank is at its cap, requests
+wait at the controller in arrival order and go to whichever rank frees a slot
+first; prefill keeps their KV meanwhile. The placed rank reserves at once
+without a second registration, and prefill sends the KV there.
+
+The flag requires `--disaggregation-mode decode`, a `prefill_complete` or
+`just_in_time` policy, Mooncake, DP attention with more than one DP rank,
+`--load-balance-method total_requests` or `total_tokens`, and no elastic EP.
+Other configurations fail validation. It only changes the decode server.
+
+A rank's cap is its per-rank share of `--max-running-requests`. Keep that share
+at or below the largest decode CUDA graph batch size: placement fills ranks up
+to their cap, and a rank past the captured sizes runs uncaptured.
+
+A router's choice of decode DP rank only picks the rank that registers the
+request; the request runs on the rank chosen at readiness. A deferred policy
+already rules out the decode radix cache, so a KV-aware router loses no decode
+cache hits, but a router that tracks decode load per DP rank sees requests move.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.

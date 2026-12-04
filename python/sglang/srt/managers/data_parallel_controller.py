@@ -29,10 +29,7 @@ import psutil
 import setproctitle
 import zmq
 
-from sglang.srt.disaggregation.late_dp_placement import (
-    LatePlacementBroker,
-    late_dp_placement_inactive_reason,
-)
+from sglang.srt.disaggregation.late_dp_placement import LatePlacementBroker
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -307,13 +304,7 @@ class DataParallelController:
     def maybe_init_late_placement(self, port_args: PortArgs) -> None:
         """Decode only: place each request at prefill readiness, see
         disaggregation/late_dp_placement.py."""
-        if not envs.SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT.get():
-            return
-        reason = late_dp_placement_inactive_reason()
-        if reason is not None:
-            logger.warning(
-                "SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT: set but inactive (%s)", reason
-            )
+        if not get_disagg().disaggregation_decode_late_dp_placement:
             return
         if get_parallel().node_rank != 0:
             return
@@ -322,7 +313,7 @@ class DataParallelController:
             self.context, zmq.PULL, port_args.decode_placement_ipc_name, True
         )
         logger.info(
-            "SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT: decode DP rank chosen at prefill "
+            "Late DP placement: decode DP rank chosen at prefill "
             "readiness by fewest running + placed requests over %d ranks; "
             "routed_dp_rank only picks the rank that registers the request",
             get_parallel().num_dp_ranks,
@@ -348,7 +339,6 @@ class DataParallelController:
             # Held requests wait for a rank below its cap; fresh snapshots free slots.
             self.refresh_load_budget()
             self._send_placements(self.late_placement.drain(self._routable_workers()))
-        self.late_placement.maybe_log_stats()
 
     def _send_placements(self, actions) -> None:
         for action in actions:

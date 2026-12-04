@@ -612,5 +612,6 @@ POSITIONAL_FIELD_ORDER = (
     "max_running_requests_cap",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "disaggregation_decode_late_dp_placement",
 )
 # fmt: on
