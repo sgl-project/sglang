@@ -40,6 +40,7 @@ from .protocol import (
 from .transport import (
     AUTO_BACKEND,
     TORCH_IPC_BACKEND,
+    VMM_FD_BACKEND,
     WeightCacheTransportBackend,
     check_hip_vmm_support,
     check_served_transport,
@@ -586,7 +587,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             ) from e
 
         try:
-            handshake_with_daemon(sock)
+            announced_transport = handshake_with_daemon(sock)
 
             # Build engine's config fingerprint
             parallel = get_parallel()
@@ -628,7 +629,9 @@ class WeightCacheModelLoader(BaseModelLoader):
                 moe_a2a_backend=get_exec().moe.moe_a2a_backend,
                 moe_runner_backend=get_exec().moe.moe_runner_backend,
                 quant_method=quant_method,
-                quant_config_hash=weight_cache_quant_hash(quant_method, quant_config),
+                quant_config_hash=weight_cache_quant_hash(
+                    quant_method, quant_config, transport=announced_transport
+                ),
                 dtype=str(model_config.dtype),
                 revision=model_config.revision or "",
                 **compute_env_stamp(),
@@ -664,6 +667,21 @@ class WeightCacheModelLoader(BaseModelLoader):
 
             backend_name = result.get("transport_backend", TORCH_IPC_BACKEND)
             check_served_transport(self.weight_cache_transport, backend_name)
+            if announced_transport is not None and announced_transport != backend_name:
+                raise RuntimeError(
+                    f"Weight cache daemon announced {announced_transport!r} "
+                    f"but served {backend_name!r}."
+                )
+            if (
+                announced_transport is None
+                and backend_name == VMM_FD_BACKEND
+                and not quant_method
+                and current_platform.is_rocm()
+            ):
+                raise RuntimeError(
+                    "HIP vmm_fd requires a daemon that advertises its transport "
+                    "to verify the unquantized weight layout. Upgrade the daemon."
+                )
             check_hip_vmm_support(backend_name, quant_method)
             self._transport_backend = get_client_transport_backend(backend_name)
             result = self._transport_backend.recv_fetch_state_response(sock, result)

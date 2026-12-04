@@ -411,7 +411,9 @@ class WeightCacheDaemon:
             moe_a2a_backend=self.moe_a2a_backend,
             moe_runner_backend=get_exec().moe.moe_runner_backend,
             quant_method=quant_method,
-            quant_config_hash=weight_cache_quant_hash(quant_method, quant_config),
+            quant_config_hash=weight_cache_quant_hash(
+                quant_method, quant_config, transport=self.transport_name
+            ),
             dtype=str(model_config.dtype),
             revision=self.revision or "",
             **compute_env_stamp(),
@@ -696,7 +698,14 @@ class WeightCacheDaemon:
         try:
             if req.get("type") == "handshake":
                 check_protocol_version(req.get("protocol_version"))
-                send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transport_backend": self.transport_backend.name,
+                    },
+                )
                 req = recv_msg(conn)
 
             if req.get("type") == "fetch_state":

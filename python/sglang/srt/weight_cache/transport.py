@@ -589,12 +589,14 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
     )
 
 
-def weight_cache_quant_hash(quant_method: str, quant_config: Any) -> str:
-    """Fingerprint ROCm's same-shape unquantized expert weight layouts."""
+def weight_cache_quant_hash(
+    quant_method: str, quant_config: Any, *, transport: Optional[str]
+) -> str:
+    """Fingerprint HIP VMM's same-shape unquantized expert weight layouts."""
     from sglang.srt.platforms import current_platform
 
     config_hash = hash_quant_config(quant_config)
-    if quant_method or not current_platform.is_rocm():
+    if transport != VMM_FD_BACKEND or quant_method or not current_platform.is_rocm():
         return config_hash
 
     from sglang.srt.layers.quantization.unquant import (
