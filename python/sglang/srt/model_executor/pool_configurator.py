@@ -234,9 +234,10 @@ def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[
 
 
 def _step5_index_key_bytes_per_token(model_config: ModelConfig) -> int:
-    if not isinstance(model_config.hf_text_config, Step5Config):
+    text_config = model_config.hf_config.get_text_config()
+    if not isinstance(text_config, Step5Config):
         return 0
-    profile = parse_step5_attention_profile(model_config.hf_text_config)
+    profile = parse_step5_attention_profile(text_config)
     return profile.index_head_dim // profile.region_size
 
 
