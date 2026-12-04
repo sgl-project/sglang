@@ -40,13 +40,23 @@ from sglang.test.test_utils import CustomTestCase
 
 
 # Helper: mock a Req object (used by ThinkingBudget and NGram processors)
-def _make_req(origin_input_ids=None, output_ids=None):
+def _make_req(
+    origin_input_ids=None,
+    output_ids=None,
+    *,
+    eos_token_ids=None,
+    tokenizer=None,
+    stop_token_ids=None,
+):
     req = MagicMock()
     req.origin_input_ids = array("q", origin_input_ids or [])
     req.output_ids = array("q", output_ids or [])
     # A real Req declares these as None; a MagicMock would hand out a Mock.
     req.page_guard_state = None
     req.uocr_doc = None
+    req.eos_token_ids = eos_token_ids
+    req.tokenizer = tokenizer
+    req.sampling_params.stop_token_ids = stop_token_ids
     return req
 
 
@@ -364,6 +374,155 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         # Budget exceeded, last token (100) is not newline → force newline
         self.assertEqual(result[0, NL].item(), 0.0)
         self.assertTrue(torch.isinf(result[0, 0]) and result[0, 0] < 0)
+
+    def test_unclosed_thinking_in_prior_turn_does_not_leak_past_eos(self):
+        """An unclosed <think> from an earlier turn must not trigger past a turn EOS."""
+        eos = 151645  # Qwen3 <|im_end|>
+        sources = (
+            ("req_eos_token_ids", {"eos_token_ids": {eos}}),
+            (
+                "tokenizer_eos_token_id",
+                {
+                    "tokenizer": SimpleNamespace(
+                        eos_token_id=eos, additional_stop_token_ids=None
+                    )
+                },
+            ),
+            (
+                "tokenizer_additional_stop_token_ids",
+                {
+                    "tokenizer": SimpleNamespace(
+                        eos_token_id=None, additional_stop_token_ids={eos}
+                    )
+                },
+            ),
+        )
+        for name, kwargs in sources:
+            with self.subTest(source=name):
+                req = _make_req(
+                    origin_input_ids=[self.START, 100, 101, eos, 200, 201],
+                    output_ids=[],
+                    **kwargs,
+                )
+                logits = self._logits()
+                original = logits.clone()
+                result = self.processor(
+                    logits, [{"thinking_budget": 1, "__req__": req}]
+                )
+                self.assertTrue(torch.equal(result, original))
+
+    def test_prompt_tail_thinking_after_prior_eos_still_enforced(self):
+        """Budget still counts from the active turn's prompt-tail <think> after prior EOS."""
+        eos = 151645
+        req = _make_req(
+            origin_input_ids=[self.START, 100, 101, eos, 200, self.START, 300],
+            output_ids=[301, 302],  # 3 tokens after active-turn START
+            eos_token_ids={eos},
+        )
+        # Under budget=4: untouched.
+        logits = self._logits()
+        original = logits.clone()
+        result = self.processor(logits, [{"thinking_budget": 4, "__req__": req}])
+        self.assertTrue(torch.equal(result, original))
+
+        # At budget=3: forces newline, then forces END once newline is emitted.
+        for forced in (self.NL, self.END):
+            result = self.processor(
+                self._logits(), [{"thinking_budget": 3, "__req__": req}]
+            )
+            self.assertEqual(
+                torch.isfinite(result[0]).nonzero().flatten().tolist(), [forced]
+            )
+            req.output_ids.append(forced)
+
+    def test_user_stop_token_ids_do_not_hide_active_prompt_thinking(self):
+        """User sampling_params.stop_token_ids (e.g. newline) must not mask prompt <think>."""
+        req = _make_req(
+            origin_input_ids=[self.START, self.NL, 100],
+            output_ids=[101],  # 3 tokens after START: NL, 100, 101
+            eos_token_ids={151645},
+            stop_token_ids={self.NL},
+        )
+        result = self.processor(
+            self._logits(), [{"thinking_budget": 3, "__req__": req}]
+        )
+        self.assertEqual(
+            torch.isfinite(result[0]).nonzero().flatten().tolist(), [self.NL]
+        )
+
+    def test_output_state_skips_origin_input_scan(self):
+        """Once output_ids closes or opens thinking, origin_input_ids is never touched."""
+
+        class _ForbiddenSeq:
+            def __len__(self):
+                raise AssertionError("origin_input_ids should not be accessed")
+
+            def __getitem__(self, idx):
+                raise AssertionError("origin_input_ids should not be accessed")
+
+            def __iter__(self):
+                raise AssertionError("origin_input_ids should not be accessed")
+
+        # Case 1: thinking already closed in output_ids -> untouched without reading prompt.
+        req_closed = _make_req(output_ids=[100, self.END, 200])
+        req_closed.origin_input_ids = _ForbiddenSeq()
+        logits = self._logits()
+        original = logits.clone()
+        result = self.processor(logits, [{"thinking_budget": 1, "__req__": req_closed}])
+        self.assertTrue(torch.equal(result, original))
+
+        # Case 2: thinking opened in output_ids -> enforced without reading prompt.
+        req_open = _make_req(output_ids=[self.START, 100, 101])
+        req_open.origin_input_ids = _ForbiddenSeq()
+        result = self.processor(
+            self._logits(), [{"thinking_budget": 2, "__req__": req_open}]
+        )
+        self.assertEqual(
+            torch.isfinite(result[0]).nonzero().flatten().tolist(), [self.NL]
+        )
+
+    def test_none_req_skips(self):
+        """Missing __req__ entry is skipped gracefully."""
+        logits = self._logits()
+        original = logits.clone()
+        result = self.processor(logits, [{"thinking_budget": 5}])
+        self.assertTrue(torch.equal(result, original))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_cuda_edits_match_and_do_not_sync(self):
+        """Forcing newline/end tokens on CUDA must batch edits without host sync."""
+        params = [
+            {
+                "thinking_budget": 2,
+                "__req__": _make_req(
+                    origin_input_ids=[self.START], output_ids=[100, 101]
+                ),
+            },
+            {
+                "thinking_budget": 2,
+                "__req__": _make_req(
+                    origin_input_ids=[self.START], output_ids=[100, 101, self.NL]
+                ),
+            },
+            {
+                "thinking_budget": 2,
+                "__req__": _make_req(
+                    origin_input_ids=[self.START, 100, 101, 151645, 200],
+                    output_ids=[],
+                    eos_token_ids={151645},
+                ),
+            },
+        ]
+        expected = self.processor(torch.zeros(3, self.VOCAB), params)
+        logits = torch.zeros(3, self.VOCAB, device="cuda")
+        torch.cuda.synchronize()
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            result = self.processor(logits, params)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        self.assertTrue(torch.equal(result.cpu(), expected))
 
 
 # DeepseekOCRNoRepeatNGramLogitProcessor
