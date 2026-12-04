@@ -18,6 +18,7 @@ use super::generate_hook::{
 };
 use super::pre_generate::HeldGeneration;
 use super::request_headers::apply_header_overrides;
+use crate::api_server::core::flat_top_logprobs::{self, FrameKeys, TopLogprobKeys};
 use crate::api_server::core::{
     CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
     STREAM_INVALID_REQUEST_ERROR,
@@ -27,7 +28,7 @@ use crate::api_server::handlers::{CoreCall, PendingGeneration, recv_indexed};
 use crate::message::ids::Rid;
 #[cfg(test)]
 use crate::message::request::GenerationPolicy;
-use crate::message::request::{GenerateRequest, into_requests};
+use crate::message::request::{FlatTopLogprobs, GenerateRequest, into_requests};
 use crate::message::response::{CustomizedInfo, RequestStats};
 use crate::message::wire::{ClientMaxNewTokens, merge_preferred_sampling};
 use crate::utils::{
@@ -121,6 +122,9 @@ pub(super) struct RequestState {
     output_token_logprobs: usize,
     customized_info: CustomizedInfoState,
     hook: Option<RequestHook>,
+    /// The top-logprob keys outside the schema it reports, for a request that
+    /// asked for top logprobs.
+    top_logprobs: Option<TopLogprobKeys>,
 }
 
 /// A request's annotator, with the hook that started it.
@@ -147,6 +151,11 @@ impl RequestState {
                 hook: hook.clone(),
                 frames: hook.start(request, headers, client_sampling_params),
             }),
+            top_logprobs: TopLogprobKeys::new(
+                request.return_logprob,
+                request.top_logprobs_num,
+                request.flat_top_logprobs,
+            ),
         }
     }
 
@@ -156,6 +165,9 @@ impl RequestState {
         self.timing.observe_first_output();
         self.customized_info.observe(output.take_customized_info());
         self.count_output_token_logprobs(output);
+        if let Some(keys) = &mut self.top_logprobs {
+            keys.observe(output);
+        }
     }
 
     fn finish(&mut self, terminal: &mut CoreOutput) {
@@ -164,6 +176,9 @@ impl RequestState {
         self.timing.observe_terminal_output();
         self.scheduler_decode_latency = terminal.scheduler_decode_latency();
         self.count_output_token_logprobs(terminal);
+        if let Some(keys) = &mut self.top_logprobs {
+            keys.observe(terminal);
+        }
     }
 
     fn count_output_token_logprobs(&mut self, delta: &CoreOutput) {
@@ -212,6 +227,10 @@ impl RequestState {
         {
             stats.insert("decode_throughput".into(), throughput.into());
         }
+        let logprob_keys = self
+            .top_logprobs
+            .as_ref()
+            .and_then(|keys| keys.frame(&mut output, finished));
         let frame = output.frame(id, index, e2e_latency);
         let mut keys = None;
         if let Some(RequestHook { frames, .. }) = &mut self.hook {
@@ -233,6 +252,7 @@ impl RequestState {
                 return false;
             }
             let repeated = SCHEMA_META_INFO_KEYS.contains(&key)
+                || logprob_keys.is_some() && flat_top_logprobs::KEYS.contains(&key)
                 || stats_keys.is_some_and(|stats| stats.contains_key(key))
                 || hook_keys.is_some_and(|keys| keys.contains_key(key));
             if repeated && !REPEATED_KEY_WARNED.swap(true, Ordering::Relaxed) {
@@ -256,6 +276,7 @@ impl RequestState {
         }
         NativeFrame {
             frame,
+            logprob_keys,
             request_stats,
             customized_info,
             keys,
@@ -416,11 +437,12 @@ impl serde::Serialize for ReportedCustomizedInfo {
 }
 
 /// One native `/generate` frame: the `api.v1` frame, then in its `meta_info`
-/// a finished request's stats, the request's `customized_info` keys and the
-/// keys a model package's hook added.
+/// the top-logprob keys outside the schema, a finished request's stats, the
+/// request's `customized_info` keys and the keys a model package's hook added.
 #[derive(Debug)]
 pub(super) struct NativeFrame {
     frame: api::GenerateResponse,
+    logprob_keys: Option<FrameKeys>,
     request_stats: Option<RequestStats>,
     customized_info: ReportedCustomizedInfo,
     keys: Option<Box<GenerateFrameKeys>>,
@@ -436,6 +458,8 @@ impl serde::Serialize for NativeFrame {
             #[serde(flatten)]
             schema: &'a T,
             #[serde(flatten)]
+            logprob_keys: Option<&'a FrameKeys>,
+            #[serde(flatten)]
             request_stats: Option<&'a RequestStats>,
             #[serde(flatten)]
             customized_info: &'a ReportedCustomizedInfo,
@@ -443,7 +467,10 @@ impl serde::Serialize for NativeFrame {
             added: &'a serde_json::Map<String, serde_json::Value>,
         }
 
-        if self.request_stats.is_none() && self.keys.is_none() && self.customized_info.0.is_empty()
+        if self.logprob_keys.is_none()
+            && self.request_stats.is_none()
+            && self.keys.is_none()
+            && self.customized_info.0.is_empty()
         {
             return self.frame.serialize(serializer);
         }
@@ -465,6 +492,7 @@ impl serde::Serialize for NativeFrame {
         if let Some(meta_info) = meta_info {
             let meta_info = WithKeys {
                 schema: meta_info,
+                logprob_keys: self.logprob_keys.as_ref(),
                 request_stats: self.request_stats.as_ref(),
                 customized_info: &self.customized_info,
                 added: &keys.meta_info,
@@ -693,6 +721,30 @@ async fn generate(
     }
 }
 
+/// The body's flat top-logprob flags, each read as Python reads a bool field
+/// it only tests: by truthiness.
+fn flat_top_logprobs_of(body: &serde_json::Value) -> FlatTopLogprobs {
+    let set = |key| body.get(key).is_some_and(python_truthy);
+    FlatTopLogprobs {
+        prompt: set("return_flat_raw_top_logprobs"),
+        output: set("return_flat_raw_output_top_logprobs"),
+        b64: set("return_flat_raw_top_logprobs_b64"),
+    }
+}
+
+/// Python's `bool()` of a JSON value.
+fn python_truthy(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
 /// Whether Python reads `sampling_logprobs_mode` as set: any value but `null`,
 /// or for a batch of `n` prompts a list naming a mode for one of them (Python
 /// reads no entry past them; an empty list is set, being no per-prompt list).
@@ -854,6 +906,7 @@ pub(super) fn generate_requests(
     }
     // Outside the schema, so decoding drops it; checked below.
     let sampling_logprobs_mode = body.get("sampling_logprobs_mode").cloned();
+    let flat_top_logprobs = flat_top_logprobs_of(&body);
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
     let body: api::GenerateRequest = match serde_json::from_value(body) {
@@ -875,6 +928,32 @@ pub(super) fn generate_requests(
         let message = "sampling_logprobs_mode can only be set when return_sampling_mask=true.";
         tracing::warn!(error = %message, "rejected request");
         return Err((StatusCode::BAD_REQUEST, message.into(), stream));
+    }
+    // `GenerateReqInput._validate_inputs`.
+    let FlatTopLogprobs {
+        prompt,
+        output,
+        b64,
+    } = flat_top_logprobs;
+    let flat_refusal = if output && stream {
+        Some(
+            "return_flat_raw_output_top_logprobs is only set on the finished response and does \
+             not support stream=True.",
+        )
+    } else if b64 && !(prompt || output) {
+        Some(
+            "return_flat_raw_top_logprobs_b64 requires return_flat_raw_top_logprobs or \
+             return_flat_raw_output_top_logprobs.",
+        )
+    } else {
+        None
+    };
+    if let Some(message) = flat_refusal {
+        tracing::warn!(error = %message, "rejected request");
+        return Err((StatusCode::BAD_REQUEST, message.into(), stream));
+    }
+    for request in &mut requests {
+        request.flat_top_logprobs = flat_top_logprobs;
     }
     client_max_new_tokens.mark(&mut requests);
     Ok((requests, is_batch))
@@ -919,7 +998,31 @@ async fn generate_single(
         // Unary: fold to the terminal and respond once. `CoreCall` disarms
         // itself on a terminal item; truncation leaves it armed for drop cleanup.
         let (status, item) = drain_unary(&mut call, &rid, request).await;
+        if item.has_prompt_rows() {
+            return json_response(status, render_json(item, true).await);
+        }
         (status, Json(item)).into_response()
+    }
+}
+
+impl NativeFrame {
+    /// Whether the frame carries a prompt's worth of top logprobs, whose
+    /// rendering scales with the prompt.
+    fn has_prompt_rows(&self) -> bool {
+        self.logprob_keys
+            .as_ref()
+            .is_some_and(FrameKeys::has_prompt_rows)
+            || self
+                .frame
+                .meta_info
+                .as_ref()
+                .is_some_and(|meta_info| !meta_info.input_top_logprobs.is_empty())
+    }
+}
+
+impl GenerateItem {
+    fn has_prompt_rows(&self) -> bool {
+        matches!(self, Self::Frame(frame) if frame.has_prompt_rows())
     }
 }
 
@@ -1034,6 +1137,9 @@ async fn generate_batch(
                 item
             }))
             .await;
+        if drained.iter().any(GenerateItem::has_prompt_rows) {
+            return json_response(StatusCode::OK, render_json(drained, true).await);
+        }
         (StatusCode::OK, Json(drained)).into_response()
     }
 }
@@ -1102,7 +1208,7 @@ pub(super) fn generation_event_stream_with(
                         accumulated[i].append_delta(&out);
                         if incremental {
                             let out = delta_output(out, &accumulated[i]);
-                            yield json_string(&requests[i].frame(out, FrameMode::Incremental, &rid_strs[i], idx(i), None));
+                            yield frame_json(requests[i].frame(out, FrameMode::Incremental, &rid_strs[i], idx(i), None)).await;
                         } else {
                             coalesced = true;
                         }
@@ -1132,13 +1238,13 @@ pub(super) fn generation_event_stream_with(
                 } else {
                     (std::mem::take(&mut accumulated[i]), FrameMode::Cumulative)
                 };
-                yield json_string(&requests[i].frame(out, mode, &rid_strs[i], idx(i), e2e_latency));
+                yield frame_json(requests[i].frame(out, mode, &rid_strs[i], idx(i), e2e_latency)).await;
             } else {
                 if coalesced {
                     // An intermediate cumulative frame has to clone: the accumulated
                     // output stays behind for the next one.
                     let out = accumulated[i].clone();
-                    yield json_string(&requests[i].frame(out, FrameMode::Cumulative, &rid_strs[i], idx(i), None));
+                    yield frame_json(requests[i].frame(out, FrameMode::Cumulative, &rid_strs[i], idx(i), None)).await;
                 }
                 futs.push(recv_indexed(i, call)); // keep this item flowing
             }
@@ -1182,6 +1288,37 @@ fn delta_output(delta: CoreOutput, accumulated: &CoreOutput) -> CoreOutput {
 /// The SSE `data` text of one `api.v1` item (a frame or an error).
 fn json_string<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("api.v1 types serialize to JSON")
+}
+
+/// [`json_string`], on the blocking pool when `off_worker`: a prompt's top
+/// logprobs take long enough to render to stall an async worker.
+async fn render_json<T: serde::Serialize + Send + 'static>(value: T, off_worker: bool) -> String {
+    if !off_worker {
+        return json_string(&value);
+    }
+    match tokio::task::spawn_blocking(move || json_string(&value)).await {
+        Ok(json) => json,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// A stream frame's `data` text (see [`NativeFrame::has_prompt_rows`]).
+async fn frame_json(frame: NativeFrame) -> String {
+    let off_worker = frame.has_prompt_rows();
+    render_json(frame, off_worker).await
+}
+
+/// A unary response of rendered JSON, as `Json` answers.
+fn json_response(status: StatusCode, json: String) -> Response {
+    (
+        status,
+        [(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        json,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1245,6 +1382,7 @@ mod tests {
                 output_token_logprobs: 0,
                 customized_info: CustomizedInfoState::default(),
                 hook: None,
+                top_logprobs: None,
             },
         )
     }
@@ -2942,7 +3080,7 @@ mod tests {
         for frame in fixture["frames"].as_array().unwrap() {
             let framed =
                 frame_decode_batch_cols(&bytes(&frame["header"]), &[&bytes(&frame["data"])]);
-            let decoded = for_each_chunk(&framed[1..], |output| {
+            let decoded = for_each_chunk(&framed.slice(1..), |output| {
                 let rid = output.rid.as_str().to_owned();
                 outputs.entry(rid).or_default().push(output);
             });
@@ -3162,6 +3300,283 @@ mod tests {
         assert_eq!(decode_throughput(None, 3), None);
     }
 
+    /// The top-logprob keys outside the schema, as Python's TokenizerManager
+    /// writes them from the same frame (`testdata/frame_metadata.json`, built
+    /// by `prompt_logprob_batch`): byte for byte for each layout a client may
+    /// ask for, in place of the nested rows they replace.
+    #[test]
+    fn top_logprob_keys_match_python_byte_for_byte() {
+        use crate::message::request::FlatTopLogprobs;
+        let (case, events) = crate::api_server::core::frame_metadata_case("prompt_logprobs");
+        let flags = |prompt, output, b64| FlatTopLogprobs {
+            prompt,
+            output,
+            b64,
+        };
+        let render = |event: usize, flat: FlatTopLogprobs, finished: bool| {
+            let mut keys = TopLogprobKeys::new(true, 2, flat).unwrap();
+            let mut output = CoreOutput::from(events[event].clone());
+            keys.observe(&output);
+            let added = keys
+                .frame(&mut output, finished)
+                .map(|keys| json_string(&keys));
+            (added, output.meta_info("rid", None))
+        };
+        for (event, flat, expected) in [
+            (0, flags(false, false, false), "nested"),
+            (1, flags(true, false, false), "flat"),
+            (1, flags(true, false, true), "b64"),
+            (1, flags(true, true, false), "flat_output"),
+            (1, flags(true, true, true), "b64_output"),
+        ] {
+            let (added, meta_info) = render(event, flat, true);
+            assert_eq!(
+                added.as_deref(),
+                case["keys"][expected].as_str(),
+                "{expected}"
+            );
+            let nested_input = if flat.prompt { 0 } else { 3 };
+            assert_eq!(
+                meta_info.input_top_logprobs.len(),
+                nested_input,
+                "{expected}"
+            );
+            let nested_output = if flat.output { 0 } else { 1 };
+            assert_eq!(
+                meta_info.output_top_logprobs.len(),
+                nested_output,
+                "{expected}"
+            );
+        }
+        // Before the finished response a flat output table is not written,
+        // nor the nested one.
+        let (added, meta_info) = render(1, flags(false, true, false), false);
+        assert!(!added.unwrap().contains("output_top_logprobs"));
+        assert!(meta_info.output_top_logprobs.is_empty());
+        // Nothing outside the schema for a request with neither.
+        assert_eq!(render(2, flags(false, false, false), true).0, None);
+        // Rows of two widths have no flat layout: they stay nested.
+        let mut keys = TopLogprobKeys::new(true, 2, flags(true, false, true)).unwrap();
+        let mut output = CoreOutput {
+            extras: Some(Box::new(crate::message::response::ChunkExtras {
+                in_top_val: [-1.0f32, -2.0, -3.0][..].into(),
+                in_top_idx: [1, 2, 3][..].into(),
+                in_top_lens: vec![0, 2, 1],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        keys.observe(&output);
+        assert!(keys.frame(&mut output, true).is_none());
+        assert_eq!(output.meta_info("rid", None).input_top_logprobs.len(), 3);
+    }
+
+    /// The flat flags are request-level and read by truthiness, as Python's
+    /// `GenerateReqInput` reads them, with its two refusals.
+    #[tokio::test]
+    async fn flat_top_logprob_flags_follow_generate_req_input() {
+        use crate::message::request::FlatTopLogprobs;
+        let core = crate::api_server::handlers::CoreHandle::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            crate::api_server::handlers::CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                metadata: crate::api_server::handlers::CoreMetadata::default(),
+                metrics: None,
+                peer_endpoints: Vec::new(),
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let server_args = crate::message::config::ServerArgs::default();
+        let state = AppState {
+            core,
+            generation_policy: GenerationPolicy::from(&server_args),
+            server_args: Arc::new(server_args),
+            chat_formatter: None,
+            generate_hook: None,
+            openai_chat: None,
+        };
+        let (requests, _) = generate_requests(
+            &state,
+            serde_json::json!({
+                "text": ["a", "b"],
+                "return_flat_raw_top_logprobs": 1,
+                "return_flat_raw_output_top_logprobs": "",
+                "return_flat_raw_top_logprobs_b64": true,
+            }),
+        )
+        .unwrap();
+        let expected = FlatTopLogprobs {
+            prompt: true,
+            output: false,
+            b64: true,
+        };
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.flat_top_logprobs == expected)
+        );
+        for (body, message) in [
+            (
+                serde_json::json!({"text": "a", "return_flat_raw_top_logprobs_b64": true}),
+                "return_flat_raw_top_logprobs_b64 requires return_flat_raw_top_logprobs or \
+                 return_flat_raw_output_top_logprobs.",
+            ),
+            (
+                serde_json::json!({
+                    "text": "a", "stream": true, "return_flat_raw_output_top_logprobs": true,
+                }),
+                "return_flat_raw_output_top_logprobs is only set on the finished response and \
+                 does not support stream=True.",
+            ),
+        ] {
+            let stream = body["stream"] == true;
+            let error = generate_requests(&state, body).unwrap_err();
+            assert_eq!(error, (StatusCode::BAD_REQUEST, message.to_owned(), stream));
+        }
+    }
+
+    /// Timing of a long prompt's top logprobs, decode and render, against the
+    /// nested rows every other family still takes (decoded by copy, rendered
+    /// one row at a time): `cargo test --release -p sglang-server
+    /// prompt_logprob_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, not a check"]
+    fn prompt_logprob_timing() {
+        use crate::message::request::FlatTopLogprobs;
+        use crate::message::response::{for_each_chunk, frame_decode_batch_cols};
+        use rmpv::Value;
+        use std::time::Instant;
+
+        const ROWS: usize = 32 * 1024;
+        const K: usize = 32;
+        let entries = ROWS * K;
+        let arr_u = |xs: &[u32]| Value::Array(xs.iter().map(|&x| Value::from(x)).collect());
+        let mut poslens = vec![0u32];
+        poslens.extend(std::iter::repeat_n(K as u32, ROWS));
+        let reqlens = [ROWS as u32 + 1];
+        // `input` puts the rows in the prompt family, with weights; else in
+        // the output family, as the nested path decodes every family.
+        let frame = |input: bool| {
+            let mut header = vec![
+                Value::Array(vec![Value::from("1")]),
+                Value::Array(vec![Value::Nil]),
+                arr_u(&[3]),
+                arr_u(&[0]),
+                arr_u(&[0]),
+                arr_u(&[0]),
+                arr_u(&[]),
+                arr_u(&[]),
+            ];
+            // out_top, in_top, out_tokids_lp, in_tokids_lp.
+            let with_rows = usize::from(input);
+            for family in 0..4 {
+                let rows = family == with_rows;
+                header.push(arr_u(if rows { &reqlens } else { &[] }));
+                header.push(arr_u(if rows { &poslens } else { &[] }));
+            }
+            header.extend([arr_u(&[]), arr_u(&[])]);
+            if input {
+                for _ in 0..6 {
+                    header.push(arr_u(&[]));
+                }
+                header.extend([
+                    Value::Binary(Vec::new()),
+                    arr_u(&[]),
+                    Value::Nil,
+                    arr_u(&[]),
+                ]);
+                header.push(Value::Array(vec![Value::from(entries as u32)]));
+            }
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &Value::Array(header)).unwrap();
+            let mut data: Vec<u8> = (0..entries)
+                .flat_map(|j| (-(j as f32) * 1e-3 - 0.1).to_le_bytes())
+                .collect();
+            data.extend((0..entries).flat_map(|j| ((j * 7919 % 200_000) as i32).to_le_bytes()));
+            if input {
+                data.extend((0..entries).flat_map(|j| (1.0 / (1 + j % K) as f32).to_le_bytes()));
+            }
+            frame_decode_batch_cols(&bytes, &[&data]).slice(1..)
+        };
+        let best = |runs: usize, mut run: Box<dyn FnMut() -> usize + '_>| {
+            let mut best = f64::MAX;
+            let mut len = 0;
+            for _ in 0..runs {
+                let start = Instant::now();
+                len = std::hint::black_box(run());
+                best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            }
+            (best, len)
+        };
+        let decode = |body: &bytes::Bytes| {
+            let mut events = Vec::new();
+            assert!(for_each_chunk(body, |ev| events.push(ev)).ok);
+            CoreOutput::from(events.pop().unwrap())
+        };
+        let render = |output: &CoreOutput, flat: Option<FlatTopLogprobs>| {
+            let mut output = output.clone();
+            let logprob_keys = flat.and_then(|flat| {
+                let mut keys = TopLogprobKeys::new(true, K as i64, flat)?;
+                keys.observe(&output);
+                keys.frame(&mut output, true)
+            });
+            let frame = NativeFrame {
+                frame: output.frame("rid", None, None),
+                logprob_keys,
+                request_stats: None,
+                customized_info: ReportedCustomizedInfo::default(),
+                keys: None,
+            };
+            json_string(&frame).len()
+        };
+        let nested_frame = frame(false);
+        let prompt_frame = frame(true);
+        let (decode_nested, _) = best(
+            5,
+            Box::new(|| decode(&nested_frame).completion_tokens as usize),
+        );
+        let (decode_prompt, _) = best(
+            5,
+            Box::new(|| decode(&prompt_frame).completion_tokens as usize),
+        );
+        let nested = decode(&nested_frame);
+        let prompt = decode(&prompt_frame);
+        let flags = |prompt, b64| FlatTopLogprobs {
+            prompt,
+            output: false,
+            b64,
+        };
+        let (render_nested, nested_len) = best(5, Box::new(|| render(&nested, None)));
+        let (render_weighted, weighted_len) =
+            best(5, Box::new(|| render(&prompt, Some(flags(false, false)))));
+        let (render_flat, flat_len) =
+            best(5, Box::new(|| render(&prompt, Some(flags(true, false)))));
+        let (render_b64, b64_len) = best(5, Box::new(|| render(&prompt, Some(flags(true, true)))));
+        eprintln!("{ROWS} rows x K={K} ({entries} entries), best of 5:");
+        eprintln!("  decode, nested family (copy):            {decode_nested:8.2} ms");
+        eprintln!("  decode, prompt family + weights (slices): {decode_prompt:8.2} ms");
+        eprintln!(
+            "  render nested rows, no weights:          {render_nested:8.2} ms, {nested_len} bytes"
+        );
+        eprintln!(
+            "  render nested rows + nested weights:     {render_weighted:8.2} ms, {weighted_len} bytes"
+        );
+        eprintln!(
+            "  render flat + weights:                   {render_flat:8.2} ms, {flat_len} bytes"
+        );
+        eprintln!(
+            "  render flat b64 + weights:               {render_b64:8.2} ms, {b64_len} bytes"
+        );
+    }
+
     /// The serializer writes the generated one's keys, in its order, then a
     /// finished request's stats, then the hook's.
     #[test]
@@ -3180,6 +3595,7 @@ mod tests {
         let expected = json_string(&schema);
         let empty = NativeFrame {
             frame: schema.clone(),
+            logprob_keys: None,
             request_stats: Some(RequestStats::default()),
             customized_info: ReportedCustomizedInfo::default(),
             keys: Some(Box::default()),
@@ -3194,6 +3610,7 @@ mod tests {
         stats.insert("queue_time".into(), serde_json::json!(0.5));
         let added = NativeFrame {
             frame: schema,
+            logprob_keys: None,
             request_stats: Some(RequestStats(stats)),
             customized_info: ReportedCustomizedInfo::default(),
             keys: Some(Box::new(keys)),
@@ -3369,6 +3786,7 @@ mod tests {
             output_token_logprobs: 0,
             customized_info: CustomizedInfoState::default(),
             hook: None,
+            top_logprobs: None,
         };
         let (status, item) = drain_unary(&mut call, "client-rid", request).await;
         let value = serde_json::to_value(&item).unwrap();
@@ -3627,6 +4045,65 @@ mod tests {
         let v = serde_json::to_value(&item).unwrap();
         assert_eq!(v["error"]["code"], 432);
         assert_eq!(v["error"]["message"], "media decode failed");
+    }
+
+    /// A request that ends with no output tokens (a `max_new_tokens: 0`
+    /// scoring read, or a scheduler abort before the first token) still
+    /// carries `output_ids`, empty, on every frame shape, as Python's output
+    /// dict does: the unary body, a cumulative and an incremental stream's
+    /// terminal frame, and a batch item's frame.
+    #[tokio::test]
+    async fn zero_token_finish_keeps_empty_output_ids() {
+        let zero = |rid: u64, finish_reason: serde_json::Value| {
+            ResponseItem::Done(ChunkEvent {
+                rid: Rid::from(rid.to_string()),
+                prompt_tokens: 5,
+                finish_reason: serde_json::from_value(finish_reason).unwrap(),
+                ..Default::default()
+            })
+        };
+        let length_zero = serde_json::json!({"type": "length", "length": 0});
+
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(zero(20, length_zero.clone())).await.unwrap();
+        let (mut call, timing) = timed_call(20, rx);
+        let (status, item) = drain_unary(&mut call, "20", timing).await;
+        assert_eq!(status, StatusCode::OK);
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["output_ids"], serde_json::json!([]));
+        assert_eq!(v["meta_info"]["completion_tokens"], 0);
+        assert_eq!(v["meta_info"]["finish_reason"]["length"], 0);
+
+        for (incremental, with_index) in [(false, false), (true, false), (false, true)] {
+            let (tx, rx) = mpsc::channel(8);
+            let stream = generation_event_stream(vec![timed_call(21, rx)], incremental, with_index);
+            futures::pin_mut!(stream);
+            tx.send(zero(21, length_zero.clone())).await.unwrap();
+            let v = parse(&stream.next().await.unwrap());
+            assert_eq!(
+                v["output_ids"],
+                serde_json::json!([]),
+                "{incremental} {with_index}"
+            );
+            assert_eq!(v["meta_info"]["finish_reason"]["length"], 0);
+            assert_eq!(stream.next().await.unwrap(), "[DONE]");
+        }
+
+        // An abort before any token ends the stream on a frame with no ids.
+        let abort = serde_json::json!({
+            "type": "abort",
+            "message": "aborted before the first token",
+            "status_code": 503,
+            "err_type": "ServiceUnavailable"
+        });
+        let (tx, rx) = mpsc::channel(8);
+        let stream = generation_event_stream(vec![timed_call(22, rx)], false, false);
+        futures::pin_mut!(stream);
+        tx.send(zero(22, abort.clone())).await.unwrap();
+        let v = parse(&stream.next().await.unwrap());
+        assert_eq!(v["output_ids"], serde_json::json!([]));
+        assert_eq!(v["meta_info"]["finish_reason"], abort);
+        assert_eq!(stream.next().await.unwrap(), "[DONE]");
     }
 
     /// `incremental=true`: each frame carries this step's **delta** text/output_ids,
