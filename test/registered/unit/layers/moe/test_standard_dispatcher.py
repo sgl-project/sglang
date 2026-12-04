@@ -35,6 +35,7 @@ def _ep_dispatcher(*, moe_ep_rank: int, num_shared: int = 0):
     dispatcher.num_local_experts = 4 + num_shared
     dispatcher.skip_local_expert_mapping = False
     dispatcher.use_aiter_moe_runner = False
+    dispatcher.fp4_allgather = False
     dispatcher.local_expert_mapping = None
     dispatcher.expert_mask_gpu = None
     return dispatcher
