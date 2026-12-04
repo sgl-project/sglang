@@ -492,8 +492,15 @@ An engine without a Mooncake storage backend, such as a PD decode worker, lends
 through a client of its own: set `MOONCAKE_HBM_SEGMENT_SIZE` (same values as
 `hbm_segment_size`) with the `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and
 `MOONCAKE_DEVICE` variables of the pool, and bound its KV pool with
-`--max-total-tokens`. A decode worker only needs KV for its running requests, so
-most of its HBM can join the pool:
+`--max-total-tokens`:
+
+- Size the decode KV pool for its running requests at the peak concurrency it
+  serves. A smaller pool makes the decode worker queue requests for KV and
+  retract them, which costs far more throughput than the larger shared pool
+  gains.
+- Lending pays off when the shared pool is too small for the prefix working set.
+  When host memory already holds it, a lent segment adds capacity that no
+  request uses.
 
 ```bash
 MOONCAKE_MASTER=<master-ip>:50051 MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=mlx5_0 \
