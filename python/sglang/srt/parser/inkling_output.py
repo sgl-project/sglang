@@ -31,6 +31,9 @@ _CALL_HEAD = re.compile(
     r'[ \t\n\r]*\{[ \t\n\r]*"name"[ \t\n\r]*:[ \t\n\r]*("(?:[^"\\]|\\.)*")'
     r'[ \t\n\r]*,[ \t\n\r]*"args"[ \t\n\r]*:[ \t\n\r]*(?=\{)'
 )
+# Arbitrary, far above real tool names; a call whose head runs longer arrives whole,
+# which bounds the head match that rescans the payload each step.
+_MAX_CALL_HEAD_CHARS = 1024
 
 
 class InklingToolCall(msgspec.Struct, frozen=True):
@@ -121,8 +124,8 @@ class InklingOutputParser:
             return
         pieces = call.release()
         if pieces is None:
-            # The reference parser will reject this call's name, so none of it
-            # streams; it ends as text like any rejected call.
+            # None of this call streams; it ends whole or as text, as it would
+            # without streaming.
             self._streamed_call = None
             return
         if call.is_open:
@@ -467,19 +470,22 @@ class _StreamedToolCall:
         self._payload += self._decoder.decode(data)
 
     def release(self) -> list[InklingToolCall] | None:
-        """The pieces since the last release; None when the reference parser will
-        reject the call for its name."""
+        """The pieces since the last release; None when the call will not stream:
+        the reference parser will reject its name, or its head is too long."""
         pieces = []
         if self._sent is None:
             head = _CALL_HEAD.match(self._payload)
             if head is None:
-                return pieces
+                return None if len(self._payload) > _MAX_CALL_HEAD_CHARS else pieces
             try:
+                # A lone surrogate escape decodes but cannot be encoded.
                 name = json.loads(head.group(1))
-            except json.JSONDecodeError:
+                name.encode()
+            except (json.JSONDecodeError, UnicodeEncodeError):
                 return None
-            # The parser accepts a header that is empty or names the called tool.
-            if self._header_name not in (None, name):
+            # The parser accepts a nonempty name under a header that is empty or
+            # names the called tool.
+            if not name or self._header_name not in (None, name):
                 return None
             self._sent = self._scanned = head.end()
             pieces.append(InklingToolCall(index=self.index, name=name, arguments=""))

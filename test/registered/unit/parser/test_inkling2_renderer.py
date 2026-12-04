@@ -302,6 +302,22 @@ def _client_calls(parser, tool_calls):
             )
             for index, body in enumerate(_MALFORMED_CALLS)
         ),
+        # Names the reference parser rejects under an empty header.
+        *(
+            pytest.param(
+                [
+                    _message("invoke_tool_json", body),
+                    _call('{"name":"lookup","args":{"id":1}}'),
+                ],
+                "",
+                body,
+                [{"id": 1}],
+                id=f"rejected-name-{index}",
+            )
+            for index, body in enumerate(
+                ['{"name":"","args":{"id":0}}', '{"name":"\\ud800","args":{"id":0}}']
+            )
+        ),
     ],
 )
 def test_blocks_parse_identically_at_every_token_boundary(
