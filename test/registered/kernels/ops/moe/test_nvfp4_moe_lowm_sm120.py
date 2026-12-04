@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Accuracy, determinism, and CUDA graph tests for the SM120 NVFP4 Marlin-layout MoE."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+
+if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
+    pytest.skip("SM120 required", allow_module_level=True)
+
+E, H, I, TOPK = 32, 2048, 512, 8
+E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
+
+
+def _raw(n_out, n_in, gen):
+    packed = torch.randint(
+        0, 256, (E, n_out, n_in // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    scale = (
+        torch.rand(E, n_out, n_in // 16, device="cuda", generator=gen) * 0.6 + 0.2
+    ).to(torch.float8_e4m3fn)
+    gscale = torch.rand(E, device="cuda", generator=gen) * 0.02 + 0.01
+    return packed, scale, gscale
+
+
+def _dequant(packed, scale, gscale, e):
+    lut = torch.tensor(E2M1, device="cuda")
+    p = packed[e]
+    vals = torch.stack([lut[(p & 15).long()], lut[(p >> 4).long()]], -1).flatten(-2)
+    return vals * scale[e].float().repeat_interleave(16, -1) * gscale[e]
+
+
+@pytest.fixture(scope="module")
+def layer():
+    from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+        prepare_moe_nvfp4_layer_for_marlin,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    w13, s13, g13 = _raw(2 * I, H, gen)
+    w2, s2, g2 = _raw(H, I, gen)
+    raw = tuple(t.clone() for t in (w13, s13, g13, w2, s2, g2))
+    lay = torch.nn.Module()
+    for name, t in (
+        ("w13_weight", w13),
+        ("w2_weight", w2),
+        ("w13_weight_scale", s13),
+        ("w2_weight_scale", s2),
+        ("w13_weight_scale_2", g13),
+        ("w2_weight_scale_2", g2),
+    ):
+        setattr(lay, name, torch.nn.Parameter(t, requires_grad=False))
+    lay.moe_runner_config = SimpleNamespace(is_gated=True)
+    lay.intermediate_size_per_partition = I
+    lay.params_dtype = torch.bfloat16
+    lay.quant_config = SimpleNamespace(group_size=16)
+    prepare_moe_nvfp4_layer_for_marlin(lay)
+    marlin = (
+        lay.w13_weight,
+        lay.w13_weight_scale,
+        lay.w13_weight_scale_2,
+        lay.w2_weight,
+        lay.w2_weight_scale,
+        lay.w2_weight_scale_2,
+    )
+    return marlin, raw
+
+
+def _routes(tokens, shared, gen):
+    first = torch.randperm(E, device="cuda", generator=gen)[:TOPK]
+    rows = [first]
+    for _ in range(tokens - 1):
+        rest = torch.randperm(E, device="cuda", generator=gen)
+        rest = rest[~torch.isin(rest, first[:shared])][: TOPK - shared]
+        rows.append(torch.cat([first[:shared], rest]))
+    ids = torch.stack(rows).to(torch.int32)
+    weights = torch.softmax(torch.randn(tokens, TOPK, device="cuda", generator=gen), -1)
+    return ids, weights
+
+
+# 4 tokens takes the 16-warp gate_up, 5..8 the 8-warp one; shared experts give
+# an expert more than one routed row.
+@pytest.mark.parametrize("tokens,shared", [(2, 0), (4, 3), (5, 0), (8, 4)])
+@torch.inference_mode()
+def test_nvfp4_moe_lowm_matches_dequantized_reference(layer, tokens, shared):
+    (w13, s13, g13, w2, s2, g2), (rw13, rs13, rg13, rw2, rs2, rg2) = layer
+    gen = torch.Generator(device="cuda").manual_seed(10 * tokens + shared)
+    x = (torch.randn(tokens, H, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
+    ids, weights = _routes(tokens, shared, gen)
+
+    out = nvfp4_moe_lowm_sm120(x, ids, weights, w13, s13, g13, w2, s2, g2)
+    ref = torch.zeros(tokens, H, device="cuda")
+    for m in range(tokens):
+        for k in range(TOPK):
+            e = int(ids[m, k])
+            h = _dequant(rw13, rs13, rg13, e) @ x[m].float()
+            a = torch.nn.functional.silu(h[:I]) * h[I:]
+            ref[m] += weights[m, k] * (_dequant(rw2, rs2, rg2, e) @ a)
+    # Marlin's own error against this reference is 0.6-1.5% of the max magnitude.
+    assert (out.float() - ref).abs().max() <= 0.02 * ref.abs().max()
+    assert torch.equal(
+        nvfp4_moe_lowm_sm120(x, ids, weights, w13, s13, g13, w2, s2, g2), out
+    )
+
+
+@torch.inference_mode()
+def test_nvfp4_moe_lowm_cuda_graph(layer):
+    (w13, s13, g13, w2, s2, g2), _ = layer
+    gen = torch.Generator(device="cuda").manual_seed(99)
+    x = (torch.randn(8, H, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
+    ids, weights = _routes(8, 2, gen)
+    expected = nvfp4_moe_lowm_sm120(x, ids, weights, w13, s13, g13, w2, s2, g2)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        captured = nvfp4_moe_lowm_sm120(x, ids, weights, w13, s13, g13, w2, s2, g2)
+    g.replay()
+    assert torch.equal(captured, expected)

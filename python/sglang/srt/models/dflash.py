@@ -1922,6 +1922,10 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        # --speculative-token-map: the target head rows of the hot ids, so the
+        # draft proposes only hot tokens; the target still verifies over the full vocab.
+        self.hot_token_ids: Optional[torch.Tensor] = None
+        self.hot_head_weight: Optional[torch.Tensor] = None
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
@@ -1940,12 +1944,38 @@ class DFlash2DraftModel(DFlashDraftModel):
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
 
+    def set_hot_vocab(self, token_ids: torch.Tensor) -> None:
+        """Restrict draft candidates to token_ids (a dense, unsharded head only)."""
+        assert self.lm_head is not None and self.lm_head.tp_size == 1
+        weight = self.lm_head.weight
+        if not is_dense_head_weight(weight):
+            raise ValueError(
+                "--speculative-token-map with DFLASH needs a dense lm_head."
+            )
+        ids = token_ids.to(device=weight.device, dtype=torch.long)
+        self.hot_token_ids = ids
+        self.hot_head_weight = weight[ids].contiguous()
+
     def compute_candidates(
         self, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        if self.hot_head_weight is not None:
+            w = self.hot_head_weight
+            h = hidden.to(w.dtype)
+            backend = get_bf16_gemm_backend()
+            if (
+                (backend.is_cutedsl() or backend.is_gemv())
+                and h.is_cuda
+                and w.dtype == torch.bfloat16
+            ):
+                logits = bf16_gemm_dispatch(h, w, None)
+            else:
+                logits = torch.matmul(h, w.T)
+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
+            return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
         fused = self.merge_candidates_fused and _is_pow2_above_one(self.lm_head.tp_size)
         if fused:
             ids, vals, _ = candidate_topk(

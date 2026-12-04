@@ -1749,6 +1749,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # SM120 auto BF16 GEMM backend: low-M projections use the PDL GEMV that
+    # loads its weights before waiting on the previous kernel.
+    SGLANG_DISABLE_SM120_PDL_GEMV = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1756,6 +1759,9 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # NVFP4 Marlin MoE on SM120 with 2..8 tokens (speculative verify) runs the
+    # fused Marlin-layout kernels instead of align + Marlin + act + Marlin + sum.
+    SGLANG_DISABLE_SM120_NVFP4_MOE_LOWM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
