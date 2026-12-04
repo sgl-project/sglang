@@ -69,7 +69,7 @@ peak reserved memory on the output GPU.
 
 | GPU memory | Flags | 480p text-to-video E2E (s) | Peak reserved / allocated (GB) |
 | --- | --- | ---: | ---: |
-| 141 GB (H200) | none | 205.4 | 79.5 / 56.4 |
+| 141 GB (H200) | none | 206.1 | 79.5 / 56.4 |
 | 80 GB | none | 210.5 | 76.0 / 56.4 |
 | 48 GB | `--dit-layerwise-offload true --text-encoder-cpu-offload true` | 221.7 | 40.9 / 27.1 |
 | 32 GB | `--layerwise-offload-components all` | 217.2 | 30.4 / 27.3 |
@@ -113,7 +113,7 @@ Two H200 GPUs, same workload and timing method as section 3:
 
 | Checkpoint | One GPU (s) | Ulysses 2 (s) | CFG parallel (s) |
 | --- | ---: | ---: | ---: |
-| `480p_t2v` | 205.4 | 111.8 | 106.8 |
+| `480p_t2v` | 206.1 | 112.3 | 107.8 |
 | `480p_i2v` | 214.2 | 117.9 | 111.3 |
 | `720p_t2v` | 907.2 | 475.4 | 468.4 |
 | `480p_i2v_step_distilled` | 30.8 | 18.1 | — |
