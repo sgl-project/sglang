@@ -175,7 +175,11 @@ def hy4_ihc_cluster_max_tokens(
 ) -> int:
     """Largest token count `hy4_ihc_cluster` serves for this variant on `device`."""
     variant = _Variant(hc_mult, hidden_size, has_output, out_norm, quant)
-    return len(_plan(variant, _device_index(device))) - 1
+    # Inlined `_device_index`: this runs in every eager iHC dispatch.
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return len(_plan(variant, index)) - 1
 
 
 def prepare_hy4_ihc_cluster(
