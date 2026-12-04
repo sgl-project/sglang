@@ -111,6 +111,12 @@ def test_auto_residency_fanout_reports_successful_rollback():
     assert _merge_auto_residency_results([skipped, restored]) is restored
 
 
+def test_auto_residency_validation_never_hides_a_replica_rollback():
+    validated = OutputBatch(output={"status": "validated"})
+    restored = OutputBatch(output={"status": "rolled_back"})
+    assert _merge_auto_residency_results([validated, restored]) is restored
+
+
 @pytest.mark.parametrize("client_type", [SchedulerClient, AsyncSchedulerClient])
 @pytest.mark.parametrize(
     "error",
