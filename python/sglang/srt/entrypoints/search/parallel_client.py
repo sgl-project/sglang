@@ -21,7 +21,6 @@ class ParallelClient:
         data = await self._post(
             "/v1/search",
             {
-                "objective": query,
                 "search_queries": [query],
                 "mode": "fast",
                 "advanced_settings": {"max_results": 10},
@@ -58,6 +57,11 @@ class ParallelClient:
         async with self._session.post(
             f"{self._base_url}{path}", json=payload, allow_redirects=False
         ) as response:
+            if response.status == 401:
+                raise RuntimeError(
+                    "Parallel API returned HTTP 401. Check PARALLEL_API_KEY "
+                    "on the SGLang server."
+                )
             if response.status != 200:
                 raise RuntimeError(f"Parallel API returned HTTP {response.status}")
             return await response.json()

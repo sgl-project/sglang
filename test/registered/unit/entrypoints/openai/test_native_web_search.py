@@ -68,10 +68,14 @@ class TestNativeWebSearch(CustomTestCase):
             async def search(request):
                 requests.append(request.path)
                 self.assertEqual(request.headers["x-api-key"], key)
-                payload = await request.json()
-                self.assertEqual(payload["search_queries"], [query])
-                self.assertEqual(payload["objective"], query)
-                self.assertEqual(payload["mode"], "fast")
+                self.assertEqual(
+                    await request.json(),
+                    {
+                        "search_queries": [query],
+                        "mode": "fast",
+                        "advanced_settings": {"max_results": 10},
+                    },
+                )
                 return web.json_response(
                     {
                         "search_id": "search-example",
@@ -143,15 +147,25 @@ class TestNativeWebSearch(CustomTestCase):
             async def search(request):
                 return web.Response(status=401, text="private upstream details")
 
+            async def extract(request):
+                return web.Response(status=429, text="private upstream details")
+
             app = web.Application()
             app.router.add_post("/v1/search", search)
+            app.router.add_post("/v1/extract", extract)
             async with TestServer(app) as api:
                 client = ParallelClient("test-key", base_url=str(api.make_url("/")))
                 try:
                     with self.assertRaisesRegex(
-                        RuntimeError, "^Parallel API returned HTTP 401$"
+                        RuntimeError,
+                        r"^Parallel API returned HTTP 401\. Check PARALLEL_API_KEY "
+                        r"on the SGLang server\.$",
                     ):
                         await client.search("example domain guide")
+                    with self.assertRaisesRegex(
+                        RuntimeError, "^Parallel API returned HTTP 429$"
+                    ):
+                        await client.contents(["https://example.com/guide"])
                 finally:
                     await client.close()
 
