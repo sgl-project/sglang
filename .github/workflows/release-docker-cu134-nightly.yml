@@ -1,7 +1,7 @@
 name: Release Docker Images Nightly (CUDA 13.4 Rubin)
 #
 # Builds and publishes nightly CUDA 13.4 / Rubin (sm_107) images from
-# docker/Dockerfile.cu134 for x86_64 and aarch64, merged into multi-arch tags:
+# docker/Dockerfile for x86_64 and aarch64, merged into multi-arch tags:
 #   - lmsysorg/sglang:nightly-cu134-{date}-{sha}
 #   - lmsysorg/sglang:nightly-cu134
 # Each architecture is also pushed to a rolling single-arch tag
@@ -66,15 +66,11 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            # Use kernel builder nodes since we need to build wheels from source.
             runner: x64-kernel-build-node
-            manylinux_image: pytorch/manylinux2_28-builder:cuda13.4
           - arch: arm64
             runner: arm-kernel-build-node
-            manylinux_image: pytorch/manylinuxaarch64-builder:cuda13.4
     runs-on: ${{ matrix.runner }}
     environment: ${{ (github.event_name == 'schedule' || !inputs.build_only) && 'prod' || null }}
-    # Cold builds recompile three CUDA wheels from source.
     timeout-minutes: 360
     env:
       IMAGE_ARCH_REF: ${{ needs.meta.outputs.image_repo }}:${{ needs.meta.outputs.tag_rolling }}-${{ matrix.arch }}
@@ -116,12 +112,11 @@ jobs:
             --build-arg BRANCH_TYPE=local \
             --build-arg BUILD_TYPE=all \
             --build-arg BUILD_JOBS="$(nproc)" \
-            --build-arg MANYLINUX_IMAGE="${{ matrix.manylinux_image }}" \
             --build-arg SGL_NVIDIA_MEGA_REF=${{ steps.mega.outputs.commit }} \
             --build-arg SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.commit }} \
             --build-arg SGLANG_BUILD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --build-arg SGLANG_IMAGE_TAG="${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" \
-            -f docker/Dockerfile.cu134 \
+            -f docker/Dockerfile \
             -t "${IMAGE_ARCH_REF}" \
             .
 
