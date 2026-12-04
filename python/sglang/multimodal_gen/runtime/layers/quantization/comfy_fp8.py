@@ -188,6 +188,8 @@ class ComfyFp8Config(QuantizationConfig):
 
 
 _OTHER_FORMAT_SUFFIXES = (".weight_scale", ".input_scale", ".comfy_quant")
+# ComfyUI saves a whole-model checkpoint's DiT tensors under this prefix.
+_COMFY_DIT_PREFIX = "model.diffusion_model."
 
 
 def build_comfy_legacy_fp8_config(
@@ -206,6 +208,10 @@ def build_comfy_legacy_fp8_config(
 
     if any(key.endswith(_OTHER_FORMAT_SUFFIXES) for key in tensor_dtypes):
         return None
+    tensor_dtypes = {
+        key.removeprefix(_COMFY_DIT_PREFIX): dtype
+        for key, dtype in tensor_dtypes.items()
+    }
     fp8_layers = {
         key.removesuffix(".weight"): dtype
         for key, dtype in tensor_dtypes.items()
@@ -268,12 +274,14 @@ def comfy_legacy_fp8_weights(
         with safe_open(path, framework="pt", device="cpu") as checkpoint:
             for key in checkpoint.keys():
                 if key.endswith(".scale_weight"):
-                    scales[key.removesuffix(".scale_weight")] = checkpoint.get_tensor(
-                        key
+                    prefix = key.removeprefix(_COMFY_DIT_PREFIX)
+                    scales[prefix.removesuffix(".scale_weight")] = (
+                        checkpoint.get_tensor(key)
                     )
     for name, tensor in safetensors_weights_iterator(
         safetensors_files, key_filter=key_filter
     ):
+        name = name.removeprefix(_COMFY_DIT_PREFIX)
         # ``scale_input`` is a static activation scale; activations are
         # scaled dynamically instead.
         if name == "scaled_fp8" or name.endswith(".scale_input"):

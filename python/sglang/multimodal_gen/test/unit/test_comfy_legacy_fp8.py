@@ -145,6 +145,32 @@ class TestComfyLegacyFp8Weights(unittest.TestCase):
         )
         torch.testing.assert_close(loaded["head.head.weight"], head.float() * 0.25)
 
+    def test_whole_model_prefix_is_stripped(self):
+        """Comfy-Org whole-model files keep the DiT under model.diffusion_model."""
+        weight = torch.randn(4, 8).to(torch.float8_e4m3fn)
+        bias = torch.randn(4).to(torch.float8_e4m3fn)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "qwen_fp8_e4m3fn.safetensors")
+            save_file(
+                {
+                    "model.diffusion_model.proj_out.weight": weight,
+                    "model.diffusion_model.proj_out.bias": bias,
+                },
+                path,
+            )
+            config = build_comfy_legacy_fp8_config(
+                {
+                    "model.diffusion_model.proj_out.weight": "F8_E4M3",
+                    "model.diffusion_model.proj_out.bias": "F8_E4M3",
+                },
+                {},
+            )
+            loaded = dict(comfy_legacy_fp8_weights([path], config))
+
+        self.assertEqual(set(config.layer_markers), {"proj_out"})
+        self.assertEqual(set(loaded), {"proj_out.weight", "proj_out.bias"})
+        torch.testing.assert_close(loaded["proj_out.weight"], weight.float())
+
 
 if __name__ == "__main__":
     unittest.main()
