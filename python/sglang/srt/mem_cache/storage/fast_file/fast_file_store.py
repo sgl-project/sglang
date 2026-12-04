@@ -459,6 +459,8 @@ class HiCacheFastFile(HiCacheFile):
             try:
                 actual_bytes = os.path.getsize(tensor_path)
             except FileNotFoundError:
+                # Free the stale charge before choosing any eviction victims.
+                self._evictor.forget(suffixed)
                 actual_bytes = None
             except OSError as exc:
                 logger.error("Failed to stat HiCacheFastFile page %s: %s", key, exc)

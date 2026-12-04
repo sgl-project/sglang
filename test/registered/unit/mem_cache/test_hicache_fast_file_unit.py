@@ -771,6 +771,27 @@ class TestMLAOwnerGating(FastFileTestBase):
 
 
 class TestMetadataCacheIntegration(FastFileTestBase):
+    def test_rewrite_of_deleted_page_does_not_evict_another_page(self):
+        backend = self.make_backend(
+            max_size=128,
+            evict_high_watermark=1.0,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(backend.set("keep", _t(64, fill=9)))
+        self.assertTrue(backend.set("retry", _t(64, fill=7)))
+        os.remove(backend._page_path(backend._get_suffixed_key("retry")))
+        self.assertTrue(backend.exists("retry"))
+
+        self.assertTrue(backend.set("retry", _t(64, fill=5)))
+
+        kept = backend.get("keep", _t(64))
+        self.assertIsNotNone(kept)
+        self.assertTrue(torch.equal(kept, _t(64, fill=9)))
+        self.assertTrue(torch.equal(backend.get("retry", _t(64)), _t(64, fill=5)))
+        self.assertEqual(backend._evictor.snapshot()["total_bytes"], 128)
+        self.assertEqual(backend._evictor.snapshot()["pending_writes"], 0)
+
     def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
         b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
         self.assertTrue(b.set("k1", _t(50, fill=1)))
