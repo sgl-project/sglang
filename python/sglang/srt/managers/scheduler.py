@@ -433,8 +433,14 @@ from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
-from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
-from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
+from sglang.srt.state_capturer.indexer_topk import (
+    destroy_global_indexer_capturer,
+    get_global_indexer_capturer,
+)
+from sglang.srt.state_capturer.routed_experts import (
+    destroy_global_experts_capturer,
+    get_global_experts_capturer,
+)
 from sglang.srt.utils import (
     DynamicGradMode,
     configure_gc_logging,
@@ -2351,10 +2357,42 @@ class Scheduler(
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
+        self._init_topk_readback_stream()
         freeze_env_reads()
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
+
+    def _init_topk_readback_stream(self) -> None:
+        """Give the top-k capturers their own stream for the per-request index
+        readback in get_topk. In the overlap loop that readback runs on
+        schedule_stream after the WAR barrier fenced it behind the forward in
+        flight, so a synchronous copy there blocks the scheduler on that forward.
+        """
+        # NVIDIA overlap loop only: the PP loops and other devices keep reading on
+        # the scheduler's stream, as does a scheduler that shares the forward's.
+        if not (
+            is_cuda()
+            and get_schedule().launches_before_result
+            and self.schedule_stream is not self.forward_stream
+        ):
+            return
+        capturers = [
+            capturer
+            for capturer in (
+                get_global_experts_capturer(),
+                get_global_indexer_capturer(),
+            )
+            if capturer is not None and capturer.has_host_cache
+        ]
+        if not capturers:
+            return
+        stream = allocate_distinct_stream(
+            self.device_module,
+            (self.forward_stream, self.schedule_stream, self.copy_stream),
+        )
+        for capturer in capturers:
+            capturer.readback_stream = stream
 
     def _apply_war_barrier(self):
         # WAR: keep later schedule_stream writes behind this forward's shared reads.
