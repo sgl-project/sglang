@@ -347,8 +347,8 @@ class DeepEPBuffer:
 # 64 SMs keep the same NVL buffer (32 channels * 80 == 10 * 256 slots) and take ~0.85 ms.
 _SM100_INTRANODE_NORMAL_NUM_SMS = 64
 
-# Per TP group: whether all its ranks share a host. Resolved once, at buffer build.
-_SINGLE_HOST_TP_GROUPS: dict = {}
+# Per TP group: whether every rank shares one B200 (SM10.0) host. Resolved once, at buffer build.
+_SINGLE_HOST_B200_TP_GROUPS: dict = {}
 
 
 def _host_identity() -> Tuple[str, str]:
@@ -360,59 +360,73 @@ def _host_identity() -> Tuple[str, str]:
     return socket.gethostname(), boot
 
 
-def _tp_ranks_share_one_host(group: dist.ProcessGroup) -> bool:
-    """Whether every rank of the TP group runs on the same host.
-
-    Eight ranks do not imply one node and `nnodes` does not settle it: with a Ray
-    custom placement group the bundle-to-rank mapping never consults it, so TP8 can
-    straddle two four-GPU hosts with nnodes at 1. Only the ranks themselves know.
-    Called from buffer construction, which every rank reaches together; a collective
-    in DeepEPConfig's lazy constructor could be entered at different points.
-    """
-    key = id(group)
-    cached = _SINGLE_HOST_TP_GROUPS.get(key)
-    if cached is not None:
-        return cached
-    gathered: List[object] = [None] * group.size()
-    dist.all_gather_object(gathered, _host_identity(), group=group)
-    # An unreadable boot id is not evidence of anything, and two containers on different
-    # hosts can share a hostname, so eight empty boot ids would compare equal and select
-    # the single-host config across two nodes. Decline instead: the tuning is an
-    # optimisation, and the cost of skipping it is far below the cost of 64 SMs and 64
-    # queue pairs per rank on a configuration that cannot carry them.
-    if any(not isinstance(ident, tuple) or not ident[1] for ident in gathered):
-        _SINGLE_HOST_TP_GROUPS[key] = False
-        return False
-    same = len(set(gathered)) == 1
-    _SINGLE_HOST_TP_GROUPS[key] = same
-    return same
-
-
-def _sm100_intranode_normal_eligible(
+def _group_sm100_intranode_normal_eligible(
     num_ranks: int, *, enable_normal: bool = True
 ) -> bool:
-    """Whether this process group can use the B200 64-SM normal-mode config.
-
-    Evaluates only uniform per-group, per-platform, and launch-flag properties so
-    every rank in the TP group agrees before touching the host-ID collective.
-    """
+    """Group-wide guards safe to check before entering dist.all_gather_object."""
     if _is_npu or is_hip() or not enable_normal or num_ranks != 8:
-        return False
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (props.major, props.minor) != (10, 0):
-        return False
-    if props.multi_processor_count < 2 * _SM100_INTRANODE_NORMAL_NUM_SMS:
         return False
     # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64
     # would cut it on a configuration we have not measured.
     return not is_tbo_enabled()
 
 
+def _local_sm100_intranode_normal_eligible() -> bool:
+    """Per-rank CUDA capability check gathered alongside host identity."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return (props.major, props.minor) == (
+        10,
+        0,
+    ) and props.multi_processor_count >= 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+
+
+def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
+    """Whether every rank of the TP group runs on the same B200 (SM10.0) host.
+
+    Eight ranks do not imply one node and `nnodes` does not settle it: with a Ray
+    custom placement group the bundle-to-rank mapping never consults it, so TP8 can
+    straddle two four-GPU hosts (even heterogeneous B200 + B300) with nnodes at 1.
+    Gather per-rank CUDA eligibility alongside host identity so every rank enters the
+    collective together before short-circuiting per-device mismatches.
+    """
+    key = id(group)
+    cached = _SINGLE_HOST_B200_TP_GROUPS.get(key)
+    if cached is not None:
+        return cached
+    local_entry = (_host_identity(), _local_sm100_intranode_normal_eligible())
+    gathered: List[object] = [None] * group.size()
+    dist.all_gather_object(gathered, local_entry, group=group)
+    # An unreadable boot id is not evidence of anything, and two containers on different
+    # hosts can share a hostname, so eight empty boot ids would compare equal and select
+    # the single-host config across two nodes. Also require every rank to be an eligible
+    # B200 before using 64 SMs and 64 queue pairs per rank.
+    host_ids: List[Tuple[str, str]] = []
+    for entry in gathered:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            _SINGLE_HOST_B200_TP_GROUPS[key] = False
+            return False
+        ident, eligible = entry
+        if (
+            not isinstance(ident, tuple)
+            or len(ident) != 2
+            or not isinstance(ident[0], str)
+            or not isinstance(ident[1], str)
+            or not ident[1]
+            or eligible is not True
+        ):
+            _SINGLE_HOST_B200_TP_GROUPS[key] = False
+            return False
+        host_ids.append(ident)
+    same = len(set(host_ids)) == 1
+    _SINGLE_HOST_B200_TP_GROUPS[key] = same
+    return same
+
+
 def _sm100_intranode_normal_configs(
-    num_ranks: int, single_host: bool, *, enable_normal: bool = True
+    num_ranks: int, single_host_b200: bool, *, enable_normal: bool = True
 ) -> Optional[Tuple[Config, Config]]:
     """(dispatch, combine) normal-mode configs for one 8-GPU B200 (SM10.0) NVLink node."""
-    if not single_host or not _sm100_intranode_normal_eligible(
+    if not single_host_b200 or not _group_sm100_intranode_normal_eligible(
         num_ranks, enable_normal=enable_normal
     ):
         return None
@@ -439,9 +453,9 @@ class DeepEPConfig(BaseDispatcherConfig):
             self.num_sms = config_dispatch["num_sms"]
         else:
             # DeepEP's defaults until resolve_topology() runs. The SM100 tuning needs a
-            # collective to establish that the TP group is one host, so it cannot be
-            # decided here: this constructor is lazy and is also reached from TBO
-            # planning, where ranks do not arrive together.
+            # collective to establish that every TP rank shares one B200 host, so it
+            # cannot be decided here: this constructor is lazy and is also reached from
+            # TBO planning, where ranks do not arrive together.
             self.explicit = False
             self.normal_dispatch_config = None
             self.normal_combine_config = None
@@ -455,20 +469,21 @@ class DeepEPConfig(BaseDispatcherConfig):
         """Pick the B200 (SM10.0) intranode configs once the group's topology is known.
 
         Called from buffer construction, which is collective, so the all-gather in
-        _tp_ranks_share_one_host() is safe here. Short-circuits on uniform group,
-        mode, and device guards before calling the collective, and stays a no-op
-        when --deepep-config was given or once already resolved for normal mode.
+        _tp_ranks_share_one_b200_host() is safe here. Short-circuits on uniform group,
+        mode, and launch-flag guards before calling the collective, while local CUDA
+        device capability is gathered with host identity so heterogeneous groups agree.
+        Stays a no-op when --deepep-config was given or once resolved for normal mode.
         """
         if self.explicit or getattr(self, "_resolved", False) or not enable_normal:
             return
         self._resolved = True
-        if not _sm100_intranode_normal_eligible(
+        if not _group_sm100_intranode_normal_eligible(
             group.size(), enable_normal=enable_normal
         ):
             return
         tuned = _sm100_intranode_normal_configs(
             group.size(),
-            _tp_ranks_share_one_host(group),
+            _tp_ranks_share_one_b200_host(group),
             enable_normal=enable_normal,
         )
         if tuned is None:
