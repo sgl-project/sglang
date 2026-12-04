@@ -163,9 +163,7 @@ inline auto dtype_bytes(DLDataType dtype) -> std::size_t {
 }
 
 namespace stdr = std::ranges;
-#if !defined(USE_MUSA)
-namespace stdv = stdr::views;
-#else
+#if defined(USE_MUSA)
 template <std::integral T>
 class IotaRange {
  public:
@@ -213,24 +211,25 @@ class IotaRange {
 };
 #endif
 
+template <std::integral T>
+inline auto make_iota_range(T first, T last) {
+#if defined(USE_MUSA)
+  return IotaRange<T>(first, last);
+#else
+  return stdr::views::iota(first, last);
+#endif
+}
+
 /// \brief Python-style integer range: `irange(n)` -> `[0, n)`.
 template <std::integral T>
 inline auto irange(T end) {
-#if defined(USE_MUSA)
-  return IotaRange<T>(static_cast<T>(0), end);
-#else
-  return stdv::iota(static_cast<T>(0), end);
-#endif
+  return make_iota_range(static_cast<T>(0), end);
 }
 
 /// \brief Python-style integer range: `irange(start, end)` -> `[start, end)`.
 template <std::integral T>
 inline auto irange(T start, T end) {
-#if defined(USE_MUSA)
-  return IotaRange<T>(start, end);
-#else
-  return stdv::iota(start, end);
-#endif
+  return make_iota_range(start, end);
 }
 
 /** \brief Error class for stream-style error logging. */
