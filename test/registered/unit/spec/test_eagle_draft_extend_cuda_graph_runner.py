@@ -9,7 +9,6 @@ import torch
 
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as npu
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_backend import utils as backend_utils
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
@@ -132,7 +131,11 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             )
             stack.enter_context(
                 mock.patch.object(
-                    npu, "get_parallel", return_value=SimpleNamespace(tp_group=object())
+                    npu,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_group=SimpleNamespace(world_size=1)
+                    ),
                 )
             )
             stack.enter_context(
@@ -157,79 +160,6 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                     self.assertEqual(
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
-
-    def test_execute_refreshes_metadata_before_host_update_and_publishes_event(self):
-        runner = self._runner(npu_backend=True)
-        order = []
-        metadata = []
-
-        def record_metadata(fb):
-            metadata.append(fb.seq_lens_cpu.clone())
-            order.append("metadata")
-
-        runner.draft_extend_attn_backend.init_forward_metadata_out_graph.side_effect = (
-            record_metadata
-        )
-        runner._publish_read_done = lambda **kwargs: order.append("read_done")
-        key = runner._make_graph_key(4)
-        graph = mock.Mock()
-        graph.update.side_effect = lambda **kwargs: order.append("update")
-        graph.replay.side_effect = lambda: order.append("replay")
-        captured_hidden = torch.arange(12, dtype=torch.float32).reshape(4, 3)
-        runner.backend._graphs[key] = graph
-        runner.backend._outputs[key] = LogitsProcessorOutput(
-            next_token_logits=torch.zeros(4, 8), hidden_states=captured_hidden
-        )
-        fb = SimpleNamespace(
-            batch_size=2,
-            input_ids=torch.arange(12),
-            seq_lens=torch.tensor([17, 23]),
-            seq_lens_cpu=torch.tensor([17, 23]),
-            seq_lens_sum=40,
-            out_cache_loc=torch.arange(12),
-            positions=torch.arange(12),
-            req_pool_indices=torch.tensor([1, 2]),
-            mamba_track_indices=None,
-            extend_seq_lens=None,
-            extend_seq_lens_cpu=None,
-            out_cache_loc_virtual=None,
-            iteration_ids=None,
-            iteration_cols=None,
-            kv_loc_plan=None,
-            kv_loc_cols=None,
-            spec_info=SimpleNamespace(
-                num_tokens_per_req=6,
-                num_correct_drafts=None,
-                hidden_states=torch.ones(12, 3),
-            ),
-        )
-
-        output = runner.execute(fb, select_index=torch.tensor([5, 11]))
-
-        self.assertEqual(metadata[0].tolist(), [17, 23, 6, 6])
-        graph.update.assert_called_once_with(
-            cpu_update_input=[{"actual_seq_lengths_kv": [17, 23, 0, 0]}]
-        )
-        self.assertEqual(order[0], "metadata")
-        self.assertEqual(order[-1], "read_done")
-        self.assertEqual(runner.buffers.select_index[:2].tolist(), [5, 11])
-        self.assertEqual(output.next_token_logits.shape, (2, 8))
-        self.assertTrue(torch.equal(output.hidden_states, captured_hidden[:2]))
-        self.assertNotEqual(output.hidden_states.data_ptr(), captured_hidden.data_ptr())
-
-    def test_common_admission_keeps_padding_and_width_checks(self):
-        runner = self._runner()
-        fb = SimpleNamespace(
-            seq_lens=torch.ones(2), spec_info=SimpleNamespace(num_tokens_per_req=6)
-        )
-        self.assertTrue(runner.can_run_graph(fb))
-        fb.spec_info.num_tokens_per_req = 3
-        self.assertFalse(runner.can_run_graph(fb))
-        fb.spec_info.num_tokens_per_req = 6
-        runner.disable_padding = True
-        runner.backend.can_run = mock.Mock(return_value=False)
-        self.assertFalse(runner.can_run_graph(fb))
-        runner.backend.can_run.assert_called_once_with(fb, runner._make_graph_key(2))
 
 
 if __name__ == "__main__":

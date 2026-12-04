@@ -38,6 +38,10 @@ from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_mxfp8_dynamic
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.utils import apply_module_patch
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -88,11 +92,33 @@ def npu_wrapper_rmsnorm_forward(func):
             )
             return out.to(x.dtype), residual_out
 
-        out = torch.ops.npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        out = npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
         out = out + self.bias
         return out.to(x.dtype)
 
     return _rmsnorm_forward_oot
+
+
+_rmsnorm_bias_patched = False
+
+
+def _patch_rmsnorm_with_bias() -> None:
+    # The patch is process-wide and each call wraps the current method again,
+    # so apply it once however many norm biases or configs ask for it.
+    global _rmsnorm_bias_patched
+    if _rmsnorm_bias_patched:
+        return
+    apply_module_patch(
+        "sglang.srt.layers.layernorm.RMSNorm",
+        "__init__",
+        [npu_wrapper_rmsnorm_init],
+    )
+    apply_module_patch(
+        "sglang.srt.layers.layernorm.RMSNorm",
+        "forward_npu",
+        [npu_wrapper_rmsnorm_forward],
+    )
+    _rmsnorm_bias_patched = True
 
 
 def remap_dspark_weight_name_npu(
@@ -127,7 +153,10 @@ def remap_dspark_weight_name_npu(
             if rest in ("head.weight", "lm_head.weight"):
                 return "lm_head.weight"
         return None
-    if rest.startswith(("markov_head.", "confidence_head.")):
+    if rest.startswith("markov_head."):
+        rest = rest.replace("markov_head.embed.", "markov_head.markov_w1.", 1)
+        return rest.replace("markov_head.head.", "markov_head.markov_w2.", 1)
+    if rest.startswith("confidence_head."):
         return rest
 
     mapped_rest = rest
@@ -175,8 +204,21 @@ class ModelSlimConfig(QuantizationConfig):
         super().__init__()
         self.requested_kv_cache_dtype = "auto"
         quant_config = dict(quant_config or {})
-        keys = [k for k in quant_config if isinstance(k, str)]
-        is_dsv4 = any(k.startswith("hc_head_") for k in keys)
+        hf_config = quant_config.pop("hf_config", None)
+        if hf_config is None:
+            # Legacy callers can supply just the quantization description.
+            is_dsv4 = any(
+                isinstance(k, str)
+                and (
+                    k.startswith("hc_head_")
+                    or (k.startswith("layers.") and ".ffn.experts." in k)
+                )
+                for k in quant_config
+            )
+        else:
+            from sglang.srt.configs.model_config import is_deepseek_v4
+
+            is_dsv4 = is_deepseek_v4(hf_config)
         if is_dsv4:
             from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 
@@ -206,18 +248,8 @@ class ModelSlimConfig(QuantizationConfig):
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
 
-        for name in self.quant_description.keys():
-            if "norm.bias" in name:
-                apply_module_patch(
-                    "sglang.srt.layers.layernorm.RMSNorm",
-                    "__init__",
-                    [npu_wrapper_rmsnorm_init],
-                )
-                apply_module_patch(
-                    "sglang.srt.layers.layernorm.RMSNorm",
-                    "forward_npu",
-                    [npu_wrapper_rmsnorm_forward],
-                )
+        if any("norm.bias" in name for name in self.quant_description.keys()):
+            _patch_rmsnorm_with_bias()
         # Share DSpark path remapping while retaining config-specific suffixes,
         # checkpoint keys, and the precedence of explicitly configured aliases.
         dspark_quant_aliases = {}
@@ -516,9 +548,6 @@ class ModelSlimConfig(QuantizationConfig):
             if candidate + ".weight" in self.quant_description:
                 return candidate
         return prefix
-
-    def get_linear_method(self) -> ModelSlimLinearMethod:
-        return ModelSlimLinearMethod(self)
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
