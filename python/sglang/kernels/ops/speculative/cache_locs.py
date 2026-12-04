@@ -681,6 +681,24 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
         )
+    if draft_q_len > 0:
+        assert draft_q_len <= draft_token_num
+        if anchor_out is not None and draft_mask_token_id >= 0:
+            assert (
+                anchor_out.ndim == 2
+                and anchor_out.shape[1] >= draft_q_len
+                and anchor_out.stride(1) == 1
+            )
+        if draft_positions_out is not None:
+            assert (
+                draft_positions_out.is_contiguous()
+                and draft_positions_out.numel() >= batch_size * draft_q_len
+            )
+        if draft_cache_loc_out is not None:
+            assert (
+                draft_cache_loc_out.is_contiguous()
+                and draft_cache_loc_out.numel() >= batch_size * draft_q_len
+            )
     if _is_cuda or _is_hip or _is_musa or _is_xpu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
