@@ -392,6 +392,7 @@ class TestWeightOnlyFp4BackendSelection(CustomTestCase):
         )
         from sglang.srt.layers.moe.topk import TopK
         from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.layers.quantization import mxfp4
         from sglang.srt.runtime_context import get_context
 
         hidden = torch.zeros(2, 4)
@@ -399,21 +400,29 @@ class TestWeightOnlyFp4BackendSelection(CustomTestCase):
         method = compressed_tensors.CompressedTensorsFusedMoEMethod(None)
         # MXFP4 Marlin's combine does not apply an output scale. NVFP4
         # retains output scaling and must not also fold it into TopK.
-        for scheme, expected_sum in (
-            (CompressedTensorsW4A16Mxfp4MoE(), 2.5),
-            (CompressedTensorsW4A16Nvfp4MoE(), 1.0),
+        for scheme, backend, expected_sum in (
+            (CompressedTensorsW4A16Mxfp4MoE(), MoeRunnerBackend.MARLIN, 2.5),
+            (CompressedTensorsW4A16Nvfp4MoE(), MoeRunnerBackend.MARLIN, 1.0),
+            (None, MoeRunnerBackend.MARLIN, 2.5),
+            (None, MoeRunnerBackend.TRITON, 1.0),
         ):
+            module = type(scheme).__module__ if scheme is not None else mxfp4.__name__
             with (
-                self.subTest(scheme=type(scheme).__name__),
-                mock.patch(f"{type(scheme).__module__}.MoeRunner"),
+                self.subTest(scheme=type(scheme).__name__, backend=backend),
+                mock.patch(f"{module}.MoeRunner"),
+                mock.patch.object(
+                    mxfp4, "get_moe_runner_backend", return_value=backend
+                ),
                 get_context().override_server_args(),
             ):
-                method.create_moe_runner(
-                    SimpleNamespace(scheme=scheme), MoeRunnerConfig()
-                )
-                fold_scale = _fuses_routed_scaling_factor_in_topk(
-                    method, MoeRunnerBackend.MARLIN
-                )
+                if scheme is None:
+                    quant_method = mxfp4.Mxfp4MoEMethod(prefix=MOE_LAYER)
+                else:
+                    method.create_moe_runner(
+                        SimpleNamespace(scheme=scheme), MoeRunnerConfig()
+                    )
+                    quant_method = method
+                fold_scale = _fuses_routed_scaling_factor_in_topk(quant_method, backend)
                 router = TopK(
                     top_k=2,
                     layer_id=0,
