@@ -2017,6 +2017,10 @@ class Envs:
     # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
+    # Fuse DFLASH side-1 grouped conv + residual add + RMSNorm on CUDA.
+    SGLANG_DFLASH_CUDA_FUSED_CONV_NORM = EnvBool(True)
+    # Use the single-launch lazy CandidateSelector walk on CUDA (skips full KxK lattice).
+    SGLANG_DFLASH_CUDA_LAZY_SELECTOR = EnvBool(True)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
