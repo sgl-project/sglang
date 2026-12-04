@@ -166,9 +166,9 @@ class TestMLPSyncDecodeBound(CustomTestCase):
             info._get_fallback_tensor("cpu"),
         )
         self.assertEqual(local.numel(), fallback.numel())
-        # Column 13, the index finalize reads; departure_pending stays last.
-        self.assertEqual(int(local[13]), 1234)
-        self.assertEqual(int(fallback[13]), 0)
+        # Column 14, the index all_gather reads; departure_pending stays last.
+        self.assertEqual(int(local[14]), 1234)
+        self.assertEqual(int(fallback[14]), 0)
         info.finalize_local()
         self.assertEqual(info.global_decode_graph_max_seq_len, 1234)
 

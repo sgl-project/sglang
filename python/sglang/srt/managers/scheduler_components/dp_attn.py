@@ -178,6 +178,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # The last step id this rank holds (see DPStepCounter).
+    last_step_id: int = 0
     # Upper bound of the longest sequence in this rank's decode step (0 without one).
     decode_graph_max_seq_len: int = 0
     # 1 unless this rank's batch holds a non-greedy request (an idle rank does not vote).
@@ -218,6 +220,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                self.last_step_id,
                 self.decode_graph_max_seq_len,
                 self.draft_all_greedy,
                 # Read as the last column; new fields go before it.
@@ -243,6 +246,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # last_step_id
                 0,  # decode_graph_max_seq_len
                 1,  # draft_all_greedy
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
@@ -356,9 +360,9 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
-        self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 13].max())
+        self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 14].max())
         self.global_draft_all_greedy = (
-            bool(tp0_info_cpu[:, 14].min()) if self.draft_vote_used else True
+            bool(tp0_info_cpu[:, 15].min()) if self.draft_vote_used else True
         )
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -678,6 +682,23 @@ class DPShutdownVoteSent:
         self.value = False
 
 
+class DPStepCounter:
+    """Numbers the steps that every attention-DP rank launches together.
+
+    Each rank sends ``last``, the id of the last such step it launched, through
+    the MLP-sync gather. A gather that launches a step on every rank numbers
+    it one past the largest value gathered: every rank reads the same rows, so
+    all of them give the step the same id, and a rank whose count is behind
+    (a replacement process that rejoined its slot after a fault) catches up
+    at that step.
+    """
+
+    __slots__ = ("last",)
+
+    def __init__(self) -> None:
+        self.last = 0
+
+
 def _fence_world_gather(model_runner: ModelRunner) -> None:
     """Queue the WORLD gather behind the previous forward. It runs on the device
     backend from the scheduler's stream, and must not share the GPU with that
@@ -703,6 +724,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    step_counter: Optional[DPStepCounter] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -826,6 +848,7 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        last_step_id=step_counter.last if step_counter is not None else 0,
         decode_graph_max_seq_len=_local_decode_graph_max_seq_len(
             local_batch, model_runner.spec_algorithm
         ),
@@ -871,6 +894,25 @@ def prepare_mlp_sync_batch_raw(
         elif local_batch.forward_mode.is_prebuilt():
             # NOTE: for prebuilt batch, we add an inner idle batch to run MLP sync
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
+
+    # Only a gather across attention-DP ranks numbers the step it launches.
+    # PP and the elastic WORLD gather stay unnumbered: whether their ranks
+    # always read the same rows is unverified.
+    dp_step_id = None
+    if (
+        need_idle_batch
+        and not skip_all_gather
+        and not use_world_group
+        and step_counter is not None
+        and parallel.attn_dp_size > 1
+        and parallel.pp_size == 1
+    ):
+        dp_step_id = int(mlp_sync_info.tp0_info_cpu[:, 13].max()) + 1
+        step_counter.last = dp_step_id
+    # On `local_batch`, as `recv_skipper_forward_mode` below. Rebound at every
+    # gather: a running batch object outlives its step.
+    if local_batch is not None:
+        local_batch.dp_step_id = dp_step_id
 
     if batch_to_gather is not None:
         _update_gather_batch(
@@ -939,6 +981,7 @@ class SchedulerDPAttnAdapter:
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
+    step_counter: DPStepCounter = field(default_factory=DPStepCounter, init=False)
 
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
@@ -983,6 +1026,7 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            step_counter=self.step_counter,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
