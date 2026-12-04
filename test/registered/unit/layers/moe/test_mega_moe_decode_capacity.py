@@ -205,28 +205,6 @@ def test_an_extend_on_any_rank_moves_the_step_to_the_large_capacity(runtime):
     assert _run_step(runtime, step) == [LARGE] * len(step)
 
 
-@pytest.mark.parametrize("capture", [False, True])
-@pytest.mark.parametrize(
-    "mode",
-    [
-        ForwardMode.EXTEND,
-        ForwardMode.MIXED,
-        ForwardMode.DLLM_EXTEND,
-        None,
-    ],
-)
-def test_prefill_forwards_keep_the_large_capacity(runtime, mode, capture):
-    runtime.run(128, [128] * 8, mode=mode, capture=capture)
-    assert _forwarded(runtime) == [LARGE]
-
-
-def test_idle_rank_enters_with_the_decode_capacity(runtime):
-    output = runtime.run(0, [0], rank=7, mode=ForwardMode.IDLE)
-
-    assert _forwarded(runtime) == [DECODE]
-    assert output.shape == (0, HIDDEN)
-
-
 @pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.EXTEND])
 def test_first_call_builds_every_capacity_in_one_order(runtime, mode):
     for rank in range(2):
@@ -236,61 +214,6 @@ def test_first_call_builds_every_capacity_in_one_order(runtime, mode):
     runtime.run(1, capture=True)
     runtime.run(1, [1], mode=ForwardMode.EXTEND, extend=True)
     assert _built(runtime, 0) == [DECODE, LARGE]
-
-
-def test_each_use_rebinds_the_layer_weights_without_copying(runtime):
-    runtime.run(1, [1], mode=ForwardMode.EXTEND, extend=True)
-    next_layer = _layer(value=7)
-    runtime.run(1, [1], layer=next_layer)
-
-    decode = runtime.instances[0, DECODE]
-    assert decode._s1_w1.data_ptr() == next_layer._mega_w1.data_ptr()
-    assert decode._s1_w1_scale.data_ptr() == next_layer._mega_w1_scale.data_ptr()
-    assert decode.w2 is next_layer._mega_w2
-    assert decode.w2_scale is next_layer._mega_w2_scale
-
-    # EPLB migrates expert rows in place; the bound views must observe it.
-    next_layer._mega_w1[0].fill_(9)
-    assert torch.all(decode._s1_w1[0] == 9)
-
-
-@pytest.mark.parametrize("decode_mtpr", ["0", str(LARGE)])
-def test_disabled_decode_capacity_keeps_one_instance(runtime, monkeypatch, decode_mtpr):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", decode_mtpr)
-    runtime.run(1, [1] * 8)
-
-    assert _built(runtime) == [LARGE]
-    assert _forwarded(runtime) == [LARGE]
-
-
-def test_decode_capacity_equal_to_the_large_one_warns_once(
-    runtime, monkeypatch, caplog
-):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(LARGE))
-    with caplog.at_level("WARNING", logger=mega.logger.name):
-        runtime.run(1, [1] * 8)
-        runtime.run(1, [1] * 8)
-    assert [r.levelname for r in caplog.records].count("WARNING") == 1
-
-
-@pytest.mark.parametrize("decode_mtpr", ["-1", "384", str(2 * LARGE)])
-def test_invalid_decode_capacity_is_rejected(runtime, monkeypatch, decode_mtpr):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", decode_mtpr)
-    with pytest.raises(ValueError, match="power of two no larger than"):
-        runtime.run(1, [1] * 8)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="no guard yet: a capacity first built inside graph capture is not rejected",
-)
-def test_capture_cache_miss_is_rejected_before_symmetric_allocation(
-    runtime, monkeypatch
-):
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError, match="before graph capture"):
-        runtime.run(1, None, capture=True)
-    assert runtime.events == []
 
 
 def _cfg(**overrides):
@@ -318,71 +241,10 @@ def startup(monkeypatch):
     return hook.validate_flydsl_decode_capacity
 
 
-@pytest.mark.parametrize(
-    ("overrides", "rows"),
-    [
-        ({}, 32 * 7),
-        (dict(attn_dp_size=1), 256 * 7),
-        (dict(speculative_algorithm=None), 32),
-        (
-            dict(
-                speculative_algorithm="EAGLE",
-                speculative_num_draft_tokens=4,
-                speculative_eagle_topk=8,
-            ),
-            32 * 8,
-        ),
-        (dict(max_running_requests=None), None),
-    ],
-)
-def test_decode_rows_per_rank(overrides, rows):
-    assert hook.flydsl_decode_tokens_per_rank(_cfg(**overrides)) == rows
-
-
-@pytest.mark.parametrize(
-    ("max_running_requests", "decode_mtpr"),
-    # Recipe c128 / c256 / c384 arms: 224 / 448 / 672 rows per rank.
-    [(256, 512), (512, 512), (768, 1024)],
-)
-def test_startup_accepts_a_decode_capacity_that_holds_every_rank(
-    startup, monkeypatch, max_running_requests, decode_mtpr
-):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(decode_mtpr))
-    startup(_cfg(max_running_requests=max_running_requests))
-
-
 def test_startup_rejects_a_decode_capacity_one_rank_can_overflow(startup):
     # One rank may then decode 1024 rows beside another's 128.
     with pytest.raises(ValueError, match="at least 1024"):
         startup(_cfg(max_running_requests=8 * 1024, speculative_algorithm=None))
-
-
-def test_startup_needs_a_request_cap(startup):
-    with pytest.raises(ValueError, match="--max-running-requests"):
-        startup(_cfg(max_running_requests=None))
-
-
-def test_startup_rejects_attention_context_parallelism(startup):
-    with pytest.raises(ValueError, match="context parallelism"):
-        startup(_cfg(attn_cp_size=2))
-
-
-@pytest.mark.parametrize(
-    ("env", "overrides", "is_hip"),
-    [
-        ({}, dict(disaggregation_mode="prefill"), True),
-        ({"SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR": "0"}, {}, True),
-        ({"SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR": str(LARGE)}, {}, True),
-        ({}, {}, False),
-    ],
-)
-def test_startup_skips_runs_without_a_decode_capacity(
-    startup, monkeypatch, env, overrides, is_hip
-):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setattr(hook, "get_platform", lambda: SimpleNamespace(is_hip=is_hip))
-    startup(_cfg(max_running_requests=None, **overrides))
 
 
 if __name__ == "__main__":

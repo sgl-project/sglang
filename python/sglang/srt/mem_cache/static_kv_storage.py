@@ -41,7 +41,8 @@ from sglang.srt.utils import is_npu
 _WINDOW = BaseSWAKVPool.WINDOW_SUB_POOL
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
@@ -260,13 +261,14 @@ class StaticKVStorage:
 
     def reset_new_rows(self) -> None:
         """Reset the request-scoped state of the rows handed out since the last
-        call, on the current stream (`RowResets`)."""
+        call, the KV pool's included, on the current stream (`RowResets`)."""
         self._row_resets.apply()
 
     def _reset_request_rows(self, rows: List[int]) -> None:
         state = self._allocator.state
         if state is not None:
             state.reset_request_rows(rows, device=self.requests.device)
+        self._allocator.get_kvcache().reset_request_rows(rows)
 
     def take_tokens(
         self,
