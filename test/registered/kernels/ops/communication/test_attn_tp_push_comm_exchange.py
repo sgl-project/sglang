@@ -79,6 +79,46 @@ def test_back_to_back_calls_match_nccl(rows):
         )
 
 
+class _LateReaderBarrier:
+    """Rank 1 stalls after the data barrier, so a peer that reuses the slot
+    without waiting on the exit barrier overwrites rows rank 1 has not read."""
+
+    def __init__(self, handle, rank):
+        self._handle = handle
+        self._rank = rank
+
+    def barrier(self, channel):
+        self._handle.barrier(channel=channel)
+        if channel == 0 and self._rank == 1:
+            torch.cuda._sleep(2_000_000)
+
+
+@pytest.mark.parametrize("op", ["gather", "scatter"])
+def test_same_op_back_to_back_with_a_late_reader_matches_nccl(op):
+    rank, comm = _comm()
+    comm.slots = {
+        kind: (local, peer, _LateReaderBarrier(handle, rank))
+        for kind, (local, peer, handle) in comm.slots.items()
+    }
+    rows, calls = 64, 6
+    inputs, outputs = [], []
+    for call in range(calls):
+        if op == "gather":
+            x = _rand(rows, 100 * call + rank)
+            out = x.new_empty((2 * rows, HIDDEN))
+            comm.all_gather_into_tensor(out, x)
+        else:
+            x = _rand(2 * rows, 100 * call + rank)
+            out = x.new_empty((rows, HIDDEN))
+            comm.reduce_scatter_tensor(out, x)
+        inputs.append(x)
+        outputs.append(out)
+    reference = _nccl_gather if op == "gather" else _nccl_reduce_scatter
+    wants = [reference(x) for x in inputs]
+    for out, want in zip(outputs, wants):
+        torch.testing.assert_close(out, want, rtol=0, atol=0)
+
+
 def test_cuda_graph_replays_match_nccl():
     rank, comm = _comm()
     rows, layers = 16, 4
