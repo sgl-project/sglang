@@ -1153,6 +1153,7 @@ class PrefillAdder:
         self.chunked_req_limit: Optional[int] = None
         self._chunked_req_uncapped_limit: Optional[int] = None
         self._chunked_req_can_reclaim: bool = False
+        self.last_rejected_by_chunked_req: bool = False
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -1982,22 +1983,17 @@ class PrefillAdder:
             if finish_paged > mem_extra or finish_charge > unused:
                 cap = cand_remaining - 1
         target_len = self.floor_chunked_tokens(cap, cand_remaining)
+        align = (
+            math.lcm(self.page_size, self.mamba_chunk_grid)
+            if self.mamba_chunk_grid > 1
+            else self.page_size
+        )
         if target_len < cand_remaining:
-            align = (
-                math.lcm(self.page_size, self.mamba_chunk_grid)
-                if self.mamba_chunk_grid > 1
-                else self.page_size
-            )
             target_len = target_len // align * align
         if _IS_HIP and PREFILL_TILE_BUDGET > 0 and len(self.can_run_list) > 1:
             # Cap replacement length so the combined batch stays within the HIP tile budget.
             other_lens = [r.extend_len for r in self.can_run_list if r is not req]
             metric_key = self._tile_admission_metric_key()
-            align = (
-                math.lcm(self.page_size, self.mamba_chunk_grid)
-                if self.mamba_chunk_grid > 1
-                else self.page_size
-            )
             while target_len > old_len:
                 metrics = estimate_prefill_extend_tile_metrics(
                     [*other_lens, int(target_len)],
@@ -2263,6 +2259,7 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
+        self.last_rejected_by_chunked_req = False
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
 
@@ -2293,6 +2290,7 @@ class PrefillAdder:
                 window_host_hit_lengths=req.window_host_hit_lengths,
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
+                record_chunk_block=True,
             )
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
@@ -2471,6 +2469,7 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
         has_chunked_req: bool = False,
         state_slots: int = 0,
+        record_chunk_block: bool = False,
     ) -> _PrefillAdmission | AddReqResult:
         """Select a prefill shape without allocating or publishing cached KV."""
         prefix_len = req.prefix_len + host_hit_length
@@ -2525,6 +2524,8 @@ class PrefillAdder:
             if has_chunked_req:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory leaves chunk budget to spare.
+                if record_chunk_block:
+                    self.last_rejected_by_chunked_req = True
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly

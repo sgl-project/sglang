@@ -69,10 +69,15 @@ class _Adder(PrefillAdder):
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
+        self.chunked_req_limit = None
+        self.last_rejected_by_chunked_req = False
 
     def add_chunked_req(self, req):
         self.can_run_list.append(req)
         return None
+
+    def reclaim_chunked_req(self, req):
+        return False
 
     def budget_state(self):
         return AddReqResult.CONTINUE
@@ -104,8 +109,32 @@ class _LimitsAdder(_Adder):
         self.can_run_list.append(req)
         return req if self.chunk_continues else None
 
+
+class _ReclaimRetryAdder(_Adder):
+    """Models SPF Case 3: capped chunked req continues, waiting req is blocked
+    while has_chunked_req=True, and reclaim may finish the continuation."""
+
+    def __init__(self, reclaim_finishes, *args, **kwargs):
+        super().__init__()
+        self.reclaim_finishes = reclaim_finishes
+        self.add_one_calls = []
+
+    def add_chunked_req(self, req):
+        self.can_run_list.append(req)
+        return req
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        self.last_rejected_by_chunked_req = False
+        self.add_one_calls.append((req.rid, has_chunked_req))
+        if has_chunked_req:
+            self.last_rejected_by_chunked_req = True
+            return AddReqResult.OTHER
+        self.can_run_list.append(req)
+        self.new_chunked_req = req
+        return AddReqResult.OTHER
+
     def reclaim_chunked_req(self, req):
-        return False
+        return self.reclaim_finishes
 
 
 class _BatchBuilt(Exception):
@@ -294,6 +323,106 @@ class TestHeldRowAdmission(CustomTestCase):
         _, adder = self._build_batch(s, ScheduleBatch(reqs=running), False)
         self.assertEqual(adder.rem_input_tokens, 1024 + len(running))
         self.assertEqual(adder.rem_chunk_tokens, 1024 + len(running))
+
+    def test_reclaim_finishing_chunk_retries_chunk_blocked_request_without_reinit(self):
+        for reclaim_finishes in (True, False):
+            with self.subTest(reclaim_finishes=reclaim_finishes):
+                chunk = _Req(holds_row=True, rid="L", input_len=8000)
+                waiting = _Req(holds_row=False, rid="D", input_len=60000)
+                init_calls = []
+                waiting.init_next_round_input = lambda *a, **kw: init_calls.append(1)
+
+                s = self._scheduler([], chunk, [waiting])
+                s.policy.shortest_prefill_chunk_limit.return_value = 704
+                s.policy.can_join_continuing_chunk.return_value = True
+                adders = []
+
+                def make_adder(*args, **kwargs):
+                    adders.append(_ReclaimRetryAdder(reclaim_finishes, *args, **kwargs))
+                    return adders[-1]
+
+                def capture(can_run_list, *args, **kwargs):
+                    raise _BatchBuilt(list(can_run_list))
+
+                s.get_prefill_adder_class = lambda: make_adder
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch.object(s, "_drop_unadmitted_match") as drop_mock,
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+
+                # init_next_round_input runs once even when D is retried.
+                self.assertEqual(len(init_calls), 1)
+                if reclaim_finishes:
+                    self.assertEqual(
+                        [r.rid for r in built.exception.args[0]], ["L", "D"]
+                    )
+                    self.assertEqual(
+                        adders[0].add_one_calls, [("D", True), ("D", False)]
+                    )
+                    self.assertIs(s.chunked_req, waiting)
+                    drop_mock.assert_not_called()
+                else:
+                    self.assertEqual([r.rid for r in built.exception.args[0]], ["L"])
+                    self.assertEqual(adders[0].add_one_calls, [("D", True)])
+                    self.assertIs(s.chunked_req, chunk)
+                    drop_mock.assert_called_once_with(waiting)
+
+    def test_reclaim_finishing_chunk_resumes_arrival_blocked_request(self):
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            shortest_prefill_load_scaling=ShortestPrefillLoadScaling.resolve(
+                chunked_prefill_size=8192,
+                halving_chunks=0.5,
+                decay_start_chunks=0,
+                budget_min_ratio=0.125,
+                budget_doubling_chunks=1,
+            ),
+        )
+        chunk = _Req(holds_row=True, rid="chunk", input_len=6096, prefix_len=2000)
+        small = _Req(holds_row=False, rid="small", input_len=500)
+        mid = _Req(holds_row=False, rid="mid", input_len=3596)
+        s = self._scheduler([], chunk, [mid, small])
+        s.policy = policy
+
+        class _FinishingLimitsAdder(_LimitsAdder):
+            def reclaim_chunked_req(self, req):
+                return True
+
+        def make_adder(*args, **kwargs):
+            return _FinishingLimitsAdder(True, *args, **kwargs)
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        s.get_prefill_adder_class = lambda: make_adder
+        with (
+            patch.object(policy, "_compute_prefix_matches", return_value=set()),
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+        # Reclaim finished chunk, so arrival-ordered mid now joins in the same pass.
+        self.assertEqual(
+            [r.rid for r in built.exception.args[0]], ["chunk", "small", "mid"]
+        )
 
 
 if __name__ == "__main__":

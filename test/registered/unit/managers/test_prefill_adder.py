@@ -583,6 +583,74 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.rem_chunk_tokens, 256)
         self.assertEqual(adder.log_input_tokens, 3585)
 
+    def test_shortest_prefill_reclaim_tracks_pre_load_back_chunk_block_and_retries(
+        self,
+    ):
+        # Case 3: continuation L (2048 left) is capped to 512, short A (512) is
+        # admitted, long D (8192) breaks with OTHER because has_chunked_req=True.
+        # Reclaim finishes L (leaving 1536), then retrying D with has_chunked_req=False
+        # starts D's first 1536-token chunk so the 4096-token pass is full.
+        adder = self.create_shortest_prefill_adder(chunk_tokens=4096)
+        continuation = self.create_shared_req("L")
+        continuation.full_untruncated_fill_ids = list(range(2048))
+        short = self.create_shared_req("A")
+        short.origin_input_ids = list(range(512))
+        short.full_untruncated_fill_ids = short.origin_input_ids
+        long_req = self.create_shared_req("D")
+        long_req.origin_input_ids = list(range(8192))
+        long_req.full_untruncated_fill_ids = long_req.origin_input_ids
+
+        adder.chunked_req_limit = 512
+        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        self.assertEqual(continuation.extend_len, 512)
+        self.assertEqual(
+            adder.add_one_req(short, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        self.assertEqual(
+            adder.add_one_req(
+                long_req, has_chunked_req=True, truncation_align_size=None
+            ),
+            AddReqResult.OTHER,
+        )
+        self.assertTrue(adder.last_rejected_by_chunked_req)
+
+        # Reclaim finishes L (512 -> 2048), leaving 1536 chunk tokens for D.
+        self.assertTrue(adder.reclaim_chunked_req(continuation))
+        self.assertEqual(continuation.extend_len, 2048)
+        self.assertEqual(adder.rem_chunk_tokens, 1536)
+
+        # Retrying D with has_chunked_req=False starts chunking D into the 1536 left.
+        adder.add_one_req(long_req, has_chunked_req=False, truncation_align_size=None)
+        self.assertIs(adder.new_chunked_req, long_req)
+        self.assertEqual(long_req.extend_len, 1536)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+
+    def test_post_load_back_chunk_block_does_not_flag_retry(self):
+        # A host-miss rejection after init_load_back must not set
+        # last_rejected_by_chunked_req so scheduler retry never repeats init_load_back.
+        adder = self.create_shortest_prefill_adder(chunk_tokens=4096)
+        continuation = self.create_shared_req("L")
+        continuation.full_untruncated_fill_ids = list(range(2048))
+        host_miss = self.create_shared_req("host-miss")
+        host_miss.origin_input_ids = list(range(8192))
+        host_miss.full_untruncated_fill_ids = host_miss.origin_input_ids
+        host_miss.prefix_len = 0
+        host_miss.host_hit_length = 8192 - 2048
+        host_miss.best_match_node = host_miss.last_node
+        host_miss.needs_host_load_back.return_value = True
+        self.mock_tree_cache.init_load_back.return_value = (0, host_miss.last_node)
+
+        adder.chunked_req_limit = 1024
+        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        self.assertEqual(
+            adder.add_one_req(
+                host_miss, has_chunked_req=True, truncation_align_size=None
+            ),
+            AddReqResult.OTHER,
+        )
+        self.assertFalse(adder.last_rejected_by_chunked_req)
+
     def test_shortest_prefill_preserves_memory_admission(self):
         adder = self.create_shortest_prefill_adder()
         self.mock_token_allocator.available_size.return_value = 256
