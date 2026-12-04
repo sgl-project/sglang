@@ -4,6 +4,7 @@ description: "Deploy HiDream-O1-Image with SGLang Diffusion."
 metatags:
     description: "Serve HiDream-O1-Image for pixel-space text-to-image generation with SGLang Diffusion."
 tag: NEW
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
