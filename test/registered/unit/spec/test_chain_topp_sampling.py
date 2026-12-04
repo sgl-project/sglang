@@ -238,3 +238,7 @@ def test_host_forced_acceptance_keeps_reference_outputs():
     assert torch.equal(index, ref_index)
     taken = index[index >= 0].long()
     assert torch.equal(predict[taken], ref_predict[taken])
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
