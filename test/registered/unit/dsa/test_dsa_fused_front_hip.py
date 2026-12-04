@@ -119,8 +119,15 @@ def _case(tokens, scale_fmt, ue8m0, preshuffle, dcp=(1, 0)):
     dcp_size, dcp_rank = dcp
     query, gate, key, w, b, k_nope, k_rope = _inputs(tokens, tokens)
     loc = _loc(tokens, tokens, dcp_size)
-    cache = torch.randint(0, 255, (PAGES, PAGE * (D + 4)), dtype=torch.uint8)
-    kv_buf = torch.randint(0, 255, (KV_ROWS, 1, KV_ROW_BYTES), dtype=torch.uint8)
+    # seeded: two cases of one size start from the same bytes (slots no write reaches
+    # included), so their buffers can be compared whole
+    g = torch.Generator().manual_seed(tokens + 200)
+    cache = torch.randint(
+        0, 255, (PAGES, PAGE * (D + 4)), dtype=torch.uint8, generator=g
+    )
+    kv_buf = torch.randint(
+        0, 255, (KV_ROWS, 1, KV_ROW_BYTES), dtype=torch.uint8, generator=g
+    )
     kv = KvRowsStore(kv_buf.to(DEVICE), loc, k_nope, k_rope, ue8m0, dcp_size, dcp_rank)
     index = dict(
         query=query,
@@ -229,6 +236,10 @@ class TestFusedFrontGraphReplay(CustomTestCase):
     def test_replay_matches_eager(self):
         index, kv = _case(16, "ue8m0", True, True)
         eager_index, eager_kv = _case(16, "ue8m0", True, True)
+        self.assertTrue(
+            torch.equal(index["index_k_cache"], eager_index["index_k_cache"])
+        )
+        self.assertTrue(torch.equal(kv.kv_buffer, eager_kv.kv_buffer))
         dsa_front_fp8(kv=kv, **index)  # compile outside the capture
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
