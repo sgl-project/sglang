@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.multimodal_gen.runtime.distributed import parallel_state as ps
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     new_device_group,
 )
@@ -72,6 +73,27 @@ def _check_standalone_rendezvous(_rank):
         init_distributed_environment(distributed_init_method=None, backend="gloo")
         try:
             assert (dist.get_rank(), dist.get_world_size()) == (0, 1)
+            world = ps.get_world_group()
+            assert world.cpu_group is world.device_group
+            for _ in range(2):
+                with patch(
+                    NEW_GROUP_PATH, side_effect=AssertionError("redundant group")
+                ):
+                    ps.initialize_model_parallel(
+                        sequence_parallel_degree=1, backend="gloo"
+                    )
+                try:
+                    assert ps.get_tp_group() is world
+                    assert ps.get_dit_group() is world.device_group
+                    sp = ps.get_sp_group()
+                    assert sp.ulysses_group is sp.ring_group is world.device_group
+                    assert ps.get_decode_parallel_group_coordinator() is world
+                    world.barrier()
+                finally:
+                    ps.destroy_model_parallel()
+                assert not ps.model_parallel_is_initialized()
+                dist.barrier(group=world.cpu_group)
+
             value = torch.tensor([3.0])
             dist.all_reduce(value)
             torch.testing.assert_close(value, torch.tensor([3.0]))
