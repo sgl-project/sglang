@@ -166,6 +166,11 @@ docker exec -it "$NAME" bash
 
 ### Single-node PD mixed deployment
 
+Prefill and decode run in the same instance. Select the script for your platform and run it inside the container.
+
+<Tabs>
+  <Tab title="A3 Series">
+
 The `DeepSeek-V4-Flash-w8a8-mtp` checkpoint runs on half of an A3 Series node (4 cards, 8 dies) with `--tp-size 8`.
 
 ```shell
@@ -202,8 +207,10 @@ python3 -m sglang.launch_server \
     --disable-radix-cache
 ```
 
-For the 950PR/DT Series, use the native `DeepSeek-V4-Flash-0731` checkpoint with `--tp-size 4` and the
-`cann9.2.0-950-B060` image:
+  </Tab>
+  <Tab title="950PR/DT Series">
+
+Use the native `DeepSeek-V4-Flash-0731` checkpoint with `--tp-size 4` (4 cards) and the `cann9.2.0-950-B060` image.
 
 ```shell
 # ============================================================
@@ -237,6 +244,9 @@ python3 -m sglang.launch_server \
     --tp-size 4 \
     --disable-radix-cache
 ```
+
+  </Tab>
+</Tabs>
 
 For the A3 Series optimized configuration and benchmark data, see the
 [DeepSeek-V4-Flash Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash) page.
