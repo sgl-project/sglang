@@ -2211,6 +2211,7 @@ mod tests {
         // Without an admin key, attach and detach are refused before any rank
         // sees them, as on HTTP.
         let refusing = GrpcService {
+            retained: None,
             core: service.core.clone(),
             config: service.config.clone(),
             hicache_manager: Arc::new(HiCacheManager::new(

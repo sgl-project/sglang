@@ -688,10 +688,11 @@ impl Drop for Subscription {
             && !entry.finished
         {
             entry.expires_at = Some(Instant::now() + self.store.limits.disconnect_lease);
+            let sequence = entry.acknowledged;
             tracing::debug!(
                 rank = self.store.dp_rank,
                 fence = self.fence,
-                sequence = entry.acknowledged,
+                sequence,
                 replay_bytes = state.bytes,
                 slots = state.occupied_slots,
                 "detached Decode subscription"
