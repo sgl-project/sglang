@@ -597,8 +597,30 @@ click [Server Arguments](../../../advanced_features/server_arguments).
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>bool flag<br/> (set to enable)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-only-disable-kv-cache`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>bool flag<br/> (set to enable)<br/>preconditions: `--is-embedding`,<br/>`--chunked-prefill-size=-1`,<br/>`--disable-radix-cache`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A3 (verified on Atlas A3 / Ascend910)</td>
+    </tr>
 </tbody>
 </table>
+
+### `--prefill-only-disable-kv-cache`
+
+Supported on A3 with the `ascend` prefill backend (GQA/MHA models); verified on Atlas A3 (Ascend910).
+Enabling the flag removes the physical KV cache for embedding workloads:
+the pool is replaced by per-layer placeholder tensors and the startup log
+reports the placeholder size. The preconditions above are enforced at
+startup, together with rejections for MLA models, quantized KV cache
+(modelslim layouts), and attention DCP.
+
+Memory effect measured on Atlas A3 (Ascend910, CANN 9.2.1, torch_npu 2.8.0.post4, Qwen3-Embedding-0.6B BF16): free device memory after pool allocation 59.27 GB with the flag vs 48.14 GB without (11.1 GB freed) at `--mem-fraction-static` default.
+
+Throughput at a constant RPS=45 offer (1 item/request, 60 s windows, mean of 3 runs): 45.02 items/s with the flag vs 45.02 items/s without; a single device saturates the offered rate in both configs, so on NPU the measurable effect of the flag is device memory, not speed.
+
+Accuracy: embedding outputs match the flag-off run bit-for-bit (cosine
+1.000000 per prompt, 1024-dim, Qwen3-Embedding-0.6B on Atlas A3).
 
 ## Runtime options
 
