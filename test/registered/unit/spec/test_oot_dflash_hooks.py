@@ -117,14 +117,19 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
         mla,
         target_backend="fa3",
         resolver=_resolve_dflash_draft_attention_backend,
+        is_causal=True,
+        dflash_config=None,
+        page_size=None,
     ):
         args = _make_dflash_args(draft_backend)
+        args.page_size = page_size
         platform = Mock(spec=SRTPlatform)
         platform.is_out_of_tree.return_value = False
         config = SimpleNamespace(
             num_hidden_layers=1,
-            is_causal=True,
-            dflash_config={"attention_mode": "mla" if mla else "gqa"},
+            is_causal=is_causal,
+            dflash_config={"attention_mode": "mla" if mla else "gqa"}
+            | (dflash_config or {}),
         )
         with (
             patch(f"{HOOK_MODULE}.current_platform", platform),
@@ -154,6 +159,36 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
             self._resolve(None, mla=True, target_backend="trtllm_mla"), "flashinfer"
         )
         self.assertEqual(self._resolve("trtllm_mha", mla=False), "trtllm_mha")
+
+    def test_dmtp_draft_takes_trtllm_mha(self):
+        dmtp = {"mtp_t1_residual": True}
+        for draft_backend, page_size, expected in (
+            (None, 64, "trtllm_mha"),
+            (None, 1, "fa3"),
+            (None, 128, "fa3"),
+            ("trtllm_mha", 64, "trtllm_mha"),
+            ("flashinfer", 64, "flashinfer"),
+        ):
+            with self.subTest(draft_backend=draft_backend, page_size=page_size):
+                self.assertEqual(
+                    self._resolve(
+                        draft_backend,
+                        mla=False,
+                        is_causal=False,
+                        dflash_config=dmtp,
+                        page_size=page_size,
+                    ),
+                    expected,
+                )
+        self.assertEqual(
+            self._resolve("trtllm_mha", mla=False, is_causal=False), "fa4"
+        )
+        self.assertEqual(
+            self._resolve(None, mla=False, is_causal=False, page_size=64), "fa3"
+        )
+        self.assertEqual(
+            self._resolve(None, mla=True, dflash_config=dmtp, page_size=64), "fa3"
+        )
 
     def test_mla_dspark_draft_publishes_its_fallback(self):
         """The KV planners read the published draft backend, so an MLA DSpark
