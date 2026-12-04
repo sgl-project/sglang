@@ -167,6 +167,7 @@ class TestRadixKey(unittest.TestCase):
                         extra_key="adapter-a",
                         cache_salt="sglang-mm-v1:internal",
                         _user_cache_salt=salt,
+                        media_prefix_identity=None,
                     )
                     key = RadixKey.from_req(
                         req, array("q", range(7)), is_bigram=bigram, limit=5
@@ -362,6 +363,7 @@ class TestRadixCache(CustomTestCase):
                         extra_key=None,
                         cache_salt=internal_salt,
                         _user_cache_salt=user_salt,
+                        media_prefix_identity=None,
                     )
                     first = cache.insert(
                         InsertParams(
@@ -565,6 +567,7 @@ class TestRadixCache(CustomTestCase):
             kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0),
             extra_key=None,
             cache_salt=None,
+            media_prefix_identity=None,
             _user_cache_salt=None,
             priority=0,
             last_node=cache.root_node,
@@ -618,6 +621,7 @@ class TestRadixCache(CustomTestCase):
             kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0),
             extra_key=None,
             cache_salt=None,
+            media_prefix_identity=None,
             _user_cache_salt=None,
             priority=priority,
             last_node=cache.root_node,
