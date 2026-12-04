@@ -320,6 +320,9 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Qwen4 on SM120: fold each gated hyper-connection combine into the next
+    # stage's mix for 1..16 rows (decode and speculative verify).
+    SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
@@ -1746,6 +1749,12 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # SM120 auto BF16 GEMM backend: low-M projections use the PDL GEMV that
+    # loads its weights before waiting on the previous kernel.
+    SGLANG_DISABLE_SM120_PDL_GEMV = EnvBool(False)
+    # QSA decode/verify on SM120 attends straight from the FP4 or BF16 KV pool
+    # instead of gathering the selected rows into a scratch for paged decode.
+    SGLANG_DISABLE_SM120_QSA_SPARSE_DECODE = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1753,6 +1762,9 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # NVFP4 Marlin MoE on SM120 with 2..8 tokens (speculative verify) runs the
+    # fused Marlin-layout kernels instead of align + Marlin + act + Marlin + sum.
+    SGLANG_DISABLE_SM120_NVFP4_MOE_LOWM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
