@@ -566,6 +566,58 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertEqual(config.swa_max_total_num_tokens, 91)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
+    def test_swa_request_cap_counts_pipeline_microbatches(self):
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+
+        _publish_config(
+            self,
+            max_running_requests=8,
+            chunked_prefill_size=8192,
+            disable_overlap_schedule=True,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+            disaggregation_mode="prefill",
+        )
+        # Every live request keeps its window and page slack. Each pipeline
+        # microbatch can additionally retain a full chunk until its result
+        # arrives from the final stage, even with overlap scheduling disabled.
+        request_slots = (128 + 4 + 256 + 256) * 8
+        for pp_size, async_depth in ((1, 0), (2, 0), (2, 1), (4, 2)):
+            with (
+                self.subTest(pp_size=pp_size, async_depth=async_depth),
+                mock_cpu_env(),
+                get_parallel().override(
+                    pp_size=pp_size, pp_async_batch_depth=async_depth
+                ),
+            ):
+                cap = compute_swa_request_cap(page_size=256, window=128, attn_dp_size=1)
+            self.assertEqual(cap, request_slots + (pp_size + async_depth) * 8192 + 256)
+
+    def test_swa_request_cap_pipeline_pool_stays_within_memory_budget(self):
+        available = 1_000_000
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            disable_radix_cache=True,
+            chunked_prefill_size=16,
+            sliding_window_size=8,
+            page_size=4,
+            max_running_requests=8,
+            disaggregation_mode="prefill",
+            disable_overlap_schedule=True,
+        )
+        with mock_cpu_env(), get_parallel().override(pp_size=4, pp_async_batch_depth=2):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            config = cfg.calculate_pool_sizes(available, page_size=4)
+        self.assertEqual(config.swa_max_total_num_tokens, 20 * 8 + 6 * 16 + 4)
+        self.assertLessEqual(_actual_memory_used(mr, config), available)
+
     def test_swa_request_cap_accounts_for_draft_swa_layers(self):
         """Draft SWA tensors consume the same fixed-capacity pool as target SWA."""
         available = 1_000_000
@@ -1365,7 +1417,15 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
     @contextlib.contextmanager
     def _planner(
-        self, layout, option, page_size, index_page_size, ratios, sources, stage=None
+        self,
+        layout,
+        option,
+        page_size,
+        index_page_size,
+        ratios,
+        sources,
+        stage=None,
+        layer_ids=None,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
@@ -1400,6 +1460,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
+        if layer_ids is not None:
+            mr.layer_info.layer_ids = layer_ids
+            mr.layer_info.num_effective_layers = len(layer_ids)
         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
         with (
             patch(
@@ -1457,9 +1520,39 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         )
         state = sum(
             pool._make_pair_state_pool(False).kv_score_buffer.kv_score.nbytes
-            for _ in pool.sources_by_ratio.get(2, ())
+            for _ in range(planner.stage_c2_producer_count)
         )
         return main, index, state
+
+    def test_remote_replica_pages_are_priced_without_producer_state(self):
+        # Remote KV/index pages occupy memory; their pending-pair state does not.
+        for layer_ids, producers in (((2, 4), 0), ((1, 4), 1)):
+            with (
+                self.subTest(layer_ids=layer_ids),
+                self._planner(
+                    "v41",
+                    None,
+                    256,
+                    128,
+                    [0, 2, 2, 2, 2],
+                    [1, 3],
+                    layer_ids=layer_ids,
+                ) as planner,
+            ):
+                self.assertEqual(planner.num_layers_total, 2)
+                self.assertEqual(planner.stage_owner_layers, {2: [1, 3]})
+                self.assertEqual(planner.stage_c2_producer_count, producers)
+                small = self._allocated_bytes(planner, 0, "v41", None)
+                large = self._allocated_bytes(planner, 512, "v41", None)
+                self.assertEqual(
+                    planner.bytes_per_full_token * 512, sum(large) - sum(small)
+                )
+                self.assertEqual(planner._get_c2_state_fixed_bytes(2), small[2])
+                budget = sum(large)
+                config = planner.calculate_pool_sizes(budget, 256)
+                self.assertEqual(config.max_total_num_tokens, 512)
+                smaller = planner.calculate_pool_sizes(budget - 1, 256)
+                self.assertEqual(smaller.max_total_num_tokens, 256)
 
     def test_low_ratio_coefficient_matches_allocated_growth(self):
         for layout, option in (("v4", None), ("v41", "fp8"), ("v41", None)):
