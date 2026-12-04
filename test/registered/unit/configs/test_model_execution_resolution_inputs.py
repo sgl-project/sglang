@@ -24,9 +24,6 @@ from sglang.srt.layers.moe.utils import (
     initialize_moe_config,
     resolve_shared_experts_config,
 )
-from sglang.srt.model_executor.model_runner_components.load_model_utils import (
-    legacy_gpu_dtype,
-)
 from sglang.srt.runtime_context import get_context, install_model_execution_configs
 from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -121,36 +118,6 @@ class TestResolutionInputs(CustomTestCase):
             layout, quant = self._resolve(_GatedModel)
             self.assertTrue(layout.fusion_disabled)
             quant.assert_not_called()
-
-    def test_layout_is_resolved_in_the_dtype_the_runner_builds_in(self):
-        self.assertIsNone(legacy_gpu_dtype("cpu"))
-        seen = []
-
-        def resolve(model_config, load_config):
-            seen.append(model_config.dtype)
-            return SharedExpertsConfig()
-
-        model_config = SimpleNamespace(dtype=torch.bfloat16)
-        with (
-            get_context().override_server_args(),
-            mock.patch("torch.cuda.get_device_capability", return_value=(7, 5)),
-            mock.patch(
-                "sglang.srt.runtime_context.get_device",
-                return_value=SimpleNamespace(device="cuda"),
-            ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.resolve_model_shared_experts",
-                resolve,
-            ),
-        ):
-            self.assertEqual(legacy_gpu_dtype("cuda"), torch.float16)
-            initialize_moe_config()
-            resolve_role_shared_experts(
-                ModelRole.TARGET, model_config, build_moe_backends(ModelRole.TARGET)
-            )
-        self.assertEqual(seen, [torch.float16])
-        # The scheduler's own config keeps its dtype; the runner downgrades it.
-        self.assertEqual(model_config.dtype, torch.bfloat16)
 
 
 class _EaglePlugin(CustomSpecAlgo):

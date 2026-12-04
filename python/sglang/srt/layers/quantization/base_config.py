@@ -191,7 +191,7 @@ class QuantizationConfig(ABC):
     def get_min_capability(cls) -> int:
         """Minimum GPU capability to support the quantization method.
 
-        E.g., 70 for Volta, 75 for Turing, 80 for Ampere.
+        E.g., 80 for Ampere, 90 for Hopper, 100 for Blackwell.
         This requirement is due to the custom CUDA kernels used by the
         quantization method.
         """

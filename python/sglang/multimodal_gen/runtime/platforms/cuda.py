@@ -771,7 +771,7 @@ class CudaPlatformBase(Platform):
         cls, target_backend: AttentionBackendEnum, head_size: int, dtype: torch.dtype
     ) -> str:
         if not cls.has_device_capability(80):
-            logger.info("Cannot use FlashAttention backend for Volta and Turing GPUs.")
+            logger.info("Cannot use FlashAttention backend below sm80.")
             target_backend = AttentionBackendEnum.TORCH_SDPA
         elif dtype not in (torch.float16, torch.bfloat16):
             logger.info(

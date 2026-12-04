@@ -153,50 +153,6 @@ void cutlass_int8_scaled_mm(
 }
 
 template <typename ElementOutput, typename ArchTag, typename InstructionShape>
-void sm75_dispatch_shape(
-    torch::Tensor& out,
-    const torch::Tensor& mat_a,
-    const torch::Tensor& mat_b,
-    const torch::Tensor& scales_a,
-    const torch::Tensor& scales_b,
-    const c10::optional<torch::Tensor>& bias) {
-  int m = mat_a.size(0);
-  if (m <= 32) {
-    cutlass_int8_scaled_mm<
-        ElementOutput,
-        ArchTag,
-        cutlass::gemm::GemmShape<32, 128, 64>,
-        cutlass::gemm::GemmShape<32, 64, 64>,
-        InstructionShape,
-        2>(out, mat_a, mat_b, scales_a, scales_b, bias);
-  } else if (m <= 64) {
-    cutlass_int8_scaled_mm<
-        ElementOutput,
-        ArchTag,
-        cutlass::gemm::GemmShape<64, 128, 128>,
-        cutlass::gemm::GemmShape<64, 64, 64>,
-        InstructionShape,
-        2>(out, mat_a, mat_b, scales_a, scales_b, bias);
-  } else if (m <= 256) {
-    cutlass_int8_scaled_mm<
-        ElementOutput,
-        ArchTag,
-        cutlass::gemm::GemmShape<128, 128, 128>,
-        cutlass::gemm::GemmShape<64, 64, 64>,
-        InstructionShape,
-        2>(out, mat_a, mat_b, scales_a, scales_b, bias);
-  } else {
-    cutlass_int8_scaled_mm<
-        ElementOutput,
-        ArchTag,
-        cutlass::gemm::GemmShape<128, 128, 64>,
-        cutlass::gemm::GemmShape<64, 64, 64>,
-        InstructionShape,
-        2>(out, mat_a, mat_b, scales_a, scales_b, bias);
-  }
-}
-
-template <typename ElementOutput, typename ArchTag, typename InstructionShape>
 void sm80_dispatch_shape(
     torch::Tensor& out,
     const torch::Tensor& mat_a,
@@ -698,11 +654,7 @@ torch::Tensor int8_scaled_mm(
 
   auto sm_version = getSMVersion();
 
-  if (sm_version >= 75 && sm_version < 80) {
-    TORCH_CHECK(out_dtype == torch::kHalf, "out_dtype must be Half for SM75");
-    sm75_dispatch_shape<cutlass::half_t, cutlass::arch::Sm75, cutlass::gemm::GemmShape<8, 8, 16>>(
-        out, mat_a, mat_b, scales_a, scales_b, bias);
-  } else if (sm_version >= 80 && sm_version < 90) {
+  if (sm_version >= 80 && sm_version < 90) {
     // sm86/sm89 has a much smaller shared memory size (100K) than sm80 (160K)
     if (sm_version == 86 || sm_version == 89) {
       if (out_dtype == torch::kBFloat16) {

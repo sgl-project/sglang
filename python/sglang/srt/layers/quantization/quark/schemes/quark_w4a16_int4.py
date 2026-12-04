@@ -70,7 +70,7 @@ class QuarkW4A16Int4(QuarkLinearScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 75
+        return 80
 
     def create_weights(
         self,

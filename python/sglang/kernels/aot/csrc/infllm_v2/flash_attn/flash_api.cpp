@@ -222,12 +222,9 @@ std::vector<at::Tensor> mha_varlen_fwd_stage1(
   at::cuda::CUDAGuard device_guard{q.device()};
 
   auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
-  // bool is_sm75 = cc_major == 7 && cc_minor == 5;
   bool is_sm8x = cc_major == 8 && cc_minor >= 0;
   bool is_sm90 = cc_major == 9 && cc_minor == 0;
   // TORCH_CHECK(is_sm90 || is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
-  // We will support Turing in the near future
-  // TORCH_CHECK(is_sm90 || is_sm8x || is_sm75, "FlashAttention only supports Turing GPUs or newer.");
 
   auto q_dtype = q.dtype();
   TORCH_CHECK(

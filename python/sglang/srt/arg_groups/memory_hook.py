@@ -113,7 +113,7 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if gpu_mem is not None:
         if gpu_mem < 20 * 1024:
-            # T4, 4080
+            # RTX 4080
             # (chunked_prefill_size 2k, max_bs 8)
             if cfg.chunked_prefill_size is None:
                 declare_resolution(

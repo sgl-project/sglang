@@ -7,7 +7,7 @@ channel INT8 weights, with interchangeable weight and scale tensors. ``auto``
 picks SGLang's JIT-compiled fused ``convrot_int8`` ops where they build and run
 (CC 9.0, 10.0, 12.0 and 12.1 with a CUDA toolchain; group size 64, 128, 256 or
 512; output width a multiple of 8) and ``comfy_kitchen.int8_linear`` otherwise
-(Turing and later; group size 16, 64 or 256; the load fails with an install hint
+(CC 8.0 and later; group size 16, 64 or 256; the load fails with an install hint
 when the package is missing). Only a layer whose output width the JIT epilogue
 cannot store falls to comfy_kitchen or, without it, stays BF16.
 """
@@ -170,9 +170,8 @@ class ConvRotInt8Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # INT8 tensor cores land on Turing (comfy_kitchen); the JIT backend
-        # checks its own table when it is selected.
-        return 75
+        # The JIT backend checks its own table when it is selected.
+        return 80
 
     @classmethod
     def get_config_filenames(cls) -> list[str]:

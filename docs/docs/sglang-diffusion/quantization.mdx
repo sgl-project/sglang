@@ -127,7 +127,7 @@ backend.
       <td><code>--component-quantizations.&lt;component&gt; convrot_int8</code></td>
       <td>MiniMax-H3, Qwen-Image, Qwen-Image-Edit (quality-validated); other BF16 DiTs load but are not quality-validated</td>
       <td>SGLang JIT ops (bundled, need nvcc) or <code>comfy-kitchen</code></td>
-      <td>Data-free INT8 ConvRot W8A8 at load time, per layer on the fused JIT-compiled ops (CC 9.0, 10.0, 12.0, 12.1) or on <code>comfy_kitchen.int8_linear</code> (Turing+); <code>SGLANG_DIFFUSION_CONVROT_INT8_BACKEND</code> forces one. Layers whose input dim is not divisible by the group size stay in BF16. TP, LoRA, FSDP and memory notes under ConvRot INT8 below.</td>
+      <td>Data-free INT8 ConvRot W8A8 at load time, per layer on the fused JIT-compiled ops (CC 9.0, 10.0, 12.0, 12.1) or on <code>comfy_kitchen.int8_linear</code> (CC 8.0+); <code>SGLANG_DIFFUSION_CONVROT_INT8_BACKEND</code> forces one. Layers whose input dim is not divisible by the group size stay in BF16. TP, LoRA, FSDP and memory notes under ConvRot INT8 below.</td>
     </tr>
     <tr>
       <td><code>fp8</code> (offline quantization)</td>
@@ -207,7 +207,7 @@ backend.
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
       <td>Native DiTs and encoders with matching parameter mappings; MiniMax-H3 FL2VA / Ref2VA DiTs and Qwen3-VL encoder layouts are recognized</td>
       <td><code>comfy-kitchen</code></td>
-      <td>Auto-detected; omit <code>--quantization</code>. Each layer dispatches to its serialized W4A4 or INT8 ConvRot kernel. CUDA requires SM75+; TP must preserve each format's quantization and ConvRot group boundaries. Offload is supported and FSDP is not.</td>
+      <td>Auto-detected; omit <code>--quantization</code>. Each layer dispatches to its serialized W4A4 or INT8 ConvRot kernel. CUDA requires SM80+; TP must preserve each format's quantization and ConvRot group boundaries. Offload is supported and FSDP is not.</td>
     </tr>
     <tr>
       <td><code>comfy-nvfp4</code></td>
@@ -468,8 +468,8 @@ weights and per-row scales, so the choice is made per layer at load time:
   GELU(tanh) into the rotate kernel; both are bitwise identical to the
   per-linear ops.
 - `comfy_kitchen`: `comfy_kitchen.int8_linear` from the optional
-  `comfy-kitchen` package (`pip install comfy-kitchen`). Turing and later
-  (SM75); group size 16, 64 or 256.
+  `comfy-kitchen` package (`pip install comfy-kitchen`). CC 8.0 and later;
+  group size 16, 64 or 256.
 
 The default `auto` takes `jit` wherever its ops build and run (no CUDA
 toolchain, or a failed build, counts as unavailable and is logged) and

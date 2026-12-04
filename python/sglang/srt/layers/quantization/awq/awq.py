@@ -199,13 +199,12 @@ class AWQConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # The AWQ kernel only supports Turing or newer GPUs.
         if _is_npu:
             raise NotImplementedError(
                 'NPU hardware does not support "get_min_capability" feature.'
             )
         else:
-            return 75
+            return 80
 
     @staticmethod
     def get_config_filenames() -> List[str]:

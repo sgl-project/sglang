@@ -203,10 +203,10 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
+    check_cuda_capability_supported,
     dist_barrier_after_load,
     load_kv_cache_scales,
     load_model_with_memory_saver,
-    maybe_downgrade_dtype_for_legacy_gpu,
     maybe_enable_ipc_weight_cache,
     maybe_precompile_model_kernels_after_loading,
     maybe_register_debug_tensor_dump_hook,
@@ -1496,7 +1496,7 @@ class ModelRunner:
         if self.device != "cpu":
             torch.set_num_threads(1)
         if self.device == "cuda":
-            maybe_downgrade_dtype_for_legacy_gpu(model_config=self.model_config)
+            check_cuda_capability_supported()
 
         set_cuda_arch()
         # before the model looks up an aiter GEMM or fused-MoE config

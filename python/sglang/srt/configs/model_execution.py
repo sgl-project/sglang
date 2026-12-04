@@ -9,7 +9,6 @@ code reads a ``get_model()`` leaf without knowing which model it serves.
 from __future__ import annotations
 
 import contextlib
-import copy
 import enum
 import functools
 from types import MappingProxyType
@@ -145,20 +144,13 @@ def resolve_role_shared_experts(
     it with."""
     from sglang.srt.model_executor.model_runner_components.load_model_utils import (
         build_model_selection_load_config,
-        legacy_gpu_dtype,
     )
     from sglang.srt.model_loader.loader import resolve_model_shared_experts
-    from sglang.srt.runtime_context import get_device, get_model, get_spec
+    from sglang.srt.runtime_context import get_model, get_spec
 
     load_format = (
         get_spec().speculative_draft_load_format if role is ModelRole.DRAFT else None
     )
-    # The runner builds the model in the dtype this device supports; its quant
-    # config is validated against that dtype, so resolve with the same one.
-    runner_dtype = legacy_gpu_dtype(get_device().device)
-    if runner_dtype is not None:
-        model_config = copy.copy(model_config)
-        model_config.dtype = runner_dtype
     with get_model().override(moe_backends=moe_backends):
         return resolve_model_shared_experts(
             model_config, build_model_selection_load_config(load_format)

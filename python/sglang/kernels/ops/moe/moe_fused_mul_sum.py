@@ -93,7 +93,7 @@ def _heuristic_config(
     is_fp32 = element_size > 2
     major, _ = get_device_capability()
     is_sm90_plus = major is not None and major >= 9
-    is_sm80_before = major is None or major < 8
+    is_unknown_arch = major is None
 
     if is_sm90_plus:
         # SM90/SM100+: prefer small tiles + many CTAs.
@@ -129,7 +129,7 @@ def _heuristic_config(
 
     if is_fp32:
         max_block_k = 256
-    elif is_sm80_before or is_sm90_plus:
+    elif is_unknown_arch or is_sm90_plus:
         max_block_k = 512
     else:
         max_block_k = 1024
@@ -142,7 +142,7 @@ def _heuristic_config(
     else:
         num_warps = max(4, min(16, total // 256))
 
-    if is_sm80_before:
+    if is_unknown_arch:
         num_warps = min(num_warps, 8)
         num_stages = 2
     elif is_sm90_plus:

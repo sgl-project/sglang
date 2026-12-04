@@ -4,9 +4,9 @@
 # `CUDA_ARCH_FLAGS`.
 #
 # Example:
-#   CMAKE_CUDA_FLAGS="-Wall -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75"
+#   CMAKE_CUDA_FLAGS="-Wall -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90"
 #   clear_cuda_arches(CUDA_ARCH_FLAGS)
-#   CUDA_ARCH_FLAGS="-gencode arch=compute_70,code=sm_70;-gencode arch=compute_75,code=sm_75"
+#   CUDA_ARCH_FLAGS="-gencode arch=compute_80,code=sm_80;-gencode arch=compute_90,code=sm_90"
 #   CMAKE_CUDA_FLAGS="-Wall"
 #
 macro(clear_cuda_arches CUDA_ARCH_FLAGS)

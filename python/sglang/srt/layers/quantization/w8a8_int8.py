@@ -88,7 +88,7 @@ class W8A8Int8Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 75
+        return 80
 
     @classmethod
     def get_name(self) -> str:

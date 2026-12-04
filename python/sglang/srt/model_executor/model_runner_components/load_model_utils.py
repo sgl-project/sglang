@@ -35,7 +35,6 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
-    get_context,
     get_exec,
     get_model,
     get_observability,
@@ -121,26 +120,13 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
     startup_weight_load: Any | None = None
 
 
-def legacy_gpu_dtype(device: str) -> torch.dtype | None:
-    """float16 on a CUDA device below sm80, which lacks bfloat16; None where the
-    model keeps its configured dtype."""
-    if device == "cuda" and torch.cuda.get_device_capability()[0] < 8:
-        return torch.float16
-    return None
-
-
-def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
-    if legacy_gpu_dtype("cuda") is not None:
-        logger.info(
-            "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
+def check_cuda_capability_supported() -> None:
+    major, minor = torch.cuda.get_device_capability()
+    if major < 8:
+        raise RuntimeError(
+            f"SGLang requires an NVIDIA GPU with compute capability 8.0 (sm80) "
+            f"or newer; found {major}.{minor}."
         )
-
-        # Device-driven, so every runner in the process resolves the same way;
-        # the per-runner truth is model_config.dtype, this is the record.
-        get_context().override("ModelRunner._sm80_dtype_fallback", dtype="float16")
-        model_config.dtype = torch.float16
-        if torch.cuda.get_device_capability()[1] < 5:
-            raise RuntimeError("SGLang only supports sm75 and above.")
 
 
 def maybe_trigger_remote_instance_nccl_send_group(
