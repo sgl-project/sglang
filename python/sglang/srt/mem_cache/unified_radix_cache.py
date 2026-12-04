@@ -5001,14 +5001,19 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
         if self._anchor_load_in_flight(req.best_match_node):
             return True
-        # A host-only Mamba hit alone has no transfer until the load takes the
-        # request's state slot, and claims no node another load could pin.
-        if self._mamba_host_only_checkpoint() and not (
-            req.host_hit_length or any(req.window_host_hit_lengths.values())
+        # `load_back` takes a Mamba state slot before it builds the transfers,
+        # and a transfer into that slot lets a short KV suffix load too.
+        state_slot = req.kv.mamba_pool_idx
+        mamba = self.components.get(ComponentType.MAMBA)
+        if mamba is not None and mamba.takes_load_back_slot(
+            req.best_match_node, req=req
         ):
-            return False
+            # A stand-in: the spec is only inspected, never run.
+            state_slot = torch.tensor(0, dtype=torch.int64)
         return self._transfers_nothing(
-            *self.tree_core.build_load_back_spec(req.best_match_node, req=req)
+            *self.tree_core.build_load_back_spec(
+                req.best_match_node, mamba_pool_idx=state_slot
+            )
         )
 
     def load_back_is_cache_owned(self) -> bool:

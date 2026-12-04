@@ -965,6 +965,38 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         self._release_ongoing_load_back_locks(cache)
 
     @requires_full_mamba_ps1
+    def test_host_only_slot_transfer_unblocks_a_short_kv_load_back(self):
+        """A KV suffix under the load-back threshold still loads beside a
+        host-only Mamba state, so the probe must not call it blocked before the
+        request has a state slot."""
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture(
+            tree_core_backend="python"
+        )
+        chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
+        if len(chain) < 3:
+            self.skipTest("chain too short")
+        leaf = chain[-1]
+        self._backup_node(cache, leaf)
+        cache.evict(EvictParams(num_tokens=node_key_length(cache, leaf)))
+        cache.load_back_threshold = node_key_length(cache, leaf) + 1
+
+        req = self._make_req(req_to_token_pool)
+        req_to_token_pool.mamba_allocator.free(req.kv.mamba_pool_idx.unsqueeze(0))
+        req.kv.mamba_pool_idx = None
+        req.last_node = cache.root_node_handle()
+        req.best_match_node = leaf
+        with mock.patch.object(
+            cache.components[ComponentType.MAMBA],
+            "_mamba_host_only_checkpoint",
+            return_value=True,
+        ):
+            self.assertFalse(cache.load_back_blocked(req))
+            self.assertIsNone(req.kv.mamba_pool_idx)
+            self.assertTrue(cache.load_back(leaf, req=req))
+            self._finish_pending_loads(cache)
+        self._release_ongoing_load_back_locks(cache)
+
+    @requires_full_mamba_ps1
     def test_prepare_load_back_mamba(self):
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
         chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
@@ -1118,11 +1150,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         # Anchor `b` rejects its whole spec: its SWA window claims pinned `a`.
         # Preemption must hear of it before it releases anyone for `b`.
         req = SimpleNamespace(
-            best_match_node=b,
-            rid="r",
-            kv=SimpleNamespace(mamba_pool_idx=None),
-            host_hit_length=cache.page_size,
-            window_host_hit_lengths={},
+            best_match_node=b, rid="r", kv=SimpleNamespace(mamba_pool_idx=None)
         )
         self.assertTrue(cache.load_back_blocked(req))
         kv_xfer, comp_xfers = cache.tree_core.build_load_back_spec(b)
