@@ -62,10 +62,11 @@ on:
         type: choice
         options: [none, all, tp8-c1, tp8-c4, tp8-dcp8-c8, tp8-dcp8-c16, tp8-dcp8-c24, tp8-dcp8-c32, tp8-dcp8-c48, tp8-dcp8-c56]
       fixed_length_bench:
-        description: 'Fixed-length bench model to run: qwen35-fp8, qwen35-mxfp4, or all (none: skip the bench)'
+        description: 'Fixed-length bench model to run (none: skip the bench)'
         required: false
         default: 'none'
-        type: string
+        type: choice
+        options: [none, all, qwen35-fp8, qwen35-mxfp4]
       fixed_length_bench_cell:
         description: 'One server cell of that model, e.g. tp4-c16 (empty: every cell)'
         required: false
@@ -692,7 +693,8 @@ jobs:
   # which runs the model's server cells one after another on one node: 2-3 h
   # for a Qwen3.5 model. The test file is the only place a model's servers and
   # concurrencies are written; adding a model is its test file and its name in
-  # the list below. Every cell gates on GSM8K before it measures.
+  # the input's options and the list below. Every cell gates on GSM8K before it
+  # measures. Unlike the curves above, no loading env is added to the recipes.
   # ============================================================================
   fixed-length-bench-mi35x:
     name: ${{ matrix.model }}-fixed-length-bench-mi35x

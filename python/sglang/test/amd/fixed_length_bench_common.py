@@ -37,10 +37,14 @@ from typing import Callable
 import msgspec
 import requests
 
-from sglang.srt.utils import find_local_repo_dir, kill_process_tree
+from sglang.srt.utils import find_local_repo_dir
 from sglang.test.amd.fixed_length_bench_report import render_markdown
 from sglang.test.sgl_eval_utils import run_sgl_eval
-from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, popen_launch_server
+from sglang.test.test_utils import (
+    DEFAULT_URL_FOR_TEST,
+    popen_launch_server,
+    terminate_and_kill_process_tree,
+)
 
 # The model whose test file runs, and optionally the one cell of it to run.
 SELECTED_MODEL = os.environ.get("FIXED_LENGTH_BENCH_MODEL", "")
@@ -175,7 +179,9 @@ def _run_cell(
         server = popen_launch_server(
             model,
             base_url,
-            timeout=min(SERVER_LAUNCH_TIMEOUT, deadline - time.monotonic()),
+            # Half of what is left: in CI the launcher can start the server
+            # twice, offline and then online, each with this timeout.
+            timeout=min(SERVER_LAUNCH_TIMEOUT, (deadline - time.monotonic()) / 2),
             # A copy: the launcher appends its own flags to the list.
             other_args=list(cell.server_args),
             env=cell.env,
@@ -215,10 +221,15 @@ def _run_cell(
         if not isinstance(e, Exception):
             raise
     finally:
-        # Before the kill, which raises when the server outlives its timeout.
         save()
         if server is not None:
-            kill_process_tree(server.pid)
+            try:
+                # SIGTERM first: the next cell needs this server's GPU memory back.
+                terminate_and_kill_process_tree(server)
+            except Exception as e:
+                shutdown = f"shutdown: {type(e).__name__}: {e}"[:300]
+                record["error"] = record["error"] or shutdown
+                save()
 
 
 def _run_points(
