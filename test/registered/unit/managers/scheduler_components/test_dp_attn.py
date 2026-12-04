@@ -391,7 +391,9 @@ class TestDPShutdownVote(CustomTestCase):
     """A ShutdownReq honored on one attention-DP rank reaches every rank
     through that step's MLP-sync gather."""
 
-    def _prepare(self, *, local_stop: bool, peer_stop: bool):
+    def _prepare(
+        self, *, local_stop: bool, peer_stop: bool, peer_full_gc_vote=False, **kwargs
+    ):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=lambda: 1,
@@ -408,6 +410,7 @@ class TestDPShutdownVote(CustomTestCase):
             self.sent_before_gather = adapter.shutdown_vote_sent.value
             peer = local.clone()
             peer[11] = int(peer_stop)
+            peer[13] = int(peer_full_gc_vote)
             output.copy_(torch.stack([local, peer]).flatten())
 
         on_peer_shutdown = Mock()
@@ -426,6 +429,7 @@ class TestDPShutdownVote(CustomTestCase):
             get_require_mlp_sync=lambda: True,
             get_shutting_down=lambda: local_stop,
             on_peer_shutdown=on_peer_shutdown,
+            **kwargs,
         )
         self.last_adapter = adapter
         with (
@@ -485,6 +489,65 @@ class TestDPShutdownVote(CustomTestCase):
         self.assertEqual(info._get_fallback_tensor(device="cpu")[11].item(), 0)
         info.finalize_local()
         self.assertTrue(info.any_shutting_down)
+
+
+class TestDPFullGCVote(CustomTestCase):
+    """A full-GC vote on any rank, a non-leading attention-TP rank included,
+    reaches every rank through the MLP-sync gather."""
+
+    def _any_vote(self, votes):
+        # Two DP groups of two attention-TP ranks; this rank leads the first.
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=2,
+            cp_size=1,
+            num_tokens=1,
+            num_tokens_for_logprob=1,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=False,
+            local_forward_mode=ForwardMode.DECODE.value,
+            full_gc_vote=votes[0],
+        )
+
+        def fake_exchange(output, local, group, **_):
+            rows = [local.clone() for _ in votes]
+            for row, vote in zip(rows, votes):
+                row[13] = int(vote)
+            output.copy_(torch.stack(rows).flatten())
+
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(
+                active_ranks_cpu=torch.ones(len(votes), dtype=torch.int64)
+            )
+        )
+        with (
+            patch.object(dp_attn, "get_parallel", return_value=parallel),
+            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
+        ):
+            info.all_gather(device="cpu", group=object())
+        return info.any_full_gc_vote
+
+    def test_a_peer_vote_collects_on_this_rank(self):
+        for peer_vote in (False, True):
+            with self.subTest(peer_vote=peer_vote):
+                collect = Mock()
+                TestDPShutdownVote._prepare(
+                    self,
+                    local_stop=False,
+                    peer_stop=False,
+                    peer_full_gc_vote=peer_vote,
+                    get_full_gc_vote=lambda: False,
+                    on_full_gc_vote=collect,
+                )
+                self.assertEqual(collect.call_count, int(peer_vote))
+
+    def test_any_rank_vote_reaches_every_rank(self):
+        self.assertFalse(self._any_vote([False, False, False, False]))
+        self.assertTrue(self._any_vote([False, True, False, False]))
+        self.assertTrue(self._any_vote([True, False, False, False]))
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)

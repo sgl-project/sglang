@@ -289,7 +289,7 @@ from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
 )
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
-from sglang.srt.managers.scheduler_components.gc_freezer import GCFreezer
+from sglang.srt.managers.scheduler_components.gc_controller import GCController
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
@@ -813,8 +813,8 @@ class Scheduler(
 
         self.maybe_init_mm_feature_receive_budget()
 
-        # Before the DP-attention adapter, which runs its lockstep GC hook.
-        self.init_gc_freezer()
+        # Before the DP-attention adapter, which carries its full-GC votes.
+        self.init_gc_controller()
         self.init_dp_attn_adapter()
 
         self.init_pool_stats_observer()
@@ -2953,7 +2953,7 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
-            **self.gc_freezer.dp_gather_callbacks(),
+            **self.gc_controller.full_gc_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
         )
 
@@ -3036,15 +3036,14 @@ class Scheduler(
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
 
-    def init_gc_freezer(self) -> None:
-        """Freeze the heap when idle; warn on heap growth and frozen garbage;
-        with attention-DP batch gathers, run full collections in lockstep."""
+    def init_gc_controller(self) -> None:
+        """Freeze the heap when idle; warn on heap growth and frozen garbage; with
+        attention-DP gathers, run full collections on every rank at once."""
         num_dp_ranks = get_parallel().num_dp_ranks
-        self.gc_freezer = GCFreezer(
+        self.gc_controller = GCController(
             freeze_on_idle_secs=get_device().gc_freeze_on_idle_secs,
-            dp_lockstep=num_dp_ranks > 1
+            sync_full_gc=num_dp_ranks > 1
             and not should_skip_scheduler_all_gather(num_dp_ranks),
-            gc_threshold=get_device().gc_threshold,
         )
 
     def init_rank_consensus_checker(self) -> None:
@@ -6483,7 +6482,7 @@ class Scheduler(
             self.token_to_kv_pool_allocator.flush_opportunistic()
 
         self.invariant_checker.run(CheckPhase.IDLE)
-        self.gc_freezer.on_idle(self.forward_ct)
+        self.gc_controller.on_idle(self.forward_ct)
 
         # metrics every 30s
         self.metrics_reporter._maybe_log_idle_metrics()
@@ -6775,7 +6774,7 @@ class Scheduler(
             if self.metrics_reporter.is_stats_logging_rank:
                 logger.info("Cache flushed successfully!")
             self.invariant_checker.run(CheckPhase.FLUSH)
-            self.gc_freezer.on_cache_reset()
+            self.gc_controller.on_cache_reset()
             success = True
         else:
             logging.warning(

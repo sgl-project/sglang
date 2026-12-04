@@ -177,14 +177,14 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
-    # This rank's lockstep GC pause right before this gather (see DPGCPauseColumn).
-    gc_pause_us: int = 0
+    # This rank's interpreter is due a full collection (see DPFullGCVote).
+    full_gc_vote: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
-    max_gc_pause_us: int = 0
+    any_full_gc_vote: bool = False
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -211,7 +211,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
-                self.gc_pause_us,
+                int(self.full_gc_vote),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -235,7 +235,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
-                0,  # gc_pause_us
+                0,  # full_gc_vote
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -254,7 +254,7 @@ class MLPSyncBatchInfo:
         self.global_attention_pairs = [self.attention_pairs]
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
-        self.max_gc_pause_us = self.gc_pause_us
+        self.any_full_gc_vote = self.full_gc_vote
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -345,8 +345,8 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
-        # Every rank's, not only each DP group's leading rank: all of them pause.
-        self.max_gc_pause_us = int(global_info_cpu[..., 13].max())
+        # Every rank's vote, not only each DP group's leading rank's.
+        self.any_full_gc_vote = bool(global_info_cpu[..., 13].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -606,16 +606,16 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
-class DPGCPauseColumn:
-    """This rank's pause in us; after the gather, the longest pause and whether
-    any rank has tokens, the same on every rank."""
+class DPFullGCVote:
+    """Carries a rank's due full collection through the MLP-sync gather. Every
+    rank collects after a gather in which any rank voted, so the ranks pause
+    together instead of each stalling the others' next gather."""
 
-    __slots__ = ("local", "max", "any_tokens")
+    __slots__ = ("local", "any")
 
-    def __init__(self, local: int) -> None:
+    def __init__(self, local: bool) -> None:
         self.local = local
-        self.max: Optional[int] = None
-        self.any_tokens: Optional[bool] = None
+        self.any = local
 
 
 class DPShutdownVoteSent:
@@ -652,7 +652,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
-    gc_pause_column: Optional[DPGCPauseColumn] = None,
+    full_gc_vote: Optional[DPFullGCVote] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -775,7 +775,7 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
-        gc_pause_us=gc_pause_column.local if gc_pause_column is not None else 0,
+        full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
     )
 
     if num_dp_ranks == 1:
@@ -794,9 +794,8 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
-    if gc_pause_column is not None and metadata_ready:
-        gc_pause_column.max = mlp_sync_info.max_gc_pause_us
-        gc_pause_column.any_tokens = max(mlp_sync_info.global_num_tokens) > 0
+    if full_gc_vote is not None and metadata_ready:
+        full_gc_vote.any = mlp_sync_info.any_full_gc_vote
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -881,9 +880,10 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
-    before_gather: Optional[Callable[[], None]] = None
-    get_gc_pause_us: Callable[[], int] = lambda: 0
-    after_gather: Optional[Callable[[int, bool], None]] = None
+    # Whether this rank is due a full collection, and the collection that runs
+    # after a gather in which any rank voted (see DPFullGCVote).
+    get_full_gc_vote: Callable[[], bool] = lambda: False
+    on_full_gc_vote: Optional[Callable[[], object]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -909,8 +909,6 @@ class SchedulerDPAttnAdapter:
         self.sync_wait_carry.seconds = 0.0
 
     def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
-        if self.before_gather is not None:
-            self.before_gather()
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -922,7 +920,7 @@ class SchedulerDPAttnAdapter:
 
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
-        gc_pause_column = DPGCPauseColumn(self.get_gc_pause_us())
+        full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -935,12 +933,12 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
-            gc_pause_column=gc_pause_column,
+            full_gc_vote=full_gc_vote,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
-        if gc_pause_column.max is not None and self.after_gather is not None:
-            self.after_gather(gc_pause_column.max, gc_pause_column.any_tokens)
+        if full_gc_vote.any and self.on_full_gc_vote is not None:
+            self.on_full_gc_vote()
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (
