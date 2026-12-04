@@ -771,8 +771,8 @@ def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
         what = "a platform other than CUDA (it needs CUDA virtual memory management)"
     elif get_exec().kernel.dsv4_attn_backend in ("flashmla_mega", "trtllm"):
         what = (
-            f"--dsv4-attn-backend {get_exec().kernel.dsv4_attn_backend} (its KV "
-            "layout is not V4; DeepSeek-V4.1 needs --dsv4-attn-backend flashmla)"
+            f"--dsv4-attn-backend {get_exec().kernel.dsv4_attn_backend} (the paged "
+            "ratio-4 pool is read in the V4 KV layout through FlashMLA)"
         )
     if what is not None:
         raise ValueError(
