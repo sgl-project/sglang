@@ -607,5 +607,9 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
+    "prefill_chunk_share_min_tokens",
+    "shortest_prefill_small_bypass_tokens",
+    "shortest_prefill_age_cap_s",
+    "shortest_prefill_hard_age_cap_s",
 )
 # fmt: on
