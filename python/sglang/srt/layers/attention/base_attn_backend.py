@@ -115,7 +115,7 @@ class AttentionBackend(ABC):
 
     supports_ragged_verify_graph: bool = False
     # Whether target verify graph metadata can cover trailing token rows that belong to
-    # no request (SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS).
+    # no request (--speculative-pad-verify-graph-rows).
     supports_padded_verify_graph_rows: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1

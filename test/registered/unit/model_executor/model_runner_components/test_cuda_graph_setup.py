@@ -90,14 +90,13 @@ def test_cp_decode_dispatch_capture_buckets(
 def test_padded_verify_graph_rows_keep_unaligned_buckets():
     """Width-7 verify graphs under attention TP 4: padding keeps bs 5/6/7 as 36/44/52
     token rows and startup sizing covers the widest; with the flag off they drop."""
-    from sglang.srt.environ import envs
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
         get_batch_sizes_to_capture,
         get_decode_graph_row_alignment,
         max_decode_graph_num_tokens,
         padded_graph_num_tokens,
     )
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import get_context, get_spec
 
     model_runner = SimpleNamespace(
         req_to_token_pool=SimpleNamespace(size=7),
@@ -132,7 +131,7 @@ def test_padded_verify_graph_rows_keep_unaligned_buckets():
         ] == [28, 36, 44, 52]
         # The shared logits buffer must hold the widest graph's pad rows too.
         for flag, widest_rows in ((False, 28), (True, 52)):
-            with envs.SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS.override(flag):
+            with get_spec().override(speculative_pad_verify_graph_rows=flag):
                 assert (
                     max_decode_graph_num_tokens(
                         model_runner, 7, gathered_buffer_required=True
