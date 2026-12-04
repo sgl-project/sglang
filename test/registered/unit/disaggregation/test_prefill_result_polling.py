@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from array import array
 from collections import Counter, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -60,30 +60,22 @@ class _StopLoop(Exception):
 
 
 class _Event:
-    def __init__(self, ready=False, recorded=True, ready_after_queries=None):
+    def __init__(self, ready=False, ready_after_queries=None):
         self.ready = ready
-        self.recorded = recorded
         # Finish the copy on the Nth query: a wait that takes no input never
         # reaches `ingest_requests`, where `ready_at` advances.
         self.ready_after_queries = ready_after_queries
         self.queries = 0
         self.synchronizations = 0
         self.blocking_synchronizations = 0
-        self.records = 0
-
-    def record(self):
-        self.recorded = True
-        self.records += 1
 
     def query(self):
-        assert self.recorded, "Polled a copy before submission"
         self.queries += 1
         if self.ready_after_queries is not None:
             self.ready = self.ready or self.queries >= self.ready_after_queries
         return self.ready
 
     def synchronize(self):
-        assert self.recorded, "Waited for a copy before submission"
         self.synchronizations += 1
         if not self.ready:
             self.blocking_synchronizations += 1
@@ -101,14 +93,11 @@ def _batch(forward_iter, reqs=None):
     )
 
 
-def _result(event=None, delayed=False):
-    result = GenerationBatchResult(
+def _result(event=None):
+    return GenerationBatchResult(
         next_token_ids=torch.tensor([11]),
         copy_done=event if event is not None else _Event(),
     )
-    if delayed:
-        result.delay_sample_func = lambda: result
-    return result
 
 
 def _input(batch):
@@ -138,8 +127,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     """Run real scheduling and result handling with controlled intake and GPU events."""
 
     chunked_req = Scheduler.chunked_req
-    launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
-    _copy_result_to_cpu = Scheduler._copy_result_to_cpu
     pause_generation = Scheduler.pause_generation
     _start_pause_window = Scheduler._start_pause_window
     _retract_batches = Scheduler._retract_batches
@@ -210,8 +197,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_hierarchical_cache = False
         self.enable_hicache_storage = False
-        self.enable_overlap = True
-        self.enable_async_d2h_copy = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
             move_bootstrapped=lambda dst: []
@@ -219,12 +204,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
         )
-        self.forward_stream_ctx = nullcontext()
-        self.copy_stream_ctx = nullcontext()
-        self.forward_stream = Mock(spec=["wait_stream"])
-        self.copy_stream = Mock(spec=["wait_stream"])
-        self.schedule_stream = object()
-        self._relay_forward_payload = Mock()
         self.tree_cache = Mock(spec=["flush_pending_backups", "finish"])
         self.batch_result_processor = Mock(
             spec=[
@@ -349,15 +328,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         assert len(self.result_queue) < 2, "Overwrote a live forward's keep-alive slot"
         self.actions.append((self.iteration, "launch", batch.forward_iter))
         batch.add_inflight_step()
-        result = self.results[batch.forward_iter]
-        if result.delay_sample_func is not None:
-
-            def sample():
-                self.actions.append((self.iteration, "sample", batch.forward_iter))
-                return result
-
-            result.delay_sample_func = sample
-        return result
+        return self.results[batch.forward_iter]
 
     war_barrier_is_coarse = True
 
@@ -373,8 +344,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.actions.append((self.iteration, "process_result", batch.forward_iter))
         Scheduler.process_batch_result(self, batch, result)
         event = self.copy_events[batch.forward_iter]
-        assert event.ready and event.recorded
-        assert result.delay_sample_func is None
+        assert event.ready
         self.actions.append((self.iteration, "result", batch.forward_iter))
 
     def process_disagg_prefill_transfer_queue(self):
@@ -524,12 +494,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 with self.subTest(enabled=enabled, shutdown_at=shutdown_at):
                     scheduler = StoppingScheduler(
                         [_batch(1), _batch(2), _batch(3), None],
-                        {
-                            name: _result(
-                                _Event(ready=True, recorded=False), delayed=True
-                            )
-                            for name in (1, 2, 3)
-                        },
+                        {name: _result(_Event(ready=True)) for name in (1, 2, 3)},
                         {},
                     )
                     _run_loop(scheduler, enabled=enabled)
@@ -680,32 +645,6 @@ class TestPrefillResultPolling(CustomTestCase):
                         scheduler.copy_events[1].blocking_synchronizations,
                         int(continuous),
                     )
-
-    def test_delayed_sample_is_submitted_after_predecessor_before_query(self):
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                scheduler = _Scheduler(
-                    [_batch(1), _batch(2)] + [None] * 5,
-                    {
-                        1: _result(_Event(recorded=False), delayed=True),
-                        2: _result(_Event(recorded=False), delayed=True),
-                    },
-                    {1: 4, 2: 5},
-                )
-                _run_loop(scheduler, enabled=enabled)
-                first_done, second_done = (4, 5) if enabled else (1, 2)
-                self.assertIn((0, "sample", 1), scheduler.actions)
-                self.assertLess(
-                    scheduler.actions.index((first_done, "result", 1)),
-                    scheduler.actions.index((first_done, "sample", 2)),
-                )
-                self.assertIn((second_done, "result", 2), scheduler.actions)
-                for name, result in scheduler.results.items():
-                    event = scheduler.copy_events[name]
-                    self.assertEqual(event.records, 1)
-                    self.assertIsNone(result.delay_sample_func)
-                    self.assertEqual(event.synchronizations, 1)
-                    self.assertEqual(event.blocking_synchronizations, int(not enabled))
 
     def test_transfer_retirement_frees_metadata_once_at_the_first_successful_poll(self):
         # The prior request's transfer finishes at iteration 3 while batch 1's
@@ -1021,7 +960,8 @@ class _ForwardLaunched(Exception):
 
 
 class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
-    """Just enough Scheduler state for run_batch to reach the forward launch."""
+    """Just enough Scheduler state for run_batch to reach the forward launch,
+    and for process_prefill_chunk to send a chunk."""
 
     _on_step_launch = Scheduler._on_step_launch
 
@@ -1038,9 +978,18 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
-        self.enable_overlap = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
-        self.send_kv = Mock()
+        # The wait event each send saw on its sender when it was issued.
+        self.send_wait_events = []
+        self.send_kv = Mock(
+            side_effect=lambda req, **kwargs: self.send_wait_events.append(
+                getattr(
+                    getattr(req, "disagg_kv_sender", None),
+                    "_next_send_wait_event",
+                    None,
+                )
+            )
+        )
 
     @property
     def is_generation(self):
@@ -1076,13 +1025,47 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 chunked_req=None,
             )
             with self.subTest(consumer_index=consumer_index):
-                with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+                with (
+                    published_topology(disable_overlap_schedule=True),
+                    envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                ):
                     with self.assertRaises(_ForwardLaunched):
                         Scheduler.run_batch(scheduler, batch)
                 if expect_send:
                     scheduler.send_kv.assert_called_once_with(req, end_idx=128)
                 else:
                     scheduler.send_kv.assert_not_called()
+
+
+class TestIntermediateChunkSend(CustomTestCase):
+    def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
+        """Under PP the loop sends a chunk before it processes the result of
+        the microbatch that computed it, so that forward may still be writing
+        the KV; overlap defers the send to result processing instead."""
+        for pp_size, waits in ((1, False), (2, True)):
+            scheduler = _EarlySendScheduler()
+            scheduler.launch_event = object()
+            req = _Request(
+                prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
+            )
+            scheduler.chunked_req = req
+            scheduler.checkpoint_disagg_prefill = Mock()
+            scheduler.check_bootstrap = lambda req: True
+            with (
+                self.subTest(pp_size=pp_size),
+                published_topology(pp_size=pp_size, disable_overlap_schedule=True),
+            ):
+                scheduler.process_prefill_chunk(
+                    last_batch=None,
+                    running_batch=SimpleNamespace(batch_is_full=True),
+                )
+                scheduler.send_kv.assert_called_once_with(req)
+                (wait_event,) = scheduler.send_wait_events
+                if waits:
+                    # The loop's event for its newest launch, at or after this chunk's.
+                    self.assertIs(wait_event, scheduler.launch_event)
+                else:
+                    self.assertIsNone(wait_event)
 
 
 if __name__ == "__main__":
