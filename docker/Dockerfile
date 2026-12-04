@@ -665,10 +665,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && ( if [ -f python/kernels.lock ]; then mv python/kernels.lock /root/.cache/sglang/; fi ) \
     && ( find /opt/sglang/lib/python3.12/site-packages -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true )
 
-# The image ships no bytecode and a container's own writes die with it; keep it
-# under the cache dir users mount, so a fresh container skips recompiling (~12 s).
-ENV PYTHONPYCACHEPREFIX=/root/.cache/sglang/pyc
-
 ENV SGLANG_RUST_BUILD_MODE=never
 
 
