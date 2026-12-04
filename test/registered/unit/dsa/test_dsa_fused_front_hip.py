@@ -570,7 +570,7 @@ class TestCoreSave(CustomTestCase):
         inner_state = ("q_pe", "k_pe", "q_nope", "k_nope", None, None, None, None)
         with self.assertRaises(_Attended):
             DeepseekMLARocmForwardMixin.forward_absorb_rocm_core(
-                attn, *inner_state, None, None, stored
+                attn, *inner_state, None, None, front_kv_stored=stored
             )
         return attn.attn_mqa.call_args.kwargs["save_kv_cache"]
 

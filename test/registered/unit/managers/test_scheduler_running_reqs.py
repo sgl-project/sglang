@@ -304,13 +304,13 @@ class TestRunningReqsHooks(CustomTestCase):
         s.is_generation = True
         s.enable_unified_memory = False
         s._apply_war_barrier = Mock()
-        s.launch_batch_sample_if_needed = Mock()
         # Scheduling: no admission; every step decodes.
         s.scheduler_stage_metrics = None
         s.process_pending_chunked_abort = Mock()
         s._process_hicache_events = Mock()
         s.require_mlp_sync = False
         s.spec_algorithm = SpeculativeAlgorithm.NGRAM
+        s.is_mixed_chunk = False
         s._should_defer_prefill = Mock(return_value=False)
         s.get_new_batch_prefill = lambda b: NextBatchPlan(None, b)
         s.update_running_batch = lambda b: b
@@ -330,7 +330,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.scripted_scheduler_hook = None
         s.profiler_manager = MagicMock()
         s.forward_sleep_time = None
-        s.enable_overlap = True
         s.sampling_params_pool = SamplingParamsPool(
             num_rows=8, vocab_size=1, device="cpu"
         )
