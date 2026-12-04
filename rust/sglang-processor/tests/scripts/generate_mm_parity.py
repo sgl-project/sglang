@@ -136,12 +136,6 @@ CORPUS = {
 }
 
 
-# Divergences inside Dynamo; tests/mm_parity.rs fails once one is fixed.
-KNOWN_GAPS = {
-    "gray16_40x30.png": "Dynamo rejects 16-bit samples, which PIL's convert('RGB') clips",
-}
-
-
 def corpus_bytes(name):
     path = IMAGES / name
     if not path.exists():
@@ -345,9 +339,6 @@ def main():
             "input_ids": input_ids,
             **record(path, input_ids, images),
         }
-        gaps = [KNOWN_GAPS[image] for image in image_names if image in KNOWN_GAPS]
-        if gaps:
-            case["known_gap"] = "; ".join(gaps)
         fixture["cases"].append(case)
         print(name, "error" if "error" in case else "ok")
     for path in paths.values():
