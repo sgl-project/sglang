@@ -355,8 +355,8 @@ def all_reduce_low_sm(
     return x
 
 
-# Largest batches the fused Lamport attn-res read beats CARv2 at (8x VR, sglang#54542);
-# with nvb >= 8 it loses above 256 rows.
+# Largest batches where the fused Lamport attn-res read beats CARv2 + attn_res_fused_tma
+# (H=7168 bf16, 2x4 MNNVL); with nvb >= 8 it loses above 256 rows.
 _ATTN_RES_LAMPORT_MAX_TOKENS = 512
 _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS = 256
 
@@ -365,6 +365,8 @@ _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS = 256
 def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
     """The TP workspace the fused Lamport attn-res read pushes through, on SM107
     only; registers it with the attn-res collectives."""
+    if envs.SGLANG_K3_AR_FUSION.is_set() and not envs.SGLANG_K3_AR_FUSION.get():
+        return None
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
         WorkspaceRequest,
@@ -381,6 +383,10 @@ def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
     if lease is not None:
         attn_res_collective.register_comm(
             lease.get_communicator, world_size=lease.world_size
+        )
+        logger.info(
+            "K3 attn-res Lamport all-reduce fusion enabled (TP%d)",
+            lease.world_size,
         )
     return lease
 
@@ -401,7 +407,38 @@ def attn_res_all_reduce(
     """``prefix = allreduce(x) [+ residual]`` and its attn-res read over
     ``bank`` in one Lamport push + finish; returns (normed, prefix), or None
     when the batch is not one the fused kernels take."""
+    from sglang.kernels.ops.attention import attn_res
+
     lease = _attn_res_lamport_lease()
+    if lease is None:
+        return None
+    dim = attn_res._DIM
+    if (
+        x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.ndim != 2
+        or x.shape[1] != dim
+        or bank.dtype != torch.bfloat16
+        or not bank.is_contiguous()
+        or bank.ndim != 3
+        or bank.shape[0] != x.shape[0]
+        or bank.shape[2] != dim
+        or cw.dtype != torch.bfloat16
+        or not cw.is_contiguous()
+        or cw.shape != (dim,)
+        or ow.dtype != torch.bfloat16
+        or not ow.is_contiguous()
+        or ow.shape != (dim,)
+        or (
+            residual is not None
+            and (
+                residual.dtype != torch.bfloat16
+                or not residual.is_contiguous()
+                or residual.shape != x.shape
+            )
+        )
+    ):
+        return None
     num_tokens, world_size = x.shape[0], lease.world_size
     # 1-shot stages every row, 2-shot two halves of this rank's rows.
     if num_tokens <= attn_res_collective.LAMPORT_ONE_SHOT_MAX_TOKENS:
@@ -410,6 +447,7 @@ def attn_res_all_reduce(
         staged_rows = 2 * -(-num_tokens // world_size)
     if (
         not 0 < num_tokens <= _ATTN_RES_LAMPORT_MAX_TOKENS
+        or not 1 <= nvb <= min(attn_res._MAX_BANK_ROWS, bank.shape[1])
         or (nvb >= 8 and num_tokens > _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS)
         or staged_rows * x.shape[1] * x.element_size() > lease.request.push_slot_bytes
     ):

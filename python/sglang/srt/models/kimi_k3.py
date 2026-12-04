@@ -3368,6 +3368,7 @@ class KimiK3DecoderLayer(nn.Module):
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
                 fuses_all_reduce=not self._sp_moe
+                and not sp_collective
                 and _fuses_attn_res_all_reduce(config),
                 reads_slices=_carries_bank_slices(config),
                 **row,

@@ -579,6 +579,11 @@ class AttnResidual:
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Fuse o_proj's TP all-reduce, the pending prefix add and aggregation
         over every row (no bank write)."""
+        if self.written_on_slice:
+            raise RuntimeError(
+                "a read of every row after a write of this rank's slice of "
+                "them would aggregate stale snapshots"
+            )
         nvb = self.num_valid_blocks
         if nvb == 0 or self.block_residual.shape[0] != hidden_states.shape[0]:
             return None

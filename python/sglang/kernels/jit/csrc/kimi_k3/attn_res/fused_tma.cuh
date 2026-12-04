@@ -927,13 +927,17 @@ __global__ __launch_bounds__(kLamportClusterThreads<kDim, kClusterSize>) void at
   __shared__ float cta_ssq[1];
   __shared__ float cl_ssq[1];
 
-  PDLTriggerSecondary<true>();
+  // Safe to read the epoch before PDLWaitPrimary (despite the general rule on
+  // EpochCounter in communicator.cuh): the push kernel waits at PDLWaitPrimary
+  // before triggering us, so any prior epoch.commit() has already finished.
   const distributed::PushEpoch<kWorldSize> epoch{params.ws};
   const auto r = params.rank;
   const auto cluster_id = blockIdx.x / kClusterSize;
   const auto cta_rank = blockIdx.x % kClusterSize;
   const auto n_own = (params.num_tokens + kWorldSize - 1 - r) / kWorldSize;
   uint32_t token = cluster_id;
+  // Owner clusters take the lowest block indices so they are dispatched before
+  // non-owner clusters that poll for their broadcast.
   if constexpr (kTwoShot) {
     if (cluster_id < n_own) {
       token = r + cluster_id * kWorldSize;
@@ -990,7 +994,7 @@ __global__ __launch_bounds__(kLamportClusterThreads<kDim, kClusterSize>) void at
         }
 #pragma unroll
         for (uint32_t i = 0; i < kWorldSize; ++i) {
-          pending |= ((i != r) & Lamport::has_pos_zero(parts[i].data()));
+          if (i != r) pending |= Lamport::has_pos_zero(parts[i].data());
         }
       } while (pending);
 #pragma unroll
@@ -1160,6 +1164,7 @@ __global__ __launch_bounds__(kLamportClusterThreads<kDim, kClusterSize>) void at
     ptx::bar_cluster_wait_acquire();
   }
   PDLWaitPrimary<true>();
+  PDLTriggerSecondary<true>();
   __syncthreads();
   epoch.commit();
 }
@@ -1242,7 +1247,9 @@ struct AttnResFusedLamportKernel {
 
     const auto push_kernel = multicast ? attn_res_lamport_push_kernel<kDim, kWorldSize, kTwoShot, kMcPush>
                                        : attn_res_lamport_push_kernel<kDim, kWorldSize, kTwoShot, false>;
-    LaunchKernel(push.default_blocks, 128u, device.unwrap()).enable_pdl(true)(push_kernel, params);
+    const auto push_blocks =
+        std::min(push.default_blocks, div_ceil(static_cast<uint32_t>(num_tokens) * kRowVecs, 128u));
+    LaunchKernel(push_blocks, 128u, device.unwrap()).enable_pdl(true)(push_kernel, params);
 
     const auto finish_kernel = multicast ? kTableMc[nvb] : kTableUc[nvb];
     if constexpr (kClusterSize > 1) {
