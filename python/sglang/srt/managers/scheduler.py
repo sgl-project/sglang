@@ -4866,10 +4866,11 @@ class Scheduler(
     def _drop_unadmitted_match(self, req: Req) -> None:
         """Undo what the prefix match staged for a request this pass does not admit."""
         # init_next_round_input() may stage deferred Mamba COW/clear metadata,
-        # and take a state slot a session does not own.
+        # and take a state slot. A session's record is borrowed only at
+        # admission, so the slot is the request's own.
         req.kv.mamba_cow_src_index = None
         req.kv.mamba_needs_clear = False
-        if req.kv.holds_mamba and req.session is None:
+        if req.kv.holds_mamba:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
@@ -5126,7 +5127,7 @@ class Scheduler(
             candidate_beam_width = (
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            num_held_rows = sum(r.admission_kv().holds_kv for r in adder.can_run_list)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
@@ -5209,9 +5210,6 @@ class Scheduler(
                         req
                     )
                 # revert matched mamba idx to avoid memory leak, if req is not added.
-                # Only free if the slot was freshly allocated in this batch (not
-                # pre-existing from a session). Session-held slots have their own
-                # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     self._drop_unadmitted_match(req)

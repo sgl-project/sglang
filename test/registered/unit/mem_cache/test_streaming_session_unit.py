@@ -1,17 +1,26 @@
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.mem_cache.allocation import alloc_for_extend
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     MatchResult,
 )
+from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.session.session_controller import Session
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import release_only_retirer
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -81,9 +90,25 @@ class _FakeInnerCache:
     def unlock(self, lock):
         pass
 
+    # The release path of a request that runs on a session record.
+    def claim_kv_row(self, req):
+        return self.session.try_cache_finished_req(req)
+
+    def finish(self, handle, outcome):
+        pass
+
+    def on_release(self, req, *, checkpointed):
+        pass
+
+    def supports_prefix_sharing(self):
+        return False
+
 
 class _FakeReq:
     release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
+    admission_kv = Req.admission_kv
+    borrow_session_slot = Req.borrow_session_slot
+    session_slot_to_borrow = None
 
     def __init__(
         self, session_id: str, req_pool_idx: int, committed: int, allocated: int
@@ -268,16 +293,128 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         assert result.device_prefix_len == 32
 
     # Rewound to floor_align(38) = 32; every cursor lands page-aligned.
-    assert req.kv.kv_allocated_len == 32
-    assert req.kv.kv_committed_len == 32
-    assert req.kv.get_evicted_seqlen(component) == 32
-    assert req.kv.max_evicted_seqlen == 32
-    assert req.kv.get_evicted_seqlen("swa") == (32 if component == "swa" else 16)
+    kv = req.admission_kv()
+    assert kv.kv_allocated_len == 32
+    assert kv.kv_committed_len == 32
+    assert kv.get_evicted_seqlen(component) == 32
+    assert kv.max_evicted_seqlen == 32
+    assert kv.get_evicted_seqlen("swa") == (32 if component == "swa" else 16)
     assert [t.tolist() for t in allocator.freed] == (
         [list(range(32, 48)), list(range(48, 64))]
         if component == "swa"
         else [list(range(32, 64))]
     )
+
+
+@pytest.fixture
+def published_context():
+    # Release and retraction read the serving, speculative and disaggregation bags.
+    publish(ServerArgs(model_path="dummy"), role="test")
+    yield
+    reset_context()
+
+
+def _matched_waiting_turn():
+    """A session whose finished turn left its record (row 0) in the slot, and
+    its next turn, matched against the slot but not admitted."""
+    cache = _single_row_cache()
+    slot = SessionSlot(
+        kv=ReqKvInfo(req_pool_idx=0, kv_committed_len=8, kv_allocated_len=8)
+    )
+    cache.session.slots["session-a"] = slot
+    session = Session(1 << 20, session_id="session-a", streaming=True)
+    # The turn is in flight from its creation until it finishes or aborts.
+    session._inflight = True
+    turn = Req("turn", "", list(range(12)), SamplingParams())
+    turn.session = session
+    result = cache.match_prefix(SimpleNamespace(req=turn, key=list(range(11))))
+    assert result.device_prefix_len == 8
+    return cache, slot, session, turn
+
+
+def test_a_match_lends_the_session_record_at_admission():
+    """The match only names the slot; the turn runs on its record from
+    admission, at the top of the extend allocation or the PD preallocation."""
+    for admit in ("alloc_for_extend", "pd_prealloc"):
+        cache, slot, session, turn = _matched_waiting_turn()
+        assert turn.kv is not slot.kv and not turn.kv.holds_kv
+        assert turn.session_slot_to_borrow is slot
+        assert turn.admission_kv() is slot.kv
+
+        class Admitted(Exception):
+            pass
+
+        def first_step(*_args, **_kwargs):
+            # The first thing admission does runs on the lent record.
+            assert turn.kv is slot.kv
+            raise Admitted
+
+        with pytest.raises(Admitted):
+            if admit == "alloc_for_extend":
+                alloc_for_extend(
+                    SimpleNamespace(reqs=[turn], maybe_evict_swa=first_step)
+                )
+            else:
+                queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+                queue.req_to_token_pool = cache.req_to_token_pool
+                queue.token_to_kv_pool_allocator = cache.token_to_kv_pool_allocator
+                with patch(
+                    "sglang.srt.disaggregation.decode.kv_storage_of",
+                    side_effect=first_step,
+                ):
+                    queue._pre_alloc(turn)
+        assert turn.session_slot_to_borrow is None
+        assert cache.session.slots.get("session-a") is slot
+
+
+def test_a_matched_waiting_turn_does_not_reset_the_swa_window():
+    """Before admission the turn's own record has no row, but it will run on the
+    session's row, so it is not a new request for the SWA window."""
+    cache, slot, session, turn = _matched_waiting_turn()
+    assert turn.kv.req_pool_idx is None
+    assert not resets_swa_window(turn)
+    turn.borrow_session_slot()
+    assert not resets_swa_window(turn)
+    turn.is_retracted = True
+    assert resets_swa_window(turn)
+
+
+def test_aborting_a_matched_waiting_turn_keeps_the_session_record(
+    published_context,
+):
+    """An abort or timeout of a turn that never ran ends that turn only: the
+    session keeps its record and row for the next turn."""
+    cache, slot, session, turn = _matched_waiting_turn()
+    turn.finish_outside_step(FINISH_ABORT("timed out in the queue"))
+
+    release_only_retirer(tree_cache=cache).release(turn, checkpoint=False)
+
+    assert cache.session.slots.get("session-a") is slot
+    assert slot.kv.req_pool_idx == 0 and slot.kv.kv_allocated_len == 8
+    assert cache.req_to_token_pool.free_slots == []
+    assert cache.token_to_kv_pool_allocator.freed == []
+    # The aborted turn no longer holds the session.
+    assert not session._inflight
+
+
+def test_retracting_a_matched_waiting_turn_leaves_the_session_alone(
+    published_context,
+):
+    """A turn that never ran is not a finished turn: retracting it neither
+    finishes the session turn nor touches the record."""
+    cache, slot, session, turn = _matched_waiting_turn()
+
+    resumable = release_only_retirer(tree_cache=cache).retract(
+        turn, remaining_req_count=0, offload_kv=False
+    )
+
+    assert resumable
+    assert session._inflight
+    assert session.turns == {}
+    assert cache.session.slots.get("session-a") is slot
+    assert slot.kv.req_pool_idx == 0 and slot.kv.kv_allocated_len == 8
+    assert cache.req_to_token_pool.free_slots == []
+    assert turn.session_slot_to_borrow is None
 
 
 if __name__ == "__main__":
