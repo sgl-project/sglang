@@ -17,6 +17,8 @@ import asyncio
 import hashlib
 import io
 import json
+import struct
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -90,6 +92,32 @@ def animated_gif():
     )
 
 
+def png16(color_type, channels, *, transparency=None):
+    """Write an unfiltered 16-bit PNG; Pillow only writes grayscale at this depth."""
+    width, height = 40, 30
+    high = gradient(width, height, 18, channels).astype(np.uint16)
+    low = gradient(width, height, 19, channels)
+    samples = (high << 8) | low
+    if transparency is not None:
+        samples[::3, ::4, 0] = transparency
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data))
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 16, color_type, 0, 0, 0)
+    rows = b"".join(b"\x00" + row.tobytes() for row in samples.astype(">u2"))
+    chunks = [chunk(b"IHDR", header)]
+    if transparency is not None:
+        chunks.append(chunk(b"tRNS", struct.pack(">H", transparency)))
+    chunks.extend([chunk(b"IDAT", zlib.compress(rows)), chunk(b"IEND", b"")])
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks)
+
+
 # name -> encoded bytes. Small, deterministic, and each exercising one decode path.
 CORPUS = {
     "rgb_96x80.png": lambda: encode(Image.fromarray(gradient(96, 80)), "PNG"),
@@ -118,6 +146,10 @@ CORPUS = {
     "gray16_40x30.png": lambda: encode(
         Image.fromarray((gradient(40, 30, 11)[..., 0].astype(np.uint16) * 257)), "PNG"
     ),
+    "gray16_trns_40x30.png": lambda: png16(0, 1, transparency=0x5A41),
+    "rgb16_40x30.png": lambda: png16(2, 3),
+    "gray_alpha16_40x30.png": lambda: png16(4, 2),
+    "rgba16_40x30.png": lambda: png16(6, 4),
     "animated_48x40.gif": animated_gif,
     "lossy_90x70.webp": lambda: encode(
         Image.fromarray(gradient(90, 70, 12)), "WEBP", quality=80
@@ -134,6 +166,10 @@ CORPUS = {
         Image.fromarray(gradient(4020, 20, 17, noise=0)), "PNG"
     ),
 }
+
+
+# Divergences inside Dynamo; tests/mm_parity.rs fails once one is fixed.
+KNOWN_GAPS = {}
 
 
 def corpus_bytes(name):
@@ -339,6 +375,9 @@ def main():
             "input_ids": input_ids,
             **record(path, input_ids, images),
         }
+        gaps = [KNOWN_GAPS[image] for image in image_names if image in KNOWN_GAPS]
+        if gaps:
+            case["known_gap"] = "; ".join(gaps)
         fixture["cases"].append(case)
         print(name, "error" if "error" in case else "ok")
     for path in paths.values():
