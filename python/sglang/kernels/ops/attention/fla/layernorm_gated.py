@@ -616,15 +616,13 @@ class RMSNorm(BaseFusedOp):
         return None
 
     def forward_cpu(self, x, z=None):
-        if not cpu_has_amx_support():
-            return self.forward_native(x, z)
-        assert (
-            self.norm_before_gate
+        if not (
+            cpu_has_amx_support()
+            and self.norm_before_gate
             and self.group_size is None
             and self.activation == "swish"
-        ), (
-            "CPU rmsnorm_gated currently only supports norm before gate without group size or activation other than swish"
-        )
+        ):
+            return self.forward_native(x, z)
         return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, self.weight, z, self.eps)
 
     def forward_triton(self, x, z=None):
