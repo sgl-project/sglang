@@ -16,7 +16,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# Mooncake rejects segments whose base or size is not slab aligned.
+# Keep segment sizes slab aligned; CUDA allocation bases need the Offset allocator.
 SEGMENT_ALIGNMENT = 4 << 20
 
 
@@ -72,10 +72,17 @@ class MooncakeHbmSegment:
         # Fabric memory is what MNNVL peers can import; it is RDMA capable too.
         self.fabric = _fabric_supported(device)
         self.ptr = self._allocate()
-        result = store.mount_segment(self.ptr, size, protocol, f"cuda:{device}")
-        if result["ret"] != 0:
+        try:
+            result = store.mount_segment(self.ptr, size, protocol, f"cuda:{device}")
+            if result["ret"] != 0:
+                raise RuntimeError(
+                    f"Mooncake mount_segment failed: ret={result['ret']}. "
+                    "HBM lending requires a Mooncake master with "
+                    "--memory_allocator=offset."
+                )
+        except Exception:
             self._free()
-            raise RuntimeError(f"Mooncake mount_segment failed: ret={result['ret']}")
+            raise
         self.segment_ids = list(result["segment_ids"])
         logger.info(
             "Lent %.2f GB of cuda:%d to the Mooncake pool (protocol=%s, fabric=%s).",
@@ -137,9 +144,10 @@ class MooncakeHbmSegment:
 
     def close(self) -> None:
         if self.store.unmount_segment(self.segment_ids) != 0:
-            # Peers may still hold the mapping; leaking beats a use-after-free.
-            logger.error("Mooncake unmount of the lent HBM failed; leaking it.")
-            return
+            # Peers may still hold the mapping; retain ownership until unmount succeeds.
+            raise RuntimeError(
+                "Mooncake unmount of the lent HBM failed; retaining its allocation."
+            )
         self._free()
 
 
@@ -148,7 +156,14 @@ class MooncakeHbmLender:
     Mooncake storage backend to mount it on (e.g. a PD decode worker). The
     MOONCAKE_* environment variables name the master and transport."""
 
-    def __init__(self, *, size: int | str, device: int, mem_fraction_static: float):
+    def __init__(
+        self,
+        *,
+        size: int | str,
+        device: int,
+        mem_fraction_static: float,
+        tp_rank: int = 0,
+    ):
         from mooncake.store import MooncakeDistributedStore
 
         from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
@@ -173,7 +188,7 @@ class MooncakeHbmLender:
             0,
             0,
             config.protocol,
-            config.device_name,
+            config.device_name_for_rank(tp_rank),
             config.master_server_address,
         )
         if ret:

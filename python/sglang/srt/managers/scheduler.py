@@ -3232,6 +3232,7 @@ class Scheduler(
             self.hbm_lender = MooncakeHbmLender(
                 size=size,
                 device=torch.cuda.current_device(),
+                tp_rank=get_parallel().attn_tp_rank,
                 mem_fraction_static=get_schedule().mem_fraction_static,
             )
 

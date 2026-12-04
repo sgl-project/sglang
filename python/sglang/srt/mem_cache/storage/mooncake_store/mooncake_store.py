@@ -205,6 +205,17 @@ class MooncakeStoreConfig:
                 return value
         return envs.MOONCAKE_LOCAL_HOSTNAME.default
 
+    def device_name_for_rank(self, tp_rank: int) -> str:
+        device_name = self.device_name
+        if device_name and device_name.strip().startswith("{"):
+            try:
+                device_config = json.loads(device_name)
+                return device_config.get(str(tp_rank), "")
+            except (json.JSONDecodeError, AttributeError):
+                logger.warning("Failed to parse device_name as JSON: %s", device_name)
+                return ""
+        return device_name
+
     @staticmethod
     def from_file() -> "MooncakeStoreConfig":
         """Load the config from a JSON file."""
@@ -264,6 +275,7 @@ class MooncakeStoreConfig:
             tenant_id=_normalize_tenant_id(
                 config.get("tenant_id", envs.MOONCAKE_TENANT_ID.default)
             ),
+            hbm_segment_size=parse_hbm_segment_size(config.get("hbm_segment_size")),
             local_buffer_size=config.get(
                 "local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE
             ),
@@ -411,9 +423,10 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
             config.egm_numa_nodes = _normalize_egm_numa_nodes(
                 extra_config["egm_numa_nodes"]
             )
-        config.hbm_segment_size = parse_hbm_segment_size(
-            extra_config.get("hbm_segment_size")
-        )
+        if "hbm_segment_size" in extra_config:
+            config.hbm_segment_size = parse_hbm_segment_size(
+                extra_config["hbm_segment_size"]
+            )
 
     return config
 
@@ -685,21 +698,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self.config.check_server:
                 self.check_server()
 
-            # Handle JSON device_name configuration
-            device_name = self.config.device_name
-            if device_name and device_name.strip().startswith("{"):
-                try:
-                    device_config = json.loads(device_name)
-                    tp_rank = storage_config.tp_rank
-                    # Try both integer and string keys since JSON parsing may convert keys
-                    device_name = device_config.get(tp_rank, "")
-                    if not device_name:
-                        device_name = device_config.get(str(tp_rank), "")
-                except (json.JSONDecodeError, AttributeError):
-                    logger.warning(
-                        f"Failed to parse device_name as JSON: {device_name}"
-                    )
-                    device_name = ""
+            device_name = self.config.device_name_for_rank(storage_config.tp_rank)
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
@@ -895,9 +894,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.backup_bandwidth = []
 
         except ValueError as e:
+            self.close()
             logger.error("Configuration loading failed: %s", e)
             raise
         except Exception as exc:
+            self.close()
             logger.error("An error occurred while loading the configuration: %s", exc)
             raise
 
