@@ -39,7 +39,6 @@ try:
     from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
-        pinned_dcp_verify_lens,
     )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu
@@ -243,23 +242,6 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
             return out, softmax_max, softmax_sum
 
         self.fake_op = fake_sparse_attention
-
-    def test_pinned_verify_lengths_match_reference(self):
-        lengths = torch.tensor([0, 2, 4, 128, 129, 510, 514, 131075], dtype=torch.int32)
-        make_tensor = torch.tensor
-
-        def unpinned_tensor(*args, pin_memory=False, **kwargs):
-            self.assertTrue(pin_memory)
-            return make_tensor(*args, **kwargs)
-
-        for dcp_size in (2, 4):
-            for rank in range(dcp_size):
-                expected = get_dcp_chain_spec_lens(
-                    lengths, 4, dcp_size, rank, interleave_size=128
-                )
-                with patch.object(torch, "tensor", side_effect=unpinned_tensor):
-                    actual = pinned_dcp_verify_lens(lengths, 4, dcp_size, rank, 128)
-                torch.testing.assert_close(actual, expected)
 
     def _metadata(self, rows=2):
         return SimpleNamespace(
@@ -485,15 +467,11 @@ class TestNpuDcpShmemRouting(unittest.TestCase):
                 q = torch.zeros(rows, 16, 576, dtype=torch.bfloat16)
                 nope, rope = q[..., :512], q[..., 512:]
                 self.assertEqual(
-                    npu_dcp.gather_mla_dsa_q_npu(
-                        nope, rope, fuse_layout=True, is_target_verify=True
-                    ),
+                    npu_dcp.gather_mla_dsa_q_npu(nope, rope, is_target_verify=True),
                     "native",
                 )
                 self.assertEqual(
-                    npu_dcp.gather_mla_dsa_q_npu(
-                        nope, rope, fuse_layout=True, is_target_verify=False
-                    ),
+                    npu_dcp.gather_mla_dsa_q_npu(nope, rope, is_target_verify=False),
                     "hccl",
                 )
             self.assertEqual(native.call_count, 3)
@@ -512,7 +490,7 @@ class TestNpuDcpShmemRouting(unittest.TestCase):
         ):
             self.assertEqual(
                 npu_dcp.gather_mla_dsa_q_npu(
-                    q[..., :512], q[..., 512:], fuse_layout=True, is_target_verify=True
+                    q[..., :512], q[..., 512:], is_target_verify=True
                 ),
                 "hccl",
             )
@@ -538,6 +516,99 @@ class TestNpuDcpShmemRouting(unittest.TestCase):
                     self.assertEqual(merge.call_args.args[0].shape[0], real_rows)
                 else:
                     merge.assert_not_called()
+
+    def test_output_routing_preserves_stats_and_dp_padding(self):
+        for peers in (2, 4):
+            heads = 16 * peers
+            for verify, enabled, real_rows, padded_rows in (
+                (True, True, 4, 4),
+                (True, False, 4, 4),
+                (False, True, 4, 4),
+                (True, True, 3, 4),
+                (True, True, 0, 0),
+                (True, True, 0, 4),
+            ):
+                with self.subTest(
+                    peers=peers,
+                    verify=verify,
+                    enabled=enabled,
+                    real_rows=real_rows,
+                    padded_rows=padded_rows,
+                ):
+                    output = torch.ones(padded_rows, heads, 512, dtype=torch.bfloat16)
+                    # SFA exposes [H,N,1] over query-major statistics storage.
+                    maxima = torch.zeros(real_rows, heads).t().unsqueeze(-1)
+                    sums = torch.full_like(maxima, 2.0)
+                    attention = MagicMock(return_value=(output, (maxima, sums)))
+                    module = SimpleNamespace(
+                        attn_mqa_for_dcp_decode=attention,
+                        num_local_heads=16,
+                        kv_lora_rank=512,
+                    )
+                    backend = SimpleNamespace(
+                        uses_dcp_partial_attention=lambda batch: True,
+                        use_dsa=True,
+                        dcp_size=peers,
+                    )
+                    group = SimpleNamespace(world_size=peers)
+                    with (
+                        patch.object(
+                            npu_dcp,
+                            "get_parallel",
+                            return_value=SimpleNamespace(dcp_group=group),
+                        ),
+                        patch.object(
+                            npu_dcp.envs.SGLANG_NPU_DSA_DCP_SHMEM_OUTPUT,
+                            "get",
+                            return_value=enabled,
+                        ),
+                        patch.object(
+                            npu_dcp, "initialize_dcp_shmem", return_value="context"
+                        ) as initialize,
+                        patch.object(
+                            npu_dcp,
+                            "_shmem_output_reduce",
+                            side_effect=lambda out, *args: out[:, :16].contiguous(),
+                        ) as native,
+                        patch.object(
+                            npu_dcp,
+                            "cp_lse_ag_out_rs_mla_npu",
+                            side_effect=lambda out, *args: out[:, :16].contiguous(),
+                        ) as hccl,
+                    ):
+                        result = npu_dcp.forward_mla_attention_npu(
+                            module,
+                            backend,
+                            SimpleNamespace(forward_mode=_Mode(verify)),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        self.assertEqual(result.shape, (padded_rows, 16, 512))
+                        self.assertTrue(torch.all(result[:real_rows] == 1))
+                        self.assertTrue(torch.all(result[real_rows:] == 0))
+                        use_native = enabled and verify and real_rows == padded_rows
+                        self.assertEqual(native.call_count, int(use_native))
+                        self.assertEqual(initialize.call_count, int(use_native))
+                        self.assertEqual(
+                            hccl.call_count, int(not use_native and real_rows > 0)
+                        )
+                        if use_native:
+                            torch.testing.assert_close(
+                                native.call_args.args[1], torch.zeros(real_rows, heads)
+                            )
+                            torch.testing.assert_close(
+                                native.call_args.args[2],
+                                torch.full((real_rows, heads), 2.0),
+                            )
+                        elif real_rows:
+                            torch.testing.assert_close(
+                                hccl.call_args.args[1],
+                                torch.full(
+                                    (real_rows, heads), torch.log(torch.tensor(2.0))
+                                ),
+                            )
 
 
 if __name__ == "__main__":

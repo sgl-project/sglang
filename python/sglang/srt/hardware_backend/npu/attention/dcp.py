@@ -61,8 +61,8 @@ def initialize_dcp_shmem(max_query_rows):
     return _shmem_context
 
 
-def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, is_target_verify):
-    if (
+def can_use_dcp_shmem_q(q_nope, q_rope, *, is_target_verify):
+    return (
         envs.SGLANG_NPU_DSA_DCP_SHMEM_Q.get()
         and is_target_verify
         and q_nope.ndim == q_rope.ndim == 3
@@ -73,10 +73,14 @@ def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, is_target_verify):
         and all(s % 16 == 0 for s in (*q_nope.stride()[:2], *q_rope.stride()[:2]))
         and q_nope.data_ptr() % 32 == q_rope.data_ptr() % 32 == 0
         and get_parallel().dcp_group.world_size in (2, 4)
-    ):
+    )
+
+
+def gather_mla_dsa_q_npu(q_nope, q_rope, *, is_target_verify):
+    if can_use_dcp_shmem_q(q_nope, q_rope, is_target_verify=is_target_verify):
         context = initialize_dcp_shmem(q_nope.shape[0])
         return _shmem_gather_q(q_nope, q_rope, context)
-    return all_gather_q_for_mla_decode(q_nope, q_rope, fuse_layout=fuse_layout)
+    return all_gather_q_for_mla_decode(q_nope, q_rope)
 
 
 def _merge_padded_dcp_output(output, lse, group):
@@ -111,7 +115,7 @@ def forward_mla_attention_npu(
 ):
     """Run local attention, merge DCP partials, and restore this TP rank's heads.
 
-    DSA folds its softmax-stat conversion into the compact Triton A2A pack.
+    Eligible DSA Verify calls can fuse output exchange and weighted reduction.
     """
     use_dcp = backend.uses_dcp_partial_attention(forward_batch)
     attn = module.attn_mqa_for_dcp_decode if use_dcp else module.attn_mqa
@@ -136,46 +140,39 @@ def forward_mla_attention_npu(
         group = get_parallel().dcp_group
         if backend.use_dsa:
             softmax_max, softmax_sum = attn_stats
-            mode = forward_batch.forward_mode
-            use_shmem_output = (
+            if (
                 envs.SGLANG_NPU_DSA_DCP_SHMEM_OUTPUT.get()
-                and mode.is_target_verify()
+                and forward_batch.forward_mode.is_target_verify()
                 and group.world_size in (2, 4)
                 and attn_output.shape[1:] == (16 * group.world_size, 512)
-            )
-            fuse_stats = (
-                (envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get() or use_shmem_output)
-                and (mode.is_decode() or mode.is_target_verify())
                 and attn_output.dtype == torch.bfloat16
                 and attn_output.is_contiguous()
-                and attn_output.shape[-1] == 512
                 and softmax_max.dtype == softmax_sum.dtype == torch.float32
-            )
-            if not fuse_stats:
-                lse = softmax_max.float() + torch.log(softmax_sum.float())
-                lse = lse.permute(1, 0, 2).reshape(lse.shape[1], -1)
-                attn_output = _merge_padded_dcp_output(attn_output, lse, group)
-                return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)
-            lse_or_max = softmax_max.permute(1, 0, 2).reshape(attn_output.shape[:2])
-            softmax_sum = softmax_sum.permute(1, 0, 2).reshape(attn_output.shape[:2])
-            if (
-                use_shmem_output
-                and lse_or_max.is_contiguous()
-                and softmax_sum.is_contiguous()
             ):
-                context = initialize_dcp_shmem(attn_output.shape[0])
-                return _shmem_output_reduce(
-                    attn_output, lse_or_max, softmax_sum, context
+                maxima = softmax_max.permute(1, 0, 2).reshape(
+                    softmax_max.shape[1], softmax_max.shape[0] * softmax_max.shape[2]
                 )
-
+                sums = softmax_sum.permute(1, 0, 2).reshape(
+                    softmax_sum.shape[1], softmax_sum.shape[0] * softmax_sum.shape[2]
+                )
+                if (
+                    maxima.shape == sums.shape == attn_output.shape[:2]
+                    and maxima.is_contiguous()
+                    and sums.is_contiguous()
+                ):
+                    context = initialize_dcp_shmem(attn_output.shape[0])
+                    return _shmem_output_reduce(attn_output, maxima, sums, context)
+            lse = softmax_max.float() + torch.log(softmax_sum.float())
+            lse = lse.permute(1, 0, 2).reshape(
+                lse.shape[1], lse.shape[0] * lse.shape[2]
+            )
+            attn_output = _merge_padded_dcp_output(attn_output, lse, group)
         else:
-            lse_or_max, softmax_sum = attn_stats, None
-        attn_output = dcp_a2a_lse_reduce(
-            attn_output,
-            lse_or_max,
-            group,
-            is_lse_base_on_e=True,
-            comm_backend="a2a",
-            softmax_sum=softmax_sum,
-        )
+            attn_output = dcp_a2a_lse_reduce(
+                attn_output,
+                attn_stats,
+                group,
+                is_lse_base_on_e=True,
+                comm_backend="a2a",
+            )
     return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)
