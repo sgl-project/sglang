@@ -547,7 +547,7 @@ class MoriKVManager(CommonKVManager):
         if not self.enable_deferred_decode_kv_release:
             return
         with self._abort_ack_lock:
-            self._staging_outstanding[kv_chunk.room] += 1
+            self._add_staging_outstanding(kv_chunk.room, 1)
 
     def _mark_transfer_quiescent(self, kv_chunk: TransferKVChunk) -> None:
         if not self.enable_deferred_decode_kv_release:
@@ -556,9 +556,8 @@ class MoriKVManager(CommonKVManager):
         room = kv_chunk.room
         targets = None
         with self._abort_ack_lock:
-            self._staging_outstanding[room] -= 1
-            if self._staging_outstanding[room] <= 0:
-                self._staging_outstanding.pop(room)
+            if self._add_staging_outstanding(room, -1) <= 0:
+                self._pop_staging_outstanding(room)
                 if room not in self._deferred_ack_poisoned_rooms:
                     targets = self._deferred_ack_targets.pop(room, None)
         self._send_abort_acks(room, targets)
@@ -830,22 +829,8 @@ class MoriKVManager(CommonKVManager):
                 infos[transfer_info.engine_key] = transfer_info
 
                 if len(infos) >= transfer_info.required_dst_info_num:
-                    self.resolve_kv_replica_factor(infos)
-                    # All decode peers reported their dst metadata; pick a
-                    # non-None decode_prefix_len if any peer set it (they
-                    # should all agree, but be defensive). 0 means "no
-                    # prefix hit", which is the same as "feature off".
-                    chosen_prefix_len = next(
-                        (
-                            info.decode_prefix_len
-                            for info in infos.values()
-                            if info.decode_prefix_len is not None
-                        ),
-                        0,
-                    )
-                    self.req_to_decode_prefix_len[transfer_info.room] = (
-                        chosen_prefix_len
-                    )
+                    chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
+                    # 0 means "no prefix hit", which is the same as "feature off".
                     if chosen_prefix_len > 0:
                         # Surface incremental KV transfer at INFO so it's
                         # visible without bumping the global log level.
@@ -862,7 +847,6 @@ class MoriKVManager(CommonKVManager):
                             transfer_info.room,
                             len(infos),
                         )
-                    self.update_status(transfer_info.room, KVPoll.WaitingForInput)
         except Exception:
             logger.exception("Failed to parse transfer info message")
 
