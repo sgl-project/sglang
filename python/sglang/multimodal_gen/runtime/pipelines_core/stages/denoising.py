@@ -363,6 +363,10 @@ class DenoisingStage(PipelineStage):
     the initial noise into the final output.
     """
 
+    # (StepPrecision, {high/low: (backend, stage backend)}, layers) of the
+    # running request, or None
+    _step_precision: tuple | None = None
+
     @property
     def role_affinity(self):
         return RoleType.DENOISER
@@ -422,9 +426,6 @@ class DenoisingStage(PipelineStage):
         self._attn_metadata_head_size = attn_head_size
         self._attention_backend_active_override: AttentionBackendEnum | None = None
         self._skip_softmax_forced_fa = False
-        # (StepPrecision, {high/low: (backend, stage backend)}, layers) of the
-        # running request, or None
-        self._step_precision = None
         self._extra_func_kwarg_names_cache: dict[int, tuple[bool, frozenset[str]]] = {}
 
     def _infer_transformer_attention_backend(self) -> AttentionBackendEnum | None:
@@ -734,8 +735,10 @@ class DenoisingStage(PipelineStage):
         sampling_params = batch.sampling_params
         params = sampling_params.step_precision
         if params is None:
+            if sampling_params.quality != "high":
+                return
             params = self.server_args.pipeline_config.high_quality_step_precision
-            if params is None or sampling_params.quality != "high":
+            if params is None:
                 return
             # The model's default must not fail requests on a server that
             # cannot switch per step; the request runs without it.
