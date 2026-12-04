@@ -276,21 +276,18 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             else None
         )
         supported_native_spec_algorithms = {
+            "DFLASH",
             "EAGLE",
             "EAGLE3",
             "NEXTN",
             "NGRAM",
         }
-        if uses_sm100_trtllm_nvfp4 and speculative_algorithm in (
-            "DFLASH",
-            "DSPARK",
-        ):
-            # These workers commit only a prefix of a dense candidate block
-            # through set_kv_buffer_prefix_valid(). That specialized writer
-            # does not produce GenMHA's physical K/V scale layout yet.
+        if uses_sm100_trtllm_nvfp4 and speculative_algorithm == "DSPARK":
+            # DSPARK's prefix commit is not yet validated with the native
+            # NVFP4 K/V scale layout.
             raise ValueError(
                 "SM100 native NVFP4 speculative decoding does not yet support "
-                f"{speculative_algorithm}; use EAGLE/NEXTN or NGRAM."
+                "DSPARK; use DFLASH, EAGLE/NEXTN or NGRAM."
             )
         if (
             uses_sm100_trtllm_nvfp4
@@ -302,7 +299,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             # differ, and none currently has native-layout coverage here.
             raise ValueError(
                 "SM100 native NVFP4 speculative decoding supports EAGLE, "
-                "EAGLE3, NEXTN, and breadth-1 NGRAM; got "
+                "EAGLE3, NEXTN, DFLASH, and breadth-1 NGRAM; got "
                 f"{speculative_algorithm}."
             )
         if (

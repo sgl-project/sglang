@@ -1904,12 +1904,15 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
-    def test_sm100_native_nvfp4_rejects_prefix_commit_spec_algorithms(self):
-        for algorithm in ("DFLASH", "DSPARK"):
-            with self.subTest(algorithm=algorithm):
-                args = self._make_nvfp4_args(speculative_algorithm=algorithm)
-                with self.assertRaisesRegex(ValueError, algorithm):
-                    handle_kv4_compatibility(args)
+    def test_sm100_native_nvfp4_rejects_dspark(self):
+        args = self._make_nvfp4_args(speculative_algorithm="DSPARK")
+        with self.assertRaisesRegex(ValueError, "DSPARK"):
+            handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_sm100_native_nvfp4_allows_dflash(self):
+        args = self._make_nvfp4_args(speculative_algorithm="DFLASH")
+        handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
     def test_sm120_xqa_keeps_existing_speculative_support(self):
