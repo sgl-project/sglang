@@ -8,7 +8,7 @@ use serde_json::Value;
 #[derive(Clone, Copy, Default)]
 pub(super) struct PrefillMetadata {
     pub(super) input_logprobs: bool,
-    pub(super) routed_experts_start: Option<u64>,
+    pub(super) routed_experts_start: Option<i64>,
     /// An OpenAI response forwarded as sent: one object whose token counts are
     /// under `usage` and whose tensor is under `sglext`, absent when empty.
     pub(super) openai: bool,
@@ -71,10 +71,15 @@ impl PrefillMetadata {
     }
 }
 
-fn merge_experts(prefill: &Value, decode: &mut Value, start: u64, layout: Layout) -> Option<()> {
+fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout) -> Option<()> {
     let counts = decode.get(layout.counts)?;
-    let prompt_rows =
-        usize::try_from(counts.get("prompt_tokens")?.as_u64()?.checked_sub(start)?).ok()?;
+    let prompt_tokens = counts.get("prompt_tokens")?.as_u64()?;
+    // -1 is the engine's sentinel for the last prompt row only.
+    let start = match start {
+        -1 => prompt_tokens.saturating_sub(1),
+        start => u64::try_from(start).ok()?,
+    };
+    let prompt_rows = usize::try_from(prompt_tokens.checked_sub(start)?).ok()?;
     let completion_tokens = counts.get("completion_tokens")?.as_u64()?;
     let encoded = prefill
         .get(layout.routes)?
@@ -188,5 +193,31 @@ mod tests {
         // A native pair is never read with the OpenAI layout.
         let native = json!({"meta_info": {"prompt_tokens": 2, "completion_tokens": 1}});
         assert!(merge(json!({"meta_info": p["sglext"].clone()}), native).is_none());
+    }
+
+    /// `-1` keeps the last prompt row, as on the engine, whichever rows decode read back.
+    #[test]
+    fn resolves_the_last_prompt_row_sentinel() {
+        let merge = |start: i64, d: Value| {
+            let flags = PrefillMetadata {
+                routed_experts_start: Some(start),
+                ..Default::default()
+            };
+            let p = json!({"meta_info": {"routed_experts": BASE64_STANDARD.encode([7_u8; 4])}});
+            let merged = flags.merge(
+                &serde_json::to_vec(&p).unwrap(),
+                &serde_json::to_vec(&d).unwrap(),
+            )?;
+            serde_json::from_slice::<Value>(&merged).ok()
+        };
+        for decode_routes in [vec![9_u8, 9, 9, 9, 8, 8, 8, 8], vec![8_u8; 4]] {
+            let d = json!({"meta_info": {"prompt_tokens": 3, "completion_tokens": 2,
+                                         "routed_experts": BASE64_STANDARD.encode(&decode_routes)}});
+            assert_eq!(
+                merge(-1, d.clone()).unwrap()["meta_info"]["routed_experts"],
+                BASE64_STANDARD.encode([7, 7, 7, 7, 8, 8, 8, 8])
+            );
+            assert!(merge(-2, d).is_none());
+        }
     }
 }

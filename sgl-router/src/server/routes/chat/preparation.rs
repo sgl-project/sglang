@@ -365,7 +365,10 @@ impl Preprocessor {
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
             || (path == COMPLETIONS_PATH && fields.prompt_batch);
         // The engine keeps one sample's tensor and sums `usage` over all of them.
-        let merges_routed_experts = fields.return_routed_experts && !streaming && !fans_out;
+        let merges_routed_experts = fields.return_routed_experts
+            && !fields.routed_experts_start_unusable
+            && !streaming
+            && !fans_out;
         Ok(PreparedRequest {
             path,
             model,
@@ -390,12 +393,8 @@ impl Preprocessor {
             sampling_defaults,
             responder: None,
             prefill_metadata: PrefillMetadata {
-                routed_experts_start: merges_routed_experts.then(|| {
-                    fields
-                        .routed_experts_start_len
-                        .and_then(|start| u64::try_from(start).ok())
-                        .unwrap_or(0)
-                }),
+                routed_experts_start: merges_routed_experts
+                    .then(|| fields.routed_experts_start_len.unwrap_or(0)),
                 openai: true,
                 ..PrefillMetadata::default()
             },
@@ -412,7 +411,8 @@ impl Preprocessor {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
         let input_logprobs = value["return_logprob"] == true;
         let routed_experts_start = (value["return_routed_experts"] == true)
-            .then(|| value["routed_experts_start_len"].as_u64().unwrap_or(0));
+            .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
+            .flatten();
         let mut request = self.generate_value(model, value, Some(body))?;
         if !request.streaming {
             request.prefill_metadata = PrefillMetadata {
@@ -846,6 +846,8 @@ pub(super) struct RoutingFields {
     media: MediaCounts,
     return_routed_experts: bool,
     routed_experts_start_len: Option<i64>,
+    /// The engine may still coerce a value serde cannot read as an integer.
+    routed_experts_start_unusable: bool,
 }
 
 impl RoutingFields {
@@ -1094,11 +1096,12 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
                 }
                 RequestKey::ReturnRoutedExperts => {
-                    fields.return_routed_experts =
-                        map.next_value::<Option<bool>>()?.unwrap_or(false);
+                    fields.return_routed_experts = map.next_value::<Value>()? == true;
                 }
                 RequestKey::RoutedExpertsStartLen => {
-                    fields.routed_experts_start_len = map.next_value()?;
+                    let start = routed_experts_start_len(&map.next_value()?);
+                    fields.routed_experts_start_unusable = start.is_none();
+                    fields.routed_experts_start_len = start;
                 }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
@@ -1144,6 +1147,15 @@ impl RoutingFields {
 /// Tokens support engine offload, cache-aware policies, and bucket size checks.
 fn should_tokenize_request(can_forward_input_ids: bool, needs_request_tokens: bool) -> bool {
     can_forward_input_ids || needs_request_tokens
+}
+
+/// Null is 0, as on the engine. A value serde cannot read as an integer is
+/// None: the engine may still coerce it, so decode's response goes back as is.
+fn routed_experts_start_len(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => Some(0),
+        value => value.as_i64(),
+    }
 }
 
 // Use the effective n, including injected defaults; unreadable values opt out.

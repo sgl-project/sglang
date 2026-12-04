@@ -267,6 +267,72 @@ async fn pd_openai_merges_prefill_routed_experts() {
     }
 }
 
+/// The engine may coerce a flag or start value serde cannot read, so the request
+/// is forwarded and decode's response returned as is instead of a 400.
+#[tokio::test]
+async fn pd_openai_forwards_unreadable_routed_experts_values() {
+    let p = json!({"sglext": {"routed_experts": routes(&[4, 0])}, "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let d = json!({"choices": [{"text": "a"}],
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 2},
+                   "sglext": {"routed_experts": routes(&[99, 0, 9])}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    for (path, input) in [
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "return_routed_experts": 1}),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "return_routed_experts": true, "routed_experts_start_len": "0"}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}], "return_routed_experts": "true"}),
+        ),
+    ] {
+        let mut body = json!({"model": MODEL});
+        body.as_object_mut()
+            .unwrap()
+            .extend(input.as_object().unwrap().clone());
+        let res = send_to(&app, "POST", path, &body).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path} {input}");
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        assert_eq!(response, d, "{path} {input}");
+    }
+}
+
+/// `routed_experts_start_len: -1` is the engine's last-prompt-row-only sentinel.
+#[tokio::test]
+async fn pd_generate_keeps_the_last_prompt_row_for_a_minus_one_start() {
+    let p = json!({"meta_info": {"routed_experts": routes(&[7])}});
+    let d = json!({"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                              "routed_experts": routes(&[9, 8])}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let body = json!({"text": "hi", "return_routed_experts": true, "routed_experts_start_len": -1});
+    let res = send(&app, "POST", &body).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+    let mut want = d;
+    want["meta_info"]["routed_experts"] = json!(routes(&[7, 8]));
+    assert_eq!(response, want);
+}
+
 #[tokio::test]
 async fn generate_routes_text_to_the_worker_caching_its_prefix() {
     let (cached, uncached) = (
