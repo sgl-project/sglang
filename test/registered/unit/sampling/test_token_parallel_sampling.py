@@ -77,7 +77,7 @@ def _make_validation_view(**overrides):
         enable_dp_lm_head=False,
         enable_tp_lm_head_all_to_all=False,
         speculative_algorithm=None,
-        watermark_algorithm=None,
+        enable_watermark=False,
         enable_custom_logit_processor=False,
     )
     base.update(overrides)
@@ -178,10 +178,12 @@ class TestTokenParallelRows(CustomTestCase):
         self.assertEqual(local.penalties.batch_size, 2)
         self.assertEqual(local.penalties.rows.tolist(), [0, 1])
         self.assertEqual(local.penalties.penalty_indices.tolist(), [40, 50])
+        self.assertTrue(local.facts.penalties)
         self.assertEqual(local.logit_bias.rows.tolist(), [0, 1])
         self.assertEqual(local.logit_bias.token_ids.tolist(), [3, 4])
+        self.assertTrue(local.facts.logit_bias)
 
-        # Tail rank has no real rows: grammars must be cleared to None.
+        # Tail rank has no real rows: grammars, penalties, and logit_bias clear to None.
         tail = _rows(6, 3)._local_sampling_info(info)
         self.assertTrue(tail.is_token_parallel)
         self.assertTrue(
@@ -189,8 +191,10 @@ class TestTokenParallelRows(CustomTestCase):
         )
         self.assertIsNone(tail.grammars)
         self.assertFalse(tail.facts.grammar)
-        self.assertEqual(tail.penalties.rows.tolist(), [])
-        self.assertEqual(tail.logit_bias.rows.tolist(), [])
+        self.assertIsNone(tail.penalties)
+        self.assertFalse(tail.facts.penalties)
+        self.assertIsNone(tail.logit_bias)
+        self.assertFalse(tail.facts.logit_bias)
 
         # Original SamplingBatchInfo stays intact.
         self.assertFalse(info.is_token_parallel)
@@ -409,8 +413,8 @@ class TestTokenParallelRows(CustomTestCase):
             self.assertTrue(proc.use_token_parallel_sampling)
             self.assertTrue(proc.do_tensor_parallel_all_gather)
             proc._logits_gatherer = MagicMock(side_effect=lambda x: x.repeat(1, WORLD))
-            lm_head = SimpleNamespace(weight=torch.ones(WIDTH, 4, dtype=torch.float32))
-            hidden = torch.ones(2, 4, dtype=torch.float32)
+            lm_head = SimpleNamespace(weight=torch.ones(WIDTH, 4, dtype=torch.bfloat16))
+            hidden = torch.ones(2, 4, dtype=torch.bfloat16)
 
             decode_meta = SimpleNamespace(
                 forward_mode=ForwardMode.DECODE,
@@ -418,6 +422,7 @@ class TestTokenParallelRows(CustomTestCase):
             )
             decode_logits = proc._get_logits(hidden, lm_head, decode_meta)
             self.assertEqual(tuple(decode_logits.shape), (2, WIDTH))
+            self.assertEqual(decode_logits.dtype, torch.bfloat16)
             proc._logits_gatherer.assert_not_called()
 
             extend_meta = SimpleNamespace(
@@ -426,7 +431,15 @@ class TestTokenParallelRows(CustomTestCase):
             )
             extend_logits = proc._get_logits(hidden, lm_head, extend_meta)
             self.assertEqual(tuple(extend_logits.shape), (2, VOCAB))
+            self.assertEqual(extend_logits.dtype, torch.float32)
             proc._logits_gatherer.assert_called_once()
+
+    def test_all_to_all_casts_bf16_shards_to_fp32_after_exchange(self):
+        full = torch.arange(8 * WORLD * WIDTH, dtype=torch.bfloat16).view(8, -1)
+        shards = [full[:, r * WIDTH : (r + 1) * WIDTH] for r in range(WORLD)]
+        got = _rows(8, 1, group=_FakeGroup(1, shards)).all_to_all(shards[1], VOCAB)
+        self.assertEqual(got.dtype, torch.float32)
+        self.assertTrue(torch.equal(got, full[2:4, :VOCAB].float()))
 
     def test_validation_rejects_unsupported_modes(self):
         cases = [
@@ -435,7 +448,7 @@ class TestTokenParallelRows(CustomTestCase):
             dict(attn_dp_size=8, enable_dp_lm_head=True),
             dict(enable_tp_lm_head_all_to_all=True),
             dict(speculative_algorithm="EAGLE3"),
-            dict(watermark_algorithm="synthid"),
+            dict(enable_watermark=True),
             dict(enable_custom_logit_processor=True),
         ]
         for kw in cases:

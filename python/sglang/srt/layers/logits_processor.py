@@ -1282,6 +1282,10 @@ class LogitsProcessor(nn.Module):
             and self.do_tensor_parallel_all_gather
             and logits_metadata.forward_mode.is_decode()
         )
+        if token_parallel_decode and not self.final_logit_softcapping:
+            # Return the native-dtype shard so the all-to-all exchanges BF16/FP16
+            # bytes and casts only this rank's rows to fp32 afterwards.
+            return logits
         if not token_parallel_decode:
             if self._can_gather_softcap_fused(
                 logits, local_hidden_states, lm_head, logits_metadata

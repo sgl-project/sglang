@@ -1828,10 +1828,9 @@ def _token_parallel_sampling_validation(view: Any) -> dict:
             "--enable-token-parallel-sampling is not supported with "
             f"--speculative-algorithm {view.speculative_algorithm}."
         )
-    if view.watermark_algorithm is not None:
+    if view.enable_watermark:
         raise ValueError(
-            "--enable-token-parallel-sampling is not supported with "
-            f"--watermark-algorithm {view.watermark_algorithm}."
+            "--enable-token-parallel-sampling is not supported with --enable-watermark."
         )
     if view.enable_custom_logit_processor:
         raise ValueError(
