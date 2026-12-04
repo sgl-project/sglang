@@ -45,7 +45,7 @@ class Schedule(msgspec.Struct):
     ] = None
     max_running_requests: A[
         Optional[int],
-        "The maximum number of running requests.",
+        Arg(help="The maximum number of running requests.", resolvable=True),
     ] = None
     # Recorded by the cache hook from the raw input: a value resolved for the model
     # (DeepSeek-V4's default) leaves it False.

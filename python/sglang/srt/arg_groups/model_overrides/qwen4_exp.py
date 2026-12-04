@@ -12,9 +12,28 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.environ import envs
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _is_small_qwen4_on_large_gpu(text_config: Any, platform: Any) -> bool:
+    """Return True for H<=2048 Qwen4 checkpoints on >=180 GiB CUDA GPUs."""
+    if not platform.is_cuda:
+        return False
+    try:
+        hidden_size = text_config.hidden_size
+    except AttributeError:
+        return False
+    if hidden_size is None or hidden_size > 2048:
+        return False
+    try:
+        total_mem = current_platform.get_device_total_memory()
+    except (AssertionError, RuntimeError):
+        return False
+    return total_mem >= 180 * (1024**3)
 
 
 @_register_for("Qwen4ExpForConditionalGeneration")
@@ -38,14 +57,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.enable_unified_memory:
         raise ValueError("Qwen4-Exp does not support --enable-unified-memory yet")
     overrides: Dict[str, Any] = {}
-
-    if cfg.ple_offload_embedding is None:
-        import torch
-
-        overrides["ple_offload_embedding"] = (
-            get_platform().is_cuda
-            and model_config_of(server_args).dtype == torch.bfloat16
-        )
+    platform = get_platform()
 
     text_config = getattr(hf_config, "text_config", hf_config)
     if (
@@ -54,7 +66,21 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     ):
         overrides["moe_dense_tp_size"] = None
 
-    if get_platform().is_sm100 and cfg.attention_backend is None:
+    if cfg.ple_offload_embedding is None:
+        import torch
+
+        auto_ple_offload = (
+            platform.is_cuda and model_config_of(server_args).dtype == torch.bfloat16
+        )
+        if auto_ple_offload and cfg.ple_offload_backend != "file":
+            if (
+                envs.SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD.get()
+                or _is_small_qwen4_on_large_gpu(text_config, platform)
+            ):
+                auto_ple_offload = False
+        overrides["ple_offload_embedding"] = auto_ple_offload
+
+    if platform.is_sm100 and cfg.attention_backend is None:
         sm100_default_attn_backend = "triton"
         default_attn_backend = get_default_attn_backend(
             server_args,
@@ -77,7 +103,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     profile = parse_qsa_profile(hf_config)
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
-        platform = get_platform()
         if not (platform.is_cuda and (platform.is_sm90 or platform.is_sm100)):
             raise ValueError(
                 "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100 GPU"
@@ -94,4 +119,33 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."
         )
+    if (
+        cfg.qsa_indexer_dtype in ("auto", None)
+        and profile is not None
+        and platform.is_cuda
+        and (platform.is_sm90 or platform.is_sm100)
+        and cfg.kv_cache_dtype in ("auto", None, "fp4_e4m3_block16")
+    ):
+        overrides["qsa_indexer_dtype"] = "fp8_e4m3"
+        logger.info(
+            "Use fp8_e4m3 qsa_indexer_dtype by default for Qwen4-Exp on SM90/SM100"
+        )
+    if _is_small_qwen4_on_large_gpu(text_config, platform):
+        # Avoid speculative_hook's max_running_requests=48 fallback and reserve a
+        # balanced Mamba fraction instead of the 0.9 fallback (47.4% of free VRAM).
+        if cfg.max_running_requests is None:
+            overrides["max_running_requests"] = 256
+        if cfg.max_mamba_cache_size is None and cfg.mamba_full_memory_ratio is None:
+            overrides["mamba_full_memory_ratio"] = 0.4
+        from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+
+        if (
+            cfg.mamba_radix_cache_strategy in (None, "auto")
+            and supports_mamba_cache_extra_buffer(cfg, hf_config)
+            and not cfg.disable_radix_cache
+            and cfg.disaggregation_mode == "null"
+            and not cfg.disable_overlap_schedule
+            and cfg.pp_size == 1
+        ):
+            overrides["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
     return overrides
