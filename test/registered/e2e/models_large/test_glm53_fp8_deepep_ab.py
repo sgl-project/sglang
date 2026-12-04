@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import shutil
 import statistics
 import subprocess
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 import torch
 from deep_ep import Buffer
-from huggingface_hub import constants, snapshot_download
+from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -57,7 +58,7 @@ def complete_snapshot(path):
     )
 
 
-def model_path():
+def model_path(cache):
     staged = Path(try_cached_model(MODEL))
     if complete_snapshot(staged):
         return staged
@@ -70,7 +71,6 @@ def model_path():
     except LocalEntryNotFoundError:
         pass
 
-    cache = Path(constants.HF_HUB_CACHE)
     cache.mkdir(exist_ok=True, parents=True)
     free = shutil.disk_usage(cache).free
     if free < MODEL_BYTES + 100 * 1024**3:
@@ -78,16 +78,21 @@ def model_path():
             f"No complete GLM-5.3 snapshot; cache only has {free / 1024**3:.1f} GiB free"
         )
     print(
-        f"Staging pinned GLM-5.3 in the normal Hub cache ({free / 1024**3:.1f} GiB free)",
+        f"Staging pinned GLM-5.3 in a job-scoped temporary cache ({free / 1024**3:.1f} GiB free)",
         flush=True,
     )
-    fetched = Path(
-        snapshot_download(
-            MODEL,
-            revision=REVISION,
-            allow_patterns=["*.safetensors", "*.json", "*.jinja"],
+    with patch.dict(
+        os.environ,
+        {"HF_XET_CACHE": str(cache / "xet"), "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0"},
+    ):
+        fetched = Path(
+            snapshot_download(
+                MODEL,
+                revision=REVISION,
+                cache_dir=cache,
+                allow_patterns=["*.safetensors", "*.json", "*.jinja"],
+            )
         )
-    )
     if not complete_snapshot(fetched):
         raise RuntimeError("Pinned GLM-5.3 download is incomplete")
     return fetched
@@ -114,7 +119,6 @@ class TestGLM53DeepEP(unittest.TestCase):
             gpu = torch.cuda.get_device_properties(ordinal)
             self.assertIn("B200", gpu.name)
             self.assertEqual((gpu.major, gpu.minor), (10, 0))
-        model = str(model_path())
         defaults = installed_defaults()
         self.assertEqual(
             list(defaults["normal_dispatch"].values()), [20, 6, 256, 6, 128]
@@ -150,8 +154,11 @@ class TestGLM53DeepEP(unittest.TestCase):
             "auto",
         ]
         summaries = {}
-        with tempfile.TemporaryDirectory(prefix="glm53-deepep-ab-") as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix="glm53-deepep-ab-", dir=os.environ.get("RUNNER_TEMP")
+        ) as tmp:
             directory = Path(tmp)
+            model = str(model_path(directory / "hf-hub"))
             for arm, extra in (
                 ("default20", ["--deepep-config", json.dumps(defaults)]),
                 ("candidate64", []),
