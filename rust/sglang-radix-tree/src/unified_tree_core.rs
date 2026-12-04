@@ -232,7 +232,7 @@ pub struct InsertResult {
     pub swa_branch_inserted: bool,
     /// The deepest host-backed node an insert_host attached or matched.
     pub inserted_host_node: Option<NodeId>,
-    /// Whether write-through rejected a host suffix below an unbacked parent.
+    /// Whether a conflicting rotation or an unbacked parent rejected host pages.
     pub host_insert_dropped: bool,
     /// Incoming ranges retained by each component, in key-relative atom offsets.
     pub adopted_ranges: Option<HashMap<ComponentType, Vec<(usize, usize)>>>,
@@ -4100,6 +4100,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if !self.enable_kv_cache_events {
             return;
         }
+        for event in self.store_events_(node_id, medium, session_id) {
+            self.enqueue_kv_event_(event);
+        }
+    }
+
+    /// One parent-linked BlockStored per page of `node_id`; hashes lazily if needed.
+    fn store_events_(
+        &mut self,
+        node_id: NodeIdx_,
+        medium: StorageMedium,
+        session_id: Option<&str>,
+    ) -> Vec<KvCacheEvent<K::Atom>> {
         if self.arena.node(node_id).hash_value.is_none() {
             let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
             self.arena.node_mut(node_id).hash_value = Some(hash_values);
@@ -4113,7 +4125,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.ensure_namespaced_event_hashes_(node_id);
         }
         let namespace_seed = self.namespace_seed_(node_id);
-        let events = {
+        {
             let node = self.arena.node(node_id);
             let mut parent_block_hash = node
                 .parent
@@ -4169,9 +4181,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 }
             }
             events
-        };
-        for event in events {
-            self.enqueue_kv_event_(event);
         }
     }
 
@@ -4236,6 +4245,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         std::mem::take(&mut self.kv_event_queue)
     }
 
+    /// The storage keys of `node_id` and the per-page BlockStored each would
+    /// publish as. Never queued: native backend inventory decides residency later.
+    pub fn storage_event_metadata(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<(Vec<String>, Vec<KvCacheEvent<K::Atom>>), NodeAccessError> {
+        let node = self.arena.resolve(node_id)?;
+        let events = self.store_events_(node, StorageMedium::Cpu, None);
+        let keys = self.arena.node(node).hash_value.clone().unwrap_or_default();
+        Ok((keys, events))
+    }
+
     /// Mark the SWA host pool as wired; pools attach after tree construction.
     pub fn set_has_swa_host_pool(&mut self) {
         self.has_swa_host_pool = true;
@@ -4256,6 +4277,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             key,
             host_value,
             hash_value,
+            None,
         )
     }
 
@@ -4266,6 +4288,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         key: K,
         host_value: Tensor,
         hash_value: Vec<String>,
+        rotation_base: Option<i64>,
     ) -> Result<InsertResult, TreeCoreRuntimeError> {
         let total_len = key.atom_len();
         let mut node_id = self.arena.resolve(node_id)?;
@@ -4286,6 +4309,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 swa_branch_inserted: false,
                 adopted_ranges: None,
                 cache_actions: Vec::new(),
+            });
+        }
+
+        if let Some(rotation_base) = rotation_base
+            && let Some(child_id) = self.arena.child_on_page_in_namespace(
+                node_id,
+                namespace,
+                key.page_at(0, self.page_size),
+            )
+            && self.arena.node(child_id).rotation_base != Some(rotation_base)
+        {
+            return Ok(InsertResult {
+                total_len,
+                host_insert_dropped: true,
+                ..Default::default()
             });
         }
 
@@ -4408,6 +4446,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             namespace,
         );
         self.set_tlru_lens_and_raise_history_(new_node_id, node_id);
+        self.arena.node_mut(new_node_id).rotation_base = rotation_base;
         {
             // The suffix moves into a right-sized list; the matched head drops.
             let mut hash_value = hash_value;
@@ -4799,6 +4838,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     pub fn rotation_base_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         Ok(self.arena.node(node_id).rotation_base)
+    }
+
+    /// The rotation of the child that the key's first page would extend.
+    pub fn rotation_base_below(
+        &self,
+        node_id: NodeId,
+        namespace: KeyNamespaceRef<'_>,
+        key: &K,
+    ) -> Result<Option<i64>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        if key.atom_len() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .arena
+            .child_on_page_in_namespace(node_id, namespace, key.page_at(0, self.page_size))
+            .and_then(|child_id| self.arena.node(child_id).rotation_base))
     }
 
     /// The rotation base plus the node's first position-page: the shard owner

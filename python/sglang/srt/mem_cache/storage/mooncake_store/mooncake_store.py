@@ -1006,6 +1006,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         assert self.store.is_exist(warmup_key) == 1
         assert self.store.get(warmup_key) == warmup_value
 
+        # A master older than the client fails batch_probe_key with RPC_FAIL,
+        # which lookups would read as misses.
+        self.use_probe_key = hasattr(self.store, "batch_probe_key")
+        if self.use_probe_key and self.store.batch_probe_key([warmup_key]) != [1]:
+            logger.warning(
+                "The Mooncake master does not serve batch_probe_key; upgrade it "
+                "to match the client. Lookups lease every page until then."
+            )
+            self.use_probe_key = False
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
@@ -1339,7 +1349,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
     ) -> PoolTransferResult:
-        probe = probe and hasattr(self.store, "batch_probe_key")
+        probe = probe and self.use_probe_key
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
             # usable prefix is determined entirely by required sidecar objects.
