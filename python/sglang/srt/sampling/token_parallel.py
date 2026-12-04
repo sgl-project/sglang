@@ -32,6 +32,7 @@ import torch
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import PenaltyRows
+from sglang.srt.sampling.sampling_batch_info import ProcessorRows
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -132,6 +133,39 @@ class TokenParallelRows(msgspec.Struct, frozen=True):
             values=bias.values[keep],
         )
 
+    def _slice_custom_logit_processors(
+        self, processors: List[ProcessorRows]
+    ) -> List[ProcessorRows]:
+        sliced: List[ProcessorRows] = []
+        for entry in processors:
+            positions = [
+                idx
+                for idx, row in enumerate(entry.rows_host)
+                if self.start <= row < self.stop
+            ]
+            if not positions:
+                continue
+            rows_host = [entry.rows_host[idx] - self.start for idx in positions]
+            if positions[-1] - positions[0] + 1 == len(positions):
+                local_rows = entry.rows[positions[0] : positions[-1] + 1] - self.start
+            else:
+                local_rows = (
+                    entry.rows[
+                        torch.tensor(
+                            positions, dtype=torch.long, device=entry.rows.device
+                        )
+                    ]
+                    - self.start
+                )
+            sliced.append(
+                ProcessorRows(
+                    processor=entry.processor,
+                    rows_host=rows_host,
+                    rows=local_rows,
+                )
+            )
+        return sliced
+
     def _local_sampling_info(
         self, sampling_info: SamplingBatchInfo
     ) -> SamplingBatchInfo:
@@ -154,6 +188,22 @@ class TokenParallelRows(msgspec.Struct, frozen=True):
             # grammar masking instead of passing an empty grammar list.
             local.grammars = local_grammars if any(local_grammars) else None
             fact_updates["grammar"] = local.grammars is not None
+        if sampling_info.custom_logit_processors is not None:
+            local_processors = self._slice_custom_logit_processors(
+                sampling_info.custom_logit_processors
+            )
+            local.custom_logit_processors = local_processors or None
+            local.custom_params = (
+                self.slice_list(sampling_info.custom_params, None)
+                if local.custom_logit_processors is not None
+                and sampling_info.custom_params is not None
+                else None
+            )
+            fact_updates["custom_logit_processor"] = (
+                local.custom_logit_processors is not None
+            )
+        elif sampling_info.custom_params is not None:
+            local.custom_params = self.slice_list(sampling_info.custom_params, None)
         if fact_updates:
             local.facts = msgspec.structs.replace(local.facts, **fact_updates)
         return local
