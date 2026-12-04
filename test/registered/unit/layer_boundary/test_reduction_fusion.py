@@ -168,6 +168,7 @@ class TestFp4AllgatherAbsorbsPostExpertsReductions(CustomTestCase):
         no_a2a.is_flashinfer.return_value = False
         no_a2a.is_pplx.return_value = False
         no_a2a.is_flashinfer_megamoe.return_value = False
+        no_a2a.is_mscclpp.return_value = False
         with (
             patch.object(moe_utils, "should_skip_mlp_all_reduce", return_value=False),
             patch.object(moe_utils, "get_moe_a2a_backend", return_value=no_a2a),

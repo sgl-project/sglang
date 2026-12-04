@@ -287,6 +287,7 @@ def planning(
                 is_flashinfer=lambda: False,
                 is_pplx=lambda: False,
                 is_flashinfer_megamoe=lambda: False,
+                is_mscclpp=lambda: False,
             ),
         ),
         patch.object(moe_utils, "get_lora", lambda: SimpleNamespace(enable_lora=False)),

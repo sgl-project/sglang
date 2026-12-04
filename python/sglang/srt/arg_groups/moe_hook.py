@@ -486,8 +486,34 @@ def handle_a2a_moe(server_args: Any):
             "MSCCL++ MoE does not support fused shared experts. Remove "
             "--enforce-shared-experts-fusion when using --moe-a2a-backend mscclpp."
         )
+    # Skipped DP gathers leave stale per-rank counts, so buffers diverge (#30242).
+    if (
+        a2a_backend == "mscclpp"
+        and attn_dp_enabled_of(cfg)
+        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+    ):
+        raise ValueError(
+            "MSCCL++ MoE with DP attention requires the scheduler DP all-gather. "
+            "Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER when using "
+            "--moe-a2a-backend mscclpp."
+        )
     if a2a_backend == "mscclpp":
         validate_mscclpp_model(server_args)
+        # Pair auto with the layout's runner; initialize_moe_config still
+        # rejects unsupported combinations.
+        view = resolved_view(server_args)
+        layout_runner = {
+            "expert_major": "triton",
+            "rank_major": "flashinfer_cutlass",
+        }.get(view.mscclpp_ep_layout)
+        if view.moe_runner_backend == "auto" and layout_runner is not None:
+            declare_resolution(
+                server_args, "_handle_a2a_moe", moe_runner_backend=layout_runner
+            )
+            logger.info(
+                f"MSCCL++ MoE: resolved --moe-runner-backend auto -> {layout_runner} "
+                f"for --mscclpp-ep-layout {view.mscclpp_ep_layout}."
+            )
 
     if a2a_backend == "deepep_v2":
         validate_deepep_v2_model_architecture(server_args)

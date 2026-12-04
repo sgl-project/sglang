@@ -381,11 +381,7 @@ class DeepEPMode(Enum):
 
 
 class MSCCLPPMode(Enum):
-    """MSCCL++ EP transport mode.
-
-    The configuration surface is retained so additional modes can be added
-    without introducing a new flag.
-    """
+    """MSCCL++ EP transport mode."""
 
     LATENCY = "latency"
     THROUGHPUT = "throughput"
@@ -631,7 +627,6 @@ def initialize_moe_config():
                 "--enable-two-batch-overlap and --enable-single-batch-overlap "
                 "when using --moe-a2a-backend mscclpp."
             )
-        get_mscclpp_ep_layout()
         mscclpp_supported_configs = (
             (
                 MSCCLPPMode.LATENCY,
