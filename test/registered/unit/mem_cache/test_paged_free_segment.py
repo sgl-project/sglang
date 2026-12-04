@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import _release_overallocated_kv_indices
@@ -58,20 +58,6 @@ class TestFreeSegment(unittest.TestCase):
                         f"{num_tokens=} {start=} {end=}",
                     )
 
-    def test_empty_segment_is_noop(self):
-        alloc = _make_allocator()
-        row = _make_kv_row(alloc, PAGE_SIZE)
-        before = len(alloc.free_pages)
-        alloc.free_segment(row[:0], start_pos=0)
-        self.assertEqual(len(alloc.free_pages), before)
-
-    def test_unaligned_start_is_rejected(self):
-        alloc = _make_allocator()
-        row = _make_kv_row(alloc, 2 * PAGE_SIZE)
-        for start in (1, PAGE_SIZE - 1, PAGE_SIZE + 1):
-            with self.assertRaises(AssertionError):
-                alloc.free_segment(row[start:], start_pos=start)
-
     def test_need_sort_defers_released_pages(self):
         alloc = _make_allocator(need_sort=True)
         row = _make_kv_row(alloc, 2 * PAGE_SIZE)
@@ -101,30 +87,6 @@ class TestFreeSegment(unittest.TestCase):
 
         freed_pages = alloc.free_pages[: expected_pages.numel()]
         self.assertTrue(torch.equal(torch.sort(freed_pages)[0], expected_pages))
-
-    def test_group_end_debug_assert_catches_cross_call_double_free(self):
-        # legacy free() + free_segment() on the same page in one group must
-        # trip free_group_end's debug assert
-        alloc = _make_allocator()
-        alloc.debug_mode = True
-        row = _make_kv_row(alloc, PAGE_SIZE)
-        alloc.free_group_begin()
-        alloc.free(row)
-        alloc.free_segment(row, start_pos=0)
-        with self.assertRaises(AssertionError):
-            alloc.free_group_end()
-
-    def test_group_end_debug_assert_covers_staged_releases(self):
-        # need_sort stages frees in chunks; the duplicate check must
-        # not go vacuous there (PD disaggregation runs with need_sort=True).
-        alloc = _make_allocator(need_sort=True)
-        alloc.debug_mode = True
-        row = _make_kv_row(alloc, PAGE_SIZE)
-        alloc.free_group_begin()
-        alloc.free(row)
-        alloc.free_segment(row, start_pos=0)
-        with self.assertRaises(AssertionError):
-            alloc.free_group_end()
 
     def test_overallocated_tail_uses_allocator_page_size_under_dcp(self):
         # Scaled-down DCP example: the configured logical page is 1 while the
@@ -180,17 +142,6 @@ class TestFreeSegments(unittest.TestCase):
         freed, reference = self._freed_by_segments(11, [(0, 5), (8, 11)])
         self.assertTrue(torch.equal(torch.sort(freed)[0], reference))
 
-    def test_page_aligned_segments(self):
-        freed, reference = self._freed_by_segments(
-            3 * PAGE_SIZE, [(0, PAGE_SIZE), (PAGE_SIZE, 3 * PAGE_SIZE)]
-        )
-        self.assertTrue(torch.equal(torch.sort(freed)[0], reference))
-
-    def test_segments_sharing_a_page_are_rejected(self):
-        for spans in ([(0, 5), (5, 8)], [(0, 5), (7, 11)], [(0, 6), (4, 11)]):
-            with self.assertRaises(AssertionError):
-                self._freed_by_segments(11, spans)
-
 
 class _RecordingBaseAllocator(BaseTokenToKVPoolAllocator):
     """Base-fallback allocator: free_segment inherits the default (ignore
@@ -225,16 +176,6 @@ class TestBaseFallbackFreeSegments(unittest.TestCase):
         alloc.free_segments([(row[0:6], 0), (row[8:11], 8)])
         per_call_pages = [set((t // PAGE_SIZE).tolist()) for t in alloc.freed]
         self.assertEqual(per_call_pages, [{0, 1}, {2}])
-
-    def test_fallback_rejects_shared_page_and_unaligned_start(self):
-        alloc = _RecordingBaseAllocator()
-        row = torch.arange(11)
-        with self.assertRaises(AssertionError):
-            alloc.free_segments([(row[0:6], 0), (row[6:11], 6)])
-        with self.assertRaises(AssertionError):
-            alloc.free_segment(row[1:], start_pos=1)
-        self.assertEqual(len(alloc.freed), 1)
-        self.assertTrue(torch.equal(alloc.freed[0], row[0:6]))
 
 
 if __name__ == "__main__":

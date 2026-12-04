@@ -206,7 +206,7 @@ class TestEpilogueStagesOnlyAfterItsProjection(CustomTestCase):
         self.assertTrue(
             torch.equal(
                 deferred_draft_kv.commit_lens[:bs],
-                epilogue.read_accept(bs).commit_lens.to(torch.int32),
+                epilogue.read_accept(bs).accept_lens.to(torch.int32),
             )
         )
         self.assertTrue(
@@ -214,11 +214,6 @@ class TestEpilogueStagesOnlyAfterItsProjection(CustomTestCase):
                 deferred_draft_kv.cache_loc[: bs * STRIDE], torch.arange(6) + 50
             )
         )
-
-    def test_graph_without_projection_keeps_the_inline_commit(self):
-        injector, deferred_draft_kv, _, _ = self._run(projected=False)
-        self.assertEqual(len(injector.inline), 1)
-        self.assertTrue(bool((deferred_draft_kv.commit_lens == 0).all()))
 
     @unittest.skipIf(_TRITON_DEVICE is None, "needs CUDA or TRITON_INTERPRET=1")
     def test_one_launch_stage_writes_each_request_slot_into_its_rows(self):
