@@ -233,7 +233,7 @@ End-to-end output throughput divides 10,240 generated tokens by total elapsed ti
 
 ### 2.8 Paged experts on a 16 GB GPU (Experimental)
 
-In the **Local Devices** row, select [16 GB GPU (Experimental)](#hw=gpu-16gb&variant=35b-a3b&quant=nvfp4&strategy=mtp) to get the NVFP4 MTP command. The target is one NVIDIA GPU with 16 GB of VRAM and a system with 64 GB of host RAM. The FP8 QSA indexer in this command requires CUDA SM90, SM100, or SM120. The installation also needs Marlin for NVFP4 experts and FlashInfer for GDN prefill and decode. Validation on a physical 16 GB GPU is pending.
+In the **Local Devices** row, select **16 GB GPU (Experimental)** to get the NVFP4 MTP command. The target is one NVIDIA GPU with 16 GB of VRAM and a system with 64 GB of host RAM. The FP8 QSA indexer in this command requires CUDA SM90, SM100, or SM120. The installation also needs Marlin for NVFP4 experts and FlashInfer for GDN prefill and decode. Validation on a physical 16 GB GPU is pending.
 
 The command keeps 30 of 256 routed experts per layer on the GPU. The backing store for the experts has a 24 GiB host RAM budget. The PLE embedding, the rest of the server, and the OS also use host RAM. One request can use up to 16,384 tokens of KV cache. NEXTN `3/1/4` can route four verification positions to as many as 32 distinct experts per layer. Disabling the decode CUDA graph lets SGLang load them in multiple passes through the 30 GPU slots.
 
