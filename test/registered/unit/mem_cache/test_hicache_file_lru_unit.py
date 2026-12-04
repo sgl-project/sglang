@@ -151,6 +151,18 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
+class TestEvictionDisabledByDefault(HiCacheFileLRUTestBase):
+    def test_no_config_no_eviction(self):
+        b = self.make_backend(max_size="0", min_free="0")
+        self.assertFalse(b._evictor.enabled)
+        # Set/get should still work as raw file storage.
+        self.assertTrue(b.set("k1", _t(50)))
+        self.assertTrue(b.exists("k1"))
+        # No tracking happens.
+        self.assertEqual(len(b._evictor._lru), 0)
+        self.assertEqual(b._evictor._total_bytes, 0)
+
+
 class TestEvictionReadiness(HiCacheFileLRUTestBase):
     def test_failed_unlink_does_not_block_other_victims(self):
         backend = self.make_backend(
@@ -205,18 +217,6 @@ class TestEvictionReadiness(HiCacheFileLRUTestBase):
         self.assertEqual(remove.call_count, 8)
         self.assertEqual(backend._evictor._total_bytes, 96)
         self.assertEqual(len(backend._evictor._lru), 12)
-
-
-class TestEvictionDisabledByDefault(HiCacheFileLRUTestBase):
-    def test_no_config_no_eviction(self):
-        b = self.make_backend(max_size="0", min_free="0")
-        self.assertFalse(b._evictor.enabled)
-        # Set/get should still work as raw file storage.
-        self.assertTrue(b.set("k1", _t(50)))
-        self.assertTrue(b.exists("k1"))
-        # No tracking happens.
-        self.assertEqual(len(b._evictor._lru), 0)
-        self.assertEqual(b._evictor._total_bytes, 0)
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
