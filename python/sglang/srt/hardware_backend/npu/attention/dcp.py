@@ -5,8 +5,74 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu, dcp_a2a_lse_reduce
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.layers.dcp.comm import (
+    all_gather_q_for_mla_decode,
+    cp_lse_ag_out_rs_mla_npu,
+    dcp_a2a_lse_reduce,
+)
+from sglang.srt.runtime_context import get_parallel, get_server_args
+
+_aiv_context = None
+_aiv_gather_q = None
+_aiv_output_reduce = None
+
+
+def initialize_dcp_aiv(max_query_rows):
+    """Initialize stable HCCL windows outside graph capture."""
+    global _aiv_context, _aiv_gather_q, _aiv_output_reduce
+    if not (
+        envs.SGLANG_NPU_DSA_DCP_AIV_Q.get() or envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.get()
+    ):
+        return None
+    group = get_parallel().dcp_group
+    if group.world_size not in (2, 4):
+        return None
+    if _aiv_context is None:
+        from sgl_kernel_npu.operators.attention import (
+            DcpAivContext,
+            dcp_aiv_gather_q,
+            dcp_aiv_output_reduce,
+        )
+
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        if not all(in_the_same_node_as(group.cpu_group, source_rank=0)):
+            raise RuntimeError("DCP fused AIV requires all peers on one host")
+        cfg = get_server_args()
+        width = cfg.speculative_num_draft_tokens or 1
+        graph_bs = max(cfg.cuda_graph_bs_decode or [1])
+        requests = (
+            (cfg.max_running_requests + cfg.attn_dp_size - 1) // cfg.attn_dp_size
+            if cfg.max_running_requests is not None
+            else graph_bs
+        )
+        capacity = max(max_query_rows, graph_bs * width, requests * width)
+        _aiv_context = DcpAivContext(group.device_group, capacity=capacity).initialize()
+        _aiv_gather_q = dcp_aiv_gather_q
+        _aiv_output_reduce = dcp_aiv_output_reduce
+    return _aiv_context
+
+
+def can_use_dcp_aiv_q(q_nope, q_rope, *, is_target_verify):
+    return (
+        envs.SGLANG_NPU_DSA_DCP_AIV_Q.get()
+        and is_target_verify
+        and q_nope.ndim == q_rope.ndim == 3
+        and q_nope.shape[1:] == (16, 512)
+        and q_rope.shape == (q_nope.shape[0], 16, 64)
+        and q_nope.dtype == q_rope.dtype == torch.bfloat16
+        and q_nope.stride(2) == q_rope.stride(2) == 1
+        and all(s % 16 == 0 for s in (*q_nope.stride()[:2], *q_rope.stride()[:2]))
+        and q_nope.data_ptr() % 32 == q_rope.data_ptr() % 32 == 0
+        and get_parallel().dcp_group.world_size in (2, 4)
+    )
+
+
+def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, is_target_verify):
+    if can_use_dcp_aiv_q(q_nope, q_rope, is_target_verify=is_target_verify):
+        context = initialize_dcp_aiv(q_nope.shape[0])
+        return _aiv_gather_q(q_nope, q_rope, context)
+    return all_gather_q_for_mla_decode(q_nope, q_rope, fuse_layout=fuse_layout)
 
 
 def _merge_padded_dcp_output(output, lse, group):
@@ -67,8 +133,14 @@ def forward_mla_attention_npu(
         if backend.use_dsa:
             softmax_max, softmax_sum = attn_stats
             mode = forward_batch.forward_mode
+            use_aiv_output = (
+                envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.get()
+                and mode.is_target_verify()
+                and group.world_size in (2, 4)
+                and attn_output.shape[1:] == (16 * group.world_size, 512)
+            )
             fuse_stats = (
-                envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get()
+                (envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get() or use_aiv_output)
                 and (mode.is_decode() or mode.is_target_verify())
                 and attn_output.dtype == torch.bfloat16
                 and attn_output.is_contiguous()
@@ -86,6 +158,13 @@ def forward_mla_attention_npu(
                 return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)
             lse_or_max = softmax_max.permute(1, 0, 2).reshape(attn_output.shape[:2])
             softmax_sum = softmax_sum.permute(1, 0, 2).reshape(attn_output.shape[:2])
+            if (
+                use_aiv_output
+                and lse_or_max.is_contiguous()
+                and softmax_sum.is_contiguous()
+            ):
+                context = initialize_dcp_aiv(attn_output.shape[0])
+                return _aiv_output_reduce(attn_output, lse_or_max, softmax_sum, context)
         else:
             lse_or_max, softmax_sum = attn_stats, None
         attn_output = dcp_a2a_lse_reduce(

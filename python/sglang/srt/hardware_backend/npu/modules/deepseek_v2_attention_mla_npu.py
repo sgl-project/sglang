@@ -11,7 +11,9 @@ import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
+    can_use_dcp_aiv_q,
     forward_mla_attention_npu,
+    gather_mla_dsa_q_npu,
     get_mla_dcp_backend,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
@@ -536,16 +538,19 @@ def forward_dsa_prepare_npu(
     mode = forward_batch.forward_mode
     decode_or_verify = mode.is_decode() or mode.is_target_verify()
     fuse_q_layout = decode_or_verify and envs.SGLANG_NPU_DSA_DCP_FUSED_Q_LAYOUT.get()
+    use_aiv_q = use_dcp and can_use_dcp_aiv_q(
+        q_nope_out, q_pe, is_target_verify=mode.is_target_verify()
+    )
     overlap_indexer = (
         run_indexer
-        and envs.SGLANG_NPU_DSA_DCP_Q_GATHER_INDEXER_OVERLAP.get()
+        and (envs.SGLANG_NPU_DSA_DCP_Q_GATHER_INDEXER_OVERLAP.get() or use_aiv_q)
         # The scattered indexer can issue its own attention-TP collectives.
         and not (_use_ag_after_qlora and input_on_attn_tp_slices)
     )
     overlap_kv = (
         not run_indexer
         and save_kv_cache
-        and envs.SGLANG_NPU_DSA_DCP_Q_GATHER_KV_OVERLAP.get()
+        and (envs.SGLANG_NPU_DSA_DCP_Q_GATHER_KV_OVERLAP.get() or use_aiv_q)
     )
 
     gather_done = None
@@ -556,10 +561,13 @@ def forward_dsa_prepare_npu(
         with torch.npu.stream(gather_stream):
             q_nope_out.record_stream(gather_stream)
             q_pe.record_stream(gather_stream)
-            q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(
-                q_nope_out, q_pe, fuse_layout=fuse_q_layout
+            q_nope_out, q_pe = gather_mla_dsa_q_npu(
+                q_nope_out,
+                q_pe,
+                fuse_layout=fuse_q_layout,
+                is_target_verify=mode.is_target_verify(),
             )
-            # The calling stream waits for HCCL before unpacking Q.
+            # Wait for the collective and Q layout work on the auxiliary stream.
             gather_done = gather_stream.record_event()
 
     if run_indexer:
@@ -605,8 +613,11 @@ def forward_dsa_prepare_npu(
         q_nope_out.record_stream(compute_stream)
         q_pe.record_stream(compute_stream)
     elif use_dcp:
-        q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(
-            q_nope_out, q_pe, fuse_layout=fuse_q_layout
+        q_nope_out, q_pe = gather_mla_dsa_q_npu(
+            q_nope_out,
+            q_pe,
+            fuse_layout=fuse_q_layout,
+            is_target_verify=mode.is_target_verify(),
         )
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
