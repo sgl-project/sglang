@@ -126,50 +126,6 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         return _mtp_quant_config(quant_config)
 
     @staticmethod
-    def resolve_checkpoint_quantization(quant_config, weight_files: Iterable[str]):
-        """Drop Quark quantization for a draft whose checkpoint weights are unquantized.
-
-        Reads only the safetensors headers of the ``mtp.*`` tensors (the
-        Qwen3.5-family checkpoint prefix of the draft layer). Quantization is
-        dropped only when the draft has at least one weight and every draft
-        tensor is BF16/F16/F32 with no quantization scale or zero point;
-        otherwise the serialized scheme is kept.
-        """
-        if (
-            quant_config is None
-            or quant_config.get_name() != "quark"
-            or getattr(quant_config, "online_scheme", None) is not None
-        ):
-            return quant_config
-
-        from safetensors import safe_open
-
-        found_weight = False
-        for filename in weight_files:
-            with safe_open(filename, framework="pt", device="cpu") as checkpoint:
-                for name in checkpoint.keys():
-                    if not name.startswith("mtp."):
-                        continue
-                    leaf = name.rsplit(".", 1)[-1]
-                    if leaf.endswith(("scale", "zero_point")):
-                        return quant_config
-                    if checkpoint.get_slice(name).get_dtype() not in (
-                        "BF16",
-                        "F16",
-                        "F32",
-                    ):
-                        return quant_config
-                    if leaf == "weight":
-                        found_weight = True
-        if found_weight:
-            logger.info(
-                "Checkpoint MTP weights are unquantized; disabling Quark "
-                "quantization for the draft model."
-            )
-            return None
-        return quant_config
-
-    @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen3_5ForCausalLM.shared_experts_fusion_disable_reason(
             getattr(hf_config, "text_config", hf_config),
