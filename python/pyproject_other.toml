@@ -46,6 +46,7 @@ runtime_base = [
   "numpy",
   "openai==2.6.1",
   "openai-harmony==0.0.4",
+  "opentelemetry-api<1.46",  # 1.46 makes get_logger options keyword-only; FastAPI 0.165.1 passes them positionally
   "orjson",
   "packaging",
   "partial_json_parser",
@@ -110,7 +111,7 @@ diffusion_common = [
 ]
 
 tracing = [
-  "opentelemetry-api<1.46",  # 1.46 makes get_logger options keyword-only; FastAPI 0.165.1 passes them positionally
+  "opentelemetry-api",
   "opentelemetry-exporter-otlp",
   "opentelemetry-exporter-otlp-proto-grpc",
   "opentelemetry-sdk",
