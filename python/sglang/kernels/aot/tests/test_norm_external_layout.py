@@ -52,10 +52,12 @@ def test_external_alignment_dispatch(monkeypatch, cuda_backend):
         stride=lambda: (65542, 1),
     )
     backend = SimpleNamespace()
+    calls = []
     if cuda_backend is not None:
 
         def select(device):
             assert device == tensor.device
+            calls.append(device)
             return cuda_backend
 
         backend._use_cuda_norm = select
@@ -65,6 +67,175 @@ def test_external_alignment_dispatch(monkeypatch, cuda_backend):
     else:
         with pytest.raises(ValueError, match="row stride"):
             elementwise._check_norm_alignment(tensor)
+    assert len(calls) == int(cuda_backend is not None)
+
+
+def _alignment_metadata(shape, strides, pointer=256):
+    return SimpleNamespace(
+        device="cuda:0",
+        shape=shape,
+        element_size=lambda: 2,
+        data_ptr=lambda: pointer,
+        stride=lambda: strides,
+    )
+
+
+@pytest.mark.parametrize(
+    "shape,strides",
+    [
+        ((2, 128), (128, 1)),
+        ((2, 500), (504, 1)),
+        ((2, 111), (113, 1)),
+        ((2, 3, 128), (384, 128, 1)),
+        ((1, 1, 128), (1, 3, 1)),
+    ],
+)
+def test_alignment_fastpath_skips_selector(monkeypatch, shape, strides):
+    import sgl_kernel.elementwise as elementwise
+
+    def unexpected(device):
+        pytest.fail("conservatively aligned tensors queried the selector")
+
+    monkeypatch.setattr(
+        elementwise,
+        "_flashinfer_norm",
+        SimpleNamespace(_use_cuda_norm=unexpected),
+        raising=False,
+    )
+    x = _alignment_metadata(shape, strides)
+    weight = _alignment_metadata((shape[-1],), (1,))
+    elementwise._check_norm_alignment(x, weight, x, None)
+
+
+@pytest.mark.parametrize("cuda_backend", [False, True, None])
+@pytest.mark.parametrize(
+    "role,axis", [(0, None), (1, None), (2, None), (0, 0), (0, 1), (2, 0), (2, 1)]
+)
+def test_alignment_fastpath_checks_every_role(monkeypatch, cuda_backend, role, axis):
+    import sgl_kernel.elementwise as elementwise
+
+    tensors = [
+        _alignment_metadata((2, 3, 128), (384, 128, 1)),
+        _alignment_metadata((128,), (1,)),
+        _alignment_metadata((2, 3, 128), (384, 128, 1)),
+    ]
+    bad = tensors[role]
+    strides = list(bad.stride())
+    if axis is not None:
+        strides[axis] += 1
+    tensors[role] = _alignment_metadata(
+        bad.shape, tuple(strides), pointer=258 if axis is None else 256
+    )
+    calls = []
+
+    def select(device):
+        calls.append(device)
+        return cuda_backend
+
+    backend = SimpleNamespace()
+    if cuda_backend is not None:
+        backend._use_cuda_norm = select
+    monkeypatch.setattr(elementwise, "_flashinfer_norm", backend, raising=False)
+    if cuda_backend is False:
+        elementwise._check_norm_alignment(*tensors)
+    else:
+        with pytest.raises(
+            ValueError, match="data pointer" if axis is None else "row stride"
+        ):
+            elementwise._check_norm_alignment(*tensors)
+    assert len(calls) == int(cuda_backend is not None)
+
+
+@pytest.mark.skipif(not _has_flashinfer, reason="requires real FlashInfer")
+@pytest.mark.parametrize(
+    "api", ("rmsnorm", "fused_add_rmsnorm", "gemma_rmsnorm", "gemma_fused_add_rmsnorm")
+)
+def test_alignment_fastpath_real_aligned(monkeypatch, api):
+    import sgl_kernel.elementwise as elementwise
+
+    def unexpected(device):
+        pytest.fail("SGLang queried the selector for aligned input")
+
+    # The public function keeps its real module globals and selects normally.
+    proxy = SimpleNamespace(_use_cuda_norm=unexpected)
+    setattr(proxy, api, getattr(elementwise._flashinfer_norm, api))
+    monkeypatch.setattr(elementwise, "_flashinfer_norm", proxy)
+    x = torch.randn(4, 500, device="cuda", dtype=torch.bfloat16)
+    other = torch.randn_like(x)
+    weight = torch.ones(500, device="cuda", dtype=x.dtype)
+    fused = "fused_add" in api
+    value = x.float() + other.float() if fused else x.float()
+    reference = (
+        value
+        * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6)
+        * (weight.float() + int("gemma" in api))
+    ).to(x.dtype)
+    if fused:
+        assert getattr(elementwise, api)(x, other, weight, enable_pdl=False) is None
+        torch.testing.assert_close(x, reference, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(other, value.to(x.dtype), rtol=0, atol=0)
+    else:
+        assert (
+            getattr(elementwise, api)(x, weight, out=other, enable_pdl=False) is other
+        )
+        torch.testing.assert_close(other, reference, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not _has_flashinfer, reason="requires real FlashInfer")
+@pytest.mark.parametrize(
+    "api", ("rmsnorm", "fused_add_rmsnorm", "gemma_rmsnorm", "gemma_fused_add_rmsnorm")
+)
+@pytest.mark.parametrize("case", ["fastpath_offset", "fastpath_stride"])
+def test_alignment_fastpath_real_rejection(api, case):
+    result = run_isolated_norm(
+        __file__, api, json.dumps([case]), timeout=180, check_fresh_cuda=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "GUARD_ROUTE_PASS" in result.stdout
+
+
+def _guard_route_child(api, case):
+    import flashinfer.norm as backend
+    import sgl_kernel.elementwise as elementwise
+
+    assert torch.cuda.device_count() == 1
+    x = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
+    if case == "fastpath_offset":
+        x = torch.randn(x.numel() + 1, device="cuda", dtype=x.dtype)[1:].view(x.shape)
+    else:
+        x = torch.randn(4 * 129, device="cuda", dtype=x.dtype).as_strided(
+            (4, 128), (129, 1)
+        )
+    other = torch.randn_like(x)
+    weight = torch.ones(128, device="cuda", dtype=x.dtype)
+    originals = [t.clone() for t in (x, other, weight)]
+    cuda_backend = backend._use_cuda_norm(x.device)
+    calls = []
+
+    def select(device):
+        calls.append("selector")
+        return backend._use_cuda_norm(device)
+
+    def operation(*args, **kwargs):
+        calls.append("api")
+        return getattr(backend, api)(*args, **kwargs)
+
+    elementwise._flashinfer_norm = SimpleNamespace(
+        _use_cuda_norm=select, **{api: operation}
+    )
+    with pytest.raises((ValueError, RuntimeError)) as error:
+        if "fused_add" in api:
+            getattr(elementwise, api)(x, other, weight, enable_pdl=False)
+        else:
+            getattr(elementwise, api)(x, weight, out=other, enable_pdl=False)
+    assert "CUDA error" not in str(error.value)
+    assert calls == (["selector"] if cuda_backend else ["selector", "api"])
+    for actual, original in zip((x, other, weight), originals):
+        torch.testing.assert_close(actual, original, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.arange(4, device="cuda") + 1, torch.arange(1, 5, device="cuda")
+    )
+    print("GUARD_ROUTE_PASS", api, case, "cuda" if cuda_backend else "cute", flush=True)
 
 
 @pytest.mark.parametrize(
@@ -327,5 +498,7 @@ if __name__ == "__main__":
         print("CASE", sys.argv[1], case, flush=True)
         if case in ("compact_offset16", "strided_offset8", "weight_offset8"):
             _backend_alignment_child(sys.argv[1], case)
+        elif case in ("fastpath_offset", "fastpath_stride"):
+            _guard_route_child(sys.argv[1], case)
         else:
             _child(sys.argv[1], case)

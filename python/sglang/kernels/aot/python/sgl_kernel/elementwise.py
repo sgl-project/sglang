@@ -18,27 +18,31 @@ def _check_norm_alignment(
     input: torch.Tensor, *tensors: Optional[torch.Tensor]
 ) -> None:
     # Called only for nonempty external inputs after metadata validation.
-    # FlashInfer has no public norm backend selector. Use its dispatch decision
-    # rather than duplicating cluster heuristics: CuTe's generated host wrapper
-    # checks the actual compiled alignment/divisibility contract, which can be
-    # narrower than CUDA JIT's full-hidden-size vector width. CUDA JIT needs the
-    # checks below. Keep them for older versions without the private selector.
-    use_cuda_norm = getattr(_flashinfer_norm, "_use_cuda_norm", None)
-    if use_cuda_norm is not None and not use_cuda_norm(input.device):
-        return
+    # Avoid a duplicate backend query when CUDA JIT's conservative checks pass.
+    # CuTe still enforces its own compiled pointer/stride contract in FlashInfer.
+    alignment_error = None
     for t in (input, *tensors):
         if t is None:
             continue
         align_bytes = math.gcd(16, t.shape[-1] * t.element_size())
         if t.data_ptr() % align_bytes != 0:
-            raise ValueError(
-                f"Tensor data pointer must be {align_bytes}-byte aligned for vectorized norm"
-            )
+            alignment_error = f"Tensor data pointer must be {align_bytes}-byte aligned for vectorized norm"
+            break
         for size, stride in zip(t.shape[:-1], t.stride()[:-1]):
             if size > 1 and (stride * t.element_size()) % align_bytes != 0:
-                raise ValueError(
-                    f"Tensor row stride must be a multiple of {align_bytes} bytes for vectorized norm"
-                )
+                alignment_error = f"Tensor row stride must be a multiple of {align_bytes} bytes for vectorized norm"
+                break
+        if alignment_error is not None:
+            break
+    if alignment_error is None:
+        return
+    # A cluster-split CuTe kernel can accept rows that fail the full-H gcd rule.
+    # Use FlashInfer's actual (private) selector only for this slow path; missing
+    # selectors retain conservative CUDA JIT rejection. Do not copy cluster logic.
+    use_cuda_norm = getattr(_flashinfer_norm, "_use_cuda_norm", None)
+    if use_cuda_norm is not None and not use_cuda_norm(input.device):
+        return
+    raise ValueError(alignment_error)
 
 
 def _check_external_norm_inputs(input, weight, other, *, fused=False):
