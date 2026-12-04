@@ -4,6 +4,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from sglang.srt.multimodal.processors.lightonocr import LightOnOCRProcessor
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -57,3 +59,24 @@ def test_lightonocr_clears_offsets_when_all_span_tokens_removed():
 
     assert out.input_ids == [1, 2]
     assert mm_item.offsets == []
+
+
+def test_lightonocr_preserves_offsets_when_no_break_tokens_present():
+    processor = _make_processor({101, 102})
+    input_ids = [1, 99, 99, 2, 99, 3]
+    mm_item = SimpleNamespace(offsets=[(1, 2), (4, 4)])
+    fake_result = SimpleNamespace(input_ids=input_ids, mm_items=[mm_item])
+
+    with patch.object(
+        PixtralProcessor,
+        "process_mm_data_async",
+        new=AsyncMock(return_value=fake_result),
+    ):
+        out = asyncio.run(processor.process_mm_data_async(["img1"], "prompt", None))
+
+    assert out.input_ids == [1, 99, 99, 2, 99, 3]
+    assert mm_item.offsets == [(1, 2), (4, 4)]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
