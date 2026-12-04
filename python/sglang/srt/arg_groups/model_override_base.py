@@ -498,8 +498,7 @@ def _dspark_verify_on_decode_backend(backend: Optional[str], q_len: int) -> bool
         return True
     if backend == "cutedsl_mla":
         # cute-dsl monolithic MLA decode folds the verify tokens into the head
-        # dim (fold_sq), so it serves any DSPARK verify width. Needs flashinfer
-        # >= 0.6.15 (older builds reject q_len >= 5).
+        # dim (fold_sq), so it serves any DSPARK verify width.
         return True
     return False
 

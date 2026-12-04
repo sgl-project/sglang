@@ -518,11 +518,8 @@ _FLASHINFER_MM_BF16_ARCHS = ((10, 0), (10, 3), (10, 7))
 def _flashinfer_mm_bf16_supported(device_index: int) -> bool:
     if not is_flashinfer_available():
         return False
-    try:
-        # FlashInfer >= 0.7.4
-        from flashinfer.batch_invariant import is_supported_device
-    except ImportError:
-        return False
+    from flashinfer.batch_invariant import is_supported_device
+
     return is_supported_device(
         torch.device("cuda", device_index), _FLASHINFER_MM_BF16_ARCHS
     )
