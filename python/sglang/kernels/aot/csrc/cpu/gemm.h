@@ -94,7 +94,11 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
 }
 
-enum class CPUQuantMethod : int64_t { BF16 = 0, INT8_W8A8 = 1, FP8_W8A16 = 2, INT4_W4A8 = 3, MXFP4 = 4 };
+// INT4 describes the weight format (group-quantized int4, packed with compensation). The compute path is chosen at
+// runtime: W4A8 (int8 activations, per-group int32 epilogue) by default, or W4A16 (bf16 dequantized weights, one
+// brgemm over K) for bf16 inputs with group size <= 64 and enough rows; see moe_int4_use_w4a16 and
+// int4_scaled_mm_cpu_with_quant.
+enum class CPUQuantMethod : int64_t { BF16 = 0, INT8_W8A8 = 1, FP8_W8A16 = 2, INT4 = 3, MXFP4 = 4 };
 
 constexpr bool operator==(CPUQuantMethod a, int64_t b) {
   return static_cast<int64_t>(a) == b;
@@ -303,6 +307,61 @@ void shared_expert_int8_kernel_impl(
     int64_t M,
     int64_t N,
     int64_t K);
+
+// int4 -> bf16 weight dequantization (scale folded in) shared by the dense and MoE W4A16 paths
+void dequant_int4_nb_to_bf16(
+    const uint8_t* B,
+    const int8_t* qzeros,
+    const float* scales,
+    at::BFloat16* dst,
+    int64_t Kc,
+    int64_t block_k,
+    int64_t block_per_group);
+
+// MoE W4A16: bf16 activations and bf16-dequantized weights, enabled for fine-grained groups when each active
+// expert gets enough rows to amortize the dequantization.
+constexpr int64_t kMoeW4A16MaxGroupSize = 64;
+constexpr int64_t kMoeW4A16MinRowsPerExpert = 32;
+
+inline bool moe_int4_use_w4a16(bool is_bf16, int64_t group_size, int64_t numel, int64_t E) {
+  return is_bf16 && group_size <= kMoeW4A16MaxGroupSize && numel >= kMoeW4A16MinRowsPerExpert * E;
+}
+
+// per-thread bf16 weight cache (elements) of fused_experts_int4_w4a16_kernel_impl
+inline int64_t moe_int4_w4a16_cache_elems(int64_t N, int64_t K) {
+  constexpr int64_t BN = block_size_n();
+  return std::max(
+      int64_t(get_cache_blocks<at::BFloat16>(2 * BN * K)) * 2 * BN * K,
+      int64_t(get_cache_blocks<at::BFloat16>(BN * N)) * BN * N);
+}
+
+void fused_experts_int4_w4a16_kernel_impl(
+    at::BFloat16* __restrict__ output,
+    at::BFloat16* __restrict__ ic0,
+    at::BFloat16* __restrict__ ic1,
+    at::BFloat16* __restrict__ ic2,
+    at::BFloat16* __restrict__ A_tmp,
+    float* __restrict__ C_tmp,
+    at::BFloat16* __restrict__ dqB_tmp,
+    const at::BFloat16* __restrict__ input,
+    const uint8_t* __restrict__ packed_w1,
+    const uint8_t* __restrict__ packed_w2,
+    const int8_t* __restrict__ w1z,
+    const int8_t* __restrict__ w2z,
+    const float* __restrict__ w1s,
+    const float* __restrict__ w2s,
+    int group_size,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ offsets,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t E,
+    int64_t topk,
+    int64_t num_tokens_post_pad,
+    CPUActMethod activation);
 
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(

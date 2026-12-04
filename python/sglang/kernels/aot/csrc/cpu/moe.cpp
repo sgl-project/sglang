@@ -801,9 +801,9 @@ at::Tensor fused_experts_cpu(
       !(moe_comp_method == CPUQuantMethod::INT8_W8A8) || act_func == CPUActMethod::silu_and_mul,
       "fused_experts_cpu: INT8_W8A8 supports activation='silu' only");
   TORCH_CHECK(
-      moe_comp_method != CPUQuantMethod::INT4_W4A8 || act_func == CPUActMethod::silu_and_mul ||
+      moe_comp_method != CPUQuantMethod::INT4 || act_func == CPUActMethod::silu_and_mul ||
           act_func == CPUActMethod::gelu_and_mul,
-      "fused_experts_cpu: INT4_W4A8 supports activation='silu' or 'gelu'");
+      "fused_experts_cpu: INT4 supports activation='silu' or 'gelu'");
 
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
@@ -821,7 +821,7 @@ at::Tensor fused_experts_cpu(
   CHECK_INPUT(w2);
   CHECK_EQ(topk_weights.sizes(), topk_ids_.sizes());
   CHECK_DIM(2, hidden_states);
-  if (moe_comp_method == CPUQuantMethod::INT4_W4A8 && is_vnni) {
+  if (moe_comp_method == CPUQuantMethod::INT4 && is_vnni) {
     CHECK_DIM(4, w1);
     CHECK_DIM(4, w2);
   } else {
@@ -841,7 +841,7 @@ at::Tensor fused_experts_cpu(
 
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
-  int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
+  int64_t N = moe_comp_method == CPUQuantMethod::INT4 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
                                                            : w1.size(1) / 2;
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
@@ -852,7 +852,7 @@ at::Tensor fused_experts_cpu(
 
   // check weight shapes
   CHECK_EQ(w2.size(0), E);
-  if (moe_comp_method != CPUQuantMethod::INT4_W4A8) {
+  if (moe_comp_method != CPUQuantMethod::INT4) {
     CHECK_EQ(w2.size(1), K);
     CHECK_EQ(packed_w1.size(2), packed_K);
     CHECK_EQ(packed_w2.size(2), packed_N);
@@ -923,7 +923,7 @@ at::Tensor fused_experts_cpu(
   int64_t buffer_size_nbytes =
       M * topk * N * 2 + M * topk * K * 2 +
       num_threads * BLOCK_M * K *
-          (moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4_W4A8 ? 1 : 2) +
+          (moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4 ? 1 : 2) +
       num_threads * 2 * BLOCK_M * BLOCK_N * sizeof(float);
 
   if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
@@ -932,7 +932,15 @@ at::Tensor fused_experts_cpu(
   if (moe_comp_method == CPUQuantMethod::FP8_W8A16 || moe_comp_method == CPUQuantMethod::MXFP4) {
     buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
   }
-  if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
+  // int4 weights: W4A16 (bf16 dequantized weights) vs the default W4A8 (int8 activations), see moe_int4_use_w4a16
+  const bool use_w4a16 =
+      moe_comp_method == CPUQuantMethod::INT4 &&
+      moe_int4_use_w4a16(st == at::kBFloat16, K / w1_scale.value().size(2), M * topk, E);
+  if (use_w4a16) {
+    // bf16 A tile (the int4 term above counts one byte per element) and the bf16 weight cache
+    buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * BLOCK_M * K +
+                          num_threads * moe_int4_w4a16_cache_elems(N, K) * int64_t(sizeof(at::BFloat16));
+  } else if (moe_comp_method == CPUQuantMethod::INT4) {
     const int64_t cache_size_per_thread = std::max(
         int64_t(get_cache_blocks<int8_t>(2 * BLOCK_N * K)) * 2 * BLOCK_N * K,
         int64_t(get_cache_blocks<int8_t>(BLOCK_N * N)) * BLOCK_N * N);
@@ -1062,7 +1070,47 @@ at::Tensor fused_experts_cpu(
           limit.has_value() ? float(limit.value()) : 0,
           act_func,
           with_bias);
-    } else if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
+    } else if (use_w4a16) {
+      {
+        // use_w4a16 is only enabled for bf16
+        TORCH_CHECK(st == at::kBFloat16);
+        auto* ic1_bf16 = reinterpret_cast<at::BFloat16*>(intermediate_cache1);
+        auto* ic2_bf16 = reinterpret_cast<at::BFloat16*>(intermediate_cache2);
+        at::BFloat16* __restrict__ A_tmp = ic2_bf16 + M * topk * K;
+        float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
+        at::BFloat16* __restrict__ intermediate_cache0 =
+            (at::BFloat16*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
+        at::BFloat16* __restrict__ dqB_tmp = intermediate_cache0 + M * topk * 2 * N;
+        const int64_t num_groups = w1_scale.value().size(2);
+        fused_experts_int4_w4a16_kernel_impl(
+            out_hidden_states.data_ptr<at::BFloat16>(),
+            intermediate_cache0,
+            ic1_bf16,
+            ic2_bf16,
+            A_tmp,
+            C_tmp,
+            dqB_tmp,
+            hidden_states.data_ptr<at::BFloat16>(),
+            packed_w1.data_ptr<uint8_t>(),
+            packed_w2.data_ptr<uint8_t>(),
+            w1_zero.value().data_ptr<int8_t>(),
+            w2_zero.value().data_ptr<int8_t>(),
+            w1_scale.value().data_ptr<float>(),
+            w2_scale.value().data_ptr<float>(),
+            int(K / num_groups),
+            topk_weights_.data_ptr<float>(),
+            sorted_ids,
+            expert_ids,
+            offsets,
+            M,
+            N,
+            K,
+            E,
+            topk,
+            num_tokens_post_pad,
+            act_func);
+      }
+    } else if (moe_comp_method == CPUQuantMethod::INT4) {
       uint8_t* __restrict__ A_tmp = (uint8_t*)((void*)(intermediate_cache2 + M * topk * K));
       float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
       scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));

@@ -268,7 +268,7 @@ class GPTQIntelAMXMoEKernel:
             topk_weights,
             topk_ids,
             False,  # inplace See [Note] inplace should be False in fused_experts.
-            CPUQuantMethod.INT4_W4A8,
+            CPUQuantMethod.INT4,
             layer.w13_scales,  # w1_scale
             layer.w2_scales,  # w2_scale
             layer.w13_qzeros,

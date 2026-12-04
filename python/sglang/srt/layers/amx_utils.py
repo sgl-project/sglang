@@ -14,7 +14,10 @@ class CPUQuantMethod(IntEnum):
     UNQUANT = 0
     INT8_W8A8 = 1
     FP8_W8A16 = 2
-    INT4_W4A8 = 3
+    # Group-quantized int4 weights in the packed-with-compensation layout. The kernel picks the compute path at
+    # runtime: int8 activations (W4A8) or bf16 dequantized weights (W4A16), see gemm.h.
+    INT4 = 3
+    INT4_W4A8 = 3  # deprecated alias of INT4
     MXFP4 = 4
 
 

@@ -361,15 +361,14 @@ void _w4a16_linear_impl(
       const int64_t m_size = std::min(M - m_start, BLOCK_M);
       at::BFloat16* Bnb = Btmp + (cache_blocks > 1 ? nb_offset : 0) * BLOCK_N * K;
       if (mb == mb0) {
-        for (int64_t kci = 0; kci < Kc; ++kci) {
-          const int64_t g = kci / block_per_group;
-          _dequant_weight_bf16_scaled(
-              weight + (nb * Kc + kci) * block_stride,
-              Bnb + kci * _block_k * BLOCK_N,
-              weight_qzeros + (nb * num_groups + g) * BLOCK_N,
-              weight_scales + (nb * num_groups + g) * BLOCK_N,
-              _block_k);
-        }
+        dequant_int4_nb_to_bf16(
+            weight + nb * Kc * block_stride,
+            weight_qzeros + nb * num_groups * BLOCK_N,
+            weight_scales + nb * num_groups * BLOCK_N,
+            Bnb,
+            Kc,
+            _block_k,
+            block_per_group);
       }
       at::native::cpublas::brgemm(
           m_size,
@@ -398,6 +397,28 @@ void _w4a16_linear_impl(
 }
 
 }  // anonymous namespace
+
+// Dequantize all Kc packed blocks of one N block into bf16 VNNI2 [K / 2, BLOCK_N, 2] with scales folded in.
+// B: first K block of the N block; qzeros / scales: [G, BLOCK_N] of the N block.
+void dequant_int4_nb_to_bf16(
+    const uint8_t* B,
+    const int8_t* qzeros,
+    const float* scales,
+    at::BFloat16* dst,
+    int64_t Kc,
+    int64_t block_k,
+    int64_t block_per_group) {
+#if defined(CPU_CAPABILITY_AVX512)
+  const int64_t block_stride = BLOCK_N * (block_k / 2 + sizeof(int32_t));
+  for (int64_t kci = 0; kci < Kc; ++kci) {
+    const int64_t g = kci / block_per_group;
+    _dequant_weight_bf16_scaled(
+        B + kci * block_stride, dst + kci * block_k * BLOCK_N, qzeros + g * BLOCK_N, scales + g * BLOCK_N, block_k);
+  }
+#else
+  TORCH_CHECK(false, "W4A16 bf16 path requires AVX512");
+#endif
+}
 
 /*
 return: packed_weight, packed_scales, packed_qzeros

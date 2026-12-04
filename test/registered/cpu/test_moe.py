@@ -515,7 +515,8 @@ class TestFusedExperts:
     @pytest.mark.parametrize("E", [8])
     @pytest.mark.parametrize("topk", [4])
     @pytest.mark.parametrize("activation", ["silu", "gelu"])
-    def test_int4_moe(self, M, N, K, E, topk, activation, group_size=128):
+    @pytest.mark.parametrize("group_size", [128, 32])
+    def test_int4_moe(self, M, N, K, E, topk, activation, group_size):
         a = torch.rand(M, K, dtype=dtype) / math.sqrt(K)
 
         awq_w13_weight = torch.randint(-127, 128, (E, K, 2 * N // 8)).to(torch.int)
@@ -535,10 +536,10 @@ class TestFusedExperts:
         bf16_w2_weight = []
         for i in range(E):
             bf16_w13_weight_i, _ = unpack_and_dequant_awq(
-                awq_w13_weight[i], awq_w13_zero[i], awq_w13_scales[i], 4, 128
+                awq_w13_weight[i], awq_w13_zero[i], awq_w13_scales[i], 4, group_size
             )
             bf16_w2_weight_i, _ = unpack_and_dequant_awq(
-                awq_w2_weight[i], awq_w2_zero[i], awq_w2_scales[i], 4, 128
+                awq_w2_weight[i], awq_w2_zero[i], awq_w2_scales[i], 4, group_size
             )
             bf16_w13_weight.append(bf16_w13_weight_i)
             bf16_w2_weight.append(bf16_w2_weight_i)
@@ -577,7 +578,7 @@ class TestFusedExperts:
             awq_w2_weight_pack,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.INT4_W4A8,
+            quant=CPUQuantMethod.INT4,
             w1_scale=awq_w13_scales_pack,
             w2_scale=awq_w2_scales_pack,
             w1_zp=awq_w13_zero_pack,
@@ -599,7 +600,7 @@ class TestFusedExperts:
                 awq_w2_weight_pack,
                 weights,
                 topk_ids,
-                quant=CPUQuantMethod.INT4_W4A8,
+                quant=CPUQuantMethod.INT4,
                 w1_scale=awq_w13_scales_pack,
                 w2_scale=awq_w2_scales_pack,
                 w1_zp=awq_w13_zero_pack,
