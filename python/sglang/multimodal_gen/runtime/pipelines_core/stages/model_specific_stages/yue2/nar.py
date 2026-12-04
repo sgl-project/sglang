@@ -16,6 +16,32 @@ from sglang.srt.models.yue2.protocol import CODEC_OFFSET, CONTEXT, SongRequest
 logger = init_logger(__name__)
 
 
+def _query_chunk_size(frames: int) -> int | None:
+    """Exact attention query tile; ``auto`` only enables it for long songs.
+
+    Query tiling keeps the complete AR/NAR K/V set visible, so it is lossless.
+    
+    On gfx1151 ~2.16x at 8192 with tile 1024; below ~2k frames the fixed
+    overhead dominates.
+    """
+    value = os.environ.get("SGLANG_YUE2_NAR_QUERY_CHUNK", "auto").strip().lower()
+    if value in {"0", "off", "none", "false"}:
+        return None
+    if value == "auto":
+        # The measured win is on the ROCm SDPA path.  Keep CUDA's fused
+        # full-sequence SDPA unchanged unless explicitly requested.
+        try:
+            import torch
+
+            if torch.version.hip is None:
+                return None
+        except Exception:
+            return None
+        return 1024 if int(frames) >= 2048 else None
+    tile = int(value)
+    return tile if tile > 0 else None
+
+
 class _NarBatchUnsupported(Exception):
     """Raised when a request mix cannot use the batched NAR path."""
 
@@ -131,9 +157,11 @@ class Yue2NARStage(PipelineStage):
                         context=CONTEXT,
                         branch=int(batch.extra.get("yue2_session_branch", 0)),
                         feed_tail=not batch.extra.get("yue2_nar_skip_feed", False),
+                        query_chunk_size=_query_chunk_size(len(codec)),
                     )
                     fast_path = True
-                except ValueError:
+                except ValueError as exc:
+                    logger.info("Fast NAR unavailable (%s); using reference NAR", exc)
                     latents = None
             if latents is None:
                 latents = nar_synthesize(
@@ -145,7 +173,7 @@ class Yue2NARStage(PipelineStage):
                     context=CONTEXT,
                     attention="sdpa",
                     offload_ar=False,
-                    query_chunk_size=None,
+                    query_chunk_size=_query_chunk_size(len(codec)),
                 )
         finally:
             # The AR stage borrowed the session; return it exactly once even if
@@ -160,6 +188,13 @@ class Yue2NARStage(PipelineStage):
                 "yue2_nar_fast": fast_path,
             }
         )
+        if fast_path:
+            logger.info(
+                "NAR path=session-fast frames=%d (borrowed AR KV)",
+                len(codec),
+            )
+        else:
+            logger.info("NAR path=reference frames=%d", len(codec))
         return batch
 
     @staticmethod

@@ -127,7 +127,10 @@ class CachedNAR:
         self.cos, self.sin = model.model.rotary_emb(positions)
         local = torch.arange(self.nar_length, device=self.device).clamp(max=model.config.max_latent_frames - 1)
         self.pos_emb = model.latent_pos_embed(local)[None]
-        self.cache = []
+
+        # Persistent [visible AR | NAR] K/V buffers.
+        self.keys = []
+        self.values = []
         self._prefill()
 
     def _attention(self, q, k, v, causal=False):
@@ -140,14 +143,16 @@ class CachedNAR:
         positions = torch.arange(self.ar_length, device=self.device)[None]
         cos, sin = backbone.rotary_emb(positions)
         x = backbone.embed_tokens(ids)
+        total = self.visible_length + self.nar_length
         for layer in backbone.layers:
             q, k, v = layer.self_attn.project_qkv(layer.input_layernorm(x), cos, sin)
-            # Clone only for restricted visibility; a slice would retain the
-            # storage of invisible codec tokens for every layer.
-            cached = (k[0, :self.visible_length], v[0, :self.visible_length])
-            if self.visible_length != self.ar_length:
-                cached = tuple(t.clone() for t in cached)
-            self.cache.append(cached)
+            shape = (total, *k.shape[2:])
+            kb = torch.empty(shape, device=self.device, dtype=k.dtype)
+            vb = torch.empty(shape, device=self.device, dtype=v.dtype)
+            kb[:self.visible_length].copy_(k[0, :self.visible_length])
+            vb[:self.visible_length].copy_(v[0, :self.visible_length])
+            self.keys.append(kb)
+            self.values.append(vb)
             h = self._attention(q[0], k[0], v[0], causal=True)
             x = x + layer.self_attn.o_proj(h.flatten(1)[None])
             x = x + layer.mlp(layer.post_attention_layernorm(x))
@@ -162,11 +167,16 @@ class CachedNAR:
         x = model.vae2llm(x_nar[None])
         x = x + model.time_embedder(shifted.expand(self.nar_length))[None]
         x = x + self.pos_emb
-        for layer, (ar_k, ar_v) in zip(model.model.layers, self.cache):
-            q, k, v = layer.nar_self_attn.project_qkv(layer.nar_input_layernorm(x), self.cos, self.sin)
-            k, v = torch.cat((ar_k, k[0])), torch.cat((ar_v, v[0]))
-            h = self._attention(q[0], k, v)
-            x = x + layer.nar_self_attn.o_proj(h.flatten(1)[None])
+        for index, layer in enumerate(model.model.layers):
+            attn = layer.nar_self_attn
+            q, k, v = attn.project_qkv(layer.nar_input_layernorm(x), self.cos, self.sin)
+            start = self.visible_length
+            end = start + self.nar_length
+            kb, vb = self.keys[index], self.values[index]
+            kb[start:end].copy_(k[0])
+            vb[start:end].copy_(v[0])
+            h = self._attention(q[0], kb[:end], vb[:end])
+            x = x + attn.o_proj(h.flatten(1)[None])
             x = x + layer.nar_mlp(layer.nar_pre_mlp_layernorm(x))
         return model.llm2vae(model.model.norm(x))[0, 1:-1]
 
@@ -202,7 +212,8 @@ class CachedNAR:
         return result
 
     def close(self):
-        self.cache.clear()
+        self.keys.clear()
+        self.values.clear()
         self.cos = self.sin = self.pos_emb = None
 
 

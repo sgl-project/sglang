@@ -283,3 +283,7 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+# torch.utils.cpp_extension hipify output; the sources are the .cu files
+python/sglang/srt/models/yue2/csrc/gemv.hip
+python/sglang/srt/models/yue2/csrc/block_int8_gemv.hip

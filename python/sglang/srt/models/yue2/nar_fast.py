@@ -62,7 +62,8 @@ def _flash_varlen(q, k, v, cu_q, cu_k, max_q, max_k):
 class SessionNAR:
     """Velocity evaluations for one original acoustic chunk on borrowed AR KV."""
 
-    def __init__(self, model, session, ar_length, noise, branch=0):
+    def __init__(self, model, session, ar_length, noise, branch=0,
+                 query_chunk_size=None):
         kernel = _sgl_kernel()
         if kernel is None:
             # NAR stage treats ValueError as "fall back to the reference
@@ -92,6 +93,18 @@ class SessionNAR:
         self.branch = int(branch)
         self.noise = noise
         self.nar_length = noise.shape[0] + 2
+        self.query_chunk_size = (
+            None if query_chunk_size is None else max(1, int(query_chunk_size))
+        )
+        self.query_tiles = []
+        if self.query_chunk_size and self.query_chunk_size < self.nar_length:
+            for start in range(0, self.nar_length, self.query_chunk_size):
+                end = min(start + self.query_chunk_size, self.nar_length)
+                self.query_tiles.append(
+                    (start, end,
+                     torch.tensor([0, end - start], dtype=torch.int32,
+                                  device=self.device))
+                )
         total = self.ar_length + self.nar_length
 
         # Per-layer velocity KV: [AR KV | NAR KV], exact length, no masking.
@@ -157,9 +170,20 @@ class SessionNAR:
             keys[0, self.ar_length:] = k
             values[0, self.ar_length:] = v
 
-            h = _flash_varlen(
-                q, keys[0], values[0], self.cu_q, self.cu_k,
-                self.nar_length, self.ar_length + self.nar_length)
+            # Exact query tiling: each tile sees the complete K/V set.  This
+            # changes only temporary attention storage, never the visible keys.
+            if self.query_tiles:
+                pieces = []
+                for start, end, cu_q in self.query_tiles:
+                    q_tile = q[start:end].contiguous()
+                    pieces.append(_flash_varlen(
+                        q_tile, keys[0], values[0], cu_q, self.cu_k,
+                        end - start, self.ar_length + self.nar_length))
+                h = torch.cat(pieces, dim=0)
+            else:
+                h = _flash_varlen(
+                    q, keys[0], values[0], self.cu_q, self.cu_k,
+                    self.nar_length, self.ar_length + self.nar_length)
             attn = layer.nar_self_attn.o_proj(h.reshape(self.nar_length, HQ * HD))
             kernel.fused_add_rmsnorm(
                 attn, residual.view(B * self.nar_length, H), layer.nar_pre_mlp_layernorm.weight, eps)
@@ -355,8 +379,10 @@ class _VelocityGraph(SessionNAR):
     replay never bakes request-specific scalars into the capture.
     """
 
-    def __init__(self, model, session, ar_length, noise, branch=0):
-        super().__init__(model, session, ar_length, noise, branch=branch)
+    def __init__(self, model, session, ar_length, noise, branch=0,
+                 query_chunk_size=None):
+        super().__init__(model, session, ar_length, noise, branch=branch,
+                         query_chunk_size=query_chunk_size)
         self.state_buf = self.noise.to(device=self.device, dtype=self.dtype).clone()
         self.shifted_buf = torch.zeros(1, device=self.device, dtype=self.dtype)
 
@@ -404,15 +430,20 @@ class VelocityGraphPool:
 
     def __init__(self, max_shapes: int = 8):
         self.max_shapes = int(max_shapes)
-        self._graphs: dict[tuple[int, int], _VelocityGraph] = {}
+        self._graphs: dict[tuple, _VelocityGraph] = {}
         self._lock = threading.Lock()
 
-    def acquire(self, model, session, ar_length, noise, branch=0):
-        key = (int(ar_length), int(noise.shape[0]))
+    def acquire(self, model, session, ar_length, noise, branch=0,
+                query_chunk_size=None):
+        key = (int(ar_length), int(noise.shape[0]),
+               None if query_chunk_size is None else int(query_chunk_size))
         with self._lock:
             graph = self._graphs.get(key)
             if graph is None and len(self._graphs) < self.max_shapes:
-                graph = _VelocityGraph(model, session, ar_length, noise, branch=branch)
+                graph = _VelocityGraph(
+                    model, session, ar_length, noise, branch=branch,
+                    query_chunk_size=query_chunk_size,
+                )
                 self._graphs[key] = graph
                 return graph
         if graph is not None:
@@ -430,7 +461,8 @@ default_velocity_pool = VelocityGraphPool()
 
 @torch.inference_mode()
 def synthesize_from_session(model, session, prefix_len, codec, seed, fed_codec, steps=32,
-                            context=None, cancelled=None, branch=0, feed_tail=True):
+                            context=None, cancelled=None, branch=0, feed_tail=True,
+                            query_chunk_size=None):
     """Fast-path NAR for single-chunk songs whose AR KV already lives in ``session``.
 
     Feeds the unfed codec tail plus ``MUSIC_END`` through the session, then
@@ -458,10 +490,11 @@ def synthesize_from_session(model, session, prefix_len, codec, seed, fed_codec, 
 
     if os.environ.get("SGLANG_YUE2_VELOCITY_GRAPH", "1") == "1":
         engine = default_velocity_pool.acquire(
-            model, session, prefix_len + len(codec) + 1, noise, branch=branch)
+            model, session, prefix_len + len(codec) + 1, noise, branch=branch,
+            query_chunk_size=query_chunk_size)
     else:
         engine = SessionNAR(model, session, prefix_len + len(codec) + 1, noise,
-                            branch=branch)
+                            branch=branch, query_chunk_size=query_chunk_size)
     try:
         return engine.solve(steps)
     finally:

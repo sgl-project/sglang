@@ -1,0 +1,39 @@
+diff --git a/python/sglang/multimodal_gen/runtime/managers/scheduler.py b/python/sglang/multimodal_gen/runtime/managers/scheduler.py
+index f2eb77b07c..e601200a13 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/scheduler.py
++++ b/python/sglang/multimodal_gen/runtime/managers/scheduler.py
+@@ -1314,14 +1314,29 @@ class Scheduler(SchedulerWarmupMixin, SchedulerPostTrainingMixin, SchedulerDisag
+             # 2: execute, make sure a reply is always sent
+             items = self.get_next_batch_to_run()
+             if not items:
++                # Nothing is runnable.  Do not spin on the non-blocking ZMQ
++                # receive at the top of the loop: idle serving must sleep until
++                # a request arrives (or until a pending dynamic-batch delay
++                # expires).  Polling is still used when a receiver exists so a
++                # new request wakes the scheduler immediately.
++                remaining_ms = 0.0
+                 if self.waiting_queue and self._dynamic_batching_enabled():
+                     oldest_ts = self.waiting_queue[0][2]
+                     elapsed_ms = (time.monotonic() - oldest_ts) * 1000.0
+-                    remaining_ms = max(0, self._batching_delay_s * 1000.0 - elapsed_ms)
+-                    if remaining_ms > 0 and self.receiver is not None:
+-                        self._poller.poll(timeout=remaining_ms)
+-                    elif remaining_ms > 0:
+-                        time.sleep(remaining_ms / 1000.0)
++                    remaining_ms = max(
++                        0.0, self._batching_delay_s * 1000.0 - elapsed_ms
++                    )
++                if self.receiver is not None:
++                    # Block until a request arrives.  A pending dynamic-batch
++                    # delay needs a bounded wait; otherwise 1 s keeps shutdown
++                    # responsive without any busy loop.
++                    if remaining_ms > 0:
++                        timeout_ms = max(1, int(remaining_ms))
++                    else:
++                        timeout_ms = 1000
++                    self._poller.poll(timeout=timeout_ms)
++                else:
++                    time.sleep(max(0.05, remaining_ms / 1000.0))
+                 continue
+ 
+             if self.metrics is not None:

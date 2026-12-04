@@ -1314,14 +1314,25 @@ class Scheduler(SchedulerWarmupMixin, SchedulerPostTrainingMixin, SchedulerDisag
             # 2: execute, make sure a reply is always sent
             items = self.get_next_batch_to_run()
             if not items:
+                # NOTE (yiakwy) : idle serving must sleep until a request arrives
+                # NOTE (yiakwy) : this signifcantly saves energy in AIPC and DGX Spark
+                remaining_ms = 0.0
                 if self.waiting_queue and self._dynamic_batching_enabled():
                     oldest_ts = self.waiting_queue[0][2]
                     elapsed_ms = (time.monotonic() - oldest_ts) * 1000.0
-                    remaining_ms = max(0, self._batching_delay_s * 1000.0 - elapsed_ms)
-                    if remaining_ms > 0 and self.receiver is not None:
-                        self._poller.poll(timeout=remaining_ms)
-                    elif remaining_ms > 0:
-                        time.sleep(remaining_ms / 1000.0)
+                    remaining_ms = max(
+                        0.0, self._batching_delay_s * 1000.0 - elapsed_ms
+                    )
+                if self.receiver is not None:
+                    # NOTE (yiakwy) : keep responsive without any busy loop.
+                    if remaining_ms > 0:
+                        timeout_ms = max(1, int(remaining_ms))
+                    else:
+                        timeout_ms = 1000
+                    self._poller.poll(timeout=timeout_ms)
+                else:
+                    # NOTE (yiakwy) : to avoid idle spin when receiver is None
+                    time.sleep(max(0.05, remaining_ms / 1000.0))
                 continue
 
             if self.metrics is not None:

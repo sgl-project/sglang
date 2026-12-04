@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Decode-time bf16 GEMV for the YuE2 AR model on ROCm (gfx9/RDNA).
+// Decode-time bf16 GEMV for the YuE2 AR model (CUDA and ROCm).
 //
 //   y[1, N] = x[1, K] @ W[N, K]^T      bf16 in/out, fp32 accumulation
 //
@@ -19,8 +19,8 @@
 #include <torch/extension.h>
 
 #include <c10/cuda/CUDAStream.h>
-#include <hip/hip_bf16.h>
-#include <hip/hip_runtime.h>
+
+#include "hip_compat.h"
 
 #include <cstdint>
 
@@ -35,14 +35,14 @@ constexpr int kVecElems = 8;               // 8 bf16 == 16 bytes
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    v += __shfl_down(v, off);
+    v += __shfl_down_sync(0xffffffff, v, off, 32);
   }
   return v;
 }
 
 __device__ __forceinline__ void fma8(const float4& w, const float4& x, float* acc) {
-  const __hip_bfloat162* w2 = reinterpret_cast<const __hip_bfloat162*>(&w);
-  const __hip_bfloat162* x2 = reinterpret_cast<const __hip_bfloat162*>(&x);
+  const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w);
+  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float2 wf = __bfloat1622float2(w2[i]);
@@ -52,9 +52,9 @@ __device__ __forceinline__ void fma8(const float4& w, const float4& x, float* ac
 }
 
 __global__ __launch_bounds__(kThreads) void gemv_bf16_kernel(
-    const __hip_bfloat16* __restrict__ x, const __hip_bfloat16* __restrict__ W,
-    __hip_bfloat16* __restrict__ y, int N, int K) {
-  extern __shared__ __align__(16) __hip_bfloat16 s_x[];
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ y, int N, int K) {
+  extern __shared__ __align__(16) __nv_bfloat16 s_x[];
 
   for (int i = threadIdx.x; i < K; i += kThreads) {
     s_x[i] = x[i];
@@ -103,7 +103,7 @@ __global__ __launch_bounds__(kThreads) void gemv_bf16_kernel(
     if (r < rows) {
       const float total = warp_sum(acc[r]);
       if (lane == 0) {
-        y[row0 + r] = static_cast<__hip_bfloat16>(total);
+        y[row0 + r] = static_cast<__nv_bfloat16>(total);
       }
     }
   }
@@ -125,15 +125,15 @@ void gemv_bf16(at::Tensor y, at::Tensor x, at::Tensor w) {
   TORCH_CHECK(x.size(1) == K, "x/w K mismatch");
   TORCH_CHECK(y.numel() >= N, "output too small");
 
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
-  const size_t smem = static_cast<size_t>(K) * sizeof(__hip_bfloat16);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const size_t smem = static_cast<size_t>(K) * sizeof(__nv_bfloat16);
   const int blocks = (N + kRowsPerBlock - 1) / kRowsPerBlock;
   gemv_bf16_kernel<<<blocks, kThreads, smem, stream>>>(
-      reinterpret_cast<const __hip_bfloat16*>(x.data_ptr()),
-      reinterpret_cast<const __hip_bfloat16*>(w.data_ptr()),
-      reinterpret_cast<__hip_bfloat16*>(y.data_ptr()), N, K);
-  const auto rc = hipGetLastError();
-  TORCH_CHECK(rc == hipSuccess, "gemv_bf16 launch failed: ", hipGetErrorString(rc));
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(y.data_ptr()), N, K);
+  const auto rc = cudaGetLastError();
+  TORCH_CHECK(rc == cudaSuccess, "gemv_bf16 launch failed: ", cudaGetErrorString(rc));
 }
 
 }  // namespace

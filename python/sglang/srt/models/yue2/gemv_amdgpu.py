@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Decode-time bf16 GEMV for the YuE2 AR model on ROCm.
+"""Decode-time bf16 GEMV for the YuE2 AR model (CUDA and ROCm).
 
 YuE2's AR decode is a batch-1 GEMV stream: every token reads the whole 3B
 checkpoint, so the only thing that matters is how fast the weights can be
@@ -18,14 +18,13 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-_CSRC = Path(__file__).resolve().parent / "csrc" / "gemv_amdgpu.cu"
+_CSRC = Path(__file__).resolve().parent / "csrc" / "gemv.cu"
 _MODULE = None
 
 
 def enabled() -> bool:
     return (
         os.environ.get("SGLANG_YUE2_JIT_GEMV", "0") == "1"
-        and torch.version.hip is not None
         and torch.cuda.is_available()
     )
 
@@ -36,19 +35,33 @@ def _module():
     if _MODULE is None:
         from torch.utils.cpp_extension import load
 
+        cuda_flags = ["-O3"]
+        if torch.version.hip is not None:
+            cuda_flags += [
+                "-D__HIP_PLATFORM_AMD__=1",
+                f"--offload-arch={torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]}",
+            ]
         _MODULE = load(
-            name="yue2_gemv_amdgpu",
+            name="yue2_gemv",
             sources=[str(_CSRC)],
             extra_cflags=["-O2"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-D__HIP_PLATFORM_AMD__=1",
-                *([f"--offload-arch={torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]}"]
-                  if torch.version.hip else []),
-            ],
+            extra_cuda_cflags=cuda_flags,
             verbose=os.environ.get("SGLANG_YUE2_JIT_GEMV_VERBOSE", "0") == "1",
         )
     return _MODULE
+
+
+def build() -> bool:
+    """Compile/load the extension without touching a model.
+
+    Deployment preflight: ``SGLANG_YUE2_JIT_GEMV=1`` + this call builds the
+    ``.cu`` (nvcc or hipcc) and caches it under ``~/.cache/torch_extensions``.
+    Returns False when JIT GEMV is disabled or no GPU is available.
+    """
+    if not enabled():
+        return False
+    _module()
+    return True
 
 
 def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
