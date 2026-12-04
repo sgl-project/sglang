@@ -94,7 +94,14 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
 }
 
-enum class CPUQuantMethod : int64_t { BF16 = 0, INT8_W8A8 = 1, FP8_W8A16 = 2, INT4_W4A8 = 3, MXFP4_W4A16 = 4 };
+enum class CPUQuantMethod : int64_t {
+  BF16 = 0,
+  INT8_W8A8 = 1,
+  FP8_W8A16 = 2,
+  INT4_W4A8 = 3,
+  MXFP4_W4A16 = 4,
+  MXFP4_W4A8_INT8 = 5
+};
 
 constexpr bool operator==(CPUQuantMethod a, int64_t b) {
   return static_cast<int64_t>(a) == b;
@@ -120,8 +127,21 @@ inline int64_t get_row_size(CPUQuantMethod quant, int64_t K) {
       return K + sizeof(int32_t);
     case CPUQuantMethod::MXFP4_W4A16:
       return K >> 1;
+    case CPUQuantMethod::MXFP4_W4A8_INT8:
+      return (K >> 1) + sizeof(int32_t);
     default:
       return K;
+  }
+}
+
+inline int64_t get_act_elem_size(CPUQuantMethod quant) {
+  switch (quant) {
+    case CPUQuantMethod::INT8_W8A8:
+    case CPUQuantMethod::INT4_W4A8:
+    case CPUQuantMethod::MXFP4_W4A8_INT8:
+      return 1;
+    default:
+      return 2;
   }
 }
 
@@ -186,11 +206,18 @@ inline void copy_add_stub(
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
+// pack mxfp4 e8m0 scales for w4a16
+at::Tensor convert_scale_packed(at::Tensor& scale);
+
 // pack weight to vnni format for int4
 // GPTQ: symmetric uses zero point 8; asymmetric decodes stored zero + 1.
 // AWQ: symmetric is unsupported; asymmetric uses checkpoint zero points.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
     at::Tensor qweight, at::Tensor qzeros, at::Tensor scales, int64_t quant_method_4bit, bool is_symmetric = false);
+
+// unified mxfp4 weight + scale prepack for w4a16 and w4a8_int8
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>>
+convert_mxfp4_weight_packed(at::Tensor& weight, at::Tensor& scale, int64_t quant_method);
 
 // moe implementations for int8 w8a8
 template <typename scalar_t>
@@ -270,6 +297,41 @@ void fused_experts_fp4_kernel_impl(
     const uint8_t* __restrict__ w1s,
     const uint8_t* __restrict__ w2s,
     int64_t block_size_K,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ offsets,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t E,
+    int64_t topk,
+    int64_t num_tokens_post_pad,
+    float alpha,
+    float limit,
+    CPUActMethod act_func,
+    bool with_bias);
+
+// moe implementation for mxfp4 w4a8 int8
+template <typename scalar_t>
+void fused_experts_fp4_w4a8_int8_kernel_impl(
+    scalar_t* __restrict__ output,
+    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic2,
+    uint8_t* __restrict__ A_tmp,
+    uint8_t* __restrict__ Aq_tmp,
+    float* __restrict__ As_tmp,
+    int8_t* __restrict__ B_tmp,
+    int32_t* __restrict__ C_tmp,
+    const scalar_t* __restrict__ input,
+    const uint8_t* __restrict__ packed_w1,
+    const uint8_t* __restrict__ packed_w2,
+    const float* __restrict__ w1_bias,
+    const float* __restrict__ w2_bias,
+    const float* __restrict__ w1s,
+    const float* __restrict__ w2s,
+    const uint8_t* __restrict__ w1_shifts,
+    const uint8_t* __restrict__ w2_shifts,
     const float* __restrict__ topk_weights,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ expert_ids,
@@ -443,6 +505,26 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
+    bool do_unpack = true);
+
+// mxfp4 w4a8 int8
+template <typename out_t, bool has_bias>
+void tinygemm_kernel_mxfp4_w4a8(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    out_t* __restrict__ C,
+    int8_t* __restrict__ Btmp,
+    int32_t* __restrict__ Ctmp,
+    const float* __restrict__ As,
+    const float* __restrict__ Bs,
+    const uint8_t* __restrict__ group_shifts,
+    const float* __restrict__ Bbias,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldc,
+    bool brg,
     bool do_unpack = true);
 
 template <typename scalar_t>

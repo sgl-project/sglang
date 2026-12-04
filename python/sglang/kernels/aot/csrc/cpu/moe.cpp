@@ -741,6 +741,11 @@ static inline void check_moe_scales(
     TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for mxfp4.");
     TORCH_CHECK(w1_scale.value().scalar_type() == at::kByte, "expect w1_scale to be uint8.");
     TORCH_CHECK(w2_scale.value().scalar_type() == at::kByte, "expect w2_scale to be uint8.");
+  } else if constexpr (quant == CPUQuantMethod::MXFP4_W4A8_INT8) {
+    TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for mxfp4 w4a8 int8.");
+    TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for mxfp4 w4a8 int8.");
+    TORCH_CHECK(w1_scale.value().scalar_type() == at::kFloat, "expect w1_scale to be float32.");
+    TORCH_CHECK(w2_scale.value().scalar_type() == at::kFloat, "expect w2_scale to be float32.");
   }
 }
 
@@ -755,6 +760,8 @@ static inline void check_moe_scales(
     check_moe_scales<CPUQuantMethod::FP8_W8A16>(w1_scale, w2_scale, block_size);
   } else if (moe_comp_method == CPUQuantMethod::MXFP4_W4A16) {
     check_moe_scales<CPUQuantMethod::MXFP4_W4A16>(w1_scale, w2_scale, block_size);
+  } else if (moe_comp_method == CPUQuantMethod::MXFP4_W4A8_INT8) {
+    check_moe_scales<CPUQuantMethod::MXFP4_W4A8_INT8>(w1_scale, w2_scale, block_size);
   }
 }
 
@@ -922,8 +929,7 @@ at::Tensor fused_experts_cpu(
   //
   int64_t buffer_size_nbytes =
       M * topk * N * 2 + M * topk * K * 2 +
-      num_threads * BLOCK_M * K *
-          (moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4_W4A8 ? 1 : 2) +
+      num_threads * BLOCK_M * K * get_act_elem_size(static_cast<CPUQuantMethod>(moe_comp_method)) +
       num_threads * 2 * BLOCK_M * BLOCK_N * sizeof(float);
 
   if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
@@ -931,6 +937,10 @@ at::Tensor fused_experts_cpu(
   }
   if (moe_comp_method == CPUQuantMethod::FP8_W8A16 || moe_comp_method == CPUQuantMethod::MXFP4_W4A16) {
     buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
+  }
+  if (moe_comp_method == CPUQuantMethod::MXFP4_W4A8_INT8) {
+    buffer_size_nbytes += M * topk * sizeof(float) + std::max(M * K, M * topk * N) +
+                          num_threads * MAX_CACHE_BLOCK_SIZE * 2 * BLOCK_N * std::max(K, N);
   }
   if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
     const int64_t cache_size_per_thread = std::max(
@@ -1048,6 +1058,58 @@ at::Tensor fused_experts_cpu(
           w1s.data_ptr<uint8_t>(),
           w2s.data_ptr<uint8_t>(),
           /*block_size_K*/ group_size,
+          topk_weights_.data_ptr<float>(),
+          sorted_ids,
+          expert_ids,
+          offsets,
+          M,
+          N,
+          K,
+          E,
+          topk,
+          num_tokens_post_pad,
+          alpha.has_value() ? float(alpha.value()) : 0,
+          limit.has_value() ? float(limit.value()) : 0,
+          act_func,
+          with_bias);
+    } else if (moe_comp_method == CPUQuantMethod::MXFP4_W4A8_INT8) {
+      TORCH_CHECK(is_vnni, "fused_experts_cpu: MXFP4_W4A8_INT8 requires prepacked weights (is_vnni=True).");
+      TORCH_CHECK(w1_zero.has_value() && w2_zero.has_value(), "missing group shifts (w1_zero/w2_zero) for mxfp4 w4a8.");
+      uint8_t* __restrict__ A_tmp = (uint8_t*)((void*)(intermediate_cache2 + M * topk * K));
+      int32_t* __restrict__ C_tmp = (int32_t*)((void*)(A_tmp + num_threads * BLOCK_M * K));
+      float* __restrict__ As_tmp = (float*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
+      uint8_t* __restrict__ Aq_tmp = (uint8_t*)((void*)(As_tmp + M * topk));
+      int8_t* __restrict__ B_tmp = (int8_t*)((void*)(Aq_tmp + std::max(M * K, M * topk * N)));
+      bool with_bias = w1_bias.has_value();
+
+      auto w1s = w1_scale.value();
+      auto w2s = w2_scale.value();
+      auto w1_sh = w1_zero.value();
+      auto w2_sh = w2_zero.value();
+      TORCH_CHECK(w1s.numel() == E * 2 * N, "mxfp4 w4a8 w1_scale must have E * 2 * N elements.");
+      TORCH_CHECK(w2s.numel() == E * K, "mxfp4 w4a8 w2_scale must have E * K elements.");
+      TORCH_CHECK(w1_sh.scalar_type() == at::kByte && w2_sh.scalar_type() == at::kByte, "expect group shifts uint8.");
+      TORCH_CHECK(w1_sh.numel() == (E * 2 * N * K >> 5), "mxfp4 w4a8 w1_shifts must hold one shift per 32 weights.");
+      TORCH_CHECK(w2_sh.numel() == (E * K * N >> 5), "mxfp4 w4a8 w2_shifts must hold one shift per 32 weights.");
+
+      fused_experts_fp4_w4a8_int8_kernel_impl<scalar_t>(
+          out_hidden_states.data_ptr<scalar_t>(),
+          intermediate_cache1,
+          intermediate_cache2,
+          A_tmp,
+          Aq_tmp,
+          As_tmp,
+          B_tmp,
+          C_tmp,
+          hidden_states.data_ptr<scalar_t>(),
+          packed_w1.data_ptr<uint8_t>(),
+          packed_w2.data_ptr<uint8_t>(),
+          with_bias ? w1_bias.value().data_ptr<float>() : nullptr,
+          with_bias ? w2_bias.value().data_ptr<float>() : nullptr,
+          w1s.data_ptr<float>(),
+          w2s.data_ptr<float>(),
+          w1_sh.data_ptr<uint8_t>(),
+          w2_sh.data_ptr<uint8_t>(),
           topk_weights_.data_ptr<float>(),
           sorted_ids,
           expert_ids,

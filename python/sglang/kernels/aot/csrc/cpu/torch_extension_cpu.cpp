@@ -331,8 +331,9 @@ at::Tensor chunk_gated_delta_rule_cpu(
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
-// scale prepack for mxfp4
-at::Tensor convert_scale_packed(at::Tensor& scale);
+// unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>>
+convert_mxfp4_weight_packed(at::Tensor& weight, at::Tensor& scale, int64_t quant_method);
 
 // quant
 std::tuple<at::Tensor, at::Tensor> per_token_quant_int8_cpu(at::Tensor& A);
@@ -374,6 +375,13 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
 // mxfp4 gemm
 at::Tensor mxfp4_scaled_mm_cpu(
     at::Tensor& mat1, at::Tensor& mat2, at::Tensor& scales2, const std::optional<at::Tensor>& bias, bool is_vnni);
+
+at::Tensor mxfp4_w4a8_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    at::Tensor& shifts2,
+    const std::optional<at::Tensor>& bias);
 
 // quant + igemm
 at::Tensor int8_scaled_mm_with_quant(
@@ -913,9 +921,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("convert_weight_packed(Tensor weight) -> Tensor");
   m.impl("convert_weight_packed", torch::kCPU, &convert_weight_packed);
 
-  // scale prepack for mxfp4
-  m.def("convert_scale_packed(Tensor scale) -> Tensor");
-  m.impl("convert_scale_packed", torch::kCPU, &convert_scale_packed);
+  // unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
+  m.def("convert_mxfp4_weight_packed(Tensor weight, Tensor scale, int quant_method) -> (Tensor, Tensor, Tensor?)");
+  m.impl("convert_mxfp4_weight_packed", torch::kCPU, &convert_mxfp4_weight_packed);
 
   // quant
   m.def("per_token_quant_int8_cpu(Tensor A) -> (Tensor, Tensor)");
@@ -953,6 +961,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // mxfp4 gemm
   m.def("mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, bool is_vnni) -> Tensor");
   m.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
+  m.def("mxfp4_w4a8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor shifts2, Tensor? bias) -> Tensor");
+  m.impl("mxfp4_w4a8_scaled_mm_cpu", torch::kCPU, &mxfp4_w4a8_scaled_mm_cpu);
 
   // quant + igemm
   m.def(

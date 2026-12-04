@@ -16,6 +16,7 @@ class CPUQuantMethod(IntEnum):
     FP8_W8A16 = 2
     INT4_W4A8 = 3
     MXFP4_W4A16 = 4
+    MXFP4_W4A8_INT8 = 5
 
 
 class CPUQuantAlgo(IntEnum):
@@ -195,6 +196,29 @@ def _amx_process_weight_after_loading(
                 # as its usage in radix_linear_attention will use the original conv weight.
                 weight_tensor = weight_tensor.view(-1, weight_tensor.size(-1))
                 weight_tensor.copy_(packed_weight)
+    elif qweight_packed_method in (
+        CPUQuantMethod.MXFP4_W4A16,
+        CPUQuantMethod.MXFP4_W4A8_INT8,
+    ):
+        weight_tensor = getattr(module, weight_names[0])
+        scale_tensor = getattr(module, weight_names[1])
+        packed_w, packed_s, packed_sh = (
+            torch.ops.sgl_kernel.convert_mxfp4_weight_packed(
+                weight_tensor, scale_tensor, qweight_packed_method
+            )
+        )
+        packed_weight = torch.nn.Parameter(packed_w.detach(), requires_grad=False)
+        packed_scale = torch.nn.Parameter(packed_s.detach(), requires_grad=False)
+        packed_weight.__dict__ = weight_tensor.__dict__
+        packed_scale.__dict__ = scale_tensor.__dict__
+        setattr(module, weight_names[0], packed_weight)
+        setattr(module, weight_names[1], packed_scale)
+        if packed_sh is not None:
+            setattr(
+                module,
+                f"{weight_names[0]}_shift",
+                torch.nn.Parameter(packed_sh.detach(), requires_grad=False),
+            )
     else:
         assert qweight_packed_method in ["awq", "gptq"]
         qweight_tensor = getattr(module, weight_names[0])

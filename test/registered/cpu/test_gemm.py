@@ -291,8 +291,11 @@ class TestGemm(CustomTestCase):
 
         Bdq = MXFP4QuantizeUtil.dequantize(Bq, dtype, Bs)
 
-        B_packed = torch.ops.sgl_kernel.convert_weight_packed(Bq)
-        Bs_packed = torch.ops.sgl_kernel.convert_scale_packed(Bs)
+        from sglang.srt.layers.amx_utils import CPUQuantMethod
+
+        B_packed, Bs_packed, _ = torch.ops.sgl_kernel.convert_mxfp4_weight_packed(
+            Bq, Bs, CPUQuantMethod.MXFP4_W4A16
+        )
 
         bias = torch.randn(N) if has_bias else None
 
