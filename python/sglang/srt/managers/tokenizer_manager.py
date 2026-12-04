@@ -926,7 +926,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Enqueue and abort-mark ownership stay empty until the opt-in is used.
         self._cancel_retirement_enqueues: Dict[str, ReqState] = {}
         self._cancel_retirement_abort_marks: Dict[str, ReqState] = {}
-        self._cancel_retirement_abort_mark_ids: Dict[str, str] = {}
         self._cancel_retirement_wait_instance_ids: Dict[str, str] = {}
         self._cancel_retirement_deferred_aborts: Dict[str, ReqState] = {}
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -3314,24 +3313,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 def _resolve_dispatch_unknown() -> None:
                     replay = False
                     if marked_abort:
-                        marked_state = self._cancel_retirement_abort_marks.pop(
-                            cancellation_id, None
+                        marked_state = self._cancel_retirement_abort_marks.get(
+                            cancellation_id
                         )
                         if marked_state is state:
-                            self._cancel_retirement_abort_mark_ids.pop(
-                                cancellation_id, None
-                            )
-                            if (
-                                self._cancel_retirement_wait_instance_ids.get(
-                                    instance_id
-                                )
-                                == cancellation_id
-                            ):
-                                self._cancel_retirement_wait_instance_ids.pop(
-                                    instance_id, None
-                                )
                             replay = self._restore_rejected_abort(
                                 rid, instance_id, state
+                            )
+                            self._release_cancel_retirement_wait(
+                                cancellation_id, instance_id
                             )
                     registry.resolve(
                         CancellationRetirementOutput(
@@ -3359,9 +3349,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     marked_abort = self._mark_abort_sent_and_observe(state)
                     if marked_abort:
                         self._cancel_retirement_abort_marks[cancellation_id] = state
-                        self._cancel_retirement_abort_mark_ids[cancellation_id] = (
-                            instance_id
-                        )
                         self._cancel_retirement_wait_instance_ids[instance_id] = (
                             cancellation_id
                         )
@@ -3377,7 +3364,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                     replay = self._restore_rejected_abort(
                                         rid, instance_id, state
                                     )
-                            self._release_cancel_retirement_wait(cancellation_id)
+                            self._release_cancel_retirement_wait(
+                                cancellation_id, instance_id
+                            )
                             if replay:
                                 self._replay_deferred_abort(rid)
 
@@ -3422,32 +3411,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Failed to replay ordinary abort for rejected retirement %s", rid
             )
 
-    def _release_cancel_retirement_wait(self, cancellation_id: str) -> None:
-        self._cancel_retirement_abort_marks.pop(cancellation_id, None)
-        instance_id = self._cancel_retirement_abort_mark_ids.pop(cancellation_id, None)
-        if (
-            instance_id is not None
-            and self._cancel_retirement_wait_instance_ids.get(instance_id)
-            == cancellation_id
-        ):
+    def _release_cancel_retirement_wait(
+        self, cancellation_id: str, instance_id: str
+    ) -> None:
+        if self._cancel_retirement_wait_instance_ids.get(instance_id) == cancellation_id:
             self._cancel_retirement_wait_instance_ids.pop(instance_id)
+            self._cancel_retirement_abort_marks.pop(cancellation_id, None)
             self._cancel_retirement_deferred_aborts.pop(instance_id, None)
 
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
         marks = getattr(self, "_cancel_retirement_abort_marks", None)
         marked_state = (
-            marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
+            marks.get(recv_obj.cancellation_id) if marks is not None else None
         )
+        if marked_state is not None and (
+            marked_state.request_instance_id != recv_obj.request_instance_id
+            or marked_state.obj.rid != recv_obj.rid
+        ):
+            return
         replay = False
         if (
-            recv_obj.status == "unsupported"
-            or recv_obj.reason in ("receipt_capacity", "dispatch_failed")
+            recv_obj.status == "unsupported" or recv_obj.reason == "receipt_capacity"
         ) and marked_state is not None:
             # Restore ordinary cancellation before removing the wait-owned index.
             replay = self._restore_rejected_abort(
                 recv_obj.rid, recv_obj.request_instance_id, marked_state
             )
-        self._release_cancel_retirement_wait(recv_obj.cancellation_id)
+        if marked_state is not None:
+            self._release_cancel_retirement_wait(
+                recv_obj.cancellation_id, recv_obj.request_instance_id
+            )
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is not None:
             registry.resolve(recv_obj)

@@ -2620,11 +2620,13 @@ mod tests {
     #[test]
     fn relayed_by_covers_every_control_message() {
         use crate::message::io_struct::ControlRequest;
-        let mut relayed: Vec<&str> = RELAYED_BY.iter().map(|(tag, _)| *tag).collect();
-        relayed.sort_unstable();
+        // Native gRPC retirement addresses the owning scheduler only.
+        let mut classified = vec!["CancellationRetirementReq"];
+        classified.extend(RELAYED_BY.iter().map(|(tag, _)| *tag));
+        classified.sort_unstable();
         let mut tags = ControlRequest::TAGS.to_vec();
         tags.sort_unstable();
-        assert_eq!(relayed, tags);
+        assert_eq!(classified, tags);
         for route in RELAYED_BY.iter().flat_map(|(_, routes)| *routes) {
             assert!(super::super::auth::has_level(route), "{route}");
         }
@@ -2635,7 +2637,11 @@ mod tests {
     #[tokio::test]
     async fn peer_route_refuses_a_message_no_listener_relays() {
         let (state, intake_rx, _abort_rx) = test_state(rank0_args());
-        for tag in ["TokenizedGenerateReqInput", "NotAControlMessage"] {
+        for tag in [
+            "CancellationRetirementReq",
+            "TokenizedGenerateReqInput",
+            "NotAControlMessage",
+        ] {
             let body = rmp_serde::to_vec(&(tag, "sender-rid", ())).unwrap();
             let response = routes()
                 .with_state(state.clone())

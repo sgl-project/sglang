@@ -658,6 +658,10 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
 
         self._receipt(new_request, instance=old_request.request_instance_id)
+        self.assertEqual(
+            self.tm._cancel_retirement_wait_instance_ids[new_state.request_instance_id],
+            new_request.cancellation_id,
+        )
         self._receipt(old_request)
         self.assertEqual((await self._cancel("old-operation")).status_code, 200)
         self.assertEqual((await self._cancel("new-operation")).status_code, 202)
