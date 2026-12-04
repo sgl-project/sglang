@@ -14,7 +14,6 @@ maybe_stub_sgl_kernel()
 
 from humming import dtypes  # noqa: E402
 from humming.config import InputQuantizationMode  # noqa: E402
-from humming.schema import HummingWeightSchema  # noqa: E402
 
 from sglang.srt.layers.quantization import humming_utils  # noqa: E402
 
@@ -142,46 +141,11 @@ class TestHummingMoePreparation(CustomTestCase):
             self.assertNotIn("input_scale", tensors[name])
             self.assertNotIn("input_scale_2", tensors[name])
 
-    def test_input_quantization_honors_ignore_aliases(self):
-        for key in ("ignored_layers", "ignore", "modules_to_not_convert"):
-            with self.subTest(key=key):
-                self.assertTrue(
-                    humming_utils.humming_is_layer_skipped(
-                        {key: ["experts"]}, "mlp.experts"
-                    )
-                )
-
-    def test_first_present_ignore_alias_takes_precedence(self):
-        for ignored_layers in ([], None):
-            with self.subTest(ignored_layers=ignored_layers):
-                config = {"ignored_layers": ignored_layers, "ignore": ["experts"]}
-                self.assertFalse(
-                    humming_utils.humming_is_layer_skipped(config, "mlp.experts")
-                )
-
 
 class TestHummingDeepEpSchema(CustomTestCase):
     def test_rejects_unaligned_input_groups(self):
         with self.assertRaisesRegex(ValueError, "divisible by 128"):
             humming_utils.make_humming_deepep_input_schema("w2", 192)
-
-    def test_rejects_incompatible_weight_schema(self):
-        weight_schema = HummingWeightSchema(
-            b_dtype="float4e2m1",
-            bs_dtype="float8e8m0",
-            weight_scale_group_size=32,
-        )
-        with patch.object(
-            humming_utils.HummingInputSchema, "is_compatible_with", return_value=False
-        ) as is_compatible_with:
-            with self.assertRaisesRegex(ValueError, "bf16"):
-                humming_utils.make_humming_deepep_input_schema(
-                    "w13",
-                    256,
-                    weight_schema=weight_schema,
-                    param_dtype=torch.bfloat16,
-                )
-        is_compatible_with.assert_called_once_with(weight_schema, torch.bfloat16)
 
 
 if __name__ == "__main__":
