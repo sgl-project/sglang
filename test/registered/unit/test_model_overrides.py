@@ -1455,6 +1455,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertTrue(self._resolved(sa_flag, "enable_unified_memory"))
             with self.assertRaisesRegex(ValueError, "--enable-multi-layer-eagle"):
                 self._construct(*qwen4, **nextn, enable_multi_layer_eagle=True)
+            with self.assertRaisesRegex(ValueError, "--enable-mixed-chunk"):
+                self._construct(*qwen4, **base, enable_mixed_chunk=True)
+            with self.assertRaisesRegex(ValueError, "--enable-streaming-session"):
+                self._construct(*qwen4, **base, enable_streaming_session=True)
             with self.assertRaisesRegex(ValueError, "eager inference"):
                 self._construct(
                     *qwen4,
@@ -1462,8 +1466,24 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     enable_unified_memory=True,
                     attention_backend="triton",
                 )
-            with self.assertRaisesRegex(ValueError, "without DCP or HiCache"):
+            with self.assertRaisesRegex(
+                ValueError, "without prefill CP, DCP, or HiCache"
+            ):
                 self._construct(*qwen4, **base, enable_hierarchical_cache=True)
+            with self.assertRaisesRegex(
+                ValueError, "without prefill CP, DCP, or HiCache"
+            ):
+                self._construct(
+                    *qwen4,
+                    **base,
+                    tp_size=2,
+                    enable_prefill_cp=True,
+                    attn_cp_size=2,
+                )
+            with self.assertRaisesRegex(
+                ValueError, "without prefill CP, DCP, or HiCache"
+            ):
+                self._construct(*qwen4, **base, tp_size=2, attn_cp_size=2)
 
 
 class TestDeclarationValidation(CustomTestCase):

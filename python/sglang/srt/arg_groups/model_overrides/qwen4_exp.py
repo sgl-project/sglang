@@ -75,6 +75,10 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
 
     profile = parse_qsa_profile(hf_config)
     if cfg.enable_unified_memory:
+        if cfg.enable_mixed_chunk or cfg.enable_streaming_session:
+            raise ValueError(
+                "Qwen4-Exp unified memory does not support --enable-mixed-chunk or --enable-streaming-session."
+            )
         spec_algo = (
             cfg.speculative_algorithm.upper()
             if cfg.speculative_algorithm is not None
@@ -84,12 +88,14 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             profile is None
             or cfg.disaggregation_mode != "null"
             or cfg.dcp_size > 1
+            or cfg.enable_prefill_cp
+            or cfg.attn_cp_size > 1
             or cfg.enable_hierarchical_cache
             or spec_algo not in (None, "NEXTN", "EAGLE")
         ):
             raise ValueError(
                 "Qwen4-Exp --enable-unified-memory requires compressed QSA and colocated "
-                "inference, with optional NEXTN/EAGLE and without DCP or HiCache."
+                "inference, with optional NEXTN/EAGLE and without prefill CP, DCP, or HiCache."
             )
         if cfg.speculative_algorithm is not None and cfg.enable_multi_layer_eagle:
             raise ValueError(

@@ -54,7 +54,7 @@ Unified memory replaces the pools of hybrid models only. At startup, `KVCacheCon
 | MLA full attention with sliding-window layers | No |
 | DeepSeek-V4 (compressed-KV attention) | No |
 | MLA with DSA sparse attention and recurrent state (Kimi-K3.1) | Yes, with the `flashmla_kv` DSA backends; not yet with speculative decoding, `--dcp-size`, PD disaggregation, hierarchical cache or `--enable-return-indexer-topk` |
-| Qwen3.8-Flash-Next (`qwen4_exp`, compressed QSA with GDN linear attention) | Yes, for colocated eager inference (`--cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled`), with optional single-layer NEXTN/EAGLE; not yet with CUDA graphs, `--dcp-size`, PD disaggregation, hierarchical cache, or `--enable-multi-layer-eagle` |
+| Qwen3.8-Flash-Next (`qwen4_exp`, compressed QSA with GDN linear attention) | Yes, for colocated eager inference (`--cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled`), with optional single-layer NEXTN/EAGLE; not yet with CUDA graphs, `--enable-prefill-cp`, `--dcp-size`, PD disaggregation, hierarchical cache, `--enable-mixed-chunk`, `--enable-streaming-session`, or `--enable-multi-layer-eagle` |
 | Unlimited-OCR v2, MiniCPM with its sparse attention backends | No: refused by their model overrides |
 
 The target model's sliding-window layers form one window sub-pool. A fused draft model whose window has a different length adds a second one. Only the Triton attention backend serves several window sub-pools per runner; another backend bound to more windows than it supports raises at startup, naming itself.
