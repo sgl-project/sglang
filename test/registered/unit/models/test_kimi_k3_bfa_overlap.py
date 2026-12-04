@@ -161,6 +161,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             _gate_alt_stream=torch.cuda.Stream(),
             _gate_bs_limit=128,
             g_proj=lambda value: (project(value, gate_weight), None),
+            front_output_gate=None,
         )
 
         def forward():

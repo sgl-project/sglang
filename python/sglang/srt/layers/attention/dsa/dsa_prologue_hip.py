@@ -75,6 +75,18 @@ class DsaFront(msgspec.Struct, frozen=True):
     weight: torch.Tensor
     # (qkv_a, index key, index head gate, output gate) widths
     split: Tuple[int, ...]
+    # the modules whose weights were merged; a later wrapper (LoRA) declines the front
+    modules: Tuple[object, ...]
+
+
+def _front_modules(attn) -> Tuple[object, ...]:
+    indexer = attn.indexer
+    return (
+        attn.fused_qkv_a_proj_with_mqa,
+        indexer.wk,
+        indexer.weights_proj,
+        attn.g_proj,
+    )
 
 
 def merge_front_weights(attn) -> Optional[DsaFront]:
@@ -92,12 +104,7 @@ def merge_front_weights(attn) -> Optional[DsaFront]:
         or "_kimi_split_gguf_kv_b" in vars(attn)
     ):
         return None
-    mods = [
-        attn.fused_qkv_a_proj_with_mqa,
-        indexer.wk,
-        indexer.weights_proj,
-        attn.g_proj,
-    ]
+    mods = _front_modules(attn)
     weights = [_bf16_weight(m) for m in mods]
     if any(w is None for w in weights) or len({w.shape[1] for w in weights}) != 1:
         return None
@@ -119,7 +126,7 @@ def merge_front_weights(attn) -> Optional[DsaFront]:
         f"DSA fused prologue: merged [qkv_a | wk | weights_proj | g_proj] GEMM, "
         f"N={merged.shape[0]} K={merged.shape[1]}"
     )
-    return DsaFront(merged, sizes)
+    return DsaFront(merged, sizes, mods)
 
 
 def front_applies(attn, hidden_states, forward_batch) -> bool:
@@ -133,6 +140,7 @@ def front_applies(attn, hidden_states, forward_batch) -> bool:
         and hidden_states.ndim == 2
         and (mode.is_decode_or_idle() or mode.is_target_verify())
         and "_mono_pre" not in vars(attn)
+        and all(a is b for a, b in zip(_front_modules(attn), attn.dsa_front.modules))
         and not is_cp_active(forward_batch)
     )
 
@@ -256,10 +264,10 @@ def index_qk_prep_plan(indexer, forward_batch, layer_id: int, query, gate, key):
 
 def fp8_ds_mla_store(pool, dst_buffer, loc, cache_k_nope, cache_k_rope) -> bool:
     """The pool's dsa_kv_cache_store_fp8 write in one launch; False declines."""
-    from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
-
     if not part_enabled("kv"):
         return False
+    from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
+
     plan = fp8_ds_mla_store_plan(pool, dst_buffer, loc, cache_k_nope, cache_k_rope)
     if plan is None:
         return False
