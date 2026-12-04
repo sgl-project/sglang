@@ -155,6 +155,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         enter_scope(self, published_topology())
         enter_scope(self, envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(True))
         self.outputs = []
+        self.abort_outputs = []
         self.abort_observer = None
         self.drop_receipt_sends = 0
 
@@ -167,8 +168,10 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
                 self.drop_receipt_sends -= 1
                 raise OSError("control link down")
             self.outputs.append((output, req))
-        elif self.abort_observer is not None:
-            self.abort_observer(req)
+        elif isinstance(output, AbortReq):
+            if self.abort_observer is not None:
+                self.abort_observer(req)
+            self.abort_outputs.append(output)
 
     def _req(self, scheduler, rid="target", instance="instance-a"):
         return allocate_cpu_req(scheduler, rid, instance)
@@ -337,6 +340,68 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual([out.status for out, _ in self.outputs], ["retired"])
         self.assertFalse(req.finished())
         self.assertEqual(scheduler.req_to_token_pool.available_size(), 8)
+
+    def test_running_timeout_reason_survives_decode_retraction(self):
+        """Decode memory pressure must deliver the running timeout, not a retraction error."""
+        scheduler = self._scheduler()
+        scheduler.max_queued_requests = None
+        scheduler.enable_priority_scheduling = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.processed_tokens_counter = 0
+        req = self._req(scheduler)
+        survivor = self._req(scheduler, "survivor", "instance-b")
+        survivor.output_ids = array("q", [20])
+        batch = ScheduleBatch(reqs=[req, survivor])
+        batch.model_config = SimpleNamespace(is_encoder_decoder=False)
+        batch.tree_cache = scheduler.tree_cache
+        batch.token_to_kv_pool_allocator = scheduler.token_to_kv_pool_allocator
+        batch.device = "cpu"
+        batch.req_pool_indices = torch.arange(2)
+        batch.req_pool_indices_cpu = torch.arange(2)
+        batch.seq_lens = torch.full((2,), 3)
+        batch.orig_seq_lens = torch.full((2,), 3)
+        batch.seq_lens_cpu = torch.full((2,), 3)
+        batch.add_inflight_step()
+        scheduler.running_batch = batch
+        move([req, survivor], scheduler.running_reqs)
+
+        def on_abort(aborted):
+            self.assertIs(aborted, req)
+            self.assertEqual(batch.reqs, [survivor])
+            self.assertEqual(self.abort_outputs, [])
+            self.assertEqual(self.outputs, [])
+
+        self.abort_observer = on_abort
+        timeout_message = "Request running timeout reached."
+        scheduler._ensure_cancellation_retirement_storage()
+        scheduler.abort_request(
+            AbortReq(rid=req.rid, abort_message=timeout_message),
+            check_retirements=False,
+        )
+        self.assertEqual(req.to_finish.message, timeout_message)
+
+        pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
+        self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
+        with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
+            retracted, _, to_abort = batch.retract_decode(scheduler.request_retirer)
+        for aborted in to_abort:
+            scheduler.request_retirer.abort_retracted(aborted, reason=aborted.to_finish)
+        for resumed in retracted:
+            scheduler._add_request_to_queue(resumed, is_retracted=True)
+
+        self.assertNotIn(req, retracted)
+        self.assertEqual(to_abort, [req])
+        self.assertEqual(len(self.abort_outputs), 1)
+        self.assertEqual(
+            self.abort_outputs[0].finished_reason["message"], timeout_message
+        )
+        self.assertNotIn(
+            "input_embeds", self.abort_outputs[0].finished_reason["message"]
+        )
+        scheduler._on_step_processed(batch, None)
+        self.assertEqual(req.inflight_steps, 0)
+        self.assertFalse(req.kv.holds_kv)
+        self.assertEqual(self.outputs, [])
 
     def test_waitable_abort_does_not_resume_through_decode_retraction(self):
         """A canceled request must not re-enter prefill during decode retraction."""
