@@ -6,7 +6,6 @@ import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack
 from copy import deepcopy
 from queue import Empty, Queue
 
@@ -205,122 +204,109 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage = MooncakeStore(storage_config, mem_pool=None)
         else:
             self.storage = storage
-        with ExitStack() as rollback:
-            rollback.callback(self.storage.close)
-            self.storage.mem_pool_host = self.pool_group
-            self.storage.registered_pools = self.pools
-            # A page-interleaved page has one owner rank, and a load may place it
-            # on another CP rank than the one that offloaded it.
-            kv_sharded = any(pool.placement is not None for pool in self.pools.values())
-            key_cp_rank = None if kv_sharded else params.attn_cp_rank
-            storage_suffix = _storage_suffix(
-                rank_replicated=rank_replicated,
-                tp_rank=tp_rank,
-                attn_cp_rank=key_cp_rank,
-                pp_rank=params.pp_rank,
-            )
-            self.storage.mla_suffix = storage_suffix
-            self.storage.mha_suffix = storage_suffix
-            self.storage.pool_suffixes, self.offload_pools, tp_shared = (
-                _storage_sharing(
-                    self.pools,
-                    rank_replicated=rank_replicated,
-                    tp_rank=tp_rank,
-                    tp_size=tp_size,
-                    attn_cp_rank=key_cp_rank,
-                    pp_rank=params.pp_rank,
-                    offload_owner=self.offload_owner,
-                    dcp_size=get_parallel().attn_dcp_size,
-                    dcp_rank=get_parallel().attn_dcp_rank,
-                )
-            )
-            logger.info(
-                "Mooncake direct linker storage topology: "
-                "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
-                "tp_shared=%s, offload_pools=%s",
-                rank_replicated,
-                tp_rank,
-                tp_size,
-                self.offload_owner,
-                storage_suffix,
-                sorted(tp_shared),
-                sorted(self.offload_pools),
-            )
-            self.pp_rank = params.pp_rank
-            local_suffixes = {
-                name: self.storage.pool_suffixes.get(name, storage_suffix)
-                for name in self.pools
-            }
-            # PP0 probes every stage's keys, so it records each stage's suffixes.
-            self.pp_stage_suffixes = self._gather_pp_stage_suffixes(
+        self.storage.mem_pool_host = self.pool_group
+        self.storage.registered_pools = self.pools
+        # A page-interleaved page has one owner rank, and a load may place it
+        # on another CP rank than the one that offloaded it.
+        kv_sharded = any(pool.placement is not None for pool in self.pools.values())
+        key_cp_rank = None if kv_sharded else params.attn_cp_rank
+        storage_suffix = _storage_suffix(
+            rank_replicated=rank_replicated,
+            tp_rank=tp_rank,
+            attn_cp_rank=key_cp_rank,
+            pp_rank=params.pp_rank,
+        )
+        self.storage.mla_suffix = storage_suffix
+        self.storage.mha_suffix = storage_suffix
+        self.storage.pool_suffixes, self.offload_pools, tp_shared = _storage_sharing(
+            self.pools,
+            rank_replicated=rank_replicated,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            attn_cp_rank=key_cp_rank,
+            pp_rank=params.pp_rank,
+            offload_owner=self.offload_owner,
+            dcp_size=get_parallel().attn_dcp_size,
+            dcp_rank=get_parallel().attn_dcp_rank,
+        )
+        logger.info(
+            "Mooncake direct linker storage topology: "
+            "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
+            "tp_shared=%s, offload_pools=%s",
+            rank_replicated,
+            tp_rank,
+            tp_size,
+            self.offload_owner,
+            storage_suffix,
+            sorted(tp_shared),
+            sorted(self.offload_pools),
+        )
+        self.pp_rank = params.pp_rank
+        local_suffixes = {
+            name: self.storage.pool_suffixes.get(name, storage_suffix)
+            for name in self.pools
+        }
+        # PP0 probes every stage's keys, so it records each stage's suffixes.
+        self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
+        if self.pp_stage_suffixes is not None:
+            self.uniform_attn_keys = self._attn_group_keys_are_uniform(
                 params, local_suffixes
             )
-            if self.pp_stage_suffixes is not None:
-                self.uniform_attn_keys = self._attn_group_keys_are_uniform(
-                    params, local_suffixes
-                )
-                logger.info(
-                    "Mooncake direct linker attention-group keys uniform=%s",
-                    self.uniform_attn_keys,
-                )
+            logger.info(
+                "Mooncake direct linker attention-group keys uniform=%s",
+                self.uniform_attn_keys,
+            )
 
-            self.register_buffers()
-            self.mla_broadcaster = None
-            self.tp_group = tp_group
-            self.broadcast_loads = {}
-            if (
-                self.load_mode == "layer_wise"
-                and server_args.enable_linker_mla_dedup
-                and rank_replicated
-                and tp_size > 1
-            ):
-                self.mla_broadcaster = LinkerMLADedupBroadcaster.build(
-                    self.pool_group,
-                    params.tp_cache_group,
-                    params.attn_tp_cache_group,
-                    kv_sharded=kv_sharded,
-                )
-                rollback.callback(self.mla_broadcaster.destroy)
-                logger.info(
-                    "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size
-                )
-            self.layer_done_counter = LayerWiseLoadCounter(
-                self.num_layers,
-                self._broadcast_loaded_layers if self.mla_broadcaster else None,
+        self.register_buffers()
+        self.mla_broadcaster = None
+        self.tp_group = tp_group
+        self.broadcast_loads = {}
+        if (
+            self.load_mode == "layer_wise"
+            and server_args.enable_linker_mla_dedup
+            and rank_replicated
+            and tp_size > 1
+        ):
+            self.mla_broadcaster = LinkerMLADedupBroadcaster.build(
+                self.pool_group,
+                params.tp_cache_group,
+                params.attn_tp_cache_group,
+                kv_sharded=kv_sharded,
             )
-            self.pending_loads: dict[str, list[PoolTransfer]] = {}
-            self.gc_frozen = False
-            self.load_queue: Queue[
-                tuple[int, dict[str, list[PoolTransfer]], object]
-                | tuple[Future[bool], list[PoolTransfer], object]
-                | None
-            ] = Queue()
-            self.offload_queue: Queue[
-                tuple[list[PoolTransfer], int, list[object], str | None] | None
-            ] = Queue()
-            self.offload_results: Queue[bool] = Queue()
-            self.stats = {"lookup": 0, "load": 0, "offload": 0}
-            self.load_io_executor = ThreadPoolExecutor(
-                self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
+            logger.info(
+                "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size
             )
-            rollback.callback(self.load_io_executor.shutdown)
-            self.load_thread = threading.Thread(
-                target=self.load_thread_func,
-                daemon=True,
-                name=f"mooncake-load-tp{tp_rank}",
-            )
-            self.load_thread.start()
-            rollback.callback(self.load_thread.join)
-            rollback.callback(self.load_queue.put, None)
-            self.offload_thread = threading.Thread(
-                target=self.offload_thread_func,
-                daemon=True,
-                name=f"mooncake-offload-tp{tp_rank}",
-            )
-            self.offload_thread.start()
-            rollback.callback(self.offload_thread.join)
-            rollback.callback(self.offload_queue.put, None)
-            rollback.pop_all()
+        self.layer_done_counter = LayerWiseLoadCounter(
+            self.num_layers,
+            self._broadcast_loaded_layers if self.mla_broadcaster else None,
+        )
+        self.pending_loads: dict[str, list[PoolTransfer]] = {}
+        self.gc_frozen = False
+        self.load_queue: Queue[
+            tuple[int, dict[str, list[PoolTransfer]], object]
+            | tuple[Future[bool], list[PoolTransfer], object]
+            | None
+        ] = Queue()
+        self.offload_queue: Queue[
+            tuple[list[PoolTransfer], int, list[object], str | None] | None
+        ] = Queue()
+        self.offload_results: Queue[bool] = Queue()
+        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.load_io_executor = ThreadPoolExecutor(
+            self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
+        )
+        self.load_thread = threading.Thread(
+            target=self.load_thread_func,
+            daemon=True,
+            name=f"mooncake-load-tp{tp_rank}",
+        )
+        self.load_thread.start()
+        self.offload_thread = threading.Thread(
+            target=self.offload_thread_func,
+            daemon=True,
+            name=f"mooncake-offload-tp{tp_rank}",
+        )
+        self.offload_thread.start()
 
     def register_buffers(self) -> None:
         seen = set()

@@ -16,7 +16,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# Keep segment sizes slab aligned; CUDA allocation bases need the Offset allocator.
+# Mooncake rejects segments whose base or size is not slab aligned.
 SEGMENT_ALIGNMENT = 4 << 20
 
 
@@ -76,9 +76,7 @@ class MooncakeHbmSegment:
             result = store.mount_segment(self.ptr, size, protocol, f"cuda:{device}")
             if result["ret"] != 0:
                 raise RuntimeError(
-                    f"Mooncake mount_segment failed: ret={result['ret']}. "
-                    "HBM lending requires a Mooncake master with "
-                    "--memory_allocator=offset."
+                    f"Mooncake mount_segment failed: ret={result['ret']}"
                 )
         except Exception:
             self._free()
@@ -144,10 +142,9 @@ class MooncakeHbmSegment:
 
     def close(self) -> None:
         if self.store.unmount_segment(self.segment_ids) != 0:
-            # Peers may still hold the mapping; retain ownership until unmount succeeds.
-            raise RuntimeError(
-                "Mooncake unmount of the lent HBM failed; retaining its allocation."
-            )
+            # Peers may still hold the mapping; leaking beats a use-after-free.
+            logger.error("Mooncake unmount of the lent HBM failed; leaking it.")
+            return
         self._free()
 
 

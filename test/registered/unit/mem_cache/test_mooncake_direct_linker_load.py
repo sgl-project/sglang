@@ -117,61 +117,6 @@ def load(linker, request_transfers):
     return index
 
 
-class TestLinkerConstructionRollback(CustomTestCase):
-    def test_registration_failure_closes_owned_storage(self):
-        """Failed attach after store construction must release the owned backend."""
-        live_backends = {"store"}
-        storage = SimpleNamespace(
-            store=SimpleNamespace(register_buffer=lambda *args: -1),
-            close=lambda: live_backends.remove("store"),
-        )
-        buffer = SimpleNamespace(data_ptr=lambda: 4096, nbytes=lambda: 128)
-        tensor = SimpleNamespace(untyped_storage=lambda: buffer)
-        pool = SimpleNamespace(
-            placement=None,
-            dcp_sharded=False,
-            tp_replicated=False,
-            get_hybrid_pool_buffer=lambda: [tensor],
-        )
-        pool_group = SimpleNamespace(
-            entry_map={PoolName.KV: pool}, num_layers=1, rank_replicated=False
-        )
-        params = SimpleNamespace(
-            page_size=1,
-            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: None),
-            attn_tp_cache_group=None,
-            tp_cache_group=None,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-        )
-        module = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker"
-        with (
-            patch(
-                f"{module}.resolve_hybrid_device_pool_group", return_value=pool_group
-            ),
-            patch(
-                f"{module}.get_parallel",
-                return_value=SimpleNamespace(
-                    tp_size=1, attn_dcp_size=1, attn_dcp_rank=0
-                ),
-            ),
-            patch(
-                f"{module}.get_model", return_value=SimpleNamespace(model_path="test")
-            ),
-            patch(f"{module}.torch.distributed.is_initialized", return_value=False),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "register GPU KV buffer"):
-                MooncakeDirectLinker(
-                    SimpleNamespace(enable_linker_mla_dedup=False),
-                    params,
-                    components=set(),
-                    storage=storage,
-                )
-        self.assertEqual(live_backends, set())
-
-
 class TestGroupedLoad(CustomTestCase):
     def test_every_layer_range_is_read_once_per_key(self):
         store = FakeStore()

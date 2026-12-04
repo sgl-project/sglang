@@ -474,13 +474,6 @@ engines instead of being duplicated in each one.
   of one transfer per page and layer, which Mooncake's NVLink transport serves at
   about 3 us each. Size it to the largest load you expect in one pass; larger
   loads take several passes.
-* Start the Mooncake master with `--memory_allocator=offset` (the default).
-  HBM lending does not support `cachelib`: it requires a 4 MiB-aligned base,
-  which neither CUDA allocation path guarantees. Keep the allocation's original
-  base for CUDA IPC; rounding the mounted pointer would change peer offsets.
-* `hbm_segment_size` also works in the JSON file selected by
-  `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH`; an explicit linker/storage extra-config
-  value overrides the file value, including `0` to disable lending.
 * Requires a Mooncake build whose `mount_segment` accepts a buffer pointer, and
   CUDA (the segment is allocated with `cuMemCreate` and a fabric handle where the
   GPU supports it, else `cudaMalloc`).
