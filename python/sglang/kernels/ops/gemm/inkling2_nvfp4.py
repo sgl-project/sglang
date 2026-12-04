@@ -56,7 +56,13 @@ def routed_expert_matmul(
 ):
     """Grouped NVFP4 GEMM of the routed token rows of x (row r reads token
     dst2src[r] // top_k). Returns the unscaled FP32 accumulator and per-row amax;
-    rows outside offsets[0]..offsets[-1] are left unset."""
+    rows outside offsets[0]..offsets[-1] are left unset.
+
+    max_expert_rows must bound counts[e] for every local expert e. It is an
+    unchecked precondition: understating it can corrupt output. x.shape[0] is
+    a valid bound only when each token's top-k expert IDs are distinct; duplicate
+    IDs count as separate rows. Leave the bound as None when it is unknown.
+    """
 
     def quantize(module, values, x_scales, amax, sm_count):
         module.quantize(x, dst2src, values, x_scales, amax, offsets, top_k, sm_count)
@@ -92,7 +98,14 @@ def routed_swiglu_expert_matmul(
     max_expert_rows=None,
 ):
     """Scale the previous GEMM's accumulator, apply capped swiglu, quantize, and
-    run the next grouped NVFP4 GEMM, for rows in offsets[0]..offsets[-1]."""
+    run the next grouped NVFP4 GEMM, for rows in offsets[0]..offsets[-1].
+
+    max_expert_rows must bound counts[e] for every local expert e. It is an
+    unchecked precondition: understating it can corrupt output. The original
+    input token count is a valid bound only when each token's top-k expert IDs
+    are distinct; duplicate IDs count as separate rows. Leave the bound as None
+    when it is unknown.
+    """
     if out_dtype != torch.bfloat16:
         raise ValueError("Routed NVFP4 swiglu rounds activations to bfloat16")
 

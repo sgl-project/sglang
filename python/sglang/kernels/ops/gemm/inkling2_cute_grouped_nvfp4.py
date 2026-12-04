@@ -1780,8 +1780,8 @@ class _RoutedSwapGemm:
     def __init__(
         self, experts: int, n: int, k: int, sm_version: str, token_tile: int = 128
     ):
-        if token_tile not in (32, 64, 128):
-            raise ValueError("token_tile must be 32, 64, or 128")
+        if token_tile not in (32, 128):
+            raise ValueError("token_tile must be 32 or 128")
         self.experts, self.n, self.k = experts, n, k
         self.gemm = Sm100BlockScaledPersistentDenseGemmKernel(
             sf_vec_size=16,
@@ -1883,7 +1883,15 @@ def routed_swap_matmul(
     """out[r] = values[r] @ weight[e].T for the routed rows r of each local expert
     e (offsets[e] <= r < offsets[e] + counts[e]); values/x_scales are what the routed
     quantize kernels write, scales what swizzle_blockscale returns, schedule is route_metadata's 128-row block
-    schedule. Other rows of out are left unset."""
+    schedule. Other rows of out are left unset.
+
+    max_expert_rows, when supplied, must be an upper bound on counts[e] for
+    every local expert e. This precondition is not checked on the device;
+    understating the bound can leave output rows unset or use incorrect scales.
+    A bound equal to the input token count is valid only if each token routes to
+    distinct expert IDs. With duplicate IDs, include every occurrence in the
+    bound or leave it as None to use the general 128-row tile.
+    """
     experts, n, packed = weight.shape
     k = packed * 2
     scale_rows = (values.shape[0] + 127 * experts + 127) // 128 * 128
