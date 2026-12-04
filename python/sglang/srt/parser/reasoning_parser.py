@@ -1440,6 +1440,11 @@ class MistralDetector(BaseReasoningFormatDetector):
 
     Reasoning is optional — it only appears when reasoning_effort="high" is set.
     When reasoning_effort="none", the model outputs directly without thinking tokens.
+
+    The chat template never prefills [THINK]; the model emits it when it decides
+    to think, and may skip it even at reasoning_effort="high" (e.g. a direct
+    [TOOL_CALLS] reply). force_reasoning is therefore ignored: starting inside a
+    reasoning block would route such a reply into reasoning_content.
     """
 
     def __init__(
@@ -1453,7 +1458,7 @@ class MistralDetector(BaseReasoningFormatDetector):
         super().__init__(
             "[THINK]",
             "[/THINK]",
-            force_reasoning=force_reasoning,
+            force_reasoning=False,
             stream_reasoning=stream_reasoning,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
