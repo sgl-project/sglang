@@ -23,6 +23,7 @@ use crate::node::{ChildKeyType, HashDigest, KeyNamespace, KeyNamespaceRef};
 use crate::node::{
     NUM_VALUE_SLOTS, NodeAccessError, NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx,
 };
+use crate::node::{atoms_match_len, atoms_page_at};
 use crate::unified_lru_list::CostPriority;
 use crate::unified_lru_list::{
     EvictionStrategy, PriorityKey, TlruFloatConfig, get_eviction_strategy,
@@ -168,8 +169,9 @@ pub struct MatchResult {
 
 /// Params for a prefix match; the key is borrowed from the caller.
 pub struct MatchPrefixParams<'k, K: ChildKeyType> {
-    /// The query key (already page-typed; bigram conversion happens at the boundary).
-    pub key: &'k K,
+    /// The query key's atoms (already page-typed; bigram conversion happens at the
+    /// boundary). A lookup only reads them, so they may borrow the caller's buffer.
+    pub key: &'k [K::Atom],
     /// Namespace of the query; picks the matching subtree root.
     pub namespace: KeyNamespaceRef<'k>,
 }
@@ -1415,7 +1417,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Match a key; returns the device prefix length + boundary NodeIds.
     pub fn match_prefix(&mut self, params: &MatchPrefixParams<'_, K>) -> MatchResult {
-        if params.key.atom_len() < self.page_size {
+        if params.key.len() < self.page_size {
             return self.empty_match_result();
         }
         let (mut validators, mut device_validators) = self.create_match_validators_();
@@ -1430,7 +1432,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         device_validators: &mut [MatchValidator<'_, K>],
     ) -> MatchResult {
         // Bigram view conversion happens at the boundary; the key arrives typed.
-        let aligned_key_len = params.key.atom_len() / self.page_size * self.page_size;
+        let aligned_key_len = params.key.len() / self.page_size * self.page_size;
         if aligned_key_len == 0 {
             return self.empty_match_result();
         }
@@ -1472,10 +1474,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// the deepest node; they differ when the key ends inside that node.
     pub fn match_full_device_prefix(
         &self,
-        key: &K,
+        key: &[K::Atom],
         namespace: KeyNamespaceRef<'_>,
     ) -> (usize, NodeId, usize) {
-        let aligned_key_len = key.atom_len() / self.page_size * self.page_size;
+        let aligned_key_len = key.len() / self.page_size * self.page_size;
         let mut node_id = self.arena.root();
         let mut offset = 0;
         let mut pinned_len = 0;
@@ -1483,7 +1485,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(offset, self.page_size),
+                atoms_page_at(key, offset, self.page_size),
             ) else {
                 break;
             };
@@ -1491,7 +1493,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if !child.has_device_value(FULL) {
                 break;
             }
-            let prefix_len = key.match_len(offset, &child.key, self.page_size);
+            let prefix_len = atoms_match_len(key, offset, child.key.as_ref(), self.page_size);
             if prefix_len == 0 {
                 break;
             }
@@ -1539,7 +1541,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         root_id: NodeIdx_,
         namespace: KeyNamespaceRef<'_>,
-        key: &K,
+        key: &[K::Atom],
         aligned_key_len: usize,
         validators: &mut [MatchValidator<'_, K>],
         device_validators: &mut [MatchValidator<'_, K>],
@@ -1605,7 +1607,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(offset, self.page_size),
+                atoms_page_at(key, offset, self.page_size),
             ) else {
                 break;
             };
@@ -1614,7 +1616,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if child.evicted() && !child.backuped() {
                 break;
             }
-            let prefix_len = key.match_len(offset, &child.key, self.page_size);
+            let prefix_len = atoms_match_len(key, offset, child.key.as_ref(), self.page_size);
             full_kv_hit_length += prefix_len;
             if prefix_len < child.key.atom_len() {
                 let (split_node_id, split_action) = self.split_node_(child_id, prefix_len);
@@ -5333,18 +5335,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Snapshot matched nodes and their spans without splitting or refreshing them.
     fn collect_matched_spans_(
         &self,
-        key: &K,
+        key: &[K::Atom],
         namespace: KeyNamespaceRef<'_>,
         end: usize,
     ) -> Vec<(NodeIdx_, usize, usize)> {
         let mut spans = Vec::new();
         let mut node_id = self.arena.root();
         let mut pos = 0;
-        while pos < end && key.atom_len() - pos >= self.page_size {
+        while pos < end && key.len() - pos >= self.page_size {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(pos, self.page_size),
+                atoms_page_at(key, pos, self.page_size),
             ) else {
                 break;
             };
@@ -5352,7 +5354,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if !child.has_device_value(FULL) && !child.has_host_value(FULL) {
                 break;
             }
-            let prefix_len = key.match_len(pos, &child.key, self.page_size);
+            let prefix_len = atoms_match_len(key, pos, child.key.as_ref(), self.page_size);
             if prefix_len == 0 {
                 break;
             }
@@ -5366,14 +5368,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         spans
     }
 
-    fn validate_swa_span_(&self, key: &K, start: usize, end: usize) -> Result<(), String> {
+    fn validate_swa_span_(&self, key: &[K::Atom], start: usize, end: usize) -> Result<(), String> {
         if self.slot_of_family(Family::Window).is_none() {
             return Err("SWA component is not enabled".into());
         }
-        if start > end || end > key.atom_len() {
+        if start > end || end > key.len() {
             return Err(format!(
                 "invalid SWA span [{start}, {end}) for key length {}",
-                key.atom_len()
+                key.len()
             ));
         }
         Ok(())
@@ -5383,7 +5385,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Host-backed FULL nodes remain traversable; an absent FULL copy stops the walk.
     pub fn swa_tombstone_ranges(
         &self,
-        key: &K,
+        key: &[K::Atom],
         namespace: KeyNamespaceRef<'_>,
         start: usize,
         end: usize,
@@ -5420,7 +5422,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// The caller must supply values on the tree's device; Python bindings check this.
     pub fn attach_swa_window(
         &mut self,
-        key: &K,
+        key: &[K::Atom],
         namespace: KeyNamespaceRef<'_>,
         window_start: usize,
         window_end: usize,

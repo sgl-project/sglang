@@ -1532,6 +1532,32 @@ fn unevict_panics_on_a_node_that_still_has_its_value() {
     );
 }
 
+#[test]
+fn lookups_read_a_key_borrowed_from_a_larger_buffer() {
+    let mut tc = core();
+    matched_chain(&mut tc);
+    // A lookup key need not be an owned Vec: this one is a window of a buffer
+    // that the caller keeps.
+    let buffer = [7i64, 1, 2, 3, 9];
+    let borrowed = &buffer[1..4];
+    let owned = vec![1i64, 2, 3];
+    let namespace = KeyNamespaceRef::new(None, None);
+
+    assert_eq!(
+        tc.match_full_device_prefix(borrowed, namespace),
+        tc.match_full_device_prefix(&owned, namespace)
+    );
+    let from_borrowed = tc
+        .match_prefix(&MatchPrefixParams {
+            key: borrowed,
+            namespace,
+        })
+        .last_visited_node_id;
+    let from_owned = tc.match_prefix(&match_params(&owned)).last_visited_node_id;
+    assert!(from_borrowed.is_some());
+    assert_eq!(from_borrowed, from_owned);
+}
+
 fn match_params(key: &Vec<i64>) -> MatchPrefixParams<'_, Vec<i64>> {
     MatchPrefixParams {
         key,
@@ -1635,7 +1661,7 @@ fn match_full_device_prefix_is_read_only_and_accounts_the_pinned_node() {
     let (a, _b) = matched_chain(&mut tc);
 
     let (matched_len, node_id, pinned_len) =
-        tc.match_full_device_prefix(&vec![1, 9], KeyNamespaceRef::new(None, None));
+        tc.match_full_device_prefix(&[1, 9], KeyNamespaceRef::new(None, None));
 
     assert_eq!(matched_len, 1);
     assert_eq!(node_id, tc.arena.node(a).id);
@@ -1717,7 +1743,7 @@ fn insert_first_write_creates_the_namespace() {
     // The namespace is isolated under its own root edges, created by the write.
     assert!(tc.arena.namespace_exists(Some("lora-1")));
     let result = tc.match_prefix(&MatchPrefixParams {
-        key: &vec![1, 2],
+        key: &[1, 2],
         namespace: KeyNamespaceRef::new(Some("lora-1"), None),
     });
     assert_eq!(result.device_prefix_len, 0);
@@ -1730,7 +1756,7 @@ fn match_prefix_empty_query_anchors_at_the_root() {
     let root_handle = tc.root_node_handle(None);
     for extra_key in [Some("lora-1"), None] {
         let result = tc.match_prefix(&MatchPrefixParams {
-            key: &vec![],
+            key: &[],
             namespace: KeyNamespaceRef::new(extra_key, None),
         });
         assert_eq!(result.last_visited_node_id, None);
@@ -4480,7 +4506,7 @@ fn prefetch_anchor_info_maps_the_namespace() {
     );
     let salted = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![7, 8],
+            key: &[7, 8],
             namespace: KeyNamespaceRef::new(Some("chat"), Some("tenant-a")),
         })
         .best_match_node_id;
@@ -4503,7 +4529,7 @@ fn prefetch_anchor_info_maps_the_namespace() {
     });
     let split_mid = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![7],
+            key: &[7],
             namespace: KeyNamespaceRef::new(Some("chat"), Some("tenant-a")),
         })
         .best_match_node_id;
@@ -5845,25 +5871,25 @@ fn dfs_weight_order_groups_the_heaviest_subtree_first() {
 
     let branch_a = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![1, 99],
+            key: &[1, 99],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
     let leaf_a1 = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![1, 10],
+            key: &[1, 10],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
     let leaf_a2 = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![1, 11],
+            key: &[1, 11],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
     let leaf_b = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![2, 20],
+            key: &[2, 20],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
@@ -5928,7 +5954,7 @@ fn insert_into_a_named_namespace_is_isolated() {
     let miss = tc.match_prefix(&match_params(&vec![1, 2]));
     assert_eq!(miss.device_prefix_len, 0);
     let hit = tc.match_prefix(&MatchPrefixParams {
-        key: &vec![1, 2],
+        key: &[1, 2],
         namespace: KeyNamespaceRef::new(Some("lora-1"), None),
     });
     assert!(matched_device_indices(&tc, &hit).equal(&Tensor::from_slice(&[10i64, 11])));
@@ -8745,7 +8771,7 @@ fn match_prefix_on_an_unknown_namespace_allocates_nothing() {
     tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
     let arena_len = tc.arena.len();
     let result = tc.match_prefix(&MatchPrefixParams {
-        key: &vec![1, 2, 3],
+        key: &[1, 2, 3],
         namespace: KeyNamespaceRef::new(Some("ghost"), None),
     });
     assert_eq!(result.device_prefix_len, 0);
@@ -8773,7 +8799,7 @@ fn refresh_dispatches_fire_per_walk_phase_in_a_namespace() {
     });
     let leaf = tc
         .match_prefix(&MatchPrefixParams {
-            key: &vec![7, 8],
+            key: &[7, 8],
             namespace: KeyNamespaceRef::new(Some("chat"), None),
         })
         .best_match_node_id;
