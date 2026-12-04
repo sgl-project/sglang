@@ -69,7 +69,7 @@ jobs:
       - name: cargo gen-api (generated bindings are up to date)
         run: |
           env -u PROTOC cargo gen-api --locked
-          generated=(sglang-api-types sglang-runtime-v1-types ../python/sglang/api/v1)
+          generated=(sglang-api-types ../python/sglang/api/v1)
           if [[ -n "$(git status --porcelain --untracked-files=all -- "${generated[@]}")" ]]; then
             git status --short --untracked-files=all -- "${generated[@]}"
             git diff -- "${generated[@]}"
@@ -80,6 +80,11 @@ jobs:
       # read the pinned checkpoints' tokenizer and config.
       - name: Cache DeepSeek checkpoint files
         run: sglang-processor/tests/scripts/cache_deepseek_files.sh
+
+      # dynamo-multimodal loads libvpx at runtime to decode the VP8 and VP9 fixtures;
+      # -dev provides the unversioned libvpx.so on every Ubuntu release.
+      - name: Install libvpx
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvpx-dev
 
       - name: cargo test (workspace)
         run: cargo test --workspace

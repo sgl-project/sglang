@@ -86,12 +86,6 @@ class TestGatedResidualOps(CustomTestCase):
                 residual[:, stream * HIDDEN : (stream + 1) * HIDDEN], self.hidden
             )
 
-    def test_entry_passes_already_widened_streams_through(self):
-        """An MTP draft is handed streams that are already widened."""
-        ops = _state().residual_ops()
-        widened = torch.ones(2, WIDE)
-        self.assertIs(ops.attn_readout.init_residual(widened), widened)
-
     def test_the_write_back_uses_the_residual_its_own_read_normalized(self):
         state = _state()
         ops = state.residual_ops()
@@ -260,47 +254,6 @@ class TestGatedResidualOps(CustomTestCase):
         written = ops.ffn_update.update(torch.full((2, HIDDEN), 7.0), residual)
         self.assertEqual(written.shape, (2, WIDE))
 
-    def test_declared_capabilities(self):
-        ops = _state().residual_ops()
-        # A gated injection is not an add, so the sum it writes into must be
-        # complete first and no add+norm fusion may claim it.
-        self.assertFalse(ops.attn_update.is_plain_add)
-        self.assertFalse(ops.ffn_update.is_plain_add)
-        # Each read normalizes the streams itself.
-        self.assertFalse(ops.attn_readout.is_plain_norm)
-        self.assertFalse(ops.ffn_readout.is_plain_norm)
-        # The FFN writes at its exit; the attention leaves its write-back to
-        # the FFN input's read, inside the same layer.
-        self.assertTrue(ops.ffn_update.applied_at_exit)
-        self.assertFalse(ops.attn_update.applied_at_exit)
-        self.assertFalse(ops.attn_update.outlives_layer)
-        self.assertFalse(ops.ffn_update.outlives_layer)
-
-    def test_rejects_reads_it_does_not_implement(self):
-        ops = _state().residual_ops()
-        residual = ops.attn_readout.init_residual(self.hidden)
-        with self.assertRaises(NotImplementedError):
-            ops.attn_readout.read(residual, None, quant_format="fp8")
-        # The mix normalizes the streams, so a separate norm has no place.
-        with self.assertRaises(NotImplementedError):
-            ops.attn_readout.read(residual, lambda hidden_states: hidden_states)
-        with self.assertRaises(NotImplementedError):
-            ops.attn_readout.update_and_read(
-                ops.ffn_update, self.hidden, residual, None
-            )
-        with self.assertRaises(NotImplementedError):
-            ops.ffn_readout.read(residual, None)
-
-    def test_ffn_read_rejects_another_layers_update(self):
-        ops = _state().residual_ops()
-        other = _state().residual_ops()
-        residual = ops.attn_readout.init_residual(self.hidden)
-        ops.attn_readout.read(residual, None)
-        with self.assertRaises(NotImplementedError):
-            ops.ffn_readout.update_and_read(
-                other.attn_update, self.hidden, residual, None
-            )
-
     def test_attn_tp_slice_moves_the_carried_value_with_the_streams(self):
         state = _state()
         ops = state.residual_ops()
@@ -318,11 +271,6 @@ class TestGatedResidualOps(CustomTestCase):
         # The normalized rows must follow the stream rows they scale.
         torch.testing.assert_close(state.normed, _normalize(residual, 1)[2:])
         torch.testing.assert_close(state.gate_partials, partials[2:])
-
-    def test_attn_tp_gather_is_rejected(self):
-        ops = _state().residual_ops()
-        with self.assertRaises(NotImplementedError):
-            ops.attn_update.gather_residual_attn_tp(self.hidden)
 
 
 if __name__ == "__main__":

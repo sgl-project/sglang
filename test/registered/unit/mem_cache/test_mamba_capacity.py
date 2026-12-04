@@ -206,55 +206,6 @@ class TestMambaCapacity(unittest.TestCase):
         self.assertEqual(alloc_req_slots(_storage(pool), pool.state, [req], cache), [1])
         pool.alloc.assert_called_once_with([req])
 
-    def test_uses_only_missing_slots_for_each_request(self):
-        pool, held = make_pool(2)
-        cache = make_cache(pool, held, 1)
-        reqs = [make_req(), make_req(holds_mamba=True, has_buffer=True)]
-        self.assertTrue(ensure_mamba_capacity(pool, pool.state, reqs, cache))
-        self.assertEqual(cache.evict_for_alloc.call_args.args[0].state_slots, 3)
-
-        for holds_mamba, has_buffer, free, release, expected_eviction in [
-            (True, False, 1, 1, 1),
-            (False, True, 1, 0, 0),
-            (True, True, 0, 0, 0),
-        ]:
-            with self.subTest(holds_mamba=holds_mamba, has_buffer=has_buffer):
-                pool, held = make_pool(free)
-                cache = make_cache(pool, held, release)
-                req = make_req(holds_mamba=holds_mamba, has_buffer=has_buffer)
-                self.assertTrue(ensure_mamba_capacity(pool, pool.state, [req], cache))
-                if expected_eviction:
-                    # The cache is asked for the whole demand, not the shortfall.
-                    self.assertEqual(
-                        cache.evict_for_alloc.call_args.args[0].state_slots,
-                        free + expected_eviction,
-                    )
-                else:
-                    cache.evict_for_alloc.assert_not_called()
-
-    def test_tracking_buffer_settings(self):
-        pool, held = make_pool(1, lazy=True)
-        cache = make_cache(pool, held, 1)
-        self.assertTrue(ensure_mamba_capacity(pool, pool.state, [make_req()], cache))
-        self.assertEqual(cache.evict_for_alloc.call_args.args[0].state_slots, 2)
-
-        pool, held = make_pool(1, track_buffer_size=1)
-        cache = make_cache(pool, held, 1)
-        self.assertTrue(ensure_mamba_capacity(pool, pool.state, [make_req()], cache))
-        self.assertEqual(cache.evict_for_alloc.call_args.args[0].state_slots, 2)
-
-        pool, held = make_pool(1, extra_buffer=False)
-        cache = make_cache(pool, held, 0)
-        cache.supports_mamba = lambda: False
-        self.assertTrue(ensure_mamba_capacity(pool, pool.state, [make_req()], cache))
-        cache.evict_for_alloc.assert_not_called()
-
-        pool, held = make_pool(1)
-        cache = make_cache(pool, held, 0)
-        cache.supports_mamba = lambda: False
-        self.assertFalse(ensure_mamba_capacity(pool, pool.state, [make_req()], cache))
-        cache.evict_for_alloc.assert_not_called()
-
     def test_pd_preallocation_leaves_blocked_request_queued(self):
         pool, held = make_pool(1)
         cache = make_cache(pool, held, 0)

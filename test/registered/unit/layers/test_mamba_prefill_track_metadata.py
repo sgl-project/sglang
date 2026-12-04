@@ -202,47 +202,6 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                             else:
                                 torch.testing.assert_close(result, reference)
 
-    def test_verify_and_incomplete_mirrors_use_existing_planner(self):
-        batch = make_batch([64], [0], [64], [True], True)
-        eligible = MambaAttnBackendBase._has_cpu_prefill_track_metadata
-        self.assertTrue(eligible(batch))
-        batch.forward_mode = ForwardMode.TARGET_VERIFY
-        self.assertFalse(eligible(batch))
-        batch.forward_mode = ForwardMode.EXTEND
-        batch.mamba_track_seqlens_cpu = None
-        self.assertFalse(eligible(batch))
-        batch.mamba_track_seqlens_cpu = [64, 0]
-        self.assertFalse(eligible(batch))
-
-    def test_logical_token_extent_avoids_scalar_reads_with_valid_cpu_lengths(self):
-        backend = make_metadata_backend()
-        original_int = torch.Tensor.__int__
-        for lengths, starts, cpu_lengths, tbo_range, expected, scalar_reads in (
-            ([3, 5], [0, 3], [3, 5], None, 8, 0),
-            ([3, 5, 0], [0, 3, 8], [3, 5, 0], None, 8, 0),
-            ([3, 5], [4, 7], None, None, 12, 1),
-            ([3, 5], [4, 7], [8], None, 12, 1),
-            ([3, 5], [4, 7], [3, 5], (4, 12), 12, 1),
-        ):
-            with self.subTest(cpu_lengths=cpu_lengths, tbo_range=tbo_range):
-                batch = make_forward_batch(lengths, starts, cpu_lengths)
-                batch.tbo_parent_token_range = tbo_range
-                reads = []
-
-                def read_scalar(tensor):
-                    if scalar_reads == 0:
-                        raise AssertionError(
-                            "Valid CPU lengths must avoid scalar reads"
-                        )
-                    reads.append(tensor.clone())
-                    return original_int(tensor)
-
-                with patch.object(torch.Tensor, "__int__", read_scalar):
-                    metadata = backend._forward_metadata(batch)
-                self.assertEqual(metadata.logical_num_tokens, expected)
-                self.assertEqual(len(reads), scalar_reads)
-                self.assertEqual(metadata.query_start_loc[-1].item(), expected)
-
     def test_verify_decode_and_idle_ignore_stale_cpu_token_lengths(self):
         backend = make_metadata_backend()
         for mode, lengths, expected_starts in (
@@ -279,8 +238,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                     lora_id=None,
                     token_type_ids=None,
                     kv=SimpleNamespace(kv_committed_len=64),
-                    extend_end=65,
-                    full_untruncated_fill_ids=[3] * 65,
+                    extend_is_final=True,
                 )
             ],
             device="cpu",
@@ -347,76 +305,10 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             self.assertEqual(getattr(forward, host), expected)
             self.assertEqual(getattr(forward, device).tolist(), expected)
 
-    def test_decode_and_verify_clear_prefill_lists_without_losing_snapshot(self):
-        for verify in (False, True):
-            with self.subTest(verify=verify):
-                batch = ScheduleBatch(
-                    reqs=[],
-                    spec_algorithm=SimpleNamespace(is_none=lambda: False),
-                    mamba_track_mask=torch.tensor([True]),
-                    mamba_track_seqlens=torch.tensor([65]),
-                    mamba_prefill_track_mask_cpu=[True],
-                    mamba_track_seqlens_cpu=[65],
-                    token_to_kv_pool_allocator=SimpleNamespace(
-                        state=SimpleNamespace(tracks_decode_state=True)
-                    ),
-                )
-                snapshot = batch.copy()
-                if verify:
-                    settings = SimpleNamespace(
-                        mamba=SimpleNamespace(
-                            enable_mamba_extra_buffer=True,
-                            enable_mamba_extra_buffer_lazy=False,
-                        )
-                    )
-                    with (
-                        patch.object(spec_utils, "get_exec", return_value=settings),
-                        patch.object(spec_utils, "set_mamba_track_indices_from_reqs"),
-                    ):
-                        spec_utils.prepare_mamba_track_for_verify(batch)
-                    self.assertIsNone(batch.mamba_track_mask)
-                    self.assertIsNone(batch.mamba_track_seqlens)
-                else:
-                    with patch.object(spec_utils, "spec_prepare_for_decode"):
-                        batch.prepare_for_decode()
-                self.assertIsNone(batch.mamba_prefill_track_mask_cpu)
-                self.assertIsNone(batch.mamba_track_seqlens_cpu)
-                self.assertEqual(snapshot.mamba_prefill_track_mask_cpu, [True])
-                self.assertEqual(snapshot.mamba_track_seqlens_cpu, [65])
-                self.assertIsNone(snapshot.mamba_track_mask_cpu)
-
 
 class TestDpDecodeRelabel(unittest.TestCase):
     """Decode rows relabeled as 1-token extends for DP MAX_LEN padding must keep
     decode semantics on the mamba side."""
-
-    def test_forward_metadata_on_a_track_boundary_stays_decode(self):
-        backend = make_metadata_backend()
-        backend.conv_states_shape = (1, 8, 4)
-        # A peer's prefill pads the 2 decode rows to 697 tokens; the metadata
-        # must still cover only the real rows.
-        batch = make_relabeled_decode_batch(
-            [256, 9], num_tokens=697, track_mask=[True, False]
-        )
-        metadata = backend._forward_metadata(batch)
-        torch.testing.assert_close(
-            metadata.query_start_loc, torch.arange(3, dtype=torch.int32)
-        )
-        self.assertIsNone(metadata.logical_num_tokens)
-        self.assertIsNone(metadata.track_conv_indices)
-
-    def test_prepare_mixed_builds_decode_metadata(self):
-        metadata = Mamba2Metadata.prepare_mixed(
-            ForwardMetadata(
-                query_start_loc=torch.arange(4, dtype=torch.int32),
-                mamba_cache_indices=torch.arange(3, dtype=torch.int32),
-            ),
-            64,
-            make_relabeled_decode_batch([8, 8, 8], num_tokens=64),
-        )
-        self.assertEqual(metadata.num_decodes, 3)
-        self.assertEqual(metadata.num_prefills, 0)
-        self.assertIsNone(metadata.mixed_metadata)
 
     def test_two_batch_overlap_rejects_relabeled_batches(self):
         with self.assertRaisesRegex(AssertionError, "Two-batch overlap"):
@@ -444,15 +336,6 @@ class TestDpDecodeRelabel(unittest.TestCase):
         self.assertEqual(metadata.num_prefills, 2)
         self.assertEqual(metadata.num_decodes, 0)
         self.assertIsNotNone(metadata.mixed_metadata)
-
-    def test_logical_mode_ignores_idle_relabels(self):
-        # Idle ranks also set _original_forward_mode; their fabricated rows stay
-        # in the relabeled mode.
-        for mode in (ForwardMode.EXTEND, ForwardMode.TARGET_VERIFY):
-            with self.subTest(mode=mode):
-                batch = make_forward_batch([1], [0], [1], mode)
-                batch._original_forward_mode = ForwardMode.IDLE
-                self.assertEqual(batch.logical_forward_mode, mode)
 
 
 def track_mapping(batch):

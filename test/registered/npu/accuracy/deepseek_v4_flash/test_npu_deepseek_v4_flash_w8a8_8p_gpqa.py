@@ -15,7 +15,7 @@ from sglang.utils import wait_for_server
 
 # GPQA generations have a long tail (~80k output tokens); 7200 gives
 # run_suite a 10800 s per-case budget.
-register_npu_ci(est_time=7200, suite="extra-c-acc-test-16-npu-a3")
+register_npu_ci(est_time=7200, suite="extra-c-acc-test-16-npu-a3", nightly=True)
 
 register_npu_ci(
     est_time=7200,
