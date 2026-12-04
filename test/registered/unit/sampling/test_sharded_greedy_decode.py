@@ -19,7 +19,7 @@ from sglang.srt.layers.sampler import Sampler
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
@@ -62,7 +62,9 @@ def _case(full=None):
         next_token_logits_deferred_processor=Processor(),
     )
     batch = SimpleNamespace(
-        sampling_info=SamplingBatchInfo(vocab_size=8, device="cpu", is_all_greedy=True),
+        sampling_info=SamplingBatchInfo(
+            vocab_size=8, device="cpu", facts=SamplingFacts(all_greedy=True)
+        ),
         return_logprob=False,
         top_logprobs_nums=[0],
         token_ids_logprobs=[None],
@@ -198,14 +200,22 @@ class TestDeferredConsumers(unittest.TestCase):
                     batch.return_logprob = True
                 elif consumer == "grammar":
                     batch.sampling_info.grammars = [object()]
+                    batch.sampling_info.facts = SamplingFacts(
+                        all_greedy=True, grammar=True
+                    )
                 elif consumer == "penalty":
-                    batch.sampling_info.step_penalties = Mock()
+                    batch.sampling_info.penalties = Mock()
+                    batch.sampling_info.facts = SamplingFacts(
+                        all_greedy=True, penalties=True
+                    )
                 elif consumer == "custom":
-                    batch.sampling_info.has_custom_logit_processor = True
+                    batch.sampling_info.facts = SamplingFacts(
+                        all_greedy=True, custom_logit_processor=True
+                    )
                 elif consumer == "sampling_mask":
                     batch.sampling_info.sampling_mask_batch_indices = torch.tensor([0])
                 elif consumer == "stochastic":
-                    batch.sampling_info.is_all_greedy = False
+                    batch.sampling_info.facts = SamplingFacts(all_greedy=False)
                 else:
                     graph_ids = torch.tensor([6])
 

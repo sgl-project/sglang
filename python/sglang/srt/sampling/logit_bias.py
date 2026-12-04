@@ -10,10 +10,18 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional
 import numpy as np
 import torch
 
-from sglang.srt.utils.device import async_h2d_tensor
+from sglang.srt.utils.device import async_h2d_tensor, is_cuda, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+# The torch ops serve other backends and CPU tensors, and are the kernels' reference.
+_use_triton = is_cuda() or is_hip()
+if _use_triton:
+    from sglang.kernels.ops.sampling.logit_bias import (
+        add_logit_bias,
+        gather_logit_bias,
+    )
 
 
 class LogitBiasEntries(NamedTuple):
@@ -25,8 +33,8 @@ class LogitBiasEntries(NamedTuple):
 
     @classmethod
     def parse(cls, logit_bias: Dict[str, float]) -> LogitBiasEntries:
-        # Dedup on int(key) first ("1" and "01" collide): duplicate indices make
-        # the index_put in LogitBiasRows.apply nondeterministic on CUDA.
+        # Dedup on int(key) ("1" and "01" are one token): LogitBiasRows.apply writes
+        # each entry's logit without accumulating, so duplicates would race.
         row_bias = {int(key): value for key, value in logit_bias.items()}
         return cls(
             token_ids=array("i", row_bias.keys()).tobytes(),
@@ -35,8 +43,9 @@ class LogitBiasEntries(NamedTuple):
 
 
 class LogitBiasRows(NamedTuple):
-    """One launch's logit_bias entries, gathered by slot: entry i adds values[i]
-    to batch row rows[i] at token_ids[i]."""
+    """The logit_bias entries of a batch's requests, gathered by slot: entry i
+    adds values[i] to batch row rows[i] at token_ids[i]. Only read, so decode
+    launches of an unchanged batch share them."""
 
     rows: torch.Tensor  # [n] int64
     token_ids: torch.Tensor  # [n] int64
@@ -45,6 +54,11 @@ class LogitBiasRows(NamedTuple):
     def apply(self, logits: torch.Tensor, rows_per_request: int) -> None:
         """Add each request's entries to its `rows_per_request` consecutive logits
         rows, in place."""
+        if _use_triton and logits.is_cuda:
+            add_logit_bias(
+                logits, self.rows, self.token_ids, self.values, rows_per_request
+            )
+            return
         logits = logits.unflatten(0, (-1, rows_per_request))
         index = (self.rows, slice(None), self.token_ids)
         # In the bias's own dtype, so the sum rounds once to the logits dtype.
@@ -126,6 +140,10 @@ class LogitBiasStore:
         if not self.has_logit_bias_host[slots].any():
             return None
         num_entries = int(self.counts_host[slots].sum())
+        if _use_triton and offsets.is_cuda:
+            return LogitBiasRows(
+                *gather_logit_bias(self.buffer, offsets, counts, num_entries)
+            )
         device = offsets.device
         counts = counts.long()
         rows = torch.repeat_interleave(counts, output_size=num_entries)

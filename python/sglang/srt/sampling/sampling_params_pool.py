@@ -23,7 +23,7 @@ import torch
 
 from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.runtime import (
@@ -35,13 +35,15 @@ from sglang.srt.utils.device import async_h2d_tensor
 from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.watermarking.interface import WatermarkRows
 
 
 class SamplingRows(NamedTuple):
-    """One launch's state read from its rows of `SamplingParamsPool`, in batch
-    order; field names match `SamplingBatchInfo`'s."""
+    """The state read from a batch's rows of `SamplingParamsPool`, in batch
+    order; field names match `SamplingBatchInfo`'s. A running batch's decode
+    launches share one gather (`DecodeRows`), so its tensors are never edited in
+    place; only `penalties` is per launch."""
 
     temperatures: torch.Tensor  # [bs, 1] fp32
     top_ps: torch.Tensor  # [bs] fp32
@@ -49,9 +51,9 @@ class SamplingRows(NamedTuple):
     min_ps: torch.Tensor  # [bs] fp32
     facts: SamplingFacts
     # [bs] int64 seeds, or None to sample unseeded; deterministic mode seeds every row.
-    sampling_seed: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
     # The penalized rows, None when no row is penalized.
-    step_penalties: Optional[StepPenalties]
+    penalties: Optional[PenaltyRows]
     # The watermark policy, None unless some row is a candidate.
     watermark: Optional[WatermarkRows]
     # The rows' logit_bias entries, None unless some row has a logit_bias.
@@ -74,15 +76,22 @@ class SamplingRows(NamedTuple):
                 max_top_k=None,
             ),
             # A deterministic idle batch still seeds, with no rows.
-            sampling_seed=(
+            sampling_seeds=(
                 torch.empty(0, dtype=torch.int64, device=device)
                 if _deterministic()
                 else None
             ),
-            step_penalties=None,
+            penalties=None,
             watermark=None,
             logit_bias=None,
         )
+
+    def for_another_launch(self) -> SamplingRows:
+        """The same rows for another launch of the same requests in the same
+        slots; only `penalties` holds per-launch state."""
+        if self.penalties is None:
+            return self
+        return self._replace(penalties=self.penalties.for_another_launch())
 
 
 class SamplingParamsTable:
@@ -143,7 +152,7 @@ class SamplingParamsPool:
         self.table = SamplingParamsTable(num_rows, device)
         self.logit_bias_store = LogitBiasStore(num_rows, device)
         # The pool the table's penalty indices point into.
-        self.penalty_status_pool = PenaltyStatusPool(vocab_size, device)
+        self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
@@ -152,13 +161,13 @@ class SamplingParamsPool:
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
 
     def admit(self, reqs: Sequence[Req]) -> None:
-        self.penalty_status_pool.alloc(reqs)
-        self.penalty_status_pool.reset_history(reqs)
+        self.penalty_state_pool.alloc(reqs)
+        self.penalty_state_pool.reset_history(reqs)
         self.write(reqs)
 
     def release(self, req: Req) -> None:
         """Free the penalty index `admit` gave an ended request."""
-        self.penalty_status_pool.free(req)
+        self.penalty_state_pool.free(req)
 
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
@@ -239,9 +248,9 @@ class SamplingParamsPool:
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
             ),
-            sampling_seed=seeds,
-            step_penalties=StepPenalties.build(
-                self.penalty_status_pool,
+            sampling_seeds=seeds,
+            penalties=PenaltyRows.build(
+                self.penalty_state_pool,
                 values[self.table.PENALTY_INDEX],
                 self.penalty_indices_host[slots],
             ),
