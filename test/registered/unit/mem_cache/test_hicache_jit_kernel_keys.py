@@ -13,7 +13,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 )
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.mem_cache import kv_cache_configurator
-from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
+from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo, IndexKeyLayout
 from sglang.srt.mem_cache.pool_host import jit_kernels
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -239,9 +239,23 @@ class TestPrewarmKeysMatchPools(unittest.TestCase):
             page_unified=page_unified,
         )
 
-    def _dsa_indexer_pool_keys(self, *, page_size):
-        layout = IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
-        stride = layout.page_bytes(page_size) // page_size * page_size
+    def _dsa_indexer_pool_keys(
+        self,
+        *,
+        page_size,
+        key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+        index_kpool=1,
+    ):
+        # The buffer info the device pool publishes, and the stride the host
+        # pool derives from it (DSAIndexerPoolHost.indexer_page_stride_size).
+        info = IndexKeyBufferInfo(
+            page_size=page_size,
+            buffers=(),
+            compress_ratio=index_kpool,
+            kernel_page_size=page_size // index_kpool,
+            key_layout=key_layout,
+        )
+        stride = info.kernel_page_bytes // info.page_size * page_size
         rows = jit_kernels.dsa_indexer_host_jit_rows(page_stride_bytes=stride)
         return _pool_keys(
             load=dict(page_size=rows.page_size, element_size=rows.row_bytes),
@@ -293,6 +307,38 @@ class TestPrewarmKeysMatchPools(unittest.TestCase):
         self.assertEqual(keys, tuple(dict.fromkeys(kv + indexer)))
         self.assertEqual(kv, (TMA, _staged(656, 2)))
         self.assertEqual(indexer, (TMA, _staged(132 * 64, 1)))
+
+    def test_dsa_fp4_indexer(self):
+        config = _mla_config(dsa=True)
+        keys = self._prewarm(config, use_fp4_indexer=True)
+        kv = self._mla_pool_keys(config, itemsize=1, page_size=64, layout="page_first")
+        indexer = self._dsa_indexer_pool_keys(
+            page_size=64, key_layout=IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
+        )
+        self.assertEqual(keys, tuple(dict.fromkeys(kv + indexer)))
+        # 64 B of packed e2m1 keys plus a 4 B ue8m0 scale per token.
+        self.assertEqual(indexer, (TMA, _staged(68 * 64, 1)))
+
+    def test_dsa_index_kpool(self):
+        config = _mla_config(dsa=True)
+        for index_kpool in (2, 4):
+            with self.subTest(index_kpool=index_kpool):
+                # The DSA override sets the page size to 64 * index_kpool.
+                page_size = 64 * index_kpool
+                with mock.patch(
+                    "sglang.srt.configs.model_config.get_dsa_index_kpool",
+                    return_value=index_kpool,
+                ):
+                    keys = self._prewarm(config, page_size=page_size)
+                kv = self._mla_pool_keys(
+                    config, itemsize=1, page_size=page_size, layout="page_first"
+                )
+                indexer = self._dsa_indexer_pool_keys(
+                    page_size=page_size, index_kpool=index_kpool
+                )
+                self.assertEqual(keys, tuple(dict.fromkeys(kv + indexer)))
+                # One pooled key per index_kpool tokens: the row stays 64 keys.
+                self.assertEqual(indexer, (TMA, _staged(132 * 64, 1)))
 
     def test_small_row_small_page(self):
         # 16 B rows at page 1: TMA needs 128-row pages and no register kernel

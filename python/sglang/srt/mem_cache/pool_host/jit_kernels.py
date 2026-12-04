@@ -15,14 +15,12 @@ from sglang.kernels.ops.kvcache.hicache import (
     HiCacheJitKernel,
     select_hicache_jit_kernel,
 )
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
-
-# Bytes per indexer key in IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES.
-_DSA_FP8_INDEX_KEY_BYTES = 128 + 4
 
 
 class HostPoolJitRows(NamedTuple):
@@ -62,6 +60,15 @@ def mha_host_jit_rows(
 def dsa_indexer_host_jit_rows(*, page_stride_bytes: int) -> HostPoolJitRows:
     # Each index page is one row, so the kernels see no paging.
     return HostPoolJitRows(page_stride_bytes, None, (page_stride_bytes,))
+
+
+def dsa_indexer_page_stride_bytes(
+    key_layout: IndexKeyLayout, *, page_size: int, index_kpool: int = 1
+) -> int:
+    """`DSAIndexerPoolHost.indexer_page_stride_size` for a non-DCP index pool."""
+    # One pooled index key covers index_kpool tokens of the KV page.
+    kernel_page_bytes = key_layout.page_bytes(page_size // index_kpool)
+    return kernel_page_bytes // page_size * page_size
 
 
 def host_pool_jit_kernels(
@@ -163,15 +170,19 @@ def hicache_prewarm_jit_kernels(
         **arch,
     )
     hf_config = model_config.hf_config
-    if (
-        is_deepseek_dsa(hf_config)
-        and not use_fp4_indexer
-        and get_dsa_index_head_dim(hf_config) == 128
-        and get_dsa_index_kpool(hf_config) == 1
-    ):
-        # Other indexer layouts build on first use.
-        rows = dsa_indexer_host_jit_rows(
-            page_stride_bytes=_DSA_FP8_INDEX_KEY_BYTES * page_size
-        )
-        keys += host_pool_jit_kernels(rows, **arch)
+    if is_deepseek_dsa(hf_config) and get_dsa_index_head_dim(hf_config) == 128:
+        index_kpool = get_dsa_index_kpool(hf_config)
+        if page_size % index_kpool == 0 and not (use_fp4_indexer and index_kpool > 1):
+            # The same key layout the device pool selects on CUDA.
+            key_layout = (
+                IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
+                if use_fp4_indexer
+                else IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+            )
+            rows = dsa_indexer_host_jit_rows(
+                page_stride_bytes=dsa_indexer_page_stride_bytes(
+                    key_layout, page_size=page_size, index_kpool=index_kpool
+                )
+            )
+            keys += host_pool_jit_kernels(rows, **arch)
     return tuple(dict.fromkeys(keys))
