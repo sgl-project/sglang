@@ -54,7 +54,12 @@ def _is_npu_arch(arch: int) -> bool:
             return arch_id == arch
 
     # The kernel registry also recognizes SoC families when ACL lacks attribute 601.
-    from sgl_kernel_npu.operators.utils.generation import get_hardware
+    try:
+        from sgl_kernel_npu.operators.utils.generation import get_hardware
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
+        return False
 
     return get_hardware().arch_id == arch
 

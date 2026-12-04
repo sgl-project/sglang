@@ -87,6 +87,34 @@ else:
     assert proc.returncode == 0, proc.stderr[-3000:]
 
 
+def test_missing_package_reports_no_vendor_arch() -> None:
+    """Architecture probes fall back to False instead of raising.
+
+    The scheduler runs this probe from a torch_npu lazy call, so the missing
+    package used to abort startup after the HTTP server had already imported.
+    """
+    code = (
+        BLOCK_PACKAGE
+        + """
+import sys
+import types
+
+acl = types.ModuleType("acl")
+acl.rt = types.SimpleNamespace(
+    get_device_info=lambda *args: (_ for _ in ()).throw(RuntimeError("no 601"))
+)
+sys.modules["acl"] = acl
+
+from sglang.srt.hardware_backend.npu.utils import _is_npu_arch
+
+assert _is_npu_arch(3510) is False
+assert _is_npu_arch(2201) is False
+"""
+    )
+    proc = _run(code)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+
+
 def test_installed_package_binds_its_operators(tmp_path) -> None:
     package = tmp_path / "sgl_kernel_npu"
     operators = package / "operators"
