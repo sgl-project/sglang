@@ -154,6 +154,39 @@ class TestMmRoutingLabels(CustomTestCase):
         self.assertIsNone(self.registry.labels_for("second"))
         self.assertEqual(self.registry.labels_for("third"), dict.fromkeys(Y, LABEL_V))
 
+    def test_capacity_evicts_oldest_image_within_one_salt(self):
+        cache = RadixCache.create_simulated(
+            page_size=4, enable_kv_cache_events=True, dynamo_kv_event_format=True
+        )
+        cache.take_events()
+        nodes = []
+        third = tuple(value + 1 for value in Y)
+        for pads, label in ((X, "first"), (Y, "second"), (third, "third")):
+            self.registry.register(pads, label, "shared")
+            key = RadixKey(array("q", pads), cache_salt="shared")
+            nodes.append(cache.insert(InsertParams(key=key)).last_device_node)
+            [stored] = cache.take_events()
+            self.assertEqual(stored.mm_routing_spans, [[(0, 4, label)]])
+
+        expected_spans = (None, [[(0, 4, "second")]], [[(0, 4, "third")]])
+        for node, expected in zip(nodes, expected_spans):
+            cache.kv_events.record_store(node, medium=StorageMedium.CPU)
+            [stored] = cache.take_events()
+            self.assertEqual(stored.mm_routing_spans, expected)
+
+    def test_shared_pad_keeps_first_label_while_an_item_still_uses_it(self):
+        registry = events.MmRoutingLabels(capacity=4)
+        registry.register((1, 2), "first")
+        registry.register((2, 3), "second")
+        registry.register((4,), "third")
+        self.assertEqual(
+            registry.labels_for(None), {2: "first", 3: "second", 4: "third"}
+        )
+        registry.register((5, 6), "fourth")
+        self.assertEqual(
+            registry.labels_for(None), {4: "third", 5: "fourth", 6: "fourth"}
+        )
+
     def test_same_item_in_distinct_namespaces_keeps_each_routing_label(self):
         cache = RadixCache.create_simulated(
             page_size=4, enable_kv_cache_events=True, dynamo_kv_event_format=True

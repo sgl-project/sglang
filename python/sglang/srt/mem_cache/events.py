@@ -185,13 +185,17 @@ class MmRoutingLabels:
     Tensor-parallel ranks that do not publish events, and the default format,
     never fill it.
 
-    The capacity bounds the total number of (namespace, pad) pairs. Evict
-    whole least recently registered namespaces so an item retains either all
-    of its pad labels or none of them.
+    The capacity bounds the number of pads across retained items. Evict the
+    least recently registered item, including when several items share a salt.
     """
 
     def __init__(self, capacity: int = 1 << 20):
-        self._namespaces: OrderedDict[Optional[str], dict[int, str]] = OrderedDict()
+        self._namespaces: dict[Optional[str], dict[int, str]] = {}
+        self._items: OrderedDict[tuple[Optional[str], tuple[int, ...]], None] = (
+            OrderedDict()
+        )
+        # Only overlapping pad sets need a reference count beyond the first owner.
+        self._shared_pads: dict[tuple[Optional[str], int], int] = {}
         self._size = 0
         self._capacity = capacity
         self.enabled = False
@@ -199,19 +203,35 @@ class MmRoutingLabels:
     def register(
         self, pad_values, label: str, cache_salt: Optional[str] = None
     ) -> None:
-        if not pad_values:
+        pads = tuple(dict.fromkeys(pad_values or ()))
+        if not pads or len(pads) > self._capacity:
             return
-        labels = self._namespaces.get(cache_salt)
-        if labels is None:
-            labels = {}
-            self._namespaces[cache_salt] = labels
-        self._namespaces.move_to_end(cache_salt)
-        for value in pad_values:
-            if value not in labels:
+        item = (cache_salt, pads)
+        if item in self._items:
+            self._items.move_to_end(item)
+            return
+
+        self._items[item] = None
+        labels = self._namespaces.setdefault(cache_salt, {})
+        for value in pads:
+            if value in labels:
+                key = (cache_salt, value)
+                self._shared_pads[key] = self._shared_pads.get(key, 0) + 1
+            else:
                 labels[value] = label
-                self._size += 1
+        self._size += len(pads)
         while self._size > self._capacity:
-            _, oldest = self._namespaces.popitem(last=False)
+            (salt, oldest), _ = self._items.popitem(last=False)
+            remaining = self._namespaces[salt]
+            for value in oldest:
+                key = (salt, value)
+                extra = self._shared_pads.pop(key, 0)
+                if extra > 1:
+                    self._shared_pads[key] = extra - 1
+                elif not extra:
+                    del remaining[value]
+            if not remaining:
+                del self._namespaces[salt]
             self._size -= len(oldest)
 
     def labels_for(self, cache_salt: Optional[str]) -> Optional[dict[int, str]]:
