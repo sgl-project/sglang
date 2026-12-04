@@ -693,15 +693,21 @@ class MetadataCache:
             self.cache.pop(key, None)
 
     def contains(self, key: str) -> bool:
+        return self.generation_on_miss(key) is None
+
+    def generation_on_miss(self, key: str) -> Optional[int]:
+        """Return None for a cached hit, or the generation for a new probe."""
         with self.lock:
-            if key not in self.cache:
-                return False
-            if self.ttl_seconds == -1.0:
-                return True
-            if time.monotonic() - self.cache[key] > self.ttl_seconds:
+            timestamp = self.cache.get(key)
+            if timestamp is None:
+                return self._generation
+            if (
+                self.ttl_seconds != -1.0
+                and time.monotonic() - timestamp > self.ttl_seconds
+            ):
                 del self.cache[key]
-                return False
-            return True
+                return self._generation
+            return None
 
     def clear(self):
         with self.lock:

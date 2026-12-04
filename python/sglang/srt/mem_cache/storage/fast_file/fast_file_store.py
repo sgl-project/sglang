@@ -690,9 +690,11 @@ class HiCacheFastFile(HiCacheFile):
     def _present_filename(self, filename: str) -> Optional[str]:
         stem = filename[:-4]
         metadata = self.metadata_cache
-        if metadata is not None and metadata.contains(stem):
-            return filename
-        generation = metadata.generation() if metadata is not None else None
+        generation = None
+        if metadata is not None:
+            generation = metadata.generation_on_miss(stem)
+            if generation is None:
+                return filename
         if not os.path.exists(os.path.join(self.file_path, filename)):
             return None
         if metadata is not None:
