@@ -112,7 +112,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         super().init_attention_backends()
         backend = self.draft_model_runner.attn_backend
         backend.speculative_num_draft_tokens = self._mtp_first.draft_slots
-        self._mtp_first.configure_attention(backend)
+        self._mtp_first.configure_attention(backend, self._mtp_first.window)
         self._mtp_first.native.init_attention_backends()
 
     def _maybe_build_draft_sampler(self):

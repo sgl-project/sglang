@@ -1,6 +1,7 @@
 """One graph for sampled T1 support/q, TP embedding and T1-only residual."""
 
 import logging
+import os
 
 import torch
 from torch.nn import functional as F
@@ -29,6 +30,9 @@ def conditioned_embeddings(worker, embedding, condition, ids, hidden):
         blocks = embedding(ids)
     if worker._noise_embed_scale != 1.0:
         blocks = blocks * worker._noise_embed_scale
+    owner = getattr(condition, "__self__", None)
+    if owner is not None and hasattr(owner, "forward_inplace"):
+        return owner.forward_inplace(blocks, hidden)
     return condition(blocks, hidden)
 
 

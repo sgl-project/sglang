@@ -14,7 +14,11 @@ from sglang.kernels.ops.speculative.dflash import (
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
 )
-from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
+from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+    AcceptGreedy,
+    AcceptSampling,
+    SelectMixedAccept,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -1674,7 +1678,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_probs = buffer[:bs]
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            accept_len, bonus, _ = accept_sampling(
+            accept_len, bonus, trim = AcceptSampling.execute(
                 candidates=candidates,
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
@@ -1685,6 +1689,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cutoff_verify_lens=None,
                 block_verification=self._block_verification,
             )
+            if sampling_info is not None and sampling_info.is_any_greedy:
+                greedy_mask = resolve_greedy_mask(
+                    bs=bs, sampling_info=sampling_info, device=candidates.device
+                )
+                greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
+                    candidates=candidates,
+                    target_logits=next_token_logits,
+                    verify_num_draft_tokens=block,
+                    cutoff_verify_lens=None,
+                    fused_argmax=False,
+                )
+                selected = SelectMixedAccept.execute(
+                    greedy_mask=greedy_mask,
+                    greedy_len=greedy_len,
+                    greedy_bonus=greedy_bonus,
+                    greedy_trim=greedy_trim,
+                    sampling_len=accept_len,
+                    sampling_bonus=bonus,
+                    sampling_trim=trim,
+                )
+                accept_len, bonus = selected.correct_len, selected.bonus
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
             # buffer the next draft step overwrites. In finally because the next
@@ -2913,6 +2938,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             global_num_token_non_padded_cpu=bs * draft_slots,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
+        if getattr(
+            getattr(self.draft_model.layers[0].self_attn, "rotary_emb", None),
+            "mrope_section",
+            None,
+        ):
+            # Stage current positions for graph replay instead of stale zeros.
+            forward_batch.mrope_positions = forward_batch.positions.unsqueeze(0).expand(
+                3, -1
+            )
         # The draft block writes the whole window. A compact draft reads its
         # own `req_to_token` rows over its own lengths.
         draft_translator = self.draft_model_runner.runner_ids

@@ -69,7 +69,7 @@ class DMTPSelectorGraphs:
         self.controller = controller
         self.model = controller.worker.draft_model
         self.t1 = t1
-        self.positions = 1 if t1 else 6
+        self.positions = 1 if t1 else int(getattr(controller, "tail_slots", 6))
         head = controller.head
         self.model.lm_head = head
         k = getattr(self.model.candidate_selector, "top_k", 16)
