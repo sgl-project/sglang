@@ -3454,6 +3454,35 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         )
         self.assertFalse(args.vae_cpu_offload)
 
+    def test_explicit_kv_gather_degree_limits_auto_cfg_parallel(self):
+        # kv_gather_degree must equal the SP group left after CFG parallel.
+        qwen = (QwenImagePipelineConfig, "Qwen/Qwen-Image")
+        # SANA-WM also takes the automatic FSDP policy
+        sana_wm = (SanaWMPipelineConfig, "Efficient-Large-Model/SANA-WM_bidirectional")
+        cases = (
+            (*qwen, 4, 4, False, False),
+            (*qwen, 4, 2, True, False),
+            (*sana_wm, 2, 2, False, True),
+            (*sana_wm, 4, 2, True, True),
+        )
+        for config_cls, model_path, num_gpus, kv_gather_degree, cfg, fsdp in cases:
+            with self.subTest(
+                model_path=model_path, num_gpus=num_gpus, kv_gather=kv_gather_degree
+            ):
+                args = self._from_dict_with_pipeline_config(
+                    config_cls(),
+                    kwargs={
+                        "model_path": model_path,
+                        "num_gpus": num_gpus,
+                        "kv_gather_degree": kv_gather_degree,
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.enable_cfg_parallel, cfg)
+                self.assertEqual(args.use_fsdp_inference, fsdp)
+                self.assertEqual(args.sp_degree, kv_gather_degree)
+
     def test_auto_multi_gpu_zimage_base_prefers_fsdp(self):
         args = self._from_dict_with_pipeline_config(
             ZImagePipelineConfig(),

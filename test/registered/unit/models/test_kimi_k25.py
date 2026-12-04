@@ -20,10 +20,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
+from sglang.srt.configs.kimi_k3 import KimiK3Config, KimiK31Config
+from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+from sglang.srt.disaggregation.encoder.receiver import (
+    EmbeddingData,
+    _aggregate_embedding_part,
+)
+from sglang.srt.disaggregation.encoder.server import _build_mm_aux_data
 from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration
+from sglang.srt.models.kimi_k3 import (
+    KimiK3ForConditionalGeneration,
+    KimiK31ForConditionalGeneration,
+)
 from sglang.srt.models.kimi_k25 import (
     mm_projection_auto,
 )
@@ -68,6 +78,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -353,6 +364,8 @@ class _Tokenizer:
         tokens = {
             "<|media_begin|>image 1536x1024<|media_content|>": [10, 11],
             "<|media_begin|>image 1024x1536<|media_content|>": [12, 13],
+            "<|media_begin|>image 84x28<|media_content|>": [10, 11],
+            "<|media_begin|>image 28x56<|media_content|>": [12, 13],
             "<|media_end|>": [14],
             "<|media_content|>": [15],
         }
@@ -431,7 +444,14 @@ def test_kimi_k3_cpu_prompt_uses_the_same_media_contract():
     )
 
 
-def test_kimi_k3_epd_rebuild_uses_the_same_media_contract():
+@pytest.mark.parametrize(
+    ("config_cls", "model_cls"),
+    [
+        (KimiK3Config, KimiK3ForConditionalGeneration),
+        (KimiK31Config, KimiK31ForConditionalGeneration),
+    ],
+)
+def test_kimi_k3_epd_rebuild_uses_the_same_media_contract(config_cls, model_cls):
     processor = object.__new__(KimiK3ImageProcessor)
     processor.processor_fingerprint = "sha256:" + "ef" * 32
     processor.hf_config = SimpleNamespace(
@@ -439,13 +459,44 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract():
     )
     processor.mm_tokens = SimpleNamespace(image_token_id=99)
     processor._tokenizer = _Tokenizer()
-    embeddings = {Modality.IMAGE: torch.arange(20, dtype=torch.float32).reshape(5, 4)}
+    embeddings = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    parts = (embeddings[:3], embeddings[3:])
+    sizes = [(84, 28), (28, 56)]
+    encoder = object.__new__(EncoderPreprocessor)
+    encoder.model_type = config_cls.model_type
+    encoder.model_config = SimpleNamespace(hf_config=processor.hf_config)
+    encoder.image_processor = _HFProcessor().media_processor
+    encoder.vision_config = {}
+    encoder.encoder_media_processor_config = model_cls.encoder_media_processor_config
+    encoder._model_preprocessor = functools.partial(
+        model_cls.preprocess_mm_for_encoder, SimpleNamespace()
+    )
+    # owner-side image processing stays deferred; no vision weights or GPU needed
+    encoder.use_image_processor_gpu = True
+    media = {"type": "image", "image": [Image.new("RGB", size) for size in sizes]}
+    with ThreadPoolExecutor(max_workers=1) as encoder.io_executor:
+        prepared, counts = asyncio.run(
+            encoder.process_batch_mm_items([{"mm_items": [media]}], Modality.IMAGE)
+        )
+    assert counts == [2]
+    assert prepared.token_counts == [3, 2]
+    part = EmbeddingData(
+        req_id="kimi-image-sizes",
+        num_parts=1,
+        part_idx=0,
+        modality=Modality.IMAGE,
+        grid_dim=prepared.grid_thw,
+        embedding=embeddings,
+        **_build_mm_aux_data(prepared.mm_inputs, encoder.model_type),
+    )
+    header = safe_pickle_loads(pickle.dumps(part.copy_without_embedding()))
+    header.embedding = part.embedding
+    aggregate = _aggregate_embedding_part(None, header, encoder.model_type)
 
     output = processor.get_validated_mm_data(
         [1, 99, 2, 99, 3],
-        embeddings,
-        img_grid_thw=torch.tensor([[1, 2, 6], [1, 2, 4]]),
-        original_image_sizes=[[1536, 1024], [1024, 1536]],
+        aggregate.get_embedding(is_concat=True),
+        **aggregate.get_mm_extra_meta(),
     )
 
     assert output.input_ids == [
@@ -465,12 +516,8 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract():
         3,
     ]
     assert [item.offsets for item in output.mm_items] == [[(3, 5)], [(10, 11)]]
-    torch.testing.assert_close(
-        output.mm_items[0].precomputed_embeddings, embeddings[Modality.IMAGE][:3]
-    )
-    torch.testing.assert_close(
-        output.mm_items[1].precomputed_embeddings, embeddings[Modality.IMAGE][3:]
-    )
+    torch.testing.assert_close(output.mm_items[0].precomputed_embeddings, parts[0])
+    torch.testing.assert_close(output.mm_items[1].precomputed_embeddings, parts[1])
 
 
 def test_kimi_k3_epd_appended_image_keeps_the_kv_prefix():
