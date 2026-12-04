@@ -2576,6 +2576,65 @@ class Envs:
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
 
     # ===================================================================
+    # Qwen3.8-Flash-Next opt-in serving paths (read once by sglang.srt.optin_knobs)
+    # ===================================================================
+    # All off by default; each is measured on MI355X (gfx950) only, and each use site
+    # keeps its own platform and shape checks.
+    # Greedy verify plus simulated accept in two launches.
+    SGLANG_OPTIN_TWO_LAUNCH_GREEDY_VERIFY = EnvBool(False)
+    # QSA cached-prefix chunk prefill builds its per-request length tensors once per batch
+    # (pinned, non-blocking copy) instead of once per QSA layer.
+    SGLANG_OPTIN_QSA_PREFILL_INDEXER_SPLIT_K = EnvBool(False)
+    # Grouped (per-request) QSA decode indexer kernel for target verify.
+    SGLANG_OPTIN_QSA_VERIFY_INDEXER_GROUPED = EnvBool(False)
+    # Fused HC down/up kernels issue a K group's activation loads before its MFMAs.
+    SGLANG_OPTIN_HC_FUSED_MIX_PREFETCH = EnvBool(False)
+    # GDN verify skips the per-layer valid-mask compare unless PP stable rows are on;
+    # fast_topk(row_starts=None) reads a persistent zero buffer instead of a fill launch.
+    SGLANG_OPTIN_LEAN_VERIFY_GLUE = EnvBool(False)
+    # fast_topk (top-512 / top-2048) with 4 score loads in flight per thread.
+    SGLANG_OPTIN_FAST_TOPK_ILP4 = EnvBool(False)
+    # fast_topk redoes a row whose threshold-bin candidates overflow the 4096-entry
+    # shared buffer with an exact global-memory radix select.
+    SGLANG_OPTIN_FAST_TOPK_EXACT_OVERFLOW = EnvBool(False)
+    # Opt out of the split top-512 kernel that SGLANG_OPTIN_FAST_TOPK_EXACT_OVERFLOW turns on for
+    # calls of at most 128 rows.
+    SGLANG_OPTIN_FAST_TOPK_NO_SPLIT_512 = EnvBool(False)
+    # GDN target verify on the ReplaySSM path reads strided views of the packed projections.
+    SGLANG_OPTIN_GDN_VERIFY_STRIDED_VIEWS = EnvBool(False)
+    # Grouped target-verify QSA indexer logits at 256 CTAs per request at every group count.
+    SGLANG_OPTIN_QSA_VERIFY_INDEXER_256_CTAS = EnvBool(False)
+    # Per-row QSA decode indexer logits (draft decode / extend) at 256 CTAs per row.
+    SGLANG_OPTIN_QSA_DECODE_INDEXER_256_CTAS_PER_ROW = EnvBool(False)
+    # Grouped target-verify QSA indexer logits at 256 threads per CTA instead of 128.
+    SGLANG_OPTIN_QSA_VERIFY_INDEXER_256_THREADS = EnvBool(False)
+    # QSA chunk prefill with a cached prefix reads K/V from the FP8 KV pool instead of
+    # packing the context to BF16; taken only when the pool stores FP8.
+    SGLANG_OPTIN_QSA_PREFILL_READ_FP8_POOL = EnvBool(False)
+    # Software-pipelined index/slot/K-V loads in the SGLANG_OPTIN_QSA_PREFILL_READ_FP8_POOL kernel;
+    # has no effect unless SGLANG_OPTIN_QSA_PREFILL_READ_FP8_POOL is on.
+    SGLANG_OPTIN_QSA_PREFILL_POOL_PIPELINED = EnvBool(False)
+    # Grouped target-verify QSA indexer logits (4 draft rows x 4 heads, head_dim 128,
+    # page 16, BF16 keys) on the HIP pipe kernel; other shapes keep TileLang.
+    SGLANG_OPTIN_QSA_VERIFY_INDEXER_HIP_PIPE = EnvBool(False)
+    # MTP draft-extend QSA indexer scores each request's rows on one read of the keys.
+    SGLANG_OPTIN_QSA_DRAFT_EXTEND_INDEXER_GROUPED = EnvBool(False)
+    # Prefill-sized (> 128 rows) HC sites on gfx950 use AITER's two-stage gated residual.
+    SGLANG_OPTIN_HC_PREFILL_AITER_GATED_RESIDUAL = EnvBool(False)
+    # Fused decode HC site (a site's combine and the next site's down in one launch).
+    # 0 = off; 1 = on up to 20 rows (MI355X measurement: faster up to 20 rows, slower
+    # from 32); 2-128 = on up to that many rows. Other values are rejected.
+    SGLANG_OPTIN_HC_FUSED_DECODE_SITE = EnvInt(0)
+    # HiCache write_back eviction: the schedule stream waits on each backup's finish
+    # event instead of the host synchronizing on every ack.
+    SGLANG_OPTIN_HICACHE_ASYNC_EVICT_ACK = EnvBool(False)
+    # ReplaySSM GDN commit with a 16-bit checkpoint folds a row's ring only when it is
+    # near full or at a track crossing. Not bitwise: one bf16 state rounding per fold.
+    SGLANG_OPTIN_GDN_REPLAYSSM_LAZY_COMMIT = EnvBool(False)
+    # The attention output gate also emits o_proj's per-token FP8 input (1-256 tokens).
+    SGLANG_OPTIN_ATTN_GATE_FP8_OPROJ_INPUT = EnvBool(False)
+
+    # ===================================================================
     # Muse Spark
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.
