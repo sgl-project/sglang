@@ -9,22 +9,6 @@ PREFIX_TOKENS = 4096
 RECHECK_PASSES = 32
 
 
-def _lcp(a, b):
-    for index, (left, right) in enumerate(zip(a, b)):
-        if left != right:
-            return index
-    return min(len(a), len(b))
-
-
-def _union_size(sequences):
-    ordered = sorted(sequences)
-    if not ordered:
-        return 0
-    return len(ordered[0]) + sum(
-        len(right) - _lcp(left, right) for left, right in zip(ordered, ordered[1:])
-    )
-
-
 # Tokens compared in Python before switching to NumPy blocks.
 PROBE_TOKENS = 32
 # Below this window size, the original tuple code is cheaper than building arrays.
