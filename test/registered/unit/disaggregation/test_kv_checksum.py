@@ -148,7 +148,7 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
         self.assertEqual(computer._state_data_ptrs, [55, 66, 77])
         self.assertEqual(computer._state_item_lens, [88, 99, 111])
 
-    def test_leaves_out_the_dflash_draft_kv_ring(self):
+    def test_leaves_out_the_dflash_draft_kv_ring_and_corrector_window(self):
         kv_args = SimpleNamespace(
             kv_data_ptrs=[11],
             kv_item_lens=[33],
@@ -166,6 +166,19 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
         kv_args.state_item_lens = [[88, 99], [4]]
         computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
         self.assertEqual(computer._state_data_ptrs, [55, 66, 79])
+
+        kv_args.state_types = [
+            StateType.MAMBA,
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
+        kv_args.state_data_ptrs = [[55, 66], [70], [71], [77, 78], [79]]
+        kv_args.state_item_lens = [[88, 99], [512], [4], [111, 112], [4]]
+        computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
+        self.assertEqual(computer._state_data_ptrs, [55, 66])
+        self.assertEqual(computer._state_entry_sizes, [2])
 
 
 class TestKvChecksumStateIndices(unittest.TestCase):
