@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.autoencoders.vae import DecoderOutput
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.kandinsky6_sr import (
     Kandinsky6SRVAEArchConfig,
     Kandinsky6SRVAEConfig,
@@ -37,6 +38,12 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     should_run_spatial_shard_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+_K6_CHANNEL_NORM = BitExactFusionGate(
+    "Kandinsky 6 VSR channel norm", per_signature=True
+)
 
 # pixel frames per segment after the extra causal first frame
 _SEGMENT_FRAMES = 16
@@ -68,6 +75,35 @@ class _K6RMSNorm(WanRMS_norm):
     """Wan RMS norm with the reference's unconditional fp32 reduction."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self.channel_first
+            and isinstance(self.bias, (int, float))
+            and self.bias == 0.0
+        ):
+            from sglang.kernels.ops.diffusion.norm.channel_rmsnorm_preserve_reduction import (
+                can_use_channel_rmsnorm,
+                channel_rmsnorm_preserve_reduction,
+            )
+
+            if can_use_channel_rmsnorm(x, self.gamma):
+                return _K6_CHANNEL_NORM.run(
+                    lambda: channel_rmsnorm_preserve_reduction(
+                        x, self.gamma, self.scale, propagate_nan=True
+                    ),
+                    lambda: self._reference(x),
+                    sig=(x.device, x.dtype),
+                    equal=lambda fused, eager: torch.equal(
+                        fused.view(torch.int16), eager.view(torch.int16)
+                    ),
+                    logger=logger,
+                )
+
+        return self._reference(x)
+
+    def _reference(self, x: torch.Tensor) -> torch.Tensor:
         normed = F.normalize(x.float(), dim=1).to(x.dtype)
         return normed * self.scale * self.gamma + self.bias
 
