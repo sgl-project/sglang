@@ -1,40 +1,27 @@
-"""CPU-only tests for Quark MXFP4 AITER ASM layout helpers."""
+"""CPU-only tests for Quark MXFP4 AITER layouts."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from unittest import mock
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
     _asm_fp4_prequantized_input,
-    _asm_fp4_scale_swizzle_supported,
     _shuffle_asm_fp4_act_scale,
     _swizzle_asm_fp4_scale,
 )
+from sglang.srt.utils import is_hip
 from sglang.test.test_utils import CustomTestCase
 
 
 class TestQuarkMxfp4AsmScaleLayout(CustomTestCase):
-    def test_supported_shape(self):
-        scale = torch.empty((32, 8), dtype=torch.uint8)
-        self.assertTrue(_asm_fp4_scale_swizzle_supported(scale))
-
-    def test_rejects_unsupported_shapes(self):
-        self.assertFalse(
-            _asm_fp4_scale_swizzle_supported(torch.empty((16, 8), dtype=torch.uint8))
-        )
-        self.assertFalse(
-            _asm_fp4_scale_swizzle_supported(torch.empty((32, 4), dtype=torch.uint8))
-        )
-        self.assertFalse(
-            _asm_fp4_scale_swizzle_supported(torch.empty((1, 32, 8), dtype=torch.uint8))
-        )
-
     def test_swizzle_matches_aiter_tile_permutation(self):
         scale = torch.arange(32 * 8, dtype=torch.int32).view(32, 8)
         expected = (
@@ -115,6 +102,21 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
 
         self.assertFalse(layer.use_aiter_asm_fp4_gemm)
         self.assertIs(layer.weight, weight)
+
+
+@unittest.skipUnless(is_hip(), "needs a ROCm build with aiter")
+class TestQuarkMxfp4DynamicQuantFake(CustomTestCase):
+    def test_fake_scale_matches_aiter_column_major_layout(self):
+        """The fake must report aiter's column-major (1, M) scale strides;
+        any other layout fails Inductor's assert_size_stride under torch.compile."""
+        m, n = 37, 2080
+        with FakeTensorMode():
+            x = torch.empty((m, n), dtype=torch.bfloat16)
+            x_fp4, scale = torch.ops.sglang.aiter_dynamic_mxfp4_quant(x)
+
+        self.assertEqual(tuple(x_fp4.shape), (m, n // 2))
+        self.assertEqual(tuple(scale.shape), (m, n // 32))
+        self.assertEqual(scale.stride(), (1, m))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import DpPaddingMode
@@ -18,9 +17,7 @@ from sglang.srt.layers.moe.topk import TopK, fused_topk_torch_native
 from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
     ForwardBatch,
-    ForwardMode,
     PPProxyTensors,
     enable_num_token_non_padded,
 )
@@ -30,6 +27,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
 )
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -82,8 +80,6 @@ def _attention_backend():
 
 
 class _RoutingModel:
-    shared_experts_config = SharedExpertsConfig()
-
     def __init__(self, *, proxy_output):
         self.topk = TopK(
             2,
@@ -176,7 +172,6 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.model_runner = model_runner
         runner.captured_req_width = 1
         runner.ragged_verify_mode = False
-        runner.enable_pdmux = False
         runner.pp_size = 1
         runner.dllm_uses_input_embeds = False
         runner.in_graph_metadata_prep_done = None

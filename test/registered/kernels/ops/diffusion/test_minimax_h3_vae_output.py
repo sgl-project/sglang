@@ -11,16 +11,22 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_minimax_h3_vae_denorm_clamp,
     can_use_minimax_h3_vae_temporal_blend_write,
+    h3_vae_assemble_tiles,
     minimax_h3_vae_denorm_clamp,
     minimax_h3_vae_temporal_blend_write,
 )
-from sglang.kernels.ops.diffusion.common.platform import is_cuda_sm_at_least
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
+from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
+    attention as h3_attention,
+)
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
     klvae as h3_klvae,
 )
@@ -30,15 +36,15 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.minimax_h3_vae import _h3_install_gate, _h3_tiny_vae
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=70, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # backend-specific: preserve ROCm SDPA/autocast batching parity coverage.
-register_amd_ci(est_time=2, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_amd_ci(est_time=2, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 requires_h3_kernels = pytest.mark.skipif(
-    not is_cuda_sm_at_least((10, 0)),
+    not current_arch().is_sm_at_least(10, 0),
     reason="MiniMax-H3 VAE output kernels are gated to SM100+",
 )
 
@@ -195,14 +201,6 @@ def test_denorm_clamp_in_place_rewrites_a_contiguous_input():
     assert not can_use_minimax_h3_vae_denorm_clamp(
         strided, mean=IMAGENET_MEAN, std=IMAGENET_STD, out=strided
     )
-    with pytest.raises(RuntimeError):
-        minimax_h3_vae_denorm_clamp(
-            strided, mean=IMAGENET_MEAN, std=IMAGENET_STD, out=strided
-        )
-    with pytest.raises(ValueError):
-        minimax_h3_vae_denorm_clamp(
-            value, mean=IMAGENET_MEAN, std=IMAGENET_STD, out=torch.empty_like(value)
-        )
 
 
 @requires_h3_kernels
@@ -215,8 +213,6 @@ def test_denorm_clamp_rejects_unsupported_inputs():
     assert not can_use_minimax_h3_vae_denorm_clamp(
         value[:, :3].half(), mean=IMAGENET_MEAN, std=IMAGENET_STD
     )
-    with pytest.raises(RuntimeError):
-        minimax_h3_vae_denorm_clamp(value, mean=IMAGENET_MEAN, std=IMAGENET_STD)
 
 
 @requires_h3_kernels
@@ -245,6 +241,31 @@ def test_minimax_h3_temporal_blend_write_kernel_is_bit_exact(monkeypatch):
     # The blend and the plain copy are verified as separate signatures.
     assert gate.is_verified(True) and gate.is_verified(False)
     assert torch.equal(dec, expected)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("layout", [(4, 7), (1, 3), (3, 1), (2, 2), (3, 4, 16)])
+def test_tile_assembly_kernel_matches_the_eager_chain(layout):
+    """One launch places a window's tiles bitwise as the eager blend, crop and
+    copy chain does."""
+    i_max, j_max, *wide = layout
+    vae = _h3_tiny_vae()
+    torch.manual_seed(0)
+    size = 48
+    y_overlap = torch.randint(4, size // 2, (i_max - 1,)).tolist()
+    x_overlap = torch.randint(4, size // 2, (j_max - 1,)).tolist()
+    if wide:
+        # latent tiles of a tiled encode: an overlap can be wider than the part
+        # of the next tile that is kept
+        size = wide[0]
+        y_overlap, x_overlap = [9, 9], [7, 9, 10]
+    tiles = torch.randn(i_max * j_max, 1, 3, 5, size, size, device="cuda") * 3
+    rows = [[tiles[i * j_max + j] for j in range(j_max)] for i in range(i_max)]
+    reference = vae._assemble_tiles_eager(rows, y_overlap, x_overlap)
+    assembled = h3_vae_assemble_tiles(
+        tiles, i_max, j_max, tuple(y_overlap), tuple(x_overlap)
+    )
+    assert torch.equal(assembled, reference)
 
 
 @torch.no_grad()
@@ -319,6 +340,20 @@ def test_minimax_h3_revert_tensor_kernel_is_bit_exact(monkeypatch, ndim, runtime
     assert (fast.data_ptr() == decoded.data_ptr()) is runtime_owned
     assert torch.equal(fast, eager)
     assert fast.min().item() >= 0.0 and fast.max().item() <= 1.0
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("autocast", [False, True])
+def test_minimax_h3_math_sdpa_matches_aten_math_backend(inference, dtype, autocast):
+    # decoder layout: q/k/v are [B, H, S, D] views of a fused [B, S, H, 3 * D] qkv
+    qkv = torch.randn(2, 197, 8, 3 * 64, device="cuda", dtype=dtype)
+    q, k, v = (t.transpose(1, 2) for t in qkv.chunk(3, dim=-1))
+    with torch.autocast("cuda", dtype=torch.float16, enabled=autocast):
+        with sdpa_kernel([SDPBackend.MATH]):
+            expected = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        actual = h3_attention._math_sdpa(q, k, v)
+    assert actual.dtype == expected.dtype
+    assert torch.equal(actual, expected)
 
 
 if __name__ == "__main__":

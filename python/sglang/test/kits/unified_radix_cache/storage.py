@@ -9,7 +9,7 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -23,11 +23,11 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.components.base import (
+from sglang.srt.mem_cache.unified_cache.component_type import (
     BASE_COMPONENT_TYPE,
-    CacheTransferPhase,
     ComponentType,
 )
+from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
 from sglang.srt.server_args import (
     ServerArgs,
@@ -180,12 +180,16 @@ class UnifiedRadixCacheStorageFixtures(UnifiedRadixCacheFixtures):
         req.cache_request_handle = req_id
         req.extra_key = extra_key
         req.cache_salt = cache_salt
+        req.media_prefix_identity = f.media_identity
         req.prefix_len = prefix_len
         req.last_node = cache.root_node_handle() if last_node is None else last_node
         joint = cache.match_prefix(
             MatchPrefixParams(
                 key=RadixKey(
-                    array("q", f.key_tokens), extra_key=extra_key, cache_salt=cache_salt
+                    array("q", f.key_tokens),
+                    extra_key=extra_key,
+                    cache_salt=cache_salt,
+                    media_identity=f.media_identity,
                 )
             )
         )

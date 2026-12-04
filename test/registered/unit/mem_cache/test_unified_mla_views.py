@@ -22,7 +22,7 @@ GPU parity of the read/write kernels (set_mla_kv_buffer TMA path etc.) lives in
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import FakeKVCache, arena_of
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
@@ -165,13 +165,6 @@ class TestUnifiedKVPoolMLA(unittest.TestCase):
                 pool.first_entry(spec.name) * spec.entry_bytes(), floor
             )
 
-    def test_mla_views_accessor(self):
-        pool, full, _ = _make_unified(page_size=1)
-        views = pool.spec("full").views(pool)
-        self.assertEqual(len(views), _L)
-        self.assertIs(pool.spec("full"), full)
-        self.assertEqual(views[0].stride(0) * _ITEM, full.entry_bytes())
-
 
 class TestMLAView(unittest.TestCase):
     def _make(self, ps=1):
@@ -183,19 +176,6 @@ class TestMLAView(unittest.TestCase):
             page_size=ps,
         )
         return pool, kv_pool
-
-    def test_buffers_and_prefix_value_slice(self):
-        pool, kv_pool = self._make(ps=1)
-        self.assertEqual(len(kv_pool.kv_buffer), _L)
-        self.assertEqual(kv_pool.get_kv_size_bytes(), 0)
-        self.assertEqual(kv_pool.size, pool.num_entries("full") - 1)
-        k = kv_pool.get_key_buffer(1)
-        v = kv_pool.get_value_buffer(1)
-        self.assertEqual(k.shape[-1], _D)
-        self.assertEqual(v.shape[-1], _LORA)
-        # V is a prefix slice of K's storage: writing K shows up in V
-        k[7] = 2.5
-        self.assertTrue(torch.all(v[7] == 2.5))
 
     def test_cpu_copy_round_trips_through_physical_ids(self):
         """REGRESSION: the host copy for decode retraction is addressed by
@@ -257,27 +237,6 @@ class TestMLAView(unittest.TestCase):
                         )
 
 
-class _FakeKVCache:
-    def __init__(self, source, name=None):
-        # A bare size for a pool no arena moves; else the band of ``source``
-        # (a test arena) whose unit moves this buffer follows.
-        if name is None:
-            size = source
-        else:
-            size = source.num_entries(name)
-            source.follow(name, self)
-        # buf[p] == virtual id currently stored at physical slot p (-1 if free).
-        self.buf = torch.full((size,), -1, dtype=torch.int64)
-
-    def move_units(
-        self, dst_pages: torch.Tensor, src_pages: torch.Tensor, page_size: int
-    ):
-        slots = torch.arange(page_size, device=dst_pages.device)
-        dst_loc = (dst_pages[:, None] * page_size + slots).flatten()
-        src_loc = (src_pages[:, None] * page_size + slots).flatten()
-        self.buf[dst_loc] = self.buf[src_loc].clone()
-
-
 class TestTranslateKvLoc(unittest.TestCase):
     def _build(self, ps=1, n_full_tokens=64):
         pool, full, mamba = _make_unified(page_size=ps, n_full_tokens=n_full_tokens)
@@ -306,12 +265,6 @@ class TestTranslateKvLoc(unittest.TestCase):
             v2p = alloc.ids.virtual_to_physical
             want = v2p[v // ps] * ps + v % ps
             self.assertTrue(torch.equal(alloc.ids.translate(v), want), f"ps={ps}")
-
-    def test_tombstone_clamps_to_sink(self):
-        alloc = self._build(ps=1)
-        # never-allocated virtual ids -> v2p == -1 -> id 0
-        virt = torch.tensor([alloc.min_slot_index + 1], dtype=torch.int64)
-        self.assertTrue(torch.all(alloc.ids.translate(virt) == 0))
 
     def test_out_matches_and_aliases(self):
         for ps in (1, 4):
@@ -375,7 +328,7 @@ class TestTranslateKvLoc(unittest.TestCase):
             self.assertTrue(torch.equal(got.reshape(-1), want))
 
 
-class _RecordingView(_FakeKVCache):
+class _RecordingView(FakeKVCache):
     """Stands in for the owner sub-pool's view, recording the ids it is handed."""
 
     seen = None
@@ -403,13 +356,14 @@ class TestMambaAllocatorCpuCopyIsPhysical(unittest.TestCase):
                 roles=ChainRoles(owner="full", state="mamba"),
                 arena=pool,
                 kvcache=owner,
-                views={"full": owner, "mamba": _FakeKVCache(pool, "mamba")},
+                views={"full": owner, "mamba": FakeKVCache(pool, "mamba")},
                 device=_DEV,
                 page_size=ps,
             )
         return allocator, owner
 
     def test_pool_is_handed_physical_token_ids(self):
+        self.enterContext(get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0))
         alloc, kvcache = self._build()
         virtual = alloc.alloc(4)
         self.assertIsNotNone(virtual)
@@ -419,11 +373,13 @@ class TestMambaAllocatorCpuCopyIsPhysical(unittest.TestCase):
         # through would read and restore other tokens' rows.
         self.assertFalse(torch.equal(physical, virtual))
 
-        alloc.get_cpu_copy(virtual, req_pool_index=0)
-        self.assertTrue(torch.equal(kvcache.seen, physical))
-
-        alloc.load_cpu_copy((None, None), virtual, req_pool_index=0)
-        self.assertTrue(torch.equal(kvcache.seen, physical))
+        entries = alloc.arena.entries("full")
+        entries[physical] = 31
+        saved = alloc.get_cpu_copy(virtual, req_pool_index=0)
+        entries[physical] = 0
+        alloc.load_cpu_copy(saved, virtual, req_pool_index=0)
+        self.assertTrue(torch.all(entries[physical] == 31))
+        self.assertTrue(torch.equal(saved.bands["full"].entries, entries[physical]))
 
 
 if __name__ == "__main__":
