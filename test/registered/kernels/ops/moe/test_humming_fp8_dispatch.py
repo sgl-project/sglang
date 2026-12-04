@@ -60,7 +60,6 @@ class TestHummingFp8Dispatch(CustomTestCase):
             input_scale=hidden_states_scale,
             topk_ids=topk_ids,
             num_experts=3,
-            is_ep=True,
         )
 
         for token in range(topk_ids.size(0)):
@@ -99,6 +98,8 @@ class TestHummingFp8Dispatch(CustomTestCase):
                 "w13": SimpleNamespace(
                     a_dtype=humming_runner.dtypes.float8e4m3,
                     input_scale_group_size=128,
+                    input_quant_mode=humming_runner.InputQuantizationMode.DynamicGroup,
+                    as_dtype=humming_runner.dtypes.float32,
                 )
             },
         )
@@ -169,6 +170,8 @@ class TestHummingFp8Dispatch(CustomTestCase):
                         "w2": SimpleNamespace(
                             a_dtype=humming_runner.dtypes.float8e4m3,
                             input_scale_group_size=128,
+                            input_quant_mode=humming_runner.InputQuantizationMode.DynamicGroup,
+                            as_dtype=humming_runner.dtypes.float32,
                         )
                     }
                 )
@@ -199,10 +202,13 @@ class TestHummingFp8Dispatch(CustomTestCase):
                         side_effect=run_poisoned_kernel,
                     ) as fused_silu,
                 ):
-                    down_input, down_scale = runner._grouped_masked_act_quant(
-                        gate_up, expert_num_tokens, buffers
+                    down_input, down_scale, down_scale_2 = (
+                        runner._grouped_masked_act_quant(
+                            gate_up, expert_num_tokens, buffers
+                        )
                     )
 
+                self.assertIsNone(down_scale_2)
                 fused_silu.assert_called_once()
                 fallback_activation.assert_not_called()
                 call = fused_silu.call_args
@@ -336,7 +342,7 @@ class TestHummingInactiveRoutes(CustomTestCase):
             (ids.numel(), 128), float("nan"), device="cuda", dtype=inputs.dtype
         )
         permuted, src2dst, offsets = moe_permute(
-            inputs, ids, num_experts=2, is_ep=False, outputs=output
+            inputs, ids, num_experts=2, outputs=output
         )
         self.assertTrue((src2dst.view_as(ids)[ids < 0] < 0).all().item())
         torch.testing.assert_close(

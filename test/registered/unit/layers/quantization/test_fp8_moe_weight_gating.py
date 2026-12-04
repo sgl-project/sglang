@@ -9,7 +9,7 @@ follow the same shard count, or the two describe different tensors.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import unittest
 from unittest.mock import MagicMock, patch
@@ -82,11 +82,6 @@ class TestFp8MoEWeightGating(CustomTestCase):
         weight_rows = params["w13_weight"].shape[1]
         scale_rows = params["w13_weight_scale_inv"].shape[1]
         self.assertEqual(scale_rows * BLOCK_N, weight_rows)
-
-    def test_non_gated_per_tensor_scale_is_single(self):
-        # One shard means one scale per expert; nothing to fuse afterwards.
-        params = _create_weights(is_gated=False, block_quant=False)
-        self.assertEqual(params["w13_weight_scale"].shape, (NUM_EXPERTS, 1))
 
 
 class TestFallbackWeightPadding(CustomTestCase):

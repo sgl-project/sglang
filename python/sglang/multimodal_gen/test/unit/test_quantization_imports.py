@@ -49,6 +49,7 @@ def test_cold_import(module):
         ("mxfp8", "MXFP8Config"),
         ("mxfp4_npu", "NPUMXFP4Config"),
         ("convrot_int8", "ConvRotInt8Config"),
+        ("nvfp4", "NVFP4OnlineConfig"),
     ],
 )
 def test_builtin_config_and_package_export(method, name):

@@ -19,6 +19,7 @@ _CONFIG_IMPORTS = {
     "ModelOptFp8Config": ("modelopt_quant", "ModelOptFp8Config"),
     "ModelSlimConfig": ("modelslim", "ModelSlimConfig"),
     "Mxfp4Config": ("mxfp4", "Mxfp4Config"),
+    "NVFP4OnlineConfig": ("nvfp4_online", "NVFP4OnlineConfig"),
     "NPUMXFP4Config": ("mxfp4_npu", "NPUMXFP4Config"),
     "MXFP8Config": ("mxfp8", "MXFP8Config"),
 }
@@ -46,9 +47,14 @@ QuantizationMethods = Literal[
     "mxfp4",
     "mxfp4_npu",
     "convrot_int8",
+    "nvfp4",
 ]
 
 QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
+
+# Methods whose no-argument config loads BF16/FP16 weights and quantizes them
+# after loading; these are the ones that take --quantization-ignored-layers.
+ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
 
 _BUILTIN_CONFIG_NAMES = {
     "auto-round": "AutoRoundConfig",
@@ -62,6 +68,7 @@ _BUILTIN_CONFIG_NAMES = {
     "mxfp8": "MXFP8Config",
     "mxfp4_npu": "NPUMXFP4Config",
     "convrot_int8": "ConvRotInt8Config",
+    "nvfp4": "NVFP4OnlineConfig",
 }
 
 
@@ -76,6 +83,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
 
 
 __all__ = [
+    "ONLINE_QUANTIZATIONS",
     "QUANTIZATION_METHODS",
     "QuantizationConfig",
     "QuantizationMethods",

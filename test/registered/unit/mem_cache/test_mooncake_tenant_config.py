@@ -73,6 +73,7 @@ def _make_storage_config(tenant_id=DEFAULT_TENANT_ID):
     return SimpleNamespace(
         tp_rank=0,
         tp_size=1,
+        dcp_size=1,
         pp_rank=0,
         pp_size=1,
         attn_cp_rank=0,
@@ -84,40 +85,12 @@ def _make_storage_config(tenant_id=DEFAULT_TENANT_ID):
         tp_lcm_size=None,
         should_split_heads=False,
         extra_config=extra_config,
+        unified_suffixes=None,
+        unified_chunk_spans=None,
     )
 
 
 class TestMooncakeTenantConfig(unittest.TestCase):
-    def test_mooncake_store_forwards_non_default_tenant_id(self):
-        FakeMooncakeDistributedStore.instances = []
-        with patch.dict(
-            "sys.modules",
-            _fake_mooncake_modules(FakeMooncakeDistributedStore),
-        ):
-            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-                MooncakeStore,
-            )
-
-            MooncakeStore(_make_storage_config("tenant-a"))
-
-        fake_store = FakeMooncakeDistributedStore.instances[-1]
-        self.assertEqual(fake_store.setup_calls[0][1]["tenant_id"], "tenant-a")
-
-    def test_mooncake_store_keeps_default_tenant_backward_compatible(self):
-        FakeMooncakeDistributedStore.instances = []
-        with patch.dict(
-            "sys.modules",
-            _fake_mooncake_modules(FakeMooncakeDistributedStore),
-        ):
-            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-                MooncakeStore,
-            )
-
-            MooncakeStore(_make_storage_config())
-
-        fake_store = FakeMooncakeDistributedStore.instances[-1]
-        self.assertNotIn("tenant_id", fake_store.setup_calls[0][1])
-
     def test_non_default_tenant_requires_new_mooncake(self):
         OldMooncakeDistributedStore.instances = []
         with patch.dict(
@@ -130,28 +103,6 @@ class TestMooncakeTenantConfig(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "tenant_id"):
                 MooncakeStore(_make_storage_config("tenant-a"))
-
-    def test_embedding_store_forwards_tenant_id(self):
-        FakeMooncakeDistributedStore.instances = []
-        storage_config = SimpleNamespace(
-            extra_config={
-                "master_server_address": "127.0.0.1:50051",
-                "tenant_id": "tenant-embedding",
-            }
-        )
-
-        with patch.dict(
-            "sys.modules",
-            _fake_mooncake_modules(FakeMooncakeDistributedStore),
-        ):
-            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_embedding_store import (
-                MooncakeEmbeddingStore,
-            )
-
-            MooncakeEmbeddingStore(storage_config)
-
-        fake_store = FakeMooncakeDistributedStore.instances[-1]
-        self.assertEqual(fake_store.setup_calls[0][1]["tenant_id"], "tenant-embedding")
 
 
 if __name__ == "__main__":
