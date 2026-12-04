@@ -283,6 +283,24 @@ class TestForwardHotReload(unittest.TestCase):
             (Path(d) / "status").mkdir()
             mp.spawn(rank_main, args=(d,), nprocs=2)
 
+    def test_recapture_captures_custom_allreduce_by_copy_in(self):
+        events = []
+
+        @contextlib.contextmanager
+        def copy_in():
+            events.append("copy-in")
+            yield
+            events.append("registered again")
+
+        runner = types.SimpleNamespace(
+            prefill_cuda_graph_runner=None,
+            eager_runner=None,
+            recapture_decode_cuda_graph=lambda: events.append("recapture"),
+        )
+        with patch.object(fhr.custom_allreduce, "copy_in", copy_in):
+            fhr._recapture(runner)
+        self.assertEqual(events, ["copy-in", "recapture", "registered again"])
+
 
 if __name__ == "__main__":
     unittest.main()

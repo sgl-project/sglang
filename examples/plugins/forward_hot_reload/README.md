@@ -47,7 +47,7 @@ The candidate file must implement `make_forward(original_forward)` returning a c
 - **Build deadline.** Loading the candidate module and calling `make_forward` must finish within `build_timeout_s` (default 60 s, or `SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S`) on every rank, or every rank refuses it. The deadline is a signal in the scheduler's main thread: it does not cover graph capture or collectives, and a call stuck in native code is not interrupted until it returns to Python.
 - **Eager failures.** By default an exception in an eager call of the candidate (prefill, or a batch without a captured graph) propagates and stops the scheduler, as the original forward would. `hot_reload_forward(..., eager_fallback=True)` serves the original forward for such calls instead and counts them; calls under capture stay strict. If the candidate fails on some ranks and not others, the ranks issue different collectives and can wait on each other until the watchdog fires, so enable it only for candidates that fail the same way on every rank.
 - **Did the candidate run?** Both results carry `calls`, each rank's capture and eager calls of the candidate (and eager fallbacks): the swap's after its recapture, the restore's for the time it served. A candidate off the measured path shows 0.
-- **Recapture budget.** Under custom all-reduce, every capture registers its all-reduce call sites in a fixed-size table that nothing clears (aiter's `register_graph_buffers`), so one engine allows a bounded number of recaptures; past it, a swap fails with `Rank data buffer is overflowed` and so does its rollback.
+- **Custom all-reduce.** A capture that binds the graph's own buffers (SGLang's default) takes a row of custom all-reduce's fixed-size rank-data table for every captured collective that reads its peers through it, and nothing frees a row (aiter's `register_graph_buffers` only advances it), so an engine that recaptures often would fail a swap, and its rollback, with `Rank data buffer is overflowed`. A recapture therefore sets `enable_register_for_capturing = False` on every custom all-reduce communicator while it runs: captured collectives copy their input into the buffer exchanged at init, which takes no row and registers no IPC handle. Both results report it as `custom_ar_capture`; `SGLANG_FORWARD_HOT_RELOAD_REGISTERED_CUSTOM_AR=1` keeps the registered capture.
 
 ## Evaluation
 
@@ -61,6 +61,7 @@ The candidate file must implement `make_forward(original_forward)` returning a c
 python -m pytest examples/plugins/forward_hot_reload/tests/test_plugin.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_forward_hot_reload.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_process_state_guard.py -v
+python -m pytest examples/plugins/forward_hot_reload/tests/test_custom_allreduce.py -v
 # Requires a working SGLang environment and GPU:
 python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
 # Another model and engine settings (prefill must stay eager), and more repeated swaps:
