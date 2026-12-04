@@ -620,10 +620,10 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
     FA4's MXFP8 path build as before."""
     from contextlib import nullcontext
 
-    from sglang.srt.layers.moe.utils import draft_model_build_scope
+    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.models.inkling_common import inkling2_attn
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import get_context, get_model
 
     def build(
         sm,
@@ -645,7 +645,11 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
                 speculative_algorithm=spec,
             ),
             override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
-            draft_model_build_scope() if draft else nullcontext(),
+            (
+                get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
+                if draft
+                else nullcontext()
+            ),
         ):
             inkling2_attn._check_mxfp8_decode_prologue(fused)
 
