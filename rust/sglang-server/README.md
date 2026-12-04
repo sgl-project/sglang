@@ -18,7 +18,7 @@
 
 **Distributed scope.** Scope is the embedded Rust runtime that serves this listener and owns the scheduler process. Multiple protocol listeners sharing one `CoreHandle` share the id. Independent DP/node owning runtimes each have their own id. This is not a cluster-wide epoch and does not prove that every TP follower restarted. Server info still uses its normal scheduler round-trip; this field alone is not a health check or request-cleanup proof. An empty field from an older peer means identity is unsupported/unknown; clients must not replace it with static model metadata.
 
-**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` 0.2.0 added the instance ID. Version 0.3.0 adds the administrative Shutdown schema.
+**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` 0.1.1 added the instance ID. Version 0.3.0 adds the administrative Shutdown schema.
 
 **Validation.** Deterministic fake-transport coverage lives in the existing Rust unit tests (no GPU/model required):
 
