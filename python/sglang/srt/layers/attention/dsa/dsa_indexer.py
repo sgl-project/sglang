@@ -8,6 +8,10 @@ import torch
 from einops import rearrange
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.attention.dsa.flashtopk import (
+    configure_flashtopk_prefill,
+    flashtopk_fp8_indexer_topk,
+)
 from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     aiter_fused_fp8_qk_write,
     aiter_fused_fp8_writer_available,
@@ -315,6 +319,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     # ROCm (AITER) parts, set by dsa_indexer_hip.init_indexer_hip
     _hist_topk = None
     fp4_index_k = False
+    _supports_prefill_flashtopk = True
     rocm_nope_prologue = None
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
@@ -498,6 +503,35 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.num_init_tokens == 0
             and self.num_local_tokens == 0
         )
+        # Exact, deterministic FP8 prefill top-k via FlashTopK (SM90 and SM100):
+        # validate structural requirements and resolve static thresholds once at init.
+        self._flashtopk_config = configure_flashtopk_prefill(
+            n_heads=self.n_heads,
+            head_dim=self.head_dim,
+            topk=self.index_topk,
+            require_topk_div4=True,
+            num_init_tokens=self.num_init_tokens,
+            num_local_tokens=self.num_local_tokens,
+            fuse_topk=envs.SGLANG_DSA_FUSE_TOPK.get(),
+            unsupported_reason=(
+                None
+                if self._supports_prefill_flashtopk
+                else "FP4 indexers are not supported (FlashTopK scores FP8 queries and keys only)."
+            ),
+        )
+        self.use_prefill_flashtopk = self._flashtopk_config is not None
+        self._prefill_flashtopk_fn = (
+            flashtopk_fp8_indexer_topk if self.use_prefill_flashtopk else None
+        )
+        self._prefill_lite_topk_fn = (
+            fp8_indexer_topk if self.use_prefill_lite_topk else None
+        )
+        if self._flashtopk_config is not None:
+            print_info_once(
+                "Enabled FlashTopK prefill indexer backend "
+                f"(top-k {self.index_topk}, min_keys={self._flashtopk_config.min_keys}, "
+                f"min_rows={self._flashtopk_config.min_rows})."
+            )
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "
@@ -1992,25 +2026,32 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
-        # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
-        # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
-        if (
-            self.use_prefill_lite_topk
-            and max_seq_len >= 8 * self.index_topk
-            and isinstance(metadata, DSAIndexerMetadata)
-            and not metadata.force_unfused_topk
-        ):
-            self._prefill_lite_topk(
-                q_fp8[:q_offset],
-                weights[:q_offset],
-                k_fp8,
-                k_scale,
-                ks,
-                ke,
-                metadata,
-                topk_result[:q_offset],
-            )
-            return topk_result
+        if isinstance(metadata, DSAIndexerMetadata) and not metadata.force_unfused_topk:
+            fused_topk_fn = None
+            # FlashTopK prefill top-k (SM90 and SM100, exact + deterministic).
+            if self._flashtopk_config is not None and self._flashtopk_config.should_use(
+                max_seq_len=max_seq_len,
+                num_keys=k_offset,
+                num_rows=q_offset,
+            ):
+                fused_topk_fn = self._prefill_flashtopk_fn
+            # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
+            # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
+            elif self.use_prefill_lite_topk and max_seq_len >= 8 * self.index_topk:
+                fused_topk_fn = self._prefill_lite_topk_fn
+            if fused_topk_fn is not None:
+                self._prefill_fused_topk(
+                    fused_topk_fn,
+                    q_fp8[:q_offset],
+                    weights[:q_offset],
+                    k_fp8,
+                    k_scale,
+                    ks,
+                    ke,
+                    metadata,
+                    topk_result[:q_offset],
+                )
+                return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
@@ -2207,8 +2248,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         return topk_result
 
-    def _prefill_lite_topk(
+    def _prefill_fused_topk(
         self,
+        topk_fn,
         q_fp8: torch.Tensor,
         weights: torch.Tensor,
         k_fp8: torch.Tensor,
@@ -2222,7 +2264,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
         # topk_indices_offset is set exactly for RAGGED.
         offsets = metadata.attn_metadata.topk_indices_offset
-        fp8_indexer_topk(
+        topk_fn(
             q_fp8,
             weights,
             k_fp8,
