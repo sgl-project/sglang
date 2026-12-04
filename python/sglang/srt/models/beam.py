@@ -319,11 +319,9 @@ class BeamMoE(nn.Module):
                 )
         elif backend.value not in supported_runners or not a2a_backend.is_none():
             raise ValueError(
-                "Beam supports the auto or triton MoE runner for BF16/FP8 "
-                "and, for NVFP4, flashinfer_trtllm on SM100 or "
-                "flashinfer_cutlass on SM120, with no MoE all-to-all; "
-                "NVFP4 also supports the flashinfer_megamoe all-to-all; "
-                f"got runner={backend.value!r}, all-to-all={a2a_backend.value!r}"
+                f"Beam {quant_scheme} MoE got runner {backend.value!r} "
+                f"with all-to-all {a2a_backend.value!r}. "
+                f"Standard dispatch accepts {supported_runners}."
             )
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -1280,12 +1278,13 @@ def get_beam_quantization(quant_config: Optional[QuantizationConfig]) -> Optiona
 def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ...]:
     if quant_scheme == "nvfp4":
         # trtllm-gen MoE runs only on SM100; SM120 uses FlashInfer's CUTLASS MoE.
-        if get_platform().is_sm120:
-            return ("flashinfer_cutlass",)
-        return ("flashinfer_trtllm",)
+        runner = (
+            "flashinfer_cutlass" if get_platform().is_sm120 else "flashinfer_trtllm"
+        )
+        return (runner, "lora_marlin", "lora_cutedsl")
     return {
-        "bf16": ("auto", "triton"),
-        "fp8": ("auto", "triton"),
+        "bf16": ("auto", "triton", "lora_cutedsl", "lora_triton"),
+        "fp8": ("auto", "triton", "lora_marlin", "lora_cutedsl", "lora_triton"),
     }.get(quant_scheme, ())
 
 
@@ -1335,13 +1334,16 @@ class BeamForCausalLM(nn.Module):
                 "Beam has not been validated with expert relocation or "
                 "redundant experts; use trivial expert placement"
             )
-        if (get_lora().enable_lora or get_lora().lora_paths) and (
-            quant_scheme == "nvfp4"
-            or get_lora().lora_backend not in ("csgmv", "triton")
+        lora = get_lora()
+        if (lora.enable_lora or lora.lora_paths) and not (
+            lora.lora_backend == "triton_v2"
+            or (quant_scheme != "nvfp4" and lora.lora_backend in ("csgmv", "triton"))
         ):
             raise NotImplementedError(
-                "Beam LoRA supports BF16 or compressed-tensors FP8 with "
-                "--lora-backend csgmv or triton and --moe-runner-backend triton"
+                "Beam LoRA supports --lora-backend triton_v2 with a lora_* MoE "
+                "runner (BF16, compressed-tensors FP8 or NVFP4), or BF16 and "
+                "compressed-tensors FP8 with --lora-backend csgmv or triton and "
+                "--moe-runner-backend triton"
             )
         self.config = config
         self.model = BeamModel(config, quant_config, prefix=add_prefix("model", prefix))
