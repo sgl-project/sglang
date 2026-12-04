@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import copy
 import dataclasses
 import gc
@@ -932,9 +933,10 @@ class Engine(EngineScoreMixin, EngineBase):
                 _calculate_rank_ranges(get_parallel().node_rank)
             )
 
+            scheduler_inits = []
             for pp_rank in pp_rank_range:
                 for tp_rank in tp_rank_range:
-                    reader, writer = mp.Pipe(duplex=prelaunch_dp_schedulers)
+                    reader, writer = mp.Pipe(duplex=True)
                     gpu_id = compute_local_gpu_id(
                         pp_rank,
                         tp_rank,
@@ -945,27 +947,20 @@ class Engine(EngineScoreMixin, EngineBase):
                     )
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
-                        if prelaunch_dp_schedulers:
-                            target = run_scheduler_process_with_init_pipe
-                            args = (run_scheduler_process_func, writer)
-                        else:
-                            target = run_scheduler_process_func
-                            args = (
-                                server_args,
-                                port_args,
-                                gpu_id,
-                                tp_rank,
-                                pp_rank,
-                                None,
-                                writer,
-                            )
-                        proc = mp.Process(target=target, args=args)
+                        # Arguments follow over the pipe: pickled with the process,
+                        # ones larger than a pipe buffer block start() until the
+                        # child has imported the scheduler, one rank after another.
+                        proc = mp.Process(
+                            target=run_scheduler_process_with_init_pipe,
+                            args=(run_scheduler_process_func, writer),
+                        )
                         with (
                             memory_saver_adapter.configure_subprocess(),
                             foundry_adapter.configure_subprocess(server_args),
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
                             proc.start()
+                    writer.close()
 
                     scheduler_procs.append(proc)
                     if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
@@ -974,9 +969,22 @@ class Engine(EngineScoreMixin, EngineBase):
                         rust_listener_procs.append(proc)
                     if prelaunch_dp_schedulers:
                         prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
-                        writer.close()
                     else:
+                        scheduler_args = (
+                            server_args,
+                            port_args,
+                            gpu_id,
+                            tp_rank,
+                            pp_rank,
+                            None,
+                        )
+                        scheduler_inits.append((reader, scheduler_args))
                         scheduler_pipe_readers.append(reader)
+
+            for reader, scheduler_args in scheduler_inits:
+                # A rank that died before reading is reported by the ready wait.
+                with contextlib.suppress(BrokenPipeError):
+                    reader.send((scheduler_args, ()))
 
         local_scheduler_procs = list(scheduler_procs)
         if use_dp_controller:
