@@ -137,12 +137,6 @@ logger = init_logger(__name__)
 _IDLE_CACHE_RELEASE_S = 1.0
 
 
-def _musa_debug_sync(label: str) -> None:
-    if os.getenv("SGLANG_MUSA_DEBUG_SYNC") == "1":
-        logger.warning("MUSA debug sync: %s", label)
-        torch.cuda.synchronize()
-
-
 def _device_has_allocator_cache() -> bool:
     return (
         current_platform.is_cuda()
@@ -848,7 +842,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     )
                 try:
                     result = forward_fn()
-                    _musa_debug_sync("forward_fn")
                 except Exception:
                     forward_failed = True
                     raise
@@ -868,7 +861,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 raise
             # still on the scheduler thread, before saving or handing off to a thread
             raise_if_cancelled(log_reqs)
-            _musa_debug_sync("ipc_check")
 
             # disagg roles return raw Req so callers can keep and transfer intermediate tensors
             # before converting it to OutputBatch
@@ -876,7 +868,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 return result
 
             output_batch = self._to_output_batch(result)
-            _musa_debug_sync("to_output_batch")
 
             output_metrics = self._iter_output_metrics(output_batch)
             if self.is_output_rank and output_metrics and not current_platform.is_cpu():
@@ -984,10 +975,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     ) -> None:
         req_label = req.request_id[:8] if req.request_id else "unnamed"
         try:
-            _musa_debug_sync("before_materialize")
             with maybe_record_function(f"SAVE_OUTPUTS {req_label}"):
                 self._materialize_output_transport(output_batch, req, save_output_paths)
-            _musa_debug_sync("after_materialize")
             if req.is_warmup and not current_platform.is_cpu():
                 # A warmup saves no output, so nothing waits for its device work;
                 # drain it here or the next request's first blocking op pays for it.

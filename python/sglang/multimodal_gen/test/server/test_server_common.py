@@ -70,6 +70,7 @@ from sglang.multimodal_gen.test.test_utils import (
     encode_audio_gt_wav,
     extract_audio_pcm_from_video_bytes,
     extract_key_frames_from_video,
+    find_free_ports,
     get_action_consistency_gt_candidates,
     get_action_consistency_gt_remote_files,
     get_audio_consistency_gt_candidates,
@@ -79,7 +80,6 @@ from sglang.multimodal_gen.test.test_utils import (
     get_consistency_gt_remote_files,
     get_consistency_threshold_path,
     get_consistency_thresholds,
-    get_dynamic_server_port,
     gt_exists,
     image_bytes_to_numpy,
     load_action_consistency_gt,
@@ -167,10 +167,12 @@ def diffusion_server(
             "requires Flash Attention which is not available on AMD/ROCm"
         )
 
-    default_port = get_dynamic_server_port()
-    port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
-    scheduler_port = port + 10
-    master_port = port + 20
+    port_override = os.environ.get("SGLANG_TEST_SERVER_PORT")
+    if port_override is None:
+        port, scheduler_port, master_port = find_free_ports(3)
+    else:
+        port = int(port_override)
+        scheduler_port, master_port = find_free_ports(2)
     extra_args = "--model-type diffusion"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
