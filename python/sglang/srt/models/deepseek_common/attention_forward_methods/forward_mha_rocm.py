@@ -122,9 +122,7 @@ class DeepseekMHARocmForwardMixin:
                     not self.is_nextn
                     and (capturer := get_global_indexer_capturer()) is not None
                 ):
-                    capturer.mirror_previous_layer(
-                        self.layer_id, hidden_states.shape[0]
-                    )
+                    capturer.mirror_previous_layer(self.layer_id, q_lora.shape[0])
             elif _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
                 # MXFP4: fused RMSNorm + quant
                 q, _, _, _ = fused_rms_mxfp4_quant(

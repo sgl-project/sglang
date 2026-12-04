@@ -277,6 +277,20 @@ def test_mha_skip_topk_layer_mirrors_previous_captured_rows():
         producer_rows,
     )
 
+    compact = object.__new__(IndexerTopkCapturer)
+    compact._stream_of_layer = {4: 0, 8: 1}
+    compact.device_cache = BaseDeviceCache(
+        max_batch_size=4, num_layers=2, topk_size=4, device="cpu", name="compact"
+    )
+    compact.capture(layer_id=4, topk_indices=producer_rows)
+    # dst_stream == 0 is a no-op; dst_stream > 0 mirrors dst_stream - 1.
+    compact.mirror_previous_layer(layer_id=4, num_tokens=2)
+    compact.mirror_previous_layer(layer_id=8, num_tokens=2)
+    torch.testing.assert_close(
+        compact.device_cache.buffer[:2, 1, :],
+        producer_rows,
+    )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
