@@ -220,6 +220,22 @@ async fn detokenize(
         Ok(body) => body,
         Err(error) => return invalid_body(error.to_string()),
     };
+    // Python's `_out_of_vocab_error`: an id outside the model's vocabulary is
+    // the client's 400, not an empty decode.
+    let vocab_size = state.server_args.model_config.vocab_size;
+    let lists: &[TokenIds] = match &body.tokens {
+        OneOrMany::One(tokens) => std::slice::from_ref(tokens),
+        OneOrMany::Many(lists) => lists,
+    };
+    if let Some(&id) = lists
+        .iter()
+        .flatten()
+        .find(|&&id| u64::try_from(id).map_or(true, |id| id >= vocab_size))
+    {
+        return bad_request(format!(
+            "Invalid input: token id {id} is out of vocabulary; valid range is [0, {vocab_size})."
+        ));
+    }
     let text = match body.tokens {
         // Python answers an empty list without decoding.
         OneOrMany::One(tokens) if tokens.is_empty() => Value::from(""),
@@ -297,6 +313,10 @@ mod tests {
         });
         let server_args = Arc::new(ServerArgs {
             tokenizer_model_max_length: 131072,
+            model_config: crate::message::config::ModelConfig {
+                vocab_size: 1000,
+                ..Default::default()
+            },
             ..Default::default()
         });
         Arc::new(AppState {
@@ -389,6 +409,31 @@ mod tests {
         assert_eq!(body, json!({"text": ["[1] false", "[] false"]}));
         let (_, body) = call("/v1/detokenize", json!({"tokens": []})).await;
         assert_eq!(body, json!({"text": ""}));
+    }
+
+    /// Python's `_out_of_vocab_error`: an id outside [0, vocab_size), in a flat
+    /// or a nested list, is a 400 before anything is decoded.
+    #[tokio::test]
+    async fn detokenize_rejects_out_of_vocabulary_ids() {
+        let vocab_size = answering_state().server_args.model_config.vocab_size;
+        let over = i64::try_from(vocab_size).unwrap();
+        for (tokens, bad) in [
+            (json!([1, over]), over),
+            (json!([-1]), -1),
+            (json!([[1], [2, over]]), over),
+        ] {
+            let (status, error) = call("/v1/detokenize", json!({"tokens": tokens})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tokens}");
+            assert_eq!(error["type"], "BadRequestError");
+            assert_eq!(
+                error["message"],
+                format!(
+                    "Invalid input: token id {bad} is out of vocabulary; valid range is [0, {vocab_size})."
+                )
+            );
+        }
+        let (status, _) = call("/v1/detokenize", json!({"tokens": [over - 1]})).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// Bad bodies get Python's flat `ErrorResponse` with a 400.
