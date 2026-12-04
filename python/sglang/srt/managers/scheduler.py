@@ -1142,7 +1142,10 @@ class Scheduler(
             sampling_barrier=(
                 self._sampling_barrier
                 if get_schedule().launches_before_result
-                and self.spec_algorithm.supports_sampling_barrier()
+                and (
+                    self.spec_algorithm.is_none()
+                    or self.spec_algorithm.supports_sampling_barrier()
+                )
                 else None
             ),
         )
@@ -2415,7 +2418,6 @@ class Scheduler(
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
             else:
-                batch_result = None
                 self._sched_idled = True
 
             # Process the last batch
@@ -2425,11 +2427,6 @@ class Scheduler(
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
-
-            # Run sample of the current batch
-            # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
-            if self.is_generation:
-                self.launch_batch_sample_if_needed(batch_result, batch)
 
             # Update last_batch
             self.last_batch = batch
@@ -2454,7 +2451,7 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        # No sampling barrier hands the next verify this result's FSM or tokens.
+        # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
             or last_batch.custom_logit_processor_needs_sync(
@@ -2468,14 +2465,15 @@ class Scheduler(
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
-            if not (mode.is_decode() or mode.is_extend()):
+            # A prefill-only batch wrote placeholder tokens, not output ids.
+            if prev_batch.is_prefill_only or not (mode.is_decode() or mode.is_extend()):
                 continue
             processor_rows = [
                 i
                 for i, req in enumerate(prev_batch.reqs)
                 if req.custom_logit_processor is not None and self.still_in_batch(req)
             ]
-            # Nothing for this verify: do not wait on its copy.
+            # Nothing this sample reads: do not wait on the batch's copy.
             if not processor_rows and not prev_batch.has_grammar:
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(
@@ -5828,21 +5826,16 @@ class Scheduler(
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self.device_module.Event()
-                        if batch_result.delay_sample_func is None:
-                            self._relay_forward_payload(
-                                batch, future_indices, batch_result
+                        self._relay_forward_payload(batch, future_indices, batch_result)
+                        if _is_hip:
+                            # Cross-stream sync costs more than the tiny D2H it
+                            # overlaps.
+                            batch_result.copy_to_cpu(
+                                return_logprob=batch.return_logprob,
+                                return_hidden_states=batch.return_hidden_states,
                             )
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            else:
-                                self._copy_result_to_cpu(batch_result, batch)
                         else:
-                            batch_result.future_indices = future_indices
+                            self._copy_result_to_cpu(batch_result, batch)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
@@ -6190,34 +6183,6 @@ class Scheduler(
                 copy_fn()
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
-
-    def launch_batch_sample_if_needed(
-        self, batch_result: GenerationBatchResult, cur_batch: ScheduleBatch
-    ) -> Union[GenerationBatchResult]:
-        # TODO(lsyin): make the delayed sample a default behavior after
-        # unifying the forward_batch_generation interface (related to spec V2).
-        if batch_result is None or batch_result.delay_sample_func is None:
-            return
-
-        with self.forward_stream_ctx:
-            self.forward_stream.wait_stream(self.schedule_stream)
-            _batch_result = batch_result.delay_sample_func()
-            assert _batch_result is batch_result
-            # Delay-sample is non-spec only; relays the sampled bonus tokens.
-            self._relay_forward_payload(
-                cur_batch, batch_result.future_indices, batch_result
-            )
-
-        self._copy_result_to_cpu(batch_result, cur_batch)
-
-        # Release the closure and large GPU tensors that are no longer needed.
-        # The delay_sample_func closure captures forward_batch and logits_output
-        # (which holds next_token_logits). Without clearing these, they stay alive via
-        # batch_result in result_queue and batch_record_buf until the next
-        # iteration, causing a steady VRAM leak with structured output.
-        batch_result.delay_sample_func = None
-        if batch_result.logits_output is not None:
-            batch_result.logits_output.next_token_logits = None
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
     def process_batch_result(
