@@ -23,9 +23,17 @@ from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel, reset_context
+from sglang.srt.sampling.custom_logit_processor import (
+    UNCOMMITTED_OUTPUT_IDS_KEY,
+    CustomLogitProcessor,
+)
 from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import PenaltyRows
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import (
+    ProcessorRows,
+    SamplingBatchInfo,
+    SamplingFacts,
+)
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.token_parallel import (
     TokenParallelRows,
@@ -155,6 +163,7 @@ class TestTokenParallelRows(CustomTestCase):
             token_ids=torch.tensor([2, 3, 4], dtype=torch.int64),
             values=torch.tensor([1.0, 2.0, -1.5], dtype=torch.float32),
         )
+        processor = object()
         info = SamplingBatchInfo(
             vocab_size=VOCAB,
             device="cpu",
@@ -166,7 +175,20 @@ class TestTokenParallelRows(CustomTestCase):
             penalties=penalties,
             logit_bias=bias,
             grammars=[None, None, None, None, None, "g5"],
-            facts=SamplingFacts(grammar=True, penalties=True, logit_bias=True),
+            custom_params=[{"id": i} if i in (1, 5) else None for i in range(6)],
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=processor,
+                    rows_host=[1, 5],
+                    rows=torch.tensor([1, 5], dtype=torch.long),
+                )
+            ],
+            facts=SamplingFacts(
+                grammar=True,
+                penalties=True,
+                logit_bias=True,
+                custom_logit_processor=True,
+            ),
         )
 
         local = _rows(6, 2)._local_sampling_info(info)  # rows 4, 5
@@ -182,8 +204,14 @@ class TestTokenParallelRows(CustomTestCase):
         self.assertEqual(local.logit_bias.rows.tolist(), [0, 1])
         self.assertEqual(local.logit_bias.token_ids.tolist(), [3, 4])
         self.assertTrue(local.facts.logit_bias)
+        self.assertEqual(local.custom_params, [None, {"id": 5}])
+        self.assertEqual(len(local.custom_logit_processors), 1)
+        self.assertIs(local.custom_logit_processors[0].processor, processor)
+        self.assertEqual(local.custom_logit_processors[0].rows_host, [1])
+        self.assertEqual(local.custom_logit_processors[0].rows.tolist(), [1])
+        self.assertTrue(local.facts.custom_logit_processor)
 
-        # Tail rank has no real rows: grammars, penalties, and logit_bias clear to None.
+        # Tail rank has no real rows: grammars, penalties, logit_bias, and processors clear to None.
         tail = _rows(6, 3)._local_sampling_info(info)
         self.assertTrue(tail.is_token_parallel)
         self.assertTrue(
@@ -195,6 +223,9 @@ class TestTokenParallelRows(CustomTestCase):
         self.assertFalse(tail.facts.penalties)
         self.assertIsNone(tail.logit_bias)
         self.assertFalse(tail.facts.logit_bias)
+        self.assertIsNone(tail.custom_logit_processors)
+        self.assertIsNone(tail.custom_params)
+        self.assertFalse(tail.facts.custom_logit_processor)
 
         # Original SamplingBatchInfo stays intact.
         self.assertFalse(info.is_token_parallel)
@@ -400,6 +431,107 @@ class TestTokenParallelRows(CustomTestCase):
         self.assertEqual(called_info.temperatures.shape, (1, 1))
         penalties.commit.assert_called_once()
         self.assertTrue(torch.equal(penalties.commit.call_args.args[0], out))
+
+    def test_sampling_pipeline_slices_custom_logit_processor_and_uncommitted_ids(self):
+        class _RecordingProcessor(CustomLogitProcessor):
+            supports_uncommitted_output_ids = True
+
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, logits, custom_param_list=None):
+                self.calls.append((tuple(logits.shape), list(custom_param_list)))
+                logits[:, 0] = -float("inf")
+                return logits
+
+        processor = _RecordingProcessor()
+        info = SamplingBatchInfo(
+            vocab_size=VOCAB,
+            device="cpu",
+            temperatures=torch.ones(2, 1),
+            top_ps=torch.ones(2),
+            top_ks=torch.ones(2, dtype=torch.int32),
+            custom_params=[{"tag": "req0"}, None],
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=processor,
+                    rows_host=[0],
+                    rows=torch.tensor([0], dtype=torch.long),
+                )
+            ],
+            facts=SamplingFacts(all_greedy=True, custom_logit_processor=True),
+        )
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            sampling_info=info,
+            positions=torch.arange(2),
+            seq_lens=torch.arange(1, 3),
+            return_logprob=False,
+            top_logprobs_nums=None,
+            token_ids_logprobs=None,
+        )
+
+        class _TwoRankGroup:
+            def __init__(self, rank, gathered):
+                self.rank_in_group = rank
+                self.world_size = 2
+                self._gathered = gathered
+
+            def all_gather(self, tensor, dim=0):
+                return torch.cat(self._gathered, dim=dim)
+
+        gathered = [
+            torch.tensor([1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+        ]
+        uncommitted = [[42], [99]]
+
+        for rank, expected_calls, expected_token0_masked in (
+            (
+                0,
+                [((1, VOCAB), [{"tag": "req0", UNCOMMITTED_OUTPUT_IDS_KEY: [42]}])],
+                True,
+            ),
+            (1, [], False),
+        ):
+            with self.subTest(rank=rank):
+                processor.calls.clear()
+                logits = torch.zeros(1, VOCAB, dtype=torch.float32)
+                logits_output = LogitsProcessorOutput(next_token_logits=logits)
+                sampler = MagicMock(
+                    side_effect=lambda lo, *args, **kw: lo.next_token_logits.argmax(
+                        dim=-1
+                    ).to(torch.int32)
+                )
+                pipeline = SamplingPipeline(
+                    sampler=sampler, watermark=None, enable_token_parallel=True
+                )
+                with (
+                    get_context().override_server_args(
+                        tp_size=2, enable_token_parallel_sampling=True
+                    ),
+                    get_parallel().override(tp_group=_TwoRankGroup(rank, gathered)),
+                ):
+                    out = pipeline.sample(
+                        logits_output,
+                        forward_batch,
+                        observer=None,
+                        graph_token_ids=None,
+                        uncommitted_output_ids=uncommitted,
+                    )
+                self.assertEqual(processor.calls, expected_calls)
+                self.assertEqual(
+                    bool(torch.isneginf(logits_output.next_token_logits[0, 0])),
+                    expected_token0_masked,
+                )
+                called_info = sampler.call_args.args[1]
+                self.assertEqual(
+                    called_info.facts.custom_logit_processor, expected_token0_masked
+                )
+                self.assertTrue(
+                    torch.equal(out, torch.tensor([1, 0], dtype=torch.int32))
+                )
 
     def test_logits_processor_skips_tp_gather_only_on_decode(self):
         with (

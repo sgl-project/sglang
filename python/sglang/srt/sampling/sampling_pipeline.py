@@ -107,6 +107,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 forward_batch,
                 observer=observer,
                 graph_token_ids=graph_token_ids,
+                uncommitted_output_ids=uncommitted_output_ids,
             )
         return self._sample_rows(
             logits_output,
@@ -124,6 +125,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         *,
         observer: Optional[SamplingObserver],
         graph_token_ids: Optional[torch.Tensor],
+        uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         sampling_info = forward_batch.sampling_info
         if observer is not None and observer.is_active(sampling_info):
@@ -140,12 +142,17 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             )
         rows = TokenParallelRows.for_rank(forward_batch.batch_size)
         local_batch = rows.local_forward_batch(forward_batch)
+        local_uncommitted = (
+            rows.slice_list(uncommitted_output_ids, [])
+            if uncommitted_output_ids is not None
+            else None
+        )
         local_token_ids = self._sample_rows(
             logits_output,
             local_batch,
             observer=None,
             graph_token_ids=None,
-            uncommitted_output_ids=None,
+            uncommitted_output_ids=local_uncommitted,
             commit=False,
         )
         next_token_ids = rows.gather(local_token_ids)
