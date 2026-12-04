@@ -320,6 +320,46 @@ def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
     )
 
 
+def _use_lazy_selector(selector, hidden_states: torch.Tensor) -> bool:
+    return (
+        is_cuda()
+        and hidden_states.is_cuda
+        and envs.SGLANG_DFLASH_CUDA_LAZY_SELECTOR.get()
+        and hasattr(selector, "sample_path_lazy")
+    )
+
+
+@in_draft_model_scope
+def _selector_propose_lazy(
+    draft_model,
+    pred_hidden,
+    anchor_token_ids,
+    *,
+    uniforms,
+    temperatures,
+    greedy_mask,
+    return_walked_scores: bool = False,
+):
+    # Row 0 is the anchor, unless shift_label: then row i drafts token i + 1.
+    pred_hidden = pred_hidden[:, :-1] if draft_model.shift_label else pred_hidden[:, 1:]
+    bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
+    candidate_ids, unary_logits = draft_model.compute_candidates(
+        pred_hidden.reshape(-1, pred_hidden.shape[-1])
+    )
+    candidate_ids = candidate_ids.view(bs, num_pred, -1)
+    tokens, q_rows, walked_scores = draft_model.candidate_selector.sample_path_lazy(
+        candidate_ids=candidate_ids,
+        unary_logits=unary_logits.view(bs, num_pred, -1),
+        hidden_states=pred_hidden,
+        anchor_token_ids=anchor_token_ids,
+        uniforms=uniforms,
+        temperatures=temperatures,
+        greedy_mask=greedy_mask,
+        return_walked_scores=return_walked_scores,
+    )
+    return candidate_ids, tokens, q_rows, walked_scores
+
+
 def _walked_confidence(
     estimator,
     *,
@@ -411,6 +451,30 @@ class _SelectorDraftSampler:
             )
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)
+        if _use_lazy_selector(self.selector, hidden_states):
+            # In-graph philox draw: each replay advances the generator and redraws.
+            candidate_ids, tokens, q_rows, walked_scores = _selector_propose_lazy(
+                self.draft_model,
+                hs,
+                block_ids[:, 0],
+                uniforms=self.uniforms[:bs].uniform_(),
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+                return_walked_scores=self.acceptance_estimator is not None,
+            )
+            self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+            self.candidate_out[:bs].copy_(candidate_ids)
+            self.q_out[:bs].copy_(q_rows)
+            if self.acceptance_estimator is not None:
+                self.acceptance_estimator.predict(
+                    logits=walked_scores,
+                    temperatures=self.temperatures[:bs].masked_fill(
+                        self.greedy_mask[:bs], 1.0
+                    ),
+                    features_out=self.feature_out[:bs],
+                    predictions_out=self.confidence_out[:bs],
+                )
+            return
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
         # In-graph philox draw: each replay advances the generator and redraws.
         tokens, q_rows = self.selector.sample_path(
@@ -2024,9 +2088,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
         num_pred = int(self.block_size) - 1
 
-        candidate_ids, scores = _selector_lattice(
-            draft_model, draft_hidden, anchor_token_ids
-        )
+        use_lazy_selector = _use_lazy_selector(self.selector, draft_hidden)
+        if not use_lazy_selector:
+            candidate_ids, scores = _selector_lattice(
+                draft_model, draft_hidden, anchor_token_ids
+            )
         device = draft_hidden.device
         # Clamped like DSpark so greedy rows don't divide by zero.
         temperatures = (
@@ -2039,24 +2105,44 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not self._selector_sampling_enabled
             else (sampling_info.top_ks <= 1).view(-1)
         )
-        tokens, q_rows = self.selector.sample_path(
-            candidate_ids=candidate_ids,
-            scores=scores,
-            uniforms=torch.rand(bs, num_pred, dtype=torch.float32, device=device),
-            temperatures=temperatures,
-            greedy_mask=greedy_mask,
-        )
-        if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
-            self._selector_sample = (candidate_ids, q_rows)
-        if self._acceptance_estimator is not None:
-            self._draft_feature, self._draft_confidence = _walked_confidence(
-                self._acceptance_estimator,
+        if use_lazy_selector:
+            candidate_ids, tokens, q_rows, walked_scores = _selector_propose_lazy(
+                draft_model,
+                draft_hidden,
+                anchor_token_ids,
+                uniforms=torch.rand(bs, num_pred, dtype=torch.float32, device=device),
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                return_walked_scores=self._acceptance_estimator is not None,
+            )
+        else:
+            walked_scores = None
+            tokens, q_rows = self.selector.sample_path(
                 candidate_ids=candidate_ids,
                 scores=scores,
-                tokens=tokens,
+                uniforms=torch.rand(bs, num_pred, dtype=torch.float32, device=device),
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
             )
+        if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
+            self._selector_sample = (candidate_ids, q_rows)
+        if self._acceptance_estimator is not None:
+            if walked_scores is not None:
+                self._draft_feature, self._draft_confidence = (
+                    self._acceptance_estimator.predict(
+                        logits=walked_scores,
+                        temperatures=temperatures.masked_fill(greedy_mask, 1.0),
+                    )
+                )
+            else:
+                self._draft_feature, self._draft_confidence = _walked_confidence(
+                    self._acceptance_estimator,
+                    candidate_ids=candidate_ids,
+                    scores=scores,
+                    tokens=tokens,
+                    temperatures=temperatures,
+                    greedy_mask=greedy_mask,
+                )
         return tokens.view(bs, num_pred)
 
     def _selector_sampling_accept(

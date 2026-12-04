@@ -13,6 +13,8 @@ Products and sums run in FP32 and round once, as the inductor-compiled reference
 rounded to BF16 before the residual add, where the reference materializes it.
 """
 
+from typing import Tuple
+
 import torch
 import triton
 import triton.language as tl
@@ -194,3 +196,162 @@ def conv_applies(
         and group_size & (group_size - 1) == 0
         and 1 <= taps <= block_size
     )
+
+
+def _is_power_of_2(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def dflash_grouped_conv_finish_applies(
+    hidden_states: torch.Tensor,
+    deltas: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    block_size: int,
+    taps: int,
+    num_groups: int,
+) -> bool:
+    """Whether ``dflash_grouped_conv_finish_add_rmsnorm`` covers these CUDA inputs."""
+    if (
+        hidden_states.dim() != 2
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.stride(1) != 1
+    ):
+        return False
+    if (
+        residual.shape != hidden_states.shape
+        or residual.device != hidden_states.device
+        or residual.dtype != torch.bfloat16
+        or residual.stride(1) != 1
+    ):
+        return False
+    if (
+        deltas.dim() != 3
+        or deltas.device != hidden_states.device
+        or deltas.shape != (hidden_states.shape[0], taps, num_groups)
+        or deltas.stride(2) != 1
+    ):
+        return False
+    h = int(hidden_states.shape[-1])
+    if num_groups <= 0 or h % num_groups != 0:
+        return False
+    group_size = h // num_groups
+    return (
+        h <= 8192
+        and _is_power_of_2(num_groups)
+        and _is_power_of_2(group_size)
+        and block_size > 0
+        and 1 <= taps <= block_size
+    )
+
+
+@triton.jit
+def _dflash_grouped_conv_finish_add_rmsnorm_kernel(
+    X_ptr,
+    D1_ptr,
+    BASE_ptr,
+    R_ptr,
+    W_ptr,
+    Y_ptr,
+    RO_ptr,
+    x_stride_t,
+    r_stride_t,
+    d1_stride_t,
+    d1_stride_j,
+    base_stride_j,
+    block_size,
+    eps,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    GS: tl.constexpr,
+    TAPS: tl.constexpr,
+):
+    """Fused side-1 grouped depthwise conv + residual add + plain BF16 RMSNorm.
+
+    Grid: ``(M,)``. Each CTA keeps one token row ``[G, GS] = H`` in registers.
+    A uniform CTA branch ``if pos >= j`` skips out-of-block global loads for
+    early block slots (e.g., slot 0 skips higher taps completely).
+    """
+    t = tl.program_id(0).to(tl.int64)
+    g = tl.arange(0, G)
+    c = g[:, None] * GS + tl.arange(0, GS)[None, :]
+    pos = t % block_size
+
+    # Tap 0 is always in-block (no branch, no mask).
+    d0 = tl.load(D1_ptr + t * d1_stride_t + g).to(tl.float32)
+    b0 = tl.load(BASE_ptr + c).to(tl.float32)
+    x0 = tl.load(X_ptr + t * x_stride_t + c).to(tl.float32)
+    acc = (b0 + d0[:, None]) * x0
+
+    # Higher taps: uniform CTA branch skips global loads when pos < j.
+    for j in tl.static_range(1, TAPS):
+        if pos >= j:
+            dj = tl.load(D1_ptr + t * d1_stride_t + j * d1_stride_j + g).to(tl.float32)
+            bj = tl.load(BASE_ptr + j * base_stride_j + c).to(tl.float32)
+            xj = tl.load(X_ptr + (t - j) * x_stride_t + c).to(tl.float32)
+            acc += (bj + dj[:, None]) * xj
+
+    # Match unfused rounding: conv -> BF16, residual add & RMSNorm in FP32.
+    s = acc.to(tl.bfloat16).to(tl.float32) + tl.load(R_ptr + t * r_stride_t + c).to(
+        tl.float32
+    )
+    tl.store(RO_ptr + t * H + c, s.to(tl.bfloat16))
+
+    rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
+    w = tl.load(W_ptr + c).to(tl.float32)
+    tl.store(Y_ptr + t * H + c, (s * rstd * w).to(tl.bfloat16))
+
+
+def dflash_grouped_conv_finish_add_rmsnorm(
+    hidden_states: torch.Tensor,
+    deltas: torch.Tensor,
+    base: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    block_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``RMSNorm(conv(hidden_states) + residual)`` and new residual on CUDA.
+
+    Reads strided ``deltas [M, taps, G]`` (unit group stride) directly from the
+    side-1 view of ``kernel_projection`` with zero copy. Returns non-aliasing
+    contiguous BF16 ``(normed_out, residual_out)``.
+    """
+    m, h = hidden_states.shape
+    taps, num_groups = int(deltas.shape[1]), int(deltas.shape[2])
+    out = torch.empty((m, h), dtype=hidden_states.dtype, device=hidden_states.device)
+    residual_out = torch.empty((m, h), dtype=residual.dtype, device=residual.device)
+    if m == 0:
+        return out, residual_out
+
+    if base.stride(1) != 1:
+        base = base.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+
+    group_size = h // num_groups
+    num_warps = 4 if h <= 2048 else 8
+    _dflash_grouped_conv_finish_add_rmsnorm_kernel[(m,)](
+        hidden_states,
+        deltas,
+        base,
+        residual,
+        weight,
+        out,
+        residual_out,
+        hidden_states.stride(0),
+        residual.stride(0),
+        deltas.stride(0),
+        deltas.stride(1),
+        base.stride(0),
+        int(block_size),
+        float(eps),
+        H=h,
+        G=num_groups,
+        GS=group_size,
+        TAPS=taps,
+        num_warps=num_warps,
+    )
+    return out, residual_out
