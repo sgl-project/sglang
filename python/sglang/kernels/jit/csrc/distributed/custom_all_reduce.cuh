@@ -669,7 +669,6 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-#ifndef USE_ROCM
       const bool has_mc = params.ws.mc_workspace != nullptr;
       // Push-plane multicast wins at W >= 8 on MNNVL (GB300 W=8, next-gen W=8/16);
       // unicast stays faster at W <= 4.
@@ -696,10 +695,6 @@ struct AllReduceKernel {
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
                                    : (one_shot_mc ? all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, true>
                                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, false>);
-#else
-      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, false>;
-#endif
       auto block_size = choose_block_size(num_vecs);
 #ifdef USE_ROCM
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
@@ -745,9 +740,7 @@ struct AllReduceKernel {
     };
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
-#ifndef USE_ROCM
     const bool use_mc_barrier = use_multicast && ws.mc_semaphore != nullptr;
-#endif
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
@@ -789,12 +782,8 @@ struct AllReduceKernel {
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
         CHECK_HOST(!use_graph);
-#ifndef USE_ROCM
         const auto kernel = use_mc_barrier ? all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, true>
                                            : all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, false>;
-#else
-        const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, false>;
-#endif
         // NOTE: too much traffic will degrade performance in multicast impl
         constexpr uint32_t kMulticastNumThreads = 512u;
         const auto num_blocks = comm.get_pull_multicast_blocks();
