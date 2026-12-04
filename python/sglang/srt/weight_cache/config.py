@@ -88,7 +88,10 @@ def _weight_files(model_config: ModelConfig) -> str:
     stands for the disk load it replaces."""
     load_format = get_model().load_format
     load_format = str(getattr(load_format, "value", load_format)).lower()
-    if load_format == "ipc_cache":
+    if load_format in ("ipc_cache", "remote_instance"):
+        # A fork stands for the checkpoint load of its seed, which it cannot
+        # ask before it knows what to ask for: the default format. A seed
+        # started with another format has no snapshot for this fork.
         load_format = "auto"
     elif load_format == "snapshot_store":
         # A snapshot source stands for the checkpoint load it replaces: the

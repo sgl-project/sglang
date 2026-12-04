@@ -55,9 +55,16 @@ class RemoteInstanceWeightTransporter:
             local_ip, self.engine.get_rpc_port()
         ).to_host_port_str()
 
-    def maybe_register_and_publish_weight_info(self) -> None:
+    def maybe_register_and_publish_weight_info(
+        self, *, snapshot_published: bool = False
+    ) -> None:
         if (
             remote_instance_transfer_engine_enabled()
+            # Only a seed lists its parameters for forks. A fork that copied its
+            # seed parameter by parameter arrives here with what it registered
+            # for that (weight_info); one that installed its seed's snapshot
+            # registered nothing, and has nothing to offer.
+            and get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
             # ModelExpress owns TransferEngine memory registration and metadata
             # publishing for backend=modelexpress. Re-registering here would
             # overlap the same weight buffers.
@@ -66,8 +73,19 @@ class RemoteInstanceWeightTransporter:
             and self.engine is not None
             and self.weight_info is None
         ):
-            # Register memory and upstream the transfer engine info to the bootstrap server
-            self.weight_info = register_memory_region(self.model, self.engine)
+            if snapshot_published:
+                # A seed that published its load as a weight snapshot registered
+                # every storage of the model with the engine then
+                # (weight_cache/peer.py), the parameters' among them: the same
+                # memory is not registered twice. A fork that finds no snapshot
+                # for its own launch settings still copies the parameters.
+                self.weight_info = {
+                    name: (weight.data_ptr(), weight.numel(), weight.element_size())
+                    for name, weight in self.model.named_parameters()
+                }
+            else:
+                # Register memory and upstream the transfer engine info to the bootstrap server
+                self.weight_info = register_memory_region(self.model, self.engine)
             self._register_to_engine_info_bootstrap()
 
     def _register_to_engine_info_bootstrap(self: RemoteInstanceWeightTransporter):

@@ -127,6 +127,9 @@ class LoadConfig:
     weight_cache_socket: Optional[str] = None  # Path to daemon socket (for client mode)
     weight_cache_transport: str = "auto"  # "auto", "torch_ipc", "vmm_fd"
     fallback_load_format: Union[str, "LoadFormat"] = LoadFormat.AUTO
+    # A seed publishes its checkpoint load to forks as a snapshot
+    # (weight_cache/peer.py); set by the engine, not by the user.
+    publish_to_peers: bool = False
 
     # Runtime-only load group for InstantTensor and RunAI; None disables
     # collective loading. RunAI streams independently for stage-local groups.

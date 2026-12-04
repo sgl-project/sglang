@@ -378,8 +378,8 @@ class Model(msgspec.Struct):
         ),
     ] = None
     remote_instance_weight_loader_backend: A[
-        Literal["transfer_engine", "nccl", "modelexpress"],
-        "The backend for loading weights from remote instance. Can be 'transfer_engine', 'nccl', or 'modelexpress'. Default is 'nccl'.",
+        Literal["transfer_engine", "nccl", "modelexpress", "nixl"],
+        "The backend for loading weights from remote instance. Can be 'transfer_engine', 'nccl', 'modelexpress', or 'nixl'. Default is 'nccl'. 'nixl' reads only the snapshot a seed publishes (a seed started with --remote-instance-weight-loader-start-seed-via-transfer-engine and SGLANG_WEIGHT_CACHE_PEER_NIXL=1, with NIXL installed).",
     ] = "nccl"
     remote_instance_weight_loader_start_seed_via_transfer_engine: A[
         bool,

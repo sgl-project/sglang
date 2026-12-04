@@ -3,7 +3,7 @@
 import enum
 import logging
 import time
-from typing import List
+from typing import List, Optional
 
 import requests
 
@@ -22,6 +22,9 @@ class RemoteInstanceWeightLoaderBackend(str, enum.Enum):
     NCCL = "nccl"
     TRANSFER_ENGINE = "transfer_engine"
     MODELEXPRESS = "modelexpress"
+    # A fork reads its seed's snapshot over NIXL (weight_cache/peer.py); a seed
+    # that publishes no snapshot cannot be read this way.
+    NIXL = "nixl"
 
 
 def trigger_init_weights_send_group_for_remote_instance_request(
@@ -65,21 +68,26 @@ def trigger_transferring_weights_request(
     remote_instance_weight_loader_seed_instance_service_port: int,
     remote_instance_weight_loader_send_weights_group_ports: List[int],
     remote_instance_weight_loader_client_id: str,
+    snapshot_version: Optional[str] = None,
 ):
+    """``snapshot_version``: the seed sends the storages of the weight snapshot
+    it publishes under that version, not its parameters (weight_cache/peer.py)."""
     seed_instance_service_url = f"http://{remote_instance_weight_loader_seed_instance_ip}:{remote_instance_weight_loader_seed_instance_service_port}"
+    body = {
+        "master_address": remote_instance_weight_loader_seed_instance_ip,
+        "ports": (
+            ",".join(
+                str(p) for p in remote_instance_weight_loader_send_weights_group_ports
+            )
+        ),
+        "group_name": f"send_weights_{remote_instance_weight_loader_client_id}",
+    }
+    if snapshot_version is not None:
+        body["snapshot_version"] = snapshot_version
     try:
         requests.post(
             f"{seed_instance_service_url}/send_weights_to_remote_instance",
-            json={
-                "master_address": remote_instance_weight_loader_seed_instance_ip,
-                "ports": (
-                    ",".join(
-                        str(p)
-                        for p in remote_instance_weight_loader_send_weights_group_ports
-                    )
-                ),
-                "group_name": f"send_weights_{remote_instance_weight_loader_client_id}",
-            },
+            json=body,
             headers=_seed_admin_headers(),
         ).raise_for_status()
     except Exception as e:

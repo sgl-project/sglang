@@ -200,7 +200,6 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_enable_ipc_weight_cache,
     maybe_precompile_model_kernels_after_loading,
     maybe_register_debug_tensor_dump_hook,
-    maybe_trigger_remote_instance_nccl_send_group,
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
@@ -716,6 +715,7 @@ class ModelRunner:
             gpu_id=self.gpu_id,
             get_model_path=lambda: self.model_config.model_path,
             get_model=lambda: self.model,
+            get_loader=lambda: self.loader,
         )
 
     def init_remote_instance_weight_transporter(self):
@@ -840,7 +840,10 @@ class ModelRunner:
         if self.is_draft_worker:
             disable_routed_experts_capture_for_draft(self.model)
         self.maybe_init_expert_backup_client()
-        self.remote_instance_weight_transporter.maybe_register_and_publish_weight_info()
+        self.remote_instance_weight_transporter.maybe_register_and_publish_weight_info(
+            snapshot_published=getattr(self.loader, "published_version", None)
+            is not None
+        )
         self.layer_info: ModelLayerInfo = resolve_layer_indices(
             model=self.model,
             model_config=self.model_config,
@@ -1478,11 +1481,6 @@ class ModelRunner:
             self.model_config = adjust_config_with_unaligned_cpu_tp(
                 self.model_config, self.load_config, get_parallel().tp_size
             )
-
-        maybe_trigger_remote_instance_nccl_send_group(
-            tp_rank=get_parallel().tp_rank,
-            load_format=draft_load_format,
-        )
 
         try:
             with self._load_format_scope(draft_load_format):

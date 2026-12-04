@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import datetime
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -14,6 +16,13 @@ from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
 
+# A send group whose fork never asked for the weights is given back after this
+# long, at the next request to build one.
+_SEND_GROUP_TTL_S = 900.0
+# How long this engine's scheduler waits for the fork to join a send group it
+# was asked to build: it serves nothing meanwhile.
+_SEND_GROUP_JOIN_S = 300.0
+
 
 @dataclass(slots=True, kw_only=True)
 class WeightExporter:
@@ -22,7 +31,10 @@ class WeightExporter:
     gpu_id: int
     get_model_path: Callable[[], str]
     get_model: Callable[[], Any]
+    # What loaded the model: it holds the weight snapshot this rank publishes.
+    get_loader: Optional[Callable[[], Any]] = None
     _weights_send_group: dict = field(default_factory=dict)
+    _send_group_since: dict = field(default_factory=dict)  # name -> monotonic time
 
     def _weight_export_unsupported_reason(self) -> Optional[str]:
         for module in self.get_model().modules():
@@ -30,6 +42,32 @@ class WeightExporter:
             if reason is not None:
                 return reason
         return None
+
+    def _group_device(self) -> torch.device:
+        """The device a send group of this rank sends from."""
+        return torch.device("cuda" if not is_npu() else "npu", self.gpu_id)
+
+    def _ports_of_this_rank(self, ports: str) -> tuple[Optional[str], str]:
+        """This rank's port of a request's ``ports``, or None and why: a fork
+        of another TP size must be refused, not crash this engine."""
+        ports_list = ports.split(",")
+        if len(ports_list) != self.tp_size:
+            return None, (
+                f"Expected {self.tp_size} ports, one per TP rank of this engine, "
+                f"but got {len(ports_list)}: the fork must have this engine's TP size."
+            )
+        return ports_list[self.tp_rank], ""
+
+    def _drop_send_group(self, name: str, why: str) -> None:
+        group = self._weights_send_group.pop(name, None)
+        self._send_group_since.pop(name, None)
+        if group is None:
+            return
+        logger.info(f"Destroying send group {name}: {why}")
+        try:
+            torch.distributed.distributed_c10d.destroy_process_group(group)
+        except Exception as e:
+            logger.warning(f"Could not destroy send group {name}: {e}")
 
     def _check_weight_export_supported(self):
         # Save paths run under handle_rpc_request, which reports the raise as a
@@ -48,6 +86,12 @@ class WeightExporter:
         backend="nccl",
     ):
         reason = self._weight_export_unsupported_reason()
+        if reason is None and group_rank != 0:
+            # The broadcast below sends from rank 0 into every other rank's live
+            # parameters: a sender at another rank would have its weights overwritten.
+            reason = (
+                f"A weight sender must be rank 0 of the send group, not {group_rank}."
+            )
         if reason is not None:
             logger.error(reason)
             return False, reason
@@ -56,14 +100,20 @@ class WeightExporter:
         )
         assert group_name != "", "Group name cannot be empty"
 
-        ports_list = ports.split(",")
-        assert len(ports_list) == self.tp_size, (
-            f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
-        )
-        group_port = ports_list[self.tp_rank]
+        group_port, reason = self._ports_of_this_rank(ports)
+        if group_port is None:
+            logger.error(reason)
+            return False, reason
         group_name = f"{group_name}_{group_port}_{self.tp_rank}"
         backend = "hccl" if backend == "nccl" and is_npu() else backend
-        device_type = "cuda" if not is_npu() else "npu"
+        # A group whose fork never asked for the weights (it died, or gave up),
+        # and an earlier group of this name, are given back first: a fork that
+        # retries gets a fresh one.
+        now = time.monotonic()
+        for name, since in list(self._send_group_since.items()):
+            if now - since > _SEND_GROUP_TTL_S:
+                self._drop_send_group(name, "its fork never asked for the weights")
+        self._drop_send_group(group_name, "a fork asked for a group of this name again")
 
         logger.info(
             f"init custom process group: tp_rank={self.tp_rank}, gpu_id={self.gpu_id}, master_address={master_address}, master_port={group_port}, "
@@ -78,17 +128,20 @@ class WeightExporter:
             self._weights_send_group[group_name] = init_custom_process_group(
                 backend=backend,
                 init_method=na.to_tcp(),
+                timeout=datetime.timedelta(seconds=_SEND_GROUP_JOIN_S),
                 world_size=world_size,
                 rank=group_rank,
                 group_name=group_name,
-                device_id=torch.device(device_type, self.gpu_id),
+                device_id=self._group_device(),
             )
+            self._send_group_since[group_name] = time.monotonic()
             dist.barrier(group=self._weights_send_group[group_name])
             success = True
             message = f"Succeeded to init group through {na.to_host_port_str()} group."
         except Exception as e:
             message = f"Failed to init group: {e}."
             logger.error(message)
+            self._drop_send_group(group_name, "it could not be built")
 
         current_platform.empty_cache()
         return success, message
@@ -98,8 +151,17 @@ class WeightExporter:
         master_address,
         ports,
         group_name,
+        snapshot_version: Optional[str] = None,
     ):
-        reason = self._weight_export_unsupported_reason()
+        """Sends this rank's parameters, or, for a fork that asks for
+        ``snapshot_version``, the storages of the weight snapshot this rank
+        publishes under it: what the checkpoint load left, as exported."""
+        # A snapshot is what was exported, whatever the model derived since.
+        reason = (
+            self._weight_export_unsupported_reason()
+            if snapshot_version is None
+            else None
+        )
         if reason is not None:
             logger.error(reason)
             return False, reason
@@ -108,11 +170,10 @@ class WeightExporter:
         )
         assert group_name != "", "Group name cannot be empty"
 
-        ports_list = ports.split(",")
-        assert len(ports_list) == self.tp_size, (
-            f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
-        )
-        group_port = ports_list[self.tp_rank]
+        group_port, reason = self._ports_of_this_rank(ports)
+        if group_port is None:
+            logger.error(reason)
+            return False, reason
         group_name = f"{group_name}_{group_port}_{self.tp_rank}"
 
         send_group = self._weights_send_group.get(group_name)
@@ -121,17 +182,34 @@ class WeightExporter:
             logger.error(message)
             return False, message
 
+        # This rank's place in the send group, a group of its own: not its rank
+        # in the engine's groups, which torch.distributed.get_rank would map.
+        if send_group.rank() != 0:
+            message = f"Group {group_name}: this engine is not its sender (rank 0)."
+            logger.error(message)
+            return False, message
+
         current_platform.empty_cache()
         success = False
         na = NetworkAddress(master_address, group_port)
         message = ""
         try:
-            for _, weights in self.get_model().named_parameters():
-                torch.distributed.broadcast(
-                    weights,
-                    src=0,
+            if snapshot_version is not None:
+                from sglang.srt.weight_cache.peer import send_published
+
+                send_published(
+                    None if self.get_loader is None else self.get_loader(),
+                    version=snapshot_version,
                     group=send_group,
+                    device=self._group_device(),
                 )
+            else:
+                for _, weights in self.get_model().named_parameters():
+                    torch.distributed.broadcast(
+                        weights,
+                        src=0,
+                        group=send_group,
+                    )
             success = True
             message = f"Succeeded to send weights through {na.to_host_port_str()} {group_name}."
         except Exception as e:
@@ -140,6 +218,7 @@ class WeightExporter:
 
         # destroy the process group after sending weights
         del self._weights_send_group[group_name]
+        self._send_group_since.pop(group_name, None)
         torch.distributed.distributed_c10d.destroy_process_group(send_group)
         current_platform.empty_cache()
         return success, message

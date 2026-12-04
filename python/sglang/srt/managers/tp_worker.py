@@ -190,6 +190,7 @@ class BaseTpWorker(ABC):
                 recv_req.master_address,
                 recv_req.ports,
                 recv_req.group_name,
+                snapshot_version=recv_req.snapshot_version,
             )
         )
         return success, message

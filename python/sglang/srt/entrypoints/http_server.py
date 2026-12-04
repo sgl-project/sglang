@@ -1436,6 +1436,57 @@ async def remote_instance_transfer_engine_info(rank: int = None):
     )
 
 
+def _weight_snapshot_registry(action: str, fields: dict):
+    """A fork's question about the weight snapshot this engine publishes as a
+    seed, passed on to the registry in the engine process (weight_cache/peer.py).
+    An engine that is not a seed keeps none and publishes nothing: it answers
+    so itself, and never for another engine whose registry its port would reach."""
+    from sglang.srt.weight_cache.peer import PEER_PROTOCOL
+
+    server_args = _global_state.tokenizer_manager.server_args
+    if not server_args.remote_instance_weight_loader_start_seed_via_transfer_engine:
+        return ORJSONResponse(
+            {
+                "protocol": PEER_PROTOCOL,
+                "status": "miss",
+                "manifest": None,
+                "lease": None,
+            }
+        )
+    try:
+        resp = requests.put(
+            f"{server_args.engine_info_bootstrap_url}/snapshot/{action}",
+            json=fields,
+            timeout=10,
+        )
+        return ORJSONResponse(resp.json(), status_code=resp.status_code)
+    except (requests.exceptions.RequestException, ValueError) as e:
+        # A seed whose registry does not answer is not a seed without a
+        # snapshot: the fork stops instead of taking another path.
+        return ORJSONResponse(
+            {"error": {"message": f"This seed's snapshot registry: {e!r}"}},
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+
+
+@app.post("/weight_snapshot/lookup")
+def weight_snapshot_lookup(obj: Annotated[dict, Body()]):
+    """A fork looks up the snapshot of its LoadSpec on this seed."""
+    return _weight_snapshot_registry("lookup", obj)
+
+
+@app.post("/weight_snapshot/lease")
+def weight_snapshot_lease(obj: Annotated[dict, Body()]):
+    """A fork says that it starts reading a snapshot version from this seed."""
+    return _weight_snapshot_registry("lease", obj)
+
+
+@app.post("/weight_snapshot/release")
+def weight_snapshot_release(obj: Annotated[dict, Body()]):
+    """A fork says that it finished reading."""
+    return _weight_snapshot_registry("release", obj)
+
+
 @app.post("/init_weights_update_group")
 async def init_weights_update_group(
     obj: Annotated[InitWeightsUpdateGroupReqInput, Body()], request: Request

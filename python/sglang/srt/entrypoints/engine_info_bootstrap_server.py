@@ -89,6 +89,21 @@ class EngineInfoBootstrapServer:
 
             return {"rank": rank, "remote_instance_transfer_engine_info": list(info)}
 
+        # What this seed's ranks publish as a weight snapshot, and the leases
+        # of the forks that read it (weight_cache/peer.py).
+        from sglang.srt.weight_cache.peer import PeerRegistry
+
+        self.snapshots = PeerRegistry()
+
+        @app.put("/snapshot/{action}")
+        def snapshot(action: str, data: dict):
+            try:
+                return self.snapshots.handle(action, data)
+            except (KeyError, ValueError) as e:
+                raise HTTPException(status_code=400, detail=repr(e))
+            except RuntimeError as e:
+                raise HTTPException(status_code=409, detail=str(e))
+
         config = uvicorn.Config(app, host=host, port=port, log_level="warning")
         self._server = uvicorn.Server(config)
         self._thread = threading.Thread(

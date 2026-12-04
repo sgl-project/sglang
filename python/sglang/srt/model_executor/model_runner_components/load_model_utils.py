@@ -3,8 +3,6 @@ from __future__ import annotations
 import datetime
 import logging
 import os
-import socket
-import threading
 from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
@@ -29,10 +27,6 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_loader.loader import get_model_loader
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    RemoteInstanceWeightLoaderBackend,
-    trigger_init_weights_send_group_for_remote_instance_request,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
@@ -44,7 +38,6 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils.device import is_npu
-from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -134,31 +127,6 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
         model_config.dtype = torch.float16
         if torch.cuda.get_device_capability()[1] < 5:
             raise RuntimeError("SGLang only supports sm75 and above.")
-
-
-def maybe_trigger_remote_instance_nccl_send_group(
-    *, tp_rank: int, load_format: str | None = None
-) -> None:
-    """``load_format`` is this runner's effective format: a draft loading under
-    ``--speculative-draft-draft-load-format`` needs its own send group, and the
-    target's format cannot answer for it."""
-    if (
-        (load_format or get_model().load_format) == LoadFormat.REMOTE_INSTANCE
-        and get_model().remote_instance_weight_loader_backend
-        == RemoteInstanceWeightLoaderBackend.NCCL
-    ):
-        if tp_rank == 0:
-            instance_ip = NetworkAddress.resolve_host(socket.gethostname())
-            t = threading.Thread(
-                target=trigger_init_weights_send_group_for_remote_instance_request,
-                args=(
-                    get_model().remote_instance_weight_loader_seed_instance_ip,
-                    get_model().remote_instance_weight_loader_seed_instance_service_port,
-                    get_model().remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
 
 
 def _kv_cache_scales_to_tensors(model, device: str) -> None:
@@ -332,7 +300,46 @@ def build_load_config(
         weight_cache_socket=weight_cache_socket,
         weight_cache_transport=weight_cache_transport,
         load_group=load_group,
+        publish_to_peers=publishes_to_peers(),
     )
+
+
+def publishes_to_peers() -> bool:
+    """Whether this engine, started as a seed over the transfer engine, publishes
+    its checkpoint load to forks as a snapshot (#50943 B5). A seed whose launch
+    settings a snapshot does not take stays the seed it was: forks copy its
+    parameters."""
+    # Nothing else is read for an engine that is not a seed.
+    return bool(
+        get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+        and peer_snapshot_conflict() is None
+    )
+
+
+def peer_snapshot_conflict() -> Optional[str]:
+    """The launch setting, if any, under which an engine neither publishes its
+    load to forks as a snapshot nor reads a seed's: the ones the launcher
+    refuses a snapshot store with, and the layouts whose ranks cannot agree on
+    a withdrawal (pipeline stages and data-parallel replicas take a control
+    request apart from each other). Such an engine seeds and forks the old way."""
+    from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
+
+    model, parallel = get_model(), get_parallel()
+    conflicts = {
+        "--weight-cache-mode": model.weight_cache_mode != "off",
+        "overlapped startup weight loading": model.is_startup_weight_load_overlap,
+        "speculative decoding": get_spec().speculative_algorithm is not None,
+        "elastic EP": get_exec().moe.elastic_ep_backend is not None,
+        "--dwdp-size": parallel.dwdp_size > 1,
+        "--pp-size": parallel.pp_size > 1,
+        "--dp-size": parallel.dp_size > 1,
+        "--cpu-offload-gb or --offload-group-size": (
+            bool(get_exec().offload.cpu_offload_gb)
+            or get_exec().offload.offload_group_size > 0
+        ),
+        "an encoder-only server": bool(get_disagg().encoder_only),
+    }
+    return next((what for what, on in conflicts.items() if on), None)
 
 
 def maybe_enable_ipc_weight_cache(

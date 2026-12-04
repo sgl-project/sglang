@@ -406,6 +406,33 @@ class CacheDaemonLoader(SnapshotLoader):
                 f"both with the same kernel settings."
             )
 
+    def _load_raw(
+        self, *, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> nn.Module:
+        import dataclasses
+
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.model_loader.loader import get_model_loader
+
+        if (
+            not self._owner
+            and self.load_config.fallback_load_format == LoadFormat.REMOTE_INSTANCE
+        ):
+            raw_config = dataclasses.replace(
+                self.load_config,
+                load_format=LoadFormat.REMOTE_INSTANCE,
+                fallback_load_format=LoadFormat.AUTO,
+            )
+            loader = get_model_loader(raw_config, model_config)
+            if hasattr(loader, "_read_the_old_way"):
+                return loader._read_the_old_way(
+                    model_config=model_config, device_config=device_config
+                ).eval()
+            return loader.load_model(
+                model_config=model_config, device_config=device_config
+            ).eval()
+        return super()._load_raw(model_config=model_config, device_config=device_config)
+
     def load_model(
         self, *, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:

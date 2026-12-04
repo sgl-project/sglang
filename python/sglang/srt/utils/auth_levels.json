@@ -123,5 +123,8 @@
   "/v1/videos/{video_id}": "normal",
   "/v1/videos/{video_id}/content": "normal",
   "/vertex_generate": "normal",
+  "/weight_snapshot/lease": "admin_optional",
+  "/weight_snapshot/lookup": "admin_optional",
+  "/weight_snapshot/release": "admin_optional",
   "/weights_checker": "admin_force"
 }

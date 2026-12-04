@@ -2316,6 +2316,9 @@ class SendWeightsToRemoteInstanceReqInput(BaseReq, kw_only=True):
     ports: str
     # The group name
     group_name: str = "weight_send_group"
+    # Send the storages of the weight snapshot this engine publishes under this
+    # version, instead of its parameters
+    snapshot_version: Optional[str] = None
 
 
 class SendWeightsToRemoteInstanceReqOutput(BaseReq, kw_only=True):

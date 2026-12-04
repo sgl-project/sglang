@@ -2720,6 +2720,12 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+    # A seed (--remote-instance-weight-loader-start-seed-via-transfer-engine)
+    # also registers what it publishes with NIXL, so that forks started with
+    # --remote-instance-weight-loader-backend nixl can read it. Off by default:
+    # registering a model's memory a second time costs the seed seconds at
+    # startup, whether or not such a fork comes.
+    SGLANG_WEIGHT_CACHE_PEER_NIXL = EnvBool(False)
 
 
 envs = Envs()

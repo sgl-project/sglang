@@ -3365,11 +3365,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         load_config = self.load_config
         instance_ip = socket.gethostbyname(socket.gethostname())
         start_build_group_tic = time.time()
-        client.build_group(
+        joined, message = client.build_group(
             gpu_id=device_config.gpu_id,
             tp_rank=load_config.tp_rank,
             instance_ip=instance_ip,
         )
+        if not joined:
+            # Asking the seed to send into a group that does not exist would
+            # only end in an error that names something else.
+            raise RuntimeError(
+                f"Could not join the seed's weight send group of TP rank "
+                f"{load_config.tp_rank}: {message}"
+            )
         current_platform.synchronize()
         end_build_group_tic = time.time()
         logger.debug(
@@ -4291,6 +4298,23 @@ def get_model_loader(
 
         return StoreSnapshotLoader(load_config)
 
+    # A seed: its checkpoint load, published to forks as a snapshot. The
+    # routing below applies to that checkpoint load.
+    if (
+        load_config.publish_to_peers
+        and load_config.load_format in _SNAPSHOT_CHECKPOINT_FORMATS
+    ):
+        from sglang.srt.weight_cache.peer import PeerSnapshotLoader
+
+        return PeerSnapshotLoader(
+            dataclasses.replace(
+                load_config,
+                fallback_load_format=load_config.load_format,
+                publish_to_peers=False,
+            ),
+            owner=True,
+        )
+
     if model_config and model_config.quantization in ["auto-round-int8"]:
         logger.info("Using IncModelLoader due to AutoRound quantization config.")
         return IncModelLoader(load_config)
@@ -4373,6 +4397,16 @@ def get_model_loader(
         return RemoteModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.REMOTE_INSTANCE:
+        if load_config.remote_instance_weight_loader_backend in (
+            RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE,
+            RemoteInstanceWeightLoaderBackend.NCCL,
+            RemoteInstanceWeightLoaderBackend.NIXL,
+        ):
+            from sglang.srt.weight_cache.peer import PeerSnapshotLoader
+
+            # A fork: the seed's snapshot if it publishes one for this load,
+            # else its parameters, as RemoteInstanceModelLoader reads them.
+            return PeerSnapshotLoader(load_config)
         return RemoteInstanceModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.PRIVATE:
