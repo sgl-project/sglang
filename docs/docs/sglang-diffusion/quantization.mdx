@@ -925,8 +925,11 @@ sglang generate \
 
 On 1x RTX PRO 6000 Blackwell, Comfy-Org's Wan2.1 T2V 14B `fp8_scaled` file
 (13.3 GiB, 406 FP8 layers) produced 480x832, 33-frame video at 20.1 dB PSNR /
-0.78 SSIM against BF16 with the same seed. Kijai's `_scaled_KJ` files carry the
-same tensors, with one-element instead of scalar scales.
+0.78 SSIM against BF16 with the same seed, and Kijai's
+`Wan2_1-T2V-14B_fp8_e4m3fn_scaled_KJ` (one-element scales) 17.7 dB / 0.68.
+Comfy-Org's `qwen_image_2512_fp8_e4m3fn.safetensors` keeps every tensor in FP8
+under the `model.diffusion_model.` prefix; it loads with
+`--model-path Qwen/Qwen-Image-2512` at 23.8 dB / 0.88 for a 1024x1024 image.
 
 Linears inside the DiT run the FP8 GEMM with per-tensor weight scales and
 dynamic activation scales. Embedders and the final projection, which SGLang
