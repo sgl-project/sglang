@@ -2,6 +2,7 @@
 title: Beam 1.0
 description: "Deploy Reflection Beam 1.0 with SGLang on B300, GB300, and H200: NVFP4, FP8, and BF16 recipes for low latency and high throughput."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

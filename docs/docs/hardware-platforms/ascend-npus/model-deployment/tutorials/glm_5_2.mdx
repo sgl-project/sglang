@@ -187,7 +187,7 @@ python3 -m sglang.launch_server \
         --cuda-graph-bs-decode 16 \
         --quantization modelslim \
         --speculative-draft-model-quantization unquant \
-        --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4  \
+        --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
         --moe-a2a-backend deepep --deepep-mode auto
 ```
 
