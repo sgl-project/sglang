@@ -21,6 +21,7 @@ model-side skip belong to the same surface and are checked together here.
 """
 
 import socket
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -31,6 +32,8 @@ import torch.nn as nn
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.model_hook import handle_language_model_only
+from sglang.srt.configs.device_config import DeviceConfig
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
@@ -39,6 +42,7 @@ from sglang.srt.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from sglang.srt.layers.dp_attention import initialize_dp_attention
+from sglang.srt.model_loader import loader as loader_mod
 from sglang.srt.models import minimax_m3_vl
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 from sglang.srt.models.minimax_vl_common import MiniMaxVLVisionModel
@@ -234,6 +238,104 @@ class TestMiniMaxM3VLLanguageModelOnlyWeights(CustomTestCase):
         self.assertTrue(torch.equal(params[QKV_PARAM], torch.zeros(3 * HIDDEN, HIDDEN)))
         self.assertTrue(torch.equal(params[PROJ_PARAM], torch.zeros(HIDDEN, HIDDEN)))
         self.assertTrue(torch.equal(params[EMBED_PARAM], w.embed))
+
+
+class TestMiniMaxM3VLLanguageModelOnlyStateLoaders(CustomTestCase):
+    def _load(self, checkpoint, model, language_model_only, load_format):
+        config = SimpleNamespace(
+            is_lm_only=language_model_only,
+            dtype=torch.float32,
+            revision=None,
+        )
+        load_config = LoadConfig(load_format=load_format)
+        if load_format == "remote":
+            loader = loader_mod.RemoteModelLoader(load_config)
+            with patch.object(
+                loader,
+                "_get_weights_iterator_kv",
+                return_value=iter(checkpoint.state_dict().items()),
+            ):
+                loader._load_model_from_remote_kv(model, config, None)
+            return model
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(loader_mod, "_checkpoint_shard_rank", return_value=0),
+            patch.object(loader_mod, "_initialize_model", return_value=model),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+        ):
+            loader_mod.ShardedStateLoader.save_model(checkpoint, directory)
+            config.model_path = directory
+            return loader_mod.ShardedStateLoader(load_config).load_model(
+                model_config=config, device_config=DeviceConfig("cpu")
+            )
+
+    def test_full_export_loads_with_and_without_the_tower(self):
+        for load_format in ("sharded_state", "remote"):
+            for language_model_only, keep_tower in (
+                (False, True),
+                (True, False),
+                (True, True),
+            ):
+                with self.subTest(
+                    load_format=load_format,
+                    flag=language_model_only,
+                    keep_tower=keep_tower,
+                ):
+                    checkpoint = _model_stub(
+                        language_model_only=False, vision_tower=_vision_tower_stub()
+                    )
+                    for index, param in enumerate(checkpoint.parameters()):
+                        param.data.fill_(index + 1)
+                    model = _model_stub(
+                        language_model_only=language_model_only,
+                        vision_tower=_vision_tower_stub() if keep_tower else None,
+                    )
+                    loaded = self._load(
+                        checkpoint, model, language_model_only, load_format
+                    )
+                    for name, value in loaded.state_dict().items():
+                        self.assertTrue(
+                            torch.equal(value, checkpoint.state_dict()[name])
+                        )
+
+    def test_unexpected_text_weights_are_still_rejected(self):
+        for load_format in ("sharded_state", "remote"):
+            with self.subTest(load_format=load_format):
+                checkpoint = _model_stub(
+                    language_model_only=False, vision_tower=_vision_tower_stub()
+                )
+                checkpoint.model.register_parameter(
+                    "unexpected", nn.Parameter(torch.ones(1))
+                )
+                model = _model_stub(language_model_only=True, vision_tower=None)
+                with self.assertRaisesRegex(KeyError, "model.unexpected"):
+                    self._load(checkpoint, model, True, load_format)
+
+    def test_unexpected_vision_weights_are_rejected_with_a_retained_tower(self):
+        for load_format in ("sharded_state", "remote"):
+            with self.subTest(load_format=load_format):
+                checkpoint = _model_stub(
+                    language_model_only=False, vision_tower=_vision_tower_stub()
+                )
+                checkpoint.vision_tower.register_parameter(
+                    "unexpected", nn.Parameter(torch.ones(1))
+                )
+                model = _model_stub(
+                    language_model_only=True, vision_tower=_vision_tower_stub()
+                )
+                with self.assertRaisesRegex(KeyError, "vision_tower.unexpected"):
+                    self._load(checkpoint, model, True, load_format)
+
+    def test_missing_text_weights_are_still_rejected(self):
+        for load_format in ("sharded_state", "remote"):
+            with self.subTest(load_format=load_format):
+                checkpoint = _model_stub(
+                    language_model_only=False, vision_tower=_vision_tower_stub()
+                )
+                checkpoint.model.embed_tokens.register_parameter("weight", None)
+                model = _model_stub(language_model_only=True, vision_tower=None)
+                with self.assertRaisesRegex(ValueError, "Missing keys"):
+                    self._load(checkpoint, model, True, load_format)
 
 
 class TestMiniMaxM3VLLanguageModelOnlyConstruction(CustomTestCase):
