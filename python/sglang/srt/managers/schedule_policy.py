@@ -63,6 +63,7 @@ import torch
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
@@ -91,6 +92,7 @@ from sglang.srt.mem_cache.unified_cache.swa_recompute import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
@@ -607,9 +609,12 @@ class SchedulePolicy:
             prefix_ids = r.origin_input_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
-                key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
-                candidates.append((r, key_ids))
+                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                if is_mm_page_proof_namespace(r.cache_salt):
+                    # the temporary tree compares single tokens, so require an
+                    # entire cache page before counting a media match
+                    threshold = ceil_align(threshold, self.tree_cache.page_size)
+                candidates.append((r, prefix_ids[:threshold], threshold))
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
             # The first of a shared-prefix group runs: make it the shortest, or a
@@ -623,36 +628,22 @@ class SchedulePolicy:
                 )
             )
 
-        for r, key_ids in candidates:
-            extra_key = r.extra_key
-            cache_salt = r.cache_salt
+        for r, key_ids, threshold in candidates:
+            key = RadixKey.from_req(r, key_ids)
             match_result = self.waiting_queue_radix_tree.match_prefix(
-                MatchPrefixParams(
-                    key=RadixKey(
-                        token_ids=key_ids,
-                        extra_key=extra_key,
-                        cache_salt=cache_salt,
-                    )
-                )
+                MatchPrefixParams(key=key)
             )
             if envs.SGLANG_RADIX_FORCE_MISS.get():
                 match_result = zero_match_result(
-                    self.waiting_queue_radix_tree, match_result, extra_key=extra_key
+                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
                 )
-            if (
-                match_result.device_prefix_len
-                >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-            ):
+            if match_result.device_prefix_len >= threshold:
                 temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy key
                 self.waiting_queue_radix_tree.insert(
                     InsertParams(
-                        key=RadixKey(
-                            token_ids=key_ids,
-                            extra_key=extra_key,
-                            cache_salt=cache_salt,
-                        ),
+                        key=key,
                         value=torch.empty(len(key_ids), dtype=torch.bool),
                     )
                 )
@@ -1125,7 +1116,6 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
-        request_retirer: Optional[RequestRetirer] = None,
         kv_awaiting_transfer: bool = False,
     ):
         self.page_size = page_size
@@ -1145,7 +1135,6 @@ class PrefillAdder:
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.running_batch = running_batch
-        self.request_retirer = request_retirer
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
@@ -2556,7 +2545,7 @@ class PrefillAdder:
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
-    def preempt_to_schedule(self, req: Req) -> bool:
+    def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
         """
         Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
         Returns True if preemption was committed, and the new request can be scheduled.
@@ -2627,7 +2616,7 @@ class PrefillAdder:
                 self.running_batch.release_req(
                     i,
                     len(self.running_batch.reqs) - release_counter,
-                    self.request_retirer,
+                    request_retirer,
                 )
             else:
                 keep_indices.append(i)

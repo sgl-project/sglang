@@ -263,6 +263,11 @@ async def generations(
     _raise_if_url_response_undeliverable(
         resp_format, server_args.output_path is not None
     )
+    generator_device = request.generator_device
+    if "generator_device" not in request.model_fields_set:
+        generator_device = (
+            sampling_params_cls.default_image_generator_device() or generator_device
+        )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
         raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
@@ -290,7 +295,7 @@ async def generations(
             return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             num_frames=1,
             seed=request.seed,
-            generator_device=request.generator_device,
+            generator_device=generator_device,
             num_inference_steps=request.num_inference_steps,
             guidance_scale=request.guidance_scale,
             true_cfg_scale=request.true_cfg_scale,
@@ -407,7 +412,7 @@ async def edits(
     output_format: Optional[str] = Form(None),
     background: Optional[str] = Form("auto"),
     seed: Optional[int] = Form(None),
-    generator_device: Optional[str] = Form("cuda"),
+    generator_device: Optional[str] = Form(None),
     user: Optional[str] = Form(None),
     negative_prompt: Optional[str] = Form(None),
     guidance_scale: Optional[float] = Form(None),
@@ -503,7 +508,9 @@ async def edits(
             return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             image_path=input_paths,
             seed=seed,
-            generator_device=generator_device,
+            generator_device=generator_device
+            or sampling_params_cls.default_image_generator_device()
+            or "cuda",
             negative_prompt=negative_prompt,
             guidance_scale=guidance_scale,
             true_cfg_scale=true_cfg_scale,
