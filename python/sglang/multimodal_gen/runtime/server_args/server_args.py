@@ -708,8 +708,7 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_direct_gpu_weight_loading()
         if self.lora_alpha is not None and self.lora_alpha <= 0:
             raise ValueError("lora_alpha must be a positive integer")
-        if not current_platform.is_cpu():
-            self._validate_parallelism()
+        self._validate_parallelism()
         self._validate_cfg_parallel()
         self._validate_batching()
         self._validate_breakable_cuda_graph()
@@ -1701,6 +1700,8 @@ class ServerArgs(DisaggServerArgsMixin):
                     and sp_unspecified
                     and ulysses_unspecified
                     and ring_unspecified
+                    # K/V gather must span the whole SP group left after CFG.
+                    and self.kv_gather_degree in (None, self.num_gpus // cfg_group_size)
                     and self._model_default_uses_cfg()
                 ):
                     self.cfg_parallel_degree = auto_cfg_parallel_degree
@@ -1729,15 +1730,18 @@ class ServerArgs(DisaggServerArgsMixin):
 
         # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
         if self.sp_degree is None:
-            num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
-            if self.enable_cfg_parallel:
-                num_gpus_per_group *= self.cfg_parallel_degree
-            if self.num_gpus % num_gpus_per_group == 0:
-                self.sp_degree = self.num_gpus // num_gpus_per_group
+            if current_platform.is_cpu():
+                # CPU supports Ulysses / KV-Gather SP.
+                self.sp_degree = self.ulysses_degree or self.kv_gather_degree or 1
             else:
-                # Will be validated later
-                self.sp_degree = 1
-
+                num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
+                if self.enable_cfg_parallel:
+                    num_gpus_per_group *= self.cfg_parallel_degree
+                if self.num_gpus % num_gpus_per_group == 0:
+                    self.sp_degree = self.num_gpus // num_gpus_per_group
+                else:
+                    # Will be validated later
+                    self.sp_degree = 1
         if (
             self.ulysses_degree is None
             and self.ring_degree is None
@@ -1799,6 +1803,9 @@ class ServerArgs(DisaggServerArgsMixin):
             # gather gets a first-class dimension (needed only once it
             # composes with Ulysses).
             self.ulysses_degree = self.kv_gather_degree
+        if current_platform.is_cpu():
+            # On CPU, the number of GPUs is determined by the TP and SP degrees.
+            self.num_gpus = self.tp_size * self.sp_degree
 
     def _dit_num_attention_heads(self) -> int:
         """Head count from the DiT arch config, or 0 when the config does not set it."""
@@ -3080,10 +3087,13 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4' and 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
-                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND). Other methods "
+                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
+                "CC 10.0+; layers outside the transformer blocks, AdaLN "
+                "modulation and the first and last block stay in BF16). "
+                "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
                 "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
@@ -3097,7 +3107,7 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8). Each pattern is matched against the "
+                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
                 "layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
@@ -3750,7 +3760,7 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _normalize_quantization_overrides(self) -> None:
         from sglang.multimodal_gen.runtime.layers.quantization import (
-            ONLINE_QUANTIZATION_METHODS,
+            MIXED_PRECISION_FORMATS,
         )
         from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
             parse_precision_rules,
@@ -3766,17 +3776,16 @@ class ServerArgs(DisaggServerArgsMixin):
             raise ValueError(
                 "--quantization-overrides routes layers away from the format "
                 "--quantization selects, so --quantization must name an online "
-                "format: " + ", ".join(sorted(ONLINE_QUANTIZATION_METHODS))
+                "format: " + ", ".join(sorted(MIXED_PRECISION_FORMATS))
             )
-        if self.quantization not in ONLINE_QUANTIZATION_METHODS:
+        if self.quantization not in MIXED_PRECISION_FORMATS:
             raise ValueError(
-                f"--quantization {self.quantization} reads a format fixed in the "
-                "checkpoint, so its layers cannot be routed by "
-                "--quantization-overrides; online formats are "
-                + ", ".join(sorted(ONLINE_QUANTIZATION_METHODS))
+                f"--quantization {self.quantization} does not support per-layer "
+                "overrides; supported formats are "
+                + ", ".join(sorted(MIXED_PRECISION_FORMATS))
             )
         # Reject malformed rules here, before any component starts to load.
-        parse_precision_rules(entries, supported_formats=ONLINE_QUANTIZATION_METHODS)
+        parse_precision_rules(entries, supported_formats=MIXED_PRECISION_FORMATS)
         self.quantization_overrides = entries
 
     @staticmethod
@@ -4376,7 +4385,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{f' * {self.cfg_parallel_degree}' if self.enable_cfg_parallel else ''}"
                 f") = {num_gpus_per_group}"
             )
-
+        if current_platform.is_cpu() and self.ring_degree != 1:
+            raise ValueError("CPU currently supports Ulysses SP only")
         if self.sp_degree != self.ring_degree * self.ulysses_degree:
             raise ValueError(
                 f"sp_degree ({self.sp_degree}) must equal ring_degree * ulysses_degree "
@@ -4406,7 +4416,7 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _set_default_attention_backend(self) -> None:
         """Configure ROCm defaults when users do not specify an attention backend."""
-        if current_platform.is_rocm():
+        if current_platform.is_rocm() and not current_platform.is_gfx1151():
             default_backend = AttentionBackendEnum.AITER.name.lower()
             self.attention_backend = default_backend
             logger.info(

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.multimodal_gen.runtime.layers.quantization import (
-    ONLINE_QUANTIZATION_METHODS,
+    MIXED_PRECISION_FORMATS,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
@@ -14,7 +14,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     parse_precision_rules,
 )
 
-_FORMATS = ONLINE_QUANTIZATION_METHODS
+_FORMATS = MIXED_PRECISION_FORMATS
 
 
 class _StubMethod:
@@ -250,13 +250,14 @@ class TestServerArgsValidation(unittest.TestCase):
             setattr(server_args, name, value)
         return server_args
 
-    def test_overrides_require_an_online_quantization(self):
-        server_args = self._server_args(
-            quantization="modelopt_fp4", quantization_overrides=["blocks.0=fp8"]
-        )
-
-        with self.assertRaisesRegex(ValueError, "fixed in the checkpoint"):
-            server_args._normalize_quantization_overrides()
+    def test_overrides_require_a_supported_base_format(self):
+        for quantization in ("modelopt_fp4", "nvfp4"):
+            with self.subTest(quantization=quantization):
+                server_args = self._server_args(
+                    quantization=quantization, quantization_overrides=["blocks.0=fp8"]
+                )
+                with self.assertRaisesRegex(ValueError, "does not support per-layer"):
+                    server_args._normalize_quantization_overrides()
 
     def test_overrides_require_a_base_quantization(self):
         server_args = self._server_args(
