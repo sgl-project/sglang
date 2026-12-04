@@ -33,7 +33,7 @@ def fold_encoder_swa_replay(worker, batch) -> Optional[FoldedExtend]:
 def resets_swa_window(req) -> bool:
     """Whether this step starts the request's SWA window: a new request slot or a
     retraction. The prefill budget and `encoder_swa_reset` both read this."""
-    return req.kv.req_pool_idx is None or req.is_retracted
+    return req.admission_kv().req_pool_idx is None or req.is_retracted
 
 
 def replay_len(prefix_len: int) -> int:
