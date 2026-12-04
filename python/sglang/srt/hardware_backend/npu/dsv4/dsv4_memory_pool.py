@@ -468,7 +468,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
     def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
+        """V4.1 low ratios use BF16 on A3 and FlashMLA FP4 rows on A5."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
             return (
                 NPUDSV4KVLayout.V41_CMP_FP4
@@ -476,6 +476,31 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 else NPUDSV4KVLayout.V41_BF16
             )
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+
+    def _npu_layout_tag(self, layout: NPUDSV4KVLayout) -> str:
+        """One pd_kv_layout piece: layout value plus the concrete row bytes."""
+        row_dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+        return f"{layout.value}:{row_dim * dtype.itemsize}B"
+
+    @property
+    def pd_kv_layout(self) -> str:
+        """NPU row contract for PD peers: generation plus row bytes.
+
+        The shared enum values collide across NPU generations and quant
+        revisions (both V4 and V4.1 report a ``v4``-family main tag, and the
+        A5 rows changed byte width with the FlashMLA cutover: win 528 B,
+        cmp 288 B), so each pool side is tagged with its layout value and
+        byte width instead.
+        """
+        if self.uniform_fp8:
+            return super().pd_kv_layout
+        compressed = [
+            f"c{ratio}:{self._npu_layout_tag(self.compressed_kv_layout(ratio))}"
+            for ratio in sorted(set(self.compression_ratios) - {0})
+        ]
+        return ",".join(
+            [self._npu_layout_tag(self._window_kv_layout()), *compressed]
+        )
 
     def _window_kv_layout(self):
         """Row format of the non-compressed (full/swa/window) pools.

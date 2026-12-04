@@ -76,6 +76,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     LowRatioCompressAscendBackendMixin,
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool
+from sglang.srt.hardware_backend.npu.dsv4 import dsv41_flashmla_kv
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
@@ -105,18 +106,12 @@ class _Ds41Stub(ModuleType):
 
     def __init__(self):
         super().__init__("ds41_stub")
-        self.mixed_quant_sparse_flash_mla_dsl = MagicMock(return_value=(None, None))
         self.quant_lightning_indexer_dsl = MagicMock(
             return_value=(None, None, None, None)
         )
         self.quant_sparse_lightning_indexer_dsl = MagicMock(return_value=(None, None))
         self.compressor = MagicMock()
         self.indexer_prologue_k_dsl = MagicMock()
-
-    @staticmethod
-    def mixed_quant_sparse_flash_mla_metadata_dsl(*args, **kwargs):
-        # The operator returns (2 * cube_core_num,) int32.
-        return torch.zeros(48, dtype=torch.int32)
 
     @staticmethod
     def quant_lightning_indexer_metadata_dsl(*args, **kwargs):
@@ -231,21 +226,21 @@ class TestRowLayout(unittest.TestCase):
     ratio: a ratio-1 aggregate is still read as ``cmp_kv``.
     """
 
-    def test_window_row_is_the_origin_544b_layout(self):
-        # ori_kv: nope[448] + rope[64] = 512B FP8 E4M3 + 16 BF16 scales.
+    def test_window_row_is_the_528b_flashmla_layout(self):
+        # ori_kv: nope[448] + rope[64] = 512B FP8 E4M3 + 16 UE8M0 scale bytes.
         kv_dim, dtype = NPUDSV4KVLayout.V41_SWA_FP8.kv_info(448, 64)
-        self.assertEqual(kv_dim, 544)
+        self.assertEqual(kv_dim, 528)
         self.assertEqual(dtype, torch.float8_e4m3fn)
 
-    def test_compressed_row_is_the_320b_layout_for_both_ratios(self):
-        # cmp_kv: 256B packed FP4 E2M1 + 32 BF16 scales, whatever the ratio.
+    def test_compressed_row_is_the_288b_layout_for_both_ratios(self):
+        # cmp_kv: 256B packed FP4 E2M1 + 32 E4M3 scale bytes, whatever the ratio.
         kv_dim, dtype = NPUDSV4KVLayout.V41_CMP_FP4.kv_info(448, 64)
-        self.assertEqual(kv_dim, 320)
+        self.assertEqual(kv_dim, 288)
         self.assertEqual(dtype, torch.uint8)
 
     def test_quant_modes_match_the_two_sides(self):
-        self.assertEqual(NPUDSV4KVLayout.V41_SWA_FP8.quant, ("mxfp8_bf16", 32))
-        self.assertEqual(NPUDSV4KVLayout.V41_CMP_FP4.quant, ("mxfp4_bf16", 16))
+        self.assertEqual(NPUDSV4KVLayout.V41_SWA_FP8.quant, ("mxfp8_e8m0", 32))
+        self.assertEqual(NPUDSV4KVLayout.V41_CMP_FP4.quant, ("mxfp4_e8m3", 16))
 
     def test_index_row_is_fp4_packed_pairs(self):
         # 64 payload bytes + 4 scale bytes per 128-dim row == 68.
@@ -534,7 +529,7 @@ class TestPdBufferEnumeration(unittest.TestCase):
         for ratio in ratios:
             kv_pools[ratio] = SimpleNamespace(
                 kv_buffer=[
-                    torch.zeros((4, page_size // ratio, 1, 320), dtype=torch.uint8)
+                    torch.zeros((4, page_size // ratio, 1, 288), dtype=torch.uint8)
                     for _ in range(kv_layers)
                 ]
             )
@@ -581,12 +576,12 @@ class TestPdBufferEnumeration(unittest.TestCase):
         self.assertEqual(
             items,
             [
-                page_size * 320,
-                page_size * 320,
+                page_size * 288,
+                page_size * 288,
                 DSV41_INDEX_PAGE_SIZE * 64 * index_pages,
                 DSV41_INDEX_PAGE_SIZE * 4 * index_pages,
-                (page_size // 2) * 320,
-                (page_size // 2) * 320,
+                (page_size // 2) * 288,
+                (page_size // 2) * 288,
                 DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2),
                 DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2),
             ],
@@ -950,10 +945,11 @@ class TestGraphBuffers(unittest.TestCase):
         self.assertEqual(metadata.dsv41_win_sparse_indices.shape, (4, 1, 128))
         self.assertEqual(metadata.dsv41_win_topk_length.shape, (4, 1))
         self.assertEqual(metadata.dsv41_cmp_topk_length_c2.shape, (4, 1))
-        # MQSMLA metadata is (2 * cube cores,), not the V4 fixed 1024.
-        self.assertEqual(metadata.kernel_metadata["win_metadata"].shape, (48,))
-        self.assertEqual(metadata.kernel_metadata["c1a_metadata"].shape, (48,))
-        self.assertEqual(metadata.kernel_metadata["c2a_metadata"].shape, (48,))
+        # The A5 attention side has no dispatch tables (FlashMLA reads the
+        # geometry buffers directly); only the QLI metadata is probed.
+        self.assertEqual(
+            set(metadata.kernel_metadata), {"c1a_qli_metadata", "c2a_qli_metadata"}
+        )
         # QLI metadata is the fixed 1024.
         self.assertEqual(metadata.kernel_metadata["c1a_qli_metadata"].shape, (1024,))
         self.assertEqual(metadata.kernel_metadata["c2a_qli_metadata"].shape, (1024,))
@@ -1318,26 +1314,22 @@ class TestIndexerRopeSource(unittest.TestCase):
 
 
 class TestLowRatioAttentionBody(unittest.TestCase):
-    """``_forward_low_ratio_attention`` wires both KV sides into MQSMLA.
+    """``_forward_low_ratio_attention`` wires both KV sides into FlashMLA.
 
-    The window side is always present (explicit indices + the SWA page table);
-    the compressed side is added for ratio 1/2 with its own indices, page table
-    and per-query top-k lengths.
+    The window side is always present (workspace indices + per-row lengths);
+    the compressed side is added for ratio 1/2 with its own physicalized
+    indices and per-query top-k lengths.
     """
 
     def _run(self, *, ratio, seq_lens, topk_indices=True, window=4):
         seen = {}
 
-        class _MQSMLA:
-            def __call__(self, q, **kwargs):
-                seen["q"] = q
-                seen["kwargs"] = kwargs
-                return torch.zeros(q.shape[0], 64, 512), None
+        def _decode(q, **kwargs):
+            seen["q"] = q
+            seen["kwargs"] = kwargs
+            return torch.zeros(q.shape[0], 64, 512)
 
         backend = _low_ratio_backend(window=window)
-        # Ratio 0 is dispatched under the "win" attention type, the low ratios
-        # under "c{r}a" (the same key the metadata op is probed with).
-        attention_type = "win" if ratio == 0 else f"c{ratio}a"
         fm = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 2, dtype=torch.int32),
             actual_seq_lengths_kv=torch.tensor(seq_lens, dtype=torch.int32),
@@ -1350,9 +1342,6 @@ class TestLowRatioAttentionBody(unittest.TestCase):
             ),
             **{
                 f"c{ratio}_page_table": torch.zeros((1, 2), dtype=torch.int32),
-                "kernel_metadata": {
-                    f"{attention_type}_metadata": torch.zeros(48, dtype=torch.int32)
-                },
             },
         )
         if topk_indices:
@@ -1371,10 +1360,10 @@ class TestLowRatioAttentionBody(unittest.TestCase):
         backend.token_to_kv_pool = SimpleNamespace(
             head_dim=512,
             get_swa_buffer=lambda lid: torch.zeros(
-                (1, window, 1, 544), dtype=torch.uint8
+                (1, window, 1, 528), dtype=torch.uint8
             ),
             get_compress_buffer=lambda lid, compressed: torch.zeros(
-                (1, 2, 1, 320), dtype=torch.uint8
+                (1, 2, 1, 288), dtype=torch.uint8
             ),
         )
         layer = SimpleNamespace(layer_id=3, scaling=0.1)
@@ -1383,45 +1372,38 @@ class TestLowRatioAttentionBody(unittest.TestCase):
             seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
             batch_size=1,
         )
-        with patch.object(DS41, "mixed_quant_sparse_flash_mla_dsl", _MQSMLA()):
+        adapter = "sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter"
+        with patch(f"{adapter}.dsv41_flashmla_decode", _decode):
             out = backend._forward_low_ratio_attention(
                 torch.zeros(1, 64, 512), layer, batch, None, ratio
             )
         return seen, fm, layer, out
 
-    def test_both_sides_are_wired_with_their_own_block_tables(self):
+    def test_both_sides_are_wired_with_real_lengths(self):
         seen, fm, layer, out = self._run(ratio=2, seq_lens=[7])
         kw = seen["kwargs"]
         self.assertEqual(out.shape, (1, 64, 512))
         self.assertEqual(seen["q"].shape, (1, 64, 512))
-        # Window side: explicit ascending indices + lengths, addressed by the
-        # SWA page table (the window pool holds every token).
-        self.assertIs(kw["ori_sparse_indices"], fm.dsv41_win_sparse_indices)
-        self.assertIs(kw["ori_topk_length"], fm.dsv41_win_topk_length)
-        self.assertIs(kw["ori_block_table"], fm.swa_page_table)
-        self.assertEqual(kw["ori_topk_length"].tolist(), [[4]])
-        # Compressed side.
-        self.assertEqual(kw["cmp_kv"].shape, (1, 2, 1, 320))
-        self.assertIs(kw["cmp_block_table"], fm.c2_page_table)
-        self.assertEqual(kw["cmp_sparse_indices"].shape, (1, 1, 512))
-        self.assertIs(kw["metadata"], fm.kernel_metadata["c2a_metadata"])
-        # Per-query lengths come from the metadata pass, which derives them
-        # from the live positions: p = 6 -> the 7th token closes the 3rd pair,
-        # capped by index_topk.
-        self.assertEqual(kw["cmp_topk_length"].tolist(), [[3]])
-        # Reserved by the operator, but derived from seq_lens.
-        self.assertEqual(kw["seqused_cmp_kv"].tolist(), [3])
+        # Window side: workspace indices + per-row length, no page table (the
+        # indices are already physical slots into the staged buffer).
+        self.assertIs(kw["indices"], fm.dsv41_win_sparse_indices)
+        self.assertEqual(kw["topk_length"].tolist(), [4])
+        self.assertEqual(kw["k_cache"].shape, (1, 4, 1, 528))
+        # Compressed side: the 288B pool plus the physicalized top-k and its
+        # own per-row length.
+        self.assertEqual(kw["extra_k_cache"].shape, (1, 2, 1, 288))
+        self.assertEqual(kw["extra_indices"].shape, (1, 1, 512))
+        self.assertEqual(kw["extra_topk_length"].tolist(), [3])
         # One float32 sink per Q head, shared by every row.
         self.assertEqual(kw["sinks"].shape, (64,))
         self.assertEqual(kw["sinks"].dtype, torch.float32)
-        self.assertEqual(kw["quant_mode"], 1)
         self.assertEqual(kw["softmax_scale"], layer.scaling)
-        self.assertEqual((kw["layout_q"], kw["layout_kv"]), ("TND", "PA_BBND"))
 
     def test_window_only_ratio_drops_the_compressed_side(self):
         seen, fm, _, _ = self._run(ratio=0, seq_lens=[7])
-        self.assertNotIn("cmp_kv", seen["kwargs"])
-        self.assertIs(seen["kwargs"]["ori_block_table"], fm.swa_page_table)
+        kw = seen["kwargs"]
+        self.assertNotIn("extra_k_cache", kw)
+        self.assertIs(kw["indices"], fm.dsv41_win_sparse_indices)
 
     def test_missing_topk_indices_fails_loudly(self):
         # A missing topk is a wiring bug: raise rather than attend to a stale
@@ -1848,11 +1830,13 @@ def _dsv41_llm_pool(row_dim, dtype, layout):
 
 
 class TestV41PoolWritePath(unittest.TestCase):
-    """The V4.1 pool writers must hand ``kv_compress_epilog_v2`` exactly its ABI:
-    a 2-D ``[N, kvCacheCol]`` cache in the row dtype, a **bf16** ``[T, d]``
-    source, an int64 slot mapping (``-1`` skips a row), and one of the three
-    legal ``(quant_mode, quant_group_size)`` pairs with ``x_scale`` pinned to
-    1.0. Stubbing the operator makes all of it CPU-checkable.
+    """The V4.1 pool writers hand each side its native writer.
+
+    The window row (528 B) is written through the released MXFP8 epilog into a
+    544 B scratch, then compacted (bf16 scale words -> ue8m0 exponent bytes)
+    and scattered to the real slots. The compressed row (288 B) is quantized
+    by the vendored FlashMLA store kernel through ``store_flashmla_kv``; both
+    take a bf16 ``[T, d]`` source and keep the ``-1`` slot sentinel.
     """
 
     _SELF = SimpleNamespace(qk_nope_head_dim=448, qk_rope_head_dim=64)
@@ -1862,14 +1846,25 @@ class TestV41PoolWritePath(unittest.TestCase):
         # module level), not ``torch.ops.custom``, so the recorder has to
         # replace that name.
         recorder = MagicMock(name="kv_compress_epilog_v2")
-        with patch.object(dsv4_memory_pool, "kv_compress_epilog_v2", recorder):
+
+        def _epilog(scratch, rows, local, **kwargs):
+            recorder(scratch, rows, local, **kwargs)
+            # Payload markers plus one bf16 scale word per row; the word's
+            # exponent byte must be recoverable after compaction.
+            raw = scratch.view(torch.uint8)
+            raw[:, :512] = 7
+            words = raw[:, 512:544].contiguous().view(torch.uint16)
+            words[:] = 0x3F80  # 1.0 in bf16
+            raw[:, 512:544] = words.view(torch.uint8)
+
+        with patch.object(dsv4_memory_pool, "kv_compress_epilog_v2", _epilog):
             DSV4NPUTokenToKVPool._write_dsv41_packed_kv(
                 self._SELF, buf=buf, loc=loc, cache=cache, layout=layout
             )
         return recorder
 
-    def test_window_row_uses_the_mxfp8_group32_abi(self):
-        buf = torch.zeros(2, 4, 1, 544, dtype=torch.float8_e4m3fn)
+    def test_window_row_compacts_the_epilog_output_into_528b_rows(self):
+        buf = torch.full((2, 4, 1, 528, ), 9, dtype=torch.uint8)
         recorder = self._write(
             buf=buf,
             loc=torch.tensor([[0, 1], [2, 3]], dtype=torch.int64),
@@ -1879,11 +1874,11 @@ class TestV41PoolWritePath(unittest.TestCase):
         )
         self.assertEqual(recorder.call_count, 1)
         args, kwargs = recorder.call_args
-        self.assertEqual(tuple(args[0].shape), (8, 544))
+        # A rows-sized 544B scratch, densely packed rows and a local mapping.
+        self.assertEqual(tuple(args[0].shape), (4, 544))
         self.assertEqual(args[0].dtype, torch.float8_e4m3fn)
         self.assertEqual(tuple(args[1].shape), (4, 512))
         self.assertEqual(args[1].dtype, torch.bfloat16)
-        self.assertEqual(args[2].dtype, torch.int64)
         self.assertEqual(args[2].tolist(), [0, 1, 2, 3])
         self.assertEqual(
             kwargs,
@@ -1894,29 +1889,37 @@ class TestV41PoolWritePath(unittest.TestCase):
                 "x_scale": 1.0,
             },
         )
+        # Compacted rows: 512 payload bytes + the scale words' exponent bytes.
+        flat = buf.view(-1, 528)
+        self.assertTrue((flat[:, :512] == 7).all())
+        self.assertTrue((flat[:, 512:] == (0x3F80 >> 7)).all())
 
-    def test_compressed_row_uses_the_mxfp4_group16_abi(self):
-        buf = torch.zeros(2, 4, 1, 320, dtype=torch.uint8)
-        recorder = self._write(
-            buf=buf,
-            loc=torch.tensor([5, -1], dtype=torch.int64),
-            cache=torch.zeros(2, 1, 512, dtype=torch.bfloat16),
-            layout=NPUDSV4KVLayout.V41_CMP_FP4,
-        )
-        args, kwargs = recorder.call_args
-        self.assertEqual(tuple(args[0].shape), (8, 320))
-        self.assertEqual(args[0].dtype, torch.uint8)
-        # The -1 sentinel reaches the operator (which skips it); the writer must
-        # not compress or drop it itself.
-        self.assertEqual(args[2].tolist(), [5, -1])
-        self.assertEqual(kwargs["quant_mode"], "mxfp4_bf16")
-        self.assertEqual(kwargs["quant_group_size"], 16)
-        self.assertEqual(kwargs["x_scale"], 1.0)
+    def test_compressed_row_goes_to_the_flashmla_store(self):
+        store = MagicMock()
+        buf = torch.zeros(2, 4, 1, 288, dtype=torch.uint8)
+        with patch.object(
+            dsv41_flashmla_kv, "store_flashmla_kv", store
+        ):
+            DSV4NPUTokenToKVPool._write_dsv41_packed_kv(
+                self._SELF,
+                buf=buf,
+                loc=torch.tensor([5, -1], dtype=torch.int64),
+                cache=torch.zeros(2, 1, 512, dtype=torch.bfloat16),
+                layout=NPUDSV4KVLayout.V41_CMP_FP4,
+            )
+        # The store kernel receives the raw pool buffer, the bf16 rows and the
+        # flat slots (the -1 sentinel stays; the kernel skips it).
+        self.assertEqual(store.call_count, 1)
+        cache_2d, buf_arg, slots = store.call_args.args
+        self.assertEqual(tuple(cache_2d.shape), (2, 512))
+        self.assertEqual(cache_2d.dtype, torch.bfloat16)
+        self.assertIs(buf_arg, buf)
+        self.assertEqual(slots.tolist(), [5, -1])
 
     def test_write_rejects_a_cache_that_is_not_head_dim_wide(self):
         with self.assertRaisesRegex(RuntimeError, "last dim 512"):
             self._write(
-                buf=torch.zeros(2, 4, 1, 544, dtype=torch.float8_e4m3fn),
+                buf=torch.zeros(2, 4, 1, 528, dtype=torch.uint8),
                 loc=torch.zeros(1, dtype=torch.int64),
                 cache=torch.zeros(1, 1, 448),
                 layout=NPUDSV4KVLayout.V41_SWA_FP8,
@@ -1925,7 +1928,7 @@ class TestV41PoolWritePath(unittest.TestCase):
     def test_write_rejects_a_slot_count_mismatch(self):
         with self.assertRaisesRegex(RuntimeError, "one slot per token"):
             self._write(
-                buf=torch.zeros(2, 4, 1, 320, dtype=torch.uint8),
+                buf=torch.zeros(2, 4, 1, 288, dtype=torch.uint8),
                 loc=torch.zeros(2, dtype=torch.int64),
                 cache=torch.zeros(3, 1, 512),
                 layout=NPUDSV4KVLayout.V41_CMP_FP4,
@@ -1933,7 +1936,7 @@ class TestV41PoolWritePath(unittest.TestCase):
 
     def test_an_empty_write_calls_no_operator(self):
         recorder = self._write(
-            buf=torch.zeros(2, 4, 1, 320, dtype=torch.uint8),
+            buf=torch.zeros(2, 4, 1, 288, dtype=torch.uint8),
             loc=torch.zeros(0, dtype=torch.int64),
             cache=torch.zeros(0, 1, 512),
             layout=NPUDSV4KVLayout.V41_CMP_FP4,
@@ -1957,7 +1960,7 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
         )
 
     def test_compress_buffer_routes_a_v41_pool_to_the_fp4_writer(self):
-        pool = _dsv41_llm_pool(320, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
+        pool = _dsv41_llm_pool(288, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
         ns = self._ns(ratio=2, pool=pool)
         writer = MagicMock()
         ns._write_dsv41_packed_kv = writer
@@ -1973,7 +1976,7 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
         )
 
     def test_compress_buffer_rejects_a_scale_for_the_v41_row(self):
-        pool = _dsv41_llm_pool(320, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
+        pool = _dsv41_llm_pool(288, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
         ns = self._ns(ratio=1, pool=pool)
         ns._write_dsv41_packed_kv = MagicMock()
         kv = SimpleNamespace(device=SimpleNamespace(type="npu"))
@@ -1988,7 +1991,7 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
             )
 
     def test_swa_buffer_routes_a_v41_pool_to_the_fp8_writer(self):
-        pool = _dsv41_llm_pool(544, torch.float8_e4m3fn, NPUDSV4KVLayout.V41_SWA_FP8)
+        pool = _dsv41_llm_pool(528, torch.uint8, NPUDSV4KVLayout.V41_SWA_FP8)
         ns = SimpleNamespace(
             swa_kv_pool=pool,
             _swa_local_layer_id=lambda layer_id: layer_id,
@@ -2101,60 +2104,38 @@ class TestKernelMetadataBuilders(unittest.TestCase):
             positions=[1, 2], out_cache_loc=[201, 202], seq_lens=[5, 6], batch_size=2
         )
 
-    def test_mqsmla_metadata_is_one_table_per_ratio_from_the_config(self):
+    def test_attention_builder_refreshes_geometry_and_builds_no_tables(self):
+        """The A5 builder has no dispatch table: it only refreshes the window
+        and compressed geometry buffers the FlashMLA kernels read directly,
+        returning an empty kernel_metadata contribution."""
         backend, fm = self._backend()
-        recorder, calls = _metadata_recorder((48,))
-        with patch.object(DS41, "mixed_quant_sparse_flash_mla_metadata_dsl", recorder):
-            out = backend._dsv41_attention_kernel_metadata(self._batch())
+        batch = self._batch()
+        out = backend._dsv41_attention_kernel_metadata(batch)
 
-        self.assertEqual(set(out), {"win_metadata", "c1a_metadata", "c2a_metadata"})
-        # aclgraph binds the address at capture: refresh in place, never rebind.
-        for key in out:
-            self.assertIs(out[key], fm.kernel_metadata[key])
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(out, {})
+        # Window geometry: explicit indices + lengths from the positions.
+        self.assertEqual(fm.dsv41_win_sparse_indices.shape, (2, 1, 128))
+        self.assertEqual(fm.dsv41_win_topk_length.shape, (2, 1))
+        self.assertEqual(fm.dsv41_win_topk_length.tolist(), [[2], [3]])
+        # Compressed lengths: one per query row, (p + 1) // ratio capped.
+        self.assertEqual(fm.dsv41_cmp_topk_length_c1.tolist(), [[2], [3]])
+        self.assertEqual(fm.dsv41_cmp_topk_length_c2.tolist(), [[1], [1]])
 
-        # Call order is (ratio 0, *low_ratios): the window table first, with
-        # has_cmp_kv=False and an all-zero compressed length (no compressed pool).
-        win_kwargs = calls[0][1]
-        self.assertIs(win_kwargs["ori_topk_length"], fm.dsv41_win_topk_length)
-        self.assertIs(win_kwargs["has_cmp_kv"], False)
-        self.assertTrue(torch.all(win_kwargs["cmp_topk_length"] == 0))
-        self.assertEqual(
-            win_kwargs["cmp_topk_length"].shape, win_kwargs["ori_topk_length"].shape
-        )
-
-        for (_, kwargs), ratio in zip(calls[1:], (1, 2)):
-            self.assertEqual(tuple(kwargs["ori_topk_length"].shape), (2, 1))
-            self.assertIs(kwargs["has_cmp_kv"], True)
-            # The per-query compressed length is the graph-resident buffer, so
-            # the mixed builder refreshes rather than allocates.
-            self.assertIs(
-                kwargs["cmp_topk_length"],
-                getattr(fm, f"dsv41_cmp_topk_length_c{ratio}"),
-            )
-
-        for args, kwargs in calls:
-            self.assertEqual(kwargs["num_heads_q"], 64)
-            self.assertEqual(kwargs["num_heads_kv"], 1)
-            self.assertEqual(kwargs["head_dim"], 512)
-            self.assertEqual(kwargs["quant_mode"], 1)
-            self.assertEqual(kwargs["layout_q"], "TND")
-            self.assertEqual(kwargs["layout_kv"], "PA_BBND")
-            self.assertIs(kwargs["has_ori_kv"], True)
-            self.assertIs(kwargs["cu_seqlens_q"], fm.actual_seq_lengths_q_pa)
-
-    def test_mqsmla_metadata_takes_head_dim_from_the_backend_config(self):
-        """The DSV4 pool has no ``head_dim`` attribute, so the width must come
-        from the backend config (reading it off the pool is an AttributeError).
-        """
-        backend, _ = self._backend()
-        backend._dsv4_head_dim = 384  # a value only the backend config carries
-        backend.token_to_kv_pool = SimpleNamespace()  # exactly the real pool's API
-        recorder, calls = _metadata_recorder((48,))
-        with patch.object(DS41, "mixed_quant_sparse_flash_mla_metadata_dsl", recorder):
-            backend._dsv41_attention_kernel_metadata(self._batch())
-        for _, kwargs in calls:
-            self.assertEqual(kwargs["head_dim"], 384)
+    def test_attention_builder_refreshes_in_place(self):
+        """Replay refresh must overwrite the same buffers (aclgraph binds the
+        address at capture), never rebind a new tensor."""
+        backend, fm = self._backend()
+        batch = self._batch()
+        backend._dsv41_attention_kernel_metadata(batch)
+        win_indices = fm.dsv41_win_sparse_indices
+        win_lengths = fm.dsv41_win_topk_length
+        cmp_c1 = fm.dsv41_cmp_topk_length_c1
+        batch.positions = torch.tensor([9, 11], dtype=torch.int64)
+        backend._dsv41_attention_kernel_metadata(batch)
+        self.assertIs(fm.dsv41_win_sparse_indices, win_indices)
+        self.assertIs(fm.dsv41_win_topk_length, win_lengths)
+        self.assertIs(fm.dsv41_cmp_topk_length_c1, cmp_c1)
+        self.assertEqual(fm.dsv41_win_topk_length.tolist(), [[10], [12]])
 
     def test_qli_metadata_derives_the_lengths_and_the_residual_per_ratio(self):
         backend, fm = self._backend()
@@ -2698,14 +2679,12 @@ class TestVerifyGraphRefresh(unittest.TestCase):
 
 
 class TestDs41OperatorResolver(unittest.TestCase):
-    """The seven kernel routes retain the compressor wrapper and caching."""
+    """The kernel routes retain the compressor wrapper and caching."""
 
     def test_resolver_uses_public_kernel_apis(self):
         operator_groups = {
             "sgl_kernel_npu.operators.attention": (
                 "compressor_v2",
-                "mixed_quant_sparse_flash_mla_dsl",
-                "mixed_quant_sparse_flash_mla_metadata_dsl",
             ),
             "sgl_kernel_npu.operators.indexer": (
                 "indexer_prologue_k_dsl",
