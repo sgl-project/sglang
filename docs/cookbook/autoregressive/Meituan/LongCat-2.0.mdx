@@ -2,6 +2,7 @@
 title: LongCat-2.0
 description: "Deploy LongCat-2.0-FP8 with SGLang - config-driven recipes for Meituan's 1.6T sparse MoE model on B300, B200, H200, and H20 GPUs."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
