@@ -17,17 +17,11 @@ from sglang.kernels.ops.diffusion import (
     tensors_equal,
     try_sana_video_linear_attention,
 )
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.sana_video import SanaVideoConfig
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.layers.linear import MergedColumnParallelLinear
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     get_1d_rotary_pos_embed,
-)
-from sglang.multimodal_gen.runtime.managers.forward_context import (
-    DENOISING_LOOP_STATE,
-    get_forward_context_or_none,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -41,7 +35,6 @@ from sglang.multimodal_gen.runtime.models.dits.sana import (
     sana_residual_gate_add,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 _is_cuda = current_platform.is_cuda()
@@ -555,69 +548,6 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         self.layer_names = ["transformer_blocks"]
 
-    def _serial_cfg_prefix(self, latent, timestep):
-        if (
-            torch.compiler.is_compiling()
-            or torch.is_grad_enabled()
-            or not latent.is_cuda
-            or latent.dtype != torch.bfloat16
-            or latent.shape[0] != 1
-            or self.training
-        ):
-            return None
-        ctx = get_forward_context_or_none()
-        if ctx is None or ctx.forward_batch is None or ctx.quality != "lossless":
-            return None
-        batch = ctx.forward_batch
-        if (
-            not batch.do_classifier_free_guidance
-            or batch.cfg_gate_step is not None
-            or batch.enable_teacache
-            or batch.enable_spectrum
-        ):
-            return None
-        args = get_global_server_args()
-        if (
-            args.num_gpus != 1
-            or args.enable_breakable_cuda_graph
-            or args.enable_torch_compile
-            or args.use_fsdp_inference
-            or args.dit_cpu_offload
-            or self.layerwise_offload_managers
-            or args.lora_path is not None
-            or args.quantization
-            or args.component_quantizations
-            or args.cache_dit_config
-            or envs.SGLANG_CACHE_DIT_ENABLED
-            or type(args.pipeline_config.cfg_policy) is not CFGPolicy
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return None
-        # The native serial guidance loop passes these same two tensors to both
-        # branches, before the scheduler updates the latent. Strong references
-        # prevent address reuse, and the request owns this one-step hand-off.
-        state = batch.extra.setdefault(DENOISING_LOOP_STATE, {})
-        previous = state.pop("sana_first_block", None)
-        if batch.is_cfg_negative:
-            if (
-                previous is not None
-                and previous[0] is self
-                and previous[1] == ctx.current_timestep
-                and previous[2] is latent
-                and previous[3] is timestep
-            ):
-                return previous[4]
-            return None
-        prefix = []
-        state["sana_first_block"] = (
-            self,
-            ctx.current_timestep,
-            latent,
-            timestep,
-            prefix,
-        )
-        return prefix
-
     def post_load_weights(self) -> None:
         if self.rope.freqs_cos.is_meta or self.rope.freqs_sin.is_meta:
             self.rope._init_freqs_buffers()
@@ -629,6 +559,7 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         timestep: torch.Tensor,
         guidance: torch.Tensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
+        first_block_cfg_prefix: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         del guidance, kwargs
@@ -639,7 +570,6 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 encoder_attention_mask[0] if encoder_attention_mask else None
             )
 
-        cfg_prefix = self._serial_cfg_prefix(hidden_states, timestep)
         batch_size, _, num_frames, height, width = hidden_states.shape
         patch_t, patch_h, patch_w = self.patch_size
         post_patch_frames = num_frames // patch_t
@@ -673,9 +603,13 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 post_patch_height,
                 post_patch_width,
                 rotary_emb,
-                **({"cfg_prefix": cfg_prefix} if cfg_prefix is not None else {}),
+                **(
+                    {"cfg_prefix": first_block_cfg_prefix}
+                    if first_block_cfg_prefix is not None
+                    else {}
+                ),
             )
-            cfg_prefix = None
+            first_block_cfg_prefix = None
 
         hidden_states = self.norm_out(
             hidden_states, embedded_timestep, self.scale_shift_table

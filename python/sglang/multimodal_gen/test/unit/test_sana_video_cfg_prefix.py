@@ -7,63 +7,72 @@ from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.models.dits import sana_video
 
 
-def test_prefix_matches_only_the_same_request_step_and_inputs(monkeypatch):
-    model = SimpleNamespace(training=False, layerwise_offload_managers=[])
-    latent = SimpleNamespace(is_cuda=True, shape=(1, 4, 3, 4, 4), dtype=torch.bfloat16)
-    timestep = torch.tensor([750])
+def test_pair_handoff_exists_only_within_the_native_step(monkeypatch):
+    from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch
+    from sglang.multimodal_gen.runtime.pipelines import sana_video as pipeline
+
+    policy = CFGPolicy([CFGBranch("cond", True, {}), CFGBranch("uncond", False, {})])
+    local = SimpleNamespace(is_cuda=True, shape=(1, 16, 21, 60, 104))
+    ctx = SimpleNamespace(
+        cfg_policy=policy, latents=local, target_dtype=torch.bfloat16, extra={}
+    )
+    model = object.__new__(sana_video.SanaVideoTransformer3DModel)
+    torch.nn.Module.__init__(model)
+    model.eval()
+    step = SimpleNamespace(current_model=model)
     batch = SimpleNamespace(
-        do_classifier_free_guidance=True,
-        cfg_gate_step=None,
+        sampling_params=SimpleNamespace(quality="lossless"),
         enable_teacache=False,
         enable_spectrum=False,
-        is_cfg_negative=False,
-        extra={},
     )
-    ctx = SimpleNamespace(forward_batch=batch, quality="lossless", current_timestep=7)
     args = SimpleNamespace(
         num_gpus=1,
         enable_breakable_cuda_graph=False,
         enable_torch_compile=False,
         use_fsdp_inference=False,
-        dit_cpu_offload=False,
-        lora_path=None,
+        residency_mode=lambda component: pipeline.RESIDENT,
         quantization=None,
         component_quantizations={},
-        cache_dit_config=None,
-        pipeline_config=SimpleNamespace(cfg_policy=CFGPolicy()),
     )
-    monkeypatch.setattr(sana_video, "get_forward_context_or_none", lambda: ctx)
-    monkeypatch.setattr(sana_video, "get_global_server_args", lambda: args)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
-    step_prefix = sana_video.SanaVideoTransformer3DModel._serial_cfg_prefix
+    lora = SimpleNamespace(is_lora_set=lambda: False)
+    state = SimpleNamespace(pipeline=lambda: lora, _cache_dit_enabled=False)
+    stage = object.__new__(pipeline.SanaVideoDenoisingStage)
+    stage.pipeline = state.pipeline
+    stage._cache_dit_enabled = False
+    handoffs = []
+
+    def native_step(self, ctx, step, batch, args):
+        first, second = ctx.cfg_policy.branches
+        memo = first.kwargs.get("first_block_cfg_prefix")
+        assert memo is second.kwargs.get("first_block_cfg_prefix")
+        handoffs.append(memo)
+        if memo is not None:
+            memo.append(torch.tensor(1))
+        if len(handoffs) == 2:
+            raise RuntimeError("cancel request")
+
+    monkeypatch.setattr(pipeline.DenoisingStage, "_run_denoising_step", native_step)
     with torch.inference_mode():
-        original = step_prefix(model, latent, timestep)
-        batch.is_cfg_negative = True
-        assert step_prefix(model, latent, timestep) is original
-        assert step_prefix(model, latent, timestep) is None
-        for mismatch in ("latent", "timestep", "step", "request"):
-            batch.is_cfg_negative = False
-            assert step_prefix(model, latent, timestep) is not None
-            batch.is_cfg_negative = True
-            ctx.current_timestep += int(mismatch == "step")
-            ctx.forward_batch = (
-                SimpleNamespace(**(vars(batch) | {"extra": {}}))
-                if mismatch == "request"
-                else batch
-            )
-            other_latent = (
-                SimpleNamespace(**vars(latent)) if mismatch == "latent" else latent
-            )
-            other_time = timestep.clone() if mismatch == "timestep" else timestep
-            assert step_prefix(model, other_latent, other_time) is None
-            ctx.forward_batch = batch
-        batch.is_cfg_negative = False
-        args.enable_breakable_cuda_graph = True
-        assert step_prefix(model, latent, timestep) is None
-        args.enable_breakable_cuda_graph = False
+        stage._run_denoising_step(ctx, step, batch, args)
+        assert (
+            ctx.cfg_policy is policy
+            and "first_block_cfg_prefix" not in policy.branches[0].kwargs
+        )
+        import pytest
+
+        with pytest.raises(RuntimeError, match="cancel request"):
+            stage._run_denoising_step(ctx, step, batch, args)
+        assert ctx.cfg_policy is policy and handoffs[0] is not handoffs[1]
+        assert not handoffs[0] and not handoffs[1]
         args.num_gpus = 2
-        assert step_prefix(model, latent, timestep) is None
+        stage._run_denoising_step(ctx, step, batch, args)
+        args.num_gpus = 1
+        args.enable_breakable_cuda_graph = True
+        stage._run_denoising_step(ctx, step, batch, args)
+        args.enable_breakable_cuda_graph = False
+        lora.is_lora_set = lambda: True
+        stage._run_denoising_step(ctx, step, batch, args)
+        assert handoffs[2:] == [None, None, None]
 
 
 @torch.no_grad()
@@ -88,8 +97,9 @@ def test_first_block_reuses_only_its_text_independent_part(
     expected = block(hidden, cond, mask, *args), block(hidden, uncond, neg_mask, *args)
     with patch.object(block.attn1, "forward", wraps=block.attn1.forward) as attn:
         handoff = []
-        actual = block(hidden, cond, mask, *args, cfg_prefix=handoff), block(
-            hidden, uncond, neg_mask, *args, cfg_prefix=handoff
+        actual = (
+            block(hidden, cond, mask, *args, cfg_prefix=handoff),
+            block(hidden, uncond, neg_mask, *args, cfg_prefix=handoff),
         )
         assert attn.call_count == 1
         assert not handoff
