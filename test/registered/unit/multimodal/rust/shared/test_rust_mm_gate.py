@@ -10,9 +10,11 @@ silently reroute them.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from transformers import (
     Glm5NextImageProcessor,
+    ProcessorMixin,
     Qwen2VLImageProcessor,
     Qwen3VLVideoProcessor,
 )
@@ -176,8 +178,7 @@ class TestRustMmGate(CustomTestCase):
                 img_context_token="<image>",
                 img_start_token="<img>",
                 img_end_token="</img>",
-                # The checkpoint's preprocessor_config.json says 1024; SGLang reads
-                # vision_config, which has none.
+                # vision_config has no video size; preprocessor_config.json says 1024.
                 video_target_num_patches=0,
                 video_maintain_aspect_ratio=True,
                 dynamic_resolution=True,
@@ -188,8 +189,18 @@ class TestRustMmGate(CustomTestCase):
         )
         host.server_args = SimpleNamespace(revision="r1")
         ids = {"<image>": 18, "<img>": 19, "</img>": 20}
-        host._processor = SimpleNamespace(
-            image_processor=type("NemotronH_Omni_Reasoning_V3ImageProcessor", (), {})(),
+        preprocessor_config = {
+            "video_target_num_patches": 1024,
+            "video_maintain_aspect_ratio": True,
+        }
+        image_processor_class = type(
+            "NemotronH_Omni_Reasoning_V3ImageProcessor",
+            (),
+            {"to_dict": lambda self: preprocessor_config},
+        )
+        host._processor = Mock(
+            spec=ProcessorMixin,
+            image_processor=image_processor_class(),
             tokenizer=SimpleNamespace(convert_tokens_to_ids=ids.__getitem__),
         )
         return host
@@ -221,7 +232,7 @@ class TestRustMmGate(CustomTestCase):
     def test_nemotron_spec_takes_the_python_processor_values(self):
         """NanoNemotronVLImageProcessor hands the scheduler the <image> id as the
         video token too, budgets images by --context-length (8192 unset), and
-        sizes video frames by hf_config, not by the processor files Rust reads."""
+        takes the video size from preprocessor_config.json when hf_config has none."""
         for context_length, max_model_len in ((16384, 16384), (None, 8192)):
             spec = self.nemotron_host(context_length).resolve_spec()
             self.assertEqual(
@@ -238,7 +249,7 @@ class TestRustMmGate(CustomTestCase):
                     vision_end_token_id=20,
                     nemotron=RustMmNemotronSpec(
                         max_model_len=max_model_len,
-                        video_target_num_patches=0,
+                        video_target_num_patches=1024,
                         video_maintain_aspect_ratio=True,
                         video_pruning_rate=0.7,
                         patch_size=16,

@@ -604,8 +604,15 @@ class RustMmProcessor:
     def _resolve_nemotron_spec(self, hf_config, resample: str) -> RustMmModelDirSpec:
         """The values and token ids ``NanoNemotronVLImageProcessor.__init__`` and
         ``process_mm_data_async`` read; a video expands into image tokens."""
+        from sglang.srt.multimodal.processors.nano_nemotron_vl import (
+            _resolve_video_sizing,
+        )
+
         tokenizer = self._processor.tokenizer
         image_token_id = tokenizer.convert_tokens_to_ids(hf_config.img_context_token)
+        video_target_num_patches, video_maintain_aspect_ratio = _resolve_video_sizing(
+            hf_config=hf_config, hf_processor=self._processor
+        )
         return RustMmModelDirSpec(
             family="nemotron_vl",
             feature_shm=self._use_feature_shm(),
@@ -622,8 +629,8 @@ class RustMmProcessor:
             ),
             nemotron=RustMmNemotronSpec(
                 max_model_len=get_model().context_length or 8192,
-                video_target_num_patches=hf_config.video_target_num_patches,
-                video_maintain_aspect_ratio=hf_config.video_maintain_aspect_ratio,
+                video_target_num_patches=video_target_num_patches,
+                video_maintain_aspect_ratio=video_maintain_aspect_ratio,
                 video_pruning_rate=hf_config.video_pruning_rate,
                 patch_size=hf_config.patch_size,
                 downsample_factor=int(1 / hf_config.downsample_ratio),
