@@ -623,5 +623,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_hicache_exclusive_l3",
     "enable_hicache_l3_settle_miss_at_pp0",
     "enable_hicache_exclusive_l3_move_on_reload",
+    "hicache_size_by_headroom",
 )
 # fmt: on

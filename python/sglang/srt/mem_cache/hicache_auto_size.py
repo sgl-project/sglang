@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.environ import envs
+from sglang.srt.arg_groups.hicache_hook import parse_hicache_size_by_headroom
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -112,26 +112,7 @@ def _estimate_hicache_bytes(
     return total + sum(_draft_bytes(pool, draft) for draft in drafts)
 
 
-def parse_hicache_size_by_headroom(spec: str) -> tuple[tuple[float, int], ...]:
-    """Parse "760:185,735:180" into (headroom GiB, size GB) pairs, highest first."""
-    entries = []
-    for item in spec.split(","):
-        threshold, sep, size = item.strip().partition(":")
-        try:
-            entry = (float(threshold), int(size))
-        except ValueError:
-            entry = None
-        if not sep or entry is None or entry[0] < 0 or entry[1] <= 0:
-            raise ValueError(
-                f"SGLANG_HICACHE_SIZE_BY_HEADROOM: bad entry {item!r} in {spec!r}; "
-                "expected comma-separated <headroom GiB>:<size GB> pairs, "
-                'e.g. "760:185,735:180".'
-            )
-        entries.append(entry)
-    return tuple(sorted(entries, reverse=True))
-
-
-def hicache_size_for_headroom(
+def _hicache_size_for_headroom(
     *, headroom_gib: float, entries: tuple[tuple[float, int], ...], default_size: int
 ) -> int:
     """The size of the highest threshold the headroom reaches, else the default."""
@@ -143,22 +124,17 @@ def hicache_size_for_headroom(
 
 def _size_hicache_by_headroom() -> None:
     """Pick --hicache-size from this machine's headroom before any rank pins."""
-    spec = envs.SGLANG_HICACHE_SIZE_BY_HEADROOM.get()
     memory = get_memory()
+    spec = memory.hicache_size_by_headroom
     if spec is None or not memory.enable_hierarchical_cache:
         return
     requested = memory.hicache_size
-    if requested <= 0:
-        raise ValueError(
-            "SGLANG_HICACHE_SIZE_BY_HEADROOM needs an explicit --hicache-size, "
-            "used when the headroom is below every threshold."
-        )
     entries = parse_hicache_size_by_headroom(spec)
     headroom_gib = host_memory_headroom_bytes() / 1024**3
-    size = hicache_size_for_headroom(
+    size = _hicache_size_for_headroom(
         headroom_gib=headroom_gib, entries=entries, default_size=requested
     )
-    # One size for every rank, so the KV and sidecar host pools stay aligned.
+    # TP ranks must evict and match prefixes alike, so all take the smallest size.
     if torch.distributed.is_initialized():
         value = torch.tensor([size], dtype=torch.int64)
         torch.distributed.all_reduce(
@@ -171,7 +147,7 @@ def _size_hicache_by_headroom() -> None:
         get_context().override("hicache.size_by_headroom", hicache_size=size)
     logger.info(
         "HiCache size by headroom: host %.1f GiB -> %d GB per rank "
-        "(spec %s, --hicache-size %d).",
+        "(--hicache-size-by-headroom %s, --hicache-size %d).",
         headroom_gib,
         size,
         spec,

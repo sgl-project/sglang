@@ -130,6 +130,10 @@ class Memory(msgspec.Struct):
             resolvable=True,
         ),
     ] = 0
+    hicache_size_by_headroom: A[
+        Optional[str],
+        "Pick --hicache-size per node from the host memory headroom measured at startup, before any rank allocates its host pool: comma-separated <headroom GiB>:<size GB> pairs, e.g. '760:185,735:180'. Headroom is the node's available memory, bounded by visible cgroup limits, shared by all its ranks; size is per rank, as in --hicache-size. The highest threshold the headroom reaches sets the size, else --hicache-size applies. All ranks of a server use the smallest size any of its nodes picks. Requires --hicache-size.",
+    ] = None
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",
