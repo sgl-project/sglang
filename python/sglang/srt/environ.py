@@ -2723,6 +2723,12 @@ class Envs:
     # Run the sparse prefill main attention through AITER's Gluon paged attention
     # instead of the Triton kernel. Unsupported cases fall back to Triton.
     SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL = EnvBool(True)
+    # MiniMax-M3.1 extend sparse attention on AITER's FlyDSL NVFP4 sparse prefill kernel
+    # (aiter.ops.flydsl.sparse_pa_nvfp4_prefill). Default off; 0/1/true/false, garbage raises ValueError;
+    # read once per process. Needs gfx950, flydsl >= 0.5 and an AITER that has the kernel (missing ->
+    # warning, existing path), the NVFP4 pool, one KV head and 16 query heads per rank. Repack scratch up to
+    # 512 MiB per device and stream, outside the static memory fraction. Measured on MI355X only.
+    SGLANG_PREFILL_ATTN_AMD_KERNELS = EnvBool(False)
     # gfx950 M3.1 main K/V and index-K cache layout: auto (the packed NVFP4 MSA-v1 pool
     # under DSPARK, fp8 otherwise) or fp8 (e4m3) everywhere
     SGLANG_MINIMAX_M3_AMD_KV_FORMAT = EnvStr("auto")
