@@ -683,6 +683,7 @@ class TestLoadSpecMismatches(CustomTestCase):
             ("attn_dp_size", 2),
             ("moe_dense_tp_size", 1),
             ("moe_a2a_backend", "mooncake"),
+            ("moe_runner_backend", "flashinfer_trtllm_routed"),
             ("fp8_gemm_runner_backend", "cutlass"),
             ("device_capability", "0.0"),
             ("torch_version", "0.0.0"),
@@ -1123,6 +1124,7 @@ class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
 
     def test_daemon_starts_with_a_local_runai_checkpoint(self):
         from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
         from sglang.srt.layers import moe
         from sglang.srt.layers.quantization import fp4_utils, fp8_utils, unquant
         from sglang.srt.model_loader.loader import RunaiModelStreamerLoader
@@ -1166,6 +1168,10 @@ class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
                 mock.patch.object(unquant, "initialize_bf16_gemm_config"),
                 mock.patch.object(
                     ModelConfig, "from_server_args", return_value=model_config
+                ),
+                mock.patch(
+                    "sglang.srt.model_loader.loader.resolve_model_shared_experts",
+                    return_value=SharedExpertsConfig(),
                 ),
                 mock.patch.object(
                     runai_utils,

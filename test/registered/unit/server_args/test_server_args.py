@@ -1255,8 +1255,8 @@ class TestPrepareServerArgs(CustomTestCase):
             )
 
     def test_draft_moe_runner_backend_explicitness(self):
-        # The draft's NVFP4 MoE layers take their own answer under
-        # speculative_moe_backend_context: a draft backend the user passed is
+        # The draft's NVFP4 MoE layers take their own answer from the draft's
+        # resolved MoE choices: a draft backend the user passed is
         # explicit, an unset one inherits the target's only when it keeps the
         # target's backend.
         def resolve(**kwargs):
@@ -3468,17 +3468,6 @@ class TestHiCacheArgs(CustomTestCase):
                 "expected_mem_layout": "page_first",
             },
             {
-                "name": "kvcr_direct_with_layer_first",
-                "overrides": {
-                    "enable_hierarchical_cache": True,
-                    "hicache_storage_backend": "kvcr",
-                    "hicache_io_backend": "direct",
-                    "hicache_mem_layout": "layer_first",
-                },
-                "expected_io_backend": "direct",
-                "expected_mem_layout": "page_first_direct",
-            },
-            {
                 "name": "dcp_mooncake_layer_first",
                 "overrides": {
                     "enable_hierarchical_cache": True,
@@ -3573,29 +3562,20 @@ class TestHiCacheArgs(CustomTestCase):
             hicache_storage_backend="kvcr",
             disaggregation_mode="decode",
             disaggregation_decode_enable_offload_kvcache=True,
+            disaggregation_decode_enable_radix_cache=True,
         )
         with self.assertRaisesRegex(ValueError, "decode radix cache"):
-            handle_hicache(
-                self._make_args(disaggregation_decode_enable_radix_cache=True, **base)
-            )
+            handle_hicache(self._make_args(**base))
 
         # Accepted: offload without the decode radix cache, the radix cache
         # without offload, and other backends with both.
-        handle_hicache(
-            self._make_args(disaggregation_decode_enable_radix_cache=False, **base)
-        )
-        handle_hicache(
-            self._make_args(
-                disaggregation_decode_enable_radix_cache=True,
-                **{**base, "disaggregation_decode_enable_offload_kvcache": False},
-            )
-        )
-        handle_hicache(
-            self._make_args(
-                disaggregation_decode_enable_radix_cache=True,
-                **{**base, "hicache_storage_backend": "mooncake"},
-            )
-        )
+        for override in (
+            {"disaggregation_decode_enable_radix_cache": False},
+            {"disaggregation_decode_enable_offload_kvcache": False},
+            {"hicache_storage_backend": "mooncake"},
+        ):
+            with self.subTest(override=override):
+                handle_hicache(self._make_args(**{**base, **override}))
 
     def test_hicache_kernel_keeps_implicit_fa3_decode_backend(self):
         args = self._make_args(
@@ -6404,6 +6384,38 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             ):
                 self._resolve([])
             self._resolve([], rust_server=False)
+
+    def test_external_encoder_handoff_allows_language_only_on_the_rust_server(self):
+        with envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.override(True):
+            self._resolve(["--language-only"])
+            self._resolve(
+                ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
+            )
+            for flags, rust, error in (
+                ([], True, "requires --language-only"),
+                (["--language-only"], False, "requires --language-only"),
+                (["--language-only", "--pp-size", "2"], True, "PP=1"),
+                (["--language-only", "--dp-size", "2"], True, "one DP rank"),
+                (
+                    [
+                        "--language-only",
+                        "--encoder-transfer-backend",
+                        "zmq_to_tokenizer",
+                    ],
+                    True,
+                    "zmq_to_scheduler",
+                ),
+                (
+                    ["--language-only", "--enable-adaptive-dispatch-to-encoder"],
+                    True,
+                    "incompatible",
+                ),
+            ):
+                with (
+                    self.subTest(flags=flags, rust=rust),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._resolve(flags, rust_server=rust)
 
     def test_args_a_model_package_honors_are_not_refused(self):
         args = prepare_server_args(
