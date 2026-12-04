@@ -1,10 +1,8 @@
 """MUSA-specific FlashAttention compatibility helpers."""
 
 import torch
-from flash_attn_interface import (
-    flash_attn_varlen_func as _flash_attn_varlen_func,
-    flash_attn_with_kvcache as _flash_attn_with_kvcache,
-)
+from flash_attn_interface import flash_attn_varlen_func as _flash_attn_varlen_func
+from flash_attn_interface import flash_attn_with_kvcache as _flash_attn_with_kvcache
 
 
 def _materialize_out(result, out):
