@@ -115,6 +115,7 @@ pub fn into_requests(
         routed_dp_rank,
         disagg_prefill_dp_rank,
         image_data,
+        encoder_handoff,
         mm_hashes,
         video_data,
         audio_data,
@@ -324,8 +325,17 @@ pub fn into_requests(
     // by rid, and a later turn names one through `session_params.rid`, so the
     // client's rid must reach the scheduler as sent. A collision is then the
     // client's to avoid, as it is under Python.
+    //
+    // So is an encoder handoff: the router's encoder keys its work by this rid,
+    // and the receiver registers under it.
+    let external_encoder = encoder_handoff.is_some();
+    if external_encoder && rid.is_none() {
+        return Err(Error::Validation(
+            "encoder_handoff requires the rid the encoder was given".into(),
+        ));
+    }
     let client_rid = |r: &str| {
-        if in_session {
+        if in_session || external_encoder {
             Rid::from(r.to_owned())
         } else {
             Rid::from_client(r)
@@ -516,6 +526,8 @@ pub fn into_requests(
                 return_sampling_mask: false,
                 return_hidden_states: return_hidden_states.unwrap_or(false),
                 return_text_in_logprobs,
+                // Outside the schema: native `/generate` sets them from the body.
+                flat_top_logprobs: FlatTopLogprobs::default(),
                 bootstrap_host,
                 bootstrap_port,
                 bootstrap_room,
@@ -540,6 +552,18 @@ pub fn into_requests(
         },
     )
     .collect();
+    // The encoder pushes its embeddings to one receiver, keyed by this
+    // request's rid. The scheduler reads the descriptor from this named buffer.
+    if let Some(handoff) = encoder_handoff {
+        let g = &mut requests[0];
+        if is_batch || g.input_ids.is_none() || g.mm.is_some() || g.sampling_params.n != 1 {
+            return Err(Error::Validation(
+                "encoder_handoff requires one tokenized prompt, n=1 and no raw media".into(),
+            ));
+        }
+        g.mm_buffers
+            .push(Buffer::inline("epd.handoff", handoff.into_bytes()));
+    }
     // Single requests only (batches rejected above). Malformed entries are
     // dropped here and warned about in `mm::apply_caller_hashes`, never a 400.
     if let Some(mm) = requests.first_mut().and_then(|req| req.mm.as_deref_mut()) {
@@ -720,6 +744,10 @@ pub struct GenerateRequest {
     /// it is consumed on the way out, by `register_detok` → `DetokMsg::Register`
     /// → the shard's `decode_logprob_texts`.
     pub return_text_in_logprobs: Option<bool>,
+    /// Top logprobs as flat arrays plus their shape, instead of nested rows.
+    /// Consumed on the way out by native `/generate`; only the prompt flag
+    /// reaches the scheduler, which then assembles the prompt rows as arrays.
+    pub flat_top_logprobs: FlatTopLogprobs,
     /// PD-disaggregation routing, forwarded verbatim to the scheduler (which
     /// fills a `None` port from `--disaggregation-bootstrap-port` and 400-aborts
     /// a room-less request in PD mode).
@@ -767,6 +795,17 @@ pub struct GenerateRequest {
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+}
+
+/// Python's `return_flat_raw_top_logprobs` (prompt rows),
+/// `return_flat_raw_output_top_logprobs` (output rows, on the finished
+/// response only) and `return_flat_raw_top_logprobs_b64` (the flat arrays in
+/// base64): request-level, so every item of a batch takes the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlatTopLogprobs {
+    pub prompt: bool,
+    pub output: bool,
+    pub b64: bool,
 }
 
 /// When a request was handed to the scheduler channel: Python's
@@ -1291,6 +1330,39 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn encoder_handoff_keeps_unexpanded_ids_without_media_work() {
+        let (mut parsed, _) = requests(
+            r#"{"rid":"r1","input_ids":[4,2,4],"encoder_handoff":{"encoder_url":"http://e:30000"}}"#,
+        )
+        .unwrap();
+        let g = &mut parsed[0];
+        // The encoder was given this rid, so it reaches the scheduler as sent.
+        assert_eq!(g.rid.as_str(), "r1");
+        assert!(g.mm.is_none());
+        assert_eq!(g.input_ids.as_deref(), Some(&[4, 2, 4][..]));
+        let names: Vec<_> = g
+            .mm_buffers
+            .iter()
+            .map(|buffer| buffer.name.as_str())
+            .collect();
+        assert_eq!(names, ["epd.handoff"]);
+        for body in [
+            r#"{"rid":"r","input_ids":[4],"encoder_handoff":{},"image_data":"source"}"#,
+            r#"{"rid":"r","input_ids":[[4]],"encoder_handoff":{}}"#,
+            r#"{"rid":"r","input_ids":[4],"encoder_handoff":{},"sampling_params":{"n":2}}"#,
+            r#"{"rid":"r","text":"image","encoder_handoff":{}}"#,
+            r#"{"input_ids":[4],"encoder_handoff":{}}"#,
+        ] {
+            assert!(
+                requests(body)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("encoder_handoff")
+            );
+        }
     }
 
     #[test]

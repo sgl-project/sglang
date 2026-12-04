@@ -18,7 +18,7 @@ Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_launch_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
 block, a grammar mask built over the draft tree, and custom logit processors
-that read each row's draft prefix. Penalty and watermark keep
+that read each row's uncommitted output ids. Penalty and watermark keep
 per-request state, so each commits the sampled tokens or the verify's
 `VerifyAccept`. A `SamplingObserver` sees the decode logits between the penalty
 and the grammar mask.
@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import dataclasses
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import msgspec
 import torch
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -83,12 +84,15 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         *,
         observer: Optional[SamplingObserver],
         graph_token_ids: Optional[torch.Tensor],
+        uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
 
         `graph_token_ids`: tokens a CUDA graph already sampled from these
         logits; they replace the stages after the watermark.
+        `uncommitted_output_ids`: per row, the output ids the queued results have yet to
+        append, read by the custom logit processors.
         """
         sampling_info = forward_batch.sampling_info
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
@@ -127,6 +131,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 logits_output.next_token_logits,
                 sampler_info,
                 logprob_logits=logprob_logits,
+                uncommitted_output_ids=uncommitted_output_ids,
             )
             next_token_ids = self.sampler(
                 logits_output,
@@ -203,44 +208,49 @@ class VerifyStep(msgspec.Struct, frozen=True):
         logits_output: LogitsProcessorOutput,
         *,
         host_tree: Optional[HostVerifyTree],
-        barrier: Optional[Callable[[], None]],
+        barrier: Optional[Callable[[], Dict[Req, List[int]]]],
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The logits and sampling info for the worker's accept: the stages'
         output when a stage edits the logits, else the model's logits (possibly
         a vocab shard) and the batch's info. Call after the target forward
-        launches, so the host work on `host_tree` overlaps it."""
+        launches, so the host work on `host_tree` overlaps it.
+
+        Under overlap, `barrier` advances the grammar FSM over the queued results
+        and returns per request the output ids they have yet to append."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         facts = batch.sampling_info.facts
-        grammar_mask = row_prefixes = None
+        grammar_mask = uncommitted_output_ids = None
         if host_tree is not None:
+            pending_output_ids = barrier() if barrier is not None else {}
             if facts.grammar:
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,
                     tree=host_tree,
                     vocab_size=batch.sampling_info.vocab_size,
                     device=logits_output.next_token_logits.device,
-                    barrier=barrier,
                 )
             if facts.custom_logit_processor:
-                row_prefixes = host_tree.row_prefixes()
+                uncommitted_output_ids = host_tree.uncommitted_output_ids(
+                    [pending_output_ids.get(req, []) for req in batch.reqs]
+                )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
                 logits_output.gather_vocab_shard(),
                 grammar_mask=grammar_mask,
-                row_prefixes=row_prefixes,
+                uncommitted_output_ids=uncommitted_output_ids,
             )
         return logits, sampling_info
 
     def commit(
         self, accept: _Accept, *, logits_output: LogitsProcessorOutput
     ) -> _Accept:
-        """Cut each request whose custom logit processor reads no row prefix to
-        its first token (into a new accept), commit the accept to the penalty
-        and watermark state, and write its logprobs; returns the accept it
-        committed."""
+        """Cut each request whose custom logit processor reads no uncommitted
+        output ids to its first token (into a new accept), commit the accept to
+        the penalty and watermark state, and write its logprobs; returns the
+        accept it committed."""
         batch = self.batch
         info = batch.sampling_info
         if info.facts.custom_logit_processor:
@@ -262,7 +272,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         logits: torch.Tensor,
         *,
         grammar_mask: Optional[GrammarMask],
-        row_prefixes: Optional[List[List[int]]],
+        uncommitted_output_ids: Optional[List[List[int]]],
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The stages over a verify's logits, in sampling's order. The watermark
         may return a watermarked copy and keep the unwatermarked logits for the
@@ -287,13 +297,15 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 sampling_info, self.watermark.request_filtered_rows
             )
         if sampling_info.facts.custom_logit_processor:
-            assert row_prefixes is not None, "verify needs the draft row prefixes"
+            assert uncommitted_output_ids is not None, (
+                "verify needs the uncommitted output ids"
+            )
         _adjust_after_watermark(
             verify_logits,
             sampling_info,
             logprob_logits=None if verify_logits is logits else logits,
             rows_per_request=self.rows.width,
-            row_prefixes=row_prefixes,
+            uncommitted_output_ids=uncommitted_output_ids,
         )
         return verify_logits, sampling_info
 
@@ -338,16 +350,17 @@ def _adjust_after_watermark(
     *,
     logprob_logits: Optional[torch.Tensor] = None,
     rows_per_request: int = 1,
-    row_prefixes: Optional[List[List[int]]] = None,
+    uncommitted_output_ids: Optional[List[List[int]]] = None,
 ) -> torch.Tensor:
     """Custom logit processor, then sanitize, in place. A verify passes its
-    width as ``rows_per_request`` and each row's draft prefix."""
+    width as ``rows_per_request``; a verify or an overlap decode passes each
+    row's uncommitted output ids."""
     _custom_logit_processor_stage(
         logits,
         sampling_info,
         logprob_logits=logprob_logits,
         rows_per_request=rows_per_request,
-        row_prefixes=row_prefixes,
+        uncommitted_output_ids=uncommitted_output_ids,
     )
     _sanitize_stage(logits, logprob_logits=logprob_logits)
     return logits
@@ -374,21 +387,21 @@ def _custom_logit_processor_stage(
     *,
     logprob_logits: Optional[torch.Tensor],
     rows_per_request: int = 1,
-    row_prefixes: Optional[List[List[int]]] = None,
+    uncommitted_output_ids: Optional[List[List[int]]] = None,
 ) -> None:
     """In place, on the logits and on `logprob_logits`, the unwatermarked copy."""
     apply_custom_logit_processor(
         logits,
         sampling_info,
         rows_per_request=rows_per_request,
-        row_prefixes=row_prefixes,
+        uncommitted_output_ids=uncommitted_output_ids,
     )
     if logprob_logits is not None:
         apply_custom_logit_processor(
             logprob_logits,
             sampling_info,
             rows_per_request=rows_per_request,
-            row_prefixes=row_prefixes,
+            uncommitted_output_ids=uncommitted_output_ids,
         )
 
 
