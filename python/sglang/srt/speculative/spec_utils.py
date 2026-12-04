@@ -118,13 +118,13 @@ def fast_sample(
     probs: torch.Tensor,
     num_samples: int = 1,
     *,
-    sampling_seed: Optional[torch.Tensor] = None,
+    sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
 ):
     """Draw from ``probs`` with the exponential-race form of Gumbel-max.
 
-    When ``sampling_seed`` is provided, derive one exponential variate per
+    When ``sampling_seeds`` is provided, derive one exponential variate per
     request, position, draft step, and vocabulary entry with ``murmur_hash32``.
     This makes draft proposals reproducible under batch reordering and CUDA
     graph replay. The midpoint uint32 mapping stays strictly inside ``(0, 1)``,
@@ -134,18 +134,18 @@ def fast_sample(
     Set ``SGLANG_OPT_USE_GUMBEL_SAMPLE=0`` to make that path fall back to
     ``torch.multinomial``.
     """
-    if sampling_seed is not None:
+    if sampling_seeds is not None:
         if positions is None:
             raise ValueError("positions are required for deterministic fast_sample")
-        if sampling_seed.shape != positions.shape:
+        if sampling_seeds.shape != positions.shape:
             raise ValueError(
-                "sampling_seed and positions must have matching shapes, got "
-                f"{sampling_seed.shape} and {positions.shape}"
+                "sampling_seeds and positions must have matching shapes, got "
+                f"{sampling_seeds.shape} and {positions.shape}"
             )
-        if sampling_seed.numel() != probs.shape[0]:
+        if sampling_seeds.numel() != probs.shape[0]:
             raise ValueError(
-                "sampling_seed must have one value per probability row, got "
-                f"{sampling_seed.numel()} seeds for {probs.shape[0]} rows"
+                "sampling_seeds must have one value per probability row, got "
+                f"{sampling_seeds.numel()} seeds for {probs.shape[0]} rows"
             )
 
         from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
@@ -162,7 +162,7 @@ def fast_sample(
 
         # Encode (draft_step, token_id) in the uint32 column block instead of
         # altering the request seed; step zero retains its established stream.
-        salted_seed = sampling_seed + _DRAFT_GUMBEL_SEED_SALT
+        salted_seed = sampling_seeds + _DRAFT_GUMBEL_SEED_SALT
         col_indices = torch.arange(
             col_offset,
             col_offset + vocab_size,
@@ -247,7 +247,7 @@ def sample_draft_proposal(
     temperatures: torch.Tensor,
     top_ks: Optional[torch.Tensor] = None,
     *,
-    sampling_seed: Optional[torch.Tensor] = None,
+    sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
     fused: bool = False,
@@ -279,7 +279,7 @@ def sample_draft_proposal(
     topk_p, topk_index = fast_sample(
         probs,
         num_samples=1,
-        sampling_seed=sampling_seed,
+        sampling_seeds=sampling_seeds,
         positions=positions,
         draft_step=draft_step,
     )
