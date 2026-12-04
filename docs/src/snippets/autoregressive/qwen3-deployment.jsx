@@ -337,8 +337,6 @@ export const Qwen3Deployment = () => {
       cmd += ' \\\n  --tool-call-parser qwen';
     }
 
-    // Measured on H200: without mixed chunking the scheduler drains the prefill queue before any decode
-    // step, so with a reasoning parser the first visible token waits for the whole wave.
     if (modelsize === '32b' && hardware === 'h200') {
       cmd += ' \\\n  --enable-mixed-chunk';
     }
