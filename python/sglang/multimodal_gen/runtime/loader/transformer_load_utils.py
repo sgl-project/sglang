@@ -933,6 +933,7 @@ def _resolve_weight_override_quantization(
     safetensors_list: list[str],
     reverse_param_names_mapping: dict,
     quant_ignore_remap: dict,
+    param_names_mapping: Optional[dict] = None,
 ) -> tuple[Optional[QuantizationConfig], bool]:
     """Resolve declarations carried by the materialized replacement weight set."""
     component_model_path = os.path.dirname(safetensors_list[0])
@@ -946,6 +947,7 @@ def _resolve_weight_override_quantization(
     declaration = config_spec.config if config_spec is not None else None
     header_quant_config = None
     detected_quantized_tensors = False
+    tensor_dtypes: dict[str, str] = {}
 
     for safetensors_file in safetensors_list:
         metadata = get_metadata_from_safetensors_file(safetensors_file) or {}
@@ -983,14 +985,16 @@ def _resolve_weight_override_quantization(
 
         with safe_open(safetensors_file, framework="pt", device="cpu") as checkpoint:
             for key in checkpoint.keys():
+                tensor_dtypes[key] = checkpoint.get_slice(key).get_dtype()
                 if key.endswith((".weight_scale", ".input_scale", ".comfy_quant")):
                     detected_quantized_tensors = True
-                    break
-                if key.endswith(".weight") and checkpoint.get_slice(
-                    key
-                ).get_dtype() in ("F8_E4M3", "I8", "U8"):
+                if key.endswith(".weight") and tensor_dtypes[key] in (
+                    "F8_E4M3",
+                    "F8_E5M2",
+                    "I8",
+                    "U8",
+                ):
                     detected_quantized_tensors = True
-                    break
 
     if declaration is not None:
         if "quant_method" not in declaration:
@@ -1023,6 +1027,21 @@ def _resolve_weight_override_quantization(
             logger.info(
                 "Detected LightX2V Qwen-Image rowwise FP8 checkpoint (%d layers)",
                 len(description_config.fp8_layers),
+            )
+    if description_config is None and detected_quantized_tensors:
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+            build_comfy_legacy_fp8_config,
+        )
+
+        description_config = build_comfy_legacy_fp8_config(
+            tensor_dtypes, param_names_mapping or {}
+        )
+        if description_config is not None:
+            marker = next(iter(description_config.layer_markers.values()))
+            logger.info(
+                "Detected ComfyUI %s checkpoint (%d FP8 layers)",
+                "fp8_scaled" if marker["_legacy_scale"] else "fp8_e4m3fn",
+                len(description_config.layer_markers),
             )
     return (
         description_config,
@@ -1075,6 +1094,7 @@ def _resolve_quant_config(
             safetensors_list,
             reverse_param_names_mapping_dict,
             quant_ignore_remap_dict,
+            arch_config.param_names_mapping,
         )
 
     # priority: explicit --quantization flag (e.g. mxfp8, mxfp4_npu, modelslim)
