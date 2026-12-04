@@ -134,6 +134,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +285,9 @@ class PrefillBootstrapQueue:
     Store the requests in bootstrapping
     """
 
+    corrector_context: Optional[CorrectorContext] = None
+    corrector_on_wire: bool = False
+
     def __init__(
         self,
         token_to_kv_pool: KVCache,
@@ -297,11 +301,15 @@ class PrefillBootstrapQueue:
         scheduler_stage_metrics: SchedulerStageMetricsRecorder,
         transfer_backend: TransferBackend,
         draft_kv_ring: Optional[DFlashDraftKVRing],
+        corrector_context: Optional[CorrectorContext] = None,
+        corrector_on_wire: bool = False,
     ):
         parallel = get_parallel()
         self.token_to_kv_pool = token_to_kv_pool
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self.draft_kv_ring = draft_kv_ring
+        self.corrector_context = corrector_context
+        self.corrector_on_wire = corrector_on_wire
         self.is_mla_backend = is_mla_backend(token_to_kv_pool)
         self.metadata_buffers = metadata_buffers
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
@@ -507,6 +515,8 @@ class PrefillBootstrapQueue:
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
+            corrector_context=self.corrector_context,
+            empty_corrector_context=self.corrector_on_wire,
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -2198,6 +2208,12 @@ class SchedulerDisaggregationPrefillMixin:
                     return None
                 return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
 
+            def _corrector_ring_payload():
+                context = self.disagg_prefill_bootstrap_queue.corrector_context
+                if context is None:
+                    return None
+                return context.transfer_rows(int(req.kv.req_pool_idx), seq_len)
+
             def _request_row_payload():
                 return np.array([req.kv.req_pool_idx], dtype=np.int32)
 
@@ -2215,6 +2231,7 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                 StateType.SWA_RING: _swa_ring_payload,
                 StateType.DRAFT_RING: _draft_ring_payload,
+                StateType.CORRECTOR_RING: _corrector_ring_payload,
                 StateType.DSV4_REQUEST_STATE: _request_state_payload,
                 StateType.REQUEST_ROW: _request_row_payload,
                 StateType.BLOCK_SCALE: _full_kv_pages_payload,
