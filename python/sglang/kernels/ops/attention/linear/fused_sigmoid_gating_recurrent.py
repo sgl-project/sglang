@@ -23,6 +23,7 @@ _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
+_is_sm120 = is_cuda() and get_device_sm() == 120
 
 
 def _select_recurrent_launch_config(
@@ -85,6 +86,17 @@ def _select_recurrent_launch_config(
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
+    if (
+        _is_sm120
+        and target_verify
+        and not is_kda
+        and 0 < n <= 16
+        and k == 128
+        and v == 128
+    ):
+        # RTX PRO 6000, 32 value heads, 4..8-token verify: BV=8 is 24% faster than
+        # BV=32 and bit-identical to it; BV=4 is faster still but not bit-identical.
+        return 8, 1
     if (
         _is_sm103
         and is_kda
