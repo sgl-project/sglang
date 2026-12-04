@@ -20,6 +20,16 @@ from .utils import (
     MSCCLPPRankMajorLatencyDispatchOutput,
 )
 
+# max_running_requests is unresolved at model construction; resolve_max_num_reqs
+# caps the default per-DP-worker value at 4096.
+_DEFAULT_MAX_RUNNING_REQUESTS_PER_WORKER = 4096
+
+# MSCCL++ latency dispatch maximum: 128 worker blocks plus 2 control blocks.
+_SHARED_EXPERTS_OVERLAP_DISPATCH_BLOCKS = 130
+# Conservative cut from the default 128 combine blocks, leaving SMs in case
+# shared experts still run during combine; small batches showed little slowdown.
+_SHARED_EXPERTS_OVERLAP_COMBINE_BLOCKS = 32
+
 
 class _MSCCLPPDispatcherImplBase(ABC):
     @abstractmethod
@@ -83,33 +93,60 @@ class _MSCCLPPDispatcherImplLowLatency(_MSCCLPPDispatcherImplBase):
             attn_tp_size=attn_tp_size,
         )
 
-    @classmethod
-    def _resolve_runtime_decode_capacity(cls, attn_tp_size: int) -> int:
+    @staticmethod
+    def _resolve_decode_tokens_per_request() -> int:
         from sglang.srt.runtime_context import (
-            get_exec,
             get_spec,
             max_speculative_num_draft_tokens,
         )
+
+        if not SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_speculative():
+            return 1
+
+        num_tokens_per_request = max_speculative_num_draft_tokens()
+        if num_tokens_per_request is None:
+            raise ValueError(
+                "MSCCL++ requires speculative_num_draft_tokens to be resolved "
+                "before allocating the communicator"
+            )
+        return num_tokens_per_request
+
+    @classmethod
+    def _resolve_runtime_decode_capacity(cls, attn_tp_size: int) -> int:
+        from sglang.srt.runtime_context import get_exec
 
         cuda_graph_config = get_exec().graph.cuda_graph_config
         if cuda_graph_config is None:
             return 0
 
-        spec = get_spec()
-        num_tokens_per_bs = 1
-        if SpeculativeAlgorithm.from_string(
-            spec.speculative_algorithm
-        ).is_speculative():
-            num_tokens_per_bs = max_speculative_num_draft_tokens()
-            if num_tokens_per_bs is None:
-                raise ValueError(
-                    "MSCCL++ requires speculative_num_draft_tokens to be resolved "
-                    "before allocating the communicator"
-                )
+        return cls._resolve_capacity_per_attention_tp(
+            num_tokens=cls._resolve_decode_tokens_per_request()
+            * cuda_graph_config.decode.max_bs,
+            attn_tp_size=attn_tp_size,
+        )
+
+    @classmethod
+    def _resolve_running_requests_capacity(
+        cls,
+        attn_tp_size: int,
+        attn_dp_size: int,
+    ) -> int:
+        """Resolve the per-rank capacity of an eager decode over all running requests."""
+        from sglang.srt.runtime_context import get_schedule
+
+        # Split the global limit across DP workers like resolve_max_num_reqs.
+        max_running_requests = get_schedule().max_running_requests
+        if max_running_requests is None:
+            num_requests_per_worker = _DEFAULT_MAX_RUNNING_REQUESTS_PER_WORKER
+        else:
+            num_requests_per_worker = max(1, max_running_requests // attn_dp_size)
 
         return cls._resolve_capacity_per_attention_tp(
-            num_tokens_per_bs * cuda_graph_config.decode.max_bs,
-            attn_tp_size,
+            num_tokens=num_requests_per_worker
+            * cls._resolve_decode_tokens_per_request(),
+            attn_tp_size=attn_tp_size,
         )
 
     @classmethod
@@ -220,8 +257,16 @@ class _MSCCLPPDispatcherImplLowLatency(_MSCCLPPDispatcherImplBase):
         self._decode_capacity = self._resolve_runtime_decode_capacity(
             self._attn_tp_size
         )
+        # Decode batches above the CUDA graph max_bs run eagerly.
+        self._running_requests_capacity = self._resolve_running_requests_capacity(
+            attn_tp_size=self._attn_tp_size,
+            attn_dp_size=int(parallel.attn_dp_size),
+        )
         self._allocation_capacity = max(
-            0, self._prefill_capacity, self._decode_capacity
+            0,
+            self._prefill_capacity,
+            self._decode_capacity,
+            self._running_requests_capacity,
         )
 
         if self._allocation_capacity == 0:
@@ -238,7 +283,14 @@ class _MSCCLPPDispatcherImplLowLatency(_MSCCLPPDispatcherImplBase):
             output_layout == MSCCLPPEPLayout.RANK_MAJOR
             and envs.SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP.get()
         )
-        num_blocks = (130, 32) if self.overlap_enabled else None
+        num_blocks = (
+            (
+                _SHARED_EXPERTS_OVERLAP_DISPATCH_BLOCKS,
+                _SHARED_EXPERTS_OVERLAP_COMBINE_BLOCKS,
+            )
+            if self.overlap_enabled
+            else None
+        )
 
         (
             self._ep_group,
@@ -262,15 +314,22 @@ class _MSCCLPPDispatcherImplLowLatency(_MSCCLPPDispatcherImplBase):
         self._active_capacity = None
 
     def _select_active_capacity(self, num_tokens: int) -> int:
-        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+        from sglang.srt.layers.dp_attention import (
+            get_dp_global_num_tokens,
+            is_dp_attention_enabled,
+        )
 
-        global_num_tokens = get_dp_global_num_tokens()
-        if global_num_tokens is not None and len(global_num_tokens) > 1:
+        if is_dp_attention_enabled():
+            # DP ranks run different batches; size every rank from the gathered max.
+            global_num_tokens = get_dp_global_num_tokens()
+            assert global_num_tokens, (
+                "MSCCL++ EP with DP attention requires per-rank DP token counts"
+            )
             active_capacity = self._resolve_capacity_per_attention_tp(
-                max((int(value) for value in global_num_tokens), default=0),
-                self._attn_tp_size,
+                max(int(value) for value in global_num_tokens), self._attn_tp_size
             )
         else:
+            # Without DP attention every rank holds the same row count.
             active_capacity = num_tokens
 
         if active_capacity > self._allocation_capacity:
@@ -413,11 +472,7 @@ class MSCCLPPDispatcher(BaseDispatcher):
         return self._dispatcher
 
     def close(self) -> None:
-        """Drop this dispatcher's ownership after all EP ranks finish CUDA work.
-
-        Release captured graphs and borrowed outputs before closing dispatchers
-        and clearing their shared resources.
-        """
+        """Drop this layer's ownership of the shared MSCCL++ communicator."""
         if self._active_dispatcher is not None:
             raise RuntimeError("MSCCLPPDispatcher.close called before combine")
         if self._dispatcher is not None:

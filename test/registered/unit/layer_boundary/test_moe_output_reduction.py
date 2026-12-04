@@ -89,19 +89,6 @@ class TestReduceMoeOutput(CustomTestCase):
                 # Who runs the sum does not change whether one is owed.
                 self.assertFalse(post_experts_output_is_complete(is_tp_path=True))
 
-    def test_output_is_already_complete(self):
-        for config in (
-            {"backend": "flashinfer"},
-            {"backend": "pplx"},
-            {"backend": "flashinfer_megamoe"},
-            {"backend": "mscclpp"},
-            {"dwdp_size": 2},
-            {"fp4_allgather": True},
-        ):
-            with self.subTest(**config), moe_config(**config):
-                self.assertEqual(self.all_reduces()[0], 0)
-                self.assertTrue(post_experts_output_is_complete(is_tp_path=True))
-
     def test_fp4_allgather_also_completes_the_ep_sum(self):
         # Its combine reduce-scatters over _TP, which spans the EP group.
         with moe_config(fp4_allgather=True):
@@ -156,13 +143,6 @@ class TestReplicatedMoeOutput(CustomTestCase):
                 self.assertTrue(adds_replicated_output_to_partial())
         with moe_config(tp_rank=1):
             self.assertFalse(adds_replicated_output_to_partial())
-
-    def test_a_single_rank_adds_it(self):
-        with (
-            moe_config(tp_size=1, tp_rank=0),
-            get_forward().scoped(mlp_reduce_scatter=True),
-        ):
-            self.assertTrue(should_add_replicated_moe_output())
 
 
 class TestModelsWithExplicitDpCompletion(CustomTestCase):

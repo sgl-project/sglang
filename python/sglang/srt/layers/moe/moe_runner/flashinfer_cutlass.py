@@ -43,13 +43,13 @@ from sglang.srt.utils.device import is_sm120
 from sglang.srt.utils.triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
-        MSCCLPPRankMajorLatencyCombineInput,
-        MSCCLPPRankMajorLatencyDispatchOutput,
-    )
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
         FlashinferCombineInput,
         FlashinferDispatchOutput,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+        MSCCLPPRankMajorLatencyCombineInput,
+        MSCCLPPRankMajorLatencyDispatchOutput,
     )
     from sglang.srt.layers.moe.token_dispatcher.standard import (
         StandardCombineInput,
@@ -441,11 +441,11 @@ class FlashInferCutlassRunnerCore(MoeRunnerCore):
                 "LoRA hooks are not supported by the FlashInfer CUTLASS MoE runner"
             )
         assert isinstance(quant_info, FlashInferCutlassMoeQuantInfo), (
-            "Unexpected quant_info type for flashinfer_cutlass: " f"{type(quant_info)}"
+            f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
         )
-        assert (
-            not self.config.apply_router_weight_on_input
-        ), "apply_router_weight_on_input is not supported for FlashInfer CUTLASS"
+        assert not self.config.apply_router_weight_on_input, (
+            "apply_router_weight_on_input is not supported for FlashInfer CUTLASS"
+        )
 
         output = _run_flashinfer_cutlass(
             dispatch_output=runner_input,

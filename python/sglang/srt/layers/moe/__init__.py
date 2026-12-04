@@ -55,8 +55,6 @@ __all__ = [
     "post_experts_reduction_group",
     "post_experts_sum_is_one_all_reduce",
     "reduce_moe_output",
-    "get_mscclpp_mode",
-    "is_mscclpp_ll_rank_major",
     "should_skip_post_experts_all_reduce",
     "should_use_dp_reduce_scatterv",
     "should_use_flashinfer_cutlass_moe_fp4_allgather",

@@ -69,7 +69,6 @@ from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.test.test_utils import publish_build_topology
 
 DTYPE = torch.bfloat16
-MSCCLPP_LL_HIDDEN_SIZES = (1024, 2048, 4096, 4352, 6656, 7168, 8192, 8704, 9216)
 
 
 class BenchmarkConfig(msgspec.Struct, frozen=True):
@@ -183,10 +182,6 @@ def initialize_distributed(tokens_per_rank: int) -> tuple[int, int, int]:
 
 
 def validate_args(args: argparse.Namespace, world_size: int) -> None:
-    if args.hidden_size not in MSCCLPP_LL_HIDDEN_SIZES:
-        raise ValueError(
-            f"--hidden-size must be one of {MSCCLPP_LL_HIDDEN_SIZES} for MSCCL++ LL"
-        )
     if args.num_experts <= 0 or args.num_experts % world_size:
         raise ValueError("--num-experts must be positive and divisible by world size")
     if not 0 < args.top_k <= args.num_experts:
@@ -1006,6 +1001,8 @@ def run_rank_major(
                 if rank == 0:
                     print(f"Finished {name}.", flush=True)
             finally:
+                # Sync all ranks and drop graphs and outputs before releasing
+                # the shared MSCCL++ resources.
                 synchronize()
                 if graph is not None:
                     graph.reset()
@@ -1212,6 +1209,8 @@ def run_expert_major(
                 config.phase_repeats,
             )
         finally:
+            # Sync all ranks and drop graphs and outputs before releasing
+            # the shared MSCCL++ resources.
             synchronize()
             if graph is not None:
                 graph.reset()
