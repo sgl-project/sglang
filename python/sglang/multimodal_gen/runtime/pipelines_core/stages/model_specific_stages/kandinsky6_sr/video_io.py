@@ -171,10 +171,16 @@ def to_output_video(video: torch.Tensor) -> torch.Tensor:
     The framework writers truncate ``(x * 255)`` to uint8.  fp16 halves the memory of a
     large clip, but a plain ``k / 255`` stored in fp16 truncates to ``k - 1`` for over half
     of the values when a consumer upcasts before multiplying.  ``(k + 0.5) / 255`` stays
-    inside the bucket of ``k`` in every evaluation order.  Converted in frame chunks to
-    bound the float32 temporaries.
+    inside the bucket of ``k`` in every evaluation order.  For CPU uint8 clips the normalized result can be
+    formed directly in its final fp16 allocation.
     """
     channels, frames, height, width = video.shape
+    if video.device.type == "cpu" and video.dtype == torch.uint8:
+        # Both a byte and its half-integer midpoint are exactly representable in fp16.
+        output = video.to(dtype=torch.float16, memory_format=torch.contiguous_format)
+        output.add_(0.5).div_(255.0)
+        return output.unsqueeze(0)
+
     out = torch.empty((1, channels, frames, height, width), dtype=torch.float16)
     for start in range(0, frames, OUTPUT_FRAME_CHUNK):
         chunk = video[:, start : start + OUTPUT_FRAME_CHUNK]
