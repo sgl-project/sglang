@@ -2872,6 +2872,54 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
                     handle_a2a_moe(self._make_args())
 
 
+class TestDisableCudaPerfBoost(CustomTestCase):
+    """--disable-cuda-perf-boost sets CUDA_DISABLE_PERF_BOOST before CUDA init."""
+
+    _ENV_KEY = "CUDA_DISABLE_PERF_BOOST"
+
+    def _run(self, enabled, preset=None):
+        from sglang.srt.arg_groups.platform_hook import handle_disable_cuda_perf_boost
+
+        server_args = ServerArgs(model_path="dummy", disable_cuda_perf_boost=enabled)
+        env = {} if preset is None else {self._ENV_KEY: preset}
+        with patch.dict(os.environ, env):
+            if preset is None:
+                os.environ.pop(self._ENV_KEY, None)
+            handle_disable_cuda_perf_boost(server_args)
+            return os.environ.get(self._ENV_KEY)
+
+    def test_off_by_default_leaves_env_unset(self):
+        self.assertIsNone(self._run(False))
+
+    def test_flag_sets_env(self):
+        self.assertEqual(self._run(True), "1")
+
+    def test_explicit_user_value_wins(self):
+        self.assertEqual(self._run(True, preset="0"), "0")
+
+    def test_cli_flag_parses(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        args = parser.parse_args(["--model-path", "dummy", "--disable-cuda-perf-boost"])
+        self.assertTrue(ServerArgs.from_cli_args(args).disable_cuda_perf_boost)
+
+    def test_hip_skips_env_and_warns(self):
+        with override_platform(is_hip=True):
+            with self.assertLogs(
+                "sglang.srt.arg_groups.platform_hook", level="WARNING"
+            ) as logs:
+                self.assertIsNone(self._run(True))
+        self.assertTrue(any("AMD/HIP" in line for line in logs.output))
+
+    def test_runs_first_in_the_resolution_pipeline(self):
+        # Later steps may initialize CUDA; the driver reads the variable then.
+        from sglang.srt.arg_groups import pipeline
+
+        source = Path(pipeline.__file__).read_text()
+        first = source.index("run_hook(handle_disable_cuda_perf_boost")
+        self.assertEqual(first, source.index("run_hook("))
+
+
 class TestPortArgs(unittest.TestCase):
     @patch("sglang.srt.server_args.tempfile.NamedTemporaryFile")
     def test_init_new_standard_case(self, mock_temp_file):
