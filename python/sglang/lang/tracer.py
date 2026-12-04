@@ -37,8 +37,10 @@ def extract_prefix_by_tracing(program, backend):
     try:
         with TracingScope(tracer):
             tracer.ret_value = program.func(tracer, **arguments)
-    except (StopTracing, TypeError, AttributeError):
-        # Some exceptions may not be caught
+    except Exception:
+        # Best effort: the dummy arguments have no value, so the program can
+        # fail in any way (e.g. KeyError on a dict lookup keyed by an argument).
+        # Keep the constant prefix collected before that point.
         pass
 
     # Run and cache prefix
