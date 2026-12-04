@@ -128,5 +128,108 @@ class TestFlashInferPostCaptureState(CustomTestCase):
         self.assertEqual(torch.count_nonzero(output).item(), 0)
 
 
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+    "Checks FlashInfer BF16 MTP on SM90",
+)
+class TestFlashInferSm90BF16MTP(CustomTestCase):
+    def test_bf16_verify_matches_fp32_and_replays_without_mutating_live_state(self):
+        torch.manual_seed(20261204)
+        kernel = FlashInferGDNKernel()
+        steps, heads, v_heads, dim = 4, 2, 8, 128
+
+        def rand(*shape):
+            return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+
+        def relative_rms(actual, expected):
+            error = (actual.float() - expected.float()).square().mean().sqrt()
+            scale = expected.float().square().mean().sqrt().clamp_min(1e-8)
+            return (error / scale).item()
+
+        for batch in (1, 4, 128):
+            with self.subTest(batch=batch):
+                q = rand(1, batch * steps, heads, dim)
+                k = rand(1, batch * steps, heads, dim)
+                v = rand(1, batch * steps, v_heads, dim)
+                a, b = rand(batch * steps, v_heads), rand(batch * steps, v_heads)
+                states = rand(batch + 1, v_heads, dim, dim) * 0.1
+                before = states.clone()
+                indices = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+                if batch > 1:
+                    indices[-1] = -1
+                workspace = torch.zeros(
+                    batch + 2,
+                    steps,
+                    v_heads,
+                    dim,
+                    dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                kwargs = dict(
+                    A_log=torch.randn(v_heads, device="cuda") * 0.2,
+                    dt_bias=torch.randn(v_heads, device="cuda") * 0.2,
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    cache_indices=indices,
+                    query_start_loc=torch.arange(
+                        0,
+                        (batch + 1) * steps,
+                        steps,
+                        device="cuda",
+                        dtype=torch.int32,
+                    ),
+                    intermediate_state_indices=indices,
+                    cache_steps=steps,
+                    retrieve_parent_token=None,
+                )
+                actual = kernel.target_verify(
+                    ssm_states=states,
+                    intermediate_states_buffer=workspace,
+                    **kwargs,
+                )
+                reference_states = before.float()
+                reference_workspace = torch.zeros_like(workspace, dtype=torch.float32)
+                expected = kernel.target_verify(
+                    ssm_states=reference_states,
+                    intermediate_states_buffer=reference_workspace[:batch],
+                    **kwargs,
+                )
+                active = batch if batch == 1 else batch - 1
+                self.assertLess(
+                    relative_rms(
+                        actual[:, : active * steps], expected[:, : active * steps]
+                    ),
+                    0.02,
+                )
+                self.assertLess(
+                    relative_rms(workspace[:active], reference_workspace[:active]), 0.02
+                )
+                torch.testing.assert_close(states, before, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    reference_states, before.float(), rtol=0, atol=0
+                )
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = kernel.target_verify(
+                        ssm_states=states,
+                        intermediate_states_buffer=workspace,
+                        **kwargs,
+                    )
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(
+                    captured[:, : active * steps],
+                    actual[:, : active * steps],
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(states, before, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     unittest.main()

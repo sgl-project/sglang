@@ -34,6 +34,7 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._verify_intermediate_buffers = {}
+    kernel._mtp_bf16_fn = None
     kernel._alignment_fallback_warned = False
     return kernel
 

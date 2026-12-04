@@ -2,7 +2,7 @@
 
 Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
-SM90 (Hopper): full support — decode, prefill, MTP.  State dtype: fp32.
+SM90 (Hopper): full support — decode, prefill, MTP; FP32 or BF16 state.
 SM100 (Blackwell): full support — decode, prefill, MTP.
 
 Requires flashinfer >= 0.6.14.
@@ -294,8 +294,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if self._mtp_fn is None:
             raise RuntimeError("FlashInfer GDN MTP (verify) kernel is unavailable.")
 
-        if self.use_state_pool and mtp_bf16_fn is not None:
-            # Adapt bf16 kernel to fp32 kernel interface so target_verify needs no branching.
+        self._mtp_bf16_fn = None
+        if mtp_bf16_fn is not None:
+            # Adapt the BF16 kernel to the common verify interface.
             def _mtp_bf16_adapted(
                 q,
                 k,
@@ -326,7 +327,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 )
                 return out, None
 
-            self._mtp_fn = _mtp_bf16_adapted
+            self._mtp_bf16_fn = _mtp_bf16_adapted
 
         logger.info("Using FlashInfer GDN kernels")
 
@@ -844,7 +845,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         intermediate_states_buffer_mtp = intermediate_states_buffer
         copy_verify_intermediate_back = False
         if intermediate_states_buffer is not None and (
-            self.use_state_pool or stable_rows
+            self.use_state_pool or stable_rows or ssm_states.dtype == torch.bfloat16
         ):
             # FlashInfer writes positional rows; isolate them in exact-B scratch.
             (
@@ -901,7 +902,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             "verify_cache_indices", cache_indices
         )
 
-        output_fi, _ = self._mtp_fn(
+        # Hopper also supports BF16 MTP: dispatch by state dtype, not GPU family.
+        mtp_fn = self._mtp_fn
+        if ssm_states.dtype == torch.bfloat16 and self._mtp_bf16_fn is not None:
+            mtp_fn = self._mtp_bf16_fn
+        output_fi, _ = mtp_fn(
             q=query_mtp,
             k=key_mtp,
             v=value_mtp,
