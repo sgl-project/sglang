@@ -24,11 +24,13 @@ from sglang.srt.configs.model_config import (
     load_decision_config,
     register_model_config_factory,
 )
+from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
 )
+from sglang.srt.hf_transformers import get_config
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -267,6 +269,27 @@ class TestDefaultContextLength(CustomTestCase):
             worst_input = (window + 1) * MAX_PAGE_PROMPT_TOKENS + 64
             self.assertLessEqual(ask + worst_input, context, window)
             self.assertGreaterEqual(ask, window * 8000, window)
+
+
+class TestNemotronLabsDiffusionConfig(CustomTestCase):
+    def test_native_config_does_not_execute_checkpoint_code(self):
+        with TemporaryDirectory() as directory:
+            payload = {
+                "model_type": "nemotron_labs_diffusion",
+                "architectures": ["NemotronLabsDiffusionModel"],
+                "auto_map": {"AutoConfig": "not_installed.Config"},
+                "rope_scaling": {
+                    "type": "yarn",
+                    "factor": 16,
+                    "original_max_position_embeddings": 16384,
+                },
+            }
+            with open(os.path.join(directory, "config.json"), "w") as f:
+                json.dump(payload, f)
+            config = get_config(directory, trust_remote_code=False)
+            self.assertIsInstance(config, NemotronLabsDiffusionConfig)
+            self.assertEqual(config.rope_parameters["rope_type"], "yarn")
+            self.assertNotIn("type", config.rope_parameters)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,8 @@ from sglang.srt.platforms.device_mixin import (
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
-from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -98,6 +99,16 @@ _CUDA_ALIKE = [
 
 class TestDeviceMixin(CustomTestCase):
     """Tests for DeviceMixin base class."""
+
+    def test_sail_detection_keeps_hip_context_uninitialized(self):
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_name") as get_device_name,
+        ):
+            self.assertFalse(is_sail_available.__wrapped__())
+            self.assertFalse(is_sail.__wrapped__())
+            get_device_name.assert_not_called()
 
     def test_platform_identity_methods(self):
         """Each platform type returns True for its identity method."""

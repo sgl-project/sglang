@@ -69,6 +69,18 @@ def test_shell_rejects_unsupported_options_and_collisions(tools):
         registry(tools)
 
 
+def test_deferred_tool_name_cannot_collide_with_a_shell_alias():
+    """Shell reserves its public alias even when the colliding function is deferred."""
+    from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+
+    request = ResponsesRequest(
+        input="Hi",
+        tools=[SHELL, {"type": "function", "name": "bash", "defer_loading": True}],
+    )
+    with pytest.raises(ValueError, match="colliding tool name"):
+        MiniCPMToolAdapter.from_request(request, tool_call_parser="beam")
+
+
 def test_shell_is_not_enabled_on_other_models():
     serving = make_serving()
     serving.tokenizer_manager.generate_request = generate = Mock()

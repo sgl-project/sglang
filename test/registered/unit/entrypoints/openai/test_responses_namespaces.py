@@ -228,5 +228,144 @@ def test_namespace_beam_generation_and_continuation(stream, kind, choice):
         asyncio.run(run())
 
 
+@pytest.fixture
+def minicpm_serving(monkeypatch):
+    serving = make_serving(model_type="minicpm5_moe")
+    serving.tool_call_parser = "minicpm5"
+    serving.enable_response_store = True
+    offered = []
+
+    async def generate(adapted, raw_request):
+        yield engine_chunk("Hello", finish=True)
+
+    def render(chat_request, is_multimodal):
+        offered.append([t.function.name for t in chat_request.tools or []])
+        return MessageProcessingResult(
+            prompt="hi",
+            prompt_ids=[1],
+            image_data=None,
+            video_data=None,
+            audio_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+    monkeypatch.setattr(serving, "_apply_conversation_template", render)
+    monkeypatch.setattr(serving.tokenizer_manager, "generate_request", generate)
+    return serving, offered
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_minicpm_search_only_exposes_loaded_members(minicpm_serving, stored):
+    """A named choice can use a deferred member only after search has returned it."""
+    serving, offered = minicpm_serving
+    weather, clock = namespace(), namespace(name="clock")
+    declared = {
+        **weather,
+        "tools": weather["tools"] + clock["tools"],
+        "defer_loading": True,
+    }
+    choice = {"type": "function", "name": "clock", "namespace": "office"}
+
+    def search(result):
+        return {
+            "type": "tool_search_output",
+            "call_id": "find_" + result["tools"][0]["name"],
+            "tools": [result],
+        }
+
+    user = {"role": "user", "content": "Hi"}
+    first_input = [search(weather), user]
+
+    async def run():
+        first = await serving.create_responses(
+            ResponsesRequest(model="x", tools=[declared], input=first_input, store=True)
+        )
+        assert offered[-1] == ["office__weather"]
+        assert len(first.model_dump()["tools"][0]["tools"]) == 2
+        previous = first.id if stored else None
+        history = [] if stored else first_input
+
+        async def named(items):
+            return await serving.create_responses(
+                ResponsesRequest(
+                    model="x",
+                    tools=[declared],
+                    input=history + items,
+                    previous_response_id=previous,
+                    tool_choice=choice,
+                    store=False,
+                )
+            )
+
+        missing = await named([user])
+        assert missing.status_code == 400
+        assert json.loads(missing.body)["error"]["param"] == "tool_choice"
+        response = await named([search(clock), user])
+        assert response.status == "completed"
+        assert offered[-1] == ["office__weather", "office__clock"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"type": "function", "name": "f"},
+        1,
+        [42],
+        [{"type": "namespace", "name": "n", "tools": [42]}],
+    ],
+)
+def test_minicpm_invalid_search_tools_returns_400(invalid):
+    """Malformed search output is a request error, even if no tools were declared."""
+    serving = make_serving(model_type="minicpm5_moe")
+    response = asyncio.run(
+        serving.create_responses(
+            ResponsesRequest(
+                model="x",
+                input=[
+                    {"type": "tool_search_output", "call_id": "find", "tools": invalid},
+                    {"role": "user", "content": "Hi"},
+                ],
+            )
+        )
+    )
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["param"] == "tools"
+
+
+def test_minicpm_text_stream_skips_tool_event_translation(minicpm_serving, monkeypatch):
+    """Pure text streams preserve the SSE lifecycle without visiting the tools hook."""
+    from sglang.srt.entrypoints.openai.responses_tools.beam import BeamToolAdapter
+
+    serving, _ = minicpm_serving
+
+    def unexpected(*args):
+        pytest.fail("pure text SSE should not invoke the built-in tool translator")
+
+    monkeypatch.setattr(BeamToolAdapter, "event", unexpected)
+
+    async def run():
+        stream = await serving.create_responses(
+            ResponsesRequest(model="x", stream=True, input="Hi")
+        )
+        events = event_payloads([event async for event in stream])
+        assert (
+            "".join(
+                event["delta"]
+                for event in events
+                if event["type"] == "response.output_text.delta"
+            )
+            == "Hello"
+        )
+        assert events[-1]["type"] == "response.completed"
+        assert [event["sequence_number"] for event in events] == list(
+            range(len(events))
+        )
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

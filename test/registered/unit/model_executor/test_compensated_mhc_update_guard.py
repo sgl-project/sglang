@@ -1,6 +1,7 @@
 """Weight-update entry points refuse a model carrying compensated-mHC derived
 weight caches before any weight is written."""
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -36,7 +37,9 @@ class TestCompensatedMhcUpdateGuard(CustomTestCase):
                     setattr(model[0], field, (torch.ones(1), torch.zeros(1)))
                     model.load_weights = Mock()
                     updater = SimpleNamespace(
-                        get_model=lambda: model, _assert_weight_cache_inactive=Mock()
+                        get_model=lambda: model,
+                        _assert_weight_cache_inactive=Mock(),
+                        weight_scope=contextlib.nullcontext,
                     )
                     with patch(
                         "sglang.srt.model_executor.model_runner_components.weight_updater.default_weight_loader"

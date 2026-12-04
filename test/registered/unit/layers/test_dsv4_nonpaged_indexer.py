@@ -431,18 +431,23 @@ class TestChunkedPagedDecode(CustomTestCase):
                 (q[0].shape[0], width), dtype=torch.float32
             )
         )
-        return deep_gemm, MagicMock()
+        selector = MagicMock(can_overlap_streams=True)
+        selector.amax_blocks.side_effect = lambda _logits, lens, _nblocks, topk_blocks: (
+            torch.zeros((lens.shape[0], topk_blocks), dtype=torch.int32)
+        )
+        return deep_gemm, selector
 
-    def _assert_chunked_calls(self, deep_gemm, topk):
+    def _assert_chunked_calls(self, deep_gemm, selector):
         self.assertEqual(deep_gemm.call_count, len(self.chunks))
         for call, plan in zip(deep_gemm.call_args_list, self.plans):
             self.assertIs(call.args[5], plan)
             self.assertIsInstance(call.args[5], torch.Tensor)
+        topk = selector.paged_from_metadata
         self.assertEqual(
             [call.kwargs["rows"] for call in topk.call_args_list], self.chunks
         )
         for call, plan in zip(topk.call_args_list, self.topk_plans):
-            self.assertIs(call.kwargs["topk_metadata"], plan)
+            self.assertIs(call.kwargs["plan"], plan)
 
     def test_candidate_publisher_takes_one_schedule_per_call(self):
         from sglang.srt.layers.attention.dsv4.v41_indexer import sparse_table as mod
@@ -451,26 +456,19 @@ class TestChunkedPagedDecode(CustomTestCase):
         backend = object.__new__(mod.SparseTableBackend)
         backend.token_to_kv_pool = None
         backend.topk_blocks = 2
-        deep_gemm, topk = self._mocks()
+        deep_gemm, selector = self._mocks()
+        backend.selector = selector
         event = MagicMock()
         stream = MagicMock()
         with (
             patch.object(mod, "get_deep_gemm_decode_data", return_value=data),
             patch.object(mod, "deep_gemm_fp4_paged_mqa_logits", deep_gemm),
-            patch.object(mod, "topk_transform_paged_from_metadata", topk),
             patch.object(
                 mod,
                 "candidate_row_lens",
                 side_effect=lambda lens, _topk: (
                     torch.ones_like(lens),
                     lens.clone(),
-                ),
-            ),
-            patch.object(
-                mod,
-                "amax_topk_blocks",
-                side_effect=lambda _logits, lens, _nblocks, topk_blocks: torch.zeros(
-                    (lens.shape[0], topk_blocks), dtype=torch.int32
                 ),
             ),
             patch.object(
@@ -488,7 +486,7 @@ class TestChunkedPagedDecode(CustomTestCase):
         ):
             table = backend.publish_decode(inputs)
 
-        self._assert_chunked_calls(deep_gemm, topk)
+        self._assert_chunked_calls(deep_gemm, selector)
         self.assertEqual(table.blocks.shape, (self.num_rows, backend.topk_blocks))
         self.assertEqual(table.phys_blocks.shape, table.blocks.shape)
         self.assertEqual(table.valid_lens.shape, (self.num_rows,))
@@ -501,15 +499,15 @@ class TestChunkedPagedDecode(CustomTestCase):
         indexer = object.__new__(mod.FullTopKIndexer)
         indexer.token_to_kv_pool = None
         indexer.use_deep_gemm_decode = True
-        deep_gemm, topk = self._mocks()
+        deep_gemm, selector = self._mocks()
+        indexer.selector = selector
         with (
             patch.object(mod, "get_deep_gemm_decode_data", return_value=data),
             patch.object(mod, "deep_gemm_fp4_paged_mqa_logits", deep_gemm),
-            patch.object(mod, "topk_transform_paged_from_metadata", topk),
         ):
             indexer.topk_decode(inputs)
 
-        self._assert_chunked_calls(deep_gemm, topk)
+        self._assert_chunked_calls(deep_gemm, selector)
 
 
 class TestGroupedVerifyRows(CustomTestCase):

@@ -6,7 +6,7 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
-    ROW_PREFIX_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -137,7 +137,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         expected.view(bs, width, VOCAB_SIZE).add_(logit_bias[:, None, :])
 
         class _Record(CustomLogitProcessor):
-            supports_row_prefix = True
+            supports_uncommitted_output_ids = True
 
             def __call__(self, logits, custom_params):
                 seen.append((logits.clone(), custom_params))
@@ -168,7 +168,10 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
         self.assertEqual(
             seen[0][1],
-            [{"req": 1, ROW_PREFIX_KEY: prefix} for prefix in ([], [6], [6, 5])],
+            [
+                {"req": 1, UNCOMMITTED_OUTPUT_IDS_KEY: prefix}
+                for prefix in ([], [6], [6, 5])
+            ],
         )
 
 

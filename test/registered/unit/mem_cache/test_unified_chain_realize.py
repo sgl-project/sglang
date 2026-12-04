@@ -57,7 +57,6 @@ def _allocator(device, chain, lazy):
         max_num_reqs=4,
         enable_mamba_extra_buffer=False,
         enable_mamba_extra_buffer_lazy=False,
-        disable_overlap_schedule=True,
         sliding_window_size=32,
     )
     bundle = build_test_unified_pools(

@@ -210,7 +210,6 @@ class TestRestoreRecordedWhereMovesReadIt(CustomTestCase):
             tree_cache=_restoring_cache(streams),
             forward_stream=streams.forward,
             schedule_stream=streams.schedule,
-            enable_overlap=True,
         )
         device = SimpleNamespace(
             current_stream=lambda: streams.current, stream=streams.on

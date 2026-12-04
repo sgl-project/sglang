@@ -64,9 +64,6 @@ class _Sender:
         self.in_flight = set()
         self.sends = []
 
-    def get_max_transfer_tokens(self):
-        return None
-
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
         self.in_flight.update(pages)
@@ -78,7 +75,6 @@ def _scheduler(cache, allocator, pool):
     scheduler.tree_cache = cache
     scheduler.token_to_kv_pool_allocator = allocator
     scheduler.req_to_token_pool = pool
-    scheduler.enable_overlap = False
     scheduler.enable_staging = False
     scheduler.kv_checksum_computer = None
     scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
@@ -226,7 +222,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
             ):
                 first, second = _drive(backend, (20, 28), sibling=True)
                 self.assertFalse(
@@ -242,7 +240,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
             ):
                 steps = _drive(backend, ends, sibling=False, swa_size=40)
@@ -260,7 +260,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
                 patch(
                     "sglang.srt.disaggregation.prefill._uses_write_through_cache",
