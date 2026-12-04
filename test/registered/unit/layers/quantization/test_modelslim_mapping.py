@@ -93,7 +93,7 @@ class TestModelSlimMapping(CustomTestCase):
             ("deepseek_v41", "DeepseekV4ForCausalLM", False, None, False),
             ("deepseek_v4", "DeepseekV4ForCausalLM", True, None, True),
             ("deepseek_v4", "DeepseekV4ForCausalLM", False, None, False),
-            ("glm5_next", "Glm5NextForConditionalGeneration", True, None, False),
+            ("glm5_next", "Glm5NextForConditionalGeneration", True, None, True),
             ("deepseek_v41", None, True, None, False),  # Same W2, not ModelSlim.
         ):
             hf = SimpleNamespace(model_type=model_type, architectures=[arch])

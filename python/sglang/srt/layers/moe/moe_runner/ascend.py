@@ -232,11 +232,11 @@ class AscendRunnerCore(MoeRunnerCore):
                         linear_beta=config.gemm1_clamp_limit,
                     )
             else:
-                # V4's grouped kernel clamps after SiLU; V4.1 clamps before it.
+                # The grouped kernel clamps after SiLU; V4.1 needs clip-before-SiLU.
                 fused_limit = (
                     swiglu_limit is not None
                     and eager_swiglu_limit is None
-                    and process_model_config().hf_config.model_type == "deepseek_v4"
+                    and process_model_config().hf_config.model_type != "deepseek_v41"
                 )
                 self.activation = NPUSwigluDeepEPKernel(
                     need_quant=is_quant_kernel,
