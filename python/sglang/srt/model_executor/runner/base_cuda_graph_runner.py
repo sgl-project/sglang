@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.environ import envs
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -32,6 +31,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils import ceil_align
 
@@ -97,10 +97,10 @@ def get_decode_graph_row_alignment(
 
 
 def may_pad_verify_graph_rows(model_runner: ModelRunner) -> bool:
-    """SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS from the facts startup sizing also knows;
+    """--speculative-pad-verify-graph-rows from the facts startup sizing also knows;
     the target verify runner adds its attention backend and gather requirement."""
     return (
-        envs.SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS.get()
+        get_spec().speculative_pad_verify_graph_rows
         and model_runner.spec_algorithm.is_speculative()
         and not model_runner.is_draft_worker
         and get_parallel().attn_cp_size == 1

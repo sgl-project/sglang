@@ -154,6 +154,15 @@ class Spec(msgspec.Struct):
             choices=["sgl-kernel", "torch", "flashinfer"],
         ),
     ] = "sgl-kernel"
+    speculative_pad_verify_graph_rows: A[
+        bool,
+        "Under DP attention with attention TP > 1, also capture target-verify CUDA "
+        "graphs at batch sizes whose token rows (batch size x draft tokens) are not a "
+        "multiple of the attention TP size, padding each graph's token rows up to that "
+        "multiple. Without it, such a batch replays the next aligned batch size's graph "
+        "and computes whole dummy requests. Applies to the dsa attention backend; the "
+        "extra graphs cost capture time and graph memory.",
+    ] = False
     speculative_draft_kv_cache_dtype: A[
         Optional[str],
         Arg(
