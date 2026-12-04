@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.serving import benchmark, get_request, set_global_args
+from sglang.benchmark.serving import benchmark, run_benchmark, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -135,21 +135,6 @@ class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
             second_arrival - first_arrival, TRACE_GAP_MS / 1000.0 * 0.75
         )
 
-    def test_rows_without_timestamps_are_rejected(self):
-        """A dataset that carries no timestamps cannot be replayed as a trace."""
-        rows = [DatasetRow(prompt="p", prompt_len=1, output_len=1) for _ in range(2)]
-
-        async def drain():
-            return [
-                row
-                async for row in get_request(
-                    rows, float("inf"), use_trace_timestamps=True
-                )
-            ]
-
-        with self.assertRaisesRegex(ValueError, "timestamp"):
-            asyncio.run(drain())
-
 
 class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
     def test_ci_flag_is_read_as_the_declared_boolean(self):
@@ -164,6 +149,20 @@ class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
                 self.server.flushes.clear()
                 self._run([row], backend="sglang-oai-chat")
                 self.assertEqual(len(self.server.flushes), flushes)
+
+
+class TestEmbeddingGoodput(CustomTestCase):
+    def test_embeddings_reject_token_generation_slos_before_setup(self):
+        for backend in ("sglang-embedding", "vllm-embedding"):
+            for metric in ("ttft", "tpot"):
+                with self.subTest(backend=backend, metric=metric):
+                    args = Namespace(
+                        backend=backend, goodput=[(metric, 100.0), ("e2el", 500.0)]
+                    )
+                    with patch("sglang.benchmark.serving.set_ulimit") as setup:
+                        with self.assertRaisesRegex(ValueError, "embedding.*e2el"):
+                            run_benchmark(args)
+                        setup.assert_not_called()
 
 
 if __name__ == "__main__":

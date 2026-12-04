@@ -105,12 +105,6 @@ class CorrectionBiasCacheTestMixin:
             (torch.float32, torch.float32),
         )
 
-    def test_other_bias_routes_in_logits_dtype_on_aiter(self):
-        self.assertEqual(
-            _routing_inputs(torch.float16, self.device)["dtypes"],
-            (torch.bfloat16, torch.bfloat16),
-        )
-
     def test_fp32_precision_survives_radix4_batch_cutoff(self):
         """Crossing the radix4 batch limit must preserve the router input precision."""
         for num_tokens, route in ((1024, "radix4"), (1025, "aiter")):

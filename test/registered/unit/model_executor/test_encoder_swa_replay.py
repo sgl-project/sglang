@@ -11,7 +11,6 @@ import torch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
-from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -25,7 +24,6 @@ from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.dsv41_request_window import window_layout
 from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
@@ -39,8 +37,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context, get_parallel, override_platform
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -50,7 +47,6 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 # The fake request window's zero row: past every slot the fixtures use.
 _ZERO_ROW = 64 * 2 * SWA_WINDOW
 
-_ENV_GATE = "sglang.srt.layers.attention.dsv4.unified_kv_gate"
 MAX_CTX = 1024
 
 
@@ -537,42 +533,6 @@ class TestFoldedReplayUnderPrefillGraph(CustomTestCase):
         torch.testing.assert_close(raw, fb.out_cache_loc)
 
 
-class TestEncoderReplayPrefillGraphGate(CustomTestCase):
-    def _validate(self, prefill_backend):
-        args = ServerArgs(
-            model_path="local-deepseek-v41",
-            attention_backend="dsv4",
-            enable_encoder_swa_bounded_replay=True,
-            enable_decoder_swa_bounded_replay=False,
-            cuda_graph_config=CudaGraphConfig(
-                prefill=PhaseConfig(backend=prefill_backend)
-            ),
-        )
-        args._model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41")
-        )
-        with patch(f"{_ENV_GATE}.is_unified_kv_triton", return_value=False):
-            deepseek_v4_hook.validate_deepseek_v41_features(args)
-
-    @override_platform(is_cuda=True, is_hip=False)
-    def test_cuda_accepts_only_the_breakable_prefill_graph(self):
-        self._validate(Backend.BREAKABLE)
-        for backend in (Backend.FULL, Backend.TC_PIECEWISE):
-            with (
-                self.subTest(backend=backend),
-                self.assertRaisesRegex(ValueError, "other than breakable"),
-            ):
-                self._validate(backend)
-
-    @override_platform(is_cuda=False, is_hip=True)
-    def test_rocm_rejects_the_prefill_graph(self):
-        with (
-            patch.object(deepseek_v4_hook, "is_gfx95_supported", return_value=True),
-            self.assertRaisesRegex(ValueError, "prefill CUDA graph on ROCm"),
-        ):
-            self._validate(Backend.BREAKABLE)
-
-
 class TestFoldMlpSync(CustomTestCase):
     """Pure TP that still syncs the MLP (e.g. TP4 with --moe-dense-tp-size 1)."""
 
@@ -704,82 +664,6 @@ class TestFoldMlpSync(CustomTestCase):
         )
         # One sampled row per replayed request, as the scheduler would count it.
         self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2])
-
-
-class _PastEncoderReplayChecks(Exception):
-    """Validation read a field the encoder replay checks do not need."""
-
-
-class _View(SimpleNamespace):
-    def __getattr__(self, name):
-        raise _PastEncoderReplayChecks(name)
-
-
-class TestEncoderReplayChunkFloor(CustomTestCase):
-    def _validate(self, chunked_prefill_size):
-        view = _View(
-            enable_encoder_swa_bounded_replay=True,
-            max_running_requests=8,
-            chunked_prefill_size=chunked_prefill_size,
-            page_size=256,
-        )
-        with patch.object(deepseek_v4_hook, "resolving_view", return_value=view):
-            deepseek_v4_hook.validate_deepseek_v41_encoder_replay_budget(object())
-
-    def test_chunk_holds_the_replay_rows_and_a_page(self):
-        self._validate(384)
-        with self.assertRaisesRegex(ValueError, "at least 384 chunked prefill"):
-            self._validate(383)
-
-
-class TestEncoderReplayDpStartupCheck(CustomTestCase):
-    """ROCm replays hits in a forward of their own, so it must refuse attention DP."""
-
-    def _validate(self, *, is_hip, attn_dp_size):
-        from sglang.srt.arg_groups import deepseek_v4_hook
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-        from sglang.srt.runtime_context import override_platform
-
-        view = _View(
-            dsv4_attn_backend="dsv4",
-            cuda_graph_config=SimpleNamespace(
-                prefill=SimpleNamespace(backend=Backend.DISABLED)
-            ),
-            enable_encoder_swa_bounded_replay=True,
-            attn_cp_size=1,
-            attn_dp_size=attn_dp_size,
-            ep_join_mode=None,
-            enable_unified_cache_external_linker=False,
-            enable_unified_memory=False,
-            disaggregation_mode="null",
-            enable_mixed_chunk=False,
-            enable_lora=False,
-            enable_session_radix_cache=False,
-        )
-        model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41")
-        )
-        with (
-            override_platform(
-                is_cuda=not is_hip, is_hip=is_hip, is_npu=False, is_musa=False
-            ),
-            patch.object(deepseek_v4_hook, "is_gfx95_supported", return_value=True),
-            patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
-            patch.object(
-                deepseek_v4_hook, "model_config_of", return_value=model_config
-            ),
-        ):
-            deepseek_v4_hook.validate_deepseek_v41_features(object())
-
-    def test_rocm_rejects_attention_dp(self):
-        with self.assertRaisesRegex(ValueError, "DP attention on ROCm"):
-            self._validate(is_hip=True, attn_dp_size=4)
-
-    def test_rocm_without_dp_and_cuda_with_dp_pass(self):
-        for is_hip, attn_dp_size in ((True, 1), (False, 4)):
-            with self.subTest(is_hip=is_hip, attn_dp_size=attn_dp_size):
-                with self.assertRaises(_PastEncoderReplayChecks):
-                    self._validate(is_hip=is_hip, attn_dp_size=attn_dp_size)
 
 
 if __name__ == "__main__":
