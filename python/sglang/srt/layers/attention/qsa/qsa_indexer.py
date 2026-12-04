@@ -37,6 +37,8 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
@@ -268,16 +270,29 @@ class QSAIndexer(MultiPlatformOp):
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        src_2d = source_keys.reshape(source_keys.shape[0], -1)
+        if src_2d.dtype != pool.index_state_dtype:
+            src_2d = src_2d.to(pool.index_state_dtype)
+        if not src_2d.is_contiguous():
+            src_2d = src_2d.contiguous()
+        group_locs_i32 = (
+            group_locs
+            if group_locs.dtype == torch.int32
+            else group_locs.to(torch.int32)
+        )
+        write_locs_i32 = (
+            write_locs
+            if write_locs.dtype == torch.int32
+            else write_locs.to(torch.int32)
+        )
         qsa_index_k_compress_store(
-            source_keys.reshape(source_keys.shape[0], -1)
-            .contiguous()
-            .to(pool.index_state_dtype),
-            group_locs.to(torch.int32),
+            src_2d,
+            group_locs_i32,
             source_rope,
             self.rotary_emb.cos_sin_cache,
             self._rope_axis_map(source_keys.device),
             self.k_layernorm.weight.data,
-            write_locs.to(torch.int32),
+            write_locs_i32,
             compressed_buffer.view(compressed_buffer.shape[0], -1),
             self.compress_ratio,
             self.rotary_emb.rotary_dim,
@@ -627,7 +642,11 @@ class QSAIndexer(MultiPlatformOp):
 
             block_indices = fast_topk(
                 logits,
-                compressed_lengths.to(torch.int32),
+                (
+                    compressed_lengths
+                    if compressed_lengths.dtype == torch.int32
+                    else compressed_lengths.to(torch.int32)
+                ),
                 topk=self.block_topk,
                 row_starts=None,
             )
@@ -735,31 +754,26 @@ class QSAIndexer(MultiPlatformOp):
             ),
         )
 
-    def _forward_impl(
+    def _project_and_store_keys(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
-        cp_global_rope_positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Portable orchestration shared by different platforms.
-        Fast paths are gated per platforms inside kernel calls.
-        """
+        selected_rows: torch.Tensor | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project index q/k, store k in pending ring, and compress completed groups."""
         forward_mode = forward_batch.forward_mode
-        is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
-        is_draft_extend = getattr(forward_mode, "is_draft_extend_v2", lambda: False)()
-        if cp_global_rope_positions is not None and not (
+        is_target_verify = (
+            isinstance(forward_mode, ForwardMode) and forward_mode.is_target_verify()
+        )
+        is_draft_extend = (
+            isinstance(forward_mode, ForwardMode) and forward_mode.is_draft_extend_v2()
+        )
+        is_decode_or_spec = (
             forward_mode.is_decode() or is_target_verify or is_draft_extend
-        ):
-            return self.forward_cuda_cp(
-                hidden_states,
-                positions,
-                forward_batch,
-                indexer_metadata,
-                cp_global_rope_positions,
-            )
-        if forward_mode.is_decode() or is_target_verify or is_draft_extend:
+        )
+        if is_decode_or_spec:
             # EAGLE/MTP may advance the model's RoPE coordinate independently
             # from the physical paged-KV position.  Compression and sparse
             # selection must use the latter; otherwise a draft step can index
@@ -775,6 +789,18 @@ class QSAIndexer(MultiPlatformOp):
         # DP MAX_LEN padding adds token rows without assigning them to a
         # request. token_to_batch_idx is the source of truth for semantic rows.
         num_valid_tokens = indexer_metadata.get_token_to_batch_idx().numel()
+        spec_info = (
+            forward_batch.spec_info
+            if (is_draft_extend and selected_rows is not None)
+            else None
+        )
+        keys_cached = (
+            isinstance(spec_info, EagleDraftExtendInput)
+            and spec_info.kv_cached_rows > 0
+        )
+        if selected_rows is not None and keys_cached:
+            logical_positions = logical_positions[selected_rows]
+            num_valid_tokens = selected_rows.numel()
         if logical_positions.numel() < num_valid_tokens:
             raise ValueError(
                 "QSA logical positions are shorter than the request mapping: "
@@ -801,43 +827,107 @@ class QSAIndexer(MultiPlatformOp):
             if positions.ndim == 2
             else positions[:num_valid_tokens]
         )
-        state_slots = indexer_metadata.pending_ring_slots
-        if state_slots is None:
-            state_slots = self._pending_ring_slots(
-                indexer_metadata,
-                logical_positions,
-                indexer_metadata.compress_member_rows is not None,
-            )
-        # The tilelang decode MQA kernel needs query heads in multiples of 8.
-        q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
-        if is_gfx95_supported():
-            # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
-            q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
+        state_slots = None
+        if not keys_cached:
+            state_slots = indexer_metadata.pending_ring_slots
+            if state_slots is None:
+                state_slots = self._pending_ring_slots(
+                    indexer_metadata,
+                    logical_positions,
+                    indexer_metadata.compress_member_rows is not None,
+                )
+        q_heads_padded = None
+        if is_decode_or_spec:
+            # The tilelang decode MQA kernel needs query heads in multiples of 8.
+            q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
+            if is_gfx95_supported():
+                # Pad to 16-wide MFMA here so the decode wrapper avoids copying Q.
+                q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
         layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
             hidden_states,
             positions,
             pool=indexer_metadata.token_to_kv_pool,
-            cache_loc=state_slots if layout is None else None,
-            q_heads_padded=(
-                q_heads_padded
-                if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
-                else None
-            ),
+            cache_loc=state_slots if (layout is None and not keys_cached) else None,
+            q_heads_padded=q_heads_padded,
             query_slice=layout.indexer_slice if layout is not None else None,
         )
-        self.update_key_state_and_compress(
-            token_k,
-            logical_positions,
+        if not keys_cached:
+            self.update_key_state_and_compress(
+                token_k,
+                logical_positions,
+                positions,
+                indexer_metadata,
+                state_slots=state_slots,
+                state_stored=state_stored,
+            )
+        return q, logical_positions
+
+    def store_keys_only(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        indexer_metadata,
+    ) -> None:
+        """Project and compress this forward's index keys without scoring."""
+        self._project_and_store_keys(
+            hidden_states, positions, forward_batch, indexer_metadata
+        )
+
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        indexer_metadata,
+        cp_global_rope_positions: torch.Tensor | None = None,
+        selected_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Portable orchestration shared by different platforms.
+        Fast paths are gated per platforms inside kernel calls.
+        """
+        forward_mode = forward_batch.forward_mode
+        is_target_verify = (
+            isinstance(forward_mode, ForwardMode) and forward_mode.is_target_verify()
+        )
+        is_draft_extend = (
+            isinstance(forward_mode, ForwardMode) and forward_mode.is_draft_extend_v2()
+        )
+        if cp_global_rope_positions is not None and not (
+            forward_mode.is_decode() or is_target_verify or is_draft_extend
+        ):
+            return self.forward_cuda_cp(
+                hidden_states,
+                positions,
+                forward_batch,
+                indexer_metadata,
+                cp_global_rope_positions,
+            )
+        q, logical_positions = QSAIndexer._project_and_store_keys(
+            self,
+            hidden_states,
             positions,
+            forward_batch,
             indexer_metadata,
-            state_slots=state_slots,
-            state_stored=state_stored,
+            selected_rows,
         )
         if forward_mode.is_decode() or is_target_verify or is_draft_extend:
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
+            sequence_lengths = indexer_metadata.get_seqlens_int32()
+            if selected_rows is not None:
+                spec_info = forward_batch.spec_info if is_draft_extend else None
+                if not (
+                    isinstance(spec_info, EagleDraftExtendInput)
+                    and spec_info.kv_cached_rows > 0
+                ):
+                    q = q[selected_rows]
+                    logical_positions = logical_positions[selected_rows]
+                page_table = page_table[selected_rows]
+                compressed_lengths = compressed_lengths[selected_rows]
+                sequence_lengths = sequence_lengths[selected_rows]
             return self.select_decode_tokens(
                 q,
                 compressed_cache,
@@ -845,7 +935,7 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths,
                 max_model_len,
                 logical_positions,
-                indexer_metadata.get_seqlens_int32(),
+                sequence_lengths,
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
                 rows_per_request=(
                     int(forward_batch.spec_info.draft_token_num)
@@ -854,6 +944,7 @@ class QSAIndexer(MultiPlatformOp):
                 ),
             )
 
+        layout = indexer_metadata.prefill_tp_layout
         request_ids = indexer_metadata.get_token_to_batch_idx()
         query_positions = logical_positions
         query_sequence_ids = request_ids
@@ -897,7 +988,17 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if selected_rows is not None:
+            return self._forward_impl(
+                hidden_states,
+                positions,
+                forward_batch,
+                indexer_metadata,
+                cp_global_rope_positions,
+                selected_rows=selected_rows,
+            )
         return self._forward_impl(
             hidden_states,
             positions,

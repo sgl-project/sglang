@@ -2131,6 +2131,9 @@ class Qwen4ExpAttentionDecoderLayer(
             get_qsa_indexer_metadata,
             resolve_qsa_sparse_backend,
         )
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
 
         backend = get_attn_backend()
         sparse_backend = resolve_qsa_sparse_backend(backend)
@@ -2145,6 +2148,10 @@ class Qwen4ExpAttentionDecoderLayer(
             backend, self.layer_id, forward_batch
         )
         indexer_kwargs = {}
+        if isinstance(sparse_backend, QwenSparseAttnBackend):
+            selected_rows = sparse_backend.selected_draft_extend_rows(forward_batch)
+            if selected_rows is not None:
+                indexer_kwargs["selected_rows"] = selected_rows
         if _shards_rows_over_cp(forward_batch):
             # Prefill CP: this rank's rows select against the index keys of the
             # whole sequence, gathered in token order with the RoPE positions
@@ -2233,6 +2240,42 @@ class Qwen4ExpAttentionDecoderLayer(
                 attn_output = attn_output * torch.sigmoid(gate)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def forward_kv_only(
+        self,
+        *,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Write this layer's K/V and index keys; no attention or MLP."""
+        hidden_states = self._prepare_attn_stage(
+            hidden_states, forward_batch, ple_batch=None
+        )
+        try:
+            if not forward_batch.forward_mode.is_idle():
+                from sglang.srt.layers.attention.qsa.glue import (
+                    get_qsa_indexer_metadata,
+                    resolve_qsa_sparse_backend,
+                )
+
+                _, k, v, _ = self._prepare_qkv_gate(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+                backend = get_attn_backend()
+                sparse_backend = resolve_qsa_sparse_backend(backend)
+                if self.is_qsa:
+                    indexer_metadata = get_qsa_indexer_metadata(
+                        backend, self.layer_id, forward_batch
+                    )
+                    self.indexer.store_keys_only(
+                        hidden_states, positions, forward_batch, indexer_metadata
+                    )
+                sparse_backend.forward_kv_only(k, v, self.attn, forward_batch)
+        finally:
+            get_attn_tp_context().clear_attn_inputs()
 
     def forward(
         self,
@@ -2327,6 +2370,24 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.layers[self.start_layer].attn_hyper_connection.prewarm_fused_hc()
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
+
+    def forward_kv_only(
+        self,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        hidden_states: torch.Tensor,
+    ) -> None:
+        """Write draft K/V and index keys of these tokens without attention or MLP."""
+        residual_batch.start(forward_batch)
+        try:
+            for i in range(self.start_layer, self.end_layer):
+                self.layers[i].forward_kv_only(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+        finally:
+            residual_batch.clear(forward_batch)
 
     def forward(
         self,

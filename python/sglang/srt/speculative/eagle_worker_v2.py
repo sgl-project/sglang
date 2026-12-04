@@ -250,6 +250,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
+        self.draft_extend_attn_backend = None
         self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
         self.tree_mask_mode = default_tree_mask_mode()
 
@@ -483,6 +484,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.draft_extend_attn_backend is not None:
             self.draft_runner.attn_backend = self.draft_extend_attn_backend
         self._configure_qsa_mtp_index_share()
+        self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
         self.tree_mask_mode = default_tree_mask_mode()
 
         # Boot guard: every backend a draft forward reaches must carry its
@@ -1189,9 +1191,28 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if not _is_cuda:
             return False
         from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+        from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
 
         model = self.draft_runner.model
         kv_cache_dtype = self.draft_runner.kv_cache_dtype
+        if isinstance(model, Qwen4ExpForCausalLMMTP):
+            from sglang.srt.layers.attention.qsa.glue import (
+                resolve_qsa_sparse_backend,
+            )
+
+            sparse_backend = (
+                resolve_qsa_sparse_backend(self.draft_extend_attn_backend)
+                if self.draft_extend_attn_backend is not None
+                else None
+            )
+            return (
+                isinstance(sparse_backend, QwenSparseAttnBackend)
+                and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+                and not get_parallel().attn_dp_enabled
+                and not get_parallel().enable_prefill_cp
+                and not get_parallel().dcp_enabled
+                and not get_exec().features.enable_return_indexer_topk
+            )
         return (
             isinstance(model, DeepseekV3ForCausalLMNextN)
             and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
