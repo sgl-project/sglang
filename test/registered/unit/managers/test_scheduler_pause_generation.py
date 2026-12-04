@@ -689,7 +689,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 self._publish_overlap(True)
                 get_context().override("test", disaggregation_mode=mode.value)
                 batch = ScheduleBatch(reqs=[], forward_mode=ForwardMode.EXTEND)
-                result = SimpleNamespace(delay_sample_func=None)
+                result = SimpleNamespace()
                 scheduler.last_batch = batch
                 scheduler.result_queue = deque([(batch, result)])
                 scheduler.process_batch_result = MagicMock()

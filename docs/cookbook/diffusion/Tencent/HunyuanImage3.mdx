@@ -58,6 +58,13 @@ sglang generate --model-path tencent/HunyuanImage-3.0-Instruct \
 - **Prompting:** `bot_task="image"` and `system_prompt="en_unified"` are the defaults. Other `bot_task` values change the response prefix. They do not run a separate autoregressive reasoning or recaptioning loop. `cot_text` accepts an already-generated reasoning/recaption prefix.
 - **Multiple outputs:** `n` on the HTTP API or `--num-outputs-per-prompt` offline controls output count. More outputs require additional activation memory.
 
+Two optional booleans control work *within* one image request. For multipart edits, send them as form fields (for example, `-F batch_condition_images=true`).
+
+| Field | Effect | When omitted |
+| --- | --- | --- |
+| `batch_condition_images` | Encode the request's reference images together instead of sequentially. This can increase peak GPU memory; it does not batch requests from different clients. | Uses `SGLANG_HI3_COND_ENCODE_BATCHING` (off by default). |
+| `apply_output_geometry` | Set to `false` to return the native bucket without the post-decode crop, pad or resize. | Uses `SGLANG_HI3_OUTPUT_CROP` (on by default). |
+
 ## 5. Deployment boundaries
 
 For an Ascend environment with four visible NPU devices and sufficient aggregate memory, the equivalent TP4 launch is:
