@@ -34,8 +34,6 @@ from sglang.srt.observability.metrics_collector import StorageMetrics
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
-# Mooncake ErrorCode::RPC_FAIL, e.g. an RPC the master does not serve.
-MOONCAKE_RPC_FAIL = -900
 
 logger = logging.getLogger(__name__)
 
@@ -564,9 +562,6 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
-    # Cleared when the master lacks BatchProbeKey (older than the client).
-    _master_serves_probe_key = True
-
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -1011,6 +1006,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         assert self.store.is_exist(warmup_key) == 1
         assert self.store.get(warmup_key) == warmup_value
 
+        # A master older than the client fails batch_probe_key with RPC_FAIL,
+        # which lookups would read as misses.
+        self.use_probe_key = hasattr(self.store, "batch_probe_key")
+        if self.use_probe_key and self.store.batch_probe_key([warmup_key]) != [1]:
+            logger.warning(
+                "The Mooncake master does not serve batch_probe_key; upgrade it "
+                "to match the client. Lookups lease every page until then."
+            )
+            self.use_probe_key = False
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
@@ -1344,11 +1349,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
     ) -> PoolTransferResult:
-        probe = (
-            probe
-            and self._master_serves_probe_key
-            and hasattr(self.store, "batch_probe_key")
-        )
+        probe = probe and self.use_probe_key
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
             # usable prefix is determined entirely by required sidecar objects.
@@ -1381,7 +1382,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             all_exists = self._batch_exist_pool_pages(
                 all_component_keys, prepared, kv_pages, probe
             )
-        probe = probe and self._master_serves_probe_key
         for transfer, key_multiplier, start, end in prepared:
             if not restorable:
                 break
@@ -2096,16 +2096,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 # Only the window at the restore point is read; it is leased later.
                 stop = start + kv_pages * key_multiplier
-                probed = self.store.batch_probe_key(keys[start:stop])
-                if probed and all(r == MOONCAKE_RPC_FAIL for r in probed):
-                    logger.warning(
-                        "Mooncake master rejected batch_probe_key; looking up "
-                        "with batch_is_exist instead. Upgrade the master to "
-                        "match the client."
-                    )
-                    self._master_serves_probe_key = False
-                    return self._batch_exist(keys)
-                exists[start:stop] = probed
+                exists[start:stop] = self.store.batch_probe_key(keys[start:stop])
             else:
                 leased.extend(range(start, end))
         if leased:
