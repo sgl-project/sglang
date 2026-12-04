@@ -549,7 +549,10 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    allow_sink_fp8 = view.dsa_prefill_backend == "triton_sparse_mla"
+    allow_sink_fp8 = "triton_sparse_mla" in (
+        view.dsa_prefill_backend,
+        view.dsa_decode_backend,
+    )
     valid_sink_dtypes = (
         ("auto", "bf16", "bfloat16", "fp8_e4m3")
         if allow_sink_fp8

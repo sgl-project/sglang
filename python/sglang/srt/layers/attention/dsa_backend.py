@@ -552,7 +552,6 @@ def _validate_triton_sparse_mla_backend(
     union: int,
     index_kpool: int,
     has_attention_sinks: bool = False,
-    is_fp8_kv: bool = False,
 ) -> None:
     if _is_hip:
         raise ValueError(
@@ -584,8 +583,6 @@ def _validate_triton_sparse_mla_backend(
             raise ValueError(
                 "--dsa-triton-union is not supported with learnable attention sinks."
             )
-        if is_fp8_kv:
-            raise ValueError("--dsa-triton-union is not supported with FP8 KV cache.")
         # tl.arange needs a power of two and tl.dot needs M >= 16; the tuned
         # union tiles stop at 32 rows.
         rows = num_q_heads * union
@@ -1201,7 +1198,11 @@ class DeepseekSparseAttnBackend(
             _validate_triton_sparse_mla_backend(
                 device_sm_major=self.device_sm_major,
                 num_q_heads=num_q_heads,
-                union=self.dsa_triton_union,
+                union=(
+                    self.dsa_triton_union
+                    if self.dsa_prefill_impl == "triton_sparse_mla"
+                    else 0
+                ),
                 index_kpool=self.dsa_index_kpool,
                 has_attention_sinks=bool(
                     getattr(
@@ -1210,7 +1211,6 @@ class DeepseekSparseAttnBackend(
                         False,
                     )
                 ),
-                is_fp8_kv=self.kv_cache_dtype in (torch.uint8, torch.float8_e4m3fn),
             )
             if self.dsa_decode_impl == "triton_sparse_mla":
                 if (
@@ -3274,6 +3274,7 @@ class DeepseekSparseAttnBackend(
                 # the 656 B/tok FP8 KV cache without materializing BF16 KV.
                 if (
                     dsa_impl == "triton_sparse_mla"
+                    and (phase == "decode" or not self.dsa_triton_union)
                     and save_kv_cache
                     and kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
                     and kv_cache.shape[-1] == 656
@@ -3300,6 +3301,7 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             topk_length=metadata.dsa_cache_seqlens_int32,
                             attn_sink=attn_sink,
+                            union=0 if phase == "decode" else None,
                         )
 
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
@@ -3327,6 +3329,7 @@ class DeepseekSparseAttnBackend(
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
+                    union=0 if phase == "decode" else None,
                 )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
@@ -3546,6 +3549,7 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
+                union=0,
             )
         elif dsa_impl == "flashmla_sparse":
             if q_rope is not None:
@@ -4211,6 +4215,7 @@ class DeepseekSparseAttnBackend(
         sm_scale: float,
         topk_length: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
+        union: Optional[int] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
             sparse_mla_prefill,
@@ -4221,7 +4226,8 @@ class DeepseekSparseAttnBackend(
         # get_is_capture_mode() stays set for the whole replay. Under real capture
         # the per-token path runs instead (same result); union is untested there.
         capturing = torch.cuda.is_current_stream_capturing()
-        union = 0 if capturing else self.dsa_triton_union
+        resolved_union = self.dsa_triton_union if union is None else union
+        union = 0 if capturing else resolved_union
 
         # Same contract as `_forward_flashmla_sparse`: metadata rows are expected
         # to match q rows; fall back to full-width compute if they ever diverge.

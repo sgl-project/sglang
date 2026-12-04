@@ -367,6 +367,15 @@ class TestDSATritonPrefillBackendAdapter(CustomTestCase):
                 sm_scale=SM_SCALE,
                 v_head_dim=D_V,
             )
+        out_decode = self._backend(union=4)._forward_triton_sparse_mla(
+            q_all=q,
+            kv_cache=kv_fp8,
+            page_table_1=idx,
+            sm_scale=SM_SCALE,
+            v_head_dim=D_V,
+            union=0,
+        )
+        self.assertEqual(tuple(out_decode.shape), (8, 16, D_V))
         with self.assertRaisesRegex(ValueError, "learnable attention sinks"):
             _validate_triton_sparse_mla_backend(
                 device_sm_major=12,
@@ -375,14 +384,14 @@ class TestDSATritonPrefillBackendAdapter(CustomTestCase):
                 index_kpool=1,
                 has_attention_sinks=True,
             )
-        with self.assertRaisesRegex(ValueError, "FP8 KV cache"):
-            _validate_triton_sparse_mla_backend(
-                device_sm_major=12,
-                num_q_heads=16,
-                union=2,
-                index_kpool=1,
-                is_fp8_kv=True,
-            )
+        # Sink-free 8-head FP8 GLM with union=2 is allowed (falls back to BF16 gather).
+        _validate_triton_sparse_mla_backend(
+            device_sm_major=12,
+            num_q_heads=8,
+            union=2,
+            index_kpool=1,
+            has_attention_sinks=False,
+        )
         with self.assertRaisesRegex(ValueError, "requires SM90"):
             _validate_triton_sparse_mla_backend(
                 device_sm_major=8,
