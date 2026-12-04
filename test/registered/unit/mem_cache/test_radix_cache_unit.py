@@ -159,6 +159,18 @@ class TestLoRANameTable(unittest.TestCase):
 class TestRadixKey(unittest.TestCase):
     """Test cases for RadixKey class."""
 
+    def test_raw_token_buffer_views_a_capped_key_without_copying(self):
+        token_ids = array("q", range(10))
+        self.assertIs(RadixKey(token_ids).raw_token_buffer(), token_ids)
+        self.assertIs(RadixKey(token_ids, limit=10).raw_token_buffer(), token_ids)
+
+        capped = RadixKey(token_ids, limit=4)
+        view = capped.raw_token_buffer()
+        self.assertIsInstance(view, memoryview)
+        self.assertIs(view.obj, token_ids)
+        self.assertTrue(view.readonly)
+        self.assertEqual(view.tolist(), capped.raw_token_ids().tolist())
+
     def test_request_salt_survives_key_views_without_changing_matching(self):
         for salt in (None, "tenant-a"):
             for bigram in (False, True):

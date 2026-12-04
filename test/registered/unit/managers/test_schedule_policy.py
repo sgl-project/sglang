@@ -9,6 +9,7 @@ from sglang.srt.managers.schedule_policy import (
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.common import request_token_ids
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -152,6 +153,31 @@ class TestShortestPrefillFirst(CustomTestCase):
         req.prefix_len = cached
         req.time_stats.wait_queue_entry_time = arrived
         return req
+
+    def test_ranking_matches_a_request_without_output_on_its_prompt_array(self):
+        waiting = self.make_req("waiting", 64)
+        retracted = self.make_req("retracted", 64)
+        retracted.output_ids = array("q", [7, 8])
+        self.assertIs(request_token_ids(waiting), waiting.origin_input_ids)
+        self.assertEqual(
+            request_token_ids(retracted),
+            retracted.origin_input_ids + array("q", [7, 8]),
+        )
+
+        matched = {}
+        with patch(
+            "sglang.srt.managers.schedule_policy.match_kv_cache",
+            side_effect=lambda req, tree_cache, token_ids: matched.update(
+                {req.rid: token_ids}
+            ),
+        ):
+            self.policy._compute_prefix_matches(
+                [waiting, retracted], self.policy.policy
+            )
+
+        self.assertIs(matched["waiting"], waiting.origin_input_ids)
+        self.assertEqual(len(matched["retracted"]), 66)
+        self.assertEqual(len(retracted.origin_input_ids), 64)
 
     def test_calc_priority_uses_uncached_work(self):
         cached = self.make_req("cached", 16, cached=4096)

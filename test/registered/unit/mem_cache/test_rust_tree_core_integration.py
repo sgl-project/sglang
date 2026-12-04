@@ -236,6 +236,22 @@ def test_insert_then_match_back_returns_the_exact_indices(backend):
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 5, 6, 7])
+def test_match_of_a_capped_key_equals_the_match_of_its_copy(backend, limit):
+    core = _tree_core(backend, page_size=2)
+    _insert(core, [1, 2, 3, 4, 5, 6], [10, 11, 12, 13, 14, 15])
+    token_ids = array("q", [1, 2, 3, 4, 5, 6, 7])
+
+    capped = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=limit)))
+    copied = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids[:limit])))
+
+    assert capped.device_prefix_len == copied.device_prefix_len == limit // 2 * 2
+    assert capped.last_device_node == copied.last_device_node
+    # The lookup holds no export of the caller's array once it returns.
+    token_ids.append(8)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 def test_match_reports_split_prefix_and_zero_match_clears_walk_facts(backend):
     core = _tree_core(backend)
     leaf = _insert(core, [1, 2, 3], [10, 11, 12]).last_device_node
