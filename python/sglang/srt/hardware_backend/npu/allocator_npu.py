@@ -66,7 +66,6 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.page_size,
             out_indices,
             extend_num_tokens,
-            impl="auto",
             num_new_pages=num_new_pages_item,
         )
 
