@@ -58,7 +58,7 @@ def get_flashinfer_autotune_skip_ops() -> set[str]:
 
 
 def _profiling_key_parts() -> list[str]:
-    # Tactics profiled another way must not be reused; unset keeps every existing key.
+    # Tactics profiled another way must not be reused; turning it off restores the eager keys.
     if envs.SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE.get():
         return ["cutedsl_moe_profile=cuda_graph"]
     return []

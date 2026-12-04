@@ -296,7 +296,7 @@ def _graph_autotune_cutedsl_moe(wrapper, *, use_cuda_graph: bool) -> None:
     # save_configs read; winners tuned under a MeasurementPolicy are kept apart from it.
     if not use_cuda_graph:
         _log_cutedsl_graph_autotune(
-            "set but inactive (CUDA graphs are disabled, so the wrapper has no graph resources)"
+            "on but inactive (CUDA graphs are disabled, so the wrapper has no graph resources)"
         )
         return
     for runner in (wrapper._runner, wrapper._per_token_runner):

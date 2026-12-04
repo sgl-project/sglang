@@ -213,7 +213,7 @@ class TestMegaMoEAutotuneStartup(CustomTestCase):
 
 class TestCuteDslMoeGraphAutotuneKey(CustomTestCase):
     def test_only_the_enabled_flag_changes_cache_keys(self):
-        # Unset must keep every existing cache's key; set must not reuse eagerly tuned tactics.
+        # Off must keep the eager-profiled caches' keys; on must not reuse eagerly tuned tactics.
         model = SimpleNamespace(
             model_path="m", dtype="bfloat16", quantization="modelopt_fp4"
         )

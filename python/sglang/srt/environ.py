@@ -1545,8 +1545,8 @@ class Envs:
     # that small-VRAM or tightly-packed configs may not have.
     SGLANG_FLASHINFER_AUTOTUNE_EXTEND = EnvBool(False)
     # Autotune the CuTe DSL MoE under CUDA graph replay: its eager samples time host launches,
-    # which a loaded server can stretch to ~1 ms for every tactic.
-    SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE = EnvBool(False)
+    # which a loaded server can stretch to ~1 ms for every tactic. False restores eager profiling.
+    SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE = EnvBool(True)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
