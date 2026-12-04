@@ -250,6 +250,27 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
         self.assertEqual(keys[0], f"old{suffix}")
         self.assertEqual(keys[1], f"new{suffix}")
 
+    def test_scan_ignores_directory_when_admitting_a_write(self):
+        cfg = _make_config(
+            model="seedmodel",
+            extra_config={"max_size": "100", "min_free_space": "0"},
+        )
+        directory = os.path.join(self.tmpdir, "directory_seedmodel_0_1.bin")
+        os.mkdir(directory)
+        old_time = time.time() - 100
+        os.utime(directory, (old_time, old_time))
+        existing = os.path.join(self.tmpdir, "existing_seedmodel_0_1.bin")
+        with open(existing, "wb") as f:
+            f.write(b"x" * 80)
+
+        storage = HiCacheFile(cfg, file_path=self.tmpdir)
+
+        self.assertTrue(storage.set("new", _t(80)))
+        self.assertFalse(os.path.exists(existing))
+        self.assertTrue(os.path.isdir(directory))
+        self.assertEqual(list(storage._evictor._lru), ["new_seedmodel_0_1"])
+        self.assertEqual(storage._evictor._total_bytes, 80)
+
 
 class TestCPSuffix(HiCacheFileLRUTestBase):
     """Distinct CP ranks must not share a file key."""

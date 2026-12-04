@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import stat
 import threading
 from collections import OrderedDict
 from typing import Any, Callable, Optional, Set, Tuple
@@ -303,7 +304,8 @@ class LRUFileEvictor:
                 st = os.stat(fp)
             except OSError:
                 continue
-            entries.append((st.st_mtime, stem, st.st_size))
+            if stat.S_ISREG(st.st_mode):
+                entries.append((st.st_mtime, stem, st.st_size))
         entries.sort(key=lambda e: e[0])  # oldest first
         for _, stem, size in entries:
             self._lru[stem] = size
