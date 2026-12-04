@@ -23,6 +23,7 @@ class BootstrapRoom(msgspec.Struct):
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    failed_notified: list[Endpoint] = []
     failure_status_code: int | None = None
     expires_at: float = 0.0
     # The transfer succeeded and decode has been told; the owner has not
@@ -157,6 +158,60 @@ class DeferredBootstrap:
         with self.lock:
             state = self.rooms.get(room)
             return state.failure_status_code if state is not None else None
+
+    def mark_failed_notified(self, room: int, endpoint: Endpoint) -> None:
+        with self.lock:
+            state = self.rooms.get(room)
+            if (
+                state is not None
+                and state.failed
+                and endpoint not in state.failed_notified
+            ):
+                state.failed_notified = state.failed_notified + [endpoint]
+
+    def pending_failures_for(
+        self, endpoint: Endpoint, limit: int
+    ) -> tuple[list[tuple[int, int | None]], bool]:
+        """Return up to `limit` un-notified failed rooms subscribed by `endpoint`,
+        plus whether more remain."""
+        now = time.monotonic()
+        with self.lock:
+            items: list[tuple[int, int | None]] = []
+            has_more = False
+            for room, state in self.rooms.items():
+                if (
+                    state.failed
+                    and (state.owner is not None or state.expires_at > now)
+                    and endpoint in state.endpoints
+                    and endpoint not in state.failed_notified
+                ):
+                    if len(items) >= limit:
+                        has_more = True
+                        break
+                    items.append((room, state.failure_status_code))
+            return items, has_more
+
+    def pending_failure_endpoints(
+        self, active: set[Endpoint], limit: int
+    ) -> list[Endpoint]:
+        """Return up to `limit` endpoints not in `active` that have un-notified
+        failed rooms."""
+        now = time.monotonic()
+        with self.lock:
+            endpoints: list[Endpoint] = []
+            seen = set(active)
+            for state in self.rooms.values():
+                if not state.failed or (
+                    state.owner is None and state.expires_at <= now
+                ):
+                    continue
+                for ep in state.endpoints:
+                    if ep not in seen and ep not in state.failed_notified:
+                        seen.add(ep)
+                        endpoints.append(ep)
+                        if len(endpoints) >= limit:
+                            return endpoints
+            return endpoints
 
     def cancel(self, room: int) -> None:
         """Record decode's ABORT; on a concluded room it cancels the room's

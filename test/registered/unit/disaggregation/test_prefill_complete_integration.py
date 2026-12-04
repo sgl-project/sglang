@@ -143,8 +143,10 @@ class TestAllocationIntegration(CustomTestCase):
         return mgr
 
     def flush(self):
-        futures = list(getattr(self.prefill, "_bootstrap_notify_futures", ()))
-        if futures:
+        while True:
+            futures = list(getattr(self.prefill, "_bootstrap_notify_futures", ()))
+            if not futures:
+                break
             wait_futures(futures, timeout=5)
         while self.wire:
             endpoint, msg = self.wire.popleft()
@@ -407,6 +409,160 @@ class TestAllocationIntegration(CustomTestCase):
         with self.assertRaises(KVTransferError) as ctx2:
             r2.failure_exception()
         self.assertEqual(ctx2.exception.status_code, 400)
+
+    def test_bootstrap_notify_backlog_overflow_recovers_skipped_failures(self):
+        """Subscribed rooms skipped while a peer backlog is full are still woken."""
+        receivers = [self.receiver(room=200 + i) for i in range(5)]
+        self.flush()
+
+        entered = threading.Event()
+        release = threading.Event()
+        delivered = []
+
+        orig_send = self.prefill.send_kv_status_message
+
+        def slow_first_send(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            delivered.append(kwargs["bootstrap_room"])
+            orig_send(**kwargs)
+
+        self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=slow_first_send
+        ):
+            try:
+                self.prefill.fail_before_sender(200, status_code=400)
+                self.assertTrue(entered.wait(1))
+                for room in range(201, 205):
+                    self.prefill.fail_before_sender(room, status_code=400)
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertEqual(sorted(delivered), [200, 201, 202, 203, 204])
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+            with self.assertRaises(KVTransferError) as ctx:
+                receiver.failure_exception()
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_bootstrap_notify_yields_worker_for_healthy_peer(self):
+        """A busy peer yields its worker after a bounded slice so another peer runs."""
+        stalled_peer = ("stalled", 1)
+        healthy_peer = ("healthy", 2)
+        order = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def send(**kwargs):
+            peer = kwargs["targets"][0]
+            room = kwargs["bootstrap_room"]
+            if peer == stalled_peer and room == 300:
+                entered.set()
+                release.wait(5)
+            order.append((peer, room))
+
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_WORKERS = 1
+        self.prefill.BOOTSTRAP_NOTIFY_DRAIN_SLICE = 2
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            try:
+                self.prefill._enqueue_bootstrap_notification(
+                    300, ([stalled_peer], True)
+                )
+                self.assertTrue(entered.wait(1))
+                for room in range(301, 306):
+                    self.prefill._enqueue_bootstrap_notification(
+                        room, ([stalled_peer], True)
+                    )
+                self.prefill._enqueue_bootstrap_notification(
+                    400, ([healthy_peer], True)
+                )
+            finally:
+                release.set()
+            self.flush()
+
+        healthy_idx = order.index((healthy_peer, 400))
+        stalled_before_healthy = [
+            p for p, _ in order[:healthy_idx] if p == stalled_peer
+        ]
+        self.assertEqual(len(stalled_before_healthy), 2)
+        self.assertEqual(len(order), 7)
+
+    def test_tp_handshake_failure_propagates_status_code_across_ranks(self):
+        """When rank 1 receives a 400 wakeup first, rank 0 still aborts with 400."""
+        from http import HTTPStatus
+        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+
+        class _Rank0Receiver:
+            def failure_exception(self):
+                raise KVTransferError(
+                    500,
+                    "Failed due to an unknown reason from another rank",
+                    is_from_another_rank=True,
+                )
+
+        req = SimpleNamespace(
+            rid="r-tp2",
+            bootstrap_room=500,
+            time_stats=SimpleNamespace(set_bootstrap_done_time=Mock()),
+        )
+        decode_req = SimpleNamespace(
+            req=req, kv_receiver=_Rank0Receiver(), waiting_for_input=False
+        )
+        queue_obj = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue_obj.queue = SimpleNamespace(items=lambda: [decode_req])
+        queue_obj.pp_size = 1
+        queue_obj.tp_rank = 0
+        queue_obj.gloo_group = object()
+        queue_obj.scheduler = SimpleNamespace(
+            metrics_reporter=SimpleNamespace(enable_metrics=False)
+        )
+
+        aborted = []
+
+        def fake_prepare_abort(r, msg, status_code=HTTPStatus.INTERNAL_SERVER_ERROR):
+            aborted.append((r.rid, status_code))
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+                return_value=[KVPoll.Failed],
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode.all_reduce_flags",
+                side_effect=lambda flags, group, op: [min(flags[0], 400)],
+            ) as mock_ar,
+            patch(
+                "sglang.srt.disaggregation.decode.prepare_abort",
+                side_effect=fake_prepare_abort,
+            ),
+        ):
+            queue_obj._update_handshake_waiters()
+
+        mock_ar.assert_called_once()
+        self.assertEqual(aborted, [("r-tp2", HTTPStatus.BAD_REQUEST)])
+
+    def test_scheduler_release_host_resources_closes_bootstrap_notify_worker(self):
+        """Graceful scheduler teardown discards queued bootstrap notifications."""
+        from sglang.srt.managers.scheduler import Scheduler
+
+        sched = Scheduler.__new__(Scheduler)
+        sched.request_receiver = Mock()
+        sched.uocr_runtime = None
+        sched.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=self.prefill)
+        sched.hisparse_coordinator = None
+        sched.tree_cache = Mock()
+        sched.decode_offload_manager = None
+        with (
+            patch.object(self.prefill, "close_bootstrap_notify_worker") as mock_close,
+            patch("sglang.srt.managers.scheduler.destroy_global_experts_capturer"),
+            patch("sglang.srt.managers.scheduler.destroy_global_indexer_capturer"),
+            patch("sglang.srt.managers.scheduler.rank_consensus_checker.shutdown"),
+        ):
+            sched.release_host_resources()
+        mock_close.assert_called_once_with()
 
     def test_encoder_abort_without_prompt_ids_supports_time_stats(self):
         """An encoder failure before tokenization still produces terminal statistics."""

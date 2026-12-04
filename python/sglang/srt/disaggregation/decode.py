@@ -1489,6 +1489,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.gloo_group,
             )
 
+        failed_items = []
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
@@ -1503,7 +1504,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             elif poll == KVPoll.Failed:
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
-                abort_status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+                local_status = 999
                 try:
                     decode_req.kv_receiver.failure_exception()
                 except Exception as e:
@@ -1512,9 +1513,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     err_status = getattr(e, "status_code", None)
                     if err_status is not None:
                         try:
-                            abort_status_code = HTTPStatus(int(err_status))
+                            local_status = int(HTTPStatus(int(err_status)))
                         except ValueError:
                             pass
+                failed_items.append(
+                    (decode_req, error_message, is_propagated, local_status)
+                )
+            else:
+                raise ValueError(f"Unexpected poll case: {poll}")
+
+        if failed_items:
+            if self.pp_size == 1 and self.gloo_group is not None:
+                synced_statuses = all_reduce_flags(
+                    flags=[item[3] for item in failed_items],
+                    group=self.gloo_group,
+                    op=dist.ReduceOp.MIN,
+                )
+            else:
+                synced_statuses = [item[3] for item in failed_items]
+            for (decode_req, error_message, is_propagated, _), synced_status in zip(
+                failed_items, synced_statuses
+            ):
+                abort_status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+                if synced_status != 999:
+                    try:
+                        abort_status_code = HTTPStatus(synced_status)
+                    except ValueError:
+                        pass
                 # Mute error message for propagated exceptions to avoid duplicate logging
                 if is_propagated:
                     logger.debug(error_message)
@@ -1527,8 +1552,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
                 if self.scheduler.metrics_reporter.enable_metrics:
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
-            else:
-                raise ValueError(f"Unexpected poll case: {poll}")
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]

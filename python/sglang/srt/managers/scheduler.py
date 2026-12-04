@@ -2171,6 +2171,14 @@ class Scheduler(
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
+        if self.disagg_prefill_bootstrap_queue is not None:
+            close_notify = getattr(
+                self.disagg_prefill_bootstrap_queue.kv_manager,
+                "close_bootstrap_notify_worker",
+                None,
+            )
+            if close_notify is not None:
+                close_notify()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
