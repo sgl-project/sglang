@@ -4161,7 +4161,7 @@ class DeepseekSparseAttnBackend(
         # requires q.shape[0] == cu_seqlens_q[-1] so boundary blocks do not corrupt the last real
         # query or leave padded output rows uninitialized.
         padded_q_rows = 0
-        if self.plans_padded_extend_rows and _is_cuda:
+        if self.plans_padded_extend_rows:
             num_k_rows = int(forward_batch.seq_lens_cpu.sum())
             k, v = k[:num_k_rows], v[:num_k_rows]
             real = forward_batch.global_num_token_non_padded_cpu

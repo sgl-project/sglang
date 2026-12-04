@@ -2662,6 +2662,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_proj_lora = not self.use_dsa_indexer_fusion and getattr(
             self.weights_proj, "set_lora", False
         )
+        wk_lora = not self.use_dsa_indexer_fusion and getattr(
+            self.wk, "set_lora", False
+        )
+        merged_k_gate_lora = weights_proj_lora or wk_lora
 
         if (
             self._aiter_fused_fp8_active(forward_batch)
@@ -2682,7 +2686,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 or forward_batch.forward_mode.is_target_verify()
             )
             and not in_piecewise_or_breakable_cuda_graph
-            and not weights_proj_lora
+            and not merged_k_gate_lora
             and isinstance(x, torch.Tensor)
             and not is_cp_active(forward_batch)
         ):
@@ -2690,7 +2694,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 x, q_lora, positions, forward_batch, layer_id, act_quant
             )
         elif self.rocm_nope_prologue is not None and self.rocm_nope_prologue.applies(
-            x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
+            x, forward_batch, in_piecewise_or_breakable_cuda_graph, merged_k_gate_lora
         ):
             q_fp8, weights = self.rocm_nope_prologue.forward(
                 self, x, q_lora, forward_batch, layer_id, act_quant

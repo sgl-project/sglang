@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import gc
 import logging
 from dataclasses import dataclass, field
@@ -240,7 +241,13 @@ class WeightUpdater:
         def model_load_weights(model, iter):
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
+            scope = (
+                partial_weight_update()
+                if weight_name_filter is not None
+                else contextlib.nullcontext()
+            )
+            with scope:
+                loader.load_weights_and_postprocess(model, iter, target_device)
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
