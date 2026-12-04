@@ -27,6 +27,10 @@ _SANA_WM_CONV_POST = BitExactFusionGate(
     "SANA-WM conv post-processing", per_signature=True
 )
 
+_SANA_WM_RMS_WEIGHT = BitExactFusionGate(
+    "SANA-WM FP32 RMSNorm weight", per_signature=True
+)
+
 _SANA_WM_GDN_REVERSE = BitExactFusionGate(
     "SANA-WM reverse GDN scan", per_signature=True
 )
@@ -121,10 +125,33 @@ class _RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Upstream Sana RMSNorm does both normalization and weight multiply in
         # fp32 before casting back to the input dtype.
-        x_in = x
         x32 = x.float()
-        rms = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return (x32 * rms * self.weight.to(dtype=x32.dtype)).type_as(x_in)
+        rstd = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+
+        def reference():
+            return (x32 * rstd * self.weight.float()).to(x.dtype)
+
+        if (
+            x.dtype == torch.bfloat16
+            and x.is_cuda
+            and torch.version.hip is None
+            and x.ndim == 3
+            and x.shape[-1] == 2240
+            and x.numel() > 0
+            and x32.is_contiguous()
+            and self.weight.is_contiguous()
+            and self.weight.dtype in (torch.bfloat16, torch.float32)
+            and self.weight.device == x.device
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            return _SANA_WM_RMS_WEIGHT.run(
+                lambda: diffusion_ops.apply_rms_weight_bf16(x32, rstd, self.weight),
+                reference,
+                sig=(x.device, x.shape, x.stride(), self.weight.dtype, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class _ShortConvolution(nn.Module):
