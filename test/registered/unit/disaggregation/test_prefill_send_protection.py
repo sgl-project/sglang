@@ -11,7 +11,11 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    SchedulerDisaggregationPrefillMixin,
+    _dsa_suffix_pages_payload,
+    _rows_on_host,
+)
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
@@ -403,6 +407,35 @@ class TestPrefillSendProtection(CustomTestCase):
                     manager.update_status.assert_called_once_with(7, KVPoll.Failed)
                 else:
                     manager.update_status.assert_not_called()
+
+
+class TestDsaSuffixPagesPayload(CustomTestCase):
+    def test_device_rows_reach_the_host_as_the_same_pages(self):
+        """Decode pairs the DSA pages positionally with its own list: the
+        asynchronously copied rows must equal the synchronous host array."""
+        gen = torch.Generator().manual_seed(0)
+        req_to_token = torch.randint(
+            0, 1 << 20, (4, 4096), generator=gen, dtype=torch.int32
+        )
+        for page_size, prefix_len, seq_len in (
+            (64, 0, 4096),
+            (64, 1024, 3000),
+            (1, 7, 9),
+        ):
+            with self.subTest(page_size=page_size, prefix_len=prefix_len):
+                kwargs = dict(
+                    req_to_token=req_to_token,
+                    req_pool_idx=2,
+                    prefix_len=prefix_len,
+                    seq_len=seq_len,
+                    page_size=page_size,
+                )
+                host = _dsa_suffix_pages_payload(**kwargs, device_rows=False)
+                rows = _rows_on_host(
+                    _dsa_suffix_pages_payload(**kwargs, device_rows=True)
+                )
+                self.assertEqual(rows.dtype, host.dtype)
+                self.assertEqual(rows.tolist(), host.tolist())
 
 
 if __name__ == "__main__":
