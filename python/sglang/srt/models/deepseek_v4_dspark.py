@@ -387,6 +387,10 @@ class DSparkAttention(MqaAttentionBase):
     def accepts_mxfp8_swizzled_input():
         return False
 
+    @staticmethod
+    def accepts_deepgemm_mxfp8_input():
+        return False
+
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
     pool = get_token_to_kv_pool()
@@ -591,7 +595,7 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            boundary_mhc_fusions=False,
+            boundary_mhc_fusions=True,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
