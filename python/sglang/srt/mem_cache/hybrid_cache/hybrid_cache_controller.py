@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.trace import (
     TraceNullContext,
     TraceReqContext,
@@ -136,6 +137,7 @@ class PPPrefetchTicket:
     matched_prefix_tokens: List[int]
     pool_specs: tuple[PPPrefetchPoolSpec, ...]
     storage_read_metadata: Optional[dict[str, Any]] = None
+    media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
 
 
 class PPPrefetchDecision(Enum):
@@ -1401,6 +1403,7 @@ class HybridCacheController(BaseHiCacheController):
         pool_transfers: Optional[list[PoolTransfer]],
         assume_stored: bool = False,
         *,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         storage_read_metadata: Optional[dict[str, Any]] = None,
         kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchSubmission:
@@ -1432,10 +1435,12 @@ class HybridCacheController(BaseHiCacheController):
                 cache_salt=prefetch_key.cache_salt,
                 request_cache_salt=prefetch_key.request_cache_salt,
                 is_bigram=prefetch_key.is_bigram,
+                media_identity=prefetch_key.media_identity,
             ),
             last_hash=last_hash,
             prefix_keys=list(prefix_keys) if prefix_keys else None,
             matched_prefix_tokens=list(matched_prefix_tokens or []),
+            media_identity=media_identity,
             pool_specs=tuple(
                 PPPrefetchPoolSpec.from_transfer(transfer)
                 for transfer in pool_transfers or []
