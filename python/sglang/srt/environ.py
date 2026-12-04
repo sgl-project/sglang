@@ -2,7 +2,6 @@ import base64
 import functools
 import json
 import os
-import sys
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
@@ -2874,9 +2873,6 @@ def third_party_cache_defaults() -> Dict[str, str]:
         # FlashInfer appends ".cache/flashinfer" to this base itself, so this
         # is the base dir rather than the final cache dir.
         "FLASHINFER_WORKSPACE_BASE": base,
-        # The image strips __pycache__ and a container's writes die with it;
-        # without this, every fresh container recompiles its modules (~12 s).
-        "PYTHONPYCACHEPREFIX": os.path.join(base, "pyc"),
     }
 
 
@@ -2894,10 +2890,6 @@ def redirect_third_party_caches():
     """
     for key, value in third_party_cache_defaults().items():
         os.environ.setdefault(key, value)
-    # The variable only reaches processes started from here on; this one read
-    # it at interpreter start, so point it at the same place directly.
-    if sys.pycache_prefix is None:
-        sys.pycache_prefix = os.environ["PYTHONPYCACHEPREFIX"]
 
 
 _handle_deprecated_envs()

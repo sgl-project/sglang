@@ -1608,9 +1608,6 @@ def buffered_multi_thread_safetensors_weights_iterator(
             if name_filter is not None:
                 result = {k: v for k, v in result.items() if name_filter(k)}
         else:
-            # mmap alone defers the reads to page faults on the consuming thread,
-            # one shard at a time; reading here keeps the workers' reads parallel.
-            _prefetch_checkpoint_file(st_file)
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 result = {
                     k: f.get_tensor(k)
