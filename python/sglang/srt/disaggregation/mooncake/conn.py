@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
+    dcp_pack_windows,
     group_concurrent_contiguous,
     pack_int_lists,
     run_on_device,
@@ -112,6 +113,7 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.QSA_PENDING,
         StateType.QSA_COMPRESSED,
         StateType.DRAFT_RING,
+        StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
     }
 )
@@ -1861,8 +1863,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
     ) -> int:
-        if num_kv_tokens is None:
-            raise ValueError("PD DCP transfer requires num_kv_tokens")
         physical_page_size = self.kv_args.page_size
 
         if dst_kv_item_lens and len(dst_kv_item_lens) != len(dst_kv_ptrs):
@@ -2690,6 +2690,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.QSA_COMPRESSED,
             StateType.SWA_RING,
             StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.BLOCK_SCALE,
@@ -2704,6 +2705,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.QSA_COMPRESSED,
             StateType.SWA_RING,
             StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
@@ -2847,9 +2849,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     or rc
                 )
             elif self._is_generic_kvcache_state_type(st):
-                if st in (StateType.DRAFT_RING, StateType.REQUEST_ROW) and not (
-                    src_keys and dst_keys
-                ):
+                if st in (
+                    StateType.DRAFT_RING,
+                    StateType.CORRECTOR_RING,
+                    StateType.REQUEST_ROW,
+                ) and not (src_keys and dst_keys):
                     # A side without the draft (a PP stage, or a peer whose
                     # draft KV ring resolved off) registered empty slots.
                     continue
@@ -3522,30 +3526,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 if self._dcp_pack_buffers
                                 else None
                             )
-                            ret = self.send_kvcache_dcp(
-                                req.mooncake_session_id,
-                                kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs,
-                                chunked_dst_kv_indice,
-                                dcp_token_item_lens=dcp_token_item_lens,
-                                dst_dcp_size=target_rank_registration_info.dst_dcp_size,
-                                dst_dcp_rank=target_rank_registration_info.dst_dcp_rank,
-                                src_page_offset=kv_chunk.index_slice.start or 0,
-                                decode_prefix_len=req.decode_prefix_len or 0,
-                                num_kv_tokens=kv_chunk.num_kv_tokens,
-                                executor=executor,
-                                dst_layer_ids=(
-                                    target_rank_registration_info.dst_kv_layer_ids
-                                ),
-                                pack_buffer=pack_buffer,
-                                dst_kv_item_lens=target_rank_registration_info.dst_kv_item_lens,
-                                draft_rows_collapsed=target_rank_registration_info.dst_draft_rows_dcp_collapsed,
-                                dst_tp_rank=target_rank_registration_info.dst_tp_rank,
-                                dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
-                                dsa_index_k=self.dsa_index_k_dcp_entries(
-                                    target_rank_registration_info
-                                ),
+                            if kv_chunk.num_kv_tokens is None:
+                                raise ValueError(
+                                    "PD DCP transfer requires num_kv_tokens"
+                                )
+                            decode_prefix_len = req.decode_prefix_len or 0
+                            windows = dcp_pack_windows(
+                                kv_chunk.index_slice.start or 0,
+                                kv_chunk.num_kv_tokens,
+                                page_size=self.kv_args.page_size,
+                                max_tokens=self._dcp_pack_max_tokens,
                             )
+                            # Synchronous: the pack buffer is free for the next window.
+                            for pages, src_page_offset, num_kv_tokens in windows:
+                                ret = self.send_kvcache_dcp(
+                                    req.mooncake_session_id,
+                                    kv_chunk.prefill_kv_indices[pages],
+                                    target_rank_registration_info.dst_kv_ptrs,
+                                    chunked_dst_kv_indice,
+                                    dcp_token_item_lens=dcp_token_item_lens,
+                                    dst_dcp_size=target_rank_registration_info.dst_dcp_size,
+                                    dst_dcp_rank=target_rank_registration_info.dst_dcp_rank,
+                                    src_page_offset=src_page_offset,
+                                    decode_prefix_len=decode_prefix_len,
+                                    num_kv_tokens=num_kv_tokens,
+                                    executor=executor,
+                                    dst_layer_ids=(
+                                        target_rank_registration_info.dst_kv_layer_ids
+                                    ),
+                                    pack_buffer=pack_buffer,
+                                    dst_kv_item_lens=target_rank_registration_info.dst_kv_item_lens,
+                                    draft_rows_collapsed=target_rank_registration_info.dst_draft_rows_dcp_collapsed,
+                                    dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                    dsa_index_k=self.dsa_index_k_dcp_entries(
+                                        target_rank_registration_info
+                                    ),
+                                )
+                                if ret != 0:
+                                    break
                         elif (
                             self.is_mla_backend
                             or self.is_hybrid_mla_backend
@@ -4049,49 +4068,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
-
-    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
-        """Hold a send that arrives while its room is Bootstrapping, or while
-        the room still holds earlier ones: only a parked request's last send
-        does. A held send counts as queued."""
-        room = kv_chunk.room
-        record = (self._send_records or {}).get(room)
-        holding = record is not None and record.held is not None
-        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
-            return False
-        with self._status_lock:
-            record = self.send_record(room)
-            if record.held is None:
-                record.held = []
-            kv_chunk.send_record = record
-            record.held.append(kv_chunk)
-            # Counted before the bootstrap thread can queue it.
-            record.queued += 1
-        # The room may have left Bootstrapping since the check above.
-        self._queue_held_sends(room)
-        return True
-
-    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
-        decode_prefix_len = super()._on_transfer_info_ready(bootstrap_room)
-        self._queue_held_sends(bootstrap_room)
-        return decode_prefix_len
-
-    def _queue_held_sends(self, room: int) -> None:
-        """Queue the room's held sends once it leaves Bootstrapping; a failed or
-        cleared room drops them."""
-        with self._status_lock:
-            record = (self._send_records or {}).get(room)
-            if record is None or not record.held:
-                return
-            status = self.request_status.get(room, KVPoll.Failed)
-            if status == KVPoll.Bootstrapping:
-                return
-            held, record.held = record.held, None
-            # A dummy rank concludes without transfer info.
-            if status == KVPoll.Failed or room not in self.transfer_infos:
-                return
-            for kv_chunk in held:
-                self._queue_transfer_chunk(kv_chunk)
 
     def get_session_id(self):
         return self.transport.session_id
