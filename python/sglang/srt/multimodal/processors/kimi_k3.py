@@ -589,13 +589,14 @@ class KimiK3ImageProcessor(
 
         return raw_bytes <= processed_bytes
 
-    def _build_deferred_output(self, base_output):
+    def _build_deferred_output(self, base_output, *, processor=None):
+        active_processor = processor or self._processor
         images = unwrap_kimi_images(base_output.images)
         (
             input_ids,
             resize_configs,
             deferred_preprocessing,
-        ) = self._processor.prepare_deferred(
+        ) = active_processor.prepare_deferred(
             base_output.input_text,
             images,
             base_output.input_ids,
@@ -609,7 +610,7 @@ class KimiK3ImageProcessor(
         items = []
         for image, resize_config, offset in zip(images, resize_configs, offsets):
             grid_thw = _grid_thw_from_resize_config(
-                resize_config, self._processor.preprocess_config.patch_size
+                resize_config, active_processor.preprocess_config.patch_size
             )
             item = MultimodalDataItem(
                 modality=Modality.IMAGE,
@@ -829,7 +830,11 @@ class KimiK3ImageProcessor(
                 f"expected {expected_image_count}, loaded {len(base_output.images)}"
             )
         if self._should_defer_gpu_preprocessing(base_output.images):
-            return self._build_deferred_output(base_output)
+            if self.mm_processor_executor is None:
+                return self._build_deferred_output(base_output)
+            return await self.mm_processor_executor.run(
+                self._build_deferred_output, base_output
+            )
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
             base_output,
             self.mm_tokens,

@@ -261,14 +261,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         )
         self.skip_tokenizer_init = get_serving().skip_tokenizer_init
 
+        skip_mm_pool = kwargs.get("skip_mm_pool", False)
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=get_mm().image_processor_backend,
             mm_process_config=get_mm().mm_process_config,
             # A processor built without the feature pool runs its calls synchronously.
             mm_processor_worker_num=(
-                1
-                if kwargs.get("skip_mm_pool", False)
-                else get_mm().mm_processor_worker_num
+                1 if skip_mm_pool else get_mm().mm_processor_worker_num
             ),
             mm_io_worker_num=get_mm().mm_io_worker_num
             or int(os.environ.get("SGLANG_IO_WORKERS", 0)),
@@ -278,6 +277,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             allow_local_media_files=get_mm().allow_local_media_files,
             allow_private_media_hosts=get_mm().allow_private_media_hosts,
             allowed_local_media_paths=get_mm().allowed_local_media_paths,
+            run_mm_processor_inline=skip_mm_pool,
         )
         MultimodalProcessorMixin._initialize_processor(
             self, hf_config, _processor, processor_config=processor_config
