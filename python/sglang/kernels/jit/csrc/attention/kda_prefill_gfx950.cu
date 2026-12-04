@@ -32,7 +32,7 @@
 //    8. pipelined fused kernel (fused)
 //    9. kernel entry points
 //   10. host: path selection and launch
-//   11. torch binding
+//   11. JIT binding
 
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
