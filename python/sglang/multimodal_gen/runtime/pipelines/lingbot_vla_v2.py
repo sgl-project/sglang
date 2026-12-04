@@ -4,6 +4,7 @@ from time import perf_counter
 from typing import ClassVar
 
 import torch
+
 from sglang.multimodal_gen.configs.pipeline_configs import LingBotVLA2PipelineConfig
 from sglang.multimodal_gen.configs.sample import LingBotVLA2SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType

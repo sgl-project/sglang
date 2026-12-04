@@ -5,14 +5,15 @@ from typing import Any
 
 import numpy as np
 import torch
+from torchvision.transforms.v2 import Resize
+from transformers import AutoProcessor
+from transformers.image_processing_backends import PilBackend
+
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     BASE_CAMERAS,
     QWEN3_VL_MODEL_ID,
     ROBOTWIN_CAMERAS,
 )
-from torchvision.transforms.v2 import Resize
-from transformers import AutoProcessor
-from transformers.image_processing_backends import PilBackend
 
 # Source: Robbyant/lingbot-vla-v2 assets/norm_stats/robotwin.json and
 # configs/robot_configs/robotwin.yaml. Values below are in wire order:

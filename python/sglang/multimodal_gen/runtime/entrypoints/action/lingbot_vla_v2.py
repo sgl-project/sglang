@@ -4,6 +4,7 @@
 from time import perf_counter
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
 from sglang.multimodal_gen.runtime.entrypoints.action import api, openpi
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     action_metadata,

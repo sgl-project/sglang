@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
 from sglang.kernels import PlatformInfo
 from sglang.multimodal_gen.configs.pipeline_configs import LingBotVLA2PipelineConfig
 from sglang.multimodal_gen.configs.sample import LingBotVLA2SamplingParams

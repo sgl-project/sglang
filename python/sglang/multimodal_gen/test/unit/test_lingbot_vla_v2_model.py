@@ -7,6 +7,9 @@ import pytest
 import torch
 from huggingface_hub import constants as hub_constants
 from safetensors.torch import save_file
+from torch import nn
+from transformers import Qwen3VLConfig
+
 from sglang.kernels import PlatformInfo, select_kernel
 from sglang.multimodal_gen.runtime.loader.utils import initialize_model
 from sglang.multimodal_gen.runtime.models.vlas import (
@@ -23,8 +26,6 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_policy import (
     _release_path,
 )
 from sglang.multimodal_gen.runtime.pipelines import lingbot_vla_v2
-from torch import nn
-from transformers import Qwen3VLConfig
 
 
 @pytest.fixture

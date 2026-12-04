@@ -13,6 +13,9 @@ import yaml
 from huggingface_hub import constants as hub_constants
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
+from torch import nn
+from transformers import AutoConfig
+
 from sglang.kernels import PlatformInfo, select_kernel
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     LINGBOT_VLA2_HF_PATHS,
@@ -27,8 +30,6 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     ExpertConfig,
     PrefixModel,
 )
-from torch import nn
-from transformers import AutoConfig
 
 
 def _raw_name(name: str) -> str:

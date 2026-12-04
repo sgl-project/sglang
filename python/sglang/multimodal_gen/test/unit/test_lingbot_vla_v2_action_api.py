@@ -7,6 +7,8 @@ import pytest
 import torch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from transformers import Qwen2VLImageProcessorPil
+
 from sglang.multimodal_gen.configs.pipeline_configs import LingBotVLA2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     ROBOTWIN_CAMERAS,
@@ -24,7 +26,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAObservationPreprocessStage,
 )
-from transformers import Qwen2VLImageProcessorPil
 
 
 class ExampleTokenizer:
