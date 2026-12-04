@@ -1859,8 +1859,7 @@ if current_platform.is_hip():
 # scheduling estimates use full-process H100 CI medians, rounded up to 10s
 STANDALONE_FILE_EST_TIMES = {
     "1-gpu": {
-        # Initial H20 estimate from Base (164 s) and RoboTwin (148 s).
-        "../single_test_file/test_lingbot_vla_v2.py": 320.0,
+        "../single_test_file/test_lingbot_vla_v2.py": 320.0,  # Base 164s + RoboTwin 148s on SM90
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py": 210.0,
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 360.0,
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,

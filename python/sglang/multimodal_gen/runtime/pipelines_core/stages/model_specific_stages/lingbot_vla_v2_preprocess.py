@@ -12,6 +12,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
 )
 from torchvision.transforms.v2 import Resize
 from transformers import AutoProcessor
+from transformers.image_processing_backends import PilBackend
 
 # Source: Robbyant/lingbot-vla-v2 assets/norm_stats/robotwin.json and
 # configs/robot_configs/robotwin.yaml. Values below are in wire order:
@@ -133,14 +134,17 @@ class LingBotVLA2Processor:
         return value
 
     def _prepare_frame(self, value: Any):
-        # The deployment server performs its square resize on float pixels,
-        # then FeatureTransform restores [0,1] images to byte levels.
         frame = torch.as_tensor(np.asarray(value).copy())
         if frame.ndim != 3 or frame.shape[-1] != 3 or not frame.numel():
             raise ValueError("Expected a nonempty HWC RGB frame")
+        # Request validation preserves byte images and normalized floats.
+        normalized = frame.is_floating_point()
         frame = self.resize(frame.permute(2, 0, 1).float().contiguous())
-        if frame.max() <= 2:
-            frame = (frame * 255).round().clamp(0, 255).to(torch.uint8)
+        if normalized:
+            frame = frame * 255
+        # PIL needs byte RGB when interpolation produces fractional byte values.
+        if normalized or isinstance(self.qwen.image_processor, PilBackend):
+            frame = frame.round().clamp(0, 255).to(torch.uint8)
         features = self.qwen.image_processor(frame)
         pixels = torch.as_tensor(features["pixel_values"])
         grid = torch.as_tensor(features["image_grid_thw"], dtype=torch.long).reshape(3)

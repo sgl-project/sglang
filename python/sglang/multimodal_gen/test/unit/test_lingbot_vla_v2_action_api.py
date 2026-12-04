@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAObservationPreprocessStage,
 )
+from transformers import Qwen2VLImageProcessorPil
 
 
 class ExampleTokenizer:
@@ -115,6 +116,36 @@ def test_base_partial_observation_has_mask_and_canonical_values():
     assert batch["images"][0, 1, 0, 0].item() == 128
     chunk = torch.randn(50, 55)
     torch.testing.assert_close(processor.decode(chunk), chunk)
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_dark_uint8_and_normalized_float_frames_preserve_intensity(level):
+    processor = make_processor(False)
+    frame = np.full((16, 32, 3), level, dtype=np.uint8)
+    batch = processor.prepare(
+        {
+            "camera_top": frame,
+            "camera_wrist_left": frame.astype(np.float32) / 255,
+        },
+        torch.zeros(55),
+        "move the object",
+    )
+    assert torch.all(batch["images"][0, :2] == level)
+
+
+def test_pil_processor_accepts_resized_dark_byte_frames():
+    processor = make_processor(False)
+    processor.qwen.image_processor = Qwen2VLImageProcessorPil(patch_size=16)
+    frame = np.zeros((16, 32, 3), dtype=np.uint8)
+    frame[:, 16:] = 2
+    batch = processor.prepare(
+        {"camera_top": frame, "camera_wrist_left": frame.astype(np.float32) / 255},
+        torch.zeros(55),
+        "move the object",
+    )
+    torch.testing.assert_close(
+        batch["images"][0, 0], batch["images"][0, 1], rtol=0, atol=0
+    )
 
 
 def test_robotwin_preserves_raw_state_precision_through_normalization():

@@ -8,6 +8,18 @@ from sglang.multimodal_gen.test.server.test_server_utils import ServerManager
 from sglang.multimodal_gen.test.test_utils import get_dynamic_server_port
 
 
+def _observation(seed, cameras, state_dim):
+    rng = np.random.default_rng(seed)
+    return {
+        "images": {
+            name: rng.integers(0, 256, (64, 64, 3), dtype=np.uint8).tolist()
+            for name in cameras
+        },
+        "state": rng.uniform(-0.5, 0.5, state_dim).tolist(),
+        "noise": rng.standard_normal((50, 55), dtype=np.float32).tolist(),
+    }
+
+
 @pytest.mark.parametrize(
     ("model_id", "cameras", "output_dim"),
     [
@@ -26,7 +38,7 @@ from sglang.multimodal_gen.test.test_utils import get_dynamic_server_port
     ],
 )
 def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
-    """Both policies take 55-D noise and return actions in their own state space."""
+    """The default ten-step policy must use the latest observation and noise."""
     manager = ServerManager(
         model=model_id,
         port=get_dynamic_server_port(),
@@ -39,40 +51,30 @@ def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
         models.raise_for_status()
         assert model_id in [model["id"] for model in models.json()["data"]]
 
-        rng = np.random.default_rng(0)
-        response = requests.post(
-            f"{url}/actions/generations",
-            json={
+        def predict(observation, **overrides):
+            payload = {
                 "model": model_id,
-                "input": {
-                    "task": "Stack the two blocks.",
-                    "observation": {
-                        "images": {
-                            name: rng.integers(
-                                0, 256, (64, 64, 3), dtype=np.uint8
-                            ).tolist()
-                            for name in cameras
-                        },
-                        "state": np.linspace(-0.5, 0.5, output_dim).tolist(),
-                        "noise": rng.standard_normal(
-                            (50, 55), dtype=np.float32
-                        ).tolist(),
-                    },
-                },
-                "parameters": {
-                    "action_dim": 55,
-                    "action_horizon": 50,
-                    "num_inference_steps": 2,
-                },
-                "runtime": {"cuda_graph": False},
-            },
-            timeout=600,
-        )
-        response.raise_for_status()
-        action = response.json()["data"][0]["action"]
-        assert action["shape"] == [50, output_dim]
-        values = np.asarray(action["values"])
-        assert values.shape == (50, output_dim)
-        assert np.isfinite(values).all()
+                "input": {"task": "Stack the two blocks.", "observation": observation},
+                **overrides,
+            }
+            response = requests.post(
+                f"{url}/actions/generations", json=payload, timeout=600
+            )
+            response.raise_for_status()
+            result = response.json()
+            assert result["usage"]["denoise_steps"] == 10
+            action = result["data"][0]["action"]
+            assert action["shape"] == [50, output_dim]
+            values = np.asarray(action["values"])
+            assert values.shape == (50, output_dim)
+            assert np.isfinite(values).all()
+            return values
+
+        first = predict(_observation(0, cameras, output_dim))
+        second_observation = _observation(1, cameras, output_dim)
+        second = predict(second_observation)
+        eager = predict(second_observation, runtime={"cuda_graph": False})
+        assert not np.array_equal(first, second)
+        np.testing.assert_array_equal(second, eager)
     finally:
         ctx.cleanup()

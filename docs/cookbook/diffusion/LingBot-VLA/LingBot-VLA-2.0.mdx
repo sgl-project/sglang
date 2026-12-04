@@ -8,12 +8,29 @@ use_cases: [robotics]
 
 ## 1. Model Introduction
 
-LingBot-VLA-2.0 uses a Qwen3-VL backbone and a flow-matching action expert to predict 50 actions from a language instruction, RGB frames, and robot state. The Base checkpoint exposes the model's normalized action space. The RoboTwin checkpoint adds the camera mapping and joint normalization used by the simulator.
+LingBot-VLA-2.0 uses a Qwen3-VL backbone and a flow-matching mixture-of-experts (MoE) action expert to predict 50 actions from a language instruction, RGB frames, and robot state. The Base checkpoint exposes the model's normalized action space. The RoboTwin checkpoint adds the camera mapping and joint normalization used by the simulator.
 
 | Official checkpoint | RGB cameras | State and returned actions |
 | --- | --- | --- |
 | [Base](https://huggingface.co/robbyant/lingbot-vla-v2-6b) | At least one of `camera_top`, `camera_wrist_left`, `camera_wrist_right` | 55 normalized state coordinates and a `50 × 55` normalized action chunk. The caller maps these coordinates to its robot. |
 | [RoboTwin](https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin) | All three of `cam_high`, `cam_left_wrist`, `cam_right_wrist` | 14 state coordinates in simulator units and a `50 × 14` action chunk in the same units. |
+
+### RoboTwin joint order and normalization
+
+For the official `robbyant/lingbot-vla-v2-6b-robotwin` checkpoint, send the 14 joint positions in simulator units. The input state and each returned action use the same zero-based order.
+
+| Indices | 0–5 | 6 | 7–12 | 13 |
+| --- | --- | --- | --- | --- |
+| Joints | Left arm | Left gripper | Right arm | Right gripper |
+
+The server uses built-in statistics from the checkpoint's training configuration to normalize the state and convert predicted actions back to simulator units. The `bounds_99_woclip` transform uses the 1st and 99th percentiles without clipping. Other checkpoints or datasets may use different statistics or a different joint order. See the official [joint mapping](https://github.com/Robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/robot_configs/robotwin.yaml) and [statistics file](https://github.com/Robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/assets/norm_stats/robotwin.json).
+
+The JSON file stores a `q01` array and a `q99` array for each key under `norm_stats`.
+
+| State key | Action key | Coordinate order in each array |
+| --- | --- | --- |
+| `observation.state.arm.position` | `action.arm.position` | Six left-arm joints, then six right-arm joints |
+| `observation.state.effector.position` | `action.effector.position` | Left gripper, then right gripper |
 
 ## 2. Start the policy server
 
@@ -36,6 +53,8 @@ RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base u
 For a single eager request, set `runtime.cuda_graph` to `false` in the HTTP request or `enable_cuda_graph` to `false` in the OpenPI observation.
 
 ## 3. Request actions
+
+Send RGB frames as integers in `[0, 255]` or floats in `[0, 1]`. SGLang uses the input dtype to preserve dark integer frames. Robbyant's reference server infers the range from the brightest pixel after resizing, which can brighten those frames.
 
 Read the running checkpoint's input and output dimensions before building a request.
 
