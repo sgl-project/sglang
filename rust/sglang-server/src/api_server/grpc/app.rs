@@ -65,6 +65,11 @@ pub(crate) async fn serve(
     };
     let incoming = TcpListenerStream::new(listener);
     let max_message_size = max_message_size();
+    let retained = service.retained().cloned();
+    let reaper = retained.as_ref().map(|retained| {
+        let retained = retained.clone();
+        tokio::spawn(async move { retained.reap_periodically().await })
+    });
     let service = SglangServiceServer::new(service)
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);
@@ -91,5 +96,11 @@ pub(crate) async fn serve(
         _ = shutdown.recv_async() => {
             tracing::info!("shutdown: stopping gRPC accepts; API runtime teardown cancels in-flight RPCs");
         }
+    }
+    if let Some(reaper) = reaper {
+        reaper.abort();
+    }
+    if let Some(retained) = retained {
+        retained.close();
     }
 }

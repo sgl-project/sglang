@@ -11,6 +11,7 @@ use sglang_api_types::api::v1 as api;
 use sglang_api_types::api::v1::sglang_service_server::SglangService;
 use tonic::{Request, Response, Status};
 
+use super::retained_generate::{Limits, RetainedGenerations};
 use super::{info, native_api};
 use crate::api_server::anthropic::Anthropic;
 use crate::api_server::core::{HealthStatus, ReceivedAs};
@@ -55,6 +56,7 @@ struct AdapterConfig {
 /// Tonic-facing implementation backed by the transport-neutral core.
 pub(crate) struct GrpcService {
     core: CoreHandle,
+    retained: Option<Arc<RetainedGenerations>>,
     config: AdapterConfig,
     hicache_manager: Arc<HiCacheManager>,
     /// The launch args the data-plane adapters (Ollama, Anthropic) read.
@@ -71,6 +73,7 @@ impl GrpcService {
     ) -> Self {
         Self {
             core,
+            retained: None,
             config: AdapterConfig {
                 preferred_sampling_params: server_args.preferred_sampling_params.clone(),
                 incremental_streaming_output: server_args.incremental_streaming_output,
@@ -85,6 +88,47 @@ impl GrpcService {
             chat_formatter: load_chat_support(&server_args),
             server_args,
         }
+    }
+
+    pub(crate) fn with_resume_limits(mut self, limits: Option<Limits>) -> Self {
+        self.retained = limits.map(|limits| {
+            Arc::new(RetainedGenerations::new(
+                self.core.instance_id().into(),
+                self.server_args.deployment_info.dp_rank.unwrap_or(0),
+                limits,
+            ))
+        });
+        self
+    }
+
+    pub(crate) fn retained(&self) -> Option<&Arc<RetainedGenerations>> {
+        self.retained.as_ref()
+    }
+
+    fn resume_store<T>(&self, request: &Request<T>) -> Result<&Arc<RetainedGenerations>, Status> {
+        let store = self.retained.as_ref().ok_or_else(|| {
+            Status::failed_precondition("Decode generation resume is disabled on this listener")
+        })?;
+        if let Some(key) = self.server_args.api_keys.api_key.as_deref()
+            && !matches_bearer(request, key)
+        {
+            return Err(Status::unauthenticated("a valid API key is required"));
+        }
+        Ok(store)
+    }
+
+    fn require_resume_admin<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if self.retained.is_some()
+            && !self
+                .server_args
+                .api_keys
+                .admin_api_key
+                .as_deref()
+                .is_some_and(|key| matches_bearer(request, key))
+        {
+            return Err(Status::permission_denied("an admin API key is required"));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -102,6 +146,7 @@ impl GrpcService {
         Self {
             hicache_manager: Arc::new(HiCacheManager::new(core.clone(), &args)),
             core,
+            retained: None,
             config: AdapterConfig {
                 preferred_sampling_params,
                 incremental_streaming_output,
@@ -121,6 +166,14 @@ impl GrpcService {
             chat_formatter: None,
         }
     }
+}
+
+fn matches_bearer<T>(request: &Request<T>, key: &str) -> bool {
+    let authorization = request
+        .metadata()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok());
+    crate::api_server::http::auth::bearer_matches(authorization, key)
 }
 
 /// A zero timeout would expire every call at once; like the legacy gRPC
@@ -216,7 +269,11 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        let retained = (request.get_ref().enable_resume == Some(true))
+            .then(|| self.resume_store(&request))
+            .transpose()?;
         let mut request = request.into_inner();
+        request.enable_resume = None;
         // Read before the fills below: only a `max_new_tokens` the client set
         // is checked against the context window.
         let client_max_new_tokens = ClientMaxNewTokens::of_proto(request.sampling_params.as_ref());
@@ -239,6 +296,41 @@ impl SglangService for GrpcService {
         // tokenization / multimodal preprocessing; `e2e_latency` measures from
         // the same boundary here.
         let created_at = Instant::now();
+        if let Some(retained) = retained {
+            if !stream
+                || is_batch
+                || payloads.len() != 1
+                || payloads[0].sampling_params.n != 1
+                || payloads[0].mm.is_some()
+            {
+                return Err(Status::invalid_argument(
+                    "resume requires one streaming text sequence",
+                ));
+            }
+            if self.core.is_draining() {
+                return Err(Status::unavailable("the Decode listener is draining"));
+            }
+            let reservation = retained.reserve()?;
+            let call = tokio::time::timeout(
+                self.config.response_timeout,
+                self.core
+                    .generate_retained(payloads.pop().unwrap(), ReceivedAs::without_headers()),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("generation admission timed out"))?
+            .map_err(native_api::status)?;
+            let stream = native_api::generate_stream(
+                vec![call],
+                native_api::StreamOptions {
+                    stream: true,
+                    incremental: true,
+                    with_index: false,
+                    response_timeout: self.config.response_timeout,
+                    created_at,
+                },
+            );
+            return reservation.start(stream).map(Response::new);
+        }
         let calls = self
             .core
             .generate_batch(payloads, ReceivedAs::without_headers())
@@ -254,6 +346,27 @@ impl SglangService for GrpcService {
                 created_at,
             },
         )))
+    }
+
+    type ResumeGenerateStream = ResponseStream<api::GenerateStreamItem>;
+
+    async fn resume_generate(
+        &self,
+        request: Request<api::ResumeGenerateRequest>,
+    ) -> Result<Response<Self::ResumeGenerateStream>, Status> {
+        self.resume_store(&request)?
+            .resume(request.into_inner())
+            .map(Response::new)
+    }
+
+    async fn ack_generation(
+        &self,
+        request: Request<api::AckGenerationRequest>,
+    ) -> Result<Response<api::AckGenerationResponse>, Status> {
+        let acknowledged_through = self.resume_store(&request)?.ack(request.into_inner())?;
+        Ok(Response::new(api::AckGenerationResponse {
+            acknowledged_through,
+        }))
     }
 
     async fn health_check(
@@ -291,9 +404,9 @@ impl SglangService for GrpcService {
         _request: Request<api::GetServerInfoRequest>,
     ) -> Result<Response<api::GetServerInfoResponse>, Status> {
         let server_info = self.core.server_info().await.map_err(native_api::status)?;
-        info::server_info(server_info)
-            .map(Response::new)
-            .map_err(Status::internal)
+        let mut response = info::server_info(server_info).map_err(Status::internal)?;
+        response.decode_resume = self.retained.is_some().then_some(true);
+        Ok(Response::new(response))
     }
 
     async fn set_internal_state(
@@ -614,6 +727,9 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::PauseGenerationRequest>,
     ) -> Result<Response<api::GenerationPauseResponse>, Status> {
+        if request.get_ref().mode.as_deref().unwrap_or("abort") == "abort" {
+            self.require_resume_admin(&request)?;
+        }
         let mode = request.into_inner().mode.unwrap_or_else(|| "abort".into());
         self.core
             .pause_generation(&mode)
@@ -667,6 +783,9 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::UpdateWeightVersionRequest>,
     ) -> Result<Response<api::UpdateWeightVersionResponse>, Status> {
+        if request.get_ref().abort_all_requests.unwrap_or(true) {
+            self.require_resume_admin(&request)?;
+        }
         let request = request.into_inner();
         let new_version = request.new_version;
         match self
@@ -1081,6 +1200,15 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AbortRequest>,
     ) -> Result<Response<api::AbortResponse>, Status> {
+        if let Some(lease) = request.get_ref().lease.as_ref() {
+            if request.get_ref().abort_all || !request.get_ref().rid.is_empty() {
+                return Err(Status::invalid_argument(
+                    "lease is exclusive with rid and abort_all",
+                ));
+            }
+            let success = self.resume_store(&request)?.abort(lease)?;
+            return Ok(Response::new(api::AbortResponse { success }));
+        }
         let request = request.into_inner();
         if request.abort_all != request.rid.is_empty() {
             return Err(Status::invalid_argument(
@@ -2534,6 +2662,7 @@ mod tests {
             .abort(Request::new(api::AbortRequest {
                 rid: "abort-me".into(),
                 abort_all: false,
+                lease: None,
             }))
             .await
             .unwrap()
@@ -2549,6 +2678,7 @@ mod tests {
                 .abort(Request::new(api::AbortRequest {
                     rid: "abort-me".into(),
                     abort_all: false,
+                    lease: None,
                 }))
                 .await
                 .unwrap()
@@ -2568,6 +2698,7 @@ mod tests {
                 .abort(Request::new(api::AbortRequest {
                     rid: rid.into(),
                     abort_all,
+                    lease: None,
                 }))
                 .await
                 .unwrap_err();
@@ -2587,6 +2718,7 @@ mod tests {
                 .abort(Request::new(api::AbortRequest {
                     rid: String::new(),
                     abort_all: true,
+                    lease: None,
                 }))
                 .await
                 .unwrap()

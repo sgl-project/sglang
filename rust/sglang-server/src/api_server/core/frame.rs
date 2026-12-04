@@ -257,6 +257,21 @@ impl CoreOutput {
         }
         self
     }
+
+    /// Incremental streams only need these cumulative fields. In particular,
+    /// an acknowledged replay frame must not leave a second copy in the fold.
+    pub(crate) fn accumulate_stream_counts(&mut self, delta: &Self) {
+        self.completion_tokens += delta.completion_tokens;
+        if let Some(details) = delta
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.cached_tokens_details.as_ref())
+        {
+            self.extras
+                .get_or_insert_with(Default::default)
+                .cached_tokens_details = Some(details.clone());
+        }
+    }
 }
 
 /// What [`CoreOutput::append_delta`] reads of a delta, borrowed from either

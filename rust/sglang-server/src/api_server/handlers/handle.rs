@@ -240,6 +240,10 @@ impl CoreHandle {
         self.inner.startup_ready.load(Ordering::Acquire)
     }
 
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.inner.instance_id
+    }
+
     /// Whether health may answer 200: startup warmup finished (or was
     /// skipped), Python's `--warmups` finished, and, for a multimodal model,
     /// the MM pool's processor is installed, so a generation would be admitted

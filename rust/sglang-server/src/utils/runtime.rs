@@ -68,6 +68,8 @@ pub struct Runtime {
     /// Where to report a drain's listeners closing (see
     /// [`Runtime::drain_signal_fd`]).
     drain_notify: Arc<std::sync::OnceLock<String>>,
+    #[cfg(test)]
+    resume_registry: Option<Arc<api_server::grpc::retained_generate::RetainedGenerations>>,
 }
 
 /// [`Runtime::drain_state`] bit: a drain has begun.
@@ -361,6 +363,21 @@ fn notify_drained(name: &str) {
 /// [`HttpLayer`]). Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
+    let resume_limits = if cfg.rust_server_args.grpc_addr.is_some()
+        && cfg.server_args.disaggregation_mode == crate::message::config::DisaggregationMode::Decode
+    {
+        api_server::grpc::retained_generate::Limits::from_env()?
+    } else {
+        None
+    };
+    start_with_resume(cfg, http_layer, resume_limits)
+}
+
+fn start_with_resume(
+    cfg: RuntimeConfig,
+    http_layer: Option<HttpLayer>,
+    resume_limits: Option<api_server::grpc::retained_generate::Limits>,
+) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let (startup_failure_tx, startup_failure_rx) = flume::bounded::<String>(1);
@@ -599,6 +616,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let own_listeners_closed = Arc::new(AtomicBool::new(false));
     let drain_end_gate = Arc::new(DrainEndGate::default());
     let drain_notify = Arc::new(std::sync::OnceLock::<String>::new());
+    #[cfg(test)]
+    let resume_registry;
     {
         let cfg = cfg.clone();
         let shutdown_rx = shutdown_rx.clone();
@@ -619,9 +638,16 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 core.clone(),
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
-            );
+            )
+            .with_resume_limits(resume_limits);
             (listener, service)
         });
+        #[cfg(test)]
+        {
+            resume_registry = grpc_server
+                .as_ref()
+                .and_then(|(_, svc)| svc.retained().cloned());
+        }
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
             .spawn(move || {
@@ -708,6 +734,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         own_listeners_closed,
         drain_end_gate,
         drain_notify,
+        #[cfg(test)]
+        resume_registry,
     })
 }
 
@@ -718,6 +746,8 @@ mod tests {
     use crate::message::response::{BatchHeader, frame_decode_batch_cols};
     use sglang_api_types::api::v1 as proto;
     use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
+
+    mod decode_resume;
 
     fn free_loopback_addrs() -> (std::net::SocketAddr, std::net::SocketAddr) {
         // Hold both probes at once so the OS cannot return the same ephemeral
@@ -2435,6 +2465,7 @@ mod tests {
                 let request = proto::AbortRequest {
                     rid: rid.into(),
                     abort_all,
+                    lease: None,
                 };
                 client.abort(request).await.expect("Abort RPC");
             }
