@@ -1,19 +1,22 @@
 """Default VLM identity contract, independent of any model-specific opt-in."""
 
+import asyncio
 import itertools
 import pickle
 import runpy
 import unittest
 from array import array
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import msgspec
 import torch
 
 from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch
+from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, hash_feature_digest
 from sglang.srt.managers.req import Req
@@ -24,8 +27,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
@@ -33,8 +37,9 @@ from sglang.srt.multimodal.cache.identity import (
     media_preprocess_kwargs,
 )
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactInput
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
+from sglang.srt.multimodal.processors.mlama import MllamaImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.processors.unlimited_ocr import UnlimitedOCRProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
@@ -63,6 +68,70 @@ def _item(value, **kwargs):
     return MultimodalDataItem(
         modality=Modality.IMAGE, feature=value, offsets=[(0, 0)], **kwargs
     )
+
+
+def _media(seed, modality=Modality.IMAGE):
+    item = MultimodalDataItem(modality=modality, feature=torch.full((8,), seed))
+    item.set_pad_value()
+    return item
+
+
+def _prompt(*parts):
+    """Padded ids and request-owned items; a part is text ids or (item, span lengths)."""
+    ids, items = [], []
+    for part in parts:
+        if isinstance(part, list):
+            ids += part
+            continue
+        item, span_lens = part
+        item = msgspec.structs.replace(item, offsets=[])
+        for span_len in span_lens:
+            item.offsets.append((len(ids), len(ids) + span_len - 1))
+            # One break token after each span, like a patch-row separator.
+            ids += item.padding_sequence(span_len) + [9]
+        items.append(item)
+    return ids, items
+
+
+def _mm_req(ids, items, cache_salt="tenant", causal=True, **kwargs):
+    req = Req(
+        rid="r",
+        origin_input_text=None,
+        origin_input_ids=array("q", ids),
+        sampling_params=SamplingParams(),
+        cache_salt=cache_salt,
+        **kwargs,
+    )
+    if items:
+        req.extend_image_inputs(
+            MultimodalInputs(mm_items=items, has_causal_image_positions=causal)
+        )
+    return req
+
+
+# "eagle" keys the tree by token bigrams, as EAGLE, EAGLE3 and frozen-KV MTP do.
+_RADIX_KINDS = {
+    "radix": RadixCache,
+    "eagle": RadixCache,
+    "subclass": type("StorageRadixCache", (RadixCache,), {}),
+}
+
+
+def _prefix_cache(kind, page_size):
+    """(insert, match_prefix) of a legacy radix cache or a unified tree core."""
+    if kind in _RADIX_KINDS:
+        cache = _RADIX_KINDS[kind](
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=page_size,
+                is_eagle=kind == "eagle",
+            )
+        )
+        return cache.insert, cache.match_prefix
+    core = _tree_core(kind, page_size=page_size)
+    return partial(_pump_insert, core), core.match_prefix
 
 
 class TestFeatureIdentity(CustomTestCase):
@@ -122,9 +191,6 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertEqual(full.padded_input_ids, cached.padded_input_ids)
         self.assertTrue(full.has_causal_image_positions)
         self.assertTrue(cached.has_causal_image_positions)
-        self.assertFalse(
-            MultimodalProcessorOutput(mm_items=[]).has_causal_image_positions
-        )
 
     def test_transport_preserves_padding_until_frontend_finalization(self):
         processor = LlavaImageProcessor.__new__(LlavaImageProcessor)
@@ -254,11 +320,16 @@ class TestFeatureIdentity(CustomTestCase):
     def test_dynamo_events_preserve_the_original_request_namespace(self):
         """Media-scoped requests must publish the caller namespace and label spans."""
         label = "8267d19b3483eda3"
-        for backend, user_salt in itertools.product(
-            ("python", "rust"), (None, "tenant-a")
+        for backend, user_salt, force_namespace in itertools.product(
+            ("python", "rust"), (None, "tenant-a"), (False, True)
         ):
             with (
-                self.subTest(backend=backend, user_salt=user_salt),
+                self.subTest(
+                    backend=backend,
+                    user_salt=user_salt,
+                    force_namespace=force_namespace,
+                ),
+                envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(force_namespace),
                 patch.object(events, "MM_ROUTING_LABELS", events.MmRoutingLabels()),
             ):
                 core = _tree_core(
@@ -271,13 +342,15 @@ class TestFeatureIdentity(CustomTestCase):
                 item = MultimodalDataItem(
                     modality=Modality.IMAGE,
                     feature=torch.zeros(8),
-                    offsets=[(14, 17)],
+                    offsets=[(12, 17)],
                     routing_label=label,
                 )
                 mm_inputs = MultimodalInputs.from_processor_output(
-                    MultimodalProcessorOutput(mm_items=[item])
+                    MultimodalProcessorOutput(
+                        mm_items=[item], has_causal_image_positions=True
+                    )
                 )
-                tokens = list(range(14)) + item.padding_sequence(4) + [2] * 14
+                tokens = list(range(12)) + item.padding_sequence(6) + [2] * 14
                 req = Req(
                     rid="routing-contract",
                     origin_input_text=None,
@@ -286,7 +359,10 @@ class TestFeatureIdentity(CustomTestCase):
                     cache_salt=user_salt,
                 )
                 req.extend_image_inputs(mm_inputs)
-                self.assertNotEqual(req.cache_salt, user_salt)
+                if force_namespace:
+                    self.assertNotEqual(req.cache_salt, user_salt)
+                else:
+                    self.assertEqual(req.cache_salt, user_salt)
                 _pump_insert(
                     core,
                     InsertParams(
@@ -300,9 +376,15 @@ class TestFeatureIdentity(CustomTestCase):
                     msgspec.msgpack.encode(EventBatch(ts=0.0, events=stored))
                 )[1]
                 for event in wire:
-                    self.assertEqual(event["cache_salt"], req.cache_salt)
-                    self.assertIn("request_cache_salt", event)
-                    self.assertEqual(event["request_cache_salt"], user_salt)
+                    if req.cache_salt is None:
+                        self.assertNotIn("cache_salt", event)
+                    else:
+                        self.assertEqual(event["cache_salt"], req.cache_salt)
+                    if force_namespace:
+                        self.assertIn("request_cache_salt", event)
+                        self.assertEqual(event["request_cache_salt"], user_salt)
+                    else:
+                        self.assertNotIn("request_cache_salt", event)
                 self.assertEqual(
                     [token for event in wire for token in event["token_ids"]],
                     tokens,
@@ -313,8 +395,200 @@ class TestFeatureIdentity(CustomTestCase):
                         for event in wire
                         for block_spans in event.get("mm_routing_spans") or []
                     ],
-                    [[[14, 2, label]], [[0, 2, label]]],
+                    [[[12, 4, label]], [[0, 2, label]]],
                 )
+
+    def test_padding_bound_media_share_kv_prefixes(self):
+        """Requests must reuse the KV of every leading token whose input is equal.
+
+        Text before different media, and the earlier turns of a session that
+        appends media, stay cached at every page size and span alignment; a hit
+        never reaches past the first token of a span whose media differ.
+        """
+        sys, a, b, c = [1] * 32, _media(1.0), _media(2.0), _media(3.0)
+        clip = _media(4.0, Modality.AUDIO)
+        turn1 = [sys, (a, [32]), [2] * 20]
+        turn2 = [*turn1, (b, [32]), [3] * 20]
+        turn3 = [*turn2, (c, [32]), [4] * 20]
+        # A one-token clip cannot hold its identity, so it is named in the namespace.
+        weak1 = [*turn1, (clip, [1]), [5] * 20]
+        weak2 = [*weak1, (b, [32]), [6] * 20]
+        # Each further short clip renames the namespace, so nothing is reused.
+        weak3 = [*weak1, (_media(5.0, Modality.AUDIO), [1]), [6] * 20]
+        whole = None
+        # (cached, incoming, salt of the cached request, reused tokens)
+        cases = (
+            (turn1, [sys, (b, [32]), [2] * 20], "tenant", len(sys)),
+            (turn1, turn2, "tenant", whole),
+            (turn2, turn3, "tenant", whole),
+            ([sys, (a, [32]), (b, [32])], [sys, (b, [32]), (a, [32])], "tenant", 32),
+            ([sys, (a, [32]), (a, [32])], [sys, (a, [32]), (b, [32])], "tenant", 65),
+            (turn1, turn2, "other", 0),
+            (turn1, weak1, "tenant", 0),
+            (weak1, weak2, "tenant", whole),
+            (weak1, weak3, "tenant", 0),
+        )
+        # Spans starting in the last three tokens of a 16- and a 64-token page.
+        for text_len in (61, 62, 63):
+            tail = [[1] * text_len, (a, [32]), [2] * 20]
+            cases += (
+                (tail, [*tail, (b, [32]), [3] * 20], "tenant", whole),
+                (tail, [[1] * text_len, (b, [32])], "tenant", text_len),
+            )
+        kinds = ("radix", "eagle", "subclass", "python", "rust")
+        grid = itertools.product(kinds, (1, 16, 64), enumerate(cases))
+        for kind, page_size, (index, case) in grid:
+            cached, incoming, cached_salt, reused = case
+            with self.subTest(kind=kind, page=page_size, case=index):
+                insert, match_prefix = _prefix_cache(kind, page_size)
+                keys = []
+                for parts, salt in ((cached, cached_salt), (incoming, "tenant")):
+                    req = _mm_req(*_prompt(*parts), cache_salt=salt)
+                    keys.append(
+                        RadixKey(req.origin_input_ids, cache_salt=req.cache_salt)
+                    )
+                if reused is whole:
+                    reused = len(keys[0])
+                # N raw tokens form N - 1 bigrams.
+                unit_loss = 1 if kind == "eagle" else 0
+                reused = max(reused - unit_loss, 0)
+                cached_len = (len(keys[0]) - unit_loss) // page_size * page_size
+                insert(InsertParams(key=keys[0], value=torch.arange(cached_len)))
+                self.assertEqual(
+                    match_prefix(MatchPrefixParams(key=keys[1])).device_prefix_len,
+                    min(reused, cached_len) // page_size * page_size,
+                )
+
+    def test_kv_namespace_names_media_through_last_unbound_item(self):
+        """Media whose padding cannot prove its identity must stay namespaced.
+
+        Otherwise a short or forged sentinel span could reuse another media's KV.
+        """
+        a, b, clip = _media(1.0), _media(2.0), _media(4.0, Modality.AUDIO)
+        text = [1] * 16
+        bound_ids, bound_items = _prompt(text, (a, [8]), text, (b, [8]), text)
+        b_start = bound_items[1].offsets[0][0]
+
+        def edited(ids=None, **item_fields):
+            items = [bound_items[0], msgspec.structs.replace(bound_items[1])]
+            for name, value in item_fields.items():
+                setattr(items[1], name, value)
+            return ids or bound_ids, items
+
+        forged = msgspec.structs.replace(b)
+        # A first-sentinel collision; the full identities still differ.
+        forged.pad_values = (a.pad_values[0], *b.pad_values[1:])
+        scalar_ids = list(bound_ids)
+        scalar_ids[b_start : b_start + 8] = [b.pad_value] * 8
+        swapped_ids, swapped_items = _prompt(text, (b, [8]), text, (clip, [1]))
+        # (ids, items), number of leading identities in the namespace (None: no namespace)
+        cases = {
+            "bound": ((bound_ids, bound_items), None),
+            "repeated": (_prompt(text, (a, [8]), (a, [8])), None),
+            "rows": (_prompt(text, (a, [4, 4, 4]), text), None),
+            "mixed": (_prompt(text, (a, [8]), (clip, [4]), [5, 6], (b, [8])), None),
+            "page_tail": (_prompt(text[:13], (a, [8]), (clip, [4]), (b, [8])), None),
+            "one_token": (_prompt(text, (a, [8]), text, (b, [1])), 2),
+            "short": (_prompt(text, (a, [8]), text, (b, [3])), 2),
+            "narrow_row": (_prompt(text, (a, [8]), text, (b, [4, 2])), 2),
+            "unbound_then_bound": (_prompt(text, (a, [8]), (clip, [1]), (b, [8])), 2),
+            "unbound_after_bound": ((swapped_ids, swapped_items[::-1]), 2),
+            "scalar_padding": (edited(scalar_ids), 2),
+            "forged_sentinel": (_prompt(text, (a, [8]), text, (forged, [8])), 2),
+            "no_offsets": (edited(offsets=None), 2),
+            "malformed": (edited(offsets=[None]), 2),
+            "overlap": (edited(offsets=[(b_start, b_start + 7)] * 2), 2),
+            "truncated": (edited(bound_ids[: b_start + 6]), 2),
+            "unowned_sentinel": (edited(bound_ids + [a.pad_value]), 2),
+            "sentinel_without_media": ((bound_ids, []), 0),
+            "preprocessed": (
+                (
+                    bound_ids,
+                    [
+                        msgspec.structs.replace(item, format=input_format)
+                        for item, input_format in zip(
+                            bound_items,
+                            (
+                                MultimodalInputFormat.PROCESSOR_OUTPUT,
+                                MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
+                            ),
+                        )
+                    ],
+                ),
+                None,
+            ),
+        }
+        for name, ((ids, items), num_named) in cases.items():
+            for force in (False, True):
+                with self.subTest(case=name, force=force):
+                    with envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(force):
+                        req = _mm_req(ids, items)
+                    if force and items:
+                        num_named = len(items)
+                    expected = "tenant"
+                    if num_named is not None:
+                        named = tuple(item.cache_key for item in items[:num_named])
+                        expected = (
+                            "sglang-mm-v1:" + structured_digest(("tenant", named)).hex()
+                        )
+                    self.assertEqual(req.cache_salt, expected)
+
+    def test_processors_share_appended_media_unless_they_opt_out(self):
+        """A processor that says nothing shares; cross-attention must not.
+
+        Mllama text attends to one encoder prefix of every image, so the KV of
+        an earlier turn changes when an image is appended.
+        """
+        ids, items = _prompt([1] * 16, (_media(1.0), [16]), [2] * 16)
+        mllama = MllamaImageProcessor.__new__(MllamaImageProcessor)
+        mllama.mm_tokens = SimpleNamespace(image_token_id=7)
+        mllama.load_mm_data = AsyncMock()
+        mllama.process_and_combine_mm_data_async = AsyncMock(
+            return_value=(items, torch.tensor(ids), None)
+        )
+        for output, salt in (
+            (MultimodalProcessorOutput(mm_items=items, input_ids=ids), "tenant"),
+            (
+                asyncio.run(mllama.process_mm_data_async([], "")),
+                "sglang-mm-v1:"
+                + structured_digest(("tenant", (items[0].cache_key,))).hex(),
+            ),
+        ):
+            with self.subTest(causal=output.has_causal_image_positions):
+                req = _mm_req(
+                    ids, output.mm_items, causal=output.has_causal_image_positions
+                )
+                self.assertEqual(req.cache_salt, salt)
+
+    def test_sharing_requires_causal_positions_and_a_token_only_prompt(self):
+        a, b = _media(1.0), _media(2.0)
+        for causal, kwargs, share in (
+            (True, {}, True),
+            (False, {}, False),
+            (True, {"session_id": "s"}, False),
+            (True, {"input_embeds": []}, False),
+            (True, {"positional_embed_overrides": object()}, False),
+        ):
+            with self.subTest(causal=causal, flags=list(kwargs)):
+                reqs = [
+                    _mm_req(
+                        *_prompt([2] * 15, (img, [16]), [3] * 16),
+                        causal=causal,
+                        **kwargs,
+                    )
+                    for img in (a, b, a)
+                ]
+                self.assertEqual(reqs[0].cache_salt == reqs[1].cache_salt, share)
+                self.assertEqual(reqs[0].cache_salt, reqs[2].cache_salt)
+                # Use the actual PD/HiCache storage key chain, not just the salt.
+                chains = [
+                    get_storage_hash_str(
+                        RadixKey.from_req(r, r.origin_input_ids), page_size=16
+                    )
+                    for r in reqs
+                ]
+                self.assertEqual(chains[0], chains[2])
+                self.assertNotEqual(chains[0], chains[1])
 
     def test_ocr_config_updates_finalized_identity(self):
         keys = []
