@@ -133,19 +133,19 @@ class TestPinnedHostWarmup(CustomTestCase):
             self.assertEqual(kwargs, {"device": "npu", "is_draft_worker": False})
             events.append("pinned")
 
-        def topk(**kwargs):
-            events.append("topk")
+        def prepare_loaded_model():
+            events.append("prepare")
             raise StopAfterWarmup
 
+        runner._prepare_loaded_model.side_effect = prepare_loaded_model
         with (
             patch.object(model_runner, "ExpertLocationUpdater"),
             patch.object(model_runner, "create_sampler"),
             patch.object(pinned_host, "maybe_prewarm_pinned_host", side_effect=warm),
-            patch.object(model_runner, "prepare_moe_topk", side_effect=topk),
         ):
             with self.assertRaises(StopAfterWarmup):
                 model_runner.ModelRunner.initialize(runner)
-        self.assertEqual(events, ["weights", "pinned", "topk"])
+        self.assertEqual(events, ["weights", "pinned", "prepare"])
 
 
 if __name__ == "__main__":
