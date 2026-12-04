@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -771,6 +772,60 @@ class TestMLAOwnerGating(FastFileTestBase):
 
 
 class TestMetadataCacheIntegration(FastFileTestBase):
+    def test_clear_discards_delayed_positive_metadata(self):
+        for lookup_name in ("get", "exists", "batch_exists_v2"):
+            with self.subTest(lookup=lookup_name):
+                backend = self.make_backend(
+                    max_size=80,
+                    evict_high_watermark=1.0,
+                    enable_metadata_cache=True,
+                    metadata_ttl=-1.0,
+                )
+                key = backend._get_suffixed_key("page")
+                metadata = backend.metadata_cache
+                self.assertTrue(backend.set("page", _t(80, fill=3)))
+                metadata.remove(key)
+                reached_add = threading.Event()
+                resume = threading.Event()
+                add = metadata.add
+
+                def pause_add(stem, **kwargs):
+                    reached_add.set()
+                    if not resume.wait(timeout=5):
+                        raise TimeoutError("test did not resume metadata update")
+                    add(stem, **kwargs)
+
+                def lookup():
+                    if lookup_name == "get":
+                        return backend.get("page", _t(80)) is not None
+                    if lookup_name == "exists":
+                        return backend.exists("page")
+                    return backend.batch_exists_v2(["page"]).kv_hit_pages == 1
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_add),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    result = executor.submit(lookup)
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        self.assertTrue(backend.clear())
+                    finally:
+                        resume.set()
+                    self.assertTrue(result.result(timeout=5))
+
+                self.assertFalse(backend.exists("page"))
+                self.assertFalse(metadata.contains(key))
+                self.assertEqual(backend._evictor.snapshot()["total_bytes"], 0)
+
+                self.assertTrue(backend.set("page", _t(80, fill=7)))
+                metadata.remove(key)
+                self.assertTrue(lookup())
+                self.assertTrue(metadata.contains(key))
+                self.assertTrue(
+                    torch.equal(backend.get("page", _t(80)), _t(80, fill=7))
+                )
+
     def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
         b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
         self.assertTrue(b.set("k1", _t(50, fill=1)))

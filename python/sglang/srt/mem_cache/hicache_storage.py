@@ -675,9 +675,16 @@ class MetadataCache:
         # key -> monotonic timestamp
         self.cache: dict[str, float] = {}
         self.lock = threading.Lock()
+        self._generation = 0
 
-    def add(self, key: str):
+    def generation(self) -> int:
         with self.lock:
+            return self._generation
+
+    def add(self, key: str, *, generation: Optional[int] = None):
+        with self.lock:
+            if generation is not None and generation != self._generation:
+                return
             if key not in self.cache:
                 self.cache[key] = time.monotonic()
 
@@ -699,6 +706,7 @@ class MetadataCache:
     def clear(self):
         with self.lock:
             self.cache.clear()
+            self._generation += 1
 
 
 def _maybe_wrap_hicache_storage_failure_injector(

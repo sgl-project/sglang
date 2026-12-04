@@ -390,6 +390,8 @@ class HiCacheFastFile(HiCacheFile):
         suffixed = self._get_suffixed_key(key)
         tensor_path = self._page_path(suffixed)
         expected = sum(len(buffer) for buffer in buffers)
+        metadata = self.metadata_cache
+        generation = metadata.generation() if metadata is not None else None
         try:
             fd = os.open(tensor_path, os.O_RDONLY)
             try:
@@ -417,8 +419,8 @@ class HiCacheFastFile(HiCacheFile):
             logger.warning("Failed to read HiCacheFastFile page %s: %s", key, exc)
             return False
         self._evictor.touch(suffixed, tensor_path)
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
+        if metadata is not None:
+            metadata.add(suffixed, generation=generation)
         return True
 
     def _remove_corrupt_page(
@@ -683,22 +685,18 @@ class HiCacheFastFile(HiCacheFile):
 
     def exists(self, key: str) -> bool:
         suffixed = self._get_suffixed_key(key)
-        if self.metadata_cache is not None and self.metadata_cache.contains(suffixed):
-            return True
-        if not os.path.exists(self._page_path(suffixed)):
-            return False
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
-        return True
+        return self._present_filename(f"{suffixed}.bin") is not None
 
     def _present_filename(self, filename: str) -> Optional[str]:
         stem = filename[:-4]
-        if self.metadata_cache is not None and self.metadata_cache.contains(stem):
+        metadata = self.metadata_cache
+        if metadata is not None and metadata.contains(stem):
             return filename
+        generation = metadata.generation() if metadata is not None else None
         if not os.path.exists(os.path.join(self.file_path, filename)):
             return None
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(stem)
+        if metadata is not None:
+            metadata.add(stem, generation=generation)
         return filename
 
     def _collect_existing_component_keys(
