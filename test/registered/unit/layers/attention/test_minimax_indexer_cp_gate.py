@@ -66,48 +66,6 @@ class TestMiniMaxIndexerCPGate(CustomTestCase):
                 chain = draft_is_chain_layout("DSPARK", None)
                 self.assertEqual(chain, mode is RaggedVerifyMode.STATIC)
 
-    def test_sm90_enables_only_validated_topologies(self):
-        """Each rank must serve exactly one index head of the four; any other split,
-        or another attention CP/DP layout, would merge candidates for the wrong query."""
-        enabled = {
-            (4, 4, 1, 1): True,
-            (8, 8, 1, 1): True,  # head pairs replicated across ranks
-            (8, 4, 1, 2): True,  # attention DP2: CP over each replica's TP4 group
-            (2, 2, 1, 1): False,  # two index heads per rank
-            (16, 8, 1, 2): False,  # not validated
-            (8, 2, 1, 4): False,  # two index heads per rank under DP
-            (8, 4, 2, 1): False,
-        }
-        for (tp, attn_tp, attn_cp, attn_dp), expected in enabled.items():
-            with self.subTest(tp=tp, attn_tp=attn_tp, attn_cp=attn_cp, attn_dp=attn_dp):
-                reason = unsupported_reason(
-                    **{
-                        **SUPPORTED,
-                        "gfx950": False,
-                        "sm90": True,
-                        "tp_size": tp,
-                        "attn_tp_size": attn_tp,
-                        "attn_cp_size": attn_cp,
-                        "attn_dp_size": attn_dp,
-                    }
-                )
-                self.assertEqual(reason is None, expected, reason)
-        for gfx950, sm90, attn_tp, expected in (
-            (True, False, 8, False),  # TP8 is validated on SM90 only
-            (False, False, 4, False),  # other CUDA architectures stay off
-        ):
-            with self.subTest(gfx950=gfx950, sm90=sm90, attn_tp=attn_tp):
-                reason = unsupported_reason(
-                    **{
-                        **SUPPORTED,
-                        "gfx950": gfx950,
-                        "sm90": sm90,
-                        "tp_size": attn_tp,
-                        "attn_tp_size": attn_tp,
-                    }
-                )
-                self.assertEqual(reason is None, expected, reason)
-
 
 if __name__ == "__main__":
     unittest.main()

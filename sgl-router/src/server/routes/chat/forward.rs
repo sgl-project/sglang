@@ -4,6 +4,7 @@
 //! Plain and PD forwarding, including load tracking and streaming metrics.
 
 use super::nonempty_header;
+use super::pd_metadata::PrefillMetadata;
 use super::preparation::{
     append_fields, generate_room_id, generate_room_id_for_rank, BootstrapFields, PreparedRequest,
 };
@@ -23,13 +24,11 @@ use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
 use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
 use axum::body::Body;
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
-use base64::prelude::{Engine as _, BASE64_STANDARD};
 use bytes::Bytes;
 use futures::StreamExt;
-use serde_json::Value;
 use sglang_api_types::api::v1::GenerateRequest;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -346,14 +345,12 @@ async fn dispatch<T: Transport>(
         stream_abort,
         decode_slot,
     );
-    let wait_for_prefill = ctx.config.proxy.stream_after_prefill
-        || request.merges_input_logprobs
-        || request.merges_routed_experts;
+    // Native metadata computed by prefill must arrive before returning decode's response.
+    let wait_for_prefill =
+        ctx.config.proxy.stream_after_prefill || request.prefill_metadata.requested();
     let dispatch = async {
         match prefill_task {
-            Some((task, prefill)) => {
-                forward_pd::<T>(task, prefill, response, wait_for_prefill).await
-            }
+            Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
             None => (response.await, None, None),
         }
     };
@@ -539,19 +536,9 @@ impl Transport for Http {
         if request.responder.is_some() {
             super::openai::respond(&mut request.responder, response, streaming).await
         } else if let Some(prefill_body) =
-            prefill_body.filter(|_| request.merges_input_logprobs || request.merges_routed_experts)
+            prefill_body.filter(|_| request.prefill_metadata.requested())
         {
-            merge_prefill_metadata(
-                &prefill_body,
-                response,
-                request.merges_input_logprobs,
-                request.merges_routed_experts,
-                serde_json::from_slice::<Value>(&request.body)
-                    .ok()
-                    .and_then(|body| body.get("routed_experts_start_len")?.as_u64())
-                    .unwrap_or(0),
-            )
-            .await
+            merge_prefill_metadata(request.prefill_metadata, &prefill_body, response).await
         } else {
             response
         }
@@ -613,13 +600,11 @@ impl Transport for Http {
     }
 }
 
-/// Prepend prompt metadata from prefill to the buffered decode response.
+/// Buffer the decode body once when the caller requested prefill metadata.
 async fn merge_prefill_metadata(
+    metadata: PrefillMetadata,
     prefill_body: &[u8],
     response: Response<Body>,
-    merge_logprobs: bool,
-    merge_routed_experts: bool,
-    experts_start_len: u64,
 ) -> Response<Body> {
     if !response.status().is_success() {
         return response;
@@ -630,132 +615,13 @@ async fn merge_prefill_metadata(
         *response.status_mut() = StatusCode::BAD_GATEWAY;
         return response;
     };
-    let (Ok(prefill), Ok(mut decode)) = (
-        serde_json::from_slice::<Value>(prefill_body),
-        serde_json::from_slice::<Value>(&decode_body),
-    ) else {
-        return Response::from_parts(parts, Body::from(decode_body));
+    let body = if let Some(merged) = metadata.merge(prefill_body, &decode_body) {
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        Bytes::from(merged)
+    } else {
+        decode_body
     };
-
-    let changed = match (&prefill, &mut decode) {
-        (Value::Object(_), sample @ Value::Object(_)) => prepend_sample_metadata(
-            &prefill,
-            sample,
-            merge_logprobs,
-            merge_routed_experts,
-            experts_start_len,
-        ),
-        (Value::Array(prompts), Value::Array(samples)) if prompts.len() == samples.len() => {
-            // Both buffered workers return samples in request order.
-            let mut changed = false;
-            for (prompt, sample) in prompts.iter().zip(samples) {
-                changed |= prepend_sample_metadata(
-                    prompt,
-                    sample,
-                    merge_logprobs,
-                    merge_routed_experts,
-                    experts_start_len,
-                );
-            }
-            changed
-        }
-        _ if merge_routed_experts => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                "Mismatched prefill and decode responses",
-            )
-                .into_response();
-        }
-        _ => false,
-    };
-    if !changed {
-        return Response::from_parts(parts, Body::from(decode_body));
-    }
-    let Ok(body) = serde_json::to_vec(&decode) else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
-    parts.headers.remove(CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body))
-}
-
-fn prepend_sample_metadata(
-    prefill: &Value,
-    decode: &mut Value,
-    merge_logprobs: bool,
-    merge_routed_experts: bool,
-    experts_start_len: u64,
-) -> bool {
-    const LOGPROBS: &str = "input_token_logprobs";
-    const ROUTED_EXPERTS: &str = "routed_experts";
-    let (Some(prefill_meta), Some(decode_meta)) = (
-        prefill.get("meta_info").and_then(Value::as_object),
-        decode.get_mut("meta_info").and_then(Value::as_object_mut),
-    ) else {
-        return false;
-    };
-    let mut changed = false;
-    if merge_logprobs {
-        if let (Some(prompt), Some(generated)) = (
-            prefill_meta.get(LOGPROBS).and_then(Value::as_array),
-            decode_meta.get_mut(LOGPROBS).and_then(Value::as_array_mut),
-        ) {
-            generated.splice(0..0, prompt.iter().cloned());
-            changed = true;
-        }
-    }
-    let aborted = decode_meta
-        .get("finish_reason")
-        .and_then(|reason| reason.get("type"))
-        .and_then(Value::as_str)
-        == Some("abort");
-    let completion_tokens = decode_meta.get("completion_tokens").and_then(Value::as_u64);
-    let no_output = completion_tokens == Some(0);
-    let allow_missing_decode = matches!(completion_tokens, Some(0 | 1));
-    if merge_routed_experts && !(aborted && no_output) {
-        if let Some(prompt) = prefill_meta.get(ROUTED_EXPERTS).and_then(Value::as_str) {
-            let prompt_rows = no_output
-                .then(|| {
-                    prefill_meta
-                        .get("prompt_tokens")?
-                        .as_u64()?
-                        .checked_sub(experts_start_len)
-                })
-                .flatten();
-            if let Some(merged) = concat_routed_experts(
-                prompt,
-                decode_meta.get(ROUTED_EXPERTS),
-                prompt_rows,
-                allow_missing_decode,
-            ) {
-                decode_meta.insert(ROUTED_EXPERTS.into(), merged.into());
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-fn concat_routed_experts(
-    prompt: &str,
-    generated: Option<&Value>,
-    trim_last_of: Option<u64>,
-    allow_missing_decode: bool,
-) -> Option<String> {
-    let mut rows = BASE64_STANDARD.decode(prompt).ok()?;
-    // Prefill samples a handoff token even when decode returns no output.
-    if let Some(count) = trim_last_of.filter(|&count| count > 0) {
-        let count = usize::try_from(count).ok()?;
-        if rows.len() % count != 0 {
-            return None;
-        }
-        rows.truncate(rows.len() - rows.len() / count);
-    }
-    if let Some(generated) = generated.filter(|value| !value.is_null()) {
-        rows.extend(BASE64_STANDARD.decode(generated.as_str()?).ok()?);
-    } else if !allow_missing_decode {
-        return None;
-    }
-    Some(BASE64_STANDARD.encode(rows))
 }
 
 /// Forwards the shared Generate request to the selected engines.
@@ -1076,15 +942,15 @@ struct Blame {
 }
 
 /// Returns decode's response as soon as decode answers, or with
-/// `wait_for_prefill` once prefill also completes for a successful decode, unless prefill fails
+/// `wait_for_prefill` once prefill also completes, unless prefill fails
 /// first; then prefill's failure is returned along with the blamed prefill.
 /// Prefill's body comes along when prefill completed before the return.
-async fn forward_pd<T: Transport>(
-    mut task: tokio::task::JoinHandle<PrefillOutcome<T::Response>>,
+async fn forward_pd<R>(
+    mut task: tokio::task::JoinHandle<PrefillOutcome<R>>,
     prefill: Arc<Worker>,
-    decode: impl Future<Output = Result<T::Response, ApiError>>,
+    decode: impl Future<Output = Result<R, ApiError>>,
     wait_for_prefill: bool,
-) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
+) -> (Result<R, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
     // `Relaxed` needs no ordering beyond what the select already gives.
@@ -1114,7 +980,7 @@ async fn forward_pd<T: Transport>(
             },
             // Dropping the handle leaves prefill running.
             response = &mut decode, if held.is_none() => {
-                if !wait_for_prefill || !response.as_ref().is_ok_and(|response| (200..300).contains(&T::status(response))) {
+                if !wait_for_prefill {
                     return (response, None, None);
                 }
                 held = Some(response);
@@ -1391,7 +1257,7 @@ mod tests {
             });
             let decode = async { Ok(Response::new(Body::empty())) };
             let (response, blame, body) =
-                forward_pd::<Http>(task, Arc::clone(&prefill), decode, wait).await;
+                forward_pd(task, Arc::clone(&prefill), decode, wait).await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));
@@ -1401,59 +1267,6 @@ mod tests {
     fn sse(events: &[&str]) -> Result<Response<Body>, ApiError> {
         let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
         Ok(Response::new(Body::from(body)))
-    }
-
-    #[test]
-    fn routed_experts_follow_final_output() {
-        let prefill = serde_json::json!({"meta_info": {
-            "prompt_tokens": 5, "routed_experts": BASE64_STANDARD.encode([1, 2, 3, 4, 5])
-        }});
-        for (reason, completion, generated, expected) in [
-            ("abort", 3, vec![6, 7], vec![1, 2, 3, 4, 5, 6, 7]),
-            ("abort", 0, vec![], vec![]),
-            ("length", 0, vec![], vec![1, 2, 3, 4]),
-        ] {
-            let mut decode = serde_json::json!({"meta_info": {
-                "finish_reason": {"type": reason}, "completion_tokens": completion,
-                "routed_experts": BASE64_STANDARD.encode(generated)
-            }});
-            prepend_sample_metadata(&prefill, &mut decode, false, true, 0);
-            assert_eq!(
-                BASE64_STANDARD
-                    .decode(decode["meta_info"]["routed_experts"].as_str().unwrap())
-                    .unwrap(),
-                expected
-            );
-        }
-        assert_eq!(
-            concat_routed_experts(&BASE64_STANDARD.encode([3, 4, 5]), None, Some(3)),
-            Some(BASE64_STANDARD.encode([3, 4]))
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_errors_do_not_wait_for_prefill_metadata() {
-        for decode in [
-            Ok(StatusCode::BAD_REQUEST.into_response()),
-            Err(ApiError::PrefillFailed { status: None }),
-        ] {
-            let task = tokio::spawn(std::future::pending::<PrefillOutcome>());
-            let abort = task.abort_handle();
-            let result = tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                forward_pd::<Http>(
-                    task,
-                    Arc::new(worker(WorkerMode::Prefill, false)),
-                    async { decode },
-                    true,
-                ),
-            )
-            .await;
-            abort.abort();
-            let (response, blame, body) = result.expect("decode errors must not wait for prefill");
-            assert!(blame.is_none() && body.is_none());
-            assert!(response.is_err() || response.unwrap().status() == StatusCode::BAD_REQUEST);
-        }
     }
 
     async fn body_json(response: Response<Body>) -> serde_json::Value {

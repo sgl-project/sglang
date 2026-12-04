@@ -19,9 +19,13 @@ use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 
 async fn send(app: &Router, method: &str, body: &Value) -> Response {
+    send_to(app, method, "/generate", body).await
+}
+
+async fn send_to(app: &Router, method: &str, path: &str, body: &Value) -> Response {
     let request = Request::builder()
         .method(method)
-        .uri("/generate")
+        .uri(path)
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(body).unwrap()))
         .unwrap();
@@ -134,15 +138,29 @@ async fn pd_generate_merges_prefill_input_logprobs() {
     }
 }
 
+fn routes(ids: &[i32]) -> String {
+    BASE64_STANDARD.encode(
+        ids.iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+}
+
 #[tokio::test]
-async fn pd_generate_prepends_prompt_routed_experts() {
-    // Each row contains two int32 expert IDs. Five prompt rows and three
-    // decode rows exercise base64 padding at the boundary between workers.
-    let prompt_rows: Vec<u8> = (0_i32..10).flat_map(i32::to_le_bytes).collect();
-    let decode_rows: Vec<u8> = (10_i32..16).flat_map(i32::to_le_bytes).collect();
-    let answer = |rows: &[u8]| json!({"text": "ok", "meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}});
-    let prefill = MockWorker::start_returning_error(StatusCode::OK, answer(&prompt_rows)).await;
-    let decode = MockWorker::start_returning_error(StatusCode::OK, answer(&decode_rows)).await;
+async fn pd_generate_merges_only_the_decode_suffix_per_prompt() {
+    // Skip the first input token. Rows contain two expert IDs each.
+    let p = json!([
+        {"meta_info": {"routed_experts": routes(&[4, 0])}},
+        {"meta_info": {"routed_experts": routes(&[5, 6, 0, 7])}}
+    ]);
+    let d = json!([
+        {"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                      "routed_experts": routes(&[99, 0, 9, 1])}},
+        {"text": "b", "meta_info": {"prompt_tokens": 3, "completion_tokens": 2,
+                                      "routed_experts": routes(&[3, 2])}}
+    ]);
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
     let app = radix_router(
         &[
             (&prefill, WorkerMode::Prefill),
@@ -150,53 +168,32 @@ async fn pd_generate_prepends_prompt_routed_experts() {
         ],
         HashTree::new(),
     );
-
-    for (return_routed_experts, expected) in [
-        (true, [&prompt_rows[..], &decode_rows[..]].concat()),
-        (false, decode_rows.clone()),
-    ] {
-        let body = json!({
-            "input_ids": [1, 2, 3, 4, 5],
-            "sampling_params": {"max_new_tokens": 4},
-            "return_routed_experts": return_routed_experts,
-            "routed_experts_start_len": 0,
-        });
+    for enabled in [true, false] {
+        let body = json!({"input_ids": [[10, 11], [20, 21, 22]], "return_routed_experts": enabled,
+                          "routed_experts_start_len": 1});
         let res = send(&app, "POST", &body).await;
         assert_eq!(res.status(), StatusCode::OK);
         let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
-        let encoded = response["meta_info"]["routed_experts"].as_str().unwrap();
-        assert_eq!(BASE64_STANDARD.decode(encoded).unwrap(), expected);
+        let mut expected = d.clone();
+        if enabled {
+            expected[0]["meta_info"]["routed_experts"] = routes(&[4, 0, 9, 1]).into();
+            expected[1]["meta_info"]["routed_experts"] = routes(&[5, 6, 0, 7, 3, 2]).into();
+        }
+        assert_eq!(response, expected);
     }
 }
 
 #[tokio::test]
-async fn pd_generate_routed_experts_follow_final_output() {
-    let prompt_rows: Vec<u8> = (0_i32..10).flat_map(i32::to_le_bytes).collect();
-    let prefill = MockWorker::start_returning_error(
-        StatusCode::OK,
-        json!({"meta_info": {
-            "prompt_tokens": 5, "completion_tokens": 1,
-            "routed_experts": BASE64_STANDARD.encode(&prompt_rows)
-        }}),
-    )
-    .await;
-    for (reason, completion, output_ids, generated) in [
-        ("abort", 3, vec![6, 7, 8], vec![10_i32, 11, 12, 13]),
-        ("abort", 0, vec![], vec![]),
-        ("length", 0, vec![], vec![]),
+async fn pd_generate_returns_prompt_routes_when_decode_has_none() {
+    for (completion_tokens, start, prompt_routes, expected) in [
+        (0, 0, routes(&[2, 0]), routes(&[2])),
+        (1, 0, routes(&[2, 0]), routes(&[2, 0])),
+        (1, 2, routes(&[]), routes(&[])),
     ] {
-        let decode_rows: Vec<u8> = generated.into_iter().flat_map(i32::to_le_bytes).collect();
-        let decode = MockWorker::start_returning_error(
-            StatusCode::OK,
-            json!({
-                "output_ids": output_ids, "meta_info": {
-                    "prompt_tokens": 5, "completion_tokens": completion,
-                    "finish_reason": {"type": reason},
-                    "routed_experts": BASE64_STANDARD.encode(&decode_rows)
-                }
-            }),
-        )
-        .await;
+        let p = json!({"meta_info": {"routed_experts": prompt_routes, "input_token_logprobs": [[null, 10, null]]}});
+        let d = json!({"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": completion_tokens, "input_token_logprobs": []}});
+        let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+        let decode = MockWorker::start_returning_error(StatusCode::OK, d).await;
         let app = radix_router(
             &[
                 (&prefill, WorkerMode::Prefill),
@@ -204,115 +201,85 @@ async fn pd_generate_routed_experts_follow_final_output() {
             ],
             HashTree::new(),
         );
-        let res = send(
-            &app,
-            "POST",
-            &json!({"input_ids": [1, 2, 3, 4, 5],
-                "sampling_params": {"max_new_tokens": completion}, "return_routed_experts": true
-            }),
-        )
-        .await;
+        let body = json!({"input_ids": [10, 11], "return_routed_experts": true, "return_logprob": true,
+                          "routed_experts_start_len": start, "sampling_params": {"max_new_tokens": completion_tokens}});
+        let res = send(&app, "POST", &body).await;
         assert_eq!(res.status(), StatusCode::OK);
         let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
-        let rows = BASE64_STANDARD
-            .decode(response["meta_info"]["routed_experts"].as_str().unwrap())
-            .unwrap();
-        let expected = if reason == "abort" && completion == 0 {
-            vec![]
-        } else if completion == 0 {
-            prompt_rows[..32].to_vec()
-        } else {
-            [&prompt_rows[..], &decode_rows[..]].concat()
-        };
-        assert_eq!(rows, expected);
-        if reason != "abort" || completion > 0 {
-            assert_eq!(rows.len() / 8, 5 + completion - 1);
-        }
-    }
-    // Missing decode routed_experts is only valid when 0 decode rows are needed.
-    for (completion, expect_present) in [(4, false), (1, true)] {
-        let decode = MockWorker::start_returning_error(
-            StatusCode::OK,
-            json!({
-                "output_ids": (0..completion).collect::<Vec<_>>(),
-                "meta_info": {
-                    "prompt_tokens": 5, "completion_tokens": completion,
-                    "finish_reason": {"type": "length"}
-                }
-            }),
-        )
-        .await;
-        let app = radix_router(
-            &[
-                (&prefill, WorkerMode::Prefill),
-                (&decode, WorkerMode::Decode),
-            ],
-            HashTree::new(),
+        assert_eq!(response["meta_info"]["routed_experts"], expected);
+        assert_eq!(
+            response["meta_info"]["input_token_logprobs"],
+            json!([[null, 10, null]])
         );
-        let res = send(
-            &app,
-            "POST",
-            &json!({"input_ids": [1, 2, 3, 4, 5],
-                "sampling_params": {"max_new_tokens": completion}, "return_routed_experts": true
-            }),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
-        let field = response["meta_info"].get("routed_experts");
-        if expect_present {
-            let rows = BASE64_STANDARD
-                .decode(field.unwrap().as_str().unwrap())
-                .unwrap();
-            assert_eq!(rows, prompt_rows);
-        } else {
-            assert!(field.is_none());
-        }
     }
 }
 
+/// Both OpenAI routes go to the engine as sent with `return_routed_experts`,
+/// whose response keeps the tensor under `sglext` and omits it when empty.
 #[tokio::test]
-async fn pd_generate_decode_rejection_does_not_wait_for_metadata() {
-    let prefill = MockWorker::start_hanging(std::time::Duration::from_secs(10)).await;
-    let error = json!({"error": "duplicate rid"});
-    let decode = MockWorker::start_returning_error(StatusCode::BAD_REQUEST, error.clone()).await;
-    let app = radix_router(
-        &[
-            (&prefill, WorkerMode::Prefill),
-            (&decode, WorkerMode::Decode),
-        ],
-        HashTree::new(),
-    );
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        send(
-            &app,
-            "POST",
-            &json!({
-                "input_ids": [1, 2, 3], "rid": "duplicate", "return_routed_experts": true,
-                "return_logprob": true
-            }),
+async fn pd_openai_merges_prefill_routed_experts() {
+    let p = json!({"sglext": {"routed_experts": routes(&[4, 0])}, "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    for (path, input) in [
+        ("/v1/completions", json!({"prompt": "hi"})),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
         ),
-    )
-    .await
-    .expect("decode rejection must precede the five-second prefill timeout");
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
-    assert_eq!(response, error);
+    ] {
+        for (completion_tokens, decode_routes, expected) in [
+            // Decode read back the two prompt slots; only its last row is its own.
+            (2, Some(routes(&[99, 0, 9])), routes(&[4, 0, 9])),
+            (1, None, routes(&[4, 0])),
+        ] {
+            let mut d = json!({"choices": [{"text": "a"}],
+                               "usage": {"prompt_tokens": 2, "completion_tokens": completion_tokens}});
+            if let Some(decode_routes) = decode_routes {
+                d["sglext"] = json!({"routed_experts": decode_routes});
+            }
+            let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
+            let app = radix_router(
+                &[
+                    (&prefill, WorkerMode::Prefill),
+                    (&decode, WorkerMode::Decode),
+                ],
+                HashTree::new(),
+            );
+            for n in [1, 2] {
+                let mut body = json!({"model": MODEL, "return_routed_experts": true, "n": n});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(input.as_object().unwrap().clone());
+                let res = send_to(&app, "POST", path, &body).await;
+                assert_eq!(res.status(), StatusCode::OK, "{path} n={n}");
+                let response: Value =
+                    serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+                let mut want = d.clone();
+                if n == 1 {
+                    want["sglext"] = json!({"routed_experts": expected});
+                }
+                assert_eq!(
+                    response, want,
+                    "{path} n={n} completion_tokens={completion_tokens}"
+                );
+            }
+        }
+    }
 }
 
+/// With `return_meta_info` the engine copies the raw `meta_info` into each chat
+/// choice and leaves `sglext` without the tensor; `/v1/completions` ignores the flag.
 #[tokio::test]
-async fn pd_generate_merges_routed_experts_for_each_sample() {
-    let sample =
-        |rows: &[u8]| json!({"meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}});
-    let prefill = MockWorker::start_returning_error(
-        StatusCode::OK,
-        json!([sample(&[1, 2]), sample(&[3, 4])]),
-    )
-    .await;
-    let decode =
-        MockWorker::start_returning_error(StatusCode::OK, json!([sample(&[5]), sample(&[6])]))
-            .await;
+async fn pd_chat_merges_prefill_routed_experts_into_the_choice_meta_info() {
+    let p = json!({"choices": [{"meta_info": {"routed_experts": routes(&[4, 0])}}],
+                   "sglext": {"routed_experts": routes(&[4, 0])},
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let d = json!({"choices": [{"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                                           "routed_experts": routes(&[99, 0, 9])}}],
+                   "sglext": {"routed_experts": routes(&[99, 0, 9])},
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 2}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
     let app = radix_router(
         &[
             (&prefill, WorkerMode::Prefill),
@@ -320,15 +287,108 @@ async fn pd_generate_merges_routed_experts_for_each_sample() {
         ],
         HashTree::new(),
     );
-    for request in [
-        json!({"input_ids": [[1, 2], [3, 4]], "return_routed_experts": true}),
-        json!({"input_ids": [1, 2], "sampling_params": {"n": 2}, "return_routed_experts": true}),
+    let chat = json!({"messages": [{"role": "user", "content": "hi"}]});
+    for (path, input, n, choice_routes, sglext_routes) in [
+        (
+            "/v1/chat/completions",
+            chat.clone(),
+            1,
+            routes(&[4, 0, 9]),
+            routes(&[99, 0, 9]),
+        ),
+        (
+            "/v1/chat/completions",
+            chat,
+            2,
+            routes(&[99, 0, 9]),
+            routes(&[99, 0, 9]),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi"}),
+            1,
+            routes(&[99, 0, 9]),
+            routes(&[4, 0, 9]),
+        ),
     ] {
-        let res = send(&app, "POST", &request).await;
-        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = json!({"model": MODEL, "return_routed_experts": true, "return_meta_info": true, "n": n});
+        body.as_object_mut()
+            .unwrap()
+            .extend(input.as_object().unwrap().clone());
+        let res = send_to(&app, "POST", path, &body).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path} n={n}");
         let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
-        assert_eq!(response, json!([sample(&[1, 2, 5]), sample(&[3, 4, 6])]));
+        let mut want = d.clone();
+        want["choices"][0]["meta_info"]["routed_experts"] = json!(choice_routes);
+        want["sglext"]["routed_experts"] = json!(sglext_routes);
+        assert_eq!(response, want, "{path} n={n}");
     }
+}
+
+/// The engine may coerce a flag or start value serde cannot read, so the request
+/// is forwarded and decode's response returned as is instead of a 400.
+#[tokio::test]
+async fn pd_openai_forwards_unreadable_routed_experts_values() {
+    let p = json!({"sglext": {"routed_experts": routes(&[4, 0])}, "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let d = json!({"choices": [{"text": "a"}],
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 2},
+                   "sglext": {"routed_experts": routes(&[99, 0, 9])}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    for (path, input) in [
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "return_routed_experts": 1}),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "return_routed_experts": true, "routed_experts_start_len": "0"}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}], "return_routed_experts": "true"}),
+        ),
+    ] {
+        let mut body = json!({"model": MODEL});
+        body.as_object_mut()
+            .unwrap()
+            .extend(input.as_object().unwrap().clone());
+        let res = send_to(&app, "POST", path, &body).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path} {input}");
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        assert_eq!(response, d, "{path} {input}");
+    }
+}
+
+/// `routed_experts_start_len: -1` is the engine's last-prompt-row-only sentinel.
+#[tokio::test]
+async fn pd_generate_keeps_the_last_prompt_row_for_a_minus_one_start() {
+    let p = json!({"meta_info": {"routed_experts": routes(&[7])}});
+    let d = json!({"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                              "routed_experts": routes(&[9, 8])}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let body = json!({"text": "hi", "return_routed_experts": true, "routed_experts_start_len": -1});
+    let res = send(&app, "POST", &body).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+    let mut want = d;
+    want["meta_info"]["routed_experts"] = json!(routes(&[7, 8]));
+    assert_eq!(response, want);
 }
 
 #[tokio::test]

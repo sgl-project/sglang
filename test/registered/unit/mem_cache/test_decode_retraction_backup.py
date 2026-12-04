@@ -13,7 +13,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferDestination
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVManager
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
@@ -142,10 +142,12 @@ class TestDecodeRetractionBackup(CustomTestCase):
         host_receive_threshold=0.5,
         hybrid_swa=False,
         draft_reach=0,
+        overlap=False,
     ):
         """Bring up a UnifiedRadixCache over fresh pools, optionally with draft KV."""
         server_args = ServerArgs(
             model_path="dummy",
+            disable_overlap_schedule=not overlap,
             page_size=page_size,
             hicache_ratio=hicache_ratio,
             hicache_io_backend=io_backend,
@@ -402,7 +404,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 enable_decode_hicache=False,
                 enable_lora=False,
                 enable_priority_scheduling=False,
-                enable_overlap=False,
                 metrics_reporter=SimpleNamespace(
                     current_scheduler_metrics_enabled=False
                 ),
@@ -819,14 +820,16 @@ class TestDecodeRetractionBackup(CustomTestCase):
         writing slots that a resumed request is given; the restore must land after
         that write, or the stale write replaces the restored KV."""
         env = self._build_cache(
-            hicache_ratio=2.0, shared_receive=True, draft_mode=HiCacheDraftMode.NONE
+            hicache_ratio=2.0,
+            shared_receive=True,
+            draft_mode=HiCacheDraftMode.NONE,
+            overlap=True,
         )
         queue, _ = self._receive_queue(env)
         engine = env.cache.cache_controller.l2_transfer_engine
         # Pool streams can alias; an alias of the copy streams would order the race.
         avoid = (engine.host_to_device_stream, engine.device_to_host_stream)
         forward_stream = allocate_distinct_stream(torch.cuda, avoid)
-        queue.scheduler.enable_overlap = True
         queue.scheduler.forward_stream = forward_stream
         queue.scheduler.schedule_stream = allocate_distinct_stream(
             torch.cuda, (*avoid, forward_stream)

@@ -160,7 +160,6 @@ impl MockWorker {
             delay,
         };
         let app = axum::Router::new()
-            .route("/generate", post(hang_handler))
             .route("/v1/chat/completions", post(hang_handler))
             .route("/server_info", get(serve_tiny_server_info))
             .route("/abort_request", abort_request_route(abort_log.clone()))
@@ -404,6 +403,7 @@ impl MockWorker {
         };
         let app = axum::Router::new()
             .route("/v1/chat/completions", post(error_handler))
+            .route("/v1/completions", post(error_handler))
             .route("/generate", post(error_handler))
             .route("/server_info", get(serve_tiny_server_info))
             .route("/abort_request", abort_request_route(abort_log.clone()))
