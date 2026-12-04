@@ -86,6 +86,14 @@ class Session:
                         (max(0, s - 1), max(0, e - 1)) for s, e in item.offsets
                     ]
 
+    @staticmethod
+    def _visible_output_ids(last_req: Req):
+        limit = last_req.sampling_params.max_new_tokens
+        finished_len = last_req.finished_len
+        if finished_len is not None:
+            limit = finished_len if limit is None else min(finished_len, limit)
+        return last_req.output_ids[:limit]
+
     def _share_token_arrays(self, last_req: Req, new_input_ids):
         """Plain streaming append: reuse last_req's token arrays in place.
 
@@ -96,7 +104,7 @@ class Session:
         new input. Returns (input_ids, input_ids_unpadded, carry_fill);
         carry_fill (== the new origin) spares the first fill_ids rebuild.
         """
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = self._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids
         del input_ids[self.committed_origin_len :]
@@ -136,7 +144,7 @@ class Session:
         last_req: Req, req: TokenizedGenerateReqInput, session_params
     ):
         """Copy-based assembly for non-streaming turns."""
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = Session._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids + out_tail
         if session_params.drop_previous_output:
@@ -165,6 +173,7 @@ class Session:
         eos_token_ids=None,
         disagg_mode: Optional[DisaggregationMode] = None,
         req_factory: Callable[..., Req] = Req,
+        dllm_config=None,
     ):
         assert req.session_params is not None
         session_params = req.session_params
@@ -172,11 +181,26 @@ class Session:
         last_req = None
         abort = False
         abort_message = ""
+        if isinstance(req, TokenizedGenerateReqInput):
+            token_indices_to_pool = req.token_indices_to_pool
+            multi_item_delimiter_indices = req.multi_item_delimiter_indices
+        else:
+            token_indices_to_pool = None
+            multi_item_delimiter_indices = None
         if session_params.replace:
             abort = True
             abort_message = (
                 "Session replace is not supported. To branch from a turn, append "
                 "with its rid; to stop a running turn first, abort it."
+            )
+        elif (
+            token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None
+        ):
+            abort = True
+            abort_message = (
+                "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                "are not supported with sessions."
             )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
@@ -256,6 +280,7 @@ class Session:
             return_sampling_mask=req.return_sampling_mask,
             sampling_logprobs_mode=req.sampling_logprobs_mode,
             vocab_size=vocab_size,
+            dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
             return_hidden_states=req.return_hidden_states,
@@ -275,6 +300,11 @@ class Session:
             time_stats=req.time_stats,
             filler_seed=req.filler_seed,
         )
+        if not abort and dllm_config is not None and not self.streaming:
+            if dllm_error := dllm_config.validate_request(new_req):
+                abort = True
+                abort_message = dllm_error
+
         if last_req is not None:
             new_req.multimodal_inputs = last_req.multimodal_inputs
             new_req.bind_multimodal_cache_namespace()
@@ -287,6 +317,8 @@ class Session:
 
         if abort:
             new_req.set_finish_with_abort(abort_message)
+            if self.streaming:
+                new_req.session = None
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
