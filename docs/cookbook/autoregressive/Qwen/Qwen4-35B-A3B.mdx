@@ -17,13 +17,13 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 
 <Tab title="Python (source)">
 
-Qwen4 support is not in an SGLang release yet. Install from the pull-request branch:
+For the day-zero source build, check out the [Qwen4 support PR](https://github.com/sgl-project/sglang/pull/55182).
 
 ```bash Command
 git clone https://github.com/sgl-project/sglang.git
 cd sglang
-git fetch origin pull/<PR_NUMBER>/head:qwen4
-git checkout qwen4
+git fetch origin refs/pull/55182/head
+git checkout --detach FETCH_HEAD
 pip install --upgrade pip
 pip install -e "python"
 ```
