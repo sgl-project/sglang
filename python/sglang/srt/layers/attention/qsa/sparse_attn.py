@@ -5,7 +5,6 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 _H20_CONFIGS = [
@@ -579,11 +578,7 @@ def _sparse_gqa_decode_split(
     denom = tl.where(has_tokens, normalizer, 1.0)
     lse = tl.where(has_tokens, max_value + tl.math.log2(denom), -float("inf"))
     tl.store(
-        part_out
-        + row * sp_m
-        + heads[:, None] * sp_h
-        + split * sp_s
-        + offs_d[None, :],
+        part_out + row * sp_m + heads[:, None] * sp_h + split * sp_s + offs_d[None, :],
         accumulator / denom[:, None],
         mask=head_mask[:, None],
     )
@@ -620,11 +615,7 @@ def _sparse_gqa_decode_combine(
     weights = tl.math.exp2(lse - tl.where(top == -float("inf"), 0.0, top))
     total = tl.sum(weights, 0)
     partial = tl.load(
-        part_out
-        + row * sp_m
-        + head * sp_h
-        + offs_s[:, None] * sp_s
-        + offs_d[None, :],
+        part_out + row * sp_m + head * sp_h + offs_s[:, None] * sp_s + offs_d[None, :],
         mask=split_mask[:, None],
         other=0.0,
     )
@@ -668,9 +659,7 @@ def sparse_gqa_decode_splitk_triton(
     block_n = 64
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
-        num_splits = triton.cdiv(
-            _DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads
-        )
+        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)

@@ -3,7 +3,6 @@
 import unittest
 
 import torch
-
 from sglang.srt.layers.attention.qsa.sparse_attn import sparse_gqa_decode_splitk_triton
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -50,7 +49,9 @@ class TestQsaHipSplitkDecode(CustomTestCase):
         device = torch.device("cuda")
         rows, num_q_heads, num_kv_heads, head_dim, topk, pool = 4, 8, 2, 128, 128, 512
         scale = head_dim**-0.5
-        q = torch.randn(rows, num_q_heads, head_dim, dtype=torch.bfloat16, device=device)
+        q = torch.randn(
+            rows, num_q_heads, head_dim, dtype=torch.bfloat16, device=device
+        )
         k_cache = torch.randn(
             pool, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
         )
