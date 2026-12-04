@@ -165,7 +165,7 @@ backend.
       <td><code>gguf</code></td>
       <td>One selected GGUF DiT or native encoder file</td>
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
-      <td>MiniMax-H3 original or pruned FL2VA / Ref2VA DiTs and its Qwen3-VL text encoder; community DiT files for Z-Image-Turbo, FLUX.1-dev, FLUX.2, Qwen-Image (2512, Edit 2511, 2.1), Wan2.1, Wan2.2 and HunyuanVideo</td>
+      <td>MiniMax-H3 original or pruned FL2VA / Ref2VA DiTs and its Qwen3-VL text encoder; community DiT files for Z-Image-Turbo, FLUX.1-dev, FLUX.2, Qwen-Image (2512, Edit 2511, 2.1), Wan2.1, Wan2.2, HunyuanVideo and LTX-2.3</td>
       <td>None</td>
       <td>CUDA only and auto-detected; supports standard and K-quant GGML types. TP requires aligned GGML blocks; component/layerwise offload is supported and FSDP is not.</td>
     </tr>
@@ -1065,6 +1065,7 @@ DiT resident.
 | Wan2.2-T2V-A14B | [`QuantStack/Wan2.2-T2V-A14B-GGUF`](https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF) `HighNoise` + `LowNoise` `Q4_K_M` (9.0 GiB each) | 480x832, 33 frames | 15.0 GB | 24.7 dB / 0.75 |
 | Wan2.1-T2V-14B | [`city96/Wan2.1-T2V-14B-gguf`](https://huggingface.co/city96/Wan2.1-T2V-14B-gguf) `Q4_K_M` (9.4 GiB, Wan names) | 480x832, 33 frames | 14.5 GB | 19.7 dB / 0.75 |
 | HunyuanVideo | [`city96/HunyuanVideo-gguf`](https://huggingface.co/city96/HunyuanVideo-gguf) `Q4_K_M` (7.3 GiB, original names) | 480x832, 33 frames | 18.1 GB | 27.3 dB / 0.93 |
+| LTX-2.3 | [`unsloth/LTX-2.3-GGUF`](https://huggingface.co/unsloth/LTX-2.3-GGUF) `ltx-2.3-22b-dev-Q4_K_M` (13.3 GiB, Diffusers names) | 480x832, 33 frames, 20 steps | 26.8 GB (BF16 36.8 GB with DiT offload) | 21.1 dB / 0.77 |
 
 Every unsloth Z-Image-Turbo level loads and runs, from `Q2_K` (2.2 GiB, 6.5 GB
 peak, 13.7 dB) to `Q8_0` (6.9 GiB, 11.0 GB peak, 28.2 dB). For each GGML type in
