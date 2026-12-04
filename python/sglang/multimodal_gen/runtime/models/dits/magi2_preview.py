@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+from sglang.multimodal_gen.runtime.layers import usp as usp_overlap
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
 )
@@ -205,14 +206,39 @@ class Magi2PreviewBlock(nn.Module):
         normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
 
         h_pre, h_post, h_res = self.mhc_attn.project(normed)
-        attn_out = self.attention(
-            self.mhc_attn.mix_input(streams, h_pre),
-            rope=rope,
-            modality_ids=modality_ids,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
-        streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
+        if (
+            not torch.compiler.is_compiling()
+            and usp_overlap.magi2_ulysses_overlap_mode() in ("both", "out")
+        ):
+            prepared: list = []
+            attn_out = self.attention(
+                self.mhc_attn.mix_input(streams, h_pre),
+                rope=rope,
+                modality_ids=modality_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                # magi2_ulysses_overlap: independent of the attention output, so it
+                # can run while that output is exchanged.
+                during_output_exchange=lambda: prepared.append(
+                    self.mhc_attn.prepare_output(h_post, h_res)
+                ),
+            )
+            streams = self.mhc_attn.mix_output(
+                streams,
+                attn_out,
+                h_post,
+                h_res,
+                prepared=prepared[0] if prepared else None,
+            )
+        else:
+            attn_out = self.attention(
+                self.mhc_attn.mix_input(streams, h_pre),
+                rope=rope,
+                modality_ids=modality_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
+            streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
 
         flat = streams.reshape(streams.shape[0], -1)
         normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
@@ -332,8 +358,20 @@ class Magi2PreviewAttention(nn.Module):
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        during_output_exchange=None,
     ) -> torch.Tensor:
         normed = self.pre_norm(x, modality_ids)
+        mode = usp_overlap.magi2_ulysses_overlap_mode()
+        if mode and usp_overlap.magi2_ulysses_overlap_usable(normed):
+            return self._forward_overlap(
+                normed,
+                rope=rope,
+                modality_ids=modality_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                during_output_exchange=during_output_exchange,
+                mode=mode,
+            )
         qkv = self.linear_qkv(normed, modality_ids)
         gate = self.linear_g(normed, modality_ids)
 
@@ -341,19 +379,130 @@ class Magi2PreviewAttention(nn.Module):
         qkv = qkv.view(tokens, 3, self.num_heads, self.head_dim)
         q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
 
-        # fp32 through the rope; the reference converts only at the attention boundary.
-        q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
-        k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
-
         sin, cos = rope.tensor_split(2, -1)
-        q = apply_partial_rope(q, cos, sin)
-        k = apply_partial_rope(k, cos, sin)
-
-        # FlashAttention requires q, k and v to share a dtype.
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+        chunks = usp_overlap.magi2_norm_chunks()
+        if chunks > 1 and not torch.compiler.is_compiling():
+            q = self._norm_rope(self.q_norm, q, modality_ids, cos, sin, v.dtype, chunks)
+            k = self._norm_rope(self.k_norm, k, modality_ids, cos, sin, v.dtype, chunks)
+        else:
+            # fp32 through the rope; the reference converts only at the attention boundary.
+            q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
+            k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
+            q = apply_partial_rope(q, cos, sin)
+            k = apply_partial_rope(k, cos, sin)
+            # FlashAttention requires q, k and v to share a dtype.
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
         out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
         out = out * torch.sigmoid(gate).unsqueeze(-1)
+        out = out.reshape(tokens, self.num_heads * self.head_dim)
+        return self.linear_proj(out, modality_ids)
+
+    def _norm_rope(self, norm, x, modality_ids, cos, sin, dtype, chunks: int):
+        """`norm` in fp32, partial RoPE, cast to `dtype`; over `chunks` token
+        chunks when > 1. Every op is per token, so chunking changes no value;
+        it keeps the fp32 intermediates small."""
+        tokens = x.shape[0]
+        if chunks <= 1 or tokens <= chunks:
+            x = norm(x, modality_ids, out_dtype=torch.float32)
+            return apply_partial_rope(x, cos, sin).to(dtype)
+        out = torch.empty(x.shape, dtype=dtype, device=x.device)
+        step = -(-tokens // chunks)
+        per_token_ids = modality_ids is not None and modality_ids.numel() > 1
+        for start in range(0, tokens, step):
+            part = slice(start, start + step)
+            ids = modality_ids[part] if per_token_ids else modality_ids
+            y = norm(x[part], ids, out_dtype=torch.float32)
+            out[part] = apply_partial_rope(y, cos[part], sin[part])
+        return out
+
+    def _forward_overlap(
+        self,
+        normed: torch.Tensor,
+        *,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        during_output_exchange,
+        mode: str,
+    ) -> torch.Tensor:
+        """`forward` with the Ulysses exchanges overlapped with compute.
+
+        Same values as `forward`. Input side: v needs no processing, so it is
+        sent as soon as the fused projection is done and travels under q's
+        norm and RoPE; q travels under k's; k is sent last (the gate projection
+        that follows is too short to cover it).
+        Output side: the exchange travels under whatever the caller passes as
+        `during_output_exchange` (the block's mHC Sinkhorn and post gate).
+        """
+        pending: list = []
+        try:
+            return self._forward_overlap_impl(
+                normed,
+                rope=rope,
+                modality_ids=modality_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                during_output_exchange=during_output_exchange,
+                mode=mode,
+                pending=pending,
+            )
+        finally:
+            for handle in pending:
+                handle.join()
+
+    def _forward_overlap_impl(
+        self,
+        normed: torch.Tensor,
+        *,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        during_output_exchange,
+        mode: str,
+        pending: list,
+    ) -> torch.Tensor:
+        tokens = normed.shape[0]
+        sin, cos = rope.tensor_split(2, -1)
+        chunks = usp_overlap.magi2_norm_chunks()
+
+        qkv = self.linear_qkv(normed, modality_ids)
+        qkv = qkv.view(tokens, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+
+        if mode in ("both", "in"):
+            pending_v = usp_overlap.usp_input_send_async(v, "usp_ovl_v")
+            pending.append(pending_v)
+            q = self._norm_rope(self.q_norm, q, modality_ids, cos, sin, v.dtype, chunks)
+            pending_q = usp_overlap.usp_input_send_async(q, "usp_ovl_q")
+            pending.append(pending_q)
+            k = self._norm_rope(self.k_norm, k, modality_ids, cos, sin, v.dtype, chunks)
+            pending_k = usp_overlap.usp_input_send_async(k, "usp_ovl_k")
+            pending.append(pending_k)
+            gate = torch.sigmoid(self.linear_g(normed, modality_ids)).unsqueeze(-1)
+            q, k, v = pending_q.result(), pending_k.result(), pending_v.result()
+        else:
+            gate = torch.sigmoid(self.linear_g(normed, modality_ids)).unsqueeze(-1)
+            q = self._norm_rope(self.q_norm, q, modality_ids, cos, sin, v.dtype, chunks)
+            k = self._norm_rope(self.k_norm, k, modality_ids, cos, sin, v.dtype, chunks)
+            q, k, v = usp_overlap._usp_input_all_to_all_packed_qkv(q, k, v)
+
+        self.attn._ensure_impl(q.dtype)
+        out = self.attn._impl.forward_varlen(
+            q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        )
+        if mode in ("both", "out"):
+            pending_out = usp_overlap.usp_output_all_to_all_async(out)
+            pending.append(pending_out)
+            if during_output_exchange is not None:
+                during_output_exchange()
+            out = pending_out.result()
+        else:
+            out = usp_overlap._usp_output_all_to_all(out[None], head_dim=2)[0]
+
+        out = out * gate
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
 
@@ -508,13 +657,10 @@ class Magi2MHC(nn.Module):
         # is opaque and cannot be fused (measured 5s/clip slower as a kernel).
         return torch.einsum("tn,tnc->tc", gate.to(streams.dtype), streams)
 
-    def mix_output(
-        self,
-        streams: torch.Tensor,
-        block_out: torch.Tensor,
-        h_post: torch.Tensor,
-        h_res: torch.Tensor,
-    ) -> torch.Tensor:
+    def prepare_output(
+        self, h_post: torch.Tensor, h_res: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The part of `mix_output` that does not need the block output."""
         # Scaled by 2 so the gate spans (0, 2) and can amplify, not just damp.
         post = 2.0 * torch.sigmoid(
             self.alpha_post * self.matmul_scale * h_post + self.bias_post
@@ -525,6 +671,17 @@ class Magi2MHC(nn.Module):
             num_iters=self.sinkhorn_iters,
             eps=self.eps,
         )
+        return post, res
+
+    def mix_output(
+        self,
+        streams: torch.Tensor,
+        block_out: torch.Tensor,
+        h_post: torch.Tensor,
+        h_res: torch.Tensor,
+        prepared: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        post, res = prepared or self.prepare_output(h_post, h_res)
         if streams.is_cuda:
             return mhc_mix_output(streams, block_out, post, res)
 

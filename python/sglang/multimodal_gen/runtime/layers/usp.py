@@ -14,6 +14,7 @@ from sglang.kernels.ops.diffusion import (
     pack_qkv_destination_major_cpu,
     usp_merge_heads,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -1136,3 +1137,146 @@ def _ring_attention_varlen(
             pending_ops = None
             cur = nxt
     return out_acc.to(q.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Overlapped Ulysses exchanges (MAGI-2).
+#
+# The exchanges above are issued on the stream that computes, so nothing else
+# runs on the GPU while one is in flight. The helpers below issue the NCCL
+# all-to-all on a side stream and hand back a handle; the caller keeps
+# computing on its own stream and joins the handle where it needs the data.
+# An exchange that is already in flight costs a co-running kernel very little
+# on a 156-SM card (NCCL's send/recv kernel is 4 thread blocks).
+# ---------------------------------------------------------------------------
+_OVERLAP_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def magi2_ulysses_overlap_mode() -> str:
+    """'' (off), 'in', 'out' or 'both'; from SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP."""
+    raw = (envs.SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP or "").strip().lower()
+    if raw in ("1", "true", "both", "all"):
+        return "both"
+    if raw in ("in", "out"):
+        return raw
+    return ""
+
+
+def magi2_norm_chunks() -> int:
+    """Token chunks for the q/k norm + RoPE chain; 0 or 1 keeps it whole."""
+    try:
+        return max(0, int(envs.SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS or 0))
+    except ValueError:
+        return 0
+
+
+def magi2_ulysses_overlap_usable(x: torch.Tensor) -> bool:
+    world_size = get_ulysses_parallel_world_size()
+    if (
+        not x.is_cuda
+        or world_size <= 1
+        or _UNCACHED_STAGING
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or torch.cuda.is_current_stream_capturing()
+        or flashinfer_ulysses.enabled()
+    ):
+        return False
+    # Yield to the 2-rank CUDA-IPC output fast path when active.
+    if world_size == 2 and _ipc_ready_group() is not None:
+        return False
+    # Yield when the multi-rank copy-engine transport handles the exchange
+    # (packed QKV is 3 * x's bytes per rank).
+    pg = get_sp_group().ulysses_group
+    if pg is None:
+        return False
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
+        plain_exchange_ready,
+    )
+
+    if plain_exchange_ready(pg, 3 * x.numel() * x.element_size()):
+        return False
+    return True
+
+
+class UspPendingExchange:
+    """An all-to-all in flight on the side stream."""
+
+    __slots__ = ("_out", "_done", "_keep", "_finish")
+
+    def __init__(self, out, done, keep, finish=None):
+        self._out = out
+        self._done = done
+        self._keep = keep  # the source must outlive the exchange
+        self._finish = finish
+
+    def join(self) -> None:
+        """Order the current stream after the exchange. Idempotent; also the
+        cleanup on an error path, so no later kernel or free runs past it."""
+        if self._keep is not None:
+            torch.cuda.current_stream(self._out.device).wait_event(self._done)
+            self._keep = None
+
+    def result(self) -> torch.Tensor:
+        self.join()
+        out = self._out
+        return out if self._finish is None else self._finish(out)
+
+
+def _usp_all_to_all_single_async(x: torch.Tensor, role: str, finish=None):
+    """`_usp_all_to_all_single` on a side stream. `x` is contiguous; everything
+    queued on the current stream so far is ordered before the exchange."""
+    pg = get_sp_group().ulysses_group
+    assert pg is not None, "Ulysses process group is not initialized."
+    assert x.is_contiguous()
+    shape = x.shape
+    flat = x.reshape(-1)
+    out = _a2a_staging_buffer(role, tuple(flat.shape), flat.dtype, flat.device)
+    index = flat.device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    side = _OVERLAP_STREAMS.get(index)
+    if side is None:
+        side = _OVERLAP_STREAMS[index] = torch.cuda.Stream(device=index)
+    ready = torch.cuda.Event()
+    ready.record(torch.cuda.current_stream(flat.device))
+    with torch.cuda.stream(side):
+        side.wait_event(ready)
+        torch.distributed.all_to_all_single(out, flat, group=pg)
+        done = torch.cuda.Event()
+        done.record(side)
+    return UspPendingExchange(out.view(shape), done, flat, finish)
+
+
+def usp_input_send_async(t: torch.Tensor, role: str) -> UspPendingExchange:
+    """Start the head exchange of one of q / k / v, ``[s_local, heads, dim]``.
+    The result is ``[s_global, heads / world, dim]``, as the packed exchange
+    gives for that part."""
+    world_size = get_ulysses_parallel_world_size()
+    s_local, h_global, head_size = t.shape
+    assert h_global % world_size == 0
+    h_local = h_global // world_size
+    src = _a2a_staging_buffer(
+        role + "_src", (world_size, s_local, h_local, head_size), t.dtype, t.device
+    )
+    src.copy_(t.view(s_local, world_size, h_local, head_size).permute(1, 0, 2, 3))
+    return _usp_all_to_all_single_async(
+        src,
+        role + "_recv",
+        finish=lambda r: r.reshape(s_local * world_size, h_local, head_size),
+    )
+
+
+def usp_output_all_to_all_async(x: torch.Tensor) -> UspPendingExchange:
+    """Start `_usp_output_all_to_all(x[None], head_dim=2)[0]` for a contiguous
+    ``[s_global, heads / world, dim]`` attention output."""
+    world_size = get_ulysses_parallel_world_size()
+    s_global, h_local, d = x.shape
+    assert s_global % world_size == 0
+    s_local = s_global // world_size
+
+    def finish(r):
+        r = r.reshape(world_size, s_local, 1, h_local, d)
+        return usp_merge_heads(r).reshape(s_local, world_size * h_local, d)
+
+    return _usp_all_to_all_single_async(x.contiguous(), "usp_ovl_output", finish)

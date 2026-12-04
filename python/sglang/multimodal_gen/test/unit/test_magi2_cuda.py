@@ -230,5 +230,122 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         torch.testing.assert_close(got.cpu().float(), cpu.float(), rtol=0, atol=0.07)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestMagi2UlyssesOverlapCuda(unittest.TestCase):
+    def test_chunked_norm_rope_cuda_bitwise(self):
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewAttention,
+        )
+
+        dev = torch.device("cuda")
+        cfg = Magi2PreviewArchConfig(
+            hidden_size=256,
+            num_attention_heads=4,
+            head_dim=64,
+            num_modality=3,
+            sink_token_num=1,
+        )
+        torch.manual_seed(11)
+        for num_modality in (1, 3):
+            attn = Magi2PreviewAttention(cfg, num_modality=num_modality).to(
+                device=dev, dtype=torch.bfloat16
+            )
+            with torch.no_grad():
+                attn.q_norm.weight.copy_(torch.randn_like(attn.q_norm.weight))
+            for tokens in (64, 67, 5):
+                qkv = torch.randn(tokens, 3, 4, 64, device=dev, dtype=torch.bfloat16)
+                q = qkv[:, 0]
+                cos = torch.randn(tokens, 24, device=dev, dtype=torch.float32)
+                sin = torch.randn(tokens, 24, device=dev, dtype=torch.float32)
+                mids = torch.randint(0, num_modality, (tokens,), device=dev)
+                ref = attn._norm_rope(attn.q_norm, q, mids, cos, sin, torch.bfloat16, 0)
+                got = attn._norm_rope(attn.q_norm, q, mids, cos, sin, torch.bfloat16, 4)
+                self.assertTrue(torch.equal(got, ref))
+
+    def test_block_compiles_cleanly_with_overlap_and_chunks_enabled(self):
+        from unittest import mock
+
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+            Magi2ModalityLinear,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewBlock,
+        )
+
+        dev = torch.device("cuda")
+        cfg = Magi2PreviewArchConfig(
+            hidden_size=128,
+            num_attention_heads=2,
+            head_dim=64,
+            dense_intermediate_size=256,
+            num_layers=1,
+            mm_layers=(0,),
+            num_modality=3,
+            num_stream=4,
+            sink_token_num=1,
+        )
+        torch.manual_seed(13)
+        block = Magi2PreviewBlock(cfg, layer_idx=0).to(device=dev)
+        block.attention.to(dtype=torch.bfloat16)
+        block.mlp.to(dtype=torch.bfloat16)
+        with torch.no_grad():
+            for module in block.modules():
+                if isinstance(module, Magi2ModalityLinear):
+                    torch.nn.init.normal_(module.weight, std=0.02)
+        block.eval()
+
+        tokens = 32
+        streams = torch.randn(tokens, 4, 128, device=dev, dtype=torch.bfloat16)
+        rope = torch.randn(tokens, 48, device=dev, dtype=torch.float32)
+        mids = torch.zeros(tokens, dtype=torch.long, device=dev)
+        cu_seqlens = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+
+        from sglang.multimodal_gen.runtime.layers import usp
+        from sglang.multimodal_gen.runtime.models.dits import magi2_preview
+
+        with (
+            torch.no_grad(),
+            mock.patch.object(
+                magi2_preview, "get_ulysses_parallel_world_size", lambda: 1
+            ),
+            mock.patch.object(magi2_preview, "get_ulysses_parallel_rank", lambda: 0),
+            mock.patch.object(usp, "get_ulysses_parallel_world_size", lambda: 1),
+        ):
+            ref = block(
+                streams,
+                rope=rope,
+                modality_ids=mids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=tokens,
+            )
+            # Single-GPU norm chunking also works independently of overlap.
+            with mock.patch.object(envs, "SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS", 4):
+                chunked = block(
+                    streams,
+                    rope=rope,
+                    modality_ids=mids,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=tokens,
+                )
+            self.assertTrue(torch.equal(chunked, ref))
+
+            compiled = torch.compile(block)
+            with (
+                mock.patch.object(
+                    envs, "SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP", "both"
+                ),
+                mock.patch.object(envs, "SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS", 4),
+            ):
+                got = compiled(
+                    streams,
+                    rope=rope,
+                    modality_ids=mids,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=tokens,
+                )
+        torch.testing.assert_close(got.float(), ref.float(), rtol=0, atol=2e-2)
+
+
 if __name__ == "__main__":
     unittest.main()
