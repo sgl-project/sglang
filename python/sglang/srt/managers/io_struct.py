@@ -2140,6 +2140,8 @@ class CheckpointState(str, Enum):
 
 class CheckpointReqInput(BaseReq, kw_only=True):
     req_type: CheckpointReqType = CheckpointReqType.STATE
+    # A step the first pipeline stage sends to every stage, not a caller's request.
+    pp_probe: bool = False
 
 
 class CheckpointReqOutput(BaseReq, kw_only=True):

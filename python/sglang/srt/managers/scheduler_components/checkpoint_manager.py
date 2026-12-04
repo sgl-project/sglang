@@ -9,10 +9,15 @@ The tokenizer pauses generation as /pause_generation does before preparing,
 and continues it after restoring, so clients see a paused server in between.
 Prepare waits for the paused scheduler to go idle, then releases the KV cache.
 Weights stay on the GPU. Restore brings the KV cache back.
+
+With pipeline parallelism, only the first stage runs the lifecycle and answers.
+It sends each release or resume down the request relay as a probe, and every
+stage takes that step together at the end of the iteration, so the first
+stage's state is the whole pipeline's.
 """
 
 import logging
-from typing import Any, Callable, List, Set
+from typing import Any, Callable, List, Optional, Set
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.managers.io_struct import (
@@ -33,7 +38,6 @@ class SchedulerCheckpointManager:
         self,
         *,
         enable_memory_saver: bool,
-        pp_size: int,
         offload_tags: Set[str],
         is_engine_paused: Callable[[], bool],
         is_fully_idle: Callable[..., bool],
@@ -42,21 +46,30 @@ class SchedulerCheckpointManager:
         ],
         resume_memory_occupation: Callable[[ResumeMemoryOccupationReqInput], None],
         all_gather_object: Callable[[Any], List[Any]],
+        send_output: Callable[[CheckpointReqOutput, CheckpointReqInput], None],
+        pp_rank: Optional[int] = None,
     ) -> None:
         self._enable_memory_saver = enable_memory_saver
-        self._pp_size = pp_size
         # Live view of the memory regions released through the admin API.
         self._offload_tags = offload_tags
         self._is_engine_paused = is_engine_paused
         self._is_fully_idle = is_fully_idle
         self._release_memory_occupation = release_memory_occupation
         self._resume_memory_occupation = resume_memory_occupation
-        # Over the TP ranks of this DP rank.
+        # Over the ranks that run a control request in the same step.
         self._all_gather_object = all_gather_object
+        # Answers a restore deferred to a pipeline step.
+        self._send_output = send_output
+        self._pp_rank = pp_rank
+        self._pp_restore_req: Optional[CheckpointReqInput] = None
         self.state = CheckpointState.RUNNING
         self._error = ""
 
-    def handle(self, recv_req: CheckpointReqInput) -> CheckpointReqOutput:
+    def handle(self, recv_req: CheckpointReqInput) -> Optional[CheckpointReqOutput]:
+        # Probes run at the end of the iteration, in run_pp_step. Later stages
+        # take only the steps the first stage sends.
+        if recv_req.pp_probe or self._pp_rank not in (None, 0):
+            return None
         # STATE reports whether PREPARE would be refused. Repeats are no-ops.
         success, message = True, ""
         if self.state == CheckpointState.FAILED:
@@ -65,26 +78,15 @@ class SchedulerCheckpointManager:
             if self.state == CheckpointState.PREPARING:
                 success, message = False, "Cannot restore while preparing"
             elif self.state == CheckpointState.PREPARED:
-                logger.info("Restoring from a process checkpoint")
-                try:
-                    self._resume_memory_occupation(
-                        ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
-                    )
-                except Exception as e:
-                    self.state = CheckpointState.FAILED
-                    self._error = f"Failed to restore from the checkpoint: {e}"
-                    logger.exception(self._error)
-                else:
-                    self.state = CheckpointState.RUNNING
+                if self._pp_rank is not None:
+                    # Answered once every stage has resumed.
+                    self._pp_restore_req = recv_req
+                    return None
+                self._finish(CheckpointReqType.RESTORE, self._resume())
         elif self.state == CheckpointState.RUNNING:
             if not self._enable_memory_saver:
                 success = False
                 message = "Preparing for a checkpoint requires --enable-memory-saver"
-            elif self._pp_size > 1:
-                success = False
-                message = (
-                    "Preparing for a checkpoint does not support pipeline parallelism"
-                )
             elif self._offload_tags:
                 success = False
                 message = f"Memory is already released: {sorted(self._offload_tags)}"
@@ -109,8 +111,47 @@ class SchedulerCheckpointManager:
 
     def check_pending(self) -> None:
         """Finish preparing once the drain is complete."""
-        if self.state != CheckpointState.PREPARING or not self._is_drained():
+        if self._pp_rank is not None or self.state != CheckpointState.PREPARING:
             return
+        # The release runs collectives, so every rank enters it or none does.
+        if all(self._all_gather_object(self._is_drained())):
+            self._finish(CheckpointReqType.PREPARE, self._release())
+
+    def pp_step(self, all_ranks: Callable[[bool], bool]) -> Optional[CheckpointReqType]:
+        """On the first stage, the step to send down the pipeline this iteration.
+        `all_ranks` is True only if it is True on every rank of this stage."""
+        if self._pp_restore_req is not None:
+            return CheckpointReqType.RESTORE
+        # The step waits on every stage, so send it only from an idle first stage.
+        if self.state == CheckpointState.PREPARING and all_ranks(self._is_drained()):
+            return CheckpointReqType.PREPARE
+        return None
+
+    def run_pp_step(
+        self, step: CheckpointReqType, all_stages: Callable[[bool], bool]
+    ) -> None:
+        """On every stage, at the end of the iteration the first stage sent
+        `step`. `all_stages` is True only if it is True on every stage."""
+        if step == CheckpointReqType.PREPARE:
+            # A stage may still be busy; the first stage sends the step again.
+            if not all_stages(self._is_drained()):
+                return
+            error = self._release()
+        else:
+            error = self._resume()
+        if not all_stages(error is None) and error is None:
+            error = "Failed on another scheduler rank"
+        if self._pp_rank != 0:
+            return
+        self._finish(step, error)
+        if step == CheckpointReqType.RESTORE:
+            req, self._pp_restore_req = self._pp_restore_req, None
+            out = CheckpointReqOutput(
+                success=True, message=self._error, state=self.state
+            )
+            self._send_output(out, req)
+
+    def _release(self) -> Optional[str]:
         try:
             out = self._release_memory_occupation(
                 ReleaseMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
@@ -118,12 +159,33 @@ class SchedulerCheckpointManager:
             if not out.success:
                 raise RuntimeError(out.message)
         except Exception as e:
+            logger.exception("Failed to release the KV cache")
+            return str(e)
+        return None
+
+    def _resume(self) -> Optional[str]:
+        logger.info("Restoring from a process checkpoint")
+        try:
+            self._resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
+            )
+        except Exception as e:
+            logger.exception("Failed to resume the KV cache")
+            return str(e)
+        return None
+
+    def _finish(self, step: CheckpointReqType, error: Optional[str]) -> None:
+        if error is not None:
             self.state = CheckpointState.FAILED
-            self._error = f"Failed to prepare for the checkpoint: {e}"
-            logger.exception(self._error)
-        else:
+            action = (
+                "prepare for" if step == CheckpointReqType.PREPARE else "restore from"
+            )
+            self._error = f"Failed to {action} the checkpoint: {error}"
+        elif step == CheckpointReqType.PREPARE:
             self.state = CheckpointState.PREPARED
             logger.info("Prepared for a process checkpoint")
+        else:
+            self.state = CheckpointState.RUNNING
 
     def _is_drained(self) -> bool:
         # Same idle condition as release_memory_occupation checks.

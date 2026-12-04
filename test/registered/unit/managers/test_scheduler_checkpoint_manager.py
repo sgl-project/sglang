@@ -1,9 +1,13 @@
 import asyncio
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.srt.managers.io_struct import (
+    CheckpointReqInput,
+    CheckpointReqType,
     CheckpointState,
     ReleaseMemoryOccupationReqOutput,
 )
@@ -14,6 +18,55 @@ from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class _Group:
+    """A process group of ranks that run on threads, one per rank."""
+
+    def __init__(self, size):
+        # A rank that skips a collective breaks it instead of hanging the test.
+        self._barrier = threading.Barrier(size, timeout=5)
+        self._values = [None] * size
+
+    def all_gather_object(self, rank):
+        def gather(obj):
+            self._values[rank] = obj
+            self._barrier.wait()
+            out = list(self._values)
+            self._barrier.wait()
+            return out
+
+        return gather
+
+    def all_true(self, rank):
+        return lambda ok: all(self.all_gather_object(rank)(ok))
+
+
+def _on_ranks(*calls):
+    """Run each rank's call on its own thread, as the ranks run in parallel."""
+    with ThreadPoolExecutor(len(calls)) as pool:
+        return [f.result() for f in [pool.submit(call) for call in calls]]
+
+
+def _manager(*, idle=True, release_error=None, engine_paused=None, calls, **kwargs):
+    """A scheduler checkpoint manager whose pause, KV cache release and resume
+    are recorded in `calls`. The release fails with `release_error`."""
+
+    def release_memory_occupation(req):
+        if release_error is not None:
+            raise release_error
+        calls.append("release")
+        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+
+    return SchedulerCheckpointManager(
+        enable_memory_saver=True,
+        offload_tags=set(),
+        is_engine_paused=lambda: engine_paused is not None and engine_paused[0],
+        is_fully_idle=MagicMock(return_value=idle),
+        release_memory_occupation=release_memory_occupation,
+        resume_memory_occupation=lambda req: calls.append("resume_kv"),
+        **kwargs,
+    )
 
 
 def _server(*drained, tp_size=1, release_error=None):
@@ -33,46 +86,29 @@ def _server(*drained, tp_size=1, release_error=None):
         calls.append("continue")
         engine_paused[0] = False
 
-    def release(fails):
-        def release_memory_occupation(req):
-            if fails and release_error is not None:
-                raise release_error
-            calls.append("release")
-            return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
-
-        return release_memory_occupation
-
-    # TP ranks of a DP rank handle each request in turn, the first one last,
-    # and see every output gathered so far.
-    gathered = []
-
-    def all_gather_object(out):
-        gathered.append(out)
-        return list(gathered)
-
-    ranks = [
-        SchedulerCheckpointManager(
-            enable_memory_saver=True,
-            pp_size=1,
-            offload_tags=set(),
-            is_engine_paused=lambda: engine_paused[0],
-            is_fully_idle=MagicMock(return_value=idle),
-            release_memory_occupation=release(fails=tp_rank == tp_size - 1),
-            resume_memory_occupation=lambda req: calls.append("resume_kv"),
-            all_gather_object=all_gather_object,
+    dp_ranks = []
+    for idle in drained:
+        group = _Group(tp_size)
+        dp_ranks.append(
+            [
+                _manager(
+                    idle=idle,
+                    release_error=release_error if tp_rank == tp_size - 1 else None,
+                    engine_paused=engine_paused,
+                    calls=calls,
+                    all_gather_object=group.all_gather_object(tp_rank),
+                    send_output=None,
+                )
+                for tp_rank in range(tp_size)
+            ]
         )
-        for idle in drained
-        for tp_rank in range(tp_size)
-    ]
 
     async def checkpoint_communicator(obj):
         # Only the first TP rank of each DP rank replies.
-        replies = []
-        for dp_rank in range(len(drained)):
-            gathered.clear()
-            tp_ranks = ranks[dp_rank * tp_size : (dp_rank + 1) * tp_size]
-            replies.append([rank.handle(obj) for rank in reversed(tp_ranks)][-1])
-        return replies
+        return [
+            _on_ranks(*[lambda r=r: r.handle(obj) for r in tp_ranks])[0]
+            for tp_ranks in dp_ranks
+        ]
 
     tokenizer = SimpleNamespace(
         auto_create_handle_loop=lambda: None,
@@ -85,7 +121,44 @@ def _server(*drained, tp_size=1, release_error=None):
     tokenizer._call_checkpoint = lambda req_type: (
         TokenizerControlMixin._call_checkpoint(tokenizer, req_type)
     )
+    ranks = [r for tp_ranks in dp_ranks for r in tp_ranks]
     return tokenizer, ranks, calls
+
+
+def _pipeline(*stages):
+    """The stages of a pipeline, one rank each, built from `_manager` kwargs.
+    `iterate()` runs one scheduler iteration: the first stage sends its step
+    and every stage takes it at the end."""
+    calls, replies = [], []
+    group = _Group(len(stages))
+    managers = [
+        _manager(
+            calls=calls,
+            all_gather_object=lambda obj: [obj],
+            send_output=lambda out, req: replies.append(out),
+            pp_rank=pp_rank,
+            **stage,
+        )
+        for pp_rank, stage in enumerate(stages)
+    ]
+
+    def iterate():
+        step = managers[0].pp_step(all_ranks=lambda ok: ok)
+        if step is not None:
+            _on_ranks(
+                *[
+                    lambda m=m, rank=rank: m.run_pp_step(
+                        step, all_stages=group.all_true(rank)
+                    )
+                    for rank, m in enumerate(managers)
+                ]
+            )
+
+    def request(req_type):
+        req = CheckpointReqInput(req_type=req_type)
+        return [m.handle(req) for m in managers][0]
+
+    return managers, request, iterate, calls, replies
 
 
 def _prepare(tokenizer, mode="abort"):
@@ -109,7 +182,7 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertEqual(calls, ["pause", "release"])
 
         ranks[1]._is_fully_idle.return_value = True
-        ranks[1].check_pending()
+        _on_ranks(ranks[1].check_pending)
         out = _prepare(tokenizer)
         self.assertEqual(out.state, CheckpointState.PREPARED)
         self.assertEqual(calls, ["pause", "release", "release"])
@@ -164,6 +237,51 @@ class TestCheckpointManager(unittest.TestCase):
         )
         self.assertEqual(out.state, CheckpointState.FAILED)
         self.assertIn("oom", out.message)
+
+    def test_tp_ranks_release_together(self):
+        """The KV cache release runs collectives over the TP ranks, so a rank
+        that entered it while a busy peer did not would wait forever."""
+        tokenizer, ranks, calls = _server(True, tp_size=2)
+        ranks[1]._is_fully_idle.return_value = False
+
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.PREPARING)
+        self.assertEqual(calls, ["pause"])
+
+    def test_pipeline_reports_prepared_only_once_every_stage_released(self):
+        """Only the first stage answers. If it reported prepared while a later
+        stage still held its KV cache, that stage would be captured with it."""
+        managers, request, iterate, calls, _ = _pipeline({}, {"idle": False})
+
+        self.assertTrue(request(CheckpointReqType.PREPARE).success)
+        iterate()
+        self.assertEqual(
+            request(CheckpointReqType.STATE).state, CheckpointState.PREPARING
+        )
+        self.assertEqual(calls, [])
+
+        managers[1]._is_fully_idle.return_value = True
+        iterate()
+        self.assertEqual(
+            request(CheckpointReqType.STATE).state, CheckpointState.PREPARED
+        )
+        self.assertEqual(calls, ["release", "release"])
+
+    def test_pipeline_restore_answers_after_every_stage_resumed(self):
+        """Generation continues once restore answers, so a stage that failed to
+        resume its KV cache must make the answer a failure."""
+        managers, request, iterate, calls, replies = _pipeline({}, {})
+        request(CheckpointReqType.PREPARE)
+        iterate()
+
+        def resume_fails(req):
+            raise RuntimeError("oom")
+
+        managers[1]._resume_memory_occupation = resume_fails
+        self.assertIsNone(request(CheckpointReqType.RESTORE))
+        iterate()
+        self.assertEqual(calls, ["release", "release", "resume_kv"])
+        self.assertEqual([r.state for r in replies], [CheckpointState.FAILED])
+        self.assertIn("another scheduler rank", replies[0].message)
 
 
 if __name__ == "__main__":
