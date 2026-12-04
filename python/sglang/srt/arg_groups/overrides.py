@@ -651,28 +651,6 @@ def _check_dsa_backend_constraints(
         raise ValueError("CUDA TileLang FP8 KV requires SM89 or newer.")
 
 
-def _check_tilelang_dsa_fp8_kv(
-    kv_cache_dtype: str,
-    prefill_backend: Optional[str],
-    decode_backend: Optional[str],
-    *,
-    hip: bool,
-    kv_lora_rank: int,
-    qk_rope_head_dim: int,
-    dcp_size: int = 1,
-) -> None:
-    """Entry point for TileLang DSA validation with explicit KV geometry."""
-    _check_dsa_backend_constraints(
-        kv_cache_dtype,
-        prefill_backend,
-        decode_backend,
-        hip=hip,
-        dcp_size=dcp_size,
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-    )
-
-
 @register_post_process
 def _dsa_split_backend_resolution(view: Any) -> dict:
     """Resolve DSA split backends from KV-cache dtype and device capability.
@@ -1865,6 +1843,9 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 
         is_gfx95_mxfp8 = get_platform().is_hip and is_gfx95_supported()
         allowed = list(MXFP8_MOE_RUNNER_BACKEND_CHOICES)
+        # A lora_* runner serves the MXFP8 experts through its own providers.
+        if moe_runner_backend.startswith("lora_"):
+            allowed.append(moe_runner_backend)
         # Every other entry is CUDA-only. Honor an explicit triton request on ROCm
         # instead of sending it back to flashinfer_trtllm, whose MoE apply path
         # imports flashinfer.

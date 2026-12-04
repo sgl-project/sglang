@@ -26,6 +26,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.shared_context_attention import has_shared_context
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.moe.utils import is_draft_moe_model
 from sglang.srt.layers.quantization.unquant import (
     Bf16GemmBackend,
     UnquantizedLinearMethod,
@@ -51,7 +52,6 @@ from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
-    get_flags,
     get_forward,
     get_model,
     get_parallel,
@@ -104,12 +104,12 @@ def _worker_can_decode():
     disagg = get_disagg()
     if disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch:
         return True
-    # A draft model builds inside draft_model_build_scope.
+    # A draft model is built with its draft MoE choices selected.
     speculative_target = (
         SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         ).is_speculative()
-        and not get_flags().moe.in_speculative_scope
+        and not is_draft_moe_model()
     )
     return not (
         speculative_target or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
