@@ -40,7 +40,11 @@ def test_pipeline_mask_forwarding(
     monkeypatch.setattr(h3, "fused_inplace_qknorm_rope", Mock())
     monkeypatch.setattr(h3, "get_ulysses_ctx", lambda: (4, 0))
     impl = SimpleNamespace(
-        schedule=SimpleNamespace(compute_mode=compute_mode, min_seq_len=4),
+        schedule=SimpleNamespace(
+            compute_mode=compute_mode,
+            min_seq_len=4,
+            quantize_before_a2a=False,
+        ),
         _sparse_ready=lambda q, k: True,
         forward_varlen=Mock(side_effect=lambda q, k, v, **kw: q),
     )

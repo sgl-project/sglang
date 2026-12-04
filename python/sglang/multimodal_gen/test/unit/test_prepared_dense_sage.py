@@ -382,7 +382,7 @@ def test_h3_dispatches_prepared_dense_sage_before_the_native_exchange(
         return output
 
     monkeypatch.setattr(dense, "prepared_dense_sage_attention_forward", prepared)
-    monkeypatch.setattr(model, "_minimax_h3_pipelined_dense_attention", native)
+    monkeypatch.setattr(model, "_minimax_h3_pipelined_attention", native)
     attention = SimpleNamespace(
         _attention_backend_enum=sage_attn.AttentionBackendEnum.SAGE_ATTN,
         _attention_impl=SimpleNamespace(quantize_before_a2a=enabled),
