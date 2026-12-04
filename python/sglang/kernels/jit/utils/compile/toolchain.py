@@ -205,8 +205,6 @@ def gpu_arch_name() -> str:
 @cache_once
 def toolkit_home() -> pathlib.Path:
     """The CUDA, ROCm, or MUSA root, derived from the resolved compiler."""
-    if is_musa_runtime():
-        return pathlib.Path(musa_home())
     return pathlib.Path(device_compiler_path()).parent.parent
 
 

@@ -26,21 +26,17 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
-#ifndef USE_ROCM
 #if defined(USE_MUSA)
 #include <musa.h>
 #ifndef CUDA_VERSION
 #define CUDA_VERSION 0
 #endif
 #include <cuda.h>
-#else
-#include <cuda.h>
-#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#else
+#elif defined(USE_ROCM)
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -64,6 +60,12 @@ inline constexpr auto cudaSuccess = hipSuccess;
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaFuncSetAttribute hipFuncSetAttribute
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+#else
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
 #endif
 
 namespace sglang {
