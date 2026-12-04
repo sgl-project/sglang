@@ -75,6 +75,11 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
+try:
+    from miles.backends.sglang_utils.gpu_delta import integration as gpu_delta
+except ImportError:
+    gpu_delta = None
+
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -544,6 +549,8 @@ from sglang.srt.runtime_context import (
 
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
+if gpu_delta is not None:
+    gpu_delta.register_gpu_delta_routes(app, get_global_state)
 
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
