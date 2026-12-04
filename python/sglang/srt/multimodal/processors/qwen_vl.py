@@ -201,6 +201,11 @@ async def preprocess_video(
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+    _native_image_regex = re.compile(
+        r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
+    )
+    _generate_image_regex = re.compile(_native_image_regex.pattern + r"|<image>")
+
     supports_transformers_backend = True
     generates_input_ids_from_raw_prompt = True
     artifact_modality = Modality.IMAGE
@@ -267,14 +272,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             self.hf_config.vision_config, "tokens_per_second", None
         )
 
-        # Also match the legacy sglang <image> sentinel used by /generate,
-        # so the artifact fast path can normalize it before build_input_ids.
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|vision_start|><|image_pad|><|vision_end|>",
             image_token_id=hf_config.image_token_id,
-            image_token_regex=re.compile(
-                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>|<image>"
-            ),
+            image_token_regex=self._generate_image_regex,
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
@@ -1022,12 +1023,23 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
+        mm_tokens = self.mm_tokens
+        if (
+            isinstance(input_text, list)
+            and mm_tokens.image_token_regex == self._generate_image_regex
+        ):
+            # Only Qwen's string-prompt pattern treats bare <image> as a slot.
+            mm_tokens = replace(
+                mm_tokens,
+                image_token_regex=self._native_image_regex,
+                combined_regex=None,
+            )
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
             video_data=request_obj.video_data,
             audio_data=request_obj.audio_data,
-            multimodal_tokens=self.mm_tokens,
+            multimodal_tokens=mm_tokens,
         )
         load_time = time.perf_counter()
         rid = getattr(request_obj, "rid", "anonymous_rid")
@@ -1073,7 +1085,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
-            base_output, self.mm_tokens, **processor_kwargs
+            base_output, mm_tokens, **processor_kwargs
         )
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
