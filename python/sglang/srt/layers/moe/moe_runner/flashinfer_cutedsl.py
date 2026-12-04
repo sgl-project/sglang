@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
@@ -290,6 +291,29 @@ def refresh_cutedsl_standard_scales_for_weight_update(
             current.copy_(new)
 
 
+def _graph_autotune_cutedsl_moe(wrapper, *, use_cuda_graph: bool) -> None:
+    # A per-op config keeps winners in the plain tuning cache, which serving and
+    # save_configs read; winners tuned under a MeasurementPolicy are kept apart from it.
+    if not use_cuda_graph:
+        _log_cutedsl_graph_autotune(
+            "set but inactive (CUDA graphs are disabled, so the wrapper has no graph resources)"
+        )
+        return
+    for runner in (wrapper._runner, wrapper._per_token_runner):
+        if runner is not None:
+            runner.tuning_config = dataclasses.replace(
+                runner.tuning_config, use_cuda_graph=True
+            )
+    _log_cutedsl_graph_autotune(
+        "engaged (tactics are profiled under CUDA graph replay)"
+    )
+
+
+@lru_cache(maxsize=None)
+def _log_cutedsl_graph_autotune(state: str) -> None:
+    log_info_on_rank0(logger, f"SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE: {state}")
+
+
 def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
     """Lazily create CuteDslMoEWrapper and resolve scales on first forward.
 
@@ -369,6 +393,10 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             **situ_kwargs,
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
+        if envs.SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE.get():
+            _graph_autotune_cutedsl_moe(
+                layer._cutedsl_wrapper, use_cuda_graph=use_cuda_graph
+            )
 
         w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
             resolve_cutedsl_standard_scales(layer)

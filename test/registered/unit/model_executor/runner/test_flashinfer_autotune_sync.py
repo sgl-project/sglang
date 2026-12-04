@@ -211,6 +211,35 @@ class TestMegaMoEAutotuneStartup(CustomTestCase):
                     self.assertTrue(path.name.startswith("rank.20260922_010000."))
 
 
+class TestCuteDslMoeGraphAutotuneKey(CustomTestCase):
+    def test_only_the_enabled_flag_changes_cache_keys(self):
+        # Unset must keep every existing cache's key; set must not reuse eagerly tuned tactics.
+        model = SimpleNamespace(
+            model_path="m", dtype="bfloat16", quantization="modelopt_fp4"
+        )
+        roots = {}
+        for enabled in (False, True):
+            with (
+                autotune.envs.SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE.override(
+                    enabled
+                ),
+                patch.multiple(
+                    autotune,
+                    get_model=lambda: model,
+                    get_exec=lambda: SimpleNamespace(
+                        moe=SimpleNamespace(moe_runner_backend="flashinfer_cutedsl")
+                    ),
+                    get_parallel=lambda: SimpleNamespace(
+                        tp_size=32, pp_size=1, attn_dp_size=8, moe_ep_size=32
+                    ),
+                    get_flashinfer_autotune_skip_ops=lambda: set(),
+                ),
+            ):
+                roots[enabled] = autotune.flashinfer_managed_autotune_cache_root()
+        self.assertNotEqual(roots[False], roots[True])
+        self.assertEqual(roots[False].parent, roots[True].parent)
+
+
 class TestAutotuneCacheDigest(CustomTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

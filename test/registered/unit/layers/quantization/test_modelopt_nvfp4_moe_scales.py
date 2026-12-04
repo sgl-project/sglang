@@ -48,6 +48,7 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+    _graph_autotune_cutedsl_moe,
     _use_cutedsl_moe_swap_ab,
     use_cutedsl_moe_swap_ab,
 )
@@ -683,6 +684,36 @@ class TestAlignFp4MoeWeights(CustomTestCase):
         self.assertEqual((out_inter, out_hidden), (1008, hidden))
         self.assertEqual(p_w13.shape, (num_experts, 2 * 1008, hidden // 2))
         self.assertEqual(p_w2.shape, (num_experts, hidden, 1008 // 2))
+
+
+class TestCuteDslMoeGraphAutotune(CustomTestCase):
+    """SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE switches FlashInfer's own TuningConfig field."""
+
+    def _wrapper(self, *, per_token: bool):
+        from flashinfer.autotuner import TuningConfig
+
+        config = TuningConfig(use_cold_l2_cache=True, use_cuda_graph=False)
+        runner = SimpleNamespace(tuning_config=config)
+        per_token_runner = SimpleNamespace(tuning_config=config) if per_token else None
+        return SimpleNamespace(_runner=runner, _per_token_runner=per_token_runner)
+
+    def test_every_runner_profiles_under_graphs_and_keeps_cold_l2(self):
+        for per_token in (True, False):
+            wrapper = self._wrapper(per_token=per_token)
+            _graph_autotune_cutedsl_moe(wrapper, use_cuda_graph=True)
+            runners = [wrapper._runner] + (
+                [wrapper._per_token_runner] if per_token else []
+            )
+            for runner in runners:
+                self.assertTrue(runner.tuning_config.use_cuda_graph)
+                self.assertTrue(runner.tuning_config.use_cold_l2_cache)
+
+    def test_eager_serving_keeps_eager_profiling(self):
+        # Graph profiling needs the graph resources a use_cuda_graph=False wrapper lacks.
+        wrapper = self._wrapper(per_token=True)
+        _graph_autotune_cutedsl_moe(wrapper, use_cuda_graph=False)
+        self.assertFalse(wrapper._runner.tuning_config.use_cuda_graph)
+        self.assertFalse(wrapper._per_token_runner.tuning_config.use_cuda_graph)
 
 
 if __name__ == "__main__":

@@ -57,6 +57,13 @@ def get_flashinfer_autotune_skip_ops() -> set[str]:
     return skip_ops
 
 
+def _profiling_key_parts() -> list[str]:
+    # Tactics profiled another way must not be reused; unset keeps every existing key.
+    if envs.SGLANG_ENABLE_CUTEDSL_MOE_GRAPH_AUTOTUNE.get():
+        return ["cutedsl_moe_profile=cuda_graph"]
+    return []
+
+
 def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
     from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
@@ -219,6 +226,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     # A different skip policy must not reuse previously tuned tactics.
     skip_ops = get_flashinfer_autotune_skip_ops()
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
+    model_key_parts += _profiling_key_parts()
     if mr.is_draft_worker:
         model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
     model_key = "|".join(model_key_parts)
@@ -289,6 +297,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
             "candidate_selection=v2_default",
             "dummy_tokens=varied",
             "skip_ops=" + ",".join(sorted(skip_ops)),
+            *_profiling_key_parts(),
         ]
     )
     cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
