@@ -42,6 +42,12 @@ def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     as their model, so that sync happens only at exit or in tests.
     """
     nbytes = math.prod(shape) * dtype.itemsize
+    from sglang.srt.utils import is_npu
+
+    if is_npu():
+        from sglang.kernels.ops.moe.paged_experts_npu import alloc_pinned_npu_host
+
+        return alloc_pinned_npu_host(shape, dtype)
     fd = os.memfd_create("sglang-paged-experts", os.MFD_CLOEXEC)
     try:
         os.ftruncate(fd, nbytes)

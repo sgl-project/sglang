@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -59,6 +60,23 @@ def paged_experts_decide(
     float32, its weight from ``topk_weights`` ``[T]`` float32; padding entries (id outside
     ``[0, E)``) get slot 0 and weight 0.
     """
+    if is_npu():
+        from sglang.kernels.ops.moe.paged_experts_npu import npu_paged_experts_decide
+
+        npu_paged_experts_decide(
+            topk,
+            topk_weights,
+            step,
+            slot_expert,
+            expert_slot,
+            slot_lastuse,
+            src,
+            dst,
+            count,
+            run_ids,
+            run_w,
+        )
+        return
     _jit_module().paged_experts_decide(
         topk,
         topk_weights,
@@ -91,6 +109,13 @@ def paged_experts_gather(
     their size allows, else in 4- or 2-byte loads, by ``blocks`` blocks of 256 threads (fewer leave
     the SMs to a kernel running beside the copy).
     """
+    if is_npu():
+        from sglang.kernels.ops.moe.paged_experts_npu import npu_paged_experts_gather
+
+        npu_paged_experts_gather(
+            hosts, gpus, row_bytes, src, dst, count, blocks=blocks
+        )
+        return
     _jit_module().paged_experts_gather(
         hosts, gpus, row_bytes, src, dst, count, int(blocks)
     )
@@ -124,6 +149,28 @@ def paged_experts_precopy_plan(
     into ``counts`` ``[4]`` int32 (planned, used, wasted, below the margin or resident) before this
     one.
     """
+    if is_npu():
+        from sglang.kernels.ops.moe.paged_experts_npu import (
+            npu_paged_experts_precopy_plan,
+        )
+
+        npu_paged_experts_precopy_plan(
+            logits,
+            top_k,
+            margin,
+            max_copies,
+            step,
+            slot_expert,
+            expert_slot,
+            slot_lastuse,
+            src,
+            dst,
+            count,
+            last,
+            last_stamp,
+            counts,
+        )
+        return
     _jit_module().paged_experts_precopy_plan(
         logits,
         int(top_k),
@@ -220,5 +267,9 @@ def paged_experts_await_rows(
 
 
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
-    """The address under which the GPU reads the pinned host tensor ``pinned``."""
+    """The address under which the GPU/NPU reads the pinned host tensor ``pinned``."""
+    if is_npu():
+        from sglang.kernels.ops.moe.paged_experts_npu import npu_host_device_pointer
+
+        return npu_host_device_pointer(pinned)
     return int(_jit_module().paged_experts_host_device_pointer(pinned))
