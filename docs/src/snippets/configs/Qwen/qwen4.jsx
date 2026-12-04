@@ -48,7 +48,8 @@ export const config = {
     ]},
     { id: "quant", title: "Quantization", options: [
       { id: "bf16", label: "BF16" },
-      { id: "fp8",  label: "FP8"  },
+      { id: "fp8", label: "FP8", disabled: (s) => s.hw === "810e",
+        disableReason: "The 810E FP8 recipe is not offered until verified." },
       { id: "nvfp4", label: "NVFP4" },
     ]},
     { id: "strategy", title: "Strategy", options: [
@@ -1582,7 +1583,7 @@ export const config = {
     },
     // ==== Zhenwu PPU (M890 / 810E) ====
     // MTP only: single-device TP1 with FA3 attention and NEXTN (MTP) 3/1/4.
-    // BF16 is verified; FP8 reuses the same recipe and is unverified until tested.
+    // BF16 is verified on both devices. The FP8 recipe is available on M890 only.
     {
       match: { hw: "m890", variant: "35b-a3b", quant: "bf16", strategy: "mtp" },
       nnodes: 1,
@@ -1608,7 +1609,7 @@ export const config = {
     {
       match: { hw: "m890", variant: "35b-a3b", quant: "fp8", strategy: "mtp" },
       nnodes: 1,
-      verified: false,
+      verified: true,
       env: [
         "SGLANG_JIT_DEEPGEMM_PRECOMPILE=0",
         "SGLANG_SAIL_PLA_CUDA=1",
@@ -1631,28 +1632,6 @@ export const config = {
       match: { hw: "810e", variant: "35b-a3b", quant: "bf16", strategy: "mtp" },
       nnodes: 1,
       verified: true,
-      env: [
-        "SGLANG_JIT_DEEPGEMM_PRECOMPILE=0",
-        "SGLANG_SAIL_PLA_CUDA=1",
-      ],
-      flags: [
-        "--model-path {{MODEL_NAME}}",
-        "--trust-remote-code",
-        "--tp-size 1",
-        "--attention-backend fa3",
-        "--speculative-algorithm NEXTN",
-        "--speculative-num-steps 3",
-        "--speculative-eagle-topk 1",
-        "--speculative-num-draft-tokens 4",
-        "--reasoning-parser auto",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
-    {
-      match: { hw: "810e", variant: "35b-a3b", quant: "fp8", strategy: "mtp" },
-      nnodes: 1,
-      verified: false,
       env: [
         "SGLANG_JIT_DEEPGEMM_PRECOMPILE=0",
         "SGLANG_SAIL_PLA_CUDA=1",
