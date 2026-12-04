@@ -50,6 +50,40 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on", "y")
 
 
+def _worker_cpu_sets(
+    raw_layout: str, device_ids: list[int], allowed: set[int]
+) -> dict[int, list[int]]:
+    groups = raw_layout.split(";")
+    if len(groups) != len(device_ids):
+        raise ValueError(
+            f"P8_CPU_LAYOUT requires {len(device_ids)} CPU ranges, one per local NPU"
+        )
+    layout = {}
+    assigned: set[int] = set()
+    for device_id, group in zip(device_ids, groups):
+        start, dash, end = group.partition("-")
+        if not (dash and start.strip().isdecimal() and end.strip().isdecimal()):
+            raise ValueError(
+                f"Invalid P8_CPU_LAYOUT range {group!r}; expected start-end"
+            )
+        first, last = int(start), int(end)
+        if last - first != 11:
+            raise ValueError(f"P8_CPU_LAYOUT range {group!r} must contain 12 CPUs")
+        cpus = set(range(first, last + 1))
+        if cpus & assigned:
+            raise ValueError(
+                f"P8_CPU_LAYOUT range {group!r} overlaps another NPU's CPUs"
+            )
+        if not cpus <= allowed:
+            raise ValueError(
+                f"P8_CPU_LAYOUT for NPU {device_id} requests CPUs outside the "
+                f"launcher's allowed mask: {sorted(cpus - allowed)}"
+            )
+        layout[device_id] = sorted(cpus)
+        assigned.update(cpus)
+    return layout
+
+
 def _resolve_env_bool(*names: str, default: bool = False) -> bool:
     for name in names:
         raw = os.environ.get(name)
@@ -479,7 +513,7 @@ async def freeze_engine_gc(
     await asyncio.sleep(0.01)
 
 
-def measured_scheduler(*args, **kwargs):
+def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
     """Install the passive observer inside benchmark worker processes only."""
     if raw_bisheng := os.environ.get("BENCH_BISHENG_ENV_JSON"):
         for k, v in json.loads(raw_bisheng).items():
@@ -490,6 +524,19 @@ def measured_scheduler(*args, **kwargs):
 
     from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
     from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.utils.numa_utils import benchmark_worker_cpu_set
+
+    if (expected := benchmark_worker_cpu_set(gpu_id)) is not None:
+        actual = os.sched_getaffinity(0)
+        if actual != expected:
+            raise RuntimeError(
+                f"NPU {gpu_id} worker expected CPUs {sorted(expected)}, "
+                f"got {sorted(actual)}"
+            )
+        print(
+            f"steady-prefill: NPU {gpu_id} PID {os.getpid()} CPUs {sorted(actual)}",
+            flush=True,
+        )
 
     folder = Path(os.environ["DSV41_PREFILL_RUN_DIR"])
     target = int(os.environ["DSV41_PREFILL_REQUESTS"])
@@ -636,7 +683,7 @@ def measured_scheduler(*args, **kwargs):
     Scheduler._on_step_processed = observe
     if profile_steps > 0:
         Scheduler.run_batch = profile_batch
-    run_scheduler_process(*args, **kwargs)
+    run_scheduler_process(server_args, port_args, gpu_id, *args, **kwargs)
 
 
 def summarize(
@@ -1016,6 +1063,27 @@ def main(argv=None):
             "Use one data-parallel replica (--dp-size 1) and express the "
             "DP/EP width with --attn-dp-size"
         )
+    if os.environ.get("BENCH_AFFINITY") == "local12":
+        if (
+            cfg.device != "npu"
+            or cfg.nnodes != 1
+            or not hasattr(os, "sched_getaffinity")
+        ):
+            parser.error("--affinity local12 requires a single-node Linux NPU run")
+        if _env_bool("SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"):
+            parser.error("--affinity local12 requires shared NPU visibility across workers")
+        if _env_bool("SGLANG_SET_CPU_AFFINITY"):
+            parser.error("--affinity local12 conflicts with SGLANG_SET_CPU_AFFINITY")
+        device_ids = [cfg.base_gpu_id + i * cfg.gpu_id_step for i in range(cfg.tp_size)]
+        try:
+            layout = _worker_cpu_sets(
+                os.environ.get("P8_CPU_LAYOUT", ""), device_ids, os.sched_getaffinity(0)
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        os.environ["SGLANG_BENCH_WORKER_CPU_SETS"] = json.dumps(layout)
+    else:
+        os.environ.pop("SGLANG_BENCH_WORKER_CPU_SETS", None)
     dp = cfg.attn_dp_size
     devices_per_rank = cfg.tp_size // (cfg.attn_dp_size * cfg.attn_cp_size)
     if dp <= 0 or devices_per_rank <= 0:
