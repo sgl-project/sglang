@@ -1174,15 +1174,29 @@ class LoRAPipeline(ComposedPipelineBase):
 
         # Only rank 0 downloads to avoid race conditions where other ranks
         # try to load incomplete downloads
+        download_error = None
         if rank == 0:
-            lora_local_path = maybe_download_lora(lora_path, weight_name=weight_name)
+            try:
+                lora_local_path = maybe_download_lora(
+                    lora_path, weight_name=weight_name
+                )
+            except Exception as e:
+                download_error = e
         else:
             lora_local_path = None
 
-        # Synchronize all ranks after download completes. A replica's ranks
-        # load together; other replicas may be serving their own requests.
+        # Each replica loads independently. Its leader shares download errors
+        # before peers try to read the cached adapter.
         if dist.is_initialized():
-            get_replica_group().barrier()
+            error = get_replica_group().broadcast_object(
+                repr(download_error) if download_error is not None else None, src=0
+            )
+            if rank != 0 and error is not None:
+                raise RuntimeError(
+                    f"Failed to download LoRA {lora_path} on rank 0: {error}"
+                )
+        if download_error is not None:
+            raise download_error
 
         # Non-rank-0 workers now download (will hit cache since rank 0 completed)
         if rank != 0:
@@ -1345,7 +1359,7 @@ class LoRAPipeline(ComposedPipelineBase):
                     raise ValueError(error)
             target_to_indices.setdefault(tgt, []).append(idx)
 
-        rank = dist.get_rank()
+        rank = get_replica_group().rank_in_group if dist.is_initialized() else 0
         updated = set()
         # loaders replace cache entries; keep their old references (not tensor copies)
         # until every adapter in the request has been validated for its selected target
