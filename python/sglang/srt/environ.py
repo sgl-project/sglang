@@ -1997,10 +1997,6 @@ class Envs:
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
-    # DP attention, vocabulary-parallel LM head: the logits path gathers every DP group's hidden
-    # rows by multimem stores of one writer rank per group into a TP-group symmetric buffer,
-    # instead of an all-reduce of a zero-filled buffer (NCCL ring past world 16); bit-identical.
-    SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS = EnvBool(False)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(

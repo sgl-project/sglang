@@ -633,9 +633,9 @@ class LogitsProcessor(nn.Module):
                 include_prefill=False, floor=128
             )
             * parallel.attn_dp_size,
-            enabled=envs.SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS.get()
-            and self.do_tensor_parallel_all_gather_dp_attn
-            and parallel.attn_cp_size == 1,
+            enabled=self.do_tensor_parallel_all_gather_dp_attn
+            and parallel.attn_cp_size == 1
+            and get_exec().comm.enable_logits_dp_gather_multimem,
         )
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
