@@ -333,8 +333,9 @@ class GenerateReqInput:
     # Whether to return captured routed experts
     return_routed_experts: bool = False
     # Absolute start position for returned routings; response covers
-    # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens].
-    # 0 = full sequence.
+    # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens]
+    # or -1. 0 = full sequence. -1 = prompt_tokens - 1, i.e. one row per
+    # generated token, with prompt_tokens counted after multimodal expansion.
     routed_experts_start_len: int = 0
     return_indexer_topk: bool = False
 
@@ -411,6 +412,9 @@ class GenerateReqInput:
     # Snapshot of encoder URLs at the time tokenizer-side computed
     # ``num_items_assigned``.
     encoder_urls: Optional[List[str]] = None
+    # The encoder an external router selected. Only the Rust server's private
+    # listener consumes it; this ingress dispatches to encoders itself.
+    encoder_handoff: Optional[dict] = None
 
     # Multimodal tiling controls (extensions)
     max_dynamic_patch: Optional[int] = None
@@ -513,6 +517,10 @@ class GenerateReqInput:
 
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
+        if self.encoder_handoff is not None:
+            raise ValueError(
+                "encoder_handoff requires the private SGLANG_RUST_SERVER listener"
+            )
         if (
             self.text is None and self.input_ids is None and self.input_embeds is None
         ) or (
@@ -1339,6 +1347,12 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Internal PP handoff: the absolute prefix boundary PP0 found in the
+    # external cache; later stages reuse it instead of querying again.
+    external_cache_hit_length: Optional[int] = None
+    # Internal PP handoff: where the part of that boundary PP0 found in the
+    # external store starts; None when the boundary lies on device.
+    external_cache_store_start: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1433,6 +1447,12 @@ class EmbeddingReqInput:
     # "float" (default / None) returns list[float]; "tensor" returns the raw
     # torch.Tensor at the engine's native compute dtype.
     encoding_format: Optional[str] = None
+    # Request-scoped embedding input budget. None preserves legacy/native behavior.
+    # Applied after multimodal processing, before the request reaches the scheduler.
+    embedding_truncate: Optional[Literal["END", "START", "NONE"]] = None
+    embedding_max_tokens: Optional[int] = None
+    # Templates already contain special tokens; raw text keeps tokenizer defaults.
+    embedding_add_special_tokens: Optional[bool] = None
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
     # Whether to return prompt token IDs without computing logprobs
@@ -1638,6 +1658,9 @@ class EmbeddingReqInput:
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
+                embedding_truncate=self.embedding_truncate,
+                embedding_max_tokens=self.embedding_max_tokens,
+                embedding_add_special_tokens=self.embedding_add_special_tokens,
                 return_pooled_hidden_states=self.return_pooled_hidden_states,
                 return_prompt_token_ids=self.return_prompt_token_ids,
                 encoding_format=self.encoding_format,
@@ -1672,6 +1695,9 @@ class EmbeddingReqInput:
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
+                embedding_truncate=self.embedding_truncate,
+                embedding_max_tokens=self.embedding_max_tokens,
+                embedding_add_special_tokens=self.embedding_add_special_tokens,
                 dimensions=self.dimensions,
                 encoding_format=self.encoding_format,
                 return_pooled_hidden_states=self.return_pooled_hidden_states,

@@ -93,11 +93,8 @@ class SchedulerInternalStateController:
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
         # PD role switch: report this instance's role and the decode CUDA graph
         # batch sizes it captured, which a router feeds back as
-        # PdRoleSwitchReqInput.decode_cuda_graph_bs. Unset until
-        # init_disaggregation runs, which also re-derives it on every flip.
-        mode = getattr(self.scheduler, "disaggregation_mode", None)
-        if mode is None:
-            return
+        # PdRoleSwitchReqInput.decode_cuda_graph_bs.
+        mode = self.scheduler.disaggregation_mode
         graph_memory = state["memory_usage"]["graph"]
         state["disaggregation_mode"] = mode.value
         state["decode_cuda_graph_bs"] = (
@@ -132,6 +129,17 @@ class SchedulerInternalStateController:
             info_record = scheduler.draft_worker.dump_info_records()
             if info_record is not None:
                 state["dspark_info_record"] = info_record
+            if scheduler.spec_algorithm.is_dflash():
+                self._add_dflash_sparse_verify(state)
+
+    def _add_dflash_sparse_verify(self, state: Dict[str, Any]) -> None:
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        draft_worker = self.scheduler.draft_worker
+        if isinstance(draft_worker, DFlashWorkerV2):
+            sparse_verify_ct = draft_worker.sparse_verify_ct
+            if sparse_verify_ct is not None:
+                state["dflash_sparse_verify_ct"] = sparse_verify_ct
 
     def _add_step_times(self, state: Dict[str, Any]) -> None:
         if self.record_step_time:
