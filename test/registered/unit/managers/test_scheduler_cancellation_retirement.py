@@ -27,8 +27,9 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     CancellationRetirementReq,
     msgpack_decode,
 )
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     move,
@@ -216,7 +217,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         neighbor = self._req(scheduler, "target-neighbor", "instance-b")
         target.sampling_params.presence_penalty = 1.0
         neighbor.sampling_params.presence_penalty = 1.0
-        scheduler.sampling_params_pool.penalty_status_pool.alloc([target, neighbor])
+        scheduler.sampling_params_pool.penalty_state_pool.alloc([target, neighbor])
         self.assertIsNotNone(target.penalty_index)
         neighbor_penalty_index = neighbor.penalty_index
         self.assertIsNotNone(neighbor_penalty_index)
@@ -252,7 +253,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler = self._scheduler()
         req = self._req(scheduler)
         req.sampling_params.presence_penalty = 1.0
-        pool = scheduler.sampling_params_pool.penalty_status_pool
+        pool = scheduler.sampling_params_pool.penalty_state_pool
         pool.alloc([req])
         batch = ScheduleBatch(reqs=[req])
         batch.add_inflight_step()
