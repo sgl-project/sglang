@@ -197,11 +197,96 @@ def ggml_moe_get_block_size(qweight_type: int) -> int:
     )
 
 
+def _format_gguf_weight_type(qweight_type: int) -> str:
+    """Format a GGUF weight type as e.g. ``Q4_0 (2)`` for error messages."""
+    try:
+        weight_type = WeightType(qweight_type)
+    except ValueError:
+        return repr(qweight_type)
+    return f"{weight_type.name} ({int(weight_type)})"
+
+
+def _validate_gguf_weight_type(qweight_type: int, *, context: str) -> WeightType:
+    """Validate a GGUF weight type at load time, failing fast on bad types.
+
+    Returns the resolved ``WeightType``. Raises ``ValueError`` for
+    ``ggml_type`` enum holes (e.g. 4, 5, 31-33, 36-38) and for valid but
+    unsupported types such as TQ1_0 (34), which no sglang kernel implements:
+    without this check such weights are accepted at load time and only fail
+    at the first forward pass.
+    """
+    try:
+        weight_type = WeightType(qweight_type)
+    except ValueError:
+        raise ValueError(
+            f"Invalid GGUF quantization type {qweight_type!r} in {context}: "
+            "not a valid ggml_type."
+        ) from None
+    if weight_type not in UNQUANTIZED_TYPES and weight_type not in DEQUANT_TYPES:
+        raise ValueError(
+            f"Unsupported GGUF quantization type "
+            f"{_format_gguf_weight_type(qweight_type)} in {context}: sglang "
+            "supports unquantized weights (F32/F16/BF16) and the "
+            "dequantizable types in DEQUANT_TYPES only."
+        )
+    return weight_type
+
+
+def _validate_gguf_packed_width(
+    packed_size: int, qweight_type: int, *, expected_cols: int, context: str
+) -> None:
+    """Validate a packed GGUF tensor's last dimension against expected cols.
+
+    For unquantized types the last dimension counts elements; for quantized
+    types it counts bytes, so it must hold a whole number of quant blocks
+    whose dequantized width equals ``expected_cols``.
+    """
+    if qweight_type in UNQUANTIZED_TYPES:
+        if packed_size != expected_cols:
+            raise ValueError(
+                f"GGUF weight in {context} has {packed_size} columns but the "
+                f"layer expects {expected_cols} input columns for "
+                f"quantization type {_format_gguf_weight_type(qweight_type)}."
+            )
+        return
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    if packed_size % type_size != 0:
+        raise ValueError(
+            f"GGUF weight in {context} has {packed_size} packed bytes, which "
+            f"is not a whole number of "
+            f"{_format_gguf_weight_type(qweight_type)} blocks "
+            f"(type_size={type_size})."
+        )
+    dequant_cols = packed_size // type_size * block_size
+    if dequant_cols != expected_cols:
+        raise ValueError(
+            f"GGUF weight in {context} dequantizes to {dequant_cols} columns "
+            f"but the layer expects {expected_cols} input columns for "
+            f"quantization type {_format_gguf_weight_type(qweight_type)}."
+        )
+
+
 def dequantize_gguf_weight(
     qweight: torch.Tensor, qweight_type: int, dtype: torch.dtype
 ) -> torch.Tensor:
     """Dequantize a packed GGUF matrix using its inferred logical shape."""
-    block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    try:
+        block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+    except KeyError:
+        raise ValueError(
+            f"Invalid GGUF quantization type {qweight_type!r}: not a valid ggml_type."
+        ) from None
+    if qweight.dim() != 2:
+        raise ValueError(
+            "Expected a 2D packed GGUF weight for dequantization, got shape "
+            f"{tuple(qweight.shape)}."
+        )
+    if qweight.shape[1] % type_size != 0:
+        raise ValueError(
+            f"Packed GGUF weight has {qweight.shape[1]} bytes, which is not "
+            f"a whole number of {_format_gguf_weight_type(qweight_type)} "
+            f"blocks (type_size={type_size})."
+        )
     shape = (qweight.shape[0], qweight.shape[1] // type_size * block_size)
     return ggml_dequantize(qweight, qweight_type, *shape, dtype)
 
@@ -209,6 +294,11 @@ def dequantize_gguf_weight(
 def fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
+    if qweight.dim() != 2:
+        raise ValueError(
+            "Expected a 2D packed GGUF weight for fused_mul_mat_gguf, got "
+            f"shape {tuple(qweight.shape)}."
+        )
     if qweight_type in IMATRIX_QUANT_TYPES:
         mmvq_safe = 8 if qweight.shape[0] > 5120 else 16
     else:
@@ -220,6 +310,19 @@ def fused_mul_mat_gguf(
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
         return x @ qweight.T
+    # Validate the packed byte length before dispatching to the kernels: a
+    # truncated weight would otherwise read out of bounds or silently
+    # produce wrong results.
+    if qweight_type in DEQUANT_TYPES:
+        block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
+        required_bytes = (x.shape[1] // block_size) * type_size
+        if qweight.shape[1] < required_bytes:
+            raise ValueError(
+                f"Packed GGUF weight has {qweight.shape[1]} bytes but the "
+                f"input has {x.shape[1]} columns, requiring at least "
+                f"{required_bytes} bytes for quantization type "
+                f"{_format_gguf_weight_type(qweight_type)}."
+            )
     # enable MMVQ in contiguous batching with batch_size=1
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         y = ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
@@ -285,6 +388,16 @@ def fused_moe_gguf(
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
         BLOCK_SIZE = ggml_moe_get_block_size(qweight_type)
+        if BLOCK_SIZE == 0:
+            # Q8_1 is in MMQ_QUANT_TYPES but has no MMQ block size, so the
+            # alignment below would fail cryptically. Fail fast instead.
+            raise ValueError(
+                "GGUF MoE quantization type "
+                f"{_format_gguf_weight_type(qweight_type)} has no "
+                "MMQ block size (ggml_moe_get_block_size returned 0); the "
+                "MMQ kernel cannot serve it. Use a supported type such as "
+                "Q4_0, Q4_K, Q8_0, or Q6_K."
+            )
 
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids, BLOCK_SIZE, E, pad_expert_ids=_is_cuda
@@ -385,9 +498,13 @@ def apply_gguf_embedding(
     if qweight_type in UNQUANTIZED_TYPES:
         return torch.embedding(qweight, x)
     elif qweight_type in DEQUANT_TYPES:
-        block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
         x_flat = x.flatten()
-        assert hidden_size == qweight.shape[1] // type_size * block_size
+        _validate_gguf_packed_width(
+            qweight.shape[1],
+            qweight_type,
+            expected_cols=hidden_size,
+            context="embedding weight",
+        )
         quant = torch.index_select(qweight, dim=0, index=x_flat)
         dequant = ggml_dequantize(
             quant, qweight_type, hidden_size, x_flat.shape[0], dtype
@@ -455,15 +572,55 @@ class GGUFLinearMethod(LinearMethodBase):
         layer.register_parameter("qweight_type", qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
-        qweight_type = layer.qweight_type.weight_type
-        if not (qweight_type in UNQUANTIZED_TYPES or qweight_type in DEQUANT_TYPES):
-            qweight_type = WeightType(qweight_type)
-            raise ValueError(
-                f"Unsupported GGUF quantization type {qweight_type} in layer {layer}."
+        _validate_gguf_weight_type(
+            layer.qweight_type.weight_type, context=f"layer {layer}"
+        )
+        # For MergedColumnParallelLinear and QKVParallelLinear, apply()
+        # dispatches on the per-shard types, so validate those too: the
+        # scalar weight_type alone does not cover them.
+        shard_weight_type = getattr(layer.qweight_type, "shard_weight_type", {})
+        for shard_id, shard_type in shard_weight_type.items():
+            _validate_gguf_weight_type(
+                shard_type, context=f"layer {layer} shard {shard_id!r}"
             )
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        self._validate_packed_widths(layer)
+
+    def _validate_packed_widths(self, layer: torch.nn.Module):
+        """Validate packed byte widths against the layer's expected input cols.
+
+        Skipped when the weight was never materialized (e.g. the layer was
+        not loaded); type validation above still applies in that case.
+        """
+        qweight = layer.qweight
+        if isinstance(qweight, UninitializedParameter):
+            return
+        tensor_shape = getattr(qweight, "tensor_shape", None)
+        if tensor_shape is None or qweight.dim() != 2:
+            return
+        expected_cols = tensor_shape[1]
+        shard_offset_map = getattr(qweight, "shard_offset_map", None)
+        shard_weight_type = getattr(layer.qweight_type, "shard_weight_type", {})
+        if shard_offset_map and qweight.shard_id:
+            for idx, (_start, _end, byte_width) in shard_offset_map.items():
+                shard_type = shard_weight_type.get(idx)
+                if shard_type is None:
+                    continue
+                _validate_gguf_packed_width(
+                    byte_width,
+                    shard_type,
+                    expected_cols=expected_cols,
+                    context=f"layer {layer} shard {idx!r}",
+                )
+        else:
+            _validate_gguf_packed_width(
+                qweight.shape[1],
+                layer.qweight_type.weight_type,
+                expected_cols=expected_cols,
+                context=f"layer {layer}",
+            )
 
     def _create_padded_weight_param(self, layer: torch.nn.Module):
         """Create padded weight parameter for GGUF MergedLinear layer."""
@@ -472,9 +629,8 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
-            assert len(dtype) == 1, ValueError(
-                f"Data container has mixed dtypes: {dtype}"
-            )
+            if len(dtype) != 1:
+                raise ValueError(f"Data container has mixed dtypes: {dtype}")
             dtype = next(iter(dtype))
             # concat dim0 and pad dim1
             padded_side = max(x.size(1) for x in data_container)
@@ -606,6 +762,68 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        # Materialize the per-expert weights from their data containers so
+        # their shapes are accessible for the checks below (mirrors
+        # GGUFMoEAscendMethod). Without this, unsupported types are only
+        # discovered at the first forward pass.
+        if hasattr(layer, "materialize_gguf_weights"):
+            layer.materialize_gguf_weights()
+
+        w13_type = _validate_gguf_weight_type(
+            layer.w13_qweight_type.weight_type,
+            context=f"layer {layer} w13_qweight",
+        )
+        w2_type = _validate_gguf_weight_type(
+            layer.w2_qweight_type.weight_type,
+            context=f"layer {layer} w2_qweight",
+        )
+        # The >64-token MMQ branch aligns tokens with
+        # ggml_moe_get_block_size(w13 type); a zero block size (e.g. Q8_1,
+        # which is in MMQ_QUANT_TYPES but has no MMQ block size) would fail
+        # cryptically inside moe_align_block_size.
+        if (
+            w13_type in MMQ_QUANT_TYPES
+            and w2_type in MMQ_QUANT_TYPES
+            and ggml_moe_get_block_size(w13_type) == 0
+        ):
+            raise ValueError(
+                "GGUF MoE quantization type "
+                f"{_format_gguf_weight_type(w13_type)} for w13 has no MMQ "
+                "block size (ggml_moe_get_block_size returned 0), so the "
+                "MMQ kernel cannot serve it together with an MMQ w2 type "
+                f"{_format_gguf_weight_type(w2_type)}. Use a supported type "
+                "such as Q4_0, Q4_K, Q8_0, or Q6_K."
+            )
+        self._validate_packed_widths(layer)
+
+    def _validate_packed_widths(self, layer: torch.nn.Module):
+        """Validate packed byte widths against the layer's expected input cols.
+
+        Skipped for weights that were never materialized; type validation
+        above still applies in that case.
+        """
+        # (weight name, tensor_shape index of the packed input dim)
+        # w13 maps hidden_size -> 2 * intermediate_size; w2 maps
+        # intermediate_size_per_partition -> hidden_size.
+        for name, tensor_shape_idx in (
+            ("w13_qweight", 2),
+            ("w2_qweight", 1),
+        ):
+            qweight = getattr(layer, name)
+            if isinstance(qweight, UninitializedParameter):
+                continue
+            tensor_shape = getattr(qweight, "tensor_shape", None)
+            if tensor_shape is None or qweight.dim() != 3:
+                continue
+            qweight_type = getattr(layer, f"{name}_type").weight_type
+            _validate_gguf_packed_width(
+                qweight.shape[2],
+                qweight_type,
+                expected_cols=tensor_shape[tensor_shape_idx],
+                context=f"layer {layer} {name}",
+            )
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
@@ -618,9 +836,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
     ) -> CombineInput:
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
-        assert self.moe_runner_config.activation == "silu", (
-            "Only SiLU activation is supported."
-        )
+        if self.moe_runner_config.activation != "silu":
+            raise ValueError("Only SiLU activation is supported.")
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
@@ -762,7 +979,8 @@ class GGUFLinearAscendMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         if len(data_container := qweight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
-            assert len(dtype) == 1
+            if len(dtype) != 1:
+                raise ValueError(f"Data container has mixed dtypes: {dtype}")
             dtype = next(iter(dtype))
             padded_side = max(x.size(1) for x in data_container)
             concat_side = sum(x.size(0) for x in data_container)
