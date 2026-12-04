@@ -1795,16 +1795,54 @@ class QwenSparseAttnBackend(AttentionBackend):
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
+        max_seqlen = max(sequence_lens, default=1)
+        is_fresh_unpadded = (
+            not any(prefix_lens) and sum(extend_lens) == q.shape[0] and q.shape[0] > 512
+        )
         if not any(prefix_lens) and fp4_kv is None:
-            output = sparse_gqa_fwd_interface_triton(
-                q.contiguous(),
-                k[:num_valid_rows].contiguous(),
-                v[:num_valid_rows].contiguous(),
-                max(sequence_lens, default=1),
-                topk_indices,
-                cu_seqlens_q,
-                layer.scaling,
-            )
+            q_contig = q.contiguous()
+            k_valid = k[:num_valid_rows].contiguous()
+            v_valid = v[:num_valid_rows].contiguous()
+            output = None
+            if is_fresh_unpadded:
+                from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+                    can_use_sparse_gqa_prefill_sm120,
+                    sparse_gqa_prefill_sm120,
+                )
+                from sglang.srt.batch_invariant_ops import (
+                    is_batch_invariant_mode_enabled,
+                )
+
+                if (
+                    not is_batch_invariant_mode_enabled()
+                    and can_use_sparse_gqa_prefill_sm120(
+                        q_contig,
+                        k_valid,
+                        v_valid,
+                        max_seqlen,
+                        topk_indices,
+                        cu_seqlens_q,
+                    )
+                ):
+                    output = sparse_gqa_prefill_sm120(
+                        q_contig,
+                        k_valid,
+                        v_valid,
+                        max_seqlen,
+                        topk_indices,
+                        cu_seqlens_q,
+                        layer.scaling,
+                    )
+            if output is None:
+                output = sparse_gqa_fwd_interface_triton(
+                    q_contig,
+                    k_valid,
+                    v_valid,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
             return self._pad_extend_output(output, num_output_rows)
 
         # Current-chunk K/V has already been committed to the cache above.
@@ -1834,21 +1872,51 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices=req_indices,
             cu_k=cu_seqlens_k,
             total_k=sum(sequence_lens),
-            max_k=max(sequence_lens, default=1),
+            max_k=max_seqlen,
             output_dtype=q.dtype,
             k_scales=kv_scales[0],
             v_scales=kv_scales[1],
         )
-        output = sparse_gqa_fwd_interface_triton_ck(
-            q.contiguous(),
-            packed_k,
-            packed_v,
-            topk_indices,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            sequence_lens_tensor,
-            layer.scaling,
-        )
+        q_contig = q.contiguous()
+        output = None
+        if is_fresh_unpadded:
+            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+                can_use_sparse_gqa_prefill_sm120,
+                sparse_gqa_prefill_sm120,
+            )
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if (
+                not is_batch_invariant_mode_enabled()
+                and can_use_sparse_gqa_prefill_sm120(
+                    q_contig,
+                    packed_k,
+                    packed_v,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                )
+            ):
+                output = sparse_gqa_prefill_sm120(
+                    q_contig,
+                    packed_k,
+                    packed_v,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
+        if output is None:
+            output = sparse_gqa_fwd_interface_triton_ck(
+                q_contig,
+                packed_k,
+                packed_v,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+                layer.scaling,
+            )
         return self._pad_extend_output(output, num_output_rows)
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
