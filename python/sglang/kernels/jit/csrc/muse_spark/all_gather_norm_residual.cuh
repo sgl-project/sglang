@@ -49,6 +49,12 @@ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   }
 }
 
+// Lamport check of a received 16B or 8B vector, per 4B word like the producer's clear.
+template <typename V>
+SGL_DEVICE bool vector_pending(const V& raw) {
+  return device::distributed::LamportTrait<bf16_t, sizeof(V) / sizeof(bf16_t), /*kAtom=*/4>::has_pos_zero(&raw);
+}
+
 // Spins until every rank's copy of the vector at (row, col) arrived, then clears the slot.
 template <uint32_t kNLocal>
 SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col) {
@@ -88,6 +94,30 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
     }
   }
   return cache[pack % 2];
+}
+
+// SM90 (8B vectors): pack 0 polls every pack of the row at once.
+template <int kPacks, int kVectorStride, uint32_t kNLocal>
+SGL_DEVICE uint2
+receive_row(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint2 (&cache)[kPacks]) {
+  if (pack == 0) {
+    bf16_t* src[kPacks];
+    for (int p = 0; p < kPacks; ++p) {
+      const uint32_t c = col + p * kVectorStride * (sizeof(uint2) / 2);
+      src[p] = gathered + ((c / kNLocal) * num_rows + row) * kNLocal + c % kNLocal;
+    }
+    bool pending;
+    do {
+      pending = false;
+      for (int p = 0; p < kPacks; ++p) {
+        device::ptx::ld_relaxed_8B(cache[p], src[p], 0);
+        pending |= vector_pending(cache[p]);
+      }
+    } while (pending);
+    for (int p = 0; p < kPacks; ++p)
+      *reinterpret_cast<uint2*>(src[p]) = uint2{};
+  }
+  return cache[pack];
 }
 
 }  // namespace muse_ag_norm
@@ -295,6 +325,9 @@ __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_row_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
   using namespace device::norm_residual;
+  // One fp32 vector per thread and pack (Hopper: 4 elements, whole sectors)
+  constexpr int kVec = kFVec, kPairs = kVec / 2, kFParts = 1, kFPairs = kPairs;
+  constexpr bool kPollRow = kVec == 4;  // SM90 build
 
   constexpr int kPacks = kHidden / (kNumThreads * kVec);
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
@@ -336,9 +369,23 @@ __global__ void __launch_bounds__(kNumThreads)
     F32Vec stream_v[kPacks][kFParts];
     F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
     BF16Vec pre_w_pf[kPreSlots];
-    uint4 receive_cache[2];
+    std::conditional_t<kPollRow, uint2, uint4> receive_cache[kPollRow ? kPacks : 2];
 
     float sum_sq = 0.0f;
+    const auto add_branch = [&](int p, const auto& raw) {
+      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
+#pragma unroll
+      for (int q = 0; q < kPairs; ++q) {
+        auto v = cast<fp32x2_t>(branch_v[q]);
+        if constexpr (kPostNormIsInputScale && kPostWeight) {
+          v = muse_ag_norm::mul_pair(v, post_w[p][q]);
+          v = round_bf16(v);
+        }
+        vals[p][q] = v;
+        sum_sq = fmaf(v.x, v.x, sum_sq);
+        sum_sq = fmaf(v.y, v.y, sum_sq);
+      }
+    };
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int idx = threadIdx.x + p * kNumThreads;
@@ -364,20 +411,20 @@ __global__ void __launch_bounds__(kNumThreads)
         for (int q = 0; q < kPairs; ++q)
           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
       }
-      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
-      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
+      if constexpr (!kPollRow)
+        add_branch(
+            p,
+            muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
+                gathered, params.num_rows, row, idx * kVec, p, receive_cache));
+    }
+    if constexpr (kPollRow) {
+      // all local operands are in flight before the first poll
 #pragma unroll
-      for (int q = 0; q < kPairs; ++q) {
-        auto v = cast<fp32x2_t>(branch_v[q]);
-        if constexpr (kPostNormIsInputScale && kPostWeight) {
-          v = muse_ag_norm::mul_pair(v, post_w[p][q]);
-          v = round_bf16(v);
-        }
-        vals[p][q] = v;
-        sum_sq = fmaf(v.x, v.x, sum_sq);
-        sum_sq = fmaf(v.y, v.y, sum_sq);
-      }
+      for (int p = 0; p < kPacks; ++p)
+        add_branch(
+            p,
+            muse_ag_norm::receive_row<kPacks, kNumThreads, kNLocal>(
+                gathered, params.num_rows, row, (threadIdx.x + p * kNumThreads) * kVec, p, receive_cache));
     }
 
     sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
