@@ -921,6 +921,7 @@ def can_use_xpu_fp8_moe(
     weight_block_size: Optional[List[int]],
     *,
     use_mxfp8: bool = False,
+    supports_no_combine: bool = False,
 ) -> bool:
     """Check FP8 layouts and runner options supported by native XPU MoE."""
     valid_block = (
@@ -943,7 +944,7 @@ def can_use_xpu_fp8_moe(
         and valid_block
         and supported_act
         and not config.apply_router_weight_on_input
-        and not config.no_combine
+        and (not config.no_combine or supports_no_combine)
         and not is_ep
     )
 

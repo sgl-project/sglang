@@ -3486,6 +3486,21 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
+    def uses_native_xpu_moe(self, moe_runner_config: MoeRunnerConfig) -> bool:
+        return (
+            _is_xpu
+            and not self._configured_runner_backend.is_triton()
+            and (
+                self.is_fp4_expert
+                or can_use_xpu_fp8_moe(
+                    moe_runner_config,
+                    self.weight_block_size,
+                    use_mxfp8=self.use_mxfp8,
+                    supports_no_combine=not self.use_mxfp8,
+                )
+            )
+        )
+
     def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
 
@@ -3552,7 +3567,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return
 
         configured_backend = get_moe_runner_backend()
-        moe_runner_backend = self._resolve_moe_runner_backend()
+        moe_runner_backend = (
+            MoeRunnerBackend.INTEL_XPU
+            if self.uses_native_xpu_moe(moe_runner_config)
+            else self._resolve_moe_runner_backend()
+        )
 
         if (
             configured_backend.is_flashinfer_cutlass()
@@ -3576,6 +3595,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self._owns_moe_runner = True
         else:
             # Direct kernels declare the layout they consume.
+            self.runner = None
             self._moe_runner_backend = moe_runner_backend
 
     def get_moe_runner_backend(self, layer):
@@ -3679,29 +3699,35 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             if quant_info is not None:
                 return self.runner.run(dispatch_output, quant_info)
 
-        if (
-            _is_xpu
-            and not self._configured_runner_backend.is_triton()
-            and (
-                self.is_fp4_expert
-                or can_use_xpu_fp8_moe(
-                    moe_runner_config,
-                    self.weight_block_size,
-                    use_mxfp8=self.use_mxfp8,
-                )
-            )
-        ):
+        if self.uses_native_xpu_moe(moe_runner_config):
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
             assert layer.w13_weight.dtype == layer.w2_weight.dtype
             use_fp8_w8a8 = layer.w13_weight.dtype == torch.float8_e4m3fn
             use_mxfp4_w4a16 = layer.w13_weight.dtype == torch.int8
             assert self.is_fp4_expert == use_mxfp4_w4a16
+            keep_routes = (
+                moe_runner_config.no_combine and use_fp8_w8a8 and not self.use_mxfp8
+            )
+            if keep_routes:
+                # fused_experts reduces top-k even when given no_combine. One
+                # top-1 row per route keeps the results in token and route order.
+                num_tokens, top_k = topk_ids.shape
+                if num_tokens == 0:
+                    return StandardCombineInput(
+                        hidden_states=x.new_empty((num_tokens, top_k, x.shape[-1]))
+                    )
+                if top_k > 1:
+                    x = x.repeat_interleave(top_k, dim=0)
+                if not moe_runner_config.no_combine_keep_router_weight:
+                    topk_weights = torch.ones_like(topk_weights)
+                topk_weights = topk_weights.reshape(-1, 1)
+                topk_ids = topk_ids.reshape(-1, 1)
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights, topk_ids=topk_ids
+            )
             output = fused_experts(
                 x,
                 layer.w13_weight,
@@ -3733,11 +3759,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     if use_fp8_w8a8 and moe_runner_config.activation == "gelu_tanh"
                     else moe_runner_config.activation
                 ),
-                routed_scaling_factor=moe_runner_config.routed_scaling_factor,
+                routed_scaling_factor=(
+                    None if keep_routes else moe_runner_config.routed_scaling_factor
+                ),
                 gemm1_alpha=moe_runner_config.gemm1_alpha,
                 gemm1_limit=moe_runner_config.gemm1_clamp_limit,
                 swiglu_limit=moe_runner_config.swiglu_limit,
             )
+            if keep_routes:
+                output = output.reshape(num_tokens, top_k, output.shape[-1])
             return StandardCombineInput(hidden_states=output)
 
         if self._configured_runner_backend.is_cutlass():

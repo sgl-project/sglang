@@ -22,6 +22,8 @@ from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_s
 from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
     ExpertFormat,
+    Fp8BlockFormat,
+    Fp8OnlineFormat,
     PostLoad,
     expert_params,
     format_for,
@@ -35,6 +37,7 @@ from sglang.srt.layers.moe.paged_experts.runners import (
 )
 from sglang.srt.layers.moe.paged_experts.store import ExpertLoads, accelerator_type
 from sglang.srt.layers.moe.topk import TopKOutputChecker
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -57,6 +60,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     process_model_config,
 )
+from sglang.srt.utils.common import round_up
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +78,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         num_resident: int,
         graphs: bool = False,
         auto_size: bool = False,
+        direct_backend: Optional[MoeRunnerBackend] = None,
     ):
         torch.nn.Module.__init__(self)
         self.base_method = base_method
@@ -88,6 +93,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.auto_size = auto_size
         self._slot_pool = None  # holds the K = top_k tables until sizing frees them
         self.checkpoint_params = ()  # found once the base method has created them
+        self._direct_backend = direct_backend
         self.contract = None  # follows from the runner the base method builds
         self.loads = None  # the checkpoint's loads, until the post-load step
         self.store = None  # built by the post-load step
@@ -188,16 +194,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def create_moe_runner(self, layer, moe_runner_config):
         self.moe_runner_config = moe_runner_config  # rebuilt with the final K
-        # The base method picks the runner backend while building it, and the contract
-        # follows from the backend: built with the shared config, and once more only if the
-        # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
-        self.contract = None
+        # A direct kernel's contract can configure the base method before it builds.
+        # Other methods select a runner with the shared config first.
+        self.contract = (
+            contract_for(None, direct_backend=self._direct_backend)
+            if self._direct_backend is not None
+            else None
+        )
         self._create_runner(layer)
-        self.contract = contract_for(self.runner)
+        if self.contract is None:
+            self.contract = contract_for(self.runner)
         self.contract.check_layer(layer, self.format)
         check_runs_its_runner(self.base_method)
         self.contract.validate(get_exec())
-        if (
+        if self._direct_backend is None and (
             self.contract.runner_config(moe_runner_config, self.num_resident)
             is not None
         ):
@@ -242,14 +252,15 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             return disk_tier.max_slots(self.host_rows)
         return self.host_rows
 
-    def _expert_cache(self, layer) -> Optional[ExpertCache]:
+    def _expert_cache(self, layer, repacks: bool) -> Optional[ExpertCache]:
         """The layer's expert cache entry, once its checkpoint files are loaded: for a layer
         of more than K experts, with --paged-experts-enable-disk."""
         if self.num_experts <= self.num_resident:
             return None
         rows = self.loads.rows_like
         if not get_exec().moe.paged_experts_enable_disk:
-            expert_cache.hint_disk(layer, rows, self.num_experts, self.contract.repacks)
+            if accelerator_type() != "xpu":
+                expert_cache.hint_disk(layer, rows, self.num_experts, repacks)
             return None
         return ExpertCache.for_layer(
             layer,
@@ -258,18 +269,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.base_method,
             rows,
             self.num_experts,
-            self.contract.repacks,
+            repacks,
         )
 
     def process_weights_after_loading(self, layer):
+        repacks = self.contract.repacks or self.format.repacks
         step = PostLoad(
             layer,
             self.base_method,
             self.loads,
-            self.contract.repacks,
+            repacks,
             self.format.unpaged,
         )
-        cache = self._expert_cache(layer)
+        cache = self._expert_cache(layer, repacks)
         if self.tiered:
             # Every expert in the cache file, R of them in host rows.
             cache = tier_cache(
@@ -471,13 +483,41 @@ def pooled_empty(nbytes: int, device: torch.device):
 def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     expert_format = format_for(layer, base_method)
     check_paged_experts_compat(layer=layer, expert_format=expert_format)
+    if isinstance(expert_format, Fp8OnlineFormat):
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        if type(base_method) is not Fp8MoEMethod:
+            # The paged loader collects checkpoint shards itself and quantizes
+            # complete experts after loading them into the slot table.
+            base_method = Fp8MoEMethod(base_method.quant_config)
+
     num_experts = layer.num_local_experts
     requested = _requested_num_resident()  # None: auto
+    top_k = _router_top_k(layer)
+    direct_backend = None
+    slot_alignment = 1
+    if isinstance(
+        expert_format, (Fp8BlockFormat, Fp8OnlineFormat)
+    ) and base_method.uses_native_xpu_moe(layer.moe_runner_config):
+        from sglang.srt.hardware_backend.xpu.paged_experts import XPU_FP8_CONTRACT
+
+        direct_backend = MoeRunnerBackend.INTEL_XPU
+        slot_alignment = XPU_FP8_CONTRACT.slot_alignment
+    elif isinstance(expert_format, Fp8OnlineFormat):
+        raise RuntimeError(
+            "Paged experts: online FP8 requires the native XPU FP8 MoE runner"
+        )
     num_resident = min(
-        requested if requested is not None else _router_top_k(layer), num_experts
+        requested if requested is not None else round_up(top_k, slot_alignment),
+        num_experts,
     )
+    if num_resident % slot_alignment:
+        raise RuntimeError(
+            f"Paged experts: the native XPU FP8 runner requires a slot count "
+            f"divisible by {slot_alignment}"
+        )
     if requested is not None:  # auto caps once K is sized
-        _cap_decode_capture_batch_sizes(num_resident // _router_top_k(layer))
+        _cap_decode_capture_batch_sizes(num_resident // top_k)
     return PagedExpertsMoEMethod(
         base_method=base_method,
         expert_format=expert_format,
@@ -485,6 +525,7 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
+        direct_backend=direct_backend,
     )
 
 

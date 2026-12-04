@@ -7,9 +7,9 @@ after the base method's post-load step are paged. A format names only what that 
 see: tensors its runner never reads (``unpaged``) and tensors created for other runners
 (``freed``).
 
-Whether the post-load step repacks the experts follows from the runner (``repacks`` of its
-contract). A repack runs over the loaded experts K at a time (``PostLoad``), so it must treat
-every expert on its own, which is checked; any other step must leave them as loaded.
+The runner or the format may repack the experts after loading. A repack runs over the
+loaded experts K at a time (``PostLoad``), so it must treat every expert on its own,
+which is checked. Any other step must preserve the loaded rows.
 
 Adding a quantization method means adding a subclass to ``FORMATS``.
 """
@@ -27,6 +27,7 @@ import torch
 from sglang.srt.layers.moe.paged_experts.store import (
     ExpertLoads,
     HostExpertStore,
+    accelerator_type,
     rows_like,
     same_bytes,
 )
@@ -45,6 +46,8 @@ class ExpertFormat(ABC):
     unpaged: Tuple[str, ...] = ()
     #: Per-expert tensors the base method creates for other runners: freed before loading.
     freed: Tuple[str, ...] = ()
+    #: Whether loading transforms the checkpoint rows, independently of runner repacking.
+    repacks: bool = False
 
     @classmethod
     @abstractmethod
@@ -195,7 +198,7 @@ class PostLoad:
             )
         for name, host in store.host.items():
             gpu = getattr(layer, name).data[0]
-            if not torch.equal(gpu, host[0].to(gpu.device)):
+            if not same_bytes(gpu, host[0].to(gpu.device)):
                 raise RuntimeError(
                     f"Paged experts: {type(base_method).__name__} transforms {name} after "
                     "loading, which the host store does not replicate"
@@ -291,6 +294,26 @@ class Fp8BlockFormat(ExpertFormat):
             and base_method.quant_config.is_checkpoint_fp8_serialized
             and not base_method.use_mxfp8
             and not base_method.is_fp4_expert
+        )
+
+
+class Fp8OnlineFormat(ExpertFormat):
+    label = "online FP8 on XPU"
+    repacks = True
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        return (
+            isinstance(base_method, Fp8MoEMethod)
+            and accelerator_type() == "xpu"
+            and not get_moe_runner_backend().is_triton()
+            and not base_method.block_quant
+            and not base_method.is_fp4_expert
+            and not base_method.quant_config.is_checkpoint_fp8_serialized
+            and base_method.quant_config.activation_scheme == "dynamic"
         )
 
 
@@ -457,6 +480,7 @@ class _ThroughMarlinRunner:
 FORMATS = (
     UnquantizedFormat,
     Fp8BlockFormat,
+    Fp8OnlineFormat,
     W8A8Fp8Format,
     W8A8Int8Format,
     BlockInt8Format,

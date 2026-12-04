@@ -64,6 +64,8 @@ class RunnerContract:
     #: Whether the runner reads a layout the base method's post-load step repacks the
     #: experts into; the step then runs over the host store K experts at a time.
     repacks: bool = False
+    #: Alignment of the number of entries in the runner's expert table.
+    slot_alignment: int = 1
     #: Whether the runner sums the top-k outputs itself: a wave's output is then the
     #: ``[tokens, hidden]`` sum over the wave's entries, and the executor adds the waves.
     combines: bool = False
@@ -460,7 +462,6 @@ def check_runs_its_runner(base_method) -> None:
     if accelerator_type() != "xpu":
         return
     from sglang.srt.layers.moe.utils import get_moe_runner_backend
-    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
@@ -473,7 +474,7 @@ def check_runs_its_runner(base_method) -> None:
             f"Paged experts: on XPU, the MXFP4 MoE method always runs {fused}"
         )
     if (
-        isinstance(base_method, (UnquantizedFusedMoEMethod, Fp8MoEMethod))
+        isinstance(base_method, UnquantizedFusedMoEMethod)
         and not get_moe_runner_backend().is_triton()
     ):
         raise RuntimeError(
@@ -482,9 +483,9 @@ def check_runs_its_runner(base_method) -> None:
         )
 
 
-def contract_for(runner) -> RunnerContract:
-    """The contract of the runner the base method built for paged experts."""
-    backend = getattr(runner, "runner_backend", None)
+def contract_for(runner, *, direct_backend=None) -> RunnerContract:
+    """The contract of the base method's runner or direct kernel backend."""
+    backend = getattr(runner, "runner_backend", direct_backend)
     if backend is not None and backend.is_triton():
         return TRITON
     if (
