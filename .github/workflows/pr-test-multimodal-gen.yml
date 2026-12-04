@@ -189,7 +189,8 @@ jobs:
           "sglang/multimodal_gen/test/unit/test_kandinsky6_sr_decode_parallel.py::test_sr_parallel_decode[spatial-4-2-1]" \
           "sglang/multimodal_gen/test/unit/test_kandinsky6_sr_decode_parallel.py::test_sr_parallel_decode[spatial-4-1-2]" \
           sglang/multimodal_gen/test/single_test_file/test_ipc_a2a_multi_gpu.py::TestIpcA2AMultiGpu::test_four_ranks_match_sequential_bitwise \
-          sglang/multimodal_gen/test/single_test_file/test_usp_pipelined_attention_multi_gpu.py::TestUspPipelinedAttentionMultiGpu::test_four_ranks_match_sequential_bitwise)
+          sglang/multimodal_gen/test/single_test_file/test_usp_pipelined_attention_multi_gpu.py::TestUspPipelinedAttentionMultiGpu::test_four_ranks_match_sequential_bitwise \
+          sglang/multimodal_gen/test/single_test_file/test_magi2_moe_pipelined_multi_gpu.py::TestMagi2MoEPipelinedMultiGpu::test_four_ranks_match_blocking_bitwise)
     secrets: inherit
 
   multimodal-gen-unit-test:
