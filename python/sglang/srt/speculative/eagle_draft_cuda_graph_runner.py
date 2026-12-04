@@ -308,8 +308,25 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             dsa_seed_topk=dsa_seed_topk,
         )
+        # The draft loop writes every step's q into its slot of this buffer, so
+        # the verify reads it without an in-graph stack or a post-replay clone.
+        # It stays out of the shared pool: the verify reads it after replay.
+        self.draft_probs_out = None
+        share_exclude = _relay_private_inputs()
+        if (
+            draft_probs is not None
+            and torch.version.hip
+            and not getattr(self.eagle_worker, "draft_probs_need_vocab_scatter", False)
+        ):
+            self.draft_probs_out = torch.zeros(
+                (self.max_bs, self.speculative_num_steps, draft_probs.shape[1]),
+                dtype=torch.float32,
+                device=draft_probs.device,
+            )
+            self.buffers.draft_probs = self.draft_probs_out[:, 0]
+            share_exclude = share_exclude | {"draft_probs"}
         # Relay outputs survive other runners until the next draft consumes them.
-        self.buffers.share_buffers(exclude=_relay_private_inputs())
+        self.buffers.share_buffers(exclude=share_exclude)
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = eagle_worker.draft_runtime
@@ -517,6 +534,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=draft_probs,
+            draft_probs_out=(
+                self.draft_probs_out[:num_seqs]
+                if self.draft_probs_out is not None
+                else None
+            ),
             hidden_states=hidden_states,
             capture_hidden_mode=capture_mode,
         )
