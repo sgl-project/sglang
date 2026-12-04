@@ -196,12 +196,16 @@ class TestNPUCompactPDIndexer(CustomTestCase):
                             None, kvc=self.configurator(dtype), num_layers=8
                         )
                     self.assertEqual(pool.num_indexer_layers, indexer_layers)
+                    scales = pool.index_k_scale_buffer
+                    scale_bytes = scales.element_size() if scales is not None else 0
                     self.assertEqual(
                         indexer_bytes,
-                        128 * pool.index_k_buffer.element_size() * indexer_layers,
+                        (128 * pool.index_k_buffer.element_size() + scale_bytes)
+                        * indexer_layers,
                     )
                     self.assertEqual(
-                        pool.index_k_buffer.nbytes,
+                        pool.index_k_buffer.nbytes
+                        + (scales.nbytes if scales is not None else 0),
                         (pool.size + pool.page_size) * indexer_bytes,
                     )
 
@@ -243,9 +247,14 @@ class TestNPUCompactPDIndexer(CustomTestCase):
         pool.start_layer = 2
         pool.layer_num = 3
         pool.indexer_layer_ids = (2, 4)
-        pool.index_k_scale_buffer = object()
+        pool.is_draft_worker = False
+        pool.k_buffer = torch.empty(3, 1)
+        pool.v_buffer = torch.empty(0)
+        pool.index_head_dim = 128
+        pool.index_k_buffer = torch.empty(2, 1)
+        pool.index_k_scale_buffer = torch.empty(2, 1)
         pool.use_combined_kv_buffer = False
-        pool.dsa_kv_cache_store_fp8 = True
+        pool.dsa_kv_cache_store_c8 = True
         self.assertEqual(pool.get_kv_layer_ids(), [2, 3, 4, 2, 4, 2, 4])
 
     def test_l2_backup_and_restore_preserve_compact_rows(self):
@@ -259,24 +268,28 @@ class TestNPUCompactPDIndexer(CustomTestCase):
                     kwargs["device_indices"][::128], kwargs["host_indices"][::128]
                 ):
                     dev, src = int(dev) // 128, int(src) // 128
+                    device_page, host_page = device[:, dev], host[src]
+                    # The kernel copies the same page bytes across layouts. The
+                    # host scale view has an extra singleton head dimension.
+                    self.assertEqual(device_page.numel(), host_page.numel())
                     if backup:
-                        host[src].copy_(device[:, dev])
+                        host_page.copy_(device_page.reshape_as(host_page))
                     else:
-                        device[:, dev].copy_(host[src])
+                        device_page.copy_(host_page.reshape_as(device_page))
 
         for dtype in (torch.bfloat16, torch.int8):
             with self.subTest(dtype=dtype):
                 pool = self.build_pool(dtype=dtype)
-                for tensor in (pool.k_buffer, pool.v_buffer, pool.index_k_buffer):
+                tensors = [pool.k_buffer, pool.v_buffer, pool.index_k_buffer]
+                if pool.index_k_scale_buffer is not None:
+                    tensors.append(pool.index_k_scale_buffer)
+                for tensor in tensors:
                     tensor.copy_(
                         (torch.arange(tensor.numel()).reshape(tensor.shape) % 63).to(
-                            dtype
+                            tensor.dtype
                         )
                     )
-                expected = [
-                    tensor.clone()
-                    for tensor in (pool.k_buffer, pool.v_buffer, pool.index_k_buffer)
-                ]
+                expected = [tensor.clone() for tensor in tensors]
                 with (
                     patch.object(mla, "make_kernel_ptr_table", return_value=None),
                     patch.object(
@@ -324,7 +337,7 @@ class TestNPUCompactPDIndexer(CustomTestCase):
                     host.backup_from_device_all_layer(
                         pool, host_ids, device_ids, "kernel_ascend"
                     )
-                    for tensor in (pool.k_buffer, pool.v_buffer, pool.index_k_buffer):
+                    for tensor in tensors:
                         tensor[:, :2].fill_(-1)
                     for layer in range(8):
                         host.load_to_device_per_layer(
@@ -332,9 +345,7 @@ class TestNPUCompactPDIndexer(CustomTestCase):
                         )
                     self.assertEqual(backup.call_count, 1)
                     self.assertEqual(restore.call_count, 8)
-                    for actual, original in zip(
-                        (pool.k_buffer, pool.v_buffer, pool.index_k_buffer), expected
-                    ):
+                    for actual, original in zip(tensors, expected, strict=True):
                         torch.testing.assert_close(actual, original, rtol=0, atol=0)
                     for layer in range(8):
                         bound = host._npu_layer_bindings[layer]["device_index_k"]
