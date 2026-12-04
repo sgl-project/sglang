@@ -237,7 +237,11 @@ def is_mps() -> bool:
 
 @lru_cache(maxsize=1)
 def is_sail() -> bool:
-    return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and "ZW" in torch.cuda.get_device_name()
+    )
 
 
 def is_float4_e2m1fn_x2(dtype) -> bool:
