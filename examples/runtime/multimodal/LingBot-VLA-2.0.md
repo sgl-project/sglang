@@ -47,3 +47,21 @@ assert action["shape"] == [50, metadata["output"]["action_dim"]]
 ```
 
 For fixed-noise comparisons, pass a 50 × 55 float tensor in `input.observation.noise` for either checkpoint. Both policies return FP32 action values on the wire. Standard OpenPI clients connect to `/openpi/policy`. The RoboTwin checkpoint also accepts the official simulation client's NumPy MessagePack protocol at `/`, including episode reset, `observation.images.*`, `observation.state`, `task`, and the `action` / `server_timing` response.
+
+For offline inference, stop the server first if it uses the same GPU. Pass the same observation (including noise when comparing) directly to the generator:
+
+```python
+from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
+
+generator = DiffGenerator.from_pretrained(
+    model_path="robbyant/lingbot-vla-v2-6b-robotwin", num_gpus=1, dit_precision="fp32"
+)
+try:
+    request = payload["input"]
+    actions = generator.generate_action({
+        **request["observation"], "prompt": request["task"], "seed": 42,
+        "num_inference_steps": 10,
+    })["actions"]
+finally:
+    generator.shutdown()
+```

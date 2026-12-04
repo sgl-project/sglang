@@ -12,6 +12,7 @@ from transformers.image_processing_backends import PilBackend
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     BASE_CAMERAS,
     QWEN3_VL_MODEL_ID,
+    QWEN3_VL_REVISION,
     ROBOTWIN_CAMERAS,
 )
 
@@ -107,7 +108,9 @@ class LingBotVLA2Processor:
     @classmethod
     def from_pretrained(cls, *, robotwin: bool, image_size: int = 256):
         return cls(
-            AutoProcessor.from_pretrained(QWEN3_VL_MODEL_ID),
+            AutoProcessor.from_pretrained(
+                QWEN3_VL_MODEL_ID, revision=QWEN3_VL_REVISION
+            ),
             robotwin=robotwin,
             image_size=image_size,
         )

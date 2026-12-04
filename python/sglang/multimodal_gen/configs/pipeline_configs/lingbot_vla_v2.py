@@ -13,6 +13,7 @@ ROBOTWIN_REPO = "robbyant/lingbot-vla-v2-6b-robotwin"
 ROBOTWIN_SUBDIR = "checkpoints/global_step_50000/hf_ckpt"
 LINGBOT_VLA2_HF_PATHS = ["robbyant/lingbot-vla-v2-6b", ROBOTWIN_REPO]
 QWEN3_VL_MODEL_ID = "Qwen/Qwen3-VL-4B-Instruct"
+QWEN3_VL_REVISION = "ebb281ec70b05090aa6165b016eac8ec08e71b17"
 BASE_CAMERAS = ("camera_top", "camera_wrist_left", "camera_wrist_right")
 ROBOTWIN_CAMERAS = ("cam_high", "cam_left_wrist", "cam_right_wrist")
 # Both releases have a minimal config.json shared by other Qwen3-VL policies.

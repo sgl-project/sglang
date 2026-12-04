@@ -5,7 +5,6 @@ Based on Robbyant/lingbot-vla-v2, modeling_lingbot_vla_v2.py and
 qwen2_action_expert.py. Both releases use the same 36-layer sparse action expert.
 """
 
-import itertools
 import math
 from dataclasses import dataclass
 
@@ -20,10 +19,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     apply_rotary_pos_emb,
     apply_rotary_pos_emb_vision,
 )
-from transformers.vision_utils import (
-    get_vision_attention_seqlens,
-    get_vision_position_ids,
-)
+from transformers.vision_utils import get_vision_position_ids
 
 
 @dataclass(frozen=True)
@@ -76,19 +72,15 @@ class ReleaseVisionAttention(Qwen3VLVisionAttention):
             # The wheels for SGLang also ship PyTorch FlashAttention on CUDA.
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
-            outputs = []
-            offsets = cu_seqlens.tolist()
+            # The policy processor resizes and pads every RGB view to the same
+            # patch grid. Keep views independent without reading CUDA offsets.
+            views = cu_seqlens.numel() - 1
+            queries, keys, values = (
+                x.unflatten(0, (views, -1)).transpose(1, 2) for x in (q, k, v)
+            )
             with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-                for start, end in itertools.pairwise(offsets):
-                    queries, keys, values = (
-                        x[start:end].transpose(0, 1)[None] for x in (q, k, v)
-                    )
-                    outputs.append(
-                        F.scaled_dot_product_attention(queries, keys, values)[
-                            0
-                        ].transpose(0, 1)
-                    )
-            attended = torch.cat(outputs)
+                attended = F.scaled_dot_product_attention(queries, keys, values)
+            attended = attended.transpose(1, 2).flatten(0, 1)
         else:
             longest = int(cu_seqlens.diff().max()) if max_seqlen is None else max_seqlen
             attended = flash_attn_varlen_func(
@@ -186,7 +178,11 @@ class PrefixModel(nn.Module):
         x = vision.patch_embed(images.reshape(-1, images.shape[-1]))
         pos, rope = _release_vision_positions(vision, grids)
         x = x + pos
-        cu_seqlens, longest = get_vision_attention_seqlens(grids, vision.config)
+        longest = images.shape[-2]
+        cu_seqlens = (
+            torch.arange(grids.shape[0] + 1, device=grids.device, dtype=torch.int32)
+            * longest
+        )
         deepstack = []
         for i, block in enumerate(vision.blocks):
             x = block(

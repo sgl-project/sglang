@@ -38,7 +38,7 @@ def _observation(seed, cameras, state_dim):
     ],
 )
 def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
-    """The default ten-step policy must use the latest observation and noise."""
+    """Both the cached graph and eager path must use the latest observation."""
     manager = ServerManager(
         model=model_id,
         port=get_dynamic_server_port(),
@@ -70,11 +70,19 @@ def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
             assert np.isfinite(values).all()
             return values
 
-        first = predict(_observation(0, cameras, output_dim))
+        first_observation = _observation(0, cameras, output_dim)
+        first = predict(first_observation)
         second_observation = _observation(1, cameras, output_dim)
+        # A new noise tensor alone could hide dropped camera/state updates.
+        second_observation["noise"] = first_observation["noise"]
+        image_only = predict(
+            {**first_observation, "images": second_observation["images"]}
+        )
         second = predict(second_observation)
         eager = predict(second_observation, runtime={"cuda_graph": False})
-        assert not np.array_equal(first, second)
+        assert not np.array_equal(first, image_only), "camera update was ignored"
+        assert not np.array_equal(image_only, second), "state update was ignored"
         np.testing.assert_array_equal(second, eager)
+        np.testing.assert_array_equal(predict(first_observation), first)
     finally:
         ctx.cleanup()

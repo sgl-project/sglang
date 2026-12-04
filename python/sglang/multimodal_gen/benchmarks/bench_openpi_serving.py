@@ -35,7 +35,8 @@ def _observation(metadata: dict, rng: np.random.Generator) -> dict:
     }
 
 
-async def _request(ws, payload, shape, timeout_s):
+async def _request(ws, observation, shape, timeout_s, ready):
+    payload = pack_msgpack(observation)
     start = time.perf_counter()
     async with asyncio.timeout(timeout_s):
         await ws.send(payload)
@@ -46,12 +47,16 @@ async def _request(ws, payload, shape, timeout_s):
     actions = np.asarray(response["actions"])
     if actions.shape != shape or not np.isfinite(actions).all():
         raise ValueError(f"Expected finite actions shaped {shape}, got {actions.shape}")
-    return response["server_timing"]["infer_ms"], elapsed_ms
+    return (
+        response["server_timing"]["infer_ms"],
+        elapsed_ms,
+        (start - ready) * 1000 + elapsed_ms,
+    )
 
 
 async def _run(args) -> dict:
     rng = np.random.default_rng(args.seed)
-    samples = [path.read_bytes() for path in args.observation]
+    samples = [unpack_msgpack(path.read_bytes()) for path in args.observation]
     timings, wall_s = [], 0.0
     async with AsyncExitStack() as stack:
         clients = []
@@ -71,22 +76,24 @@ async def _run(args) -> dict:
         shape = (outputs["action_horizon"], outputs["action_dim"])
         for index in range(args.warmup + args.requests):
             payloads = [
-                samples[(index * len(clients) + i) % len(samples)]
-                if samples
-                else pack_msgpack(_observation(metadata, rng))
+                (
+                    samples[(index * len(clients) + i) % len(samples)]
+                    if samples
+                    else _observation(metadata, rng)
+                )
                 for i in range(len(clients))
             ]
             start = time.perf_counter()
             replies = await asyncio.gather(
                 *(
-                    _request(ws, payload, shape, args.timeout_s)
+                    _request(ws, payload, shape, args.timeout_s, start)
                     for ws, payload in zip(clients, payloads, strict=True)
                 )
             )
             if index >= args.warmup:
                 wall_s += time.perf_counter() - start
                 timings.extend(replies)
-    infer_ms, round_trip_ms = zip(*timings, strict=True)
+    infer_ms, round_trip_ms, action_ready_ms = zip(*timings, strict=True)
     return {
         "model": metadata["model"],
         "dtype": metadata["runtime"]["materialize_dtype"],
@@ -98,10 +105,25 @@ async def _run(args) -> dict:
         "requests": len(timings),
         "requests_per_second": len(timings) / wall_s,
         "seed": args.seed,
-        "infer_ms_p50": np.percentile(infer_ms, 50),
-        "infer_ms_p95": np.percentile(infer_ms, 95),
-        "round_trip_ms_p50": np.percentile(round_trip_ms, 50),
-        "round_trip_ms_p95": np.percentile(round_trip_ms, 95),
+        **{
+            f"{name}_p{p}": float(np.percentile(values, p))
+            for name, values in (
+                ("infer_ms", infer_ms),
+                ("round_trip_ms", round_trip_ms),
+                ("action_ready_ms", action_ready_ms),
+            )
+            for p in (50, 95, 99)
+        },
+        **(
+            {
+                "deadline_ms": args.deadline_ms,
+                "on_time_requests": sum(
+                    ms <= args.deadline_ms for ms in action_ready_ms
+                ),
+            }
+            if args.deadline_ms is not None
+            else {}
+        ),
     }
 
 
@@ -116,6 +138,9 @@ def main() -> None:
     )
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument(
+        "--deadline-ms", type=float, help="Observation-ready to decoded action budget"
+    )
+    parser.add_argument(
         "--observation",
         type=Path,
         action="append",
@@ -127,6 +152,8 @@ def main() -> None:
         "--timeout-s", type=int, default=180, help="Per-operation timeout in seconds"
     )
     args = parser.parse_args()
+    if args.deadline_ms is not None and not (0 < args.deadline_ms < float("inf")):
+        parser.error("--deadline-ms must be finite and positive")
     if args.warmup < 0 or args.requests < 1 or args.seed < 0:
         parser.error(
             "--warmup and --seed must be nonnegative and --requests must be positive"

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,6 +27,24 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_policy import (
     _release_path,
 )
 from sglang.multimodal_gen.runtime.pipelines import lingbot_vla_v2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Flash SDPA")
+def test_sdpa_fallback_isolates_camera_views(tiny_policy, monkeypatch):
+    monkeypatch.setitem(sys.modules, "flash_attn", None)
+    attn = tiny_policy.prefix_model.qwen.visual.blocks[0].attn.cuda().eval()
+    n, d = 16, attn.qkv.in_features
+    frames = torch.randn(3 * n, d, device="cuda", dtype=attn.qkv.weight.dtype)
+    positions = torch.randn(3 * n, d // attn.num_heads, device="cuda")
+    rope = positions.cos(), positions.sin()
+    boundaries = torch.arange(4, dtype=torch.int32, device="cuda") * n
+    with torch.inference_mode():
+        before = attn(frames, boundaries, rope, n)
+        frames[n : 2 * n].neg_()
+        after = attn(frames, boundaries, rope, n)
+    assert torch.equal(before[:n], after[:n])
+    assert torch.equal(before[2 * n :], after[2 * n :])
+    assert not torch.equal(before[n : 2 * n], after[n : 2 * n])
 
 
 @pytest.fixture

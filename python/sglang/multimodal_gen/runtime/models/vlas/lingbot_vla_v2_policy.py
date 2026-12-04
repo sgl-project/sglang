@@ -20,6 +20,7 @@ from sglang.kernels import PlatformInfo, select_kernel
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     LINGBOT_VLA2_HF_PATHS,
     QWEN3_VL_MODEL_ID,
+    QWEN3_VL_REVISION,
     ROBOTWIN_REPO,
     ROBOTWIN_SUBDIR,
     local_checkpoint_layout,
@@ -193,7 +194,9 @@ class LingbotVlaV2Policy(nn.Module):
             raise ValueError(
                 f"This checkpoint requires inputs_normalized={str(not robotwin).lower()}"
             )
-        config = AutoConfig.from_pretrained(QWEN3_VL_MODEL_ID)
+        config = AutoConfig.from_pretrained(
+            QWEN3_VL_MODEL_ID, revision=QWEN3_VL_REVISION
+        )
         config._attn_implementation = "eager"
         config.text_config.dtype = config.vision_config.dtype = dtype
         expert = _expert_config(recipe)
