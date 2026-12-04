@@ -8,17 +8,22 @@ from __future__ import annotations
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, empty_sentinel, load_jit
+
+_prefill_kernel = None
 
 
 @cache_once
 def _load():
-    return load_jit(
+    global _prefill_kernel
+    module = load_jit(
         "kda_prefill_gfx950",
         cuda_files=["attention/kda_prefill_gfx950.cu"],
         cuda_wrappers=[("kda_prefill_gfx950", "kda_prefill_gfx950")],
         extra_cuda_cflags=["-mllvm", "-amdgpu-mfma-vgpr-form"],
     )
+    _prefill_kernel = module.kda_prefill_gfx950
+    return module
 
 
 @cache_once
@@ -44,9 +49,13 @@ def kda_prefill_gfx950(
     path_seqs: int = 0,
 ) -> torch.Tensor:
     """Returns the output; ssm_states[cache_indices] is updated in place."""
-    empty = q.new_empty(0, dtype=torch.float32)
+    device = q.device
     output = torch.empty_like(q)
-    _load().kda_prefill_gfx950(
+    kernel = _prefill_kernel
+    if kernel is None:
+        _load()
+        kernel = _prefill_kernel
+    kernel(
         q,
         k,
         v,
@@ -58,11 +67,13 @@ def kda_prefill_gfx950(
         cache_indices,
         cu_seqlens,
         max_seqlen,
-        empty if track_state is None else track_state,
-        empty.long() if track_chunk_idx is None else track_chunk_idx,
+        empty_sentinel(device, torch.float32) if track_state is None else track_state,
+        empty_sentinel(device, torch.int64)
+        if track_chunk_idx is None
+        else track_chunk_idx,
         scale,
         path_seqs,
-        _num_cus(q.device),
+        _num_cus(device),
         output,
     )
     return output

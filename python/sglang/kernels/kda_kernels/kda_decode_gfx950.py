@@ -10,14 +10,19 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 
+_decode_kernel = None
+
 
 @cache_once
 def load_ext():
-    return load_jit(
+    global _decode_kernel
+    module = load_jit(
         "kda_decode_gfx950",
         cuda_files=["attention/kda_decode_gfx950.cu"],
         cuda_wrappers=[("kda_decode_gfx950", "kda_decode_gfx950")],
     )
+    _decode_kernel = module.kda_decode_gfx950
+    return module
 
 
 def kda_decode_gfx950(
@@ -38,7 +43,11 @@ def kda_decode_gfx950(
     norm_eps: float,
 ) -> None:
     """Writes ``out``; conv_state and state at state_indices are updated in place."""
-    load_ext().kda_decode_gfx950(
+    kernel = _decode_kernel
+    if kernel is None:
+        load_ext()
+        kernel = _decode_kernel
+    kernel(
         f_a,
         f_b_weight,
         mixed_qkv,
