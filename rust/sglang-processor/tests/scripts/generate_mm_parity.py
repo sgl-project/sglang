@@ -95,11 +95,17 @@ def animated_gif():
 def png16(color_type, channels, *, transparency=None):
     """Write an unfiltered 16-bit PNG; Pillow only writes grayscale at this depth."""
     width, height = 40, 30
-    high = gradient(width, height, 18, channels).astype(np.uint16)
-    low = gradient(width, height, 19, channels)
-    samples = (high << 8) | low
+    if color_type == 0:
+        gray = np.arange(width * height, dtype=np.uint16) % 1024
+        samples = gray.reshape(height, width, 1)
+    else:
+        high = gradient(width, height, 18, channels).astype(np.uint16)
+        low = gradient(width, height, 19, channels)
+        samples = (high << 8) | low
     if transparency is not None:
-        samples[::3, ::4, 0] = transparency
+        # Use repeated samples in the last row to preserve the complete ramp.
+        # The second sample shares the key's low byte without being transparent.
+        samples[-1, :2, 0] = (transparency, transparency & 0xFF)
 
     def chunk(tag, data):
         return (
@@ -146,7 +152,7 @@ CORPUS = {
     "gray16_40x30.png": lambda: encode(
         Image.fromarray((gradient(40, 30, 11)[..., 0].astype(np.uint16) * 257)), "PNG"
     ),
-    "gray16_trns_40x30.png": lambda: png16(0, 1, transparency=0x5A41),
+    "gray16_trns_40x30.png": lambda: png16(0, 1, transparency=0x02A7),
     "rgb16_40x30.png": lambda: png16(2, 3),
     "gray_alpha16_40x30.png": lambda: png16(4, 2),
     "rgba16_40x30.png": lambda: png16(6, 4),
