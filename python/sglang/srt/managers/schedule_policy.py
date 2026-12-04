@@ -9,6 +9,9 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+    PrefillChunkSharer,
+)
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.runtime_context import (
     get_context,
@@ -226,6 +229,7 @@ class SchedulePolicy:
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
         shortest_prefill_load_scaling: Optional[ShortestPrefillLoadScaling] = None,
+        prefill_chunk_share_min_tokens: int = 0,
     ):
         self._lpm_gate_calls = 0
         self._on_bounded_state_change = None
@@ -249,6 +253,28 @@ class SchedulePolicy:
             raise ValueError(
                 "shortest_prefill_aging_factor requires schedule_policy=shortest-prefill-first"
             )
+        if prefill_chunk_share_min_tokens < 0:
+            raise ValueError(
+                f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
+            )
+        if (
+            prefill_chunk_share_min_tokens
+            and self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        ):
+            raise ValueError(
+                "prefill_chunk_share_min_tokens does not apply to schedule_policy=shortest-prefill-first, "
+                "which reserves room for shorter prefills itself"
+            )
+        self._chunk_sharer = (
+            PrefillChunkSharer(
+                min_tokens=prefill_chunk_share_min_tokens,
+                tree_cache=tree_cache,
+                prefill_work=self._shortest_prefill_work,
+                scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+            )
+            if prefill_chunk_share_min_tokens
+            else None
+        )
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
@@ -802,6 +828,39 @@ class SchedulePolicy:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def continuing_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+    ) -> Optional[int]:
+        """Cap the continuing chunk to leave room for waiting requests, or None."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.chunk_limit(
+                chunked_req=chunked_req,
+                waiting_queue=waiting_queue,
+                budget=budget,
+                page_size=page_size,
+                prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
+            )
+        return self.shortest_prefill_chunk_limit(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+        )
+
+    def fits_shared_chunk(self, req: Req, rem_chunk_tokens: Optional[int]) -> bool:
+        """Whether req may try to join a pass beside a continuing chunk; always
+        true without chunk sharing."""
+        return self._chunk_sharer is None or self._chunk_sharer.can_join(
+            req=req, rem_chunk_tokens=rem_chunk_tokens
+        )
 
     @staticmethod
     def _sort_by_longest_prefix(
