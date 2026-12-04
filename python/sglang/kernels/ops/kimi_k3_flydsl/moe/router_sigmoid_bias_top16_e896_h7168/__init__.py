@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 from .host import (
     m_tile_fragments,
     make_aux,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Building blocks of the sparse MLA decode kernels: LDS and global access, MFMA wrappers, fp8 quantization of q, lane
 reductions.
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Host side of the MoE router: the load-time weight layout, K split by rows, the launches, the warm-up."""
 
 import functools

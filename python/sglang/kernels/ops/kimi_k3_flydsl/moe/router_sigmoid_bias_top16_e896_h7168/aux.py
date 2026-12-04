@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """The BM=16 MoE sort of the routed experts, emitted by the router launch (AITER's auxiliary sort layout, the one
 ``register_presorted_moe`` takes: sorted_token_ids, sorted_weights, sorted_expert_ids, num_valid_ids, m_indices,
 reverse_sorted) and the zeroed [M, 3584] bf16 output buffer the atomic stage 2 accumulates into.

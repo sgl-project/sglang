@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Binding to the HIP runtime that torch itself uses.
 
 Images ship several ``libamdhip64.so`` copies (/opt/rocm, ``torch/lib``,

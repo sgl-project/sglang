@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Entry and support check of the DCP sparse MLA decode (see ``kernel_row.py``, ``kernel_tile.py`` and ``kernel_pair.py``)."""
 
 import functools

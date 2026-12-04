@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Sparse MLA decode over an fp8_ds_mla cache, the contract of the kernel.
 
 Inputs: ``q [rows, 96, 576]`` bf16 (512 latent + 64 rope dims), the cache as flat 656 B records, and one compact CSR

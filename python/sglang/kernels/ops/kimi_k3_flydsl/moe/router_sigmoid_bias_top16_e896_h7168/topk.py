@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Router split-K partials [KS, M, 896] -> AITER's biased top-16 (``topk_reg_kernel``: sigmoid, + correction bias, one
 group, renormalised), one wave per token (gfx950): its ids, slot order, tie rule and weights bit for bit.
 

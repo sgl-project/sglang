@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Entries register their warm-up and warm themselves up on their first call (root README, rule 4: every variant
 compiles before serving).
 

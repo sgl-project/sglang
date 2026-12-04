@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """bf16 [M, 7168] x bf16 [896, 7168]^T -> fp32 split-K partials [KS, M, 896] of the MoE router logits, 1-192 rows.
 
 Tiles: 14 column tiles of 64 weight rows (wave w owns the 16-row group w) x KS K slices of 112 / KS blocks of 64

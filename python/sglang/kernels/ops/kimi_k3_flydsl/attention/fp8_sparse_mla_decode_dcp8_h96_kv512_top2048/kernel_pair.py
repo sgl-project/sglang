@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Sparse MLA decode of the DSA layers for 257..512 units (129..256 rows): the tile loop of ``kernel_tile.py`` in 256
 workgroups that each run up to two units (row, 3 head groups) back to back.
 

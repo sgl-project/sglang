@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from the amd-kernels project for SGLang.
 """Sparse MLA decode of the DSA layers for many rows: one workgroup per (row, 3 head groups), a role-split tile loop.
 
 Record (656 B): 512 e4m3 latent | 4 f32 per-128 pow2 scales | 64 bf16 rope. Row q attends ``slots[indptr[q] : indptr[q + 1]]``
