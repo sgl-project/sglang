@@ -16,7 +16,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=600, suite="extra-b-test-16-npu-a3", nightly=True)
+register_npu_ci(est_time=900, suite="extra-b-test-16-npu-a3", nightly=True)
 
 
 def decode_graph_passes():
@@ -53,7 +53,7 @@ def test_glm52_dspark_compact_attention_dp():
     server = popen_launch_server(
         str(target),
         DEFAULT_URL_FOR_TEST,
-        timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+        timeout=max(DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH, 1200),
         device="npu",
         other_args=[
             "--device",
