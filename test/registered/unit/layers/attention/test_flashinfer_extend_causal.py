@@ -1,4 +1,4 @@
-"""Causal flag and two-sided window plan of FlashInfer extend attention per attention type."""
+"""Causal flag and two-sided window plan of FlashInfer and TRT-LLM MHA extend attention per attention type."""
 
 import unittest
 from types import SimpleNamespace
@@ -6,11 +6,12 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers.attention import flashinfer_backend
+from sglang.srt.layers.attention import flashinfer_backend, trtllm_mha_backend
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     WrapperDispatch,
 )
+from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -198,6 +199,7 @@ class TestTwoSidedWindowPlan(CustomTestCase):
             flashinfer_backend,
             "BatchPrefillWithRaggedKVCacheWrapper",
             lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs),
+            create=True,
         ):
             wrapper = backend._plan_bidirectional_window(self._batch([3, 6]), True)
             again = backend._plan_bidirectional_window(self._batch([7]), True)
@@ -255,6 +257,7 @@ class TestTwoSidedWindowPlan(CustomTestCase):
             flashinfer_backend,
             "BatchPrefillWithRaggedKVCacheWrapper",
             lambda *args, **kwargs: SimpleNamespace(),
+            create=True,
         ):
             wrapper = backend._plan_bidirectional_window(batch, True)
         self.assertIs(wrapper, backend.bidirectional_window_wrapper)
@@ -294,6 +297,56 @@ class TestTwoSidedWindowPlan(CustomTestCase):
                     _layer(bidir, sliding_window_size=255),
                 )
             )
+
+
+class TestTRTLLMBidirectionalWindow(CustomTestCase):
+    @staticmethod
+    def _backend(*, fits: bool):
+        backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.allow_bidirectional_attention_in_extend = True
+        backend.forward_metadata = trtllm_mha_backend.TRTLLMMHAMetadata(
+            bidirectional_window_fits=fits
+        )
+        return backend
+
+    def test_window_layer_is_bidirectional_when_every_request_fits(self):
+        """TRT-LLM prefill ran EmbeddingGemma's local layers causally, so on a
+        two-token prompt token 0 never saw token 1, inside the window."""
+        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL, sliding_window_size=511)
+
+        # Every key is inside the window, so the kernel needs none.
+        self.assertEqual(
+            self._backend(fits=True)._extend_mask(layer, _EXTEND), (False, -1)
+        )
+        # The kernels have no right window; a longer request stays causal.
+        self.assertEqual(
+            self._backend(fits=False)._extend_mask(layer, _EXTEND), (True, 511)
+        )
+
+    def test_other_window_layers_keep_their_mask(self):
+        backend = self._backend(fits=True)
+
+        self.assertEqual(
+            backend._extend_mask(
+                _layer(AttentionType.DECODER, sliding_window_size=511), _EXTEND
+            ),
+            (True, 511),
+        )
+        self.assertEqual(
+            backend._extend_mask(
+                _layer(AttentionType.ENCODER_ONLY, sliding_window_size=127), _EXTEND
+            ),
+            (False, 127),
+        )
+
+    def test_a_request_fits_when_it_spans_window_plus_one_tokens(self):
+        fits = trtllm_mha_backend._fits_window
+
+        self.assertTrue(fits(prefix_lens=None, extend_lens=[3, 1], window=2))
+        self.assertFalse(fits(prefix_lens=None, extend_lens=[1, 4], window=2))
+        # A cached prefix lies left of every query, so it counts.
+        self.assertTrue(fits(prefix_lens=[0, 1], extend_lens=[1, 2], window=2))
+        self.assertFalse(fits(prefix_lens=[0, 2], extend_lens=[1, 2], window=2))
 
 
 if __name__ == "__main__":

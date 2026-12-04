@@ -49,6 +49,7 @@ def make_xqa_backend(monkeypatch):
     def parent_init(self, model_runner, *args, **kwargs):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.max_kv_len = model_runner.req_to_token_pool.row_width
+        self.bidirectional_window_size = None
         self.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: SimpleNamespace(
                 kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
@@ -396,6 +397,75 @@ def test_fmha_v2_prefill_copies_only_the_batch_pages(
             block = block_tables[row, col]
             assert torch.equal(paged_kv[block, 0], k_pages[page])
             assert torch.equal(paged_kv[block, 1], v_pages[page])
+
+
+@pytest.mark.parametrize(
+    "lens,mask",
+    [([2, 4], ("padding", -1)), ([2, 5], ("causal", 3))],
+    ids=["fits_window", "exceeds_window"],
+)
+def test_fmha_v2_prefill_bidirectional_window_mask(
+    make_xqa_backend, monkeypatch, lens, mask
+):
+    """TRT-LLM prefill ran EmbeddingGemma's local layers causally, so on a
+    two-token prompt token 0 never saw token 1, inside the window."""
+    backend = make_xqa_backend(None)
+    backend.bidirectional_window_size = 3
+    backend.allow_bidirectional_attention_in_extend = True
+    heads, head_dim = 2, 4
+    seq_lens = torch.tensor(lens, dtype=torch.int32)
+    v, k = torch.zeros(2, 2 * backend.page_size, heads, head_dim, dtype=torch.bfloat16)
+    backend.token_to_kv_pool = _routed(SimpleNamespace(get_kv_buffer=lambda _: (k, v)))
+    backend.runner_ids = SimpleNamespace(
+        read_table=lambda plan, rows: SimpleNamespace(
+            ids=torch.tensor([[0], [1]], dtype=torch.int32), is_translated=True
+        ),
+        space=lambda kind: None,
+    )
+    backend.use_sliding_window_kv_pool = False
+    monkeypatch.setattr(trtllm_mha_backend, "is_cp_active", lambda _: False)
+    masks = []
+
+    def prefill(qkv, **kwargs):
+        masks.append((kwargs["mask_mode"], kwargs["window_left"]))
+        return torch.zeros_like(qkv[0])
+
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "flashinfer",
+        SimpleNamespace(prefill=SimpleNamespace(trtllm_fmha_v2_prefill=prefill)),
+        raising=False,
+    )
+    fb = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=2,
+        spec_info=None,
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.long(),
+        seq_lens_sum=sum(lens),
+        extend_seq_lens_cpu=lens,
+        extend_prefix_lens_cpu=[0, 0],
+        req_pool_indices=torch.arange(2),
+        iteration_ids=None,
+        _attn_output=None,
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=heads,
+        tp_k_head_num=heads,
+        tp_v_head_num=heads,
+        head_dim=head_dim,
+        scaling=1.0,
+        sliding_window_size=3,
+        attn_type=trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL,
+        is_cross_attention=False,
+    )
+    backend.init_forward_metadata(fb)
+    q = torch.zeros(sum(lens), heads * head_dim, dtype=torch.bfloat16)
+    backend.forward_extend(q, None, None, layer, fb, save_kv_cache=False)
+
+    # The kernels take no right window, so a longer request stays causal.
+    assert masks == [mask]
 
 
 class _LiveBytes(TorchDispatchMode):
