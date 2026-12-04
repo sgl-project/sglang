@@ -1,0 +1,496 @@
+#!/usr/bin/env node
+// Writes docs/src/snippets/cookbook/model-index.jsx, the list of Cookbook model pages
+// that the browse pages (By Modality, By Use Case) filter with <ModelsByTag>.
+//
+//   node docs/scripts/gen_cookbook_model_index.mjs           # rewrite, exit 1 if it changed
+//   node docs/scripts/gen_cookbook_model_index.mjs --check   # report only
+//
+// The generate-cookbook-model-index pre-commit hook runs it; never edit the output by hand.
+//
+// Model pages are the pages inside a vendor group of the Cookbook sidebar in docs.json;
+// `section` and `vendor` are the names of the groups around each page. Tags come from
+// each page's own frontmatter, the single source of truth:
+//
+//   modalities: [video, audio]   # required: what the model outputs
+//   use_cases: [robotics]        # optional
+//
+// Mintlify cannot read another page's frontmatter at runtime, hence a committed index.
+
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const DOCS = join(dirname(fileURLToPath(import.meta.url)), "..");
+const OUTPUT = "src/snippets/cookbook/model-index.jsx";
+const COOKBOOK_TAB = "Cookbook";
+
+// The index stores each page's tags in this order, so cards list them in it; the browse
+// pages order their sections themselves.
+export const VOCABULARY = {
+  modalities: {
+    text: "Text",
+    image: "Image",
+    video: "Video",
+    audio: "Audio",
+    "3d": "3D",
+    action: "Action",
+  },
+  use_cases: {
+    robotics: "Robotics & Physical AI",
+  },
+};
+// <ModelsByTag> prop -> frontmatter field.
+const FILTER_PROPS = { modality: "modalities", useCase: "use_cases" };
+
+// ------------------------------------------------------------------- frontmatter
+// Enough YAML for Cookbook frontmatter: top-level scalars, one level of nested maps
+// (`metatags:`), and lists in flow (`[a, b]`) or block (`- a`) form.
+const scalar = (raw) => {
+  const value = raw.trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value.slice(1, -1);
+    }
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1).replace(/''/g, "'");
+  }
+  return value.replace(/\s+#.*$/, "");
+};
+
+const flowList = (raw) => {
+  const trimmed = raw.trim();
+  let quote = null;
+  let close = -1;
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\") i += 1;
+      else if (quote === "'" && ch === "'" && trimmed[i + 1] === "'") i += 1;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && /\s/.test(trimmed[i - 1])) {
+      break;
+    } else if (ch === "]") {
+      close = i;
+      break;
+    }
+  }
+  if (close === -1 || !/^(?:\s+#.*)?$/.test(trimmed.slice(close + 1))) return scalar(trimmed);
+  const inner = trimmed.slice(1, close).trim();
+  if (!inner) return [];
+  const parts = inner.split(",");
+  if (parts.length > 1 && !parts[parts.length - 1].trim()) parts.pop();
+  return parts.map(scalar);
+};
+
+const stripQuotedComment = (raw) => {
+  const quote = raw[0];
+  for (let i = 1; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === '"' && ch === "\\") {
+      i += 1;
+    } else if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+      i += 1;
+    } else if (ch === quote) {
+      const rest = raw.slice(i + 1);
+      if (/^(?:\s+#.*|\s*)$/.test(rest)) return raw.slice(0, i + 1);
+      return null;
+    }
+  }
+  return null;
+};
+
+const finishBlock = (block) => {
+  const { target, key, style, chomp, lines } = block;
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === "") end -= 1;
+  const trimmed = lines.slice(0, end);
+  let text = "";
+  if (style === "|") {
+    text = trimmed.join("\n");
+  } else {
+    let blanks = 0;
+    let prevIndented = false;
+    for (const line of trimmed) {
+      if (!line) {
+        blanks += 1;
+      } else {
+        const indented = style === ">" && (line.startsWith(" ") || line.startsWith("\t"));
+        if (text) {
+          if (blanks) text += "\n".repeat(blanks + (indented || prevIndented ? 1 : 0));
+          else text += indented || prevIndented ? "\n" : " ";
+        }
+        text += style === "plain" || style === "quoted" ? line.trim() : line;
+        blanks = 0;
+        prevIndented = indented;
+      }
+    }
+  }
+  if (style === "quoted") {
+    target[key] = scalar(stripQuotedComment(text) || text);
+    return;
+  }
+  if (style !== "plain") {
+    if (chomp === "+") text += "\n".repeat(lines.length - end + (trimmed.length ? 1 : 0));
+    else if (chomp !== "-" && trimmed.length) text += "\n";
+  }
+  target[key] = text;
+};
+
+export const parseFrontmatter = (source) => {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source);
+  if (!match) return null;
+  const data = {};
+  let open = null; // top-level key whose value continues on indented lines
+  let block = null;
+  for (const line of match[1].split(/\r?\n/)) {
+    if (block) {
+      if (!line.trim()) {
+        block.lines.push("");
+        continue;
+      }
+      const indent = line.length - line.trimStart().length;
+      if (block.style === "quoted") {
+        block.lines.push(line.trim());
+        const joined = block.lines.filter(Boolean).join(" ");
+        if (stripQuotedComment(joined) !== null) {
+          finishBlock(block);
+          block = null;
+        }
+        continue;
+      }
+      if (indent > block.parentIndent) {
+        if (block.style === "plain") {
+          if (line.trim().startsWith("#")) {
+            finishBlock(block);
+            block = null;
+            continue;
+          }
+          block.lines.push(line.trim().replace(/\s+#.*$/, ""));
+        } else {
+          if (block.indent === null) block.indent = indent;
+          block.lines.push(line.slice(Math.min(indent, block.indent)));
+        }
+        continue;
+      }
+      finishBlock(block);
+      block = null;
+    }
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const item = /^\s*-\s+(.*)$/.exec(line);
+    const pair = /^(\s*)([A-Za-z_][\w-]*):(?:\s+(.*))?$/.exec(line);
+    if (item && open) {
+      if (!Array.isArray(data[open])) data[open] = [];
+      data[open].push(scalar(item[1]));
+    } else if (pair && !pair[1]) {
+      const [, , key, raw = ""] = pair;
+      open = null;
+      const trimmed = raw.trim();
+      const value = trimmed.startsWith("#") ? "" : trimmed;
+      const blockMatch = /^([>|])([+-]?)(?:\s+#.*)?$/.exec(value);
+      if (!value) {
+        data[key] = null;
+        open = key;
+      } else if (blockMatch) {
+        block = { target: data, key, style: blockMatch[1], chomp: blockMatch[2], parentIndent: 0, indent: null, lines: [] };
+      } else if (value.startsWith("[")) {
+        data[key] = flowList(value);
+      } else if (value.startsWith('"') || value.startsWith("'")) {
+        const closed = stripQuotedComment(value);
+        if (closed !== null) {
+          data[key] = scalar(closed);
+        } else {
+          block = { target: data, key, style: "quoted", chomp: "-", parentIndent: 0, indent: null, lines: [value] };
+        }
+      } else {
+        const parsed = scalar(value);
+        data[key] = parsed;
+        block = { target: data, key, style: "plain", chomp: "-", parentIndent: 0, indent: null, lines: [parsed] };
+      }
+    } else if (pair && open) {
+      if (data[open] === null || Array.isArray(data[open])) data[open] = {};
+      const key = pair[2];
+      const trimmed = (pair[3] || "").trim();
+      const value = trimmed.startsWith("#") ? "" : trimmed;
+      const blockMatch = /^([>|])([+-]?)(?:\s+#.*)?$/.exec(value);
+      if (blockMatch) {
+        block = {
+          target: data[open],
+          key,
+          style: blockMatch[1],
+          chomp: blockMatch[2],
+          parentIndent: pair[1].length,
+          indent: null,
+          lines: [],
+        };
+      } else if (value.startsWith('"') || value.startsWith("'")) {
+        const closed = stripQuotedComment(value);
+        if (closed !== null) {
+          data[open][key] = scalar(closed);
+        } else {
+          block = {
+            target: data[open],
+            key,
+            style: "quoted",
+            chomp: "-",
+            parentIndent: pair[1].length,
+            indent: null,
+            lines: [value],
+          };
+        }
+      } else {
+        const parsed = scalar(value);
+        data[open][key] = parsed;
+        if (value) {
+          block = {
+            target: data[open],
+            key,
+            style: "plain",
+            chomp: "-",
+            parentIndent: pair[1].length,
+            indent: null,
+            lines: [parsed],
+          };
+        }
+      }
+    }
+  }
+  if (block) finishBlock(block);
+  return data;
+};
+
+// --------------------------------------------------------------------- sidebar
+// Cookbook tab -> sections (Autoregressive Models, ...) -> vendor groups -> pages.
+// A section whose pages include a nested group is a model family; the pages in its
+// nested groups (at any depth) are model pages.
+const modelPagesFromSidebar = (docsJson) => {
+  const pages = [];
+  const collect = (node, section, vendor) => {
+    for (const page of node.pages || []) {
+      if (typeof page === "string") pages.push({ page, section, vendor });
+      else collect(page, section, vendor);
+    }
+  };
+  for (const tab of docsJson.navigation?.tabs || []) {
+    if (tab.tab !== COOKBOOK_TAB) continue;
+    for (const top of tab.groups || []) {
+      for (const section of top.pages || []) {
+        if (typeof section === "string") continue;
+        for (const vendor of section.pages || []) {
+          if (typeof vendor !== "string") collect(vendor, section.group, vendor.group);
+        }
+      }
+    }
+  }
+  return pages;
+};
+
+const walkMdx = (dir) =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory()
+      ? walkMdx(join(dir, entry.name))
+      : entry.name.endsWith(".mdx")
+        ? [join(dir, entry.name)]
+        : [],
+  );
+
+const stripNonRenderedMdx = (source) => {
+  const body = source.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+  const kept = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of body.split(/\r?\n/)) {
+    if (!fenceChar) {
+      const open = /^[ ]{0,3}(\x60{3,}|~{3,})/.exec(line);
+      if (open) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      kept.push(line);
+    } else {
+      const close = /^[ ]{0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return kept
+    .join("\n")
+    .replace(/\{\x2f\*[\s\S]*?\*\x2f\}/g, "")
+    .replace(/\x60[^\x60\r\n]*\x60/g, "");
+};
+
+// ------------------------------------------------------------------------ build
+export const buildIndex = (docsDir = DOCS) => {
+  const failures = [];
+  const fail = (where, message) => failures.push(`${where}: ${message}`);
+  const docsJson = JSON.parse(readFileSync(join(docsDir, "docs.json"), "utf8"));
+  const sidebar = modelPagesFromSidebar(docsJson);
+  const modelPages = new Set(sidebar.map(({ page }) => page));
+
+  const tagList = (where, data, field, required) => {
+    const value = data[field];
+    if (value === undefined || value === null) {
+      if (required) fail(where, `missing \`${field}\`; add e.g. \`${field}: [text]\` to the frontmatter`);
+      return [];
+    }
+    if (!Array.isArray(value)) {
+      fail(where, `\`${field}\` must be a list, e.g. \`${field}: [${Object.keys(VOCABULARY[field])[0]}]\``);
+      return [];
+    }
+    if (required && !value.length) fail(where, `\`${field}\` needs at least one value`);
+    const known = Object.keys(VOCABULARY[field]);
+    for (const tag of value) {
+      if (!known.includes(tag)) fail(where, `unknown ${field} tag "${tag}"; expected one of ${known.join(", ")}`);
+    }
+    if (new Set(value).size !== value.length) fail(where, `\`${field}\` lists a tag twice`);
+    // Store in vocabulary order so the output does not depend on how a page orders them.
+    return known.filter((tag) => value.includes(tag));
+  };
+
+  const models = [];
+  for (const { page, section, vendor } of sidebar) {
+    const where = `${page}.mdx`;
+    const path = join(docsDir, `${page}.mdx`);
+    if (!existsSync(path)) {
+      fail(where, "listed in docs.json but the file does not exist");
+      continue;
+    }
+    const data = parseFrontmatter(readFileSync(path, "utf8"));
+    if (!data) {
+      fail(where, "no frontmatter");
+      continue;
+    }
+    const description = data.description || data.metatags?.description || "";
+    if (!data.title) fail(where, "missing `title`");
+    models.push({
+      title: data.title || page,
+      href: `/${page}`,
+      section,
+      vendor,
+      modalities: tagList(where, data, "modalities", true),
+      use_cases: tagList(where, data, "use_cases", false),
+      description: typeof description === "string" ? description : "",
+    });
+  }
+
+  // Tags on a page the browse pages never list would silently do nothing.
+  const cookbookDir = join(docsDir, "cookbook");
+  const usages = [];
+  for (const path of walkMdx(cookbookDir)) {
+    const page = relative(docsDir, path).replaceAll("\\", "/").replace(/\.mdx$/, "");
+    const where = `${page}.mdx`;
+    const source = readFileSync(path, "utf8");
+    const data = parseFrontmatter(source) || {};
+    if (!modelPages.has(page)) {
+      for (const field of Object.keys(VOCABULARY)) {
+        if (field in data) fail(where, `declares \`${field}\` but is not a model page in the Cookbook sidebar`);
+      }
+    }
+    for (const tag of stripNonRenderedMdx(source).matchAll(/<ModelsByTag\b([^>]*?)\/?>/g)) {
+      const props = Object.fromEntries(
+        [
+          ...tag[1].matchAll(
+            /(\w+)\s*=\s*(?:\{\s*(?:\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)\s*\}|\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)/g,
+          ),
+        ].map((m) => [m[1], m[2] ?? m[3] ?? m[4] ?? m[5]]),
+      );
+      usages.push({ where, props });
+    }
+  }
+
+  // Every filter must name a known tag and match a page, every tag must have a section,
+  // and every tag on a page must put the page in a section filtering on that tag (a
+  // robotics model outputting only images would otherwise fall between the role sections).
+  const filters = usages.map(({ where, props }) => {
+    const active = Object.entries(FILTER_PROPS)
+      .filter(([prop]) => prop in props)
+      .map(([prop, field]) => ({ prop, field, tag: props[prop] }));
+    const label = active.map(({ prop, tag }) => `${prop}="${tag}"`).join(" ");
+    const matches = (model) => active.every(({ field, tag }) => model[field].includes(tag));
+    if (!active.length) fail(where, `<ModelsByTag> needs ${Object.keys(FILTER_PROPS).join(" or ")}`);
+    for (const { prop, field, tag } of active) {
+      if (!(tag in VOCABULARY[field])) fail(where, `<ModelsByTag ${prop}="${tag}"> is not a ${field} tag`);
+    }
+    if (active.length && !models.some(matches)) fail(where, `<ModelsByTag ${label}> matches no model page`);
+    return { where, active, matches };
+  });
+  const byModality = existsSync(join(docsDir, "cookbook", "browse", "by-modality.mdx"))
+    ? "cookbook/browse/by-modality.mdx"
+    : null;
+  const listedAny = (field, tag) => filters.filter(({ active }) => active.some((f) => f.field === field && f.tag === tag));
+  const listedBy = (field, tag) =>
+    field === "modalities"
+      ? filters.filter(
+          ({ where, active }) =>
+            active.length === 1 &&
+            active[0].field === field &&
+            active[0].tag === tag &&
+            (byModality ? where === byModality : where.startsWith("cookbook/browse/")),
+        )
+      : listedAny(field, tag);
+  for (const [field, vocabulary] of Object.entries(VOCABULARY)) {
+    for (const tag of Object.keys(vocabulary)) {
+      if (!listedBy(field, tag).length) fail(OUTPUT, `no <ModelsByTag> lists ${field} tag "${tag}"; add a section for it to a browse page`);
+    }
+  }
+  for (const model of models) {
+    for (const field of Object.keys(VOCABULARY)) {
+      for (const tag of model[field]) {
+        const sections = listedAny(field, tag);
+        if (sections.length && !sections.some(({ matches }) => matches(model))) {
+          fail(`${model.href.slice(1)}.mdx`, `tagged ${field} "${tag}", but no <ModelsByTag> for that tag lists the page`);
+        }
+      }
+    }
+  }
+
+  const source = [
+    "// Generated by docs/scripts/gen_cookbook_model_index.mjs from the Cookbook sidebar in",
+    "// docs.json and the `modalities` / `use_cases` frontmatter of each model page. Do not",
+    "// edit: change the page's frontmatter and rerun the script (the pre-commit hook does).",
+    "// Single `export const` literal: Mintlify re-evaluates it at hydration.",
+    "",
+    "export const cookbookModelIndex = {",
+    `  vocabulary: ${JSON.stringify(VOCABULARY)},`,
+    "  models: [",
+    ...models.map((model) => `    ${JSON.stringify(model)},`),
+    "  ],",
+    "};",
+    "",
+  ].join("\n");
+  return { source, models, failures };
+};
+
+// ------------------------------------------------------------------------- main
+const main = () => {
+  const check = process.argv.includes("--check");
+  const { source, models, failures } = buildIndex();
+  if (failures.length) {
+    console.error(`cookbook model index: FAIL (${failures.length})`);
+    for (const failure of failures) console.error(`  - ${failure}`);
+    process.exit(1);
+  }
+  const output = join(DOCS, OUTPUT);
+  if (existsSync(output) && readFileSync(output, "utf8") === source) {
+    console.log(`cookbook model index: ${models.length} model pages, up to date`);
+    return;
+  }
+  if (check) {
+    console.error(`docs/${OUTPUT} is out of date; run node docs/scripts/gen_cookbook_model_index.mjs`);
+    process.exit(1);
+  }
+  mkdirSync(dirname(output), { recursive: true });
+  writeFileSync(output, source);
+  // pre-commit only notices edits to tracked files, so a new file would pass unless this fails.
+  console.log(`cookbook model index: wrote docs/${OUTPUT} (${models.length} model pages)`);
+  process.exit(1);
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

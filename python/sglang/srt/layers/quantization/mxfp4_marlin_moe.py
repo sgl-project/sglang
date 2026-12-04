@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch.nn import Module
@@ -20,9 +20,9 @@ logger = logging.getLogger(__name__)
 
 
 def build_marlin_moe_quant_info(
-    layer: Module, weight_bits: int = 4
+    layer: Module, weight_bits: int = 4, quant_type_id: Optional[int] = None
 ) -> MarlinMoeQuantInfo:
-    """Build Marlin quant_info for MXFP4 or MXFP8 MoE experts.
+    """Build Marlin quant_info for MXFP4, MXFP8 or block FP8 MoE experts.
 
     Single source for the runner inputs shared by the marlin path of
     ``Mxfp4MoEMethod.apply`` and :class:`Mxfp4MarlinMoEMethod`, including
@@ -38,6 +38,7 @@ def build_marlin_moe_quant_info(
         w13_g_idx_sort_indices=None,
         w2_g_idx_sort_indices=None,
         weight_bits=weight_bits,
+        quant_type_id=quant_type_id,
         is_k_full=True,
         w13_bias=getattr(layer, "w13_weight_bias", None),
         w2_bias=getattr(layer, "w2_weight_bias", None),
@@ -163,7 +164,12 @@ class Mxfp4MarlinMoEMethod:
         if not get_platform().is_sm90 and not get_platform().is_sm120:
             raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
 
-        if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
+        if not check_moe_marlin_supports_layer(
+            layer,
+            32,
+            allow_tile_padding=True,
+            has_w13_bias=getattr(layer, "w13_weight_bias", None) is not None,
+        ):
             raise RuntimeError(
                 "Current MXFP4 MoE layer does not satisfy Marlin constraints."
             )
