@@ -90,11 +90,11 @@ To keep the storage engine independent of a PD NVLink engine, set
 
 ### Unified L3 keys (cross-TP/PP reuse)
 
-With `--hicache-storage-key-scheme unified`, Mooncake stores each page as one
+With `--kv-storage-key-scheme unified`, Mooncake stores each page as one
 object per chunk: a layer range by kv-head group, holding both K and V, keyed
 by its grid coordinates instead of by the writer's rank. Instances of one model
 share the cache across attention-TP and PP splits when they set the same
-`--hicache-storage-head-partition` and `--hicache-storage-layer-partition`, so
+`--kv-storage-head-partition` and `--kv-storage-layer-partition`, so
 that every local shard tiles the shared chunk grid. The scheme pins
 `--hicache-mem-layout page_unified` and `--hicache-io-backend kernel`, and a
 page is a hit only when all of its chunks are present. It supports a single

@@ -245,6 +245,8 @@ class UMBPStore(HiCacheStorage):
     Compatible with the zero-copy v1 interface used by CacheController.
     """
 
+    linker_pool_suffixes: Optional[dict[PoolName, list[str]]] = None
+
     def __init__(
         self,
         storage_config: HiCacheStorageConfig = None,
@@ -1366,7 +1368,9 @@ class UMBPStore(HiCacheStorage):
         )
 
         components = getattr(host_pool, "components", None)
-        if pool_name == PoolName.MAMBA:
+        if self.linker_pool_suffixes is not None:
+            suffixes = [f"_{suffix}" for suffix in self.linker_pool_suffixes[pool_name]]
+        elif pool_name == PoolName.MAMBA:
             conv_num = len(getattr(host_pool, "conv_buffer", None) or [])
             suffixes = [f"_{mha_suffix}_conv_{i}" for i in range(conv_num)]
             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:

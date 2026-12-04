@@ -170,7 +170,7 @@ def _attach(
     with (
         mock.patch(
             "sglang.srt.managers.cache_controller.get_memory",
-            return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
+            return_value=SimpleNamespace(kv_storage_key_scheme="rank-suffix"),
         ),
         mock.patch(
             "sglang.srt.managers.cache_controller.get_parallel",

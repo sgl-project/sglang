@@ -53,7 +53,7 @@ def l3_loaded_tokens(base_url):
 
 
 class HiCacheMooncakeUnifiedMixin(HiCacheStorageMooncakeBackendBaseMixin):
-    """Mooncake L3 under --hicache-storage-key-scheme unified, at TP2."""
+    """Mooncake L3 under --kv-storage-key-scheme unified, at TP2."""
 
     unified_server_args = {}
     # test_l3_reload_is_bit_exact covers the same backup and reload, more strictly.
@@ -72,7 +72,7 @@ class HiCacheMooncakeUnifiedMixin(HiCacheStorageMooncakeBackendBaseMixin):
                 "--page-size": PAGE_SIZE,
                 "--enable-metrics": True,
                 "--hicache-storage-backend-extra-config": json.dumps(extra_config),
-                "--hicache-storage-key-scheme": "unified",
+                "--kv-storage-key-scheme": "unified",
                 "--hicache-mem-layout": "page_unified",
                 "--hicache-io-backend": "kernel",
                 **cls.unified_server_args,
@@ -140,8 +140,8 @@ class TestMooncakeUnifiedMHA(HiCacheMooncakeUnifiedMixin, CustomTestCase):
     """GQA at TP2: each rank owns 2 head groups x 4 layer ranges per page."""
 
     unified_server_args = {
-        "--hicache-storage-head-partition": 2,
-        "--hicache-storage-layer-partition": 8,
+        "--kv-storage-head-partition": 2,
+        "--kv-storage-layer-partition": 8,
     }
 
     def test_eval_accuracy(self):
@@ -161,7 +161,7 @@ class TestMooncakeUnifiedMHA(HiCacheMooncakeUnifiedMixin, CustomTestCase):
 class TestMooncakeUnifiedMLA(HiCacheMooncakeUnifiedMixin, CustomTestCase):
     """MLA at TP2: TP0 alone writes, and 27 layers end in a short L24-27 chunk."""
 
-    unified_server_args = {"--hicache-storage-layer-partition": 8}
+    unified_server_args = {"--kv-storage-layer-partition": 8}
 
     @classmethod
     def _get_model_name(cls):
