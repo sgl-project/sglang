@@ -591,7 +591,9 @@ class TestDPStepCounter(CustomTestCase):
             patch.object(
                 dp_attn,
                 "get_schedule",
-                return_value=SimpleNamespace(disable_overlap_schedule=True),
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
+                ),
             ),
             patch.object(
                 dp_attn.SchedulerDPAttnAdapter,
