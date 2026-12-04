@@ -1393,6 +1393,9 @@ class EngramEmbedding(nn.Module):
             self.npu_host_table = NpuHostInt8Engram(self.rows, dim)
             self.weight = nn.Parameter(self.npu_host_table.weight, requires_grad=False)
             self.scale = nn.Parameter(self.npu_host_table.scale, requires_grad=False)
+            # The gather reads the registered host addresses even inside functional_call.
+            self.weight._sglang_host_mapped = True
+            self.scale._sglang_host_mapped = True
             logger.info(
                 "NPU Engram HOST_UVA layer=%s TP=%s/%s rows=%s bytes=%s",
                 layer_id,

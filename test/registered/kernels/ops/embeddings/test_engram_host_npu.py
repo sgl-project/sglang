@@ -6,11 +6,24 @@ import torch
 
 from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.layers.engram import EngramEmbedding, _e8m0_to_float
+from sglang.srt.layers.offloader import create_offloader
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=30, suite="extra-b-test-1-npu-a3")
+
+
+class _LookupLayer(torch.nn.Module):
+    def __init__(self, embed, device):
+        super().__init__()
+        self.bias = torch.nn.Parameter(torch.zeros(1, device=device))
+        self.embed = embed
+
+    def forward(self, ids):
+        # Expose the storages visible inside OffloaderV1's functional_call.
+        rows = self.embed._owned_rows(ids)
+        return rows, self.embed.weight, self.embed.scale, self.bias
 
 
 class TestEngramHostNPU(CustomTestCase):
@@ -45,14 +58,23 @@ class TestEngramHostNPU(CustomTestCase):
         ids = torch.empty(2, 2, 4, dtype=torch.int64, device="npu")[:, 1]
         ids.copy_(cpu_ids)
         inputs = EngramConfig.from_dict({"placement": "cpu"})
-        with get_context().override_server_args(engram_config=inputs, tp_size=2):
+        with get_context().override_server_args(
+            engram_config=inputs, tp_size=2, cpu_offload_gb=1
+        ):
             for rank in range(2):
                 start, end = bounds[rank : rank + 2]
                 with self.subTest(rank=rank), get_parallel().override(tp_rank=rank):
                     embed = EngramEmbedding(rows, dim, 14, bounds, storage=storage)
                     self.addCleanup(embed.npu_host_table.close)
-                    self.assertEqual(embed.weight.device.type, "cpu")
-                    self.assertEqual(embed.scale.device.type, "cpu")
+                    layer = _LookupLayer(embed, ids.device)
+                    (layer,) = create_offloader().wrap_modules(iter([layer]))
+                    self.assertEqual(layer.bias.device.type, "cpu")
+                    self.assertEqual(
+                        embed.weight.data_ptr(), embed.npu_host_table.weight.data_ptr()
+                    )
+                    self.assertEqual(
+                        embed.scale.data_ptr(), embed.npu_host_table.scale.data_ptr()
+                    )
                     embed.weight.weight_loader(embed.weight, weight)
                     embed.scale.weight_loader(
                         embed.scale, scale.view(torch.float8_e8m0fnu)
@@ -69,7 +91,11 @@ class TestEngramHostNPU(CustomTestCase):
 
                     # Check each TP contribution before the collective sums both.
                     ids.copy_(cpu_ids)
-                    check(embed._owned_rows(ids), cpu_ids)
+                    result, live_weight, live_scale, live_bias = layer(ids)
+                    self.assertIs(live_weight, embed.weight)
+                    self.assertIs(live_scale, embed.scale)
+                    self.assertEqual(live_bias.device, ids.device)
+                    check(result, cpu_ids)
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph, auto_dispatch_capture=True):
                         out = embed._owned_rows(ids)

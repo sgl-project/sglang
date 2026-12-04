@@ -87,6 +87,8 @@ def _get_offloaded_device_state(module: torch.nn.Module, device: torch.device):
     transferred = {}
     device_state = {}
     for name, value in module.state_dict(keep_vars=True).items():
+        if getattr(value, "_sglang_host_mapped", False):
+            continue
         key = id(value)
         if key not in transferred:
             transferred[key] = value.detach().to(device, non_blocking=True)
@@ -147,15 +149,20 @@ class OffloaderV1(BaseOffloader):
         return [self.maybe_offload_to_cpu(module) for module in all_modules_generator]
 
     def maybe_offload_to_cpu(self, module: torch.nn.Module) -> torch.nn.Module:
-        if (params := next(module.parameters(), None)) is None:
+        if self._cpu_offload_bytes >= self._cpu_offload_max_bytes:
             return module
 
-        device = params.device
+        parameters = [
+            p
+            for p in module.parameters()
+            if not getattr(p, "_sglang_host_mapped", False)
+        ]
+        if not parameters:
+            return module
+
+        device = parameters[0].device
 
         if device == torch.device("cpu"):
-            return module
-
-        if self._cpu_offload_bytes >= self._cpu_offload_max_bytes:
             return module
 
         pin_memory = is_pin_memory_available()
@@ -163,7 +170,7 @@ class OffloaderV1(BaseOffloader):
         # use pin_memory if possible, which helps cudagraph capture speed
         offloaded_parameters = False
         resident_parameter_ids = _get_resident_parameter_ids(module)
-        for p in module.parameters():
+        for p in parameters:
             if id(p) in resident_parameter_ids:
                 continue
             if self._cpu_offload_bytes >= self._cpu_offload_max_bytes:
