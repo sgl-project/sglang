@@ -10,6 +10,7 @@ import torch
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_context,
+    get_memory,
     get_parallel,
     get_schedule,
     get_server_args,
