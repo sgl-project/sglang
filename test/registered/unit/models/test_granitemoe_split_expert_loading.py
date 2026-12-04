@@ -19,7 +19,7 @@ import torch
 
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.models.granitemoe import (
-    _is_packed_expert,
+    granitemoe_load_packed_experts,
     granitemoe_load_split_experts,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -153,18 +153,6 @@ class TestGraniteMoeLoadSplitExperts(CustomTestCase):
         self.assertEqual([n for n, _ in passed_through], [n for n, _ in weights])
         self.assertEqual(calls, [])
 
-    def test_packed_layout_experts_pass_through(self):
-        """The packed (unquantized) path pre-splits into w1/w2/w3, which load
-        downstream. Claiming or rejecting them here breaks the bf16 model."""
-        weights = [
-            (f"{PREFIX}.experts.0.{shard}.weight", torch.zeros(1))
-            for shard in ("w1", "w2", "w3")
-        ]
-        passed_through, calls = _run(weights)
-
-        self.assertEqual([n for n, _ in passed_through], [n for n, _ in weights])
-        self.assertEqual(calls, [])
-
     def test_unrecognised_expert_tensor_raises(self):
         """The original failure was silent. An expert tensor that matches no
         mapping must now fail the load instead of producing a garbage model."""
@@ -174,21 +162,37 @@ class TestGraniteMoeLoadSplitExperts(CustomTestCase):
         self.assertIn("unmatched MoE expert tensor", str(ctx.exception))
 
 
-class TestIsPackedExpert(CustomTestCase):
-    """A false positive here silently reintroduces the dropped-expert bug:
-    an unmatched expert tensor passes through instead of raising."""
+class TestGraniteMoeLoadPackedExperts(CustomTestCase):
+    """The unquantized HF checkpoint packs every expert into one tensor per
+    projection; the MoE layer takes it stacked (expert_id None)."""
 
-    def test_shard_substring_requires_dot_delimiters(self):
-        """`w1` appearing inside a longer segment is not a packed shard. Without
-        the dots this predicate would swallow such a tensor as packed and the
-        loader would drop it silently instead of raising."""
-        for name in (
-            f"{PREFIX}.experts.0.w1_proj.weight",
-            f"{PREFIX}.experts.0.gate_w2.weight",
-            f"{PREFIX}.experts.0.w3x.weight",
-        ):
-            with self.subTest(name=name):
-                self.assertFalse(_is_packed_expert(name))
+    def test_packed_experts_load_stacked(self):
+        gate_up = torch.arange(NUM_EXPERTS * 6 * 2.0).view(NUM_EXPERTS, 6, 2)
+        down = torch.arange(NUM_EXPERTS * 2 * 3.0).view(NUM_EXPERTS, 2, 3)
+        calls = []
+        passed_through = list(
+            granitemoe_load_packed_experts(
+                [
+                    (f"{PREFIX}.experts.gate_up_proj", gate_up),
+                    (f"{PREFIX}.gate.weight", torch.zeros(1)),
+                    (f"{PREFIX}.experts.down_proj", down),
+                ],
+                params_dict=_AutoParams(calls),
+            )
+        )
+
+        self.assertEqual([n for n, _ in passed_through], [f"{PREFIX}.gate.weight"])
+        self.assertEqual(
+            [(c["name"], c["shard_id"], c["expert_id"]) for c in calls],
+            [
+                (f"{PREFIX}.experts.w13_weight", "w1", None),
+                (f"{PREFIX}.experts.w13_weight", "w3", None),
+                (f"{PREFIX}.experts.w2_weight", "w2", None),
+            ],
+        )
+        self.assertTrue(torch.equal(calls[0]["value"], gate_up[:, :3]))
+        self.assertTrue(torch.equal(calls[1]["value"], gate_up[:, 3:]))
+        self.assertTrue(torch.equal(calls[2]["value"], down))
 
 
 if __name__ == "__main__":

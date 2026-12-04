@@ -172,20 +172,11 @@ def load_fused_expert_weights(
     params_dict: dict,
     loaded_weight: torch.Tensor,
     shard_id: str,
-    num_experts: int,
 ):
+    """Load a checkpoint tensor that stacks every expert on its leading dim."""
     param = params_dict[name]
-    weight_loader = param.weight_loader
-    # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-    for expert_id in range(num_experts):
-        curr_expert_weight = loaded_weight[expert_id]
-        weight_loader(
-            param,
-            curr_expert_weight,
-            name,
-            shard_id,
-            expert_id,
-        )
+    # expert_id None: the MoE layer takes the stack whole, or expert by expert.
+    param.weight_loader(param, loaded_weight, name, shard_id, None)
     return True
 
 
@@ -317,14 +308,12 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         else:
                             load_fused_expert_weights(
@@ -332,7 +321,6 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Skip loading extra parameters for GPTQ/modelopt models.

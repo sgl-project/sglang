@@ -35,23 +35,25 @@ from sglang.srt.runtime_context import get_parallel
 SHARED_MOE_MODEL_TYPES = frozenset({"granitemoeshared", "granitemoe_swa"})
 
 
-def granitemoe_split_expert_weights(
+def granitemoe_load_packed_experts(
     weights: Iterable[tuple[str, torch.Tensor]],
+    params_dict: dict[str, torch.nn.Parameter],
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Split the packed expert tensors into per-expert w1/w2/w3."""
+    """Load the packed expert tensors, yielding the tensors it does not claim."""
     for name, weight in weights:
         if name.endswith(".experts.gate_up_proj"):
-            for e in range(weight.size(0)):
-                expert = name.replace(".experts.gate_up_proj", f".experts.{e}")
-                w1, w3 = weight[e].chunk(2, dim=0)
-                yield f"{expert}.w1.weight", w1
-                yield f"{expert}.w3.weight", w3
+            param_name = name.replace(".experts.gate_up_proj", ".experts.w13_weight")
+            shards = zip(("w1", "w3"), weight.chunk(2, dim=1))
         elif name.endswith(".experts.down_proj"):
-            for e in range(weight.size(0)):
-                expert = name.replace(".experts.down_proj", f".experts.{e}")
-                yield f"{expert}.w2.weight", weight[e]
+            param_name = name.replace(".experts.down_proj", ".experts.w2_weight")
+            shards = [("w2", weight)]
         else:
             yield name, weight
+            continue
+        param = params_dict[param_name]
+        for shard_id, shard in shards:
+            # expert_id None: the MoE layer takes the stack whole, or expert by expert.
+            param.weight_loader(param, shard, param_name, shard_id, None)
 
 
 def _match_split_expert(
@@ -67,11 +69,6 @@ def _match_split_expert(
     return None
 
 
-def _is_packed_expert(name: str) -> bool:
-    """Whether an expert tensor is the packed layout, already split to w1/w2/w3."""
-    return any(f".{shard}." in name for shard in ("w1", "w2", "w3"))
-
-
 def granitemoe_load_split_experts(
     weights: Iterable[tuple[str, torch.Tensor]],
     expert_params_mapping: list[tuple[str, str, int, str]],
@@ -82,9 +79,9 @@ def granitemoe_load_split_experts(
         match = _match_split_expert(name, expert_params_mapping)
 
         if match is None:
-            # Packed-layout experts load downstream; any other expert tensor
-            # would be dropped silently and generate garbage, so fail loudly.
-            if ".block_sparse_moe.experts." in name and not _is_packed_expert(name):
+            # An expert tensor left here would be dropped silently and
+            # generate garbage, so fail loudly.
+            if ".block_sparse_moe.experts." in name:
                 raise ValueError(f"unmatched MoE expert tensor: {name}")
             yield name, loaded_weight
             continue
@@ -509,7 +506,7 @@ class GraniteMoeForCausalLM(nn.Module):
     def _split_expert_params_mapping(self) -> list[tuple[str, str, int, str]]:
         # llmcompressor emits one tensor per expert per projection
         # (`experts.{e}.gate_proj.weight`, `.weight_scale`, ...), not the packed
-        # input_linear/output_linear that granitemoe_split_expert_weights maps.
+        # input_linear/output_linear that granitemoe_load_packed_experts loads.
         return FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
@@ -518,13 +515,14 @@ class GraniteMoeForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        weights = granitemoe_split_expert_weights(
-            self.hf_to_sglang_mapper.apply(weights)
+        params_dict = dict(self.named_parameters())
+        weights = granitemoe_load_packed_experts(
+            self.hf_to_sglang_mapper.apply(weights), params_dict=params_dict
         )
         weights = granitemoe_load_split_experts(
             weights,
             expert_params_mapping=self._split_expert_params_mapping(),
-            params_dict=dict(self.named_parameters()),
+            params_dict=params_dict,
         )
         mixtral.MixtralForCausalLM.load_weights(self, weights)
 

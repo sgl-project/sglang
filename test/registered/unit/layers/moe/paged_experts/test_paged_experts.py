@@ -7,7 +7,7 @@ import threading
 import unittest
 import weakref
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -418,6 +418,20 @@ class TestCutlassDropsIdsOutsideItsExperts(CustomTestCase):
 
 
 class TestLoading(CustomTestCase):
+    def test_stacked_shard_loads_as_its_per_expert_calls(self):
+        """A stacked tensor of one shard for the per-expert loader (expert_id None, e.g.
+        Qwen3.5) waits and loads expert by expert, not through the native loader."""
+        method, layer, full = _paged_layer(load=False)
+        layer._weight_loader_impl = _copy_row
+        method.native_loader = Mock()
+        layer.w2_weight.weight_loader(
+            layer.w2_weight, _mapped(full.w2_weight), "experts.w2_weight", "w2", None
+        )
+        method.native_loader.assert_not_called()
+        rows = method.loads.rows([1, E - 1])["w2_weight"]
+        self.assertTrue(torch.equal(rows[0], full.w2_weight[1]))
+        self.assertTrue(torch.equal(rows[1], full.w2_weight[E - 1]))
+
     def test_repack_runs_per_chunk_and_keeps_its_output(self):
         """A post-load step that repacks each expert into a new tensor runs over every expert,
         K at a time, each chunk from the layer's state before the first (a step that skips

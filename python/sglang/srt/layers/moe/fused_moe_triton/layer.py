@@ -1298,6 +1298,25 @@ class FusedMoE(torch.nn.Module):
                 param.data[:, :dim1, :dim2].copy_(loaded_weight)
             return
 
+        if expert_id is None:
+            # A stacked [num_experts, ...] tensor loads in one copy where that
+            # equals loading its experts one by one.
+            if not self._load_stacked(
+                param=param,
+                loaded_weight=loaded_weight,
+                weight_name=weight_name,
+                shard_id=shard_id,
+            ):
+                for expert_id in range(loaded_weight.shape[0]):
+                    self.weight_loader(
+                        param=param,
+                        loaded_weight=loaded_weight[expert_id],
+                        weight_name=weight_name,
+                        shard_id=shard_id,
+                        expert_id=expert_id,
+                    )
+            return
+
         for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
             self._weight_loader_impl(
                 param=param,
@@ -1668,6 +1687,101 @@ class FusedMoE(torch.nn.Module):
                 loaded_weight=loaded_weight,
                 expert_data=expert_data,
             )
+
+    def _load_stacked(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+    ) -> bool:
+        """Load a stacked [num_experts, ...] w1/w2/w3 tensor as weight_loader would
+        expert by expert; returns False, loading nothing, when it cannot."""
+        if shard_id not in ("w1", "w2", "w3"):
+            return False
+        # Only the methods _weight_loader_impl loads with a plain narrow + copy.
+        method = self.scheme if self.scheme is not None else self.quant_method
+        if self.weight_load_method is not None or type(method) not in (
+            Fp8MoEMethod,
+            UnquantizedFusedMoEMethod,
+        ):
+            return False
+        # A ModelOpt config reaches those methods too, for a mixed-precision
+        # checkpoint or an excluded layer, and _load_w2 takes 2D tensors only.
+        if self.quant_config is not None and "modelopt" in self.quant_config.get_name():
+            return False
+        # A cast is left to the per-expert path, which checks it.
+        if (
+            loaded_weight.dim() != param.data.dim()
+            or loaded_weight.shape[0] != param.data.shape[0]
+            or loaded_weight.dtype != param.data.dtype
+        ):
+            return False
+        # A transposed view is gathered element by element on the CPU, and one
+        # gather of the whole stack is slower than one per expert.
+        if loaded_weight.stride(-1) != 1:
+            return False
+        # Local expert ids must equal checkpoint expert ids.
+        if (
+            self.moe_ep_size != 1
+            or self.num_local_experts != param.data.shape[0]
+            or self._has_fused_shared
+        ):
+            return False
+        if self.uses_expert_location:
+            metadata = get_global_expert_location_metadata()
+            if metadata is not None:
+                physical_to_logical = metadata.physical_to_logical_map_cpu[
+                    self.layer_id
+                ]
+                if physical_to_logical.numel() != param.data.shape[0] or not (
+                    torch.equal(
+                        physical_to_logical,
+                        torch.arange(
+                            physical_to_logical.numel(),
+                            dtype=physical_to_logical.dtype,
+                        ),
+                    )
+                ):
+                    return False
+        if "scale" in weight_name or "zero" in weight_name or "offset" in weight_name:
+            # Those methods load only a blockwise weight scale this way.
+            if "input_scale" in weight_name or not (
+                isinstance(method, Fp8MoEMethod) and method.block_quant
+            ):
+                return False
+        elif (
+            "weight" not in weight_name
+            or "g_idx" in weight_name
+            or "weight_shape" in weight_name
+            or "bias" in weight_name
+        ):
+            return False
+
+        if isinstance(method, UnquantizedFusedMoEMethod):
+            method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
+                layer=self,
+                param=param,
+                weight_name=weight_name,
+            )
+        elif self.use_flashinfer_trtllm_moe:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                clear_mxfp8_shuffle_index_cache,
+            )
+
+            clear_mxfp8_shuffle_index_cache()
+        if self.use_flashinfer_trtllm_moe:
+            shard_id = {"w1": "w3", "w3": "w1", "w2": "w2"}[shard_id]
+        # The expert dim leads, so the shard dim moves one to the right.
+        shard_dim = {"w1": 0, "w2": 1, "w3": 0}[shard_id] + 1
+        self._load_model_weight_or_group_weight_scale(
+            shard_id=shard_id,
+            shard_dim=shard_dim,
+            loaded_weight=loaded_weight,
+            expert_data=param.data,
+            load_full_w2=False,
+        )
+        return True
 
     def weight_loader_fused(
         self,

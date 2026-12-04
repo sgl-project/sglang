@@ -1,0 +1,233 @@
+"""FusedMoE.weight_loader must load a stacked tensor (expert_id None) exactly as the
+per-expert loop loads it."""
+
+import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt import runtime_context
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.layer_ut_utils import init_single_process_dist
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+
+E, H, I, TOPK, BLOCK = 8, 256, 384, 2, 128
+
+
+def _dense_checkpoint():
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    return {
+        ("w13_weight", "w1"): torch.randn(E, I, H, device="cuda", generator=gen),
+        ("w13_weight", "w3"): torch.randn(E, I, H, device="cuda", generator=gen),
+        ("w2_weight", "w2"): torch.randn(E, H, I, device="cuda", generator=gen),
+    }
+
+
+def _block_fp8_checkpoint():
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    checkpoint = {}
+    for prefix, shard_id, shape in (
+        ("w13", "w1", (I, H)),
+        ("w13", "w3", (I, H)),
+        ("w2", "w2", (H, I)),
+    ):
+        weight = torch.randn(E, *shape, device="cuda", generator=gen)
+        scale = torch.rand(
+            E, shape[0] // BLOCK, shape[1] // BLOCK, device="cuda", generator=gen
+        )
+        checkpoint[f"{prefix}_weight", shard_id] = weight.to(torch.float8_e4m3fn)
+        checkpoint[f"{prefix}_weight_scale_inv", shard_id] = scale
+    return checkpoint
+
+
+class TestFusedMoEWeightLoaderStacked(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        init_single_process_dist(master_port=29641)
+        torch.set_default_device("cuda")
+
+    @classmethod
+    def tearDownClass(cls):
+        torch.set_default_device("cpu")
+
+    @contextmanager
+    def _runtime(self, backend, tp_size=1, tp_rank=0, ep_size=1):
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            get_flags().moe.override(runner_backend=backend),
+            patch.object(runtime_context, "_validate_parallel"),
+            get_parallel().override(
+                moe_ep_size=ep_size,
+                moe_ep_rank=0,
+                moe_tp_size=tp_size,
+                moe_tp_rank=tp_rank,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+            ),
+        ):
+            yield
+
+    @staticmethod
+    def _build(quant_config):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        return FusedMoE(
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            layer_id=0,
+            top_k=TOPK,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+        ).cuda()
+
+    @staticmethod
+    def _load_per_expert(layer, checkpoint):
+        for (name, shard_id), stack in checkpoint.items():
+            param = layer.get_parameter(name)
+            for expert_id in range(stack.shape[0]):
+                param.weight_loader(param, stack[expert_id], name, shard_id, expert_id)
+
+    @staticmethod
+    def _load_stacked(layer, checkpoint):
+        for (name, shard_id), stack in checkpoint.items():
+            param = layer.get_parameter(name)
+            param.weight_loader(param, stack, name, shard_id, None)
+
+    def _assert_same_weights(self, looped, stacked, checkpoint):
+        for name in {name for name, _ in checkpoint}:
+            expected = looped.get_parameter(name).data
+            actual = stacked.get_parameter(name).data
+            self.assertEqual(actual.shape, expected.shape, name)
+            self.assertTrue(
+                torch.equal(
+                    actual.contiguous().view(torch.uint8),
+                    expected.contiguous().view(torch.uint8),
+                ),
+                name,
+            )
+
+    def _assert_stacked_matches_loop(self, looped, stacked, checkpoint, one_copy):
+        """``one_copy``: the stack must load without the per-expert loader, or with it."""
+        self._load_per_expert(looped, checkpoint)
+        with patch.object(
+            stacked, "_weight_loader_impl", wraps=stacked._weight_loader_impl
+        ) as per_expert:
+            self._load_stacked(stacked, checkpoint)
+        self.assertEqual(per_expert.called, not one_copy)
+        self._assert_same_weights(looped, stacked, checkpoint)
+
+    def _assert_equivalent(
+        self, backend, quant_config, checkpoint, tp_size, one_copy=True
+    ):
+        for tp_rank in range(tp_size):
+            with self._runtime(backend, tp_size, tp_rank):
+                self._assert_stacked_matches_loop(
+                    self._build(quant_config),
+                    self._build(quant_config),
+                    checkpoint,
+                    one_copy,
+                )
+
+    def test_unquantized(self):
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        for backend in (MoeRunnerBackend.TRITON, MoeRunnerBackend.FLASHINFER_TRTLLM):
+            for tp_size in (1, 2):
+                with self.subTest(backend=backend.value, tp_size=tp_size):
+                    self._assert_equivalent(backend, None, checkpoint, tp_size)
+
+    def test_online_mxfp8(self):
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        for tp_size in (1, 2):
+            with self.subTest(tp_size=tp_size):
+                self._assert_equivalent(
+                    MoeRunnerBackend.FLASHINFER_TRTLLM,
+                    Fp8Config(use_mxfp8=True),
+                    checkpoint,
+                    tp_size,
+                )
+
+    def test_block_fp8_weights_and_scales(self):
+        self._assert_equivalent(
+            MoeRunnerBackend.TRITON,
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True, weight_block_size=[BLOCK, BLOCK]
+            ),
+            _block_fp8_checkpoint(),
+            tp_size=1,
+        )
+
+    def test_expert_parallelism_loads_expert_by_expert(self):
+        # Checkpoint expert ids are not the rank's local ids.
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        with self._runtime(MoeRunnerBackend.TRITON, ep_size=2):
+            self._assert_stacked_matches_loop(
+                self._build(None), self._build(None), checkpoint, one_copy=False
+            )
+
+    def test_modelopt_quant_config_loads_expert_by_expert(self):
+        # A ModelOpt config reaches Fp8MoEMethod and UnquantizedFusedMoEMethod
+        # for a mixed-precision checkpoint or an excluded layer, and _load_w2
+        # takes only 2D tensors under it.
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        with self._runtime(MoeRunnerBackend.TRITON):
+            looped, stacked = self._build(None), self._build(None)
+            for layer in (looped, stacked):
+                layer.quant_config = SimpleNamespace(get_name=lambda: "modelopt_mixed")
+            self._assert_stacked_matches_loop(
+                looped, stacked, checkpoint, one_copy=False
+            )
+
+    def test_cast_loads_expert_by_expert(self):
+        # float32 tensors into bfloat16 parameters.
+        self._assert_equivalent(
+            MoeRunnerBackend.TRITON,
+            None,
+            _dense_checkpoint(),
+            tp_size=1,
+            one_copy=False,
+        )
+
+    def test_transposed_view_loads_expert_by_expert(self):
+        # What a model hands over after transposing a checkpoint tensor.
+        checkpoint = {
+            k: v.to(torch.bfloat16).transpose(-1, -2).contiguous().transpose(-1, -2)
+            for k, v in _dense_checkpoint().items()
+        }
+        self._assert_equivalent(
+            MoeRunnerBackend.TRITON, None, checkpoint, tp_size=1, one_copy=False
+        )
+
+    def test_rejects_a_shard_the_per_expert_loader_rejects(self):
+        with self._runtime(MoeRunnerBackend.TRITON):
+            layer = self._build(None)
+            stack = torch.randn(E, I, H, dtype=torch.bfloat16)
+            with self.assertRaises(ValueError):
+                layer.w13_weight.weight_loader(
+                    layer.w13_weight, stack, "w13_weight", "w13", None
+                )
+
+    def test_qwen3_fused_expert_helper(self):
+        """What the Qwen3 MoE models call for a fused checkpoint tensor."""
+        from sglang.srt.models.qwen3_vl_moe import load_fused_expert_weights
+
+        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+        with self._runtime(MoeRunnerBackend.TRITON):
+            looped, stacked = self._build(None), self._build(None)
+            self._load_per_expert(looped, checkpoint)
+            params_dict = dict(stacked.named_parameters())
+            for (name, shard_id), stack in checkpoint.items():
+                load_fused_expert_weights(name, params_dict, stack, shard_id)
+            self._assert_same_weights(looped, stacked, checkpoint)
+
+
+if __name__ == "__main__":
+    unittest.main()

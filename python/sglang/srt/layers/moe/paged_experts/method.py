@@ -158,6 +158,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         def weight_loader(param, loaded_weight, weight_name, shard_id, *rest, **kwargs):
             loads = self.loads
             expert_id = kwargs.get("expert_id", rest[0] if rest else None)
+            per_expert_call = bool(rest) or "expert_id" in kwargs
+            if expert_id is None and per_expert_call and shard_id is not None:
+                # A stacked shard for the per-expert loader (the fused one takes no
+                # expert_id): each expert waits as its own call would.
+                for expert_id in range(loaded_weight.shape[0]):
+                    weight_loader(
+                        param,
+                        loaded_weight[expert_id],
+                        weight_name,
+                        shard_id,
+                        expert_id,
+                    )
+                return
             if expert_id is None:
                 # A stacked checkpoint tensor (e.g. gpt-oss) holds every expert at once: the
                 # call goes as made to the layer's native loader, on a table of every expert.
