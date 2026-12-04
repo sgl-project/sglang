@@ -573,12 +573,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if npu_rope_ops is None:
-            # forward_native broadcasts cos/sin with a leading axis, returning
-            # [1, T, H, D]; NPU callers require the input ranks.
-            positions = positions.reshape(-1)
-            query_shape, key_shape = query.shape, key.shape
-            query, key = self.forward_native(positions, query, key, offsets)
-            return query.reshape(query_shape), key.reshape(key_shape)
+            return super().forward_native(positions, query, key, offsets)
         num_tokens, num_q_heads, _ = query.shape
         num_k_heads = key.shape[1]
         cos, sin = self.get_cos_sin_cache(positions, query.dtype, offsets)

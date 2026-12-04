@@ -47,7 +47,10 @@ def test_cache_extension(monkeypatch, kind, factor, dtype):
 
 
 @pytest.mark.parametrize("is_neox_style", (True, False))
-def test_deepseek_yarn_npu_fallback_preserves_input_rank(monkeypatch, is_neox_style):
+@pytest.mark.parametrize("rotary_dim", (32, 64))
+def test_deepseek_yarn_npu_fallback_preserves_input_rank(
+    monkeypatch, is_neox_style, rotary_dim
+):
     """Without sgl_kernel_npu, forward_npu must return the input ranks.
 
     The native cos/sin broadcast adds a leading axis, and sparse MLA reads
@@ -60,7 +63,7 @@ def test_deepseek_yarn_npu_fallback_preserves_input_rank(monkeypatch, is_neox_st
     monkeypatch.setattr(factory, "_ROPE_DICT", {})
     rope = factory.get_rope(
         head_size=64,
-        rotary_dim=64,
+        rotary_dim=rotary_dim,
         max_position=64,
         base=10000,
         is_neox_style=is_neox_style,
@@ -71,13 +74,16 @@ def test_deepseek_yarn_npu_fallback_preserves_input_rank(monkeypatch, is_neox_st
     query = torch.randn(4, 4, 64)
     key = torch.randn(4, 1, 64)
 
-    actual_q, actual_k = rope.forward_npu(positions, query, key)
+    offsets = torch.ones_like(positions)
+    actual_q, actual_k = rope.forward_npu(positions, query, key, offsets)
     expected_q, expected_k = base.RotaryEmbedding.forward_native(
-        rope, positions, query, key
+        rope, positions + offsets, query, key
     )
 
     assert actual_q.shape == query.shape
     assert actual_k.shape == key.shape
+    assert_close(actual_q[..., rotary_dim:], query[..., rotary_dim:])
+    assert_close(actual_k[..., rotary_dim:], key[..., rotary_dim:])
     assert_close(actual_q, expected_q)
     assert_close(actual_k, expected_k)
 
