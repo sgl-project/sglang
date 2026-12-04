@@ -16,7 +16,11 @@ _BOOL_KNOBS = [
     for name in dir(envs)
     if name.startswith("SGLANG_OPTIN_")
     and name
-    not in ("SGLANG_OPTIN_HC_FUSED_DECODE_SITE", "SGLANG_OPTIN_FAST_TOPK_NO_SPLIT_512")
+    not in (
+        "SGLANG_OPTIN_HC_FUSED_DECODE_SITE",
+        "SGLANG_OPTIN_FAST_TOPK_NO_SPLIT_512",
+        "SGLANG_OPTIN_DEVICE_MEMORY_RESERVE_GB",
+    )
 ]
 
 

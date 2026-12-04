@@ -2633,6 +2633,10 @@ class Envs:
     SGLANG_OPTIN_GDN_REPLAYSSM_LAZY_COMMIT = EnvBool(False)
     # The attention output gate also emits o_proj's per-token FP8 input (1-256 tokens).
     SGLANG_OPTIN_ATTN_GATE_FP8_OPROJ_INPUT = EnvBool(False)
+    # ROCm: GiB of device memory kept outside the torch caching allocator once serving
+    # starts (HSA scratch, late code objects). 0 = off; negative values are rejected.
+    # Measured on MI355X with 4 at --mem-fraction-static 0.87.
+    SGLANG_OPTIN_DEVICE_MEMORY_RESERVE_GB = EnvFloat(0.0)
 
     # ===================================================================
     # Muse Spark
