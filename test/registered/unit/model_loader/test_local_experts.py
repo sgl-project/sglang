@@ -159,6 +159,42 @@ class OtherRankExpertsTest(CustomTestCase):
                 self.assertTrue(torch.equal(tensor, expert))
                 self.assertFalse(_is_view_of_file(tensor, path))
 
+    def test_shard_replaced_while_opened_is_read_from_the_opened_file(self):
+        build_views = weight_utils._unread_safetensors_views
+        replacement = os.path.join(self._dir.name, "replacement.safetensors")
+
+        def replace_then_build_views(st_file, names):
+            safetensors.torch.save_file(
+                {k: torch.zeros_like(v) for k, v in self.tensors.items()}, replacement
+            )
+            os.replace(replacement, st_file)
+            return build_views(st_file, names)
+
+        for kind, weights in _iterators(self.path, _GUESS):
+            with self.subTest(iterator=kind):
+                safetensors.torch.save_file(self.tensors, self.path)
+                with patch.object(
+                    weight_utils,
+                    "_unread_safetensors_views",
+                    side_effect=replace_then_build_views,
+                ):
+                    loaded = dict(weights)
+                self._assert_every_tensor_arrives(loaded)
+                self.assertFalse(
+                    any(_is_view_of_file(t, self.path) for t in loaded.values())
+                )
+
+    def test_shard_that_cannot_be_mapped_again_is_read(self):
+        error = RuntimeError("unable to mmap: Cannot allocate memory (12)")
+        with patch.object(weight_utils, "_unread_safetensors_views", side_effect=error):
+            for kind, weights in _iterators(self.path, _GUESS):
+                with self.subTest(iterator=kind):
+                    loaded = dict(weights)
+                    self._assert_every_tensor_arrives(loaded)
+                    self.assertFalse(
+                        any(_is_view_of_file(t, self.path) for t in loaded.values())
+                    )
+
     def test_disable_mmap_reads_every_tensor(self):
         for kind, weights in _iterators(self.path, _GUESS, disable_mmap=True):
             with self.subTest(iterator=kind):
