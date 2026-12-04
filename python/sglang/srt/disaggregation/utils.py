@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +202,7 @@ def _poll_prefill_pp0(
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> List[int]:
     polls = _poll_with_failure_injection_pp(pollers)
-    return _all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    return all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
 
 
 def poll_and_all_reduce_transfer_release_pp(
@@ -717,7 +718,7 @@ def _agree_transfer_release(
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> Tuple[List[int], FrozenSet[int]]:
-    polls = _all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    polls = all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
     if KVPoll.Failed not in polls:
         return polls, frozenset()
     failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
@@ -727,11 +728,11 @@ def _agree_transfer_release(
         int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
         for i in failed
     ]
-    aborted = _all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
+    aborted = all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
     return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
 
 
-def _all_reduce_attn_tp_cp(
+def all_reduce_attn_tp_cp(
     flags: List[int],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
@@ -2036,13 +2037,16 @@ def setup_state_kv_args(
     window_tails: Optional[Dict[str, int]] = None,
     draft_kv_ring: Optional[DFlashDraftKVRing] = None,
     empty_draft_kv_ring: bool = False,
+    corrector_context: Optional[CorrectorContext] = None,
+    empty_corrector_context: bool = False,
 ) -> None:
     """Register the storage's state entries in its wire order, and the flags
     peers read from its token KV layout. ``window_tails`` gives the tail each
     window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
-    A DFLASH draft KV ring's rows and floor go after the storage's entries:
-    readers that zip against the storage's wire entries skip them, and the wire
-    check and the checksum filter find them there."""
+    A DFLASH corrector window's rows and floor, then a DFLASH draft KV ring's,
+    go after the storage's entries: readers that zip against the storage's wire
+    entries skip them, and the wire check and the checksum filter find them
+    there."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -2096,6 +2100,16 @@ def setup_state_kv_args(
             key_bytes,
             owner_view.index_bytes_per_token - key_bytes,
         )
+    if corrector_context is not None:
+        append_state_component(
+            kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()
+        )
+        append_state_component(
+            kv_args, StateType.REQUEST_ROW, *corrector_context.floor_buf_infos()
+        )
+    elif empty_corrector_context:
+        append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
+        append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
         append_state_component(

@@ -303,11 +303,16 @@ class BlockStored(KVCacheEvent):
     # Supplied request namespace; omitted when cache_salt is already sufficient.
     # Explicit None means unsalted, not a fallback to the engine namespace.
     request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
+    # None is the framework's own GPU/host memory; a publishing storage backend
+    # names itself. Consumers that do not know the owner must skip the event.
+    ownership: Optional[str] = None
 
 
 class BlockRemoved(KVCacheEvent):
     block_hashes: list[int]
     medium: Optional[str] = None
+    # Same meaning as BlockStored.ownership.
+    ownership: Optional[str] = None
 
 
 class AllBlocksCleared(KVCacheEvent):
@@ -380,7 +385,9 @@ class EventPublisher(ABC):
     def shutdown(self) -> None:
         """Shutdown the publisher."""
 
-    def describe_local_source(self, block_size: int) -> Optional[dict[str, Any]]:
+    def describe_local_source(
+        self, block_size: int, advertise_host: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
         """Describe a source accessible to a separate local process, if any."""
         return None
 
@@ -489,12 +496,15 @@ class ZmqEventPublisher(EventPublisher):
             events.attn_dp_rank = self._dp_rank
         self._event_queue.put(events)
 
-    def describe_local_source(self, block_size: int) -> Optional[dict[str, Any]]:
+    def describe_local_source(
+        self, block_size: int, advertise_host: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
         """Report the bound socket, not a port reconstructed from global DP size.
 
         Connect-style publishers and inproc sockets have no subscribable local
         endpoint. They keep working as before, but are not advertised to external
-        processes. Wildcard binds are reachable on loopback from this node.
+        processes. Wildcard binds are reachable on loopback from this node, or
+        on advertise_host when the caller names one.
         """
 
         def local_endpoint(endpoint: Optional[str]) -> Optional[str]:
@@ -507,9 +517,9 @@ class ZmqEventPublisher(EventPublisher):
             address = NetworkAddress.parse(endpoint[len("tcp://") :])
             host = address.host
             if host in ("*", "0.0.0.0"):
-                host = "127.0.0.1"
+                host = advertise_host or "127.0.0.1"
             elif host == "::":
-                host = "::1"
+                host = advertise_host or "::1"
             return NetworkAddress(host, address.port).to_tcp()
 
         endpoint = local_endpoint(self._local_pub_endpoint)
