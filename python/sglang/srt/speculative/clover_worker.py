@@ -7,7 +7,6 @@ import time
 import torch
 
 from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
-from sglang.srt.distributed import get_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -112,8 +111,9 @@ class CloverWorker(BaseSpecWorker):
                 )
 
     def _sync(self, tensor):
-        if get_parallel().tp_size > 1:
-            get_tp_group().broadcast(tensor, src=0)
+        parallel = get_parallel()
+        if parallel.tp_size > 1:
+            parallel.tp_group.broadcast(tensor, src=0)
         return tensor
 
     def _preview_batch(self, batch, block, positions, cache_loc, plan):

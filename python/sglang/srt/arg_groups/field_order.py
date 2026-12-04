@@ -599,5 +599,8 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "speculative_clover_accept_rule",
+    "speculative_clover_accept_ratio",
+    "speculative_clover_accept_delta",
 )
 # fmt: on
