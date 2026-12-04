@@ -490,7 +490,12 @@ class FlashInferAttnBackend(AttentionBackend):
         self.batch_invariant = (
             self.__class__ is FlashInferAttnBackend
             and use_flashinfer_batch_invariant_attention(
-                model_runner.server_args, model_runner.model_config
+                model_runner.server_args,
+                model_runner.model_config,
+                backends=(
+                    model_runner.prefill_attention_backend_str,
+                    model_runner.decode_attention_backend_str,
+                ),
             )
         )
         self.wrapper_kwargs = {}
@@ -515,7 +520,6 @@ class FlashInferAttnBackend(AttentionBackend):
         elif self.enable_deterministic:
             if self.__class__ is FlashInferAttnBackend:
                 check_radix_cache_for_fixed_split_attention(
-                    model_runner.server_args,
                     radix_cache_enabled=not get_memory().disable_radix_cache,
                 )
             self.decode_use_tensor_cores = True

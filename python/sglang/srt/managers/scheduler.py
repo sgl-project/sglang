@@ -1957,14 +1957,16 @@ class Scheduler(
         backend_sizes = {
             "flashinfer": ("SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE", 4096),
         }
-        prefill_backend, _ = attention_backends()
+        prefill_backend, decode_backend = attention_backends()
         if prefill_backend == "flashinfer":
             from sglang.srt.layers.attention.flashinfer_batch_invariant import (
                 use_flashinfer_batch_invariant_attention,
             )
 
             if use_flashinfer_batch_invariant_attention(
-                self.server_args, self.model_config
+                self.server_args,
+                self.model_config,
+                backends=(prefill_backend, decode_backend),
             ):
                 self.truncation_align_size = None
                 return

@@ -63,14 +63,20 @@ def flashinfer_unsupported_reason() -> Optional[str]:
     return None
 
 
-def _static_unsupported_reason(cfg: Any, model_config: ModelConfig) -> Optional[str]:
+def _static_unsupported_reason(
+    cfg: Any, model_config: ModelConfig, backends: Optional[tuple]
+) -> Optional[str]:
     reason = flashinfer_unsupported_reason()
     if reason is not None:
         return reason
     if not get_platform().is_sm100:
         return "the GPU is not compute capability 10.x"
-    prefill_backend = cfg.prefill_attention_backend or cfg.attention_backend
-    decode_backend = cfg.decode_attention_backend or cfg.attention_backend
+    if backends is None:
+        backends = (
+            cfg.prefill_attention_backend or cfg.attention_backend,
+            cfg.decode_attention_backend or cfg.attention_backend,
+        )
+    prefill_backend, decode_backend = backends
     if prefill_backend != "flashinfer" or decode_backend != "flashinfer":
         return (
             "prefill and decode must both use the flashinfer attention backend "
@@ -106,13 +112,19 @@ def _static_unsupported_reason(cfg: Any, model_config: ModelConfig) -> Optional[
 
 
 def use_flashinfer_batch_invariant_attention(
-    cfg: Any, model_config: ModelConfig, *, warn: bool = False
+    cfg: Any,
+    model_config: ModelConfig,
+    *,
+    backends: Optional[tuple] = None,
+    warn: bool = False,
 ) -> bool:
+    """`backends` is the resolved (prefill, decode) pair. Pass it when `cfg` is
+    the raw server arguments, whose backend fields are None until resolved."""
     if not cfg.enable_deterministic_inference:
         return False
     if not envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get():
         return False
-    reason = _static_unsupported_reason(cfg, model_config)
+    reason = _static_unsupported_reason(cfg, model_config, backends)
     if reason is not None:
         if warn:
             logger.warning(
@@ -124,13 +136,10 @@ def use_flashinfer_batch_invariant_attention(
     return True
 
 
-def check_radix_cache_for_fixed_split_attention(
-    cfg: Any, *, radix_cache_enabled: bool
-) -> None:
+def check_radix_cache_for_fixed_split_attention(*, radix_cache_enabled: bool) -> None:
     """Fixed-split FA2 is not invariant to the cached prefix."""
     if (
         radix_cache_enabled
-        and cfg.attention_backend == "flashinfer"
         and envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get()
     ):
         raise ValueError(

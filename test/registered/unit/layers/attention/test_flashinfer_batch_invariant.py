@@ -60,11 +60,13 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def use(self, cfg=None, model_config=None, *, enabled=True, sm100=True):
+    def use(
+        self, cfg=None, model_config=None, *, enabled=True, sm100=True, backends=None
+    ):
         with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(enabled):
             with override_platform(is_sm100=sm100):
                 return gate.use_flashinfer_batch_invariant_attention(
-                    cfg or _cfg(), model_config or _model_config()
+                    cfg or _cfg(), model_config or _model_config(), backends=backends
                 )
 
     def test_on_for_a_covered_configuration(self):
@@ -111,22 +113,23 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
             with self.subTest(name):
                 self.assertFalse(self.use(**kwargs))
 
+    def test_resolved_backends_override_the_raw_arguments(self):
+        # Without --attention-backend the raw arguments hold None.
+        raw = _cfg(attention_backend=None)
+        self.assertFalse(self.use(raw))
+        self.assertTrue(self.use(raw, backends=("flashinfer", "flashinfer")))
+        self.assertFalse(self.use(raw, backends=("flashinfer", "triton")))
+        self.assertFalse(self.use(backends=("triton", "flashinfer")))
+
     def test_radix_cache_kept_for_the_gate_fails_startup_on_fixed_split(self):
         with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(True):
             with self.assertRaisesRegex(ValueError, "radix cache"):
                 gate.check_radix_cache_for_fixed_split_attention(
-                    _cfg(), radix_cache_enabled=True
+                    radix_cache_enabled=True
                 )
-            gate.check_radix_cache_for_fixed_split_attention(
-                _cfg(), radix_cache_enabled=False
-            )
-            gate.check_radix_cache_for_fixed_split_attention(
-                _cfg(attention_backend="fa3"), radix_cache_enabled=True
-            )
+            gate.check_radix_cache_for_fixed_split_attention(radix_cache_enabled=False)
         with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(False):
-            gate.check_radix_cache_for_fixed_split_attention(
-                _cfg(), radix_cache_enabled=True
-            )
+            gate.check_radix_cache_for_fixed_split_attention(radix_cache_enabled=True)
 
 
 class TestFlashInferCapability(CustomTestCase):
