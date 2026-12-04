@@ -241,6 +241,23 @@ class TestHoldQueue(CustomTestCase):
             self.assertEqual([a.rank for a in actions], expected)
             self.assertEqual(broker.has_held(), not expected)
 
+    def test_request_held_past_its_ttl_is_aborted_not_dropped(self):
+        """No decode rank tracks a held request, so dropping it from the book at
+        expiry would leave its client waiting forever; it is aborted on a rank."""
+        broker = LatePlacementBroker(2)
+        broker.update_loads(
+            [_load(r, running=2, waiting=0, prealloc=0, cap=2) for r in (0, 1)]
+        )
+        with patch.object(late_dp_placement, "_room_ttl_s", return_value=-1.0):
+            broker.remember(_gen_req(rid="r1"))
+        self.assertEqual(broker.on_placement_msg(_ready("r1"), [0, 1]), [])
+        broker.remember(_gen_req(rid="r2"))  # prunes the expired entries
+        req, abort = broker.drain([0, 1])
+        self.assertEqual((req.obj.rid, abort.obj.rid), ("r1", "r1"))
+        self.assertIsInstance(abort.obj, AbortReq)
+        self.assertEqual(req.rank, abort.rank)
+        self.assertFalse(broker.has_held())
+
     def test_failed_or_aborted_held_request_skips_the_cap_to_abort(self):
         """It only aborts on its rank, which also tells prefill; it must not wait for
         a slot behind requests that will run."""
