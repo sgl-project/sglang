@@ -25,7 +25,12 @@ from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX  # noqa: E402
 from sglang.srt.disaggregation.fake.conn import FakeKVSender  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator  # noqa: E402
-from sglang.srt.managers.io_struct import HealthCheckOutput  # noqa: E402
+from sglang.srt.managers.io_struct import (  # noqa: E402
+    AbortReq,
+    HealthCheckOutput,
+    TokenizedEmbeddingReqInput,
+    TokenizedGenerateReqInput,
+)
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
@@ -37,6 +42,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome  # noqa: 
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
+from sglang.srt.utils.common import TypeBasedDispatcher  # noqa: E402
 from sglang.test.scheduler_test_utils import (  # noqa: E402
     empty_request_lists,
     release_only_retirer,
@@ -247,6 +253,96 @@ class TestWaitingHealthCheckAck(CustomTestCase):
                 self.assertEqual(ranked, [])
                 self.assertEqual(list(s.waiting_queue), [prompt, probe])
                 self.assertFalse(s.return_health_check_ipcs)
+
+
+class TestHealthCheckProbeAbort(CustomTestCase):
+    """A busy scheduler must dispatch AbortReq for a health probe rather than skipping it."""
+
+    def _scheduler(self, waiting):
+        s = Scheduler.__new__(Scheduler)
+        enter_scope(
+            self,
+            get_context().override_server_args(
+                disaggregation_mode=DisaggregationMode.NULL.value
+            ),
+        )
+        s.enable_unified_cache_external_linker = False
+        empty_request_lists(s)
+        move(waiting, s.waiting_queue)
+        s.running_batch = ScheduleBatch(reqs=[])
+        s.return_health_check_ipcs = deque()
+        s.tree_cache = MagicMock()
+        s.request_retirer = release_only_retirer(tree_cache=s.tree_cache)
+        s.request_retirer.send_abort_output = s.send_abort_output
+        s.session_controller = SimpleNamespace(maybe_reap=lambda now: None)
+        s.flush_wrapper = SimpleNamespace(check_pending=lambda: None)
+        s.external_corpus_manager = None
+        s.rust_server = None
+        s.scheduler_stage_metrics = None
+        s.output_streamer = MagicMock()
+        s.ipc_channels = MagicMock()
+        s._event_loop_should_restart = False
+        s.is_fully_idle = lambda for_health_check=False: False
+        s.collect_inflight_reqs = list
+        dispatched = []
+        s._request_dispatcher = TypeBasedDispatcher(
+            [
+                (AbortReq, s.abort_request),
+                (TokenizedGenerateReqInput, dispatched.append),
+                (TokenizedEmbeddingReqInput, dispatched.append),
+            ]
+        )
+        return s, dispatched
+
+    def test_busy_scheduler_aborts_orphaned_health_probe_without_spurious_ack(self):
+        """An AbortReq carrying HEALTH_CHECK_ rid must retract the queued probe.
+
+        Regression for #35884: matching only the rid prefix in
+        process_input_requests treated AbortReq(rid='HEALTH_CHECK_...') as a
+        probe, dropping the abort while busy and emitting a bogus health ack.
+        """
+        probe_rid = f"{HEALTH_CHECK_RID_PREFIX}_orphan"
+        probe = Req(probe_rid, "", array("q", [0]), SamplingParams())
+        s, _ = self._scheduler([probe])
+
+        s.process_input_requests([AbortReq(rid=probe_rid)])
+
+        self.assertEqual(list(s.waiting_queue), [])
+        self.assertIsInstance(probe.finished_reason, FINISH_ABORT)
+        self.assertEqual(list(s.return_health_check_ipcs), [])
+
+    def test_busy_scheduler_still_skips_tokenized_health_probes(self):
+        """Tokenized generate/embedding health probes are still skipped while busy."""
+        s, dispatched = self._scheduler([])
+        gen_probe = TokenizedGenerateReqInput(
+            rid=f"{HEALTH_CHECK_RID_PREFIX}_gen",
+            input_text=None,
+            input_ids=array("q", [0]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1, temperature=0.0),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            http_worker_ipc="ipc-gen",
+        )
+        emb_probe = TokenizedEmbeddingReqInput(
+            rid=f"{HEALTH_CHECK_RID_PREFIX}_emb",
+            input_text=None,
+            input_ids=array("q", [0]),
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1, temperature=0.0),
+            http_worker_ipc="ipc-emb",
+        )
+
+        s.process_input_requests([gen_probe, emb_probe])
+
+        self.assertEqual(dispatched, [])
+        self.assertEqual(list(s.return_health_check_ipcs), ["ipc-gen", "ipc-emb"])
 
 
 if __name__ == "__main__":

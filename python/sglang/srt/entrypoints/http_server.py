@@ -759,6 +759,15 @@ async def ready() -> Response:
     return Response(status_code=status_code)
 
 
+def _consume_health_probe_exception(task: asyncio.Task) -> None:
+    """Retrieve exceptions from abandoned health-probe tasks to avoid asyncio warnings."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.debug("Health check probe task ended with %r", exc)
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate(request: Request) -> Response:
@@ -814,18 +823,33 @@ async def health_generate(request: Request) -> Response:
             break
 
     task = asyncio.create_task(gen())
+    task.add_done_callback(_consume_health_probe_exception)
+
+    def _cancel_and_abort_probe() -> None:
+        task.cancel()
+        try:
+            # Abort before popping rid_to_state: TokenizerManager.abort_request()
+            # skips untracked rids when tokenizer_worker_num == 1.
+            _global_state.tokenizer_manager.abort_request(rid=rid)
+        except Exception:
+            logger.warning("Failed to abort health check probe %s", rid, exc_info=True)
+        _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
 
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
-            task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
-            return Response(status_code=200)
+    try:
+        while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+            await asyncio.sleep(1)
+            if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+                task.cancel()
+                _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+                _global_state.tokenizer_manager.server_status = ServerStatus.Up
+                return Response(status_code=200)
+    except BaseException:
+        _cancel_and_abort_probe()
+        raise
 
-    task.cancel()
+    _cancel_and_abort_probe()
     tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
     last_receive_time = time.strftime(
         "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
@@ -835,7 +859,6 @@ async def health_generate(request: Request) -> Response:
         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
         f"last_heartbeat time: {last_receive_time}"
     )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 

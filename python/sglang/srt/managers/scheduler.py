@@ -364,6 +364,7 @@ from sglang.srt.managers.utils import (
     allocate_distinct_stream,
     get_preserve_last_token_id,
     is_health_check_generate_req,
+    is_health_check_probe,
     is_war_barrier_enabled,
     make_abort_req,
     validate_input_length,
@@ -2566,7 +2567,7 @@ class Scheduler(
             self._flush_linker_ingress_batch()
 
         # Skip health check when server is busy — ongoing requests already carry health info.
-        if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
+        if is_health_check_probe(recv_req) and not self.is_fully_idle(
             for_health_check=True
         ):
             self.return_health_check_ipcs.append(
