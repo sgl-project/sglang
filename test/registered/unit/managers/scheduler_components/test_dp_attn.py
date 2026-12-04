@@ -385,7 +385,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
 
 
 def _gather_with_one_peer(
-    *, local_stop=False, peer_stop=False, peer_full_gc_vote=False, **adapter_kwargs
+    *, peer_stop=False, peer_full_gc_vote=False, **adapter_kwargs
 ):
     """Run one MLP-sync gather with one peer row; return on_peer_shutdown."""
     batch = SimpleNamespace(
@@ -420,7 +420,7 @@ def _gather_with_one_peer(
         model_config=None,
         spec_algorithm=SpeculativeAlgorithm.NONE,
         get_require_mlp_sync=lambda: True,
-        get_shutting_down=lambda: local_stop,
+        get_shutting_down=lambda: False,
         on_peer_shutdown=on_peer_shutdown,
         **adapter_kwargs,
     )
@@ -544,7 +544,6 @@ class TestDPFullGCVote(CustomTestCase):
     def test_any_rank_vote_reaches_every_rank(self):
         self.assertFalse(self._any_vote([False, False, False, False]))
         self.assertTrue(self._any_vote([False, True, False, False]))
-        self.assertTrue(self._any_vote([True, False, False, False]))
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)

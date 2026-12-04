@@ -21,7 +21,9 @@ class _CPythonFullGCRule:
 
     def __init__(self) -> None:
         self._long_lived_pending = 0
-        self._long_lived_total = 0
+        # CPython's own count dates from its last full pass; start from the old
+        # generation as it stands, so the first vote is not due at once.
+        self._long_lived_total = len(gc.get_objects(2))
         self._young_objects = 0
 
     def due(self, threshold: int) -> bool:
@@ -33,6 +35,7 @@ class _CPythonFullGCRule:
     def track(self, phase: str, info: dict) -> None:
         # As the generational collector counts: a generation-1 pass moves its
         # survivors to the old generation; a full pass recounts the unfrozen old one.
+        # Tuples it untracks on the way still count here, so a vote can come early.
         generation = info["generation"]
         if generation == 1 and phase == "start":
             self._young_objects = len(gc.get_objects(0)) + len(gc.get_objects(1))
@@ -58,7 +61,7 @@ class GCController:
             (3, 14) <= sys.version_info < (3, 14, 5)
         )
         self._full_gc_threshold = 0
-        self._full_gc_rule = _CPythonFullGCRule()
+        self._full_gc_rule = _CPythonFullGCRule() if self._sync_full_gc else None
         if self._sync_full_gc:
             gc.callbacks.append(self._full_gc_rule.track)
 

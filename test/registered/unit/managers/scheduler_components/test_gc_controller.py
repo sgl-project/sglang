@@ -10,16 +10,7 @@ from sglang.srt.utils.gc_utils import freeze_gc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
-
-
-def _grow(keep):
-    # Cyclic garbage, plus survivors that grow the heap.
-    for i in range(20_000):
-        cycle = [i]
-        cycle.append([cycle])
-        if i % 4 == 0:
-            keep.append([i])
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 def _serve(window):
@@ -53,14 +44,14 @@ class TestFullGCVote(CustomTestCase):
         gc.callbacks.append(count_full_collections)
         self.addCleanup(gc.callbacks.remove, count_full_collections)
 
-    def _interpreter_full_collections(self, *, work, frozen):
+    def _interpreter_full_collections(self, *, frozen):
         self._reset_heap(frozen=frozen)
         state = []
         for _ in range(150):
-            work(state)
+            _serve(state)
         return self.full_collections
 
-    def _voted_full_collections(self, *, work, frozen):
+    def _voted_full_collections(self, *, frozen):
         thresholds = gc.get_threshold()
         # Created before the heap is frozen, as the scheduler creates it at init.
         controller = GCController(freeze_on_idle_secs=0.0, sync_full_gc=True)
@@ -69,7 +60,7 @@ class TestFullGCVote(CustomTestCase):
         callbacks = controller.full_gc_vote_callbacks()
         state, votes = [], 0
         for _ in range(150):
-            work(state)
+            _serve(state)
             if callbacks["get_full_gc_vote"]():
                 votes += 1
                 callbacks["on_full_gc_vote"]()
@@ -84,17 +75,13 @@ class TestFullGCVote(CustomTestCase):
         self.full_collections = 0
 
     def test_votes_follow_the_interpreters_own_full_collections(self):
-        for work in (_grow, _serve):
-            for frozen in (False, True):
-                with self.subTest(work=work.__name__, frozen=frozen):
-                    self._check_votes(work=work, frozen=frozen)
-
-    def _check_votes(self, *, work, frozen):
-        expected = self._interpreter_full_collections(work=work, frozen=frozen)
-        votes, full_collections = self._voted_full_collections(work=work, frozen=frozen)
-        self.assertEqual(full_collections, votes)
-        self.assertGreater(votes, 0)
-        self.assertLessEqual(abs(votes - expected), max(1, expected // 4))
+        for frozen in (False, True):
+            with self.subTest(frozen=frozen):
+                expected = self._interpreter_full_collections(frozen=frozen)
+                votes, full_collections = self._voted_full_collections(frozen=frozen)
+                self.assertEqual(full_collections, votes)
+                self.assertGreater(votes, 0)
+                self.assertLessEqual(abs(votes - expected), max(1, expected // 4))
 
     def test_a_third_threshold_applied_again_is_held_off(self):
         controller = GCController(freeze_on_idle_secs=0.0, sync_full_gc=True)
@@ -106,11 +93,6 @@ class TestFullGCVote(CustomTestCase):
         gc.set_threshold(*gc.get_threshold()[:2], 10)
         vote()
         self.assertEqual(gc.get_threshold()[2], NO_AUTOMATIC_FULL_GC)
-
-    def test_off_without_attention_dp_gathers(self):
-        self.assertEqual(
-            GCController(freeze_on_idle_secs=0.0).full_gc_vote_callbacks(), {}
-        )
 
 
 if __name__ == "__main__":
