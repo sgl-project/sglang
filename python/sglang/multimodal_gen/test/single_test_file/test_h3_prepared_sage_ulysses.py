@@ -36,6 +36,12 @@ def main():
     parser.add_argument(
         "--dense", action="store_true", help="All-block CAKE warmup path"
     )
+    parser.add_argument(
+        "--dense-compute-mode",
+        choices=("cake", "cake_contiguous"),
+        default="cake",
+        help="Dense CAKE specialization used with --dense",
+    )
     args = parser.parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -51,7 +57,7 @@ def main():
         min_seq_len=0,
         compute_mode="sage_fp8",
         quantize_before_a2a=True,
-        dense_compute_mode="cake",
+        dense_compute_mode=args.dense_compute_mode,
     )
     impl = SimpleNamespace(
         schedule=schedule,
@@ -95,6 +101,9 @@ def main():
                 with patch.dict(
                     os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "0"}
                 ):
+                    impl.schedule = replace(
+                        schedule, dense_compute_mode="cake"
+                    )
                     reference = adapter.prepared_subblock_sage_attention_forward(
                         q, k, v, **kwargs
                     ).clone()

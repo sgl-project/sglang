@@ -96,7 +96,7 @@ rejected.
 | `min_seq_len` | 4096 | shorter sequences run dense |
 | `compute_mode` | `"bf16"` | compute path: `"bf16"` or architecture-dispatched `"sage_fp8"` |
 | `quantize_before_a2a` | `false` | experimental H3 SM120 prepared Sage2 exchange over NCCL; requires `sage_fp8` and newer FlashInfer |
-| `dense_compute_mode` | `"auto"` | SM120 DiT dense steps: `"auto"` uses Sage only with prepared exchange, `"bf16"` keeps the existing dense backend, `"sage_fp8"` explicitly enables dense Sage after ordinary exchange too |
+| `dense_compute_mode` | `"auto"` | SM120 DiT dense steps: `"auto"` uses Sage only with prepared exchange, `"bf16"` keeps the existing dense backend, `"sage_fp8"` explicitly enables dense Sage after ordinary exchange too; `"cake"` uses all-block CAKE, `"cake_contiguous"` opts into its contiguous-index specialization (both require prepared exchange) |
 
 `compute_mode="sage_fp8"` is the stable public name, not a promise that every
 architecture quantizes every operand identically. On SM90 it calls
@@ -300,6 +300,29 @@ Dense and sparse prepared consumers then share the same transport. Ordinary
 dense fallback and works with FlashInfer alone; it does not require the
 optional `sageattention` package. Set `dense_compute_mode="bf16"` to keep
 that fallback even when prepared sparse exchange is enabled.
+
+For a controlled dense-kernel comparison, keep the other options unchanged:
+
+| `dense_compute_mode` | Dense implementation |
+| --- | --- |
+| `"sage_fp8"` | SageAttention2 |
+| `"cake"` | CAKE with the general block-index path |
+| `"cake_contiguous"` | CAKE with `contiguous_block_indices=True` |
+
+Both CAKE modes require `compute_mode="sage_fp8"` and
+`quantize_before_a2a=true`. The contiguous mode is enabled only for complete
+dense routing: every query row selects all key blocks in order, with a uniform
+block count. Sparse and mixed rows retain the general-index path. The full
+index tensor is still supplied; this does not change its allocation policy.
+The default and `"cake"` behavior are unchanged.
+
+The synthetic GPU acceptance script compares the selected mode with ordinary
+CAKE (including non-aligned live lengths); it needs no model checkpoint:
+
+```bash
+torchrun --standalone --nproc-per-node=2 test/manual/attention/test_h3_prepared_sage_ulysses.py \
+  --dense --dense-compute-mode cake_contiguous
+```
 
 To explicitly use dense Sage after the ordinary BF16 QKV exchange, install
 SageAttention for SM120 and configure:

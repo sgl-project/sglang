@@ -83,6 +83,7 @@ def test_sage_ssa_dense_compute_selection(
         ("bf16", False),
         ("sage_fp8", False),
         ("cake", True),
+        ("cake_contiguous", True),
     ],
 )
 def test_subblock_accepts_explicit_dense_compute_mode(
@@ -413,7 +414,12 @@ def test_h3_dispatches_prepared_dense_sage_before_the_native_exchange(
     assert result is output and calls == (["prepared"] if enabled else ["native"])
 
 
-def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
+@pytest.mark.parametrize(
+    "dense_compute_mode,contiguous", [("cake", False), ("cake_contiguous", True)]
+)
+def test_dense_cake_uses_all_blocks_without_sparse_routing(
+    monkeypatch, dense_compute_mode, contiguous
+):
     monkeypatch.setenv("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "0")
 
     def unexpected(*args, **kwargs):
@@ -428,10 +434,14 @@ def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
         received.append(index.clone())
         assert topk == 2 and kwargs["backend"] == "cake"
         assert kwargs["q2k_block_nums"] is None
+        assert kwargs["uniform_block_count"] is True
+        assert kwargs["contiguous_block_indices"] is contiguous
         kwargs["out"].fill_(3)
         return kwargs["out"]
 
-    monkeypatch.setattr(subblock, "load_bsa_attn_sm120_blk64_sage_fwd", lambda: attention)
+    monkeypatch.setattr(
+        subblock, "load_bsa_attn_sm120_blk64_sage_fwd", lambda: attention
+    )
     operands = SimpleNamespace(
         layout="sage2_sm89_sm120",
         q=torch.zeros(1, 128, 2, 128, dtype=torch.int8),
@@ -445,7 +455,9 @@ def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
         input_dtype=torch.bfloat16,
     )
     consumer = subblock.PreparedSubBlockSageAttention(
-        SimpleNamespace(n_k=4, n_q=4), softmax_scale=0.125, dense=True
+        SimpleNamespace(n_k=4, n_q=4, dense_compute_mode=dense_compute_mode),
+        softmax_scale=0.125,
+        dense=True,
     )
     output = consumer(operands)
     assert torch.all(output[:, :117] == 3) and not output[:, 117:].count_nonzero()
@@ -454,7 +466,8 @@ def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
     )
 
 
-def test_dense_cake_requires_prepared_qkv(monkeypatch):
+@pytest.mark.parametrize("dense_mode", ["cake", "cake_contiguous"])
+def test_dense_cake_requires_prepared_qkv(monkeypatch, dense_mode):
     from sglang.multimodal_gen.runtime import server_args
 
     monkeypatch.setattr(
@@ -464,7 +477,7 @@ def test_dense_cake_requires_prepared_qkv(monkeypatch):
             attention_backend_config=dict(
                 compute_mode="sage_fp8",
                 quantize_before_a2a=False,
-                dense_compute_mode="cake",
+                dense_compute_mode=dense_mode,
             )
         ),
     )

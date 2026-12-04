@@ -113,6 +113,7 @@ def _attention_forward(
     selection: _BlockSelection,
     *,
     softmax_scale: float,
+    contiguous_block_indices: bool,
 ) -> torch.Tensor:
     q_bhsd, k_bhsd, v_bhds, qs, ks = packed
     index, topk, block_counts = selection
@@ -132,7 +133,7 @@ def _attention_forward(
         softmax_scale=softmax_scale,
         out=torch.empty_like(q_bhsd, dtype=torch.bfloat16),
         uniform_block_count=block_counts is None,
-        contiguous_block_indices=False,
+        contiguous_block_indices=contiguous_block_indices,
         backend="cake",
     )
 
@@ -175,6 +176,9 @@ class PreparedSubBlockSageAttention:
         self._softmax_scale = softmax_scale
         self.query_block_mask = query_block_mask
         self._dense = dense
+        self._contiguous_block_indices = (
+            dense and schedule.dense_compute_mode == "cake_contiguous"
+        )
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
         self._fused_prepost = (
             os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
@@ -265,7 +269,11 @@ class PreparedSubBlockSageAttention:
         else:
             selection = self._route_unfused(packed)
         attn = _attention_forward(
-            operands, packed, selection, softmax_scale=self._softmax_scale
+            operands,
+            packed,
+            selection,
+            softmax_scale=self._softmax_scale,
+            contiguous_block_indices=self._contiguous_block_indices,
         )
         output = _output_fused if fused else _output_unfused
         output(attn, out, operands)
@@ -298,7 +306,7 @@ def prepared_subblock_sage_attention_forward(
         or not impl._step_enabled()
         or max_seqlen < impl.schedule.min_seq_len
     )
-    if dense and impl.schedule.dense_compute_mode != "cake":
+    if dense and impl.schedule.dense_compute_mode not in ("cake", "cake_contiguous"):
         dense_impl = getattr(impl, "dense_impl", None)
         if not getattr(dense_impl, "quantize_before_a2a", False):
             return None
