@@ -2385,10 +2385,6 @@ def get_attn_cp_group() -> GroupCoordinator:
     return get_parallel().attn_cp_group
 
 
-def get_dcp_group_no_assert() -> Optional[GroupCoordinator]:
-    return _DCP
-
-
 def get_dcp_group() -> GroupCoordinator:
     return get_parallel().dcp_group
 
