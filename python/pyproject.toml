@@ -180,7 +180,7 @@ foundry = [
 
 # Native pending-queue tree for --schedule-policy peek-lpm.
 peek = [
-  "peek-kv>=0.1.0",
+  "peek-kv>=0.2.0",
 ]
 
 test = [
@@ -204,7 +204,7 @@ test = [
   "pandas",
   "parameterized",
   # For the peek-lpm tests; wheels are Linux x86_64 only.
-  "peek-kv>=0.1.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "peek-kv>=0.2.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "peft>=0.18.0",
   "polars",
   "pytest",
