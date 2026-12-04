@@ -729,12 +729,13 @@ class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if not _is_paged_experts_enabled():
-            if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
-                # fused_op owns the per-expert list; the grouped-matmul copy is dead.
-                release_mega_moe_stacked_weight(layer, weight_prefix)
-            else:
-                weight.data = npu_format_cast(weight.data)
+        if not _is_paged_experts_enabled() and prepare_mega_moe_arch22_weights(
+            layer, weight_prefix, weight.data
+        ):
+            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+            release_mega_moe_stacked_weight(layer, weight_prefix)
+        else:
+            weight.data = npu_format_cast(weight.data)
 
         # Set dispatcher output dtype
         if weight_prefix == "w13":
@@ -838,9 +839,7 @@ class NPUW4A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if _is_paged_experts_enabled():
-            weight.data = self._pack_to_int32(weight.data)
-        elif prepare_mega_moe_arch22_weights(
+        if not _is_paged_experts_enabled() and prepare_mega_moe_arch22_weights(
             layer, weight_prefix, weight.data, packed_int4=True
         ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
@@ -1111,14 +1110,13 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         self._validate_weight_prefix(layer, weight_prefix)
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        if not _is_paged_experts_enabled():
-            if prepare_mega_moe_arch22_weights(
-                layer, weight_prefix, weight.data.transpose(1, 2)
-            ):
-                # fused_op owns the per-expert list; the grouped-matmul copy is dead.
-                release_mega_moe_stacked_weight(layer, weight_prefix)
-            else:
-                weight.data = npu_format_cast(weight)
+        if not _is_paged_experts_enabled() and prepare_mega_moe_arch22_weights(
+            layer, weight_prefix, weight.data.transpose(1, 2)
+        ):
+            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+            release_mega_moe_stacked_weight(layer, weight_prefix)
+        else:
+            weight.data = npu_format_cast(weight)
 
         if weight_prefix == "w13":
             self._set_moe_dispatch_dtype(layer, "bf16")

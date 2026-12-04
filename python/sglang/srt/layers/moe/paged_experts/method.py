@@ -335,8 +335,24 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     def _place(self, layer, num_resident: int, slab, offset: int) -> int:
         """Point the slot tables at ``slab`` from ``offset`` and fill them with experts
         0..K-1 from the host store (as the post-load step leaves them)."""
+        opaque_formats = getattr(self.store, "opaque_formats", {})
         for name, host in self.store.host.items():
             param = getattr(layer, name)
+            if name in opaque_formats:
+                from sglang.kernels.ops.moe.paged_experts_npu import (
+                    npu_alloc_opaque_slot_table,
+                    npu_copy_storage_h2d,
+                )
+
+                row_shape, orig_dtype, npu_fmt = opaque_formats[name]
+                param.data = npu_alloc_opaque_slot_table(
+                    (num_resident, *row_shape), orig_dtype, slab.device, npu_fmt
+                )
+                if not self.tiered:
+                    npu_copy_storage_h2d(
+                        param.data, host[:num_resident], num_rows=num_resident
+                    )
+                continue
             nbytes = num_resident * _row_bytes(host)
             table = slab[offset : offset + nbytes].view(host.dtype)
             param.data = table.view(num_resident, *host.shape[1:])
@@ -454,10 +470,12 @@ def _row_bytes(host: torch.Tensor) -> int:
 
 
 def _slot_table_bytes(method, num_resident: int) -> int:
-    """A layer's slot tables for ``num_resident`` experts, each padded to ``_ALIGN``."""
+    """A layer's ND slot tables for ``num_resident`` experts, each padded to ``_ALIGN``."""
+    opaque_formats = getattr(method.store, "opaque_formats", {})
     return sum(
         -(-num_resident * _row_bytes(h) // _ALIGN) * _ALIGN
-        for h in method.store.host.values()
+        for name, h in method.store.host.items()
+        if name not in opaque_formats
     )
 
 

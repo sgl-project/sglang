@@ -94,6 +94,58 @@ class TestPagedExpertsNPU(unittest.TestCase):
         self.assertIsNotNone(ms_fmt)
         self.assertEqual(ms_fmt.label, "Ascend NPU MoE")
 
+    def test_opaque_nz_layout_and_page_in(self):
+        from sglang.srt.layers.moe.paged_experts.formats import _paged_rows_like
+        from sglang.srt.layers.moe.paged_experts.method import _slot_table_bytes
+        from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
+
+        # Simulate a K=2 layer with w13_weight in FRACTAL_NZ (29) and w13_weight_scale in ND.
+        w13 = torch.nn.Parameter(
+            torch.zeros((2, 16, 8), dtype=torch.bfloat16), requires_grad=False
+        )
+        scale = torch.nn.Parameter(
+            torch.zeros((2, 16, 1), dtype=torch.float32), requires_grad=False
+        )
+        layer = SimpleNamespace(w13_weight=w13, w13_weight_scale=scale)
+
+        with (
+            patch("sglang.srt.utils.is_npu", return_value=True),
+            patch(
+                "sglang.kernels.ops.moe.paged_experts_npu.is_opaque_npu_tensor",
+                side_effect=lambda t: t.data_ptr() == w13.data_ptr(),
+            ),
+            patch(
+                "sglang.kernels.ops.moe.paged_experts_npu.npu_row_nbytes",
+                return_value=512,  # padded NZ row > logical 256 bytes
+            ),
+            patch(
+                "sglang.kernels.ops.moe.paged_experts_npu.get_npu_format",
+                return_value=29,
+            ),
+        ):
+            layout, opaque = _paged_rows_like(
+                layer, ("w13_weight", "w13_weight_scale")
+            )
+
+        self.assertEqual(layout["w13_weight"], ((512,), torch.uint8))
+        self.assertEqual(layout["w13_weight_scale"], ((16, 1), torch.float32))
+        self.assertEqual(opaque["w13_weight"], ((16, 8), torch.bfloat16, 29))
+
+        store = HostExpertStore(layout, num_experts=4)
+        store.opaque_formats = opaque
+
+        # _slot_table_bytes should only count ND tensors for slab allocation.
+        fake_method = SimpleNamespace(store=store)
+        self.assertEqual(_slot_table_bytes(fake_method, num_resident=2), 256)
+
+        with patch(
+            "sglang.kernels.ops.moe.paged_experts_npu.npu_copy_storage_h2d"
+        ) as mock_h2d:
+            store.page_in(layer, loads=[(3, 1)])
+        mock_h2d.assert_called_once()
+        self.assertEqual(mock_h2d.call_args.kwargs["slot_offset"], 1)
+        self.assertTrue(mock_h2d.call_args.kwargs["non_blocking"])
+
 
 if __name__ == "__main__":
     unittest.main()
