@@ -1379,18 +1379,51 @@ def _unread_safetensors_views(
     return views
 
 
+def _file_identity(path: str) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _unread_views_of_opened_file(
+    st_file: str, names: List[str], identity: Optional[Tuple[int, int, int, int]]
+) -> Dict[str, torch.Tensor]:
+    """``_unread_safetensors_views``, or none if the file cannot be mapped again
+    or the path no longer names the file that ``identity`` describes."""
+    try:
+        views = _unread_safetensors_views(st_file, names)
+    except (OSError, RuntimeError, ValueError, KeyError, struct.error) as e:
+        print_warning_once(
+            f"Reading checkpoint shards whole: mapping one for unread views "
+            f"failed ({type(e).__name__})."
+        )
+        return {}
+    if identity is None or _file_identity(st_file) != identity:
+        logger.warning("%s changed while it was opened; reading it whole.", st_file)
+        return {}
+    return views
+
+
 def _safetensors_items(
     st_file: str, defer_read: Optional[Callable[[str], bool]]
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Yield every tensor of a safetensors file. The ones ``defer_read``
     selects are views of the mapped file, so their bytes come off the disk
-    only if the caller uses them."""
+    only if the caller uses them. A shard that cannot be mapped again, or that
+    is replaced while it is opened, is read whole from the ``safe_open`` file."""
+    identity = _file_identity(st_file)
     with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
         names = list(f.keys())
         deferred = [
             name for name in names if defer_read is not None and defer_read(name)
         ]
-        views = _unread_safetensors_views(st_file, deferred) if deferred else {}
+        views = (
+            _unread_views_of_opened_file(st_file, deferred, identity)
+            if deferred
+            else {}
+        )
         for name in names:
             view = views.get(name)
             yield name, view if view is not None else f.get_tensor(name)
