@@ -43,9 +43,8 @@ class _StubCapturer:
         )
 
 
-def _make_processor(mode: DisaggregationMode, req_to_token: torch.Tensor):
+def _make_processor(req_to_token: torch.Tensor):
     proc = object.__new__(SchedulerBatchResultProcessor)
-    object.__setattr__(proc, "disaggregation_mode", mode)
     object.__setattr__(
         proc, "req_to_token_pool", SimpleNamespace(req_to_token=req_to_token)
     )
@@ -109,16 +108,26 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
                     routed_experts_start_len=start_len,
                 )
 
-                p_proc = _make_processor(DisaggregationMode.PREFILL, req_to_token)
-                d_proc = _make_processor(DisaggregationMode.DECODE, req_to_token)
+                p_proc = _make_processor(req_to_token)
+                d_proc = _make_processor(req_to_token)
 
-                with patch(
-                    "sglang.srt.managers.scheduler_components.batch_result_processor.get_global_experts_capturer",
-                    return_value=_StubCapturer(prefill_host),
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler_components.batch_result_processor.current_disaggregation_mode",
+                        return_value=DisaggregationMode.PREFILL,
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.batch_result_processor.get_global_experts_capturer",
+                        return_value=_StubCapturer(prefill_host),
+                    ),
                 ):
                     p_proc._maybe_collect_routed_experts(p_req)
 
                 with (
+                    patch(
+                        "sglang.srt.managers.scheduler_components.batch_result_processor.current_disaggregation_mode",
+                        return_value=DisaggregationMode.DECODE,
+                    ),
                     patch(
                         "sglang.srt.managers.scheduler_components.batch_result_processor.get_global_experts_capturer",
                         return_value=_StubCapturer(decode_host),
@@ -140,9 +149,13 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
         req_to_token = torch.arange(prompt_len + 1, dtype=torch.int32).unsqueeze(0)
         decode_host = torch.full((prompt_len + 1, 2, 2), 77, dtype=torch.int32)
         d_req = _make_req(list(range(prompt_len)), [200], routed_experts_start_len=0)
-        d_proc = _make_processor(DisaggregationMode.DECODE, req_to_token)
+        d_proc = _make_processor(req_to_token)
 
         with (
+            patch(
+                "sglang.srt.managers.scheduler_components.batch_result_processor.current_disaggregation_mode",
+                return_value=DisaggregationMode.DECODE,
+            ),
             patch(
                 "sglang.srt.managers.scheduler_components.batch_result_processor.get_global_experts_capturer",
                 return_value=_StubCapturer(decode_host),
@@ -160,7 +173,6 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
         def _run_arrival(mode: DisaggregationMode, start_len: int):
             queued: list[Req] = []
             sched = object.__new__(Scheduler)
-            sched.disaggregation_mode = mode
             sched.transfer_backend = TransferBackend.MOONCAKE
             sched.max_req_input_len = 1024
             sched.max_req_len = 2048
@@ -223,6 +235,7 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
             publish(
                 ServerArgs(
                     model_path="dummy",
+                    disaggregation_mode=mode.value,
                     enable_return_routed_experts=True,
                     skip_tokenizer_init=True,
                 ),
@@ -237,22 +250,22 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
             return queued[0]
 
         # Valid DECODE requests clamp start_len to prompt length (4).
-        for start in (0, 2, 4):
+        for start in (-1, 0, 2, 4):
             req = _run_arrival(DisaggregationMode.DECODE, start)
             self.assertIsNone(req.to_finish)
             self.assertEqual(req.routed_experts_start_len, 4)
 
         # Invalid start_len is still rejected on DECODE before clamping.
-        for bad_start in (-1, 5):
+        for bad_start in (-2, 5):
             req = _run_arrival(DisaggregationMode.DECODE, bad_start)
             self.assertIsInstance(req.to_finish, FINISH_ABORT)
 
-        # PREFILL and NULL preserve caller start_len unchanged.
+        # PREFILL and NULL preserve caller start_len (resolving -1 to last prompt token).
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.NULL):
-            for start in (0, 2, 4):
+            for start, expected in ((-1, 3), (0, 0), (2, 2), (4, 4)):
                 req = _run_arrival(mode, start)
                 self.assertIsNone(req.to_finish)
-                self.assertEqual(req.routed_experts_start_len, start)
+                self.assertEqual(req.routed_experts_start_len, expected)
 
 
 if __name__ == "__main__":
