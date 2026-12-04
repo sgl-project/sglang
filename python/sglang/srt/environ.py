@@ -1280,6 +1280,12 @@ class Envs:
     # Set this to 1 to stop sglang from clearing an inherited
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
+    # Fold shared_expert_gate into the router GEMM and let aiter topk_gating write
+    # the shared slot; not bit-exact (N=528 GEMM, sigmoid of a bf16 logit).
+    SGLANG_OPT_QWEN_MOE_FUSED_SHARED_TOPK = EnvBool(False)
+    # BF16 lm_head through aiter tgemm on any HIP with aiter (tuned on gfx950), so its
+    # tuned rows apply; torch.matmul only sees hipBLASLt's heuristic.
+    SGLANG_OPT_AITER_LM_HEAD_GEMM = EnvBool(False)
     SGLANG_ROCM_DISABLE_LINEARQUANT = EnvBool(False)
     USE_ROCM_AITER_ROPE_BACKEND = EnvStr("0")
     # Enable dual-stream MoE (shared experts vs routed experts) on the
@@ -2817,6 +2823,9 @@ class Envs:
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
+    # Fuse GDN's gated RMSNorm with out_proj's per-token FP8 quant (Quark FP8 out_proj);
+    # not bit-exact, it quantizes the fp32 norm output instead of its bf16 rounding.
+    SGLANG_OPT_QWEN4_FUSED_GDN_NORM_QUANT = EnvBool(False)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
 
     # ===================================================================

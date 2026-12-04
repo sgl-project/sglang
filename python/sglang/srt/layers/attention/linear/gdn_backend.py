@@ -1080,6 +1080,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         if _is_hip and isinstance(mixed_qkv, torch.Tensor) and mixed_qkv.shape[0] == 0:
             return mixed_qkv.new_zeros((1, 0, layer.num_v_heads, layer.head_v_dim))
+        if _is_hip and isinstance(mixed_qkv, tuple) and mixed_qkv[0].shape[0] == 0:
+            # The fused projection + Conv1D input returns (core_attn_out, z).
+            out = mixed_qkv[0].new_zeros((1, 0, layer.num_v_heads, layer.head_v_dim))
+            return out, out[0]
 
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]

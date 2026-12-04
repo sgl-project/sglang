@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
 from typing import (
@@ -220,6 +222,111 @@ def _use_aiter_topk_gating_softmax(
         and correction_bias is None
         and num_fused_shared_experts == 0
         and packed_out is None
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _aiter_topk_gating_params() -> tuple:
+    """Parameter names of aiter's topk_gating. Since aiter#7874 it is a routed torch
+    custom op (an OpOverloadPacket whose Python signature is (*args, **kwargs)), so
+    fall back to the op schema's argument names."""
+    try:
+        from aiter import topk_gating
+    except (AttributeError, ImportError):
+        return ()
+    try:
+        params = tuple(inspect.signature(topk_gating).parameters)
+    except (TypeError, ValueError):
+        params = ()
+    if params and params != ("args", "kwargs"):
+        return params
+    try:
+        return tuple(a.name for a in topk_gating.default._schema.arguments)
+    except AttributeError:
+        return params
+
+
+@functools.lru_cache(maxsize=1)
+def _aiter_topk_gating_renormalizes_softmax() -> bool:
+    # aiter before #4460 ignores need_renorm for softmax; JIT builds make the
+    # version string unreliable, so probe the signature.
+    params = _aiter_topk_gating_params()
+    return "need_renorm" in params and "score_func" in params
+
+
+def _aiter_topk_gating_softmax_eligible(
+    *,
+    hidden_size: int,
+    hidden_dtype: torch.dtype,
+    num_routed_experts: int,
+    gating_dtype: torch.dtype,
+) -> bool:
+    # fused_topk has no ASM router for (512, 10); topk_gating has an E=512
+    # kernel since aiter#5334. Hidden sizes 8192 (Qwen3.8) and 2560
+    # (Qwen3.8-Flash-Next) limit this to those two models.
+    return (
+        _use_aiter
+        and _use_aiter_topk_gating
+        and _is_gfx95
+        and hidden_size in (2560, 8192)
+        and hidden_dtype == torch.bfloat16
+        and num_routed_experts == 512
+        and gating_dtype == torch.bfloat16
+        and _aiter_topk_gating_renormalizes_softmax()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _aiter_topk_gating_writes_shared_slots() -> bool:
+    # aiter's HERD route (16 <= M <= 128) ignores num_shared_experts and would
+    # leave the shared weight column unwritten.
+    if os.environ.get("AITER_FLYDSL_USE_HERD", "0") == "1":
+        return False
+    return "num_shared_experts" in _aiter_topk_gating_params()
+
+
+def aiter_topk_gating_with_shared_max_rows(
+    *,
+    hidden_size: int,
+    hidden_dtype: torch.dtype,
+    num_routed_experts: int,
+    gating_dtype: torch.dtype,
+) -> int:
+    # Within the bound the routed top-k runs fused_topk's kernel; 0 if unusable.
+    if not (
+        _aiter_topk_gating_softmax_eligible(
+            hidden_size=hidden_size,
+            hidden_dtype=hidden_dtype,
+            num_routed_experts=num_routed_experts,
+            gating_dtype=gating_dtype,
+        )
+        and _aiter_topk_gating_writes_shared_slots()
+    ):
+        return 0
+    return _AITER_TOPK_GATING_MAX_ROWS
+
+
+def aiter_topk_gating_with_shared(
+    *,
+    gating_output: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_shared_experts: int,
+    renormalize: bool,
+) -> None:
+    # Shared weights are sigmoid(logit), unscaled; topk is topk_ids' width, and the
+    # shared id columns after it are never written, so the caller prefills them.
+    from aiter import topk_gating
+
+    topk_gating(
+        topk_weights=topk_weights,
+        topk_indices=topk_ids,
+        gating_output=gating_output,
+        correction_bias=None,
+        need_renorm=renormalize,
+        routed_scaling_factor=1.0,
+        score_func="softmax",
+        num_shared_experts=num_shared_experts,
     )
 
 
