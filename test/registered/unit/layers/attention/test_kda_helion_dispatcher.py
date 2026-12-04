@@ -150,6 +150,9 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
         with (
             patch.object(kda_backend.MambaAttnBackendBase, "__init__", base_init),
             patch.object(kda_backend, "get_exec", return_value=exec_cfg),
+            patch.object(
+                kda_backend, "bound_linear_attn_backends", return_value=backends
+            ),
             patch.object(kda_backend, "check_deterministic_kda", check),
             patch.object(
                 kda_backend,
@@ -162,7 +165,7 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
             ),
         ):
             with self.assertRaises(_StopInit):
-                KDAAttnBackend(SimpleNamespace(linear_attn_backends=backends))
+                KDAAttnBackend(SimpleNamespace())
         return backends
 
     def test_init_checks_the_resolved_settings_in_deterministic_mode(self):
