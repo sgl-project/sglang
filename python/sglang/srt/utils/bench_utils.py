@@ -98,21 +98,16 @@ def bench_kineto(
     if using_nsys:
         return 1
 
-    # Parse the profiling table
+    # Read unformatted profiler events; device times are in microseconds.
     assert isinstance(kernel_names, str) or isinstance(kernel_names, tuple)
     is_tuple = isinstance(kernel_names, tuple)
-    prof_lines = (
-        profiler.key_averages()
-        .table(sort_by="cuda_time_total", max_name_column_width=100)
-        .split("\n")
-    )
+    events = profiler.key_averages()
     kernel_names = (kernel_names,) if isinstance(kernel_names, str) else kernel_names
     assert all([isinstance(name, str) for name in kernel_names])
     # Check if profiler captured any events (can be empty with some CUDA versions)
-    non_empty_lines = [l for l in prof_lines if l.strip() and not l.startswith("-")]
-    if len(non_empty_lines) <= 1:
+    if not events:
         print(
-            "WARNING: Profiler returned empty table — falling back to wall-clock timing"
+            "WARNING: Profiler returned no events — falling back to wall-clock timing"
         )
         import time
 
@@ -124,36 +119,27 @@ def bench_kineto(
         elapsed = (time.perf_counter() - start) / num_tests
         return tuple([elapsed] * len(kernel_names)) if is_tuple else elapsed
 
+    matched_events = [
+        [event for event in events if re.search(name, event.key) is not None]
+        for name in kernel_names
+    ]
     if not with_multiple_kernels:
-        for name in kernel_names:
-            assert (
-                sum([int(re.search(name, line) is not None) for line in prof_lines])
-                == 1
-            ), (
-                f"Errors of the kernel {name} in the profiling table (table: {prof_lines})"
+        for name, matches in zip(kernel_names, matched_events):
+            assert len(matches) == 1, (
+                f"Expected one profiler event for {name!r}, "
+                f"got {[event.key for event in matches]}"
             )
 
     # Save chrome traces
     if trace_path is not None:
         profiler.export_chrome_trace(trace_path)
 
-    # Return average kernel times
-    units = {"ms": 1e3, "us": 1e6, "s": 1}
-    kernel_times = []
-    for name in kernel_names:
-        total_time = 0
-        total_num = 0
-        for line in prof_lines:
-            if re.search(name, line) is not None:
-                time_str = line.split()[-2]
-                num_str = line.split()[-1]
-                for unit, scale in units.items():
-                    if time_str.endswith(unit):
-                        total_time += (
-                            float(time_str.removesuffix(unit)) / scale * int(num_str)
-                        )
-                        total_num += int(num_str)
-                        break
-        kernel_times.append(total_time / total_num)
+    # Weight matched event averages by their invocation counts, then return seconds.
+    kernel_times = [
+        sum(event.device_time_total for event in matches)
+        / sum(event.count for event in matches)
+        / 1e6
+        for matches in matched_events
+    ]
 
     return tuple(kernel_times) if is_tuple else kernel_times[0]
