@@ -365,6 +365,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         policy="wait_complete",
         session=False,
         metrics=None,
+        load_mode="prefetch",
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -384,7 +385,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend = _FakeLinker()
         if swa:
             backend.pools[PoolName.SWA] = object()
-        backend.load_mode = "prefetch"
+        backend.load_mode = load_mode
         backend.prefetch_policy = policy
         backend.prefetch_futures = []
 
@@ -457,6 +458,43 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+
+    def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
+        """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
+        for peer_pages, relookup, hit_tokens, reduced_sizes in (
+            (2, [2, 3], 4, [5, 1]),
+            (2, [], 0, [5, 1]),
+            (3, None, 6, [5]),
+        ):
+            with self.subTest(peer_pages=peer_pages, relookup=relookup):
+                cache, backend, req, _ = self._fixture(swa=True, load_mode="layer_wise")
+                results = iter(([2, 3], relookup))
+                leased = set()
+                reduced = []
+
+                def lookup(rid, transfers):
+                    pages = len(
+                        next(t for t in transfers if t.name == PoolName.KV).keys
+                    )
+                    hits = [p for p in next(results) if p <= pages]
+                    leased.update(hits[-1:])
+                    return hits
+
+                def peer_restores(value, op):
+                    reduced.append(value.numel())
+                    if value.numel() > 1:
+                        num_pages = value.numel() - 2
+                        value[peer_pages + 1 : -1] = 0
+                        value[-1] = min(int(value[-1]), num_pages - peer_pages)
+
+                backend.lookup = lookup
+                cache._all_reduce_attn_groups = peer_restores
+                match = cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]), req=req)
+                )
+                assert match.host_hit_length == hit_tokens
+                assert not hit_tokens or hit_tokens // 2 in leased
+                assert reduced == reduced_sizes
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
@@ -1125,6 +1163,35 @@ class TestUnifiedCacheLinkerPythonBackend(
         self.assertEqual(match.host_hit_length, len(tokens))
         consumer.linker.release_request(req.cache_request_handle)
 
+    def test_pp_published_boundary_loads_only_the_probed_store_range(self):
+        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
+        self.cfg = cfg
+        stored_keys = defaultdict(set)
+        producer, producer_allocator, producer_req_pool = build_fixture(cfg)
+        producer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        producer.init_cache_linker(producer_linker)
+        tokens = list(range(1, 9))
+        self._insert(producer, producer_allocator, producer_req_pool, tokens)
+        producer_linker.complete_next_offload(True)
+        producer.check_hicache_events()
+
+        consumer, _, consumer_req_pool = build_fixture(cfg)
+        consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        consumer.init_cache_linker(consumer_linker)
+        consumer.pp_size, consumer.pp_rank = 2, 1
+        key = RadixKey(array("q", tokens))
+        for store_start, host_hit_length in ((None, 0), (4, 0), (0, len(tokens))):
+            req = self._make_req(consumer_req_pool)
+            req.external_cache_hit_length = len(tokens)
+            req.external_cache_store_start = store_start
+            match = consumer.match_prefix(MatchPrefixParams(key=key, req=req))
+            self.assertEqual(match.device_prefix_len, 0)
+            self.assertEqual(match.host_hit_length, host_hit_length)
+            self.assertEqual(consumer.linker.has_hit(req.rid), bool(host_hit_length))
+            self.assertEqual(req.pp_linker_verdict_end, 0)
+            consumer.linker.release_request(req.cache_request_handle)
+        self.assertEqual(consumer_linker.lookup_calls, [])
+
     def test_failed_split_offload_retries_and_reset_releases_locks(self):
         cfg = CacheConfig(page_size=1, kv_size=64, max_context_len=64)
         self.cfg = cfg
@@ -1585,7 +1652,7 @@ class TestUnifiedCacheLinkerTreeCoreRustBackend(
 
 
 def test_restorable_prefix_intersects_sparse_rank_results():
-    remote_mask = torch.tensor([0, 0, 1, 0, 0], dtype=torch.int)
+    remote_mask = torch.tensor([0, 0, 1, 0, 0, 2], dtype=torch.int)
 
     def intersect_remote_mask(mask, op):
         assert op == torch.distributed.ReduceOp.MIN
@@ -1594,9 +1661,10 @@ def test_restorable_prefix_intersects_sparse_rank_results():
     cache = _cache_for_wrapper(_all_reduce_attn_groups=intersect_remote_mask)
     wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
 
-    hit_pages = wrapper._sync_restorable_prefix([2, 4], num_pages=4, device_hit_pages=0)
-
-    assert hit_pages == 2
+    assert wrapper._sync_restorable_prefix([2, 4], num_pages=4, device_hit_pages=0) == (
+        2,
+        4,
+    )
 
 
 def test_restorable_prefix_ignores_candidates_outside_the_tail():
@@ -1604,16 +1672,16 @@ def test_restorable_prefix_ignores_candidates_outside_the_tail():
     wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
 
     # Candidates at or below the device hit and beyond the tail are dropped.
-    assert (
-        wrapper._sync_restorable_prefix(
-            [1, 2, 3, 5, 9], num_pages=5, device_hit_pages=2
-        )
-        == 5
+    assert wrapper._sync_restorable_prefix(
+        [1, 2, 3, 5, 9], num_pages=5, device_hit_pages=2
+    ) == (5, 5)
+    assert wrapper._sync_restorable_prefix(
+        [1, 2, 9], num_pages=5, device_hit_pages=2
+    ) == (0, 0)
+    assert wrapper._sync_restorable_prefix([], num_pages=5, device_hit_pages=0) == (
+        0,
+        0,
     )
-    assert (
-        wrapper._sync_restorable_prefix([1, 2, 9], num_pages=5, device_hit_pages=2) == 0
-    )
-    assert wrapper._sync_restorable_prefix([], num_pages=5, device_hit_pages=0) == 0
 
 
 def test_async_offload_pins_node_until_completion():
@@ -1946,6 +2014,7 @@ def test_reset_quiesces_backend_before_releasing_pending_locks():
 def test_check_hicache_events_commits_common_rank_results():
     committed = []
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
     cache.linker = SimpleNamespace(
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
