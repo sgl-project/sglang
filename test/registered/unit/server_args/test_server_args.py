@@ -1429,7 +1429,9 @@ class TestModelPathCredentialRedaction(CustomTestCase):
             with self.subTest(tail=tail):
                 argv = ["--port", "30000", "--", *tail]
                 expected_tail = [
-                    "redis://localhost:6379/model" if arg.startswith("redis://") else arg
+                    "redis://localhost:6379/model"
+                    if arg.startswith("redis://")
+                    else arg
                     for arg in tail
                 ]
                 self.assertEqual(
