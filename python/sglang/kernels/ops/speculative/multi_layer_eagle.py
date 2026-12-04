@@ -323,7 +323,10 @@ def _wide_row_softmax_partials_kernel(
     if HAS_TEMPS:
         z = z / tl.load(temperatures_ptr + row)
     m = tl.max(z, axis=0)
-    s = tl.sum(tl.exp(z - m), axis=0)
+    # A block that is all -inf (masked logits, or only padding past vocab) has
+    # no mass; shift by 0 there instead of evaluating -inf - (-inf) = NaN.
+    safe_m = tl.where(m == -float("inf"), 0.0, m)
+    s = tl.sum(tl.exp(z - safe_m), axis=0)
     tl.store(partial_max_ptr + row * nblocks + blk, m)
     tl.store(partial_sum_ptr + row * nblocks + blk, s)
 
