@@ -177,7 +177,10 @@ def hc_combine_logits(
     hidden_size: int,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """HyperConnection combine consuming precomputed gate logits [..., hc_count]."""
+    """HyperConnection combine consuming precomputed gate logits [..., hc_count].
+
+    ``gate_logits`` may have dtype ``residual.dtype`` or ``torch.float32``.
+    """
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     g = _normalize_gate_logits(gate_logits, hc_count)
@@ -202,7 +205,10 @@ def hc_combine_logits_norm(
     combined_out: Optional[torch.Tensor] = None,
     normalized_out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused HyperConnection combine + per-branch GroupedGemmaRMSNorm from gate logits."""
+    """Fused HyperConnection combine + per-branch GroupedGemmaRMSNorm from gate logits.
+
+    ``gate_logits`` may have dtype ``residual.dtype`` or ``torch.float32``.
+    """
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     g = _normalize_gate_logits(gate_logits, hc_count)

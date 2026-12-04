@@ -759,6 +759,51 @@ def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkey
     assert calls == 0
 
 
+@pytest.mark.parametrize("num_tokens", [0, 1, 7, 64])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("strided", [False, True])
+def test_hc_combine_logits_fp32_gate_logits(num_tokens, dtype, strided):
+    """hc_combine_logits(_norm) accepts fp32 gate_logits (e.g. from hc_mix_sm100)."""
+    from sglang.kernels.ops.elementwise.hc_combine import (
+        hc_combine_logits,
+        hc_combine_logits_norm,
+    )
+
+    hc_count, hidden_size = 4, 2560
+    eps = 1e-6
+    torch.manual_seed(17)
+    y = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype)
+    r = torch.randn(num_tokens, hc_count * hidden_size, device="cuda", dtype=dtype)
+    if strided:
+        logits_full = torch.randn(
+            num_tokens, hc_count + 8, device="cuda", dtype=torch.float32
+        )
+        logits = logits_full[:, :hc_count]
+    else:
+        logits = torch.randn(num_tokens, hc_count, device="cuda", dtype=torch.float32)
+    norm_weight = torch.randn(hc_count * hidden_size, device="cuda", dtype=dtype) * 0.1
+
+    out_c = hc_combine_logits(y, r, logits, hc_count, hidden_size)
+    out_cn, out_n = hc_combine_logits_norm(
+        y, r, logits, norm_weight, eps, hc_count, hidden_size
+    )
+
+    gates = 2.0 * torch.sigmoid(logits.float() / hc_count)
+    ref_c = (
+        r.float().unflatten(-1, (hc_count, hidden_size))
+        + y.float().unsqueeze(-2) * gates.unsqueeze(-1)
+    ).flatten(-2).to(dtype)
+    ref_cf = ref_c.float().unflatten(-1, (hc_count, hidden_size))
+    inv_rms = torch.rsqrt(ref_cf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    ref_n = (
+        (ref_cf * inv_rms).flatten(-2) * (1.0 + norm_weight.float())
+    ).to(dtype)
+
+    torch.testing.assert_close(out_c, ref_c, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_cn, ref_c, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_n, ref_n, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     import sys
 

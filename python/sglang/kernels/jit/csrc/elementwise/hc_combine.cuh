@@ -10,6 +10,8 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <type_traits>
+
 namespace sglang {
 
 struct HcCombineParams {
@@ -425,7 +427,13 @@ constexpr uint32_t select_num_threads() {
  * registers and reused across all kHcCount branches, avoiding redundant HBM
  * reads while keeping each branch's RMSNorm reduction within one CTA.
  */
-template <int64_t kHcCount, int64_t kHiddenSize, bool kFuseNorm, bool kUsePDL, typename Float>
+template <
+    int64_t kHcCount,
+    int64_t kHiddenSize,
+    bool kFuseNorm,
+    bool kUsePDL,
+    typename Float,
+    typename GateFloat = Float>
 __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHiddenSize>()) void hc_combine_logits_kernel(
     const HcCombineLogitsParams __grid_constant__ params) {
   using namespace device;
@@ -443,7 +451,7 @@ __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHidde
   const uint32_t tid = threadIdx.x;
 
   const auto y_ptr = pointer::offset<Float>(params.block_output, static_cast<int64_t>(row) * kHiddenSize);
-  const auto logits_ptr = static_cast<const Float*>(params.gate_logits);
+  const auto logits_ptr = static_cast<const GateFloat*>(params.gate_logits);
   const int64_t row_base = static_cast<int64_t>(row) * kHcCount * kHiddenSize;
 
   PDLWaitPrimary<kUsePDL>();
@@ -462,7 +470,12 @@ __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHidde
   const int64_t logit_row_offset = static_cast<int64_t>(row) * params.gate_stride;
 #pragma unroll
   for (uint32_t b = 0; b < static_cast<uint32_t>(kHcCount); ++b) {
-    const float logit = cast<float>(logits_ptr[logit_row_offset + b]);
+    float logit;
+    if constexpr (std::is_same_v<GateFloat, float>) {
+      logit = logits_ptr[logit_row_offset + b];
+    } else {
+      logit = cast<float>(logits_ptr[logit_row_offset + b]);
+    }
     gates[b] = 2.0f / (1.0f + math::exp(-logit / static_cast<float>(kHcCount)));
   }
 
@@ -580,11 +593,21 @@ struct HcCombineLogitsKernel {
         .with_device(device)
         .verify(residual)
         .verify(combined);
-    TensorMatcher({M, kHcCount})
-        .with_strides({gate_stride, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(gate_logits);
+    const auto gate_dtype = gate_logits.dtype();
+    const bool fp32_logits = gate_dtype.code == kDLFloat && gate_dtype.bits == 32 && gate_dtype.lanes == 1;
+    if (fp32_logits) {
+      TensorMatcher({M, kHcCount})
+          .with_strides({gate_stride, 1})
+          .with_dtype<float>()
+          .with_device(device)
+          .verify(gate_logits);
+    } else {
+      TensorMatcher({M, kHcCount})
+          .with_strides({gate_stride, 1})
+          .with_dtype<DType>()
+          .with_device(device)
+          .verify(gate_logits);
+    }
 
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     if (num_tokens == 0) return;
@@ -607,8 +630,13 @@ struct HcCombineLogitsKernel {
         .normalized = nullptr,
         .eps = 0.0f,
     };
-    LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
-        .enable_pdl(kUsePDL)(hc_combine_logits_kernel<kHcCount, kHiddenSize, false, kUsePDL, DType>, params);
+    if (fp32_logits) {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(hc_combine_logits_kernel<kHcCount, kHiddenSize, false, kUsePDL, DType, float>, params);
+    } else {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(hc_combine_logits_kernel<kHcCount, kHiddenSize, false, kUsePDL, DType, DType>, params);
+    }
   }
 
   static void run_norm(
@@ -633,11 +661,21 @@ struct HcCombineLogitsKernel {
         .verify(combined)
         .verify(normalized);
     TensorMatcher({kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(norm_weight);
-    TensorMatcher({M, kHcCount})
-        .with_strides({gate_stride, 1})
-        .with_dtype<DType>()
-        .with_device(device)
-        .verify(gate_logits);
+    const auto gate_dtype = gate_logits.dtype();
+    const bool fp32_logits = gate_dtype.code == kDLFloat && gate_dtype.bits == 32 && gate_dtype.lanes == 1;
+    if (fp32_logits) {
+      TensorMatcher({M, kHcCount})
+          .with_strides({gate_stride, 1})
+          .with_dtype<float>()
+          .with_device(device)
+          .verify(gate_logits);
+    } else {
+      TensorMatcher({M, kHcCount})
+          .with_strides({gate_stride, 1})
+          .with_dtype<DType>()
+          .with_device(device)
+          .verify(gate_logits);
+    }
 
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     if (num_tokens == 0) return;
@@ -662,8 +700,13 @@ struct HcCombineLogitsKernel {
         .normalized = normalized.data_ptr(),
         .eps = eps,
     };
-    LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
-        .enable_pdl(kUsePDL)(hc_combine_logits_kernel<kHcCount, kHiddenSize, true, kUsePDL, DType>, params);
+    if (fp32_logits) {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(hc_combine_logits_kernel<kHcCount, kHiddenSize, true, kUsePDL, DType, float>, params);
+    } else {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(hc_combine_logits_kernel<kHcCount, kHiddenSize, true, kUsePDL, DType, DType>, params);
+    }
   }
 };
 
