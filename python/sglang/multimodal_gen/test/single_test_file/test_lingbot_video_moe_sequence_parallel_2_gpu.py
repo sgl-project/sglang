@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import signal
 import subprocess
 import sys
 import unittest
@@ -189,7 +190,7 @@ class TestLingBotVideoMoeSequenceParallel(CustomTestCase):
         for sp_mode in _SP_MODES:
             with self.subTest(sp_mode=sp_mode):
                 port = str(find_available_port(29500))
-                result = subprocess.run(
+                proc = subprocess.Popen(
                     [
                         sys.executable,
                         "-m",
@@ -201,15 +202,24 @@ class TestLingBotVideoMoeSequenceParallel(CustomTestCase):
                         "--worker",
                         sp_mode,
                     ],
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
                     text=True,
-                    timeout=600,
-                    check=False,
+                    start_new_session=True,
                 )
-                output = result.stdout + result.stderr
-                if result.returncode:
+                try:
+                    output, _ = proc.communicate(timeout=600)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                    raise
+                if proc.returncode:
                     self.fail(
-                        f"{sp_mode} torchrun worker failed ({result.returncode}):\n"
+                        f"{sp_mode} torchrun worker failed ({proc.returncode}):\n"
                         f"{output}"
                     )
                 self.assertIn(f"LINGBOT_SP_PARITY PASS {sp_mode}", output)

@@ -62,12 +62,16 @@ trimmed after the final DiT block before projecting the video tokens.
 Model-level sequence sharding is enabled automatically and cannot be disabled
 when `sp_degree` is greater than one.
 
-Hidden-state traffic grows with `ep_size`. In each MoE block, every rank sends
-each of its local rows to the other `ep_size - 1` ranks as BF16 hidden states,
-BF16 routing weights, and int32 expert ids, and each destination returns one
-FP32 partial per row. Across dispatch and combine, each rank sends about
-`(ep_size - 1) × rows × (6 × hidden_size + 6 × top_k)` bytes per block. Benchmark
-larger degrees and multi-node layouts on the target topology before deployment.
+Hidden-state traffic grows with `ep_size`. In each MoE block under default BF16
+DiT precision, every rank sends each of its local rows to the other
+`ep_size - 1` ranks as BF16 hidden states, BF16 routing weights, and int32
+expert ids, and each destination returns one FP32 partial per row. Across
+dispatch and combine, each rank sends about
+`(ep_size - 1) × rows × (6 × hidden_size + 6 × top_k)` bytes per block in BF16.
+With FP32 DiT precision, dispatched hidden states and routing weights are sent
+in FP32 as well, raising that per-block volume to
+`(ep_size - 1) × rows × (8 × hidden_size + 8 × top_k)` bytes. Benchmark larger
+degrees and multi-node layouts on the target topology before deployment.
 
 For the other parallel axes, see
 [Parallelism in SGLang Diffusion](/docs/sglang-diffusion/parallelism).

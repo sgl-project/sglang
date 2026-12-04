@@ -3961,7 +3961,18 @@ class ServerArgs(DisaggServerArgsMixin):
             elif attr in kwargs:
                 server_args_kwargs[attr] = kwargs[attr]
 
+        pipeline_config = server_args_kwargs.get("pipeline_config")
+        if pipeline_config is not None and cls._pipeline_owns_ep_size(pipeline_config):
+            server_args_kwargs.pop("ep_size", None)
         return cls(**server_args_kwargs)
+
+    @staticmethod
+    def _pipeline_owns_ep_size(pipeline_config: PipelineConfig) -> bool:
+        return (
+            dataclasses.is_dataclass(pipeline_config)
+            and any(f.name == "ep_size" for f in dataclasses.fields(pipeline_config))
+            and not pipeline_config.get_model_deployment_config().supports_expert_parallel
+        )
 
     @staticmethod
     def _reject_retired_args(kwargs: dict[str, Any]) -> None:
@@ -4007,6 +4018,8 @@ class ServerArgs(DisaggServerArgsMixin):
             kwargs["disagg_role"] = RoleType.from_string(kwargs["disagg_role"])
 
         kwargs["pipeline_config"] = PipelineConfig.from_kwargs(kwargs)
+        if cls._pipeline_owns_ep_size(kwargs["pipeline_config"]):
+            kwargs.pop("ep_size", None)
         kwargs["_explicit_arg_names"] = explicit_arg_names
         return cls(**kwargs)
 

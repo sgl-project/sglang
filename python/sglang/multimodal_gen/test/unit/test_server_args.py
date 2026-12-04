@@ -3023,11 +3023,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             "blocks.0.ffn.router.weight": 289_000_000,
         }
 
-        def make_params(fail_tp=False):
+        def make_params(fail_kind=None):
             def params(*_args, name_suffixes=None, **_kwargs):
                 if name_suffixes is None:
                     return sum(weights.values())
-                if fail_tp and ".attn.to_q.weight" in name_suffixes:
+                if fail_kind == "routed" and ".ffn.experts.w1" in name_suffixes:
+                    return None
+                if fail_kind == "tp" and ".attn.to_q.weight" in name_suffixes:
                     return None
                 return sum(
                     count
@@ -3049,27 +3051,16 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             checkpoint_sizes,
             pipeline_class_name,
             component_precisions,
-            fail_tp,
+            fail_kind,
             streams,
             dit_offload,
         ) in (
-            (30, 1, 2, None, None, {}, False, True, None),
-            (50, 1, 2, None, None, {}, False, False, None),
-            (79, 1, 2, sizes, None, {}, False, False, False),
-            (79, 1, 2, sizes, None, {"dit": "fp32"}, False, False, True),
-            (
-                79,
-                1,
-                2,
-                sizes,
-                None,
-                {"transformer": "fp16", "dit": "fp32"},
-                False,
-                False,
-                False,
-            ),
-            (79, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, False, False, True),
-            (140, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, False, False, False),
+            (30, 1, 2, None, None, {}, None, True, None),
+            (50, 1, 2, None, None, {}, None, False, None),
+            (79, 1, 2, sizes, None, {}, None, False, False),
+            (79, 1, 2, sizes, None, {"dit": "fp32"}, None, False, True),
+            (79, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, None, False, True),
+            (140, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, None, False, False),
             (
                 140,
                 1,
@@ -3077,15 +3068,16 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 sizes,
                 "LingBotVideoRefinerPipeline",
                 {"dit": "fp32"},
-                False,
+                None,
                 False,
                 True,
             ),
-            (35.2, 2, 2, None, None, {}, False, True, None),
-            (35.45, 2, 2, None, None, {}, False, False, None),
-            (25, 4, 2, None, None, {}, True, True, None),
-            (50, 2, 1, None, None, {}, True, True, None),
-            (24, 2, 2, None, None, {}, False, True, None),
+            (35.2, 2, 2, None, None, {}, None, True, None),
+            (35.45, 2, 2, None, None, {}, None, False, None),
+            (25, 4, 2, None, None, {}, "routed", True, None),
+            (25, 4, 2, None, None, {}, "tp", True, None),
+            (50, 2, 1, None, None, {}, "tp", True, None),
+            (24, 2, 2, None, None, {}, None, True, None),
         ):
             with self.subTest(
                 available_gb=available_gb,
@@ -3093,7 +3085,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 ep_size=ep_size,
                 pipeline_class_name=pipeline_class_name,
                 component_precisions=component_precisions,
-                fail_tp=fail_tp,
+                fail_kind=fail_kind,
             ):
                 kwargs = {
                     "model_path": "robbyant/lingbot-video-moe-30b-a3b",
@@ -3110,7 +3102,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 args = self._from_dict_with_pipeline_config(
                     LingBotVideoMoEPipelineConfig(),
                     available_memory_gb=available_gb,
-                    dit_parameter_count=Mock(side_effect=make_params(fail_tp)),
+                    dit_parameter_count=Mock(side_effect=make_params(fail_kind)),
                     checkpoint_sizes=checkpoint_sizes,
                     kwargs=kwargs,
                 )
@@ -4620,6 +4612,29 @@ class TestExpertParallelMesh(CustomTestCase):
                 patch.object(current_platform, "is_rocm", return_value=True),
             ):
                 args._validate_expert_parallel()
+
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2PipelineConfig,
+        )
+
+        for num_gpus, ep_size in ((8, 4), (4, None)):
+            with self.subTest(magi2_flat_ep_size=ep_size):
+                with patch(
+                    "sglang.multimodal_gen.registry.get_model_info",
+                    return_value=SimpleNamespace(
+                        pipeline_config_cls=Magi2PipelineConfig
+                    ),
+                ):
+                    args = ServerArgs.from_dict(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            "num_gpus": num_gpus,
+                            "ep_size": ep_size,
+                        }
+                    )
+                self.assertEqual(args.ep_size, 1)
+                self.assertEqual(args.pipeline_config.ep_size, ep_size)
 
     def test_ep_rejects_invalid_configs(self):
         from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType

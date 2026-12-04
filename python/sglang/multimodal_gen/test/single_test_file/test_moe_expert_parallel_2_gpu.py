@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import signal
 import subprocess
 import sys
 import unittest
@@ -362,7 +363,7 @@ def _run_world_test(test_case: CustomTestCase, world: int) -> None:
     if torch.cuda.device_count() < world:
         test_case.skipTest(f"needs {world} GPUs")
     master_port = str(find_available_port(29500))
-    result = subprocess.run(
+    proc = subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -373,14 +374,23 @@ def _run_world_test(test_case: CustomTestCase, world: int) -> None:
             __file__,
             "--worker",
         ],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
-        timeout=600,
-        check=False,
+        start_new_session=True,
     )
-    output = result.stdout + result.stderr
-    if result.returncode:
-        test_case.fail(f"torchrun worker failed ({result.returncode}):\n{output}")
+    try:
+        output, _ = proc.communicate(timeout=600)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        raise
+    if proc.returncode:
+        test_case.fail(f"torchrun worker failed ({proc.returncode}):\n{output}")
     test_case.assertIn("MOE_EP_DISPATCH_PARITY PASS", output)
 
 

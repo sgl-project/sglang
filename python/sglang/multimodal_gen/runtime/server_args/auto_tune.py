@@ -1097,11 +1097,12 @@ class ServerArgsAutoTuner:
         use_tp = tp_size > 1 and bool(tp_suffixes)
         if not use_ep and not use_tp:
             return share
+        fallback_share = 1.0 if use_tp else max(share, 1.0 / ep_size)
         total = dit_parameter_count(
             args.model_path, subfolder=args.model_subfolder, revision=args.revision
         )
         if not total:
-            return share
+            return fallback_share
         routed = 0
         if use_ep:
             routed_count = dit_parameter_count(
@@ -1111,7 +1112,7 @@ class ServerArgsAutoTuner:
                 name_suffixes=ep_suffixes,
             )
             if routed_count is None:
-                return share
+                return fallback_share
             routed = routed_count
         if not use_tp:
             if not routed:
