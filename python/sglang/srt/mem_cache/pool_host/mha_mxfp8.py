@@ -54,6 +54,7 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         write_back_staging: tuple[torch.Tensor, torch.Tensor] | None = None,
         pool_label: str = "kv",
         host_token_capacity: int | None = None,
+        io_backend: str = "kernel",
     ):
         if layout != "page_first":
             raise NotImplementedError(
@@ -93,6 +94,7 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
             write_back_staging=write_back_staging,
             pool_label=pool_label,
             host_token_capacity=host_token_capacity,
+            io_backend=io_backend,
         )
         if self.page_size != buffer_info.page_size:
             raise ValueError(
