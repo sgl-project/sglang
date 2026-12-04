@@ -2821,6 +2821,7 @@ class ServerArgs(DisaggServerArgsMixin):
         )
         parser.add_argument(
             "--bcg-extra-warmup-sampling-params",
+            action="extend",
             type=json.loads,
             nargs="+",
             default=ServerArgs.bcg_extra_warmup_sampling_params,

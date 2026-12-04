@@ -208,17 +208,8 @@ def build_client_warmup_reqs(
     rewarm: bool = False,
     step_limit: int | None = None,
 ) -> list[Req]:
-    configs = [server_args]
-    for overrides in (
-        getattr(server_args, "bcg_extra_warmup_sampling_params", None) or ()
-    ):
-        case = copy(server_args)
-        case.warmup_sampling_params = overrides
-        configs.append(case)
-    warmup_reqs = [
-        req
-        for config in configs
-        for req in build_warmup_reqs(
+    def build_case(config: ServerArgs) -> list[Req]:
+        return build_warmup_reqs(
             config,
             warmup_resolutions=config.warmup_resolutions,
             warmup_input_path=warmup_input_path,
@@ -226,7 +217,14 @@ def build_client_warmup_reqs(
             return_warmup_result=True,
             server_based_warmup=True,
         )
-    ]
+
+    warmup_reqs = build_case(server_args)
+    for overrides in (
+        getattr(server_args, "bcg_extra_warmup_sampling_params", None) or ()
+    ):
+        case = copy(server_args)
+        case.warmup_sampling_params = overrides
+        warmup_reqs.extend(build_case(case))
     if warmup_reqs:
         # include real-path compile prewarms, whose is_warmup is deliberately false
         warmup_reqs[-1].extra["warmup_last"] = True
