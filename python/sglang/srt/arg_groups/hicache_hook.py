@@ -17,6 +17,18 @@ UNIFIED_KEY_SCHEME_STORAGE_BACKENDS = ("file", "mooncake")
 _SHARED_MEMORY_STAGING_GB = 4
 
 
+def validate_hi_engram_config(server_args: Any):
+    """Resolve --hi-engram-config before the dummy-model short circuit.
+
+    The selected storage backend decides CUDA-graph and model constraints, so a
+    config it cannot honor has to fail while arguments resolve, not when the
+    first Engram table is built.
+    """
+    from sglang.srt.mem_cache.engram import resolve_engram
+
+    resolve_engram(resolving_view(server_args))
+
+
 def handle_hicache(server_args: Any):
     """Normalize hicache-related knobs into a valid runtime configuration.
 

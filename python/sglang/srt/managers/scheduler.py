@@ -2340,6 +2340,10 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
+        if get_memory().enable_hi_engram:
+            from sglang.srt.mem_cache.engram import close_engram_store
+
+            close_engram_store()
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()

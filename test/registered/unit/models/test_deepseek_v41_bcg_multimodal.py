@@ -102,6 +102,7 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
             decoder_replay_tail=None,
             engram_kv_stream=None,
             _hoist_engram_kv=lambda *a, **k: None,
+            engram_prefetch=None,
             start_layer=0,
             end_layer=1,
             layers=[layer],

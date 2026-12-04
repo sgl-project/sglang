@@ -4634,10 +4634,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self._subprocess_watchdog is not None:
             self._subprocess_watchdog.stop()
         if self._subprocess_watchdog is not None or self.tokenizer_ipc_name is None:
-            # Ask schedulers to release resources in userspace and exit (see
-            # ShutdownReq), then wait for them before hard-killing the rest.
-            self._dispatch_to_scheduler(ShutdownReq())
-            wait_for_schedulers_to_exit()
+            self.shutdown_schedulers()
         else:
             logger.info(
                 "Drained. The process that launched the schedulers shuts them down."
@@ -4655,6 +4652,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_stop_hook()
             return
         sys.exit(0)
+
+    def shutdown_schedulers(self):
+        """Release scheduler-owned resources before the parent kills children."""
+        if not collect_scheduler_processes():
+            return
+        # Ask schedulers to release resources in userspace and exit (see
+        # ShutdownReq), then wait for them before hard-killing the rest. Engine
+        # shutdown may run after asyncio.run() has closed the event loop. Use a
+        # non-owning synchronous view so delivery needs no asyncio Future.
+        request = ShutdownReq()
+        if self.tokenizer_ipc_name is not None:
+            stamp_http_worker_ipc(request, self.tokenizer_ipc_name)
+        socket = zmq.Socket.shadow(self.send_to_scheduler.underlying)
+        try:
+            sock_send(socket, request, flags=zmq.NOBLOCK)
+        except zmq.ZMQError as exc:
+            logger.warning("Could not queue scheduler shutdown request: %s", exc)
+            return
+        wait_for_schedulers_to_exit()
 
     def force_exit_handler(self):
         """Put some custom force exit logic here."""

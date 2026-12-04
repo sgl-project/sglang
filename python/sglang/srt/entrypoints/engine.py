@@ -130,6 +130,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_memory,
     get_model,
     get_observability,
     get_parallel,
@@ -286,6 +287,7 @@ class Engine(EngineScoreMixin, EngineBase):
     _attached = False
     tokenizer_router: Optional[MultiTokenizerRouter] = None
     _multi_tokenizer_shm = None
+    _drain_engram_workers_on_shutdown = False
 
     def __init__(self, **kwargs):
         """
@@ -363,6 +365,10 @@ class Engine(EngineScoreMixin, EngineBase):
         if tokenizer_manager is not None:
             tokenizer_manager._subprocess_watchdog = subprocess_watchdog
         self.port_args = port_args
+        # When hierarchical Engram is on, the scheduler subprocess owns rank
+        # state (store handles, GPU reader contexts, pinned buffers) that a
+        # SIGKILL would leak; signal it to run release_host_resources() first.
+        self._drain_engram_workers_on_shutdown = get_memory().enable_hi_engram
 
         if isinstance(tokenizer_manager, MultiTokenizerRouter):
             # --tokenizer-worker-num > 1: the router only bridges tokenizer workers to
@@ -1524,7 +1530,13 @@ class Engine(EngineScoreMixin, EngineBase):
                 self._terminate_weight_cache_daemons(daemon_procs)
                 self._weight_cache_daemon_procs = []
 
-            kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
+            try:
+                if self._drain_engram_workers_on_shutdown and isinstance(
+                    self.tokenizer_manager, TokenizerManager
+                ):
+                    self.tokenizer_manager.shutdown_schedulers()
+            finally:
+                kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
         finally:
             if isinstance(self.tokenizer_manager, TokenizerManager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)

@@ -41,6 +41,7 @@ from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+from sglang.srt.mem_cache.engram import resolve_engram
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -172,6 +173,22 @@ def handle_model_specific_adjustments(server_args: Any):
     model_arch = (
         "NemotronForDecision" if nemotron_decision else hf_config.architectures[0]
     )
+    engram = resolve_engram(cfg)
+    if engram is not None:
+        # ModelConfig normalizes the architecture to DeepseekV4ForCausalLM.
+        # Use the preserved model type, as the native Engram resolver does.
+        if hf_config.model_type not in {
+            "deepseek_v41",
+            "qwen4_exp",
+            "qwen4_exp_text",
+        }:
+            raise ValueError(
+                "--enable-hi-engram supports DeepSeek-V4.1 and Qwen4-Exp PLE"
+            )
+        if engram.requires_cuda and not get_platform().is_cuda:
+            raise ValueError(
+                f"{engram.backend} online Engram currently requires NVIDIA CUDA"
+            )
 
     if (
         get_platform().is_npu

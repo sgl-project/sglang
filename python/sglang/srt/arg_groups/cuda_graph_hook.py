@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType
+from sglang.srt.mem_cache.engram import resolve_engram
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -93,6 +94,22 @@ def parse_cuda_graph_config(server_args: Any):
         for key, value in phase_config.items():
             _set(phase, key, value)
 
+    engram = resolve_engram(cfg)
+    if engram is not None and not engram.supports_cuda_graph:
+        for phase in (Phase.DECODE, Phase.PREFILL):
+            settings = getattr(config, phase)
+            if settings.backend == Backend.FULL:
+                if (phase, "backend") in locked:
+                    raise ValueError(
+                        "Engram storage without CUDA-graph support requires breakable "
+                        f"or disabled CUDA graphs; use --cuda-graph-backend-{phase}=breakable"
+                    )
+                settings.backend = Backend.BREAKABLE
+                logger.info(
+                    "Using breakable %s CUDA graphs for the %s Engram backend",
+                    phase,
+                    engram.backend,
+                )
     declare_resolution(
         server_args,
         "_parse_cuda_graph_config",

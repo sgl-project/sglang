@@ -2,6 +2,7 @@
 
 import math
 import os
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -69,7 +70,6 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecision
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
@@ -205,13 +205,28 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     intermediate_state_indices: torch.Tensor | None = None
 
 
+@dataclass
+class _PLEPrefetchState:
+    embeddings: torch.Tensor
+    semantic_tokens: int
+    physical_tokens: int
+    future: Future | None
+
+
 class _BreakablePLEBatch:
     """The live batch's PLE layout for the PLE breaks of one forward. A capture
     records this holder, and ``_breakable_prepare_ple_batch`` refills it at every
     replay."""
 
-    def __init__(self):
+    def __init__(self, capture_batch=None):
+        self.capture_batch = capture_batch
         self.batch: Optional[_PLEBatch] = None
+
+    @property
+    def forward_batch(self):
+        # Prefill supplies a live layout; decode updates fixed capture buffers.
+        context = get_tc_piecewise_forward_context()
+        return self.capture_batch if context is None else context.forward_batch
 
 
 @eager_on_graph(True)
@@ -220,7 +235,7 @@ def _breakable_prepare_ple_batch(
 ):
     holder.batch = _prepare_ple_batch(
         input_ids=input_ids,
-        forward_batch=get_tc_piecewise_forward_context().forward_batch,
+        forward_batch=holder.forward_batch,
         ngram_size=ngram_size,
         ngram_eos_token_id=ngram_eos_token_id,
     )
@@ -230,13 +245,13 @@ def _breakable_prepare_ple_batch(
 def _breakable_ple_prefetch(ple, batch):
     ple.start_prefetch(
         batch=batch.batch,
-        forward_batch=get_tc_piecewise_forward_context().forward_batch,
+        forward_batch=batch.forward_batch,
     )
 
 
 @eager_on_graph(True)
 def _breakable_ple_forward(ple, hidden_states, batch, output):
-    forward_batch = get_tc_piecewise_forward_context().forward_batch
+    forward_batch = batch.forward_batch
     if batch.batch is None:
         # Idle batch replayed as a dummy extend: join the collective, add nothing.
         ple.forward_idle(forward_batch)
@@ -256,10 +271,7 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
 
 @eager_on_graph(True)
 def _breakable_commit_ple_batch(batch):
-    _commit_ple_batch(
-        batch=batch.batch,
-        forward_batch=get_tc_piecewise_forward_context().forward_batch,
-    )
+    _commit_ple_batch(batch=batch.batch, forward_batch=batch.forward_batch)
 
 
 def _prepare_ple_batch(
@@ -701,15 +713,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             and not self.use_attn_tp_ngram
         )
         ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
-        offload_embedding = bool(config.ple_offload_embedding)
-        if get_memory().enable_hi_engram:
-            embedding_cls = HiCacheVocabParallelEmbedding
-        else:
-            embedding_cls = VocabParallelEmbedding
+        hi_engram = get_memory().enable_hi_engram
+        offload_embedding = config.ple_offload_embedding or hi_engram
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
-            ngram_embedding = embedding_cls(
+            ngram_embedding = VocabParallelEmbedding(
                 padded_vocab_size,
                 self.head_dim_per_ngram,
                 params_dtype=(
@@ -724,7 +733,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_embedding.register_buffer(
             "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
         )
-        if offload_embedding and not get_memory().enable_hi_engram:
+        if hi_engram:
+            ngram_embedding = Qwen4ExpHiCacheEmbedding(
+                ngram_embedding,
+                table_id=f"{ngram_prefix}/rows",
+            )
+        elif offload_embedding:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
@@ -975,14 +989,8 @@ def _gather_ple_embedding_from_pinned_kernel(
     )
 
 
-class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
-    """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
-
-    The table stays in its checkpoint storage dtype (fp8 with a per-tensor
-    weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit bf16.
-
-    The source weight may be on the meta device; only its metadata is used.
-    """
+class Qwen4ExpOffloadedEmbedding(VocabParallelEmbedding):
+    """Preserve PLE checkpoint metadata for offloaded tables."""
 
     _COPIED_ATTRIBUTES = (
         "quant_config",
@@ -1006,9 +1014,6 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     def __init__(
         self,
         embedding: VocabParallelEmbedding,
-        *,
-        backend: str = "pinned",
-        table_dir: Optional[str] = None,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1029,7 +1034,67 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # The unquantized CUDA post-load hook is a no-op. Exclude this CPU-only
         # table so the generic loader does not stage it back to GPU unnecessarily.
         self.quant_method = None
+        self.output_dtype = torch.bfloat16
 
+        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+
+    def reduce(self, output):
+        if (
+            output.numel()
+            and self.tp_size > 1
+            and not get_attn_tp_context().input_scattered
+        ):
+            if self.use_attn_tp_group:
+                return attn_tp_all_reduce(output)
+            return tensor_model_parallel_all_reduce(output)
+        return output
+
+    def allocate_output(self, shape, device):
+        allocation = nullcontext()
+        if self.tp_size > 1:
+            allocation = use_symmetric_memory(
+                get_parallel().tp_group, disabled=not is_allocation_symmetric()
+            )
+        with allocation, torch.inference_mode(False):
+            return torch.empty(shape, dtype=self.output_dtype, device=device)
+
+    def gather(self, ids, out=None):
+        shape = (*ids.shape, self.embedding_dim)
+        if out is None:
+            out = self.allocate_output(shape, ids.device)
+        elif (
+            out.shape != shape
+            or out.dtype != self.output_dtype
+            or out.device != ids.device
+        ):
+            raise ValueError("Invalid Engram prefetch output shape, dtype or device")
+        self._gather_into(ids, out)
+        return out
+
+    def _gather_into(self, ids, out):
+        raise NotImplementedError
+
+    def forward(self, input_ids):
+        return self.reduce(self.gather(input_ids))
+
+
+class Qwen4ExpPinnedHostEmbedding(Qwen4ExpOffloadedEmbedding):
+    """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
+
+    The table stays in its checkpoint storage dtype (fp8 with a per-tensor
+    weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit bf16.
+
+    The source weight may be on the meta device; only its metadata is used.
+    """
+
+    def __init__(
+        self,
+        embedding: VocabParallelEmbedding,
+        *,
+        backend: str = "pinned",
+        table_dir: Optional[str] = None,
+    ) -> None:
+        super().__init__(embedding)
         source_weight = embedding.weight
         host_table = allocate_ple_host_table(
             shape=source_weight.shape,
@@ -1069,42 +1134,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         else:
             self._file_prefetcher = make_ple_file_prefetcher(host_table)
         self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
-        # The scale is tiny; keep it with the model instead of offloading it
-        # with the table.
-        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
 
-    def allocate_output(
-        self, shape: Tuple[int, ...], device: torch.device
-    ) -> torch.Tensor:
-        allocation_context = nullcontext()
-        if self.tp_size > 1:
-            allocation_context = use_symmetric_memory(
-                get_parallel().tp_group, disabled=not is_allocation_symmetric()
-            )
-        with allocation_context, torch.inference_mode(False):
-            # The gather kernel emits bf16 rows regardless of the table dtype.
-            return torch.empty(shape, dtype=torch.bfloat16, device=device)
-
-    def gather(
-        self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
-        expected_shape = (*input_ids.shape, self.embedding_dim)
-        if out is None:
-            output = self.allocate_output(expected_shape, input_ids.device)
-        else:
-            if tuple(out.shape) != expected_shape:
-                raise ValueError(
-                    f"invalid PLE prefetch output shape: {tuple(out.shape)} != "
-                    f"{expected_shape}"
-                )
-            if out.dtype != torch.bfloat16 or out.device != input_ids.device:
-                raise ValueError(
-                    "PLE prefetch output must be bfloat16 on the id device"
-                )
-            output = out
-
+    def _gather_into(self, input_ids: torch.Tensor, output: torch.Tensor) -> None:
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
             table, ids = self.weight, flat_ids
@@ -1133,7 +1166,6 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 is_fp8=self.weight.dtype == torch.float8_e4m3fn,
                 BLOCK_D=self._block_d,
             )
-        return output
 
     def _gathers_on_host(self, flat_ids: torch.Tensor) -> bool:
         """A prefill-sized gather from the file-backed table reads its rows on the host when
@@ -1173,15 +1205,55 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
         return staged, local.pin_memory().to(device, non_blocking=True)
 
-    def reduce(self, output: torch.Tensor) -> torch.Tensor:
-        if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
-            if self.use_attn_tp_group:
-                return attn_tp_all_reduce(output)
-            return tensor_model_parallel_all_reduce(output)
-        return output
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.reduce(self.gather(input_ids))
+class Qwen4ExpHiCacheEmbedding(Qwen4ExpOffloadedEmbedding):
+    """Storage-backed PLE table with the original TP ownership."""
+
+    def __init__(self, embedding, *, table_id):
+        super().__init__(embedding)
+        from sglang.srt.mem_cache.engram.table import HiCacheEngramTable
+
+        table_dtype = embedding.weight.dtype
+        self.read_stream = None
+        self.storage = HiCacheEngramTable(
+            table_id=table_id,
+            layout=f"qwen4-ple-v1/{table_dtype}/dim{self.embedding_dim}",
+            num_rows=self.org_vocab_size,
+            columns={"weight": (self.embedding_dim, table_dtype)},
+            owned_range=(
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+            ),
+        )
+        self.weight = nn.Parameter(
+            torch.empty((0, self.embedding_dim), dtype=table_dtype, device="cpu"),
+            requires_grad=False,
+        )
+        del embedding.weight
+
+    def copy_rows(self, packed, out):
+        out.copy_(packed.view(self.weight.dtype))
+
+    def _gather_into(self, input_ids, output):
+        if not self.storage.supports_cuda_graph:
+            self._gather_cpu(input_ids, output)
+            return
+        if not input_ids.is_cuda:
+            self.storage.lookup_into(input_ids, output, convert_rows=self.copy_rows)
+            return
+        current = torch.cuda.current_stream(input_ids.device)
+        stream = self.read_stream or current
+        if stream != current:
+            stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            self.storage.lookup_into(input_ids, output, convert_rows=self.copy_rows)
+            output.record_stream(stream)
+        if stream != current:
+            current.wait_stream(stream)
+
+    @eager_on_graph
+    def _gather_cpu(self, input_ids, output):
+        self.storage.lookup_into(input_ids, output, convert_rows=self.copy_rows)
 
 
 class Qwen4ExpPLELayer(nn.Module):
@@ -1253,12 +1325,10 @@ class Qwen4ExpPLELayer(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.conv1d.weight)
-        self._prefetch_stream = (
-            torch.get_device_module().Stream() if config.ple_offload_embedding else None
-        )
+        self._prefetch_stream = None
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None
-        self._prefetch_state = None
+        self._prefetch_state: _PLEPrefetchState | None = None
 
     def _apply_ple_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
         y = norm(x.flatten(-2, -1))
@@ -1462,8 +1532,7 @@ class Qwen4ExpPLELayer(nn.Module):
     def _get_prefetch_buffer(
         self, lookup_tokens: int, lookup_ids: torch.Tensor
     ) -> torch.Tensor:
-        # Breakable replays keep capture mode on but prefetch inside an eager
-        # break with live token counts, so only real capture uses graph buffers.
+        # Breakable replay uses the eager buffer for live token counts.
         if get_is_capture_mode() and not is_in_breakable_cuda_graph():
             buffer = self._graph_prefetch_buffers.get(lookup_tokens)
             if buffer is None:
@@ -1482,7 +1551,7 @@ class Qwen4ExpPLELayer(nn.Module):
         batch: Optional[_PLEBatch],
         forward_batch: ForwardBatch,
     ) -> None:
-        """Gather PLE rows via UVA while the preceding decoder layer runs."""
+        """Gather the next layer's PLE rows while the preceding layer runs."""
         if self._prefetch_stream is None:
             return
         if self._prefetch_state is not None:
@@ -1508,27 +1577,45 @@ class Qwen4ExpPLELayer(nn.Module):
         output_view = prefetched.view(lookup_tokens, self.ple_embedding.ngram_heads, -1)
         offloaded_embedding = self.ple_embedding.ngram_embedding
 
+        future = None
         stream = self._prefetch_stream
         stream.wait_stream(torch.get_device_module().current_stream())
         lookup_ids.record_stream(stream)
         with torch.get_device_module().stream(stream):
-            offloaded_embedding.gather(lookup_ids, out=output_view)
-        self._prefetch_state = prefetched, semantic_tokens, physical_tokens
+            if (
+                isinstance(offloaded_embedding, Qwen4ExpHiCacheEmbedding)
+                and not offloaded_embedding.storage.supports_cuda_graph
+            ):
+                future = offloaded_embedding.storage.prefetch_rows_async(
+                    lookup_ids, stream
+                )
+            else:
+                offloaded_embedding.gather(lookup_ids, out=output_view)
+        self._prefetch_state = _PLEPrefetchState(
+            prefetched, semantic_tokens, physical_tokens, future
+        )
 
     def _consume_prefetched_embeddings(
         self, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        if self._prefetch_state is None:
+        state = self._prefetch_state
+        if state is None:
             raise RuntimeError("PLE prefetch state is missing")
-        embeddings, semantic_tokens, physical_tokens = self._prefetch_state
+        embeddings = state.embeddings
+        if state.future is not None:
+            packed = state.future.result()
+            with torch.cuda.stream(self._prefetch_stream):
+                self.ple_embedding.ngram_embedding.copy_rows(
+                    packed, embeddings.view(*packed.shape[:-1], -1)
+                )
         torch.get_device_module().current_stream().wait_stream(self._prefetch_stream)
         embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
         embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
         embeddings = self.ple_embedding._finish_embedding_lookup(
             embeddings,
-            semantic_tokens,
+            state.semantic_tokens,
             forward_batch,
-            physical_tokens,
+            state.physical_tokens,
         )
         self._prefetch_state = None
         return embeddings
@@ -1914,7 +2001,7 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _add_ple_embedding(self, residual: torch.Tensor) -> torch.Tensor:
         forward_batch, ple_batch = self._ple_forward_batch, self._ple_batch
-        if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
+        if isinstance(ple_batch, _BreakablePLEBatch):
             output = torch.empty_like(residual)
             _breakable_ple_forward(
                 ple=self.ple, hidden_states=residual, batch=ple_batch, output=output
@@ -2304,6 +2391,29 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
         )
+        self._remote_ple_cpu = False
+        read_stream = None
+        for layer_id in range(self.start_layer, self.end_layer):
+            ple = self.layers[layer_id].ple
+            if ple is None:
+                continue
+            embedding = ple.ple_embedding.ngram_embedding
+            if isinstance(embedding, Qwen4ExpHiCacheEmbedding):
+                if not embedding.storage.supports_cuda_graph:
+                    self._remote_ple_cpu = True
+                    # The host-issued read returns owned rows, so this layer only
+                    # needs its own side stream to hide the blocking wait.
+                    ple._prefetch_stream = torch.get_device_module().Stream()
+                    continue
+                if embedding.storage.reuses_lookup_buffer:
+                    # Convert rows before the next layer reuses the reader buffer;
+                    # one stream shared by every layer orders those borrows.
+                    if read_stream is None:
+                        read_stream = torch.cuda.Stream()
+                    embedding.read_stream = ple._prefetch_stream = read_stream
+                    continue
+            if config.ple_offload_embedding:
+                ple._prefetch_stream = torch.get_device_module().Stream()
         self.ple_ngram_size = int(config.ngram_size) if self.has_ple else None
         self.ple_ngram_eos_token_id = (
             int(config.eos_token_id) if self.ple_ngram_size is not None else None
@@ -2364,11 +2474,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         breakable_ple = (
             self.has_ple
             and is_in_breakable_cuda_graph()
-            and forward_batch.forward_mode.is_extend()
+            and (forward_batch.forward_mode.is_extend() or self._remote_ple_cpu)
         )
         ple_batch = None
         if breakable_ple:
-            ple_batch = _BreakablePLEBatch()
+            ple_batch = _BreakablePLEBatch(forward_batch)
             _breakable_prepare_ple_batch(
                 input_ids=input_ids,
                 ngram_size=self.ple_ngram_size,
@@ -2727,6 +2837,16 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if ple_mod is None:
                 return False
             emb = ple_mod.ngram_embedding
+            if isinstance(emb, Qwen4ExpHiCacheEmbedding):
+                shard_size = (
+                    emb.org_vocab_size + ple_num_sync_shards - 1
+                ) // ple_num_sync_shards
+                start = shard_idx * shard_size
+                emb.storage.load_checkpoint_component(
+                    "weight", loaded_weight, start=start
+                )
+                loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
+                return True
             if (
                 loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn
@@ -2978,6 +3098,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
 
         for module in self.modules():
+            if isinstance(module, Qwen4ExpHiCacheEmbedding):
+                module.storage.initialize()
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 

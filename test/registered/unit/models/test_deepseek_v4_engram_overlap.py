@@ -99,14 +99,19 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
 
             def __init__(self):
                 super().__init__()
-                self.embed_rows = Mock(
-                    side_effect=lambda h, fb, cp: h.unsqueeze(-1).float() + 1.0
-                )
+                self.pending_rows = None
+                self.embed_rows = Mock(side_effect=self.consume_rows)
                 self.project = Mock(side_effect=lambda emb: emb * 2.0)
                 self.gate = Mock(
                     side_effect=lambda residual, kv, **kw: residual + kv.unsqueeze(1)
                 )
                 self.forward_calls = 0
+
+            def consume_rows(self, hashes, forward_batch, cp):
+                if self.pending_rows is not None:
+                    rows, self.pending_rows = self.pending_rows, None
+                    return rows
+                return hashes.unsqueeze(-1).float() + 1.0
 
             def forward(self, residual, hashes, forward_batch, **kwargs):
                 self.forward_calls += 1
@@ -131,7 +136,7 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 )
                 return stream.record(hidden_states.residual + 1.0, update)
 
-        def run_forward(mode, use_side_stream):
+        def run_forward(mode, use_side_stream, use_prefetch=False):
             engram = EngramStub()
             model = deepseek_v4.DeepseekV4Model.__new__(deepseek_v4.DeepseekV4Model)
             torch.nn.Module.__init__(model)
@@ -147,6 +152,14 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 wait_stream=Mock(), record_event=Mock(return_value=kv_ready)
             )
             model.engram_kv_stream = side_stream if use_side_stream else None
+
+            def prefetch(hash_ids):
+                self.assertIsNone(engram.pending_rows)
+                engram.pending_rows = hash_ids[:, 0].unsqueeze(-1).float() + 1.0
+
+            model.engram_prefetch = (
+                SimpleNamespace(start=prefetch) if use_prefetch else None
+            )
             positions = torch.arange(2)
             batch = SimpleNamespace(
                 positions=positions,
@@ -204,6 +217,13 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 side_on.wait_stream.assert_called_once_with(cur_on)
                 cur_on.wait_event.assert_called_once_with(kv_ready)
                 torch.testing.assert_close(out_off, out_on)
+
+                # Starting prefetch after hoisting leaves rows unconsumed and
+                # makes the next forward fail or reuse the previous batch's rows.
+                for use_side_stream in (False, True):
+                    prefetched = run_forward(mode, use_side_stream, use_prefetch=True)
+                    torch.testing.assert_close(prefetched[0], out_off)
+                    self.assertIsNone(prefetched[3].pending_rows)
 
 
 if __name__ == "__main__":

@@ -86,6 +86,42 @@ def test_engram_gather_peer_decodes_packed_mxfp4() -> None:
         _assert_bits_equal(out, expected)
 
 
+@pytest.mark.parametrize("mxfp4", [False, True])
+@pytest.mark.parametrize("count", [0, 1, 24, 1023, 1024, 4099])
+def test_contiguous_dequantize_eager_and_graph(mxfp4: bool, count: int) -> None:
+    from sglang.kernels.ops.embeddings.engram_gather import engram_dequantize
+
+    packed, exps = _packed_table(rows=max(count, 64))
+    table = packed if mxfp4 else unpack_mxfp4_rows(packed)
+    raw = torch.cat([table.view(torch.uint8), exps], dim=1)[:count]
+    out = torch.empty((count, _DIM), device="cuda", dtype=torch.bfloat16)
+
+    def check():
+        values = raw[:, : table.shape[1]]
+        scales = raw[:, table.shape[1] :]
+        expected = (
+            _reference(values, scales)
+            if mxfp4
+            else (
+                values.view(torch.float8_e4m3fn).float()
+                * torch.exp2(scales.float() - 127).repeat_interleave(_BLOCK, -1)
+            ).bfloat16()
+        )
+        _assert_bits_equal(out, expected)
+
+    engram_dequantize(raw, out, _BLOCK, mxfp4=mxfp4)
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        engram_dequantize(raw, out, _BLOCK, mxfp4=mxfp4)
+    for step in range(3):
+        raw.copy_(raw.roll(7, dims=0))
+        if count:
+            raw[step % count].zero_()
+        graph.replay()
+        check()
+
+
 @pytest.mark.parametrize("rows_per_program", [2, 8, 16])
 @pytest.mark.parametrize("mxfp4", [False, True])
 @pytest.mark.parametrize("sort_ids", [False, True])

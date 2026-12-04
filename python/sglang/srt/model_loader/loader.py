@@ -13,6 +13,7 @@ import fnmatch
 import gc
 import glob
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -45,6 +46,7 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.mem_cache.engram.checkpoint import has_engram_weights
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -54,6 +56,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_memory,
     get_model,
     get_parallel,
     get_server_args,
@@ -721,7 +724,20 @@ class DefaultModelLoader(BaseModelLoader):
             tuple(hf_weights_files),
         )
 
-        if self.load_config.load_format == LoadFormat.NPCACHE:
+        defer_engram = use_safetensors and get_memory().enable_hi_engram
+        deferred_files = []
+        if defer_engram and self.load_config.load_format in (
+            LoadFormat.INSTANTTENSOR,
+            LoadFormat.FASTSAFETENSORS,
+        ):
+            # Whole-file accelerator loaders cannot skip individual tensor payloads.
+            deferred_files = [p for p in hf_weights_files if has_engram_weights(p)]
+            deferred_set = set(deferred_files)
+            hf_weights_files = [p for p in hf_weights_files if p not in deferred_set]
+
+        if deferred_files and not hf_weights_files:
+            weights_iterator = iter(())
+        elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
             weights_iterator = np_cache_weights_iterator(
@@ -796,6 +812,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    defer_engram=defer_engram,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -809,6 +826,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    defer_engram=defer_engram,
                 )
 
         else:
@@ -826,6 +844,17 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)
+
+        if deferred_files:
+            weights_iterator = itertools.chain(
+                weights_iterator,
+                safetensors_weights_iterator(
+                    deferred_files,
+                    disable_mmap=get_model().weight_loader_disable_mmap,
+                    drop_cache_after_load=get_model().weight_loader_drop_cache_after_load,
+                    defer_engram=True,
+                ),
+            )
 
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(
@@ -924,6 +953,10 @@ class DefaultModelLoader(BaseModelLoader):
         weight_files = sorted(
             {path for source in resolved_sources for path in source.weight_files}
         )
+        if get_memory().enable_hi_engram:
+            weight_files = [
+                path for path in weight_files if not has_engram_weights(path)
+            ]
         return _prefetch_all_checkpoints(weight_files, num_threads=num_threads)
 
     def initialize_model_for_startup(

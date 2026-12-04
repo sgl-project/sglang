@@ -29,6 +29,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
     BaseBreakableGraphBackend,
@@ -158,7 +159,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
         )
         size = shape_key.size
-        if self._shared_output_buffer is None:
+        # Decode returns logits plus optional auxiliary/metadata fields. Retain
+        # the capture-owned result, as FullCudaGraphBackend does, rather than
+        # treating every field as a token matrix in a shared prefill buffer.
+        retain_output = isinstance(warmup_out, LogitsProcessorOutput)
+        if retain_output and self._debug_eager:
+            raise ValueError("Debug eager BCG does not support LogitsProcessorOutput")
+        if not retain_output and self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
@@ -196,9 +203,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             else:
                 out = forward_fn()
                 out_rows = self._output_rows(out, size)
-                self._copy_output_to_buffer(out, buffer, out_rows)
+                if not retain_output:
+                    self._copy_output_to_buffer(out, buffer, out_rows)
 
-        stored = self._slice_output(buffer, out_rows)
+        stored = out if retain_output else self._slice_output(buffer, out_rows)
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.

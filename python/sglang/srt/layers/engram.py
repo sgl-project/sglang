@@ -17,7 +17,7 @@ import mmap
 import os
 import re
 import time
-from typing import Optional, Protocol, Tuple
+from typing import Optional, Protocol, Sequence, Tuple
 
 import msgspec
 import numpy as np
@@ -27,6 +27,7 @@ from torch import nn
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
+    engram_dequantize,
     engram_gather,
     engram_rows_to_token_major,
     unpack_mxfp4_rows,
@@ -84,9 +85,11 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_memory,
     get_model,
     get_parallel,
     get_serving,
+    get_stream,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
@@ -212,7 +215,8 @@ class EngramLayout(msgspec.Struct, frozen=True):
     max_ngram_size: int
     layer_ids: tuple[int, ...]
     num_embeddings: tuple[int, ...]
-    primes: tuple[tuple[tuple[int, ...], ...], ...]  # [layer][n-gram size][head]
+    # [layer][n-gram size][head]
+    primes: tuple[tuple[tuple[int, ...], ...], ...]
     n_heads: int
     head_dim: int
 
@@ -1396,8 +1400,8 @@ class EngramEmbedding(nn.Module):
     the peers' shards in place or keep the rows in host memory instead, as one
     shard per rank or one copy per node on CUDA/HIP (see _HostTable), or
     behind the node-shared acc_offload pool (EngramTableBackend) on NPU
-    A3/A5. Loading is sharded in every layout: a rank writes only its own row
-    range.
+    A3/A5. For HiCache, the publisher packs complete checkpoint rows and
+    each rank looks up its range. Native loading is sharded by rank.
     """
 
     def __init__(
@@ -1416,6 +1420,7 @@ class EngramEmbedding(nn.Module):
         self.mxfp4 = mxfp4
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
+        self.storage = None
         self.host_table: Optional[_HostTable] = None
         self._offload_backend: Optional[EngramTableBackend] = None
         # Engram.forward reads it before every lookup; the offload route never
@@ -1457,11 +1462,39 @@ class EngramEmbedding(nn.Module):
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
         self.rows = row_end - self.row_start
+        if get_memory().enable_hi_engram:
+            if storage is not None:
+                raise ValueError(
+                    "HiCache Engram does not support INT8 checkpoint tables"
+                )
+            from sglang.srt.mem_cache.engram.table import HiCacheEngramTable
+
+            self.storage = HiCacheEngramTable(
+                table_id=f"layer{layer_id}/rows",
+                layout=f"deepseek-engram-v2/{'mxfp4' if mxfp4 else 'fp8'}/dim{dim}",
+                num_rows=num_embeddings,
+                columns={
+                    "weight": (self.row_bytes, _table_dtype(mxfp4)),
+                    "scale": (dim // FP8_BLOCK_SIZE, torch.float8_e8m0fnu),
+                },
+                owned_range=(self.row_start, row_end),
+            )
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
-        if config.replication == EngramReplication.GROUP_SHARDS:
+        if self.storage is not None:
+            # Checkpoint loader handles these names, but online lookup retains
+            # no local full-table allocation (CPU, GPU or peer mapping).
+            self.weight = nn.Parameter(
+                torch.empty(0, self.row_bytes, dtype=_table_dtype(mxfp4)),
+                requires_grad=False,
+            )
+            self.scale = nn.Parameter(
+                torch.empty(0, dim // FP8_BLOCK_SIZE, dtype=torch.float8_e8m0fnu),
+                requires_grad=False,
+            )
+        elif config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
                 dim,
@@ -1539,7 +1572,8 @@ class EngramEmbedding(nn.Module):
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
         self.host_table = _HostTable(
             replication,
-            max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
+            # mmap requires storage even for an empty shard.
+            max(1, w_bytes + s_bytes),
             f"sglang_engram_{layer_id}",
             get_parallel().tp_group,
         )
@@ -1574,6 +1608,10 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        if self.storage is not None:
+            component = "weight" if param is self.weight else "scale"
+            self.storage.load_checkpoint_component(component, loaded_weight)
+            return
         if self.weight.dtype == torch.int8:
             if param is self.scale:
                 if loaded_weight.dtype not in (torch.float8_e8m0fnu, torch.uint8):
@@ -1610,6 +1648,8 @@ class EngramEmbedding(nn.Module):
         if self._offload_backend is not None:
             self._offload_backend.finish_load(label)
             return
+        if self.storage is not None:
+            self.storage.initialize()
         if self.peer is not None:
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
@@ -1719,6 +1759,10 @@ class EngramEmbedding(nn.Module):
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
             return self.new_rows(indices).zero_()
+        if self.storage is not None:
+            if self.storage.supports_cuda_graph:
+                return self._remote_rows(indices)
+            return self._remote_rows_eager(indices)
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
@@ -1759,6 +1803,28 @@ class EngramEmbedding(nn.Module):
 
     def _sorts_host_reads(self, indices: torch.Tensor) -> bool:
         return self._sort_host_reads and indices.numel() >= _MIN_SORTED_HOST_READS
+
+    @eager_on_graph(
+        output_factory=lambda self, indices: self.new_rows(indices), pass_output=True
+    )
+    def _remote_rows_eager(
+        self, indices: torch.Tensor, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        return self._remote_rows(indices, out=out)
+
+    def _remote_rows(
+        self, indices: torch.Tensor, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        # Each rank contributes its owned rows to the same collective as native lookup.
+        if out is None:
+            out = self.new_rows(indices)
+        if not indices.numel():
+            return out
+        self.storage.lookup_into(indices, out, convert_rows=self._dequantize_rows)
+        return out
+
+    def _dequantize_rows(self, packed: torch.Tensor, dest: torch.Tensor) -> None:
+        engram_dequantize(packed, dest, FP8_BLOCK_SIZE, mxfp4=self.mxfp4)
 
     def _dp_sharded_lookup(
         self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
@@ -1988,6 +2054,8 @@ class Engram(nn.Module):
             layout=layout,
             storage=storage,
         )
+        self._prefetched_rows = None
+        self._prefetch_ready = None
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(
             n_hash_cols * layout.head_dim,
@@ -1998,6 +2066,28 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+
+    @property
+    def rows_prefetchable(self) -> bool:
+        """Whether the lookup is stream-ordered storage I/O that can start early."""
+        storage = self.embed.storage
+        return storage is not None and storage.supports_cuda_graph
+
+    def prefetch_rows(self, hash_ids: torch.Tensor, stream: torch.cuda.Stream):
+        """Fetch local rows on an ordered stream; keep collectives at consumption.
+
+        EngramPrefetch forks the stream and uses it for every layer.
+        _owned_rows dequantizes into an owned tensor before another lookup can
+        overwrite the storage backend's borrowed byte buffers.
+        """
+        if self._prefetched_rows is not None:
+            raise RuntimeError("Consume prefetched Engram rows before reuse")
+        if self._prefetch_ready is None:
+            self._prefetch_ready = torch.cuda.Event()
+        hash_ids.record_stream(stream)
+        with torch.cuda.stream(stream):
+            self._prefetched_rows = self.embed._owned_rows(hash_ids)
+            self._prefetch_ready.record(stream)
 
     def forward(
         self,
@@ -2068,12 +2158,41 @@ class Engram(nn.Module):
         cp_all_tokens: bool,
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
+        if self._prefetched_rows is not None:
+            rows = self._prefetched_rows
+            self._prefetched_rows = None
+            stream = torch.cuda.current_stream()
+            stream.wait_event(self._prefetch_ready)
+            rows.record_stream(stream)
+            if rows.shape != (*hash_ids.shape, self.embed.dim):
+                raise RuntimeError("Prefetched Engram rows do not match this batch")
+            if rows.numel() and self.embed.tp_size > 1:
+                rows = self.embed._reduce_owned_rows(rows)
+            return rows
+
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
         if staged is not None:
             return self.embed.dequant_staged(
                 *staged[self.layer_hash_index], hash_ids.shape
             )
         return self.embed(hash_ids, forward_batch, cp_all_tokens=cp_all_tokens)
+
+
+class EngramPrefetch:
+    """Starts the row lookups of several Engram layers on one side stream.
+
+    Every layer must consume its rows in the same forward (Engram.embed_rows).
+    """
+
+    def __init__(self, engrams: Sequence[Engram]):
+        self.engrams = tuple(engrams)
+        self.stream = get_stream("engram_prefetch")
+
+    def start(self, hash_ids: torch.Tensor) -> None:
+        """hash_ids [T, n_engram_layers, n_hash_cols], ready on the current stream."""
+        self.stream.wait_stream(torch.cuda.current_stream())
+        for engram in self.engrams:
+            engram.prefetch_rows(hash_ids[:, engram.layer_hash_index], self.stream)
 
 
 @eager_on_graph

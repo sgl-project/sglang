@@ -144,6 +144,9 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
         dtype=torch.bfloat16,
         device=DEVICE,
     )
+    for invalid in (output[..., :-1], output.float(), output.to("meta")):
+        with pytest.raises(ValueError, match="shape, dtype or device"):
+            offloaded.gather(ids, out=invalid)
     actual = offloaded.gather(ids, out=output)
     expected = torch.zeros_like(output)
     expected[0, 2] = rows[4]

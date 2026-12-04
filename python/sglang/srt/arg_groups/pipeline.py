@@ -122,6 +122,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # Reject an explicitly enabled but incompatible hardware runtime before
     # model path resolution, downloads, or the dummy-model short circuit.
+    from sglang.srt.arg_groups.hicache_hook import validate_hi_engram_config
     from sglang.srt.arg_groups.parallel_hook import validate_prefill_cp_platform
     from sglang.srt.arg_groups.platform_hook import (
         handle_hardware_runtime_validation,
@@ -129,6 +130,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
+    # The Engram storage backend decides its own graph and model constraints, so
+    # its config has to resolve before the short circuit below skips those steps.
+    run_hook(validate_hi_engram_config, server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 

@@ -28,13 +28,19 @@ def _dequant_rows(
     BLK: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    W_STRIDE: tl.constexpr = 0,
+    S_STRIDE: tl.constexpr = 0,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
     # hold two E2M1 values per byte, the even column in the low nibble.
+    # A stride rather than a packed-rows flag: `engram_dequantize` reads rows
+    # whose pitch is payload + scales, and a padded row would differ from that.
+    w_stride: tl.constexpr = W_STRIDE or (DIM // 2 if MXFP4 else DIM)
+    s_stride: tl.constexpr = S_STRIDE or DIM // BLK
     if MXFP4:
         byte = tl.load(
-            w_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // 2) + offs // 2,
+            w_base.to(tl.pointer_type(tl.uint8)) + row * w_stride + offs // 2,
             mask=mask,
             other=0,
         ).to(tl.int32)
@@ -47,12 +53,12 @@ def _dequant_rows(
         vals = (bits | ((nib & 0x8) << 28)).to(tl.float32, bitcast=True)
     else:
         vals = tl.load(
-            w_base.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs,
+            w_base.to(tl.pointer_type(tl.float8e4nv)) + row * w_stride + offs,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
     exps = tl.load(
-        s_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // BLK) + offs // BLK,
+        s_base.to(tl.pointer_type(tl.uint8)) + row * s_stride + offs // BLK,
         mask=mask,
         other=0,
     ).to(tl.int32)
@@ -88,12 +94,15 @@ def _engram_gather_kernel(
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    W_STRIDE: tl.constexpr = 0,
+    S_STRIDE: tl.constexpr = 0,
+    HAS_IDS: tl.constexpr = True,
 ):
     # ROWS rows per program, so the dependent loads of a row (id, payload,
     # scales) overlap with those of the program's other rows.
     row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     valid = row < n
-    idx = tl.load(ids_ptr + row, mask=valid, other=0).to(tl.int64)
+    idx = tl.load(ids_ptr + row, mask=valid, other=0).to(tl.int64) if HAS_IDS else row
     dst = tl.load(dst_ptr + row, mask=valid, other=0).to(tl.int64) if HAS_DST else row
     # The table holds rows [row_lo, row_hi); an id outside it is not read and
     # comes out as zeros, which is what the sharded all-reduce sums.
@@ -110,6 +119,8 @@ def _engram_gather_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        W_STRIDE,
+        S_STRIDE,
     )
     out = tl.where(owned[:, None], vals, 0.0)
     tl.store(
@@ -178,6 +189,53 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
+        )
+    return out
+
+
+def engram_dequantize(
+    packed: torch.Tensor,
+    out: torch.Tensor,
+    block_size: int,
+    *,
+    mxfp4: bool = False,
+) -> torch.Tensor:
+    """Decode contiguous rows containing payload followed by e8m0 scales.
+
+    Already selected rows need neither gather IDs nor another index allocation.
+    Keep layout/pointer arithmetic here so storage and model code only exchange
+    byte tensors. The conversion is shared with native host/device gather.
+    """
+    dim = out.shape[-1]
+    assert dim > 0 and dim & (dim - 1) == 0 and block_size > 0
+    assert dim % block_size == 0
+    payload = dim // 2 if mxfp4 else dim
+    width = payload + dim // block_size
+    assert packed.is_cuda and packed.is_contiguous() and packed.dtype == torch.uint8
+    assert out.is_contiguous() and out.dtype == torch.bfloat16
+    assert out.device == packed.device and out.shape[:-1] == packed.shape[:-1]
+    assert packed.shape[-1] == width
+    n = packed.numel() // width
+    if n:
+        rows = 16 if n >= 1024 else 1
+        _engram_gather_kernel[(triton.cdiv(n, rows),)](
+            packed.data_ptr(),
+            packed.data_ptr() + payload,
+            None,
+            None,
+            out,
+            0,
+            n,
+            n,
+            DIM=dim,
+            BLK=block_size,
+            ROWS=rows,
+            E8M0_ZERO=_E8M0_ZERO,
+            HAS_DST=False,
+            MXFP4=mxfp4,
+            W_STRIDE=width,
+            S_STRIDE=width,
+            HAS_IDS=False,
         )
     return out
 

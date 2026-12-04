@@ -88,6 +88,230 @@ class TestPrefetchCheckpoints(CustomTestCase):
             paths.append(path)
         return paths
 
+    def test_engram_files_defer_only_row_payloads(self):
+
+        from sglang.srt.mem_cache.engram.checkpoint import SafetensorRows
+        from sglang.srt.mem_cache.engram.table import EngramCheckpoint
+
+        path = os.path.join(
+            self.enterContext(tempfile.TemporaryDirectory()), "mixed.safetensors"
+        )
+        name = "model.layers.1.ple.ngram_embedding.shard_0.weight"
+        matrix = torch.arange(88, dtype=torch.float32).reshape(11, 8)
+        safetensors.torch.save_file({name: matrix, "bias": matrix[0].clone()}, path)
+
+        for disable_mmap in (False, True):
+            for iterator, options in (
+                (safetensors_weights_iterator, {}),
+                (
+                    buffered_multi_thread_safetensors_weights_iterator,
+                    {"max_workers": 2},
+                ),
+            ):
+                with patch(
+                    "sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file"
+                ) as prefetch_file:
+                    weights = dict(
+                        iterator(
+                            [path],
+                            disable_mmap=disable_mmap,
+                            prefetch=True,
+                            defer_engram=True,
+                            **options,
+                        )
+                    )
+                prefetch_file.assert_not_called()
+                self.assertIsInstance(weights[name], SafetensorRows)
+                torch.testing.assert_close(weights["bias"], matrix[0])
+                for publish in (True, False):
+                    checkpoint = EngramCheckpoint(
+                        11, {"weight": (8, torch.float16)}, needs_population=publish
+                    )
+                    checkpoint.load("weight", weights[name], start=0)
+                    assert checkpoint.rows is None
+                    if publish:
+                        out = torch.empty(4, 16, dtype=torch.uint8)
+                        with checkpoint.open_rows() as (rows, fill):
+                            self.assertIsNone(rows)
+                            fill(5, out.numpy())
+                        torch.testing.assert_close(
+                            out.view(torch.float16), matrix[5:9].half()
+                        )
+                    else:
+                        with patch.object(
+                            SafetensorRows,
+                            "copy_into",
+                            side_effect=AssertionError("read payload"),
+                        ):
+                            with checkpoint.open_rows() as result:
+                                self.assertEqual(result, (None, None))
+
+    def test_engram_rows_reuse_bounded_read_buffer(self):
+        """Whole-table requests reuse one bounded buffer for striding or conversion."""
+        import weakref
+
+        from sglang.srt.mem_cache.engram.checkpoint import engram_row_sources
+
+        budget = 32 << 20
+        width, start = 257, 3
+        count = budget // (width * 4) + 7
+        matrix = (
+            (torch.arange((count + start) * width) % 1021)
+            .reshape(count + start, width)
+            .float()
+        )
+        name = "model.layers.1.engram.embed.weight"
+        path = os.path.join(
+            self.enterContext(tempfile.TemporaryDirectory()), "chunked.safetensors"
+        )
+        safetensors.torch.save_file({name: matrix}, path)
+        with safetensors.safe_open(path, framework="pt", device="cpu") as file:
+            source = engram_row_sources(path, file)[name]
+
+        preadv, empty = os.preadv, torch.empty
+        for dtype in (torch.float32, torch.float16):
+            for strided in (False, True):
+                with self.subTest(dtype=dtype, strided=strided):
+                    backing = torch.full(
+                        (count, width + 2 if strided else width), -1, dtype=dtype
+                    )
+                    target = backing[:, 1:-1] if strided else backing
+                    reads, allocations, live = [], [], []
+
+                    def read(fd, buffers, offset):
+                        size = sum(len(buf) for buf in buffers)
+                        self.assertLessEqual(size, budget)
+                        reads.append(size)
+                        # Exercise partial reads, including offsets inside a row.
+                        return preadv(fd, [buffers[0][: (5 << 20) + 1]], offset)
+
+                    def allocate(*args, **kwargs):
+                        result = empty(*args, **kwargs)
+                        size = result.numel() * result.element_size()
+                        self.assertLessEqual(size, budget)
+                        allocations.append(size)
+                        live.append(weakref.ref(result))
+                        return result
+
+                    with (
+                        open(path, "rb", buffering=0) as file,
+                        patch("os.preadv", side_effect=read),
+                        patch("torch.empty", side_effect=allocate),
+                    ):
+                        source.copy_into(file.fileno(), start, target)
+                    torch.testing.assert_close(
+                        target, matrix[start:].to(dtype), rtol=0, atol=0
+                    )
+                    self.assertGreater(len(reads), 1)
+                    self.assertTrue(all(ref() is None for ref in live))
+                    if strided or dtype != matrix.dtype:
+                        self.assertEqual(len(allocations), 1)
+                    else:
+                        self.assertEqual(allocations, [])
+                    if strided:
+                        self.assertTrue(torch.all(backing[:, 0] == -1))
+                        self.assertTrue(torch.all(backing[:, -1] == -1))
+
+    def test_engram_rows_wide_row_and_truncated_tail(self):
+        from sglang.srt.mem_cache.engram.checkpoint import SafetensorRows
+
+        matrix = torch.arange(51, dtype=torch.float32).reshape(3, 17)
+        with tempfile.TemporaryFile() as file:
+            file.write(matrix.numpy().tobytes())
+            file.flush()
+            source = SafetensorRows("truncated", matrix.shape, matrix.dtype, 0)
+            target = torch.empty(3, 17, dtype=torch.float16)
+            preadv = os.preadv
+            sizes = []
+
+            def read(fd, buffers, offset):
+                sizes.append(sum(len(buf) for buf in buffers))
+                return preadv(fd, buffers, offset)
+
+            with (
+                patch("sglang.srt.mem_cache.engram.checkpoint._READ_CHUNK_BYTES", 16),
+                patch("os.preadv", side_effect=read),
+            ):
+                # One row exceeds the budget: still make progress a row at a time.
+                source.copy_into(file.fileno(), 0, target)
+                torch.testing.assert_close(target, matrix.half(), rtol=0, atol=0)
+                self.assertEqual(sizes, [68, 68, 68])
+                sizes.clear()
+                with patch("torch.empty", side_effect=AssertionError("empty read")):
+                    source.copy_into(file.fileno(), 0, target[:0])
+                self.assertEqual(sizes, [])
+                file.truncate(matrix.numel() * matrix.element_size() - 1)
+                with self.assertRaisesRegex(EOFError, "Short Engram row range"):
+                    source.copy_into(file.fileno(), 0, target)
+
+    @unittest.skipUnless(hasattr(os, "posix_fadvise"), "needs posix_fadvise")
+    def test_engram_rows_drop_only_whole_consumed_pages(self):
+        import mmap
+
+        from sglang.srt.mem_cache.engram.table import EngramCheckpoint
+
+        path = os.path.join(
+            self.enterContext(tempfile.TemporaryDirectory()), "rows.safetensors"
+        )
+        name = "model.layers.1.ple.ngram_embedding.shard_0.weight"
+        width = 16
+        count = 6 * mmap.PAGESIZE // width + 5
+        chunk = 2 * mmap.PAGESIZE // width + 3
+        matrix = torch.randint(0, 255, (count, width), dtype=torch.uint8)
+        safetensors.torch.save_file({name: matrix}, path)
+
+        def source(drop):
+            (rows,) = dict(
+                safetensors_weights_iterator(
+                    [path], drop_cache_after_load=drop, defer_engram=True
+                )
+            ).values()
+            return rows
+
+        def read(source):
+            checkpoint = EngramCheckpoint(
+                count, {"weight": (width, torch.uint8)}, needs_population=True
+            )
+            checkpoint.load("weight", source, start=0)
+            out = torch.empty_like(matrix)
+            with checkpoint.open_rows() as (_, fill):
+                for start in range(0, count, chunk):
+                    fill(start, out[start : start + chunk].numpy())
+                # Two rows hold no whole page.
+                fill(1, out[1:3].numpy())
+            torch.testing.assert_close(out, matrix)
+
+        kept, source = source(False), source(True)
+        with patch("os.posix_fadvise") as advise:
+            read(kept)
+        advise.assert_not_called()
+
+        # Three chunk reads, then the pages straddling them when the rows close.
+        with patch(
+            "os.posix_fadvise", side_effect=[None, OSError("unsupported"), None, None]
+        ) as advise:
+            read(source)
+
+        def whole_pages(start, stop):
+            begin = -(-(source.offset + start * width) // mmap.PAGESIZE)
+            end = (source.offset + stop * width) // mmap.PAGESIZE
+            return (
+                begin * mmap.PAGESIZE,
+                (end - begin) * mmap.PAGESIZE,
+                os.POSIX_FADV_DONTNEED,
+            )
+
+        self.assertEqual(
+            [call.args[1:] for call in advise.call_args_list],
+            [
+                *(
+                    whole_pages(start, min(start + chunk, count))
+                    for start in range(0, count, chunk)
+                ),
+                whole_pages(0, count),
+            ],
+        )
+
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_weights_match_with_and_without_prefetch(self, _):
         """Tensors yielded must be bit-identical regardless of prefetch flag."""

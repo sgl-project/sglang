@@ -100,7 +100,12 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
+from sglang.srt.layers.engram import (
+    Engram,
+    EngramHasher,
+    EngramLayout,
+    EngramPrefetch,
+)
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -3962,11 +3967,22 @@ DeepseekV4DecoderLayer = (
 )
 
 
+def _engram_prefetch_applies(forward_batch: ForwardBatch) -> bool:
+    """Breakable and piecewise prefill graphs keep the lookup inside each layer."""
+    if is_in_breakable_cuda_graph():
+        return False
+    return not (
+        forward_batch.forward_mode.is_extend()
+        and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+    )
+
+
 class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     engram_kv_stream = None
+    engram_prefetch: Optional[EngramPrefetch] = None
 
     def __init__(
         self,
@@ -4135,6 +4151,29 @@ class DeepseekV4Model(nn.Module):
             and not getattr(config, "language_model_only", False)
         )
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        self.engram_prefetch = self._create_engram_prefetch()
+
+    def _create_engram_prefetch(self) -> Optional[EngramPrefetch]:
+        parallel = get_parallel()
+        if not (
+            _is_cuda
+            and envs.SGLANG_OPT_DSV41_ENGRAM_GPU_PREFETCH.get()
+            and parallel.attn_cp_size == 1
+            and parallel.attn_dp_size == 1
+        ):
+            return None
+        # Bounded tail replay may change token rows or return early. Only
+        # prefetch layers that are consumed before that boundary.
+        stop = self.end_layer
+        if self.late_layer_start is not None:
+            stop = min(stop, self.late_layer_start)
+        engrams = [
+            self.layers[i].engram
+            for i in range(self.start_layer, stop)
+            if self.layers[i].engram is not None
+            and self.layers[i].engram.rows_prefetchable
+        ]
+        return EngramPrefetch(engrams) if engrams else None
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4330,6 +4369,8 @@ class DeepseekV4Model(nn.Module):
                 tail_in_graph=tail_in_graph,
             )
         saved_full = None
+        if self.engram_prefetch is not None and _engram_prefetch_applies(forward_batch):
+            self.engram_prefetch.start(hash_ids)
         hoisted_engram_kv = self._hoist_engram_kv(
             hash_ids, forward_batch, num_tokens=input_ids.shape[0]
         )
