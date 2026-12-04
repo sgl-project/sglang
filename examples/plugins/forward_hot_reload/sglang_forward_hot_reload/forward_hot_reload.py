@@ -17,13 +17,22 @@ restoring the original callable cannot undo:
 - a ``make_forward`` that moves, reshapes or replaces a parameter;
 - process state (see ``ProcessStateGuard``) that differs once the original
   forward is back, whether it was restored or kept after a refused candidate.
+
+Anything else a candidate changes outside the callable it returns survives the
+restore unless its module defines ``teardown()``, which ``restore_forward``
+calls on every rank before the original forward is captured again.
 """
 
+import contextlib
+import functools
 import hashlib
 import importlib.util
 import json
+import logging
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -33,6 +42,10 @@ import torch.distributed as dist
 from .process_state_guard import ProcessStateGuard
 
 ORIGINAL = "original"
+BUILD_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S"
+DEFAULT_BUILD_TIMEOUT_S = 60.0
+
+logger = logging.getLogger(__name__)
 
 
 def _enabled() -> bool:
@@ -78,6 +91,66 @@ class ForwardSlot:
         self.guard = ProcessStateGuard(torch)
         # True while no verified captured graph matches the served forward.
         self.broken = False
+        self.calls = _no_calls()
+
+
+def _no_calls() -> dict:
+    return {"capture": 0, "eager": 0, "eager_fallback": 0}
+
+
+def _counted(candidate, slot: ForwardSlot, eager_fallback: bool):
+    """The served forward: ``candidate``, with this rank's calls counted.
+
+    With ``eager_fallback`` an eager call the candidate raises on runs the
+    original forward instead; calls under capture stay strict. Ranks that fall
+    back on different calls issue different collectives and can wait on each
+    other until the watchdog fires.
+    """
+    original = slot.original
+    has_cuda = torch.cuda.is_available()
+
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        if has_cuda and torch.cuda.is_current_stream_capturing():
+            slot.calls["capture"] += 1
+            return candidate(*args, **kwargs)
+        slot.calls["eager"] += 1
+        if not eager_fallback:
+            return candidate(*args, **kwargs)
+        try:
+            return candidate(*args, **kwargs)
+        except Exception:
+            if not slot.calls["eager_fallback"]:
+                logger.exception(
+                    "candidate forward failed eagerly; serving the original"
+                )
+            slot.calls["eager_fallback"] += 1
+            return original(*args, **kwargs)
+
+    return forward
+
+
+@contextlib.contextmanager
+def _deadline(seconds):
+    """Raise ``TimeoutError`` in this thread after ``seconds``.
+
+    A signal only interrupts Python code, and only in the main thread: elsewhere
+    there is no deadline.
+    """
+    if not seconds or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        raise TimeoutError(f"building the candidate took longer than {seconds:g} s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _slot(runner) -> ForwardSlot:
@@ -118,6 +191,18 @@ def _all_ranks(scheduler, check):
     if any(report != reports[0] for report in reports):
         raise RuntimeError(f"ranks disagree: {reports}")
     return value
+
+
+def _every_rank(scheduler, value) -> list:
+    group = scheduler.tp_group.cpu_group
+    values = [None] * dist.get_world_size(group)
+    dist.all_gather_object(values, value, group=group)
+    return values
+
+
+def _teardown(slot):
+    module = sys.modules.get(_module_name(slot.active))
+    return getattr(module, "teardown", None) if module is not None else None
 
 
 def _report(scheduler, status_dir, result: dict) -> str:
@@ -214,9 +299,21 @@ def _swap(scheduler, runner, slot, forward, name) -> float:
     return capture_s
 
 
-def hot_reload_forward(scheduler, *, path: str, sha256: str, status_dir=None) -> str:
+def hot_reload_forward(
+    scheduler,
+    *,
+    path: str,
+    sha256: str,
+    status_dir=None,
+    eager_fallback: bool = False,
+    build_timeout_s: float | None = None,
+) -> str:
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
+    if build_timeout_s is None:
+        build_timeout_s = float(
+            os.environ.get(BUILD_TIMEOUT_ENV, DEFAULT_BUILD_TIMEOUT_S)
+        )
 
     def preflight():
         active = _preflight(scheduler, runner, slot)
@@ -224,6 +321,11 @@ def hot_reload_forward(scheduler, *, path: str, sha256: str, status_dir=None) ->
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
             slot.guard.reference()
+        elif _teardown(slot) is not None:
+            # Its teardown would run before a candidate that may not load.
+            raise RuntimeError(
+                "restore the active candidate first: it defines teardown()"
+            )
         return active
 
     _all_ranks(scheduler, preflight)
@@ -231,9 +333,11 @@ def hot_reload_forward(scheduler, *, path: str, sha256: str, status_dir=None) ->
 
     def build():
         nonlocal forward
-        forward = load_make_forward(path, sha256)(slot.original)
-        if not callable(forward):
+        with _deadline(build_timeout_s):
+            candidate = load_make_forward(path, sha256)(slot.original)
+        if not callable(candidate):
             raise TypeError("make_forward must return a callable")
+        forward = _counted(candidate, slot, eager_fallback)
 
     try:
         _all_ranks(scheduler, build)
@@ -251,17 +355,32 @@ def hot_reload_forward(scheduler, *, path: str, sha256: str, status_dir=None) ->
         except RuntimeError as exc:
             slot.broken = True
             raise SystemExit(f"make_forward changed the weights: {exc}") from exc
+    slot.calls = _no_calls()
     capture_s = _swap(scheduler, runner, slot, forward, sha256)
-    return _report(scheduler, status_dir, {"active": sha256, "capture_s": capture_s})
+    calls = _every_rank(scheduler, dict(slot.calls))
+    return _report(
+        scheduler,
+        status_dir,
+        {"active": sha256, "capture_s": capture_s, "calls": calls},
+    )
 
 
 def restore_forward(scheduler, *, status_dir=None) -> str:
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
     _all_ranks(scheduler, lambda: _preflight(scheduler, runner, slot))
-    capture_s = None
+    capture_s = calls = None
     if slot.active != ORIGINAL:
+        calls = _every_rank(scheduler, dict(slot.calls))
+        teardown = _teardown(slot)
+        if teardown is not None:
+
+            def run_teardown():
+                teardown()
+
+            _all_ranks(scheduler, run_teardown)
         capture_s = _swap(scheduler, runner, slot, slot.original, ORIGINAL)
+        slot.calls = _no_calls()
     _verify_original(scheduler, slot, "original forward restored")
     moved = slot.guard.moved()
     return _report(
@@ -271,5 +390,6 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
             "active": ORIGINAL,
             "capture_s": capture_s,
             "env_moved": [] if moved is None else moved["env"],
+            "calls": calls,
         },
     )

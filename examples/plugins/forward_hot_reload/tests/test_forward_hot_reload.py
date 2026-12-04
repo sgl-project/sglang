@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -41,6 +42,36 @@ CANDIDATES = {
         "torch.backends.cuda.matmul.allow_tf32 = True\n"
         "def make_forward(orig):\n    return 3\n"
     ),
+    "eager_raises": (
+        "import torch\n"
+        "def make_forward(orig):\n"
+        "    def forward(x):\n"
+        "        if not torch.cuda.is_current_stream_capturing():\n"
+        "            raise RuntimeError('fails eagerly')\n"
+        "        return orig(x) + 1\n"
+        "    return forward\n"
+    ),
+    "slow_everywhere": (
+        "import time\n"
+        "def make_forward(orig):\n"
+        "    time.sleep(10)\n"
+        "    return lambda x: orig(x) + 1\n"
+    ),
+    "slow_on_rank_1": (
+        "import time\n"
+        "import torch.distributed as dist\n"
+        "def make_forward(orig):\n"
+        "    if dist.get_rank() == 1:\n"
+        "        time.sleep(10)\n"
+        "    return lambda x: orig(x) + 1\n"
+    ),
+    "teardown": (
+        "import torch\n"
+        "torch._forward_hot_reload_test_patch = True\n"
+        "def teardown():\n"
+        "    torch._forward_hot_reload_test_patch = False\n"
+        "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
+    ),
 }
 
 
@@ -57,6 +88,8 @@ class Runner:
         if self.fail_once:
             self.fail_once = False
             raise ValueError("capture rejected")
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            self.model.forward(torch.tensor([[1.0]]))
         self.replay = self.model.forward
 
 
@@ -85,6 +118,11 @@ def rank_main(rank, root):
     try:
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch("torch.cuda.synchronize"))
+            # The stand-in runner marks its recapture as a capture.
+            stack.enter_context(patch("torch.cuda.is_available", return_value=True))
+            stack.enter_context(
+                patch("torch.cuda.is_current_stream_capturing", return_value=False)
+            )
             stack.enter_context(
                 patch.dict(os.environ, {"SGLANG_FORWARD_HOT_RELOAD": "1"})
             )
@@ -96,11 +134,15 @@ def rank_main(rank, root):
                 )
             )
 
-            def load(scheduler, name):
+            def load(scheduler, name, **kwargs):
                 path = root / f"{name}.py"
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 out = fhr.hot_reload_forward(
-                    scheduler, path=str(path), sha256=digest, status_dir=str(status)
+                    scheduler,
+                    path=str(path),
+                    sha256=digest,
+                    status_dir=str(status),
+                    **kwargs,
                 )
                 assert (status / f"rank-{rank}.json").read_text() == out
                 return json.loads(out)
@@ -115,6 +157,46 @@ def rank_main(rank, root):
                 assert back["active"] == fhr.ORIGINAL and back["env_moved"] == []
                 assert runner.replay(x).item() == 6
             assert runner.forward_hot_reload_slot.guard.moved()["flags"] == []
+
+            # Each rank's calls: one under capture at the swap, eager ones after.
+            out = load(scheduler, "plain")
+            idle = {"capture": 1, "eager": 0, "eager_fallback": 0}
+            assert out["calls"] == [idle, idle], out
+            runner.replay(x)
+            runner.replay(x)
+            back = json.loads(fhr.restore_forward(scheduler))
+            served = {"capture": 1, "eager": 2, "eager_fallback": 0}
+            assert back["calls"] == [served, served], back
+
+            # A candidate that fails eagerly fails the call, unless eager calls
+            # fall back to the original forward.
+            load(scheduler, "eager_raises")
+            with case.assertRaisesRegex(RuntimeError, "fails eagerly"):
+                runner.replay(x)
+            fhr.restore_forward(scheduler)
+            load(scheduler, "eager_raises", eager_fallback=True)
+            assert runner.replay(x).item() == 6
+            back = json.loads(fhr.restore_forward(scheduler))
+            assert back["calls"][rank]["eager_fallback"] == 1, back
+
+            # make_forward past the deadline, on every rank or on one: every
+            # rank refuses it and keeps the original forward.
+            for name in ("slow_everywhere", "slow_on_rank_1"):
+                started = time.monotonic()
+                with case.assertRaisesRegex(RuntimeError, "longer than 0.5 s"):
+                    load(scheduler, name, build_timeout_s=0.5)
+                assert time.monotonic() - started < 5
+                assert runner.replay(x).item() == 6
+
+            # teardown() runs at the restore, and another candidate waits for it.
+            load(scheduler, "teardown")
+            assert torch._forward_hot_reload_test_patch is True
+            with case.assertRaisesRegex(RuntimeError, "restore the active candidate"):
+                load(scheduler, "plain")
+            assert runner.replay(x).item() == 7
+            fhr.restore_forward(scheduler)
+            assert torch._forward_hot_reload_test_patch is False
+            assert runner.replay(x).item() == 6
 
             # Refusals that leave the engine serving its forward.
             path = root / "plain.py"

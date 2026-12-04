@@ -93,8 +93,21 @@ def _call(engine, method: str, **kwargs) -> dict:
         return json.loads((Path(status) / "rank-0.json").read_text())
 
 
-def hot_reload_forward(engine, path: str, sha256: str | None = None) -> dict:
+def hot_reload_forward(
+    engine,
+    path: str,
+    sha256: str | None = None,
+    *,
+    eager_fallback: bool = False,
+    build_timeout_s: float | None = None,
+) -> dict:
     """Activate a trusted candidate forward on an idle, eager-prefill engine.
+
+    ``build_timeout_s`` bounds loading the module and calling ``make_forward``
+    on each rank (default 60 s, or ``SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S``).
+    ``eager_fallback`` serves the original forward for an eager call the
+    candidate raises on. The result's ``calls`` holds each rank's capture and
+    eager calls of the candidate.
 
     Forward implementation, TP validation, graph recapture, process-state guard,
     and rollback live in the plugin's ``forward_hot_reload.py`` module.
@@ -102,9 +115,20 @@ def hot_reload_forward(engine, path: str, sha256: str | None = None) -> dict:
     path = os.path.realpath(path)
     if sha256 is None:
         sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    return _call(engine, "plugin_forward_hot_reload", path=path, sha256=sha256)
+    return _call(
+        engine,
+        "plugin_forward_hot_reload",
+        path=path,
+        sha256=sha256,
+        eager_fallback=eager_fallback,
+        build_timeout_s=build_timeout_s,
+    )
 
 
 def restore_forward(engine) -> dict:
-    """Restore original forward and recapture its decode graphs."""
+    """Restore original forward and recapture its decode graphs.
+
+    Calls the candidate module's ``teardown()`` first when it defines one. The
+    result's ``calls`` holds each rank's calls of the candidate while it served.
+    """
     return _call(engine, "plugin_restore_forward")
