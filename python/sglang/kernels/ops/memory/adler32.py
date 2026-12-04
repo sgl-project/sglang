@@ -2,6 +2,9 @@
 
 adler32_strided_checksum(data_ptrs, strides, indices) -> int checksums selected
 items across multiple tensors in a single kernel launch.
+
+adler32_items_checksum(ptrs, lens) -> int checksums the bytes at item pointers
+and lengths, in order, in a single kernel launch.
 """
 
 from __future__ import annotations
@@ -54,7 +57,6 @@ def adler32_strided_checksum(
         strides: list of ints, bytes per item for each tensor
         indices: list of 1D index tensors (one per tensor, on GPU)
     """
-    module = _jit_adler32_module()
     device = indices[0].device
 
     all_ptrs = []
@@ -73,12 +75,16 @@ def adler32_strided_checksum(
 
     if total_items == 0:
         return 1
+    return adler32_items_checksum(torch.cat(all_ptrs), torch.cat(all_lens))
 
-    ptrs = torch.cat(all_ptrs)
-    lens = torch.cat(all_lens)
 
+def adler32_items_checksum(ptrs: torch.Tensor, lens: torch.Tensor) -> int:
+    """Adler-32 of the bytes at int64 ``ptrs`` with int32 ``lens``, in order."""
+    total_items = ptrs.numel()
+    if total_items == 0:
+        return 1
+    module = _jit_adler32_module()
     num_blocks = (total_items + _BLOCK_SIZE - 1) // _BLOCK_SIZE
-    states = _alloc_states(num_blocks, device)
-
+    states = _alloc_states(num_blocks, ptrs.device)
     module.adler32_strided(ptrs, lens, states, total_items)
     return _reduce_states(module, states, num_blocks)
