@@ -38,8 +38,10 @@ class RocmNoPEPrologue:
         self.mono_k_norm = mono_k_norm
         # (key, head gate) of this layer forward's merged front GEMM (dsa_prologue_hip)
         self.front_key_gate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        # one launch for k_norm + index-K store + query quant + head gate
+        # one launch for k_norm + index-K store + query quant + head gate: the layer's
+        # static plan (dsa_prologue_hip.index_layer), resolved on the first forward
         self.fused_index_prep = dsa_prologue_hip.part_enabled("index")
+        self.index_layer: Optional[dsa_prologue_hip.IndexLayer] = None
         # the latent KV rows this layer forward also stores here (dsa_fused_front_hip)
         self.front_kv: Optional[dsa_fused_front_hip.FrontKv] = None
 
@@ -106,9 +108,12 @@ class RocmNoPEPrologue:
             )
             if fused is not None:
                 return fused
+        if self.fused_index_prep and self.index_layer is None:
+            self.index_layer = dsa_prologue_hip.index_layer(indexer)
+            self.fused_index_prep = self.index_layer is not None
         if self.fused_index_prep:
             fused = dsa_prologue_hip.index_qk_prep(
-                indexer, forward_batch, layer_id, query, gate, key
+                self.index_layer, forward_batch, layer_id, query, gate, key
             )
             if fused is not None:
                 return fused

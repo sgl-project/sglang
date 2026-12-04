@@ -142,8 +142,13 @@ def index_kv_prep(indexer, forward_batch, layer_id: int, query, gate, key, front
     front.stored = True
     if record is None:
         return None
-    plan = glue.index_qk_prep_plan(indexer, forward_batch, layer_id, query, gate, key)
-    if plan is None or plan[0]:
+    layer = glue.index_layer(indexer)
+    plan = (
+        None
+        if layer is None
+        else glue.index_qk_prep_plan(layer, forward_batch, layer_id, query, gate, key)
+    )
+    if plan is None:
         # no fused index prep (fp4 is refused at arm time): the KV store alone
         dsa_prologue_hip.fp8_ds_mla_store(
             record.kv_buffer,
@@ -156,4 +161,4 @@ def index_kv_prep(indexer, forward_batch, layer_id: int, query, gate, key, front
         )
         return None
     print_info_once("DSA fused front: index prep + latent KV store in one launch")
-    return dsa_fused_front.dsa_front_fp8(kv=record, **plan[1])
+    return dsa_fused_front.dsa_front_fp8(kv=record, **plan)

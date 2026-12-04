@@ -32,7 +32,6 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import layernorm_sp, zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
-from sglang.srt.layers.attention.dsa import dsa_prologue_hip
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_kimi_full_attention_kv,
 )
@@ -177,6 +176,7 @@ _is_gfx95 = is_gfx95_supported()
 _is_npu = is_npu()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 if _is_gfx95:
+    from sglang.srt.layers.attention.dsa import dsa_prologue_hip
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
         aggregate_stream_hip,
         k3_bf16_gemm_hip,
@@ -3051,16 +3051,13 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
             self._fork_output_gate(hidden_states)
-        if self.dsa_front is None:
-            return super().forward(
-                positions, hidden_states, forward_batch, zero_allocator, **kwargs
-            )
         try:
             return super().forward(
                 positions, hidden_states, forward_batch, zero_allocator, **kwargs
             )
         finally:
-            dsa_prologue_hip.clear_front(self)
+            if self.dsa_front is not None:
+                dsa_prologue_hip.clear_front(self)
 
     def forward_pre_o_proj(
         self,
@@ -4370,9 +4367,12 @@ class KimiK3LinearForCausalLM(nn.Module):
                 and layer.self_attn.indexer is not None
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
-                layer.self_attn.dsa_front = dsa_prologue_hip.merge_front_weights(
-                    layer.self_attn
-                )
+                if _is_gfx95 and not getattr(
+                    layer.self_attn, "_kimi_split_gguf_kv_b", False
+                ):
+                    layer.self_attn.dsa_front = dsa_prologue_hip.merge_front_weights(
+                        layer.self_attn
+                    )
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
 

@@ -1172,7 +1172,9 @@ class Envs:
     # [fused_qkv_a | wk | weights_proj | g_proj], one launch for the index key LayerNorm +
     # index-K store + query quant + head gate, one launch for the fp8_ds_mla KV store
     SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE = EnvBool(False)
-    # Which parts the switch above turns on: any of "gemm", "index", "kv" (comma list)
+    # Which parts the switch above turns on: one or more of "gemm", "index", "kv" (comma
+    # list, at least one; an empty or unknown entry is rejected at model load). "kv" covers
+    # Kimi-K3.1's fp8_ds_mla KV writes only (prefill included)
     SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS = EnvStr("gemm,index,kv")
     # gfx950 Kimi-K3.1 DSA verify, monokernel front, no DCP (after TokenSpeed #3755):
     # index-K norm/store + index query quant/gate + fp8_ds_mla KV store in one launch

@@ -53,9 +53,7 @@ def _locs(tokens, seed, dcp_size):
 
 def _capture(kv_buffer, kv_loc, k_nope, k_rope, ue8m0):
     """The KvRowsStore the MLA pool write records inside a front capture."""
-    pool = SimpleNamespace(
-        write_loc_is_dcp_resolved=True, dcp_replicated=False, kv_scale_ue8m0=ue8m0
-    )
+    pool = SimpleNamespace(_write_loc_dcp_span=1, kv_scale_ue8m0=ue8m0)
     with front_hip._capturing() as records:
         assert front_hip.capture_kv_write(pool, kv_buffer, kv_loc, k_nope, k_rope)
         # one record per capture: a second write is left to the pool
@@ -126,10 +124,6 @@ class TestFusedFrontKernel(CustomTestCase):
 
     def test_dcp_owner_rows_match(self):
         self._run(tokens=24, scale_fmt="ue8m0", ue8m0=True, preshuffle=True, dcp=(8, 3))
-
-    def test_layer_without_index_k_cache(self):
-        # a layer this rank does not own: KV rows and query outputs only
-        self._run(tokens=8, scale_fmt="ue8m0", ue8m0=True, preshuffle=True, owned=False)
 
 
 def _attn(target_verify=True, fp4=False, mono=True):
