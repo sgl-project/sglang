@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 _PREVIOUSLY_SUPPORTED_MODELS: Dict[str, str] = {
     "BaichuanForCausalLM": "1.0.0",
     "PersimmonForCausalLM": "1.0.0",
+    "QWenLMHeadModel": "1.0.0",
     "TeleFLMForCausalLM": "1.0.0",
 }
 
