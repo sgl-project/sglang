@@ -221,7 +221,7 @@ def attn_res_fused_lamport(
 
     `input` is the TP-partial o_proj output on every row. Every rank writes
     `prefix_out = allreduce(input) [+ residual]` and the aggregated, normalized
-    `out` for all rows. A row spans a 4-CTA cluster up to 128 rows (measured
+    `out` for all rows. A row spans a 4-CTA cluster up to 80 rows (measured
     on 8x VR, sglang#54542).
     """
     num_tokens = input.shape[0]
@@ -237,6 +237,6 @@ def attn_res_fused_lamport(
         nvb,
         eps,
         num_tokens > LAMPORT_ONE_SHOT_MAX_TOKENS,
-        4 if num_tokens <= 128 else 1,
+        4 if num_tokens <= 80 else 1,
     )
     return out, prefix_out

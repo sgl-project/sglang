@@ -355,8 +355,10 @@ def all_reduce_low_sm(
     return x
 
 
-# Largest batch the fused Lamport attn-res read was measured at (8x VR, sglang#54542).
+# Largest batches the fused Lamport attn-res read beats CARv2 at (8x VR, sglang#54542);
+# with nvb >= 8 it loses above 256 rows.
 _ATTN_RES_LAMPORT_MAX_TOKENS = 512
+_ATTN_RES_LAMPORT_NVB8_MAX_TOKENS = 256
 
 
 @cache_once
@@ -408,6 +410,7 @@ def attn_res_all_reduce(
         staged_rows = 2 * -(-num_tokens // world_size)
     if (
         not 0 < num_tokens <= _ATTN_RES_LAMPORT_MAX_TOKENS
+        or (nvb >= 8 and num_tokens > _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS)
         or staged_rows * x.shape[1] * x.element_size() > lease.request.push_slot_bytes
     ):
         return None
