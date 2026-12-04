@@ -368,12 +368,12 @@ def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
         WorkspaceRequest,
         request_group_workspace,
     )
-    from sglang.srt.runtime_context import get_parallel
 
-    if not current_arch().is_sm(10, 7) or get_parallel().tp_size <= 1:
+    parallel = ctx.get_parallel()
+    if not current_arch().is_sm(10, 7) or parallel.tp_size <= 1:
         return None
     lease = request_group_workspace(
-        get_parallel().tp_group,
+        parallel.tp_group,
         WorkspaceRequest(owner="k3_attn_res_lamport", push_slot_bytes=V2_PUSH_SLOT),
     )
     if lease is not None:
@@ -401,8 +401,11 @@ def attn_res_all_reduce(
     when the batch is not one the fused kernels take."""
     lease = _attn_res_lamport_lease()
     num_tokens, world_size = x.shape[0], lease.world_size
-    # 1-shot (<= 16 rows) stages every row, 2-shot two halves of this rank's rows.
-    staged_rows = num_tokens if num_tokens <= 16 else 2 * -(-num_tokens // world_size)
+    # 1-shot stages every row, 2-shot two halves of this rank's rows.
+    if num_tokens <= attn_res_collective.LAMPORT_ONE_SHOT_MAX_TOKENS:
+        staged_rows = num_tokens
+    else:
+        staged_rows = 2 * -(-num_tokens // world_size)
     if (
         not 0 < num_tokens <= _ATTN_RES_LAMPORT_MAX_TOKENS
         or staged_rows * x.shape[1] * x.element_size() > lease.request.push_slot_bytes

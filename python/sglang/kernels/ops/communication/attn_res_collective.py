@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.communication.all_reduce import Communicator
 
 _COMMS = CommRegistry("attn_res_collective")
+# attn_res_fused_lamport dispatch, measured on 8x VR (sglang#54542): 1-shot up to
+# this many rows, else 2-shot.
+LAMPORT_ONE_SHOT_MAX_TOKENS = 16
 
 
 def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
@@ -218,8 +221,8 @@ def attn_res_fused_lamport(
 
     `input` is the TP-partial o_proj output on every row. Every rank writes
     `prefix_out = allreduce(input) [+ residual]` and the aggregated, normalized
-    `out` for all rows. Dispatch measured on 8x VR (sglang#54542): 1-shot up to
-    16 rows, else 2-shot; a 4-CTA cluster per row up to 128 rows.
+    `out` for all rows. A row spans a 4-CTA cluster up to 128 rows (measured
+    on 8x VR, sglang#54542).
     """
     num_tokens = input.shape[0]
     _attn_res_fused_lamport_op(
@@ -233,7 +236,7 @@ def attn_res_fused_lamport(
         prefix_out,
         nvb,
         eps,
-        num_tokens > 16,
+        num_tokens > LAMPORT_ONE_SHOT_MAX_TOKENS,
         4 if num_tokens <= 128 else 1,
     )
     return out, prefix_out
