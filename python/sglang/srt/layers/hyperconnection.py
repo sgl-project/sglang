@@ -146,6 +146,16 @@ class GatedResidual(nn.Module):
                 and lowrank > 0
                 and lowrank % 8 == 0
             )
+            self._sm120_mix_ok = (
+                not _is_npu
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (12, 0)
+                and self.hc_count == 4
+                and self.hidden_size == 2048
+                and lowrank == 256
+                and config.hc_per_branch_norm
+                and config.params_dtype == torch.bfloat16
+            )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
@@ -246,6 +256,45 @@ class GatedResidual(nn.Module):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+
+        if self._sm120_mix_ok and hyper_input.ndim == 2 and hyper_input.shape[0] <= 16:
+            from sglang.kernels.ops.gemm.hc_mix_sm120 import (
+                can_use_hc_mix_sm120,
+                hc_mix_sm120,
+                hc_norm_mix_sm120,
+            )
+
+            down = self.input_mix_weight_down.weight
+            up = self.input_mix_weight_up.weight
+            if normalized_input is None:
+                if can_use_hc_mix_sm120(
+                    hyper_input,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                    self.hc_norm.weight,
+                ):
+                    mixed_input, hyper_input_normed = hc_norm_mix_sm120(
+                        hyper_input,
+                        self.hc_norm.weight,
+                        down,
+                        up,
+                        self.hc_norm.variance_epsilon,
+                    )
+                    return mixed_input, (hyper_input, hyper_input_normed, None)
+            else:
+                assert self.config.hc_per_branch_norm
+                assert normalized_input.shape == hyper_input.shape
+                if can_use_hc_mix_sm120(
+                    normalized_input,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                ):
+                    mixed_input = hc_mix_sm120(normalized_input, down, up)
+                    return mixed_input, (hyper_input, normalized_input, None)
 
         if normalized_input is not None:
             assert self.config.hc_per_branch_norm
