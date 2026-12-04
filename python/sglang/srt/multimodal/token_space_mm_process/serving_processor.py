@@ -115,6 +115,7 @@ class TokenSpaceSGLangProcessor:
             media_url_timeout=mm.media_url_timeout,
             allow_local_media_files=mm.allow_local_media_files,
             allow_private_media_hosts=mm.allow_private_media_hosts,
+            allowed_local_media_paths=mm.allowed_local_media_paths,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
         )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
@@ -218,6 +219,12 @@ class TokenSpaceSGLangProcessor:
         return MultimodalProcessorOutput(
             input_ids=input_ids_list,
             mm_items=mm_items,
+            has_causal_image_positions=self._serving_spec.supports_causal_image_positions,
+            causal_media_prefix=(
+                bool(offsets)
+                and offsets.keys() <= self._serving_spec.causal_media_prefix_modalities
+                and output.get("mrope_positions") is not None
+            ),
             **{
                 field: params.get(param)
                 for field, param in _OUTPUT_TOKEN_ID_PARAMS.items()
