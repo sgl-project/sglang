@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     resolving_view,
 )
 from sglang.srt.configs.quant_utils import (
@@ -88,8 +89,7 @@ def _qwen3_moe_family_overrides(server_args: Any, hf_config: Any) -> dict:
                 or quantization is None
             )
             and cfg.moe_a2a_backend == "none"
-            and cfg.moe_runner_backend == "auto"
-            and get_platform().has_flashinfer
+            and can_default_to_flashinfer_moe(cfg)
         ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             logger.info(

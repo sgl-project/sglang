@@ -18,6 +18,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from sglang.srt.runtime_context import get_platform
+
 
 @dataclass(frozen=True)
 class UnoTreeProposal:
@@ -472,6 +474,8 @@ def build_uno_tree_proposal(
             "EAGLE's parent-list ABI cannot represent this UNO tree: "
             f"Q-1={max_nodes - 1} exceeds K*(depth-1)+1={parent_width}"
         )
+    if max_nodes > 1 and not get_platform().has_flashinfer:
+        raise RuntimeError("UNO tree construction requires enabled FlashInfer support")
     _temperature_rows(
         temperature,
         batch_size=batch_size,

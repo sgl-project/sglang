@@ -5,6 +5,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     model_config_of,
     resolving_view,
 )
@@ -31,9 +32,7 @@ def _is_nvfp4_pack_quantized(hf_config: Any) -> bool:
 )
 def _cohere2_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
-    if cfg.moe_runner_backend != "auto":
-        return {}
-    if not (get_platform().is_sm100 and get_platform().has_flashinfer):
+    if not (can_default_to_flashinfer_moe(cfg) and get_platform().is_sm100):
         return {}
     if model_config_of(server_args).quantization is not None:
         if not _is_nvfp4_pack_quantized(hf_config):

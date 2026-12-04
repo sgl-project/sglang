@@ -82,6 +82,7 @@ from sglang.srt.arg_groups.moe_hook import (
     validate_deepep_v2_speculative_draft,
 )
 from sglang.srt.arg_groups.overrides import (
+    collect_model_override_declarations,
     declare_resolution,
     max_speculative_num_draft_tokens,
     post_capture_kv_sizing_planned,
@@ -527,6 +528,29 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
 
 class TestPrepareServerArgs(CustomTestCase):
+    def test_bailing_mixed_fp8_mxfp4_auto_runner_requires_flashinfer(self):
+        arch = "BailingMoeV3ForCausalLM"
+        hf_config = SimpleNamespace(architectures=[arch])
+
+        def declarations(**options):
+            args = ServerArgs(model_path="dummy", device="cuda", **options)
+            args._model_config = SimpleNamespace(
+                quantization="fp8", is_fp4_experts=True
+            )
+            return dict(collect_model_override_declarations(arch, args, hf_config))
+
+        with override_platform(is_sm100=True, is_hip=False, has_flashinfer=False):
+            with self.assertRaisesRegex(
+                ValueError, "MXFP4 experts requires FlashInfer"
+            ):
+                declarations()
+            self.assertEqual(declarations(moe_runner_backend="marlin"), {})
+
+        with override_platform(is_sm100=True, is_hip=False, has_flashinfer=True):
+            self.assertIn(
+                {"moe_runner_backend": "flashinfer_mxfp4"}, declarations().values()
+            )
+
     def test_optimistic_prefill_allows_l2_write_through_only(self):
         for policy, expected in (
             ("write_back", 2),

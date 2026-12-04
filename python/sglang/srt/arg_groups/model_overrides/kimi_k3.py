@@ -9,6 +9,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _is_mxfp4_pack_quantized,
     _register_for,
     attention_backends_of,
+    can_default_to_flashinfer_moe,
     is_attention_backend_not_set,
     resolving_view,
 )
@@ -290,7 +291,7 @@ def _kimi_k3_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     if cfg.moe_runner_backend == "flashinfer_mxfp4":
         _reject_flashinfer_mxfp4_cutlass_situ(hf_config)
-    if cfg.moe_runner_backend != "auto" or not get_platform().has_flashinfer:
+    if not can_default_to_flashinfer_moe(cfg):
         return {}
     if not (get_platform().is_sm100 and get_platform().device_sm in (100, 103, 107)):
         return {}
