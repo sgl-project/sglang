@@ -399,11 +399,17 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         self.dg.mega_moe_pre_dispatch.assert_not_called()
         experts._mega_moe_weights_built = False
         with self.assertRaisesRegex(RuntimeError, "packed"):
-            mega_moe.should_use_mega_moe(NS(experts=experts), torch.ones(1, 256))
+            mega_moe.should_use_mega_moe(
+                NS(experts=experts, moe_a2a_backend=MoeA2ABackend.MEGAMOE),
+                torch.ones(1, 256),
+            )
         experts._mega_moe_weights_built = True
         with patch.object(sail, "get_is_capture_mode", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "eager"):
-                mega_moe.should_use_mega_moe(NS(experts=experts), torch.ones(1, 256))
+                mega_moe.should_use_mega_moe(
+                    NS(experts=experts, moe_a2a_backend=MoeA2ABackend.MEGAMOE),
+                    torch.ones(1, 256),
+                )
         for options in (
             dict(num_shared_experts=1),
             dict(shared_l1_weights=()),
@@ -452,7 +458,9 @@ class TestSailMegaMoEQuantization(CustomTestCase):
 
                 def admit(tokens):
                     hidden = torch.ones(tokens, 256, dtype=torch.bfloat16)
-                    selected = mega_moe.should_use_mega_moe(NS(experts=layer), hidden)
+                    selected = mega_moe.should_use_mega_moe(
+                        NS(experts=layer, moe_a2a_backend=MoeA2ABackend.MEGAMOE), hidden
+                    )
                     if not selected:
                         regular_runner(hidden)
                     return selected
@@ -465,6 +473,8 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 ):
                     for tokens in (0, 1, 64):
                         self.assertTrue(admit(tokens))
+                    with get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE):
+                        self.assertTrue(admit(1))
                     with self.assertRaisesRegex(AssertionError, "no non-mega fallback"):
                         admit(65)
                     with patch.object(
@@ -821,6 +831,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         )
         moe = NS(
             experts=experts,
+            moe_a2a_backend=MoeA2ABackend.MEGAMOE,
             config=NS(
                 hidden_size=256,
                 intermediate_size=128,
@@ -1063,6 +1074,16 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             ast.dump(
                 projected(guarded.replace("cuda_kernel()", "wrong_cuda_kernel()"))
             ),
+        )
+        used_input = (
+            "def apply_weights(dispatch_output):\n"
+            "    x = dispatch_output.hidden_states\n    return x\n"
+        )
+        missing_input = used_input.replace(
+            "    x = dispatch_output.hidden_states\n", ""
+        )
+        self.assertNotEqual(
+            ast.dump(projected(used_input)), ast.dump(projected(missing_input))
         )
         for source in (
             "def run():\n    self.use_ppu_mega_moe = True\n",

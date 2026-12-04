@@ -10,7 +10,7 @@ import inspect
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch, sentinel
+from unittest.mock import Mock, PropertyMock, patch, sentinel
 
 import torch
 
@@ -288,7 +288,8 @@ class TestPLAKDADispatch(CustomTestCase):
                         kernel._should_fall_back(-5.0, False, query_start_loc, [tokens])
                     )
 
-    def test_fused_decode_coverage_covers_pla_head_counts(self):
+    @patch.object(torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True)
+    def test_fused_decode_coverage_covers_pla_head_counts(self, _is_cuda):
         with envs.SGLANG_SAIL_PLA.override(True):
             for num_heads in (12, 24, 48, 96):
                 self.assertTrue(
@@ -313,6 +314,13 @@ class TestPLAKDADispatch(CustomTestCase):
         # The community contract is unchanged by the SAIL overlay.
         self.assertFalse(kda_fused_decode.covered(*_fused_decode_coverage_inputs(24)))
         self.assertTrue(kda_fused_decode.covered(*_fused_decode_coverage_inputs(6)))
+
+    def test_fused_decode_coverage_rejects_cpu_tensors(self):
+        with envs.SGLANG_SAIL_PLA.override(True):
+            self.assertFalse(
+                sail_kda.fused_decode_covered(*_fused_decode_coverage_inputs(24))
+            )
+        self.assertFalse(kda_fused_decode.covered(*_fused_decode_coverage_inputs(6)))
 
     def test_fused_decode_skips_graph_padding_rows(self):
         num_heads, head_dim = 24, 128
@@ -446,6 +454,9 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_prepares_fused_decode_handoff_for_k3_tp_layouts(self):
         with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+            ),
             patch.object(kimi_k3, "_is_sail", True),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
@@ -468,6 +479,9 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_community_preparation_keeps_its_head_limit(self):
         with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+            ),
             patch.object(kimi_k3, "_is_sail", False),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
@@ -481,6 +495,18 @@ class TestPLAKDADispatch(CustomTestCase):
             kimi_k3.KimiK3DeltaAttention._prepare_fused_decode(attention)
             self.assertTrue(attention._kda_fused_decode_ready)
             self.assertFalse(hasattr(layer, "_k3_fused_decode_weight"))
+
+    def test_fused_decode_preparation_stays_disabled_without_cuda(self):
+        with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=False)
+            ),
+            patch.object(kimi_k3, "_is_hip", False),
+        ):
+            attention, layer = _fused_decode_attention(12)
+            kimi_k3.KimiK3DeltaAttention._prepare_fused_decode(attention)
+        self.assertFalse(attention._kda_fused_decode_ready)
+        self.assertIsNone(layer._k3_fused_decode_args)
 
     def test_mtp_override_preserves_the_parent_interface_and_ring_fallback(self):
         parent = sail_kda_backend.KDAAttnBackend
@@ -532,42 +558,70 @@ class TestPLAKDADispatch(CustomTestCase):
                     track and source is not None and source.numel() > 0,
                 )
 
-    def test_sail_prefill_default_is_per_runner_and_explicit_flags_win(self):
-        from sglang.srt.layers.attention.linear.utils import (
-            resolve_linear_attn_backends,
+    def test_sail_prefill_default_is_per_model_and_explicit_flags_win(self):
+        from sglang.srt.configs.model_execution import _resolve_one
+        from sglang.srt.layers.attention.linear.selection import (
+            LinearAttnFamily,
+            LinearAttnLaunch,
+            LinearAttnModelFacts,
+            LinearAttnPlatformFacts,
         )
 
+        # Even CUDA-shaped platform facts must not leak Blackwell defaults to PPU.
+        platform = LinearAttnPlatformFacts(
+            is_cuda=True,
+            is_npu=False,
+            device_capability=(10, 0),
+            cuda_version="13.0",
+            flashinfer_gdn_prefill_available=lambda: True,
+        )
         for enabled in (False, True):
             for kda in (False, True):
-                runner = SimpleNamespace(model_config=SimpleNamespace(hf_config=Mock()))
-                with (
-                    envs.SGLANG_SAIL_PLA.override(enabled),
-                    patch(
-                        "sglang.srt.configs.model_config.uses_kda_attention",
-                        return_value=kda,
-                    ),
-                ):
-                    default = sail_kda_backend.sail_pla_prefill_default(
-                        runner.model_config
+                model_config = SimpleNamespace(hf_config=Mock())
+                facts = LinearAttnModelFacts(
+                    family=LinearAttnFamily.KDA if kda else LinearAttnFamily.OTHER,
+                    kda_gate_lower_bound=-5.0 if kda else None,
+                )
+                for explicit in (None, "triton", "flashkda"):
+                    launch = LinearAttnLaunch(
+                        backend="triton",
+                        decode_backend=None,
+                        prefill_backend=explicit,
+                        verify_backend=None,
+                        deterministic_inference=False,
+                        chunked_prefill_size=8192,
+                        dynamic_chunking=False,
+                        two_batch_overlap=False,
+                        full_prefill_cuda_graph=False,
                     )
-                self.assertEqual(default, "flashkda" if enabled and kda else None)
-                for explicit in (None, "triton"):
-                    mamba = SimpleNamespace(
-                        linear_attn_backend="triton",
-                        linear_attn_decode_backend=None,
-                        linear_attn_prefill_backend=explicit,
-                        linear_attn_verify_backend=None,
-                    )
-                    with patch(
-                        "sglang.srt.layers.attention.linear.utils.get_exec",
-                        return_value=SimpleNamespace(mamba=mamba),
+                    with (
+                        envs.SGLANG_SAIL_PLA.override(enabled),
+                        patch(
+                            "sglang.srt.configs.model_config.uses_kda_attention",
+                            return_value=kda,
+                        ),
+                        patch(
+                            "sglang.srt.runtime_context.get_platform",
+                            return_value=SimpleNamespace(is_sail=True),
+                        ),
+                        patch(
+                            "sglang.srt.configs.model_execution.linear_attn_model_facts",
+                            return_value=facts,
+                        ),
                     ):
-                        actual = resolve_linear_attn_backends(prefill_default=default)
+                        entry = _resolve_one(
+                            model_config,
+                            state_config=model_config,
+                            launch=launch,
+                            platform=platform,
+                        )
+                    default = "flashkda" if enabled and kda else "triton"
                     self.assertEqual(
-                        actual.prefill.value, explicit or default or "triton"
+                        entry.linear_attn_backends.prefill.value, explicit or default
                     )
-                    self.assertIsNone(mamba.linear_attn_decode_backend)
-                    self.assertEqual(mamba.linear_attn_prefill_backend, explicit)
+                    self.assertIs(entry.linear_attn_facts, facts)
+                    self.assertIsNone(launch.decode_backend)
+                    self.assertEqual(launch.prefill_backend, explicit)
 
     def test_sail_pla_configuration_respects_opt_out_and_missing_wheel(self):
         with (

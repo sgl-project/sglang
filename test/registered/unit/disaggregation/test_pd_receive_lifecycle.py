@@ -19,7 +19,7 @@ from sglang.srt.disaggregation.decode import (
     alloc_for_decode_prealloc,
 )
 from sglang.srt.disaggregation.utils import NetworkTransferWaiter
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,

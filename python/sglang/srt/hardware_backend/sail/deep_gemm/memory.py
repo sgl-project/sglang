@@ -8,9 +8,7 @@ the same on-demand import ``create`` uses to reach ``warmup``.
 A budget has to bound the buffers its executor holds live at the widest M of the
 warmup list: the compile path halves ``max_m`` until the estimate fits the free
 device memory, then walks the whole list. An under-estimate is an OOM at the
-widest M; an over-estimate needlessly shrinks the list. ``test_warmup_memory``
-asserts every estimate is within 64 bytes of what the executor actually
-allocates, which is what pins these formulas to the executors in ``warmup``.
+widest M; an over-estimate needlessly shrinks the list.
 
 Scale-layout conversion is priced through the shared
 ``_get_fp8_scale_workspace`` rather than reimplemented: the estimate has to
@@ -158,7 +156,7 @@ def _int4_requirement(name: str, max_m: int, n: int, k: int, num_groups: int) ->
 
 
 # One entry per member of SailDeepGemmKernelType: an unpriced type raises below
-# instead of estimating zero, and test_warmup_memory walks the whole enum.
+# instead of estimating zero.
 _SAIL_MEMORY_REQUIREMENTS: Dict[Enum, Callable[..., int]] = {
     # Grouped row-count (nopad) and per-channel variants of the fp8 layouts.
     SailDeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_NOPAD: _fp8_nopad_requirement,

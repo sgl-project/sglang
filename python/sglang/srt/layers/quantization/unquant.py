@@ -1347,7 +1347,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         use_deep_gemm: bool = False,
     ):
         super().__init__()
-        self.use_flashinfer_cutlass = get_moe_runner_backend().is_flashinfer_cutlass()
+        # The configured MoE runner of the layer this method is built for.
+        self._configured_runner_backend = get_moe_runner_backend()
+        self.use_flashinfer_cutlass = (
+            self._configured_runner_backend.is_flashinfer_cutlass()
+        )
         self.with_bias = False
         self.use_flashinfer_trtllm_moe = use_flashinfer_trtllm_moe
         self.use_deep_gemm = use_deep_gemm
@@ -1496,6 +1500,26 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             )
 
         self._maybe_apply_flashinfer_trtllm_bf16_block_layout(layer)
+        if self.use_flashinfer_trtllm_moe:
+            config = layer.moe_runner_config
+            swiglu_limit = config.swiglu_limit
+            if (
+                swiglu_limit is not None
+                and config.activation == "silu"
+                and config.is_gated
+                and not hasattr(layer, "_flashinfer_trtllm_gemm1_clamp_limit")
+            ):
+                clamp_limit = layer.w13_weight.new_full(
+                    (layer.num_local_experts,), swiglu_limit, dtype=torch.float32
+                )
+                # Keep the configured limit when resetting weights for validation.
+                clamp_limit._skip_weight_check = True
+                # Memory saver restores buffers in place for CUDA graph replay.
+                layer.register_buffer(
+                    "_flashinfer_trtllm_gemm1_clamp_limit",
+                    clamp_limit,
+                    persistent=False,
+                )
 
         if _is_npu:
             # The kernels set the dispatcher output dtype themselves -- they are
@@ -1930,6 +1954,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 gemm2_weights=layer.w2_weight,
                 global_num_experts=layer.num_experts,
                 local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+                gemm1_clamp_limit=getattr(
+                    layer, "_flashinfer_trtllm_gemm1_clamp_limit", None
+                ),
             )
             return self.runner.run(dispatch_output, quant_info)
         else:
@@ -2030,13 +2057,22 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         assert moe_runner_config.activation in [
             "silu",
             "gelu",
+            "gelu_tanh",  # Gemma 4 MoE (gelu_pytorch_tanh), e.g. DiffusionGemma.
             "relu2",  # Nemotron-H (NemotronHForCausalLM) uses squared-ReLU.
         ], f"activation = {moe_runner_config.activation} is not supported."
 
         backend = self.runner.runner_backend
-        if not get_moe_runner_backend().is_triton():
+        if not self._configured_runner_backend.is_triton():
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
+
+            # sgl-kernel-xpu's "gelu" is the tanh approximation (fused epilogue and
+            # gelu_tanh_and_mul alike) and the kernel has no separate "gelu_tanh" name.
+            kernel_activation = (
+                "gelu"
+                if moe_runner_config.activation == "gelu_tanh"
+                else moe_runner_config.activation
+            )
 
             topk_weights, topk_ids, _ = topk_output
             if moe_runner_config.apply_router_weight_on_input:
@@ -2054,7 +2090,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 topk_ids,
                 b1=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
-                activation=moe_runner_config.activation,
+                activation=kernel_activation,
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
                 gemm1_alpha=moe_runner_config.gemm1_alpha,
                 gemm1_limit=moe_runner_config.gemm1_clamp_limit,

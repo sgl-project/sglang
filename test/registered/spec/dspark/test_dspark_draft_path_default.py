@@ -90,6 +90,14 @@ class TestDsparkLmHeadDtype(CustomTestCase):
 
 
 class TestDsparkDraftPathDefaulting(CustomTestCase):
+    def setUp(self):
+        self.enterContext(
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                return_value=None,
+            )
+        )
+
     def test_bundled_checkpoint_defaults_draft_path_to_model_path(self):
         server_args = _make_dspark_server_args(
             model_path=_BUNDLED_MODEL_PATH, hf_config=_bundled_hf_config()
@@ -192,6 +200,14 @@ class TestTargetCheckpointDsparkSubfolderOnHub(CustomTestCase):
 class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
     """Gate contract for DSpark + dp attention + MoE a2a backends."""
 
+    def setUp(self):
+        self.enterContext(
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                return_value=None,
+            )
+        )
+
     def _dp_server_args(
         self, *, moe_a2a_backend: str, arch: str = "DeepseekV4ForCausalLM"
     ) -> ServerArgs:
@@ -212,28 +228,46 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
             f"{_HOOK}.get_platform", return_value=SimpleNamespace(is_sail=is_sail)
         )
 
-    def test_only_megamoe_is_admitted(self):
-        """Both sides of the allowlist: megamoe passes, others raise by name."""
+    def test_default_allowlist_is_preserved(self):
+        """Non-SAIL platforms keep the upstream default allowlist."""
         with (
             self._platform(is_sail=False),
             envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
         ):
-            _handle_dspark(self._dp_server_args(moe_a2a_backend="megamoe"))
-            for backend in ("deepep", "pplx"):
-                with self.assertRaisesRegex(ValueError, backend):
-                    _handle_dspark(self._dp_server_args(moe_a2a_backend=backend))
-
-    def test_ernie55_admits_deepep_and_rejects_megamoe(self):
-        with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
-            _handle_dspark(
-                self._dp_server_args(moe_a2a_backend="deepep", arch=ERNIE5_5_MOE_ARCH)
-            )
-            with self.assertRaisesRegex(ValueError, "megamoe"):
-                _handle_dspark(
-                    self._dp_server_args(
-                        moe_a2a_backend="megamoe", arch=ERNIE5_5_MOE_ARCH
+            for backend in ("none", "megamoe", "mori"):
+                with self.subTest(backend=backend):
+                    args = self._dp_server_args(moe_a2a_backend=backend)
+                    _handle_dspark(args)
+                    self.assertEqual(
+                        resolution_result(args, "moe_a2a_backend"), backend
                     )
-                )
+            for backend in ("deepep", "pplx"):
+                with self.subTest(backend=backend):
+                    with self.assertRaisesRegex(ValueError, backend):
+                        _handle_dspark(self._dp_server_args(moe_a2a_backend=backend))
+
+    def test_ernie55_allowlist_is_preserved(self):
+        with (
+            self._platform(is_sail=False),
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+        ):
+            for backend in ("none", "deepep", "megamoe"):
+                with self.subTest(backend=backend):
+                    args = self._dp_server_args(
+                        moe_a2a_backend=backend, arch=ERNIE5_5_MOE_ARCH
+                    )
+                    _handle_dspark(args)
+                    self.assertEqual(
+                        resolution_result(args, "moe_a2a_backend"), backend
+                    )
+            for backend in ("mori", "pplx"):
+                with self.subTest(backend=backend):
+                    with self.assertRaisesRegex(ValueError, backend):
+                        _handle_dspark(
+                            self._dp_server_args(
+                                moe_a2a_backend=backend, arch=ERNIE5_5_MOE_ARCH
+                            )
+                        )
 
     def test_sail_admits_deepep(self):
         """SAIL wires DeepEP under dp attention through its DeepGEMM MoE stack."""

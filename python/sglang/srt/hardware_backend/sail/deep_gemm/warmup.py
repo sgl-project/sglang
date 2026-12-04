@@ -34,8 +34,8 @@ def _preprocess_mxfp4_scales(scales):
     """Pack E8M0 scales into the layout the FP4 GEMMs read.
 
     A host without the DeepGEMM build imports this module only to price a kernel
-    type (see test_warmup_memory), so leave the raw scales in place there; the
-    vendor module is exactly what such a host cannot import.
+    type, so leave the raw scales in place there; the vendor module is exactly
+    what such a host cannot import.
     """
     if not ENABLE_JIT_DEEPGEMM:
         return scales

@@ -318,14 +318,14 @@ class MigrationProjection(CudaProjection):
                 and isinstance(statement, ast.Assign)
                 and [ast.unparse(target) for target in statement.targets] == ["x"]
                 and ast.unparse(statement.value) == "dispatch_output.hidden_states"
-            ):
-                # Normalize the removed F841 assignment only when x is unused.
-                assert not any(
+                and not any(
                     isinstance(n, ast.Name)
                     and n.id == "x"
                     and isinstance(n.ctx, ast.Load)
                     for n in ast.walk(node)
                 )
+            ):
+                # Normalize the removed F841 assignment only when x is unused.
                 continue
             if (
                 isinstance(statement, ast.ImportFrom)

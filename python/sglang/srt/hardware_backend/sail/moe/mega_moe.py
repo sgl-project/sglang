@@ -19,7 +19,6 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
@@ -505,7 +504,7 @@ def validate_mega_moe(device_sm: int) -> None:
 
 
 def should_use_mega_moe(moe, hidden_states: torch.Tensor) -> bool:
-    if not get_moe_a2a_backend().is_megamoe():
+    if not moe.moe_a2a_backend.is_megamoe():
         return False
     validate_execution(moe.experts, capturing=get_is_capture_mode())
     if not is_mega_moe_experts_ready(moe.experts):

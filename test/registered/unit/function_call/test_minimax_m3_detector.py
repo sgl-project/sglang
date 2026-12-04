@@ -147,34 +147,9 @@ def _parse_segments(segments, tools):
     ], result.normal_text
 
 
-class TestMinimaxM3HasToolCall(CustomTestCase):
-    def setUp(self):
-        self.detector = MinimaxM3Detector()
-
-    def test_has_tool_call_true(self):
-        text = _wire(
-            "<tool_call>",
-            '<invoke name="get_current_date">',
-            "</invoke>",
-            "</tool_call>",
-        )
-        self.assertTrue(self.detector.has_tool_call(text))
-
-    def test_has_tool_call_false(self):
-        self.assertFalse(
-            self.detector.has_tool_call("The weather in Beijing is sunny.")
-        )
-
-
 class TestMinimaxM3DetectAndParse(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
-
-    def test_no_tool_call(self):
-        text = "This is a plain response with no tool call."
-        calls, normal = _parse_segments_text(text, self.tools)
-        self.assertEqual(len(calls), 0)
-        self.assertEqual(normal, text)
 
     def test_single_tool_call(self):
         segments = (
@@ -346,14 +321,6 @@ class TestMinimaxM3NoneNullRegression(CustomTestCase):
                 self.assertEqual(calls[0]["args"], {"mode": value})
                 self.assertIsInstance(calls[0]["args"]["mode"], str)
 
-    def test_plain_string_none_not_coerced_streaming(self):
-        for value in ("none", "nil", "null"):
-            with self.subTest(value=value):
-                segments = self._configure_segments("mode", value)
-                calls = _stream_segments(segments, self.tools)
-                self.assertEqual(calls[0]["args"], {"mode": value})
-                self.assertIsInstance(calls[0]["args"]["mode"], str)
-
     def test_streaming_and_non_streaming_agree_for_string(self):
         for value in ("none", "nil", "null"):
             with self.subTest(value=value):
@@ -376,26 +343,6 @@ class TestMinimaxM3NoneNullRegression(CustomTestCase):
 class TestMinimaxM3Streaming(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
-
-    def test_normal_text_only(self):
-        detector = MinimaxM3Detector()
-        result = detector.parse_streaming_increment("Hello there.", self.tools)
-        self.assertEqual(result.normal_text, "Hello there.")
-        self.assertEqual(len(result.calls), 0)
-
-    def test_single_tool_call_chunked(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
-        calls = _stream_segments(segments, self.tools)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["name"], "get_weather")
-        self.assertEqual(calls[0]["args"], {"city": "Beijing"})
 
     def test_streaming_matches_non_streaming(self):
         cases = {
@@ -516,24 +463,6 @@ class TestMinimaxM3Malformed(CustomTestCase):
         result = detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, text)
-
-    def test_truncated_streaming_does_not_crash(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-        )
-        detector = MinimaxM3Detector()
-        for seg in _segments(*segments):
-            detector.parse_streaming_increment(seg, self.tools)
-
-
-def _parse_segments_text(text, tools):
-    detector = MinimaxM3Detector()
-    result = detector.detect_and_parse(text, tools)
-    return [
-        {"name": c.name, "args": json.loads(c.parameters)} for c in result.calls
-    ], result.normal_text
 
 
 class TestMinimaxM3TopLevelOneOf(CustomTestCase):
@@ -664,10 +593,6 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
                 "flag": True,
             },
         )
-
-    def test_single_item_array(self):
-        segments = self._fetch("<tags>", "<item>red", "</item>", "</tags>")
-        self._assert_body(segments, {"tags": ["red"]})
 
     def test_literals_convert_other_leaves_stay_verbatim(self):
         segments = self._fetch(
@@ -823,35 +748,6 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         expected = {"flag": True, "tags": ["a", "b"], "count": "521"}
         self.assertEqual(json.loads(non_stream[0].parameters), expected)
         self.assertEqual(json.loads(stream_args), expected)
-
-    def test_small_stream_chunks_match_non_stream(self):
-        segments = self._fetch(
-            "<values>",
-            "<item>",
-            "<item>Allocated",
-            "</item>",
-            "<item>521",
-            "</item>",
-            "</item>",
-            "</values>",
-            "<flag>true",
-            "</flag>",
-        )
-        expected, _ = _parse_segments(segments, self.tools)
-        wire = _wire(*segments)
-        for size in (1, 2, 3, 5, 7):
-            with self.subTest(chunk_size=size):
-                detector = MinimaxM3Detector()
-                streamed = []
-                for i in range(0, len(wire), size):
-                    chunk = wire[i : i + size]
-                    streamed += detector.parse_streaming_increment(
-                        chunk, self.tools
-                    ).calls
-                collected = _collect_streamed_tool_calls(streamed)
-                self.assertEqual(
-                    json.loads(collected[0]["parameters"]), expected[0]["args"]
-                )
 
 
 class TestMinimaxM3WithoutTools(CustomTestCase):

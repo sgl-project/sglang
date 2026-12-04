@@ -95,7 +95,7 @@ def can_fuse_shared_expert_at(quant_config, prefix: str) -> bool:
 
     return not should_ignore_layer(prefix, ignore=quant_config.ignore) and not any(
         should_ignore_layer(f"{prefix}.{projection}", ignore=quant_config.ignore)
-        for projection in ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
+        for projection in ("gate_proj", "up_proj", "gate_up_proj", "down_proj")
     )
 
 
