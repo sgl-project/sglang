@@ -88,6 +88,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
+    expert_map,
     finalize_allreduce,
     mxfp4_moe,
     router_pooler,
@@ -1112,6 +1113,13 @@ class MuseSpark1xMoE(nn.Module):
             )
         if config.num_local_experts % parallel.moe_ep_size:
             raise ValueError("num_experts must be divisible by expert parallel size")
+        # SGLANG_ROCM_MUSE_EXPERT_MAP: refuse a map planned for another model or expert-parallel size
+        expert_map.check(
+            config.model_type,
+            config.num_hidden_layers,
+            config.num_local_experts,
+            parallel.moe_ep_size,
+        )
         self.layer_idx = layer_idx
         self._compact_a4_reported = False
         self.tp_size = parallel.tp_size
@@ -2265,6 +2273,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         match = self._NVFP4_STACKED_EXPERT_RE.match(name)
         if match is None:
             return False
+        if expert_map.enabled():
+            raise NotImplementedError(
+                "SGLANG_ROCM_MUSE_EXPERT_MAP does not cover the NVFP4 requant path"
+            )
         prefix, proj, suffix = match.groups()
         if suffix is None and loaded_weight.dtype != torch.uint8:
             return False  # BF16 experts of an excluded layer
@@ -2338,9 +2350,30 @@ class MuseSparkTextForCausalLM(nn.Module):
             weight.data[expert].copy_(q_weight)
             scale.data[expert].copy_(q_scale.to(scale.dtype))
 
+    def _place_router_tensor(
+        self, name: str, loaded_weight: torch.Tensor
+    ) -> torch.Tensor | None:
+        """A router weight ([hidden, num_experts], after the transpose) or expert_bias ([num_experts]) of a mapped
+        layer with entry p := checkpoint expert src[p]; None when the layer keeps the checkpoint order."""
+        src = expert_map.source_order(name, self.config.num_local_experts)
+        if src is None:
+            return None
+        if loaded_weight.dim() == 0 or loaded_weight.shape[-1] != len(src):
+            raise ValueError(
+                f"SGLANG_ROCM_MUSE_EXPERT_MAP: {name} has shape {tuple(loaded_weight.shape)}, "
+                f"not [..., {len(src)}]; its experts cannot be re-placed"
+            )
+        return loaded_weight[..., src]
+
     def _copy_expert_stack(
         self, param: torch.Tensor, loaded_weight: torch.Tensor, name: str
     ) -> None:
+        # raises for a mapped layer whose stacked tensor is not [num_experts, ...] rather than load it unpermuted
+        src = expert_map.stacked_source_order(
+            name, tuple(loaded_weight.shape), self.config.num_local_experts
+        )
+        if src is not None:
+            loaded_weight = loaded_weight[src]
         if param.shape == loaded_weight.shape:
             param.data.copy_(loaded_weight)
             return
@@ -2372,7 +2405,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         prefix, expert_raw, projection, suffix = match.groups()
         if suffix == "input_scale":
             return True
-        expert_id = int(expert_raw)
+        # the physical slot of this checkpoint expert (SGLANG_ROCM_MUSE_EXPERT_MAP; identity without a map)
+        expert_id = expert_map.physical_slot(prefix, int(expert_raw))
         parallel = get_parallel()
         local_count = self.config.num_local_experts // parallel.moe_ep_size
         start = parallel.moe_ep_rank * local_count
@@ -2424,6 +2458,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         stacked.append((".qkv_proj", ".gate_proj", "g"))
 
         skipped = 0
+        placed_layers = set()
         for raw_name, loaded_weight in weights:
             name = raw_name
             if self.requant_nvfp4_experts and self._stash_nvfp4_expert_tensor(
@@ -2489,6 +2524,13 @@ class MuseSparkTextForCausalLM(nn.Module):
                 )
             if "router.weight" in name and param.shape != loaded_weight.shape:
                 loaded_weight = loaded_weight.t().contiguous()
+            if name.endswith((".mlp.router.weight", ".mlp.expert_bias")):
+                # SGLANG_ROCM_MUSE_EXPERT_MAP: permute the tensor as it loads, never the parameter, so a partial
+                # load (online weight update) re-places only the router tensors it carries
+                placed = self._place_router_tensor(name, loaded_weight)
+                if placed is not None:
+                    loaded_weight = placed
+                    placed_layers.add(expert_map.layer_of(name))
             if ".experts.w" in name:
                 self._copy_expert_stack(param, loaded_weight, name)
             else:
@@ -2496,6 +2538,14 @@ class MuseSparkTextForCausalLM(nn.Module):
                 loader(param, loaded_weight)
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
+        if placed_layers:
+            logger.info(
+                "Muse static expert map: %d of %d MoE layers re-placed",
+                len(placed_layers),
+                sum(
+                    isinstance(layer.mlp, MuseSpark1xMoE) for layer in self.model.layers
+                ),
+            )
         if self._nvfp4_pending:
             raise RuntimeError(
                 "Incomplete NVFP4 expert tensors for "

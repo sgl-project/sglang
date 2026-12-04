@@ -2683,6 +2683,10 @@ class Envs:
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
+    # Static expert placement of the MoE under expert parallelism (rocm_muse_spark/expert_map.py): path to a JSON map
+    # naming the checkpoint expert of every physical slot per MoE layer, planned for one model and expert-parallel
+    # size (e.g. rocm_muse_spark/maps/muse_ep8_verify_map.json); empty keeps the checkpoint order.
+    SGLANG_ROCM_MUSE_EXPERT_MAP = EnvStr("")
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================
