@@ -13,6 +13,7 @@ from typing import List, Optional
 
 import torch
 
+from sglang.srt.arg_groups.choices import BUILT_IN_QSA_INDEXER_DTYPES
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.device_pool_info import (
     DevicePoolInfo,
@@ -22,6 +23,10 @@ from sglang.srt.mem_cache.device_pool_info import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+from sglang.srt.mem_cache.platform_kv_cache_dtype import (
+    is_registered_qsa_indexer_storage_dtype,
+    registered_qsa_indexer_storage_dtype,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +40,8 @@ def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
     return kv_heads * head_dim * dtype.itemsize
 
 
-# ``--qsa-indexer-dtype`` choices. The pending key ring stays bf16 regardless.
-QSA_INDEXER_DTYPE_CHOICES = ("auto", "bfloat16", "fp8_e4m3")
+# ``--qsa-indexer-dtype`` built-in choices. The pending key ring stays bf16 regardless.
+QSA_INDEXER_DTYPE_CHOICES = BUILT_IN_QSA_INDEXER_DTYPES
 
 
 def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
@@ -45,9 +50,11 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
         return torch.bfloat16
     if name == "fp8_e4m3":
         return torch.float8_e4m3fn
+    if (storage_dtype := registered_qsa_indexer_storage_dtype(name)) is not None:
+        return storage_dtype
     raise ValueError(
         f"Unsupported --qsa-indexer-dtype {name!r}; expected one of "
-        f"{QSA_INDEXER_DTYPE_CHOICES}"
+        f"{QSA_INDEXER_DTYPE_CHOICES} or a platform-registered QSA indexer dtype"
     )
 
 
@@ -166,10 +173,14 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_index_kv_heads = int(qsa_index_kv_heads)
         self.qsa_token_topk = int(qsa_token_topk)
         self.qsa_block_topk = self.qsa_token_topk // self.qsa_compress_ratio
-        if qsa_indexer_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if qsa_indexer_dtype not in (
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+        ) and not is_registered_qsa_indexer_storage_dtype(qsa_indexer_dtype):
             raise ValueError(
-                "QSA compressed indexer cache dtype must be bfloat16 or "
-                f"float8_e4m3fn, got {qsa_indexer_dtype}"
+                "QSA compressed indexer cache dtype must be bfloat16, "
+                "float8_e4m3fn, or a platform-registered storage dtype, got "
+                f"{qsa_indexer_dtype}"
             )
         # Storage dtype of the compressed keys and the index Q (the GEMM operands).
         self.qsa_compressed_dtype = qsa_indexer_dtype

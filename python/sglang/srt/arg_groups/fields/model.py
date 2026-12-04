@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     LOAD_FORMAT_CHOICES,
+    QSA_INDEXER_DTYPE_CHOICES,
     QUANTIZATION_CHOICES,
 )
 from sglang.srt.utils.common import human_readable_int
@@ -296,9 +297,11 @@ class Model(msgspec.Struct):
             help=(
                 "Storage dtype of the compressed QSA indexer cache and index query "
                 '(Qwen4-Exp). "fp8_e4m3" stores them as plain e4m3 and scores blocks '
-                "with fp8 GEMMs (CUDA SM90+). The main KV cache is unaffected."
+                "with fp8 GEMMs (CUDA SM90+). Out-of-tree platform plugins can register "
+                "further values; in-tree platforms reject them. The main KV cache is "
+                "unaffected."
             ),
-            choices=["auto", "bfloat16", "fp8_e4m3"],
+            choices=QSA_INDEXER_DTYPE_CHOICES,
         ),
     ] = "auto"
     modelopt_quant: A[

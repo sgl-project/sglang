@@ -30,6 +30,7 @@ from sglang.srt.arg_groups.attention_hook import (
 )
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
+    QSA_INDEXER_DTYPE_CHOICES,
     WATERMARK_ALGORITHM_CHOICES,
 )
 from sglang.srt.arg_groups.cuda_graph_hook import (
@@ -56,6 +57,7 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
     handle_platform_kv_cache_dtype_compatibility,
+    handle_platform_qsa_indexer_dtype_compatibility,
     validate_prefill_only_disable_kv_cache_args,
 )
 from sglang.srt.arg_groups.kv_shard_hook import (
@@ -1934,6 +1936,75 @@ class TestPlatformKVCacheDtypeCompatibility(CustomTestCase):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
                 self._resolve(
                     out_of_tree=True, declared={_PLATFORM_KV_CACHE_DTYPE}, **overrides
+                )
+
+
+_PLATFORM_QSA_INDEXER_DTYPE = "example_platform_qsa_int8"
+
+
+def _register_platform_qsa_indexer_dtype(test):
+    choices = list(QSA_INDEXER_DTYPE_CHOICES)
+    test.addCleanup(QSA_INDEXER_DTYPE_CHOICES.__setitem__, slice(None), choices)
+    registry = patch.dict(
+        platform_kv_cache_dtype._REGISTERED_QSA_INDEXER_DTYPES, clear=True
+    )
+    registry.start()
+    test.addCleanup(registry.stop)
+    platform_kv_cache_dtype.register_qsa_indexer_dtype(
+        _PLATFORM_QSA_INDEXER_DTYPE, storage_dtype=torch.int8
+    )
+
+
+class TestPlatformQSAIndexerDtypeCompatibility(CustomTestCase):
+    """A registered QSA indexer dtype has no in-tree implementation: only an
+    out-of-tree platform that declares it may select it, and not with core's
+    host/PD KV layout paths."""
+
+    def setUp(self):
+        _register_platform_qsa_indexer_dtype(self)
+
+    @staticmethod
+    def _resolve(
+        *,
+        out_of_tree,
+        declared,
+        qsa_indexer_dtype=_PLATFORM_QSA_INDEXER_DTYPE,
+        **overrides,
+    ):
+        args = ServerArgs(
+            model_path="dummy", qsa_indexer_dtype=qsa_indexer_dtype, **overrides
+        )
+        with patch("sglang.srt.arg_groups.kv_cache_hook.current_platform") as platform:
+            platform.is_out_of_tree.return_value = out_of_tree
+            platform.supports_qsa_indexer_dtype.side_effect = lambda dtype: (
+                dtype in declared
+            )
+            handle_platform_qsa_indexer_dtype_compatibility(args)
+
+    def test_only_an_out_of_tree_platform_declaring_the_dtype_accepts_it(self):
+        name = _PLATFORM_QSA_INDEXER_DTYPE
+        for out_of_tree, declared in ((False, {name}), (True, set())):
+            with (
+                self.subTest(out_of_tree=out_of_tree, declared=declared),
+                self.assertRaisesRegex(ValueError, "does not declare support"),
+            ):
+                self._resolve(out_of_tree=out_of_tree, declared=declared)
+        self._resolve(out_of_tree=True, declared={name})
+
+    def test_built_in_dtypes_ignore_the_platform_declaration(self):
+        self._resolve(out_of_tree=True, declared=set(), qsa_indexer_dtype="bfloat16")
+
+    def test_declared_dtype_rejects_pd_and_host_kv_pools(self):
+        for flag, overrides in (
+            ("--disaggregation-mode", {"disaggregation_mode": "prefill"}),
+            ("--enable-hierarchical-cache", {"enable_hierarchical_cache": True}),
+            ("--enable-lmcache", {"enable_lmcache": True}),
+        ):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
+                self._resolve(
+                    out_of_tree=True,
+                    declared={_PLATFORM_QSA_INDEXER_DTYPE},
+                    **overrides,
                 )
 
 

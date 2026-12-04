@@ -628,12 +628,17 @@ field defaults to the conservative answer.
     <tr>
       <td><code>get_kv_pool_cls(kind=...)</code></td>
       <td><code>return None</code></td>
-      <td>Return this platform&#39;s KV pool class for <code>kind</code> in <code>"mha"</code> / <code>"mla"</code> / <code>"dsa"</code>, or <code>None</code> for the in-tree class. The class must subclass <code>MHATokenToKVPool</code> / <code>MLATokenToKVPool</code> / <code>DSATokenToKVPool</code>; core constructs it with exactly the keyword arguments the in-tree class receives, at every site the in-tree class is built (standalone, inside the SWA composite, as the hybrid-linear full-attention leaf). Override <code>_create_buffers</code> to change how the backing storage is carved -- addressing, index translation and PD registration stay core&#39;s. If you override <code>_create_buffers</code> entirely you also own <code>_kv_buffer_descs</code> (PD transfer and post-capture backing read it); override <code>_create_buffers_normal</code> or <code>_kv_buffer_shapes</code> instead to keep the base descriptors, which require the leading buffer axis to be tokens or pages. The in-tree pool allocates on <code>device</code> and is correct on any torch device, so most platforms return <code>None</code>.</td>
+      <td>Return this platform&#39;s KV pool class for <code>kind</code> in <code>"mha"</code> / <code>"mla"</code> / <code>"dsa"</code> / <code>"qsa"</code>, or <code>None</code> for the in-tree class. The class must subclass <code>MHATokenToKVPool</code> / <code>MLATokenToKVPool</code> / <code>DSATokenToKVPool</code> / <code>QSATokenToKVPool</code>; core constructs it with exactly the keyword arguments the in-tree class receives, at every site the in-tree class is built (standalone, inside the SWA composite, as the hybrid-linear full-attention leaf). Override <code>_create_buffers</code> to change how the backing storage is carved -- addressing, index translation and PD registration stay core&#39;s. If you override <code>_create_buffers</code> entirely you also own <code>_kv_buffer_descs</code> (PD transfer and post-capture backing read it); override <code>_create_buffers_normal</code> or <code>_kv_buffer_shapes</code> instead to keep the base descriptors, which require the leading buffer axis to be tokens or pages. The in-tree pool allocates on <code>device</code> and is correct on any torch device, so most platforms return <code>None</code>.</td>
     </tr>
     <tr>
       <td><code>supports_kv_cache_dtype(kv_cache_dtype)</code></td>
       <td><code>return False</code></td>
       <td>Whether the platform serves a KV cache dtype added with <code>register_kv_cache_dtype</code> (see <a href="#platform-registered-kv-cache-dtypes">Platform-registered KV cache dtypes</a>). Core consults it only for registered values and only on out-of-tree platforms; in-tree platforms reject them at startup.</td>
+    </tr>
+    <tr>
+      <td><code>supports_qsa_indexer_dtype(qsa_indexer_dtype)</code></td>
+      <td><code>return False</code></td>
+      <td>Whether the platform serves a QSA indexer dtype added with <code>register_qsa_indexer_dtype</code>. Core consults it only for registered values and only on out-of-tree platforms; in-tree platforms reject them at startup.</td>
     </tr>
     <tr>
       <td><code>get_paged_allocator_cls()</code></td>

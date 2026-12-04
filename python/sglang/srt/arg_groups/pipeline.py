@@ -176,6 +176,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_nvfp4_prefill_kv_dequant_dtype,
         handle_page_major_kv_layout,
         handle_platform_kv_cache_dtype_compatibility,
+        handle_platform_qsa_indexer_dtype_compatibility,
         handle_prefill_only_disable_kv_cache,
         handle_unified_memory_pool,
         validate_prefill_only_disable_kv_cache_args,
@@ -290,6 +291,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_int8_kv_cache_compatibility, server_args)
     run_hook(handle_indexer_kv_cache_compatibility, server_args)
     run_hook(handle_platform_kv_cache_dtype_compatibility, server_args)
+    run_hook(handle_platform_qsa_indexer_dtype_compatibility, server_args)
     run_post_process_pass(server_args, _page_size_default)
     run_hook(handle_amd_specifics, server_args)
     run_hook(handle_nccl_pre_warm, server_args)

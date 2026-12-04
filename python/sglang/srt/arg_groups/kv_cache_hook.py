@@ -20,6 +20,7 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
+    registered_qsa_indexer_storage_dtype,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.platforms import current_platform
@@ -167,6 +168,43 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
             f"{', '.join(unsupported)}: PD transfer and the host KV pools assume "
             "the in-tree per-head KV layout. Disable them or choose another "
             "--kv-cache-dtype."
+        )
+
+
+def handle_platform_qsa_indexer_dtype_compatibility(server_args: Any) -> None:
+    """A platform-registered QSA indexer dtype has no in-tree implementation."""
+    cfg = resolving_view(server_args)
+    qsa_indexer_dtype = cfg.qsa_indexer_dtype
+    if registered_qsa_indexer_storage_dtype(qsa_indexer_dtype) is None:
+        return
+    platform = (
+        f"{type(current_platform).__name__} (device {current_platform.device_name!r})"
+    )
+    if not (
+        current_platform.is_out_of_tree()
+        and current_platform.supports_qsa_indexer_dtype(qsa_indexer_dtype)
+    ):
+        raise ValueError(
+            f"--qsa-indexer-dtype {qsa_indexer_dtype} is not supported by {platform}: "
+            "it is registered by a platform plugin, has no in-tree implementation, "
+            "and this platform does not declare support for it. Choose another "
+            "--qsa-indexer-dtype, or use the platform that provides it."
+        )
+    unsupported = [
+        flag
+        for flag, enabled in (
+            ("--disaggregation-mode", cfg.disaggregation_mode != "null"),
+            ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
+            ("--enable-lmcache", cfg.enable_lmcache),
+        )
+        if enabled
+    ]
+    if unsupported:
+        raise ValueError(
+            f"--qsa-indexer-dtype {qsa_indexer_dtype} on {platform} does not support "
+            f"{', '.join(unsupported)}: PD transfer and the host KV pools assume "
+            "the in-tree QSA compressed layout. Disable them or choose another "
+            "--qsa-indexer-dtype."
         )
 
 

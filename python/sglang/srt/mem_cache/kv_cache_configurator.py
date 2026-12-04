@@ -2290,6 +2290,18 @@ class KVCacheConfigurator:
             )
         return pool_cls
 
+    @staticmethod
+    def _resolve_qsa_kv_pool_class(default: type) -> type:
+        pool_cls = current_platform.get_kv_pool_cls(kind="qsa")
+        if pool_cls is None:
+            return default
+        if not (isinstance(pool_cls, type) and issubclass(pool_cls, default)):
+            raise TypeError(
+                f"{type(current_platform).__name__}.get_kv_pool_cls(kind='qsa') "
+                f"returned {pool_cls!r}; expected a subclass of {default.__name__}"
+            )
+        return pool_cls
+
     def _reject_registered_kv_cache_dtype(self, *, pool: str) -> None:
         if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is not None:
             raise ValueError(
@@ -2986,7 +2998,7 @@ class KVCacheConfigurator:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
         else:
-            pool_class = QSATokenToKVPool
+            pool_class = self._resolve_qsa_kv_pool_class(QSATokenToKVPool)
             extra_args.update(
                 qsa_index_kv_heads=qsa_profile.kv_heads,
                 qsa_index_head_dim=qsa_profile.head_dim,
