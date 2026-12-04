@@ -422,13 +422,9 @@ fn glm(dir: &Path) -> MmProcessor {
 fn glm_checkpoint_matches_python() {
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
-    // Python ignores `num_frames` on this path.
     let videos = [MmVideo {
         bytes: &clip,
-        hints: VideoHints {
-            num_frames: Some(4),
-            ..Default::default()
-        },
+        hints: VideoHints::default(),
     }];
     let ids = [
         154822, 154824, 154827, 154832, 154855, 154833, 154830, 154854, 154831, 74198, 13,
@@ -490,41 +486,46 @@ fn glm_videos_share_the_request_budget() {
     );
 }
 
-/// Python's GLM path honors a request's `fps` and `max_frames`, which the
-/// crate does not take, so they are refused.
+/// A request's `fps` and `max_frames` lower the processor's 2 fps and 2048
+/// frames and clamp to them, as Python's GLM path does: 20 frames of the 10 s
+/// clip by default. Python ignores `num_frames` and `min_frames`, so they are refused.
 #[test]
-fn glm_video_refuses_the_hints_python_honors() {
+fn glm_video_takes_fps_and_max_frames_hints() {
     let processor = glm(&fixtures().join("glm-5.3-flash"));
-    let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
+    let clip = fixture_bytes("videos", &json!(["vp9_64x48_300f.webm"])).remove(0);
     let ids = [154822, 154824, 154827, 154832, 154855, 154833, 74198, 13];
-    for (hints, name) in [
-        (
-            VideoHints {
-                fps: Some(1.0),
-                ..Default::default()
-            },
-            "fps",
-        ),
-        (
-            VideoHints {
-                max_frames: Some(2),
-                ..Default::default()
-            },
-            "max_frames",
-        ),
-    ] {
+    let run = |fps, num_frames, min_frames, max_frames| {
+        let hints = VideoHints {
+            fps,
+            num_frames,
+            min_frames,
+            max_frames,
+        };
         let videos = [MmVideo {
             bytes: &clip,
             hints,
         }];
-        let error = (processor.process_media(&ids, &[], &videos, &Texts::default()))
-            .err()
-            .map(|error| error.to_string());
-        assert_eq!(
-            error,
-            Some(format!("video input does not take the `{name}` hint"))
-        );
-    }
+        (processor.process_media(&ids, &[], &videos, &Texts::default()))
+            .map(|output| case_summary(&output))
+            .map_err(|error| error.to_string())
+    };
+    let plain = run(None, None, None, None).unwrap();
+    assert_eq!(plain["grids"][0][0], 10);
+    assert_eq!(run(Some(1.0), None, None, None).unwrap()["grids"][0][0], 5);
+    assert_eq!(run(None, None, None, Some(4)).unwrap()["grids"][0][0], 2);
+    assert_eq!(run(Some(4.0), None, None, Some(4096)).unwrap(), plain);
+    assert_eq!(
+        run(None, Some(4), None, None),
+        Err("video input does not take the `num_frames` hint".to_owned())
+    );
+    assert_eq!(
+        run(None, None, Some(4), None),
+        Err("video input does not take the `min_frames` hint".to_owned())
+    );
+    assert_eq!(
+        run(Some(0.0), None, None, None),
+        Err("GLM video fps must be a positive finite number".to_owned())
+    );
 }
 
 /// `--image-processor-backend` can load another class than the checkpoint
@@ -631,6 +632,51 @@ fn nemotron_checkpoint_matches_python() {
             vec![2, 3, 224, 224],
             "73eb8acac857c793d625af838174152d1efc0db69f07a8ac1cab8530caa48cf7".to_owned()
         )
+    );
+}
+
+/// A request's `fps` and `max_frames` lower `nano_nemotron_vl.py`'s 2 fps and
+/// 128 frames and clamp to them; `num_frames` and `min_frames` are refused.
+#[test]
+fn nemotron_video_takes_fps_and_max_frames_hints() {
+    let (spec, video) = nemotron(0.7);
+    let processor = MmProcessor::from_spec(spec, video).unwrap();
+    let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
+    let run = |fps, num_frames, max_frames| {
+        let hints = VideoHints {
+            fps,
+            num_frames,
+            max_frames,
+            ..Default::default()
+        };
+        let videos = [MmVideo {
+            bytes: &clip,
+            hints,
+        }];
+        let texts = Texts::default();
+        (processor.process_media(&[18], &[], &videos, &texts))
+            .map(|output| {
+                let feature = &output.items[0].feature;
+                let TensorData::Bf16(bits) = &feature.data else {
+                    panic!("Nemotron features are bfloat16");
+                };
+                let bytes = bits.iter().flat_map(|bit| bit.to_le_bytes());
+                let texts = texts.0.lock().unwrap().clone();
+                (feature.shape.clone(), sha256(bytes), texts)
+            })
+            .map_err(|error| error.to_string())
+    };
+    let plain = run(None, None, None).unwrap();
+    assert_eq!(plain.0, [2, 3, 224, 224]);
+    assert_eq!(run(Some(4.0), None, Some(500)).unwrap(), plain);
+    assert_eq!(run(None, None, Some(1)).unwrap().0, [1, 3, 224, 224]);
+    assert_eq!(
+        run(None, Some(2), None),
+        Err("video input does not take the `num_frames` hint".to_owned())
+    );
+    assert_eq!(
+        run(None, None, Some(0)),
+        Err("Nemotron video max_frames must be a positive finite number".to_owned())
     );
 }
 

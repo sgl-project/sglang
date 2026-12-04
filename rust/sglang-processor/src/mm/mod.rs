@@ -20,7 +20,7 @@ pub use spec::{MmDirFamily, spec_from_model_dir};
 pub use video::{VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices};
 
 use crate::ProcessorError;
-use video::{NEMOTRON_FPS, NEMOTRON_MAX_FRAMES, sample_video_frames};
+use video::{NEMOTRON_FPS, NEMOTRON_MAX_FRAMES, clamp_hints, sample_video_frames};
 
 /// PIL raises `DecompressionBombError` above twice its default `MAX_IMAGE_PIXELS`.
 const PIL_DECOMPRESSION_BOMB_PIXELS: usize = 2 * 89_478_485;
@@ -250,17 +250,25 @@ impl MmProcessor {
     fn decode_video(&self, video: &MmVideo<'_>) -> Result<MmDecoded, ProcessorError> {
         let sampling = match &self.video {
             Some(VideoPolicy::Qwen(sampling)) => sampling,
+            // `glm4v.py::glm_sample_and_decode_sync`: the processor always sets
+            // `max_frames`, so `glm_sample_frame_indices` runs, never HF's `sample_frames`.
             Some(VideoPolicy::Glm { fps, max_frames }) => {
-                return self.decode_glm_video(video, *fps, *max_frames);
+                let (fps, max_frames) =
+                    clamp_hints("GLM", &video.hints, *fps, *max_frames).map_err(mm_error)?;
+                return self.decode_at_source(video, |info| {
+                    glm_frame_indices(info.frame_count, info.average_fps, fps, max_frames)
+                });
             }
-            // `nano_nemotron_vl.py::parse_video` samples by its constants and reads no hint.
             Some(VideoPolicy::Nemotron) => {
+                let (fps, max_frames) =
+                    clamp_hints("Nemotron", &video.hints, NEMOTRON_FPS, NEMOTRON_MAX_FRAMES)
+                        .map_err(mm_error)?;
                 return self.decode_at_source(video, |info| {
                     sample_video_frames(
                         info.frame_count,
                         info.average_fps,
-                        NEMOTRON_FPS,
-                        NEMOTRON_MAX_FRAMES,
+                        fps,
+                        u64::from(max_frames),
                     )
                 });
             }
@@ -316,28 +324,6 @@ impl MmProcessor {
                 fps: info.average_fps,
             },
             hash: content_hash_bytes(video.bytes),
-        })
-    }
-
-    /// The frames `glm4v.py::glm_sample_and_decode_sync` decodes for one video, at
-    /// the source size.
-    fn decode_glm_video(
-        &self,
-        video: &MmVideo<'_>,
-        fps: f64,
-        max_frames: u32,
-    ) -> Result<MmDecoded, ProcessorError> {
-        // Python's GLM path honors these per request; it ignores `num_frames` and `min_frames`.
-        let hints = &video.hints;
-        let honored = [
-            ("fps", hints.fps.is_some()),
-            ("max_frames", hints.max_frames.is_some()),
-        ];
-        if let Some((hint, _)) = honored.iter().find(|(_, set)| *set) {
-            return Err(format!("video input does not take the `{hint}` hint").into());
-        }
-        self.decode_at_source(video, |info| {
-            glm_frame_indices(info.frame_count, info.average_fps, fps, max_frames)
         })
     }
 
