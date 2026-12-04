@@ -170,9 +170,6 @@ OLMO_2_1124_7B_INSTRUCT_WEIGHTS_PATH = os.path.join(
 OLMOE_1B_7B_0924_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "allenai/OLMoE-1B-7B-0924"
 )
-PERSIMMON_8B_CHAT_WEIGHTS_PATH = os.path.join(
-    MODEL_WEIGHTS_DIR, "Howeee/persimmon-8b-chat"
-)
 PHI_4_MULTIMODAL_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "microsoft/Phi-4-multimodal-instruct"
 )
