@@ -494,6 +494,12 @@ class RunnerIds:
         positions_out: Optional[torch.Tensor] = None,
         anchor_src: Optional[torch.Tensor] = None,
         anchor_out: Optional[torch.Tensor] = None,
+        draft_q_len: int = 0,
+        draft_positions_out: Optional[torch.Tensor] = None,
+        draft_cache_loc_out: Optional[torch.Tensor] = None,
+        draft_seq_lens_out: Optional[torch.Tensor] = None,
+        draft_req_pool_out: Optional[torch.Tensor] = None,
+        draft_mask_token_id: int = -1,
     ) -> IterationIds:
         """Gather one fixed-width speculative window, translating at its producer.
 
@@ -534,6 +540,12 @@ class RunnerIds:
             positions_out=positions_out,
             anchor_src=anchor_src,
             anchor_out=anchor_out,
+            draft_q_len=draft_q_len,
+            draft_positions_out=draft_positions_out,
+            draft_cache_loc_out=draft_cache_loc_out,
+            draft_seq_lens_out=draft_seq_lens_out,
+            draft_req_pool_out=draft_req_pool_out,
+            draft_mask_token_id=draft_mask_token_id,
         )
         return self.plan(
             req_pool_indices=req_pool_indices,

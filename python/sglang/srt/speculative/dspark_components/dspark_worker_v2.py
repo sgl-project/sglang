@@ -1090,11 +1090,41 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._observers.begin_step()
 
         target_model = self.target_worker.model_runner.model
-        anchor_ids = (
-            self._proposer.draft_block_ids_view(bs=bs, device=prefix_lens.device)
-            if self._prepare_inputs_once
-            else None
-        )
+        draft_runner = self.draft_model_runner.decode_cuda_graph_runner
+        draft_nt = bs * self.query_token_num
+        direct_draft = None
+        if (
+            self._prepare_inputs_once
+            and draft_runner is not None
+            and batch.can_run_decode_cuda_graph
+            and bs <= draft_runner.max_bs
+            and draft_nt <= draft_runner.buffers.input_ids.numel()
+            and self._mask_token_id >= 0
+            and draft_runner.buffers.seq_lens.dtype == prefix_lens.dtype
+            and draft_runner.buffers.req_pool_indices.dtype
+            == batch.req_pool_indices.dtype
+            and not self.draft_model_runner.runner_ids.reads_are_translated
+            and not self.model_runner.runner_ids.reads_are_translated
+            and not self.draft_model_runner.runner_ids.is_translating
+            and not self.model_runner.runner_ids.is_translating
+        ):
+            anchor_ids = draft_runner.buffers.input_ids[:draft_nt].view(
+                bs, self.query_token_num
+            )
+            direct_draft = (
+                anchor_ids,
+                draft_runner.buffers.positions[:draft_nt],
+                draft_runner.buffers.out_cache_loc[:draft_nt],
+                draft_runner.buffers.seq_lens[:bs],
+                draft_runner.buffers.req_pool_indices[:bs],
+                int(self._mask_token_id),
+            )
+        else:
+            anchor_ids = (
+                self._proposer.draft_block_ids_view(bs=bs, device=prefix_lens.device)
+                if self._prepare_inputs_once
+                else None
+            )
         window_seq_lens_cpu = (
             batch.seq_lens_cpu
             if batch.seq_lens_cpu is not None
@@ -1110,6 +1140,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
+            direct_draft=direct_draft,
         )
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
