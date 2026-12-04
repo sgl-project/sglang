@@ -2636,14 +2636,30 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         from sglang.srt.mem_cache.device_pool_info import MHABufferInfo
 
         buffers = self._mha_buffers()
+        head_dim = self.head_dim
+        v_head_dim = self.v_head_dim
+        if self.quant_method.name in (
+            "fp4_e4m3_block16",
+            "fp4_mx_block16",
+            "nvfp4",
+        ):
+            head_dim //= 2
+            v_head_dim //= 2
+        elif (
+            len(buffers.k)
+            and self.is_quantized_kv_cache
+            and self.kv_cache_layout != "vectorized_5d"
+        ):
+            head_dim = int(buffers.k[0].shape[-1])
+            v_head_dim = int(buffers.v[0].shape[-1])
         return MHABufferInfo(
             buffers=buffers,
             page_size=self.page_size,
             head_num=self.row_dim // self.head_dim
             if self.head_dim == self.v_head_dim
             else self.head_num,
-            head_dim=self.head_dim,
-            v_head_dim=self.v_head_dim,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
             dtype=self.store_dtype,
             device=buffers.k[0].device if len(buffers.k) else torch.device(self.device),
             scales=self._mha_scale_buffers(),

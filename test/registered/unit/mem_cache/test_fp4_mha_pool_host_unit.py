@@ -1,0 +1,463 @@
+"""Unit tests for the FP4 token-scaled MHA host pool (fp4_e4m3_block16)."""
+
+import ctypes
+import unittest
+from unittest import mock
+
+import torch
+
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4MXBlock16KVCacheMethod,
+)
+from sglang.srt.mem_cache.device_pool_info import (
+    KVBufferLayout,
+    KVBuffers,
+    KVScaleBuffers,
+    KVScaleLayout,
+    MHABufferInfo,
+)
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host.mha import (
+    MHATokenToKVPoolHost,
+    get_mha_host_pool_cls,
+)
+from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+PAGE_SIZE = 4
+LAYER_NUM = 2
+HEAD_NUM = 2
+LOGICAL_HEAD_DIM = 32
+PHYS_HEAD_DIM = LOGICAL_HEAD_DIM // 2
+SF_DIM = LOGICAL_HEAD_DIM // 16
+SF_TOKEN_BYTES = HEAD_NUM * SF_DIM
+SF_PAGE_BYTES = PAGE_SIZE * SF_TOKEN_BYTES
+
+
+def _make_host(layout: str = "page_first"):
+    host = MHATokenToKVPoolFP4Host.__new__(MHATokenToKVPoolFP4Host)
+    host.layout = layout
+    host.page_size = PAGE_SIZE
+    host.layer_num = LAYER_NUM
+    host.target_layer_num = LAYER_NUM
+    host.page_num = 4
+    host.size = host.page_num * PAGE_SIZE
+    host.head_num = HEAD_NUM
+    host.head_dim = PHYS_HEAD_DIM
+    host.v_head_dim = PHYS_HEAD_DIM
+    host.dtype = torch.uint8
+    host.k_sf_token_bytes = SF_TOKEN_BYTES
+    host.v_sf_token_bytes = SF_TOKEN_BYTES
+    host.k_sf_page_bytes = SF_PAGE_BYTES
+    host.v_sf_page_bytes = SF_PAGE_BYTES
+    scale_shape = (
+        (LAYER_NUM, host.page_num, SF_PAGE_BYTES)
+        if layout == "layer_first"
+        else (host.page_num, LAYER_NUM, SF_PAGE_BYTES)
+    )
+    host.k_scale_host = torch.zeros(scale_shape, dtype=torch.uint8)
+    host.v_scale_host = torch.zeros(scale_shape, dtype=torch.uint8)
+    if layout == "layer_first":
+        host.k_scale_host_layers = [host.k_scale_host[i] for i in range(LAYER_NUM)]
+        host.v_scale_host_layers = [host.v_scale_host[i] for i in range(LAYER_NUM)]
+    else:
+        host.k_scale_host_layers = list(host.k_scale_host.transpose(0, 1))
+        host.v_scale_host_layers = list(host.v_scale_host.transpose(0, 1))
+    host.k_scale_device_rows = []
+    host.v_scale_device_rows = []
+    return host
+
+
+def _make_fp4_buffer_info(layer_num: int = LAYER_NUM, total_slots: int = 16):
+    k_bufs = tuple(
+        torch.zeros((total_slots, HEAD_NUM, PHYS_HEAD_DIM), dtype=torch.uint8)
+        for _ in range(layer_num)
+    )
+    v_bufs = tuple(
+        torch.zeros((total_slots, HEAD_NUM, PHYS_HEAD_DIM), dtype=torch.uint8)
+        for _ in range(layer_num)
+    )
+    k_scales = tuple(
+        torch.zeros((total_slots, HEAD_NUM, SF_DIM), dtype=torch.uint8)
+        for _ in range(layer_num)
+    )
+    v_scales = tuple(
+        torch.zeros((total_slots, HEAD_NUM, SF_DIM), dtype=torch.uint8)
+        for _ in range(layer_num)
+    )
+    ptrs = torch.zeros(layer_num, dtype=torch.uint64)
+    return MHABufferInfo(
+        buffers=KVBuffers(
+            k=k_bufs,
+            v=v_bufs,
+            k_data_ptrs=ptrs,
+            v_data_ptrs=ptrs,
+            layout=KVBufferLayout.NHD,
+        ),
+        page_size=PAGE_SIZE,
+        head_num=HEAD_NUM,
+        head_dim=PHYS_HEAD_DIM,
+        v_head_dim=PHYS_HEAD_DIM,
+        dtype=torch.uint8,
+        device=torch.device("cpu"),
+        scales=KVScaleBuffers(k=k_scales, v=v_scales, layout=KVScaleLayout.TOKEN),
+    )
+
+
+class TestFP4MHATokenToKVPoolHost(CustomTestCase):
+    def test_get_mha_host_pool_cls_routes_token_scales(self):
+        info = _make_fp4_buffer_info()
+        self.assertIs(get_mha_host_pool_cls(info), MHATokenToKVPoolFP4Host)
+        with self.assertRaises(ValueError):
+            MHATokenToKVPoolHost(
+                info,
+                1.0,
+                0,
+                PAGE_SIZE,
+                "page_first",
+                pin_memory=False,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=LAYER_NUM,
+            )
+
+    def test_size_per_token_and_packed_draft_accounting(self):
+        target_info = _make_fp4_buffer_info(layer_num=2)
+        draft_info = _make_fp4_buffer_info(layer_num=1)
+        host = MHATokenToKVPoolFP4Host(
+            target_info,
+            1.0,
+            0,
+            PAGE_SIZE,
+            "page_first",
+            pin_memory=False,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=2,
+            draft_buffer_infos=(draft_info,),
+        )
+        try:
+            expected_payload_per_layer = 2 * HEAD_NUM * PHYS_HEAD_DIM
+            expected_scale_per_layer = 2 * HEAD_NUM * SF_DIM
+            self.assertEqual(
+                host.get_size_per_token(),
+                3 * (expected_payload_per_layer + expected_scale_per_layer),
+            )
+            self.assertEqual(
+                host.get_mapping_lengths(),
+                [
+                    host.size * 3 * expected_payload_per_layer,
+                    host.page_num * 3 * SF_PAGE_BYTES,
+                    host.page_num * 3 * SF_PAGE_BYTES,
+                ],
+            )
+        finally:
+            host.destroy()
+
+    def test_storage_objects_round_trip_payload_and_scales(self):
+        def read(ptrs, sizes):
+            return b"".join(ctypes.string_at(p, s) for p, s in zip(ptrs, sizes))
+
+        def to_indices(pages):
+            return torch.cat(
+                [torch.arange(p * PAGE_SIZE, (p + 1) * PAGE_SIZE) for p in pages]
+            )
+
+        for layout in ("page_first", "page_first_direct", "layer_first"):
+            with self.subTest(layout=layout):
+
+                def make(seed):
+                    host = _make_host(layout=layout)
+                    gen = torch.Generator().manual_seed(seed)
+                    host.kv_buffer = torch.randint(
+                        0,
+                        256,
+                        (2 * host.size * LAYER_NUM * HEAD_NUM * PHYS_HEAD_DIM,),
+                        dtype=torch.uint8,
+                        generator=gen,
+                    )
+                    for scales in (host.k_scale_host, host.v_scale_host):
+                        scales.copy_(
+                            torch.randint(
+                                0, 256, scales.shape, dtype=torch.uint8, generator=gen
+                            )
+                        )
+                    return host
+
+                src, dst = make(0), make(1)
+                src_pages, dst_pages = [2, 0], [1, 3]
+                src_ptrs, src_sizes = src.get_page_buffer_meta(to_indices(src_pages))
+                objects = [read(p, s) for p, s in zip(src_ptrs, src_sizes)]
+                dst_ptrs, dst_sizes = dst.get_page_buffer_meta(to_indices(dst_pages))
+                for obj, ptrs, sizes in zip(objects, dst_ptrs, dst_sizes):
+                    offset = 0
+                    for ptr, size in zip(ptrs, sizes):
+                        ctypes.memmove(ptr, obj[offset : offset + size], size)
+                        offset += size
+                for sp, dp in zip(src_pages, dst_pages):
+                    if layout == "layer_first":
+                        self.assertTrue(
+                            torch.equal(
+                                dst.k_scale_host[:, dp], src.k_scale_host[:, sp]
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                dst.v_scale_host[:, dp], src.v_scale_host[:, sp]
+                            )
+                        )
+                    else:
+                        self.assertTrue(
+                            torch.equal(dst.k_scale_host[dp], src.k_scale_host[sp])
+                        )
+                        self.assertTrue(
+                            torch.equal(dst.v_scale_host[dp], src.v_scale_host[sp])
+                        )
+
+    def test_device_pool_mha_buffer_info_reports_packed_fp4_head_dim(self):
+        pool = MHATokenToKVPool(
+            size=12,
+            page_size=PAGE_SIZE,
+            dtype=torch.uint8,
+            head_num=HEAD_NUM,
+            head_dim=LOGICAL_HEAD_DIM,
+            layer_num=LAYER_NUM,
+            device="cpu",
+            enable_memory_saver=False,
+            quant_method=FP4MXBlock16KVCacheMethod(),
+        )
+        info = pool._mha_buffer_info()
+        self.assertEqual(info.head_dim, PHYS_HEAD_DIM)
+        self.assertEqual(info.v_head_dim, PHYS_HEAD_DIM)
+        self.assertIs(get_mha_host_pool_cls(info), MHATokenToKVPoolFP4Host)
+
+    def test_validation_rejects_asymmetric_strided_and_unaligned_inputs(self):
+        base = _make_fp4_buffer_info()
+        asym = MHABufferInfo(
+            buffers=base.buffers,
+            page_size=base.page_size,
+            head_num=base.head_num,
+            head_dim=PHYS_HEAD_DIM,
+            v_head_dim=PHYS_HEAD_DIM + 2,
+            dtype=base.dtype,
+            device=base.device,
+            scales=base.scales,
+        )
+        with self.assertRaises(NotImplementedError):
+            get_mha_host_pool_cls(asym)
+
+        strided_k = torch.zeros((16, HEAD_NUM, SF_DIM * 2), dtype=torch.uint8)[
+            :, :, :SF_DIM
+        ]
+        strided_info = MHABufferInfo(
+            buffers=base.buffers,
+            page_size=base.page_size,
+            head_num=base.head_num,
+            head_dim=PHYS_HEAD_DIM,
+            v_head_dim=PHYS_HEAD_DIM,
+            dtype=base.dtype,
+            device=base.device,
+            scales=KVScaleBuffers(
+                k=(strided_k, strided_k),
+                v=base.scales.v,
+                layout=KVScaleLayout.TOKEN,
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            MHATokenToKVPoolFP4Host(
+                strided_info,
+                1.0,
+                0,
+                PAGE_SIZE,
+                "page_first",
+                pin_memory=False,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=LAYER_NUM,
+            )
+
+        host = _make_host("page_first")
+        with self.assertRaisesRegex(ValueError, "page-aligned"):
+            host._scale_page_ids(
+                torch.tensor([0, 1, 2], dtype=torch.int64),
+                torch.tensor([0, 1, 2], dtype=torch.int64),
+            )
+
+    def test_scale_transfer_dispatch_preserves_scales_across_layouts(self):
+        host_indices = torch.tensor([8, 9, 10, 11, 0, 1, 2, 3], dtype=torch.int64)
+        device_indices = torch.tensor([4, 5, 6, 7, 12, 13, 14, 15], dtype=torch.int64)
+
+        def copy_lf_pf(*, src_layers, dst, src_indices, dst_indices, **_):
+            for layer_id, src in enumerate(src_layers):
+                dst[dst_indices, layer_id] = src[src_indices]
+
+        def copy_pf_lf(*, src, dst, src_indices, dst_indices, layer_id, **_):
+            dst[dst_indices] = src[src_indices, layer_id]
+
+        def copy_all_lf(*, src_layers, dst_layers, src_indices, dst_indices, **_):
+            for src, dst in zip(src_layers, dst_layers):
+                dst[dst_indices] = src[src_indices]
+
+        def copy_one_lf(*, src, dst, src_indices, dst_indices, **_):
+            dst[dst_indices] = src[src_indices]
+
+        def copy_direct(*, src_layers, dst_layers, src_indices, dst_indices, **_):
+            for src, dst in zip(src_layers, dst_layers):
+                dst[dst_indices] = src[src_indices]
+
+        def copy_direct_all_pf(*, src_ptrs, dst_ptrs, src_indices, dst_indices, **_):
+            dst = dst_ptrs[0]
+            for layer_id, src in enumerate(src_ptrs):
+                dst[dst_indices, layer_id] = src[src_indices]
+
+        def copy_direct_one_pf(
+            *, src_ptrs, dst_ptrs, src_indices, dst_indices, layer_id, **_
+        ):
+            dst_ptrs[0][dst_indices] = src_ptrs[0][src_indices, layer_id]
+
+        cases = (
+            ("page_first", "kernel"),
+            ("layer_first", "kernel"),
+            ("page_first_direct", "direct"),
+            ("layer_first", "direct"),
+        )
+        for layout, io_backend in cases:
+            with self.subTest(layout=layout, io_backend=io_backend):
+                info = _make_fp4_buffer_info()
+                gen = torch.Generator().manual_seed(42)
+                for buf in (*info.scales.k, *info.scales.v):
+                    buf.copy_(
+                        torch.randint(
+                            0, 256, buf.shape, dtype=torch.uint8, generator=gen
+                        )
+                    )
+                expected_k = [b[device_indices].clone() for b in info.scales.k]
+                expected_v = [b[device_indices].clone() for b in info.scales.v]
+                host = MHATokenToKVPoolFP4Host(
+                    info,
+                    1.0,
+                    0,
+                    PAGE_SIZE,
+                    layout,
+                    pin_memory=False,
+                    device_capacity_tokens=16,
+                    start_layer=0,
+                    end_layer=LAYER_NUM,
+                )
+                try:
+                    # Force the mocked fallback scale-transfer path on GPU runners as well as CPU.
+                    host.scale_can_use_write_back_jit = False
+                    host.can_use_scale_jit = False
+                    ptrs_map = {
+                        tuple(
+                            host.k_scale_device_ptrs.tolist()
+                        ): host.k_scale_device_rows,
+                        tuple(
+                            host.v_scale_device_ptrs.tolist()
+                        ): host.v_scale_device_rows,
+                        tuple(
+                            host.k_scale_host_ptrs.tolist()
+                        ): host.k_scale_host_layers,
+                        tuple(
+                            host.v_scale_host_ptrs.tolist()
+                        ): host.v_scale_host_layers,
+                    }
+
+                    def _resolve_lf_pf(
+                        *, src_layers, dst, src_indices, dst_indices, **_
+                    ):
+                        copy_lf_pf(
+                            src_layers=ptrs_map[tuple(src_layers.tolist())],
+                            dst=dst,
+                            src_indices=src_indices,
+                            dst_indices=dst_indices,
+                        )
+
+                    def _resolve_all_lf(
+                        *, src_layers, dst_layers, src_indices, dst_indices, **_
+                    ):
+                        copy_all_lf(
+                            src_layers=ptrs_map[tuple(src_layers.tolist())],
+                            dst_layers=ptrs_map[tuple(dst_layers.tolist())],
+                            src_indices=src_indices,
+                            dst_indices=dst_indices,
+                        )
+
+                    with (
+                        mock.patch.object(
+                            MHATokenToKVPoolHost, "backup_from_device_all_layer"
+                        ),
+                        mock.patch.object(
+                            MHATokenToKVPoolHost, "load_to_device_per_layer"
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_all_layer_mla_lf_pf",
+                            side_effect=_resolve_lf_pf,
+                            create=True,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_per_layer_mla_pf_lf",
+                            side_effect=copy_pf_lf,
+                            create=True,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_all_layer_mla",
+                            side_effect=_resolve_all_lf,
+                            create=True,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_per_layer_mla",
+                            side_effect=copy_one_lf,
+                            create=True,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_direct",
+                            side_effect=copy_direct,
+                            create=True,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_all_layer_direct_lf_pf",
+                            side_effect=copy_direct_all_pf,
+                            create=True,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.mha_fp4.transfer_kv_per_layer_direct_pf_lf",
+                            side_effect=copy_direct_one_pf,
+                            create=True,
+                        ),
+                    ):
+                        host.backup_from_device_all_layer(
+                            None, host_indices, device_indices, io_backend
+                        )
+                        for buf in (*info.scales.k, *info.scales.v):
+                            buf.zero_()
+                        for layer_id in range(LAYER_NUM):
+                            host.load_to_device_per_layer(
+                                None,
+                                host_indices,
+                                device_indices,
+                                layer_id,
+                                io_backend,
+                            )
+                    for layer_id in range(LAYER_NUM):
+                        self.assertTrue(
+                            torch.equal(
+                                info.scales.k[layer_id][device_indices],
+                                expected_k[layer_id],
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                info.scales.v[layer_id][device_indices],
+                                expected_v[layer_id],
+                            )
+                        )
+                finally:
+                    host.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()
