@@ -144,6 +144,12 @@ path, with GPU decode and the GPU image device turned off. It writes
 `tests/fixtures/mm_parity/<model>.json` and any missing corpus images. Each case
 carries its spec, so `cargo test` runs offline.
 
+A family whose `dynamo-multimodal` tables record SGLang's path (`"target":
+"sglang"`, such as GLM-5.3-Flash and Nemotron 3.5 Super VL) has no table here.
+Regenerate its tables in `ai-dynamo/frontend-crates` (`multimodal/tests/fixtures/`)
+after a change to its SGLang processor. `tests/mm_parity.rs` resolves its spec
+from the checkpoint files and pins one JPEG and one clip to Python's values.
+
 ## Verify
 
 ```sh

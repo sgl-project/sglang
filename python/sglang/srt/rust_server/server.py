@@ -22,7 +22,7 @@ import threading
 import time
 from array import array
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
 import orjson
@@ -65,6 +65,7 @@ from sglang.srt.rust_server.config import (
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
+    RustMmModelDirSpec,
     RustMmProcessor,
     RustMmSpec,
     RustMmVideoSpec,
@@ -226,7 +227,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[RustMmSpec] = None,
+        mm_spec: Optional[Union[RustMmSpec, RustMmModelDirSpec]] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -324,10 +325,14 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
+    def _resolve_multimodal(
+        cls, scheduler: Scheduler
+    ) -> Optional[Union[RustMmSpec, RustMmModelDirSpec]]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, or
         ``None`` to serve it with the Python processor (no pipeline, or
-        ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
+        ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``), and refuse a model it cannot
+        serve. ``launch`` calls this before the listener binds, so a refused
+        model never accepts a connection. A model package whose
         ``_start_multimodal`` starts its own pipeline overrides this to return
         ``None``; its server admits no generation request until that
         pipeline starts."""
@@ -342,6 +347,14 @@ class RustServer:
             model_config=scheduler.model_config,
             processor=scheduler.processor,
         ).resolve_spec()
+        if isinstance(mm_spec, RustMmModelDirSpec):
+            # The checkpoint's own files are read here, so a refusal fails the launch.
+            if not cls._build_mm_spec(mm_spec).takes_video:
+                logger.warning(
+                    "rust server: video input disabled: dynamo-multimodal resolves "
+                    "no video spec SGLang can mirror for this %s checkpoint",
+                    mm_spec.family,
+                )
         if mm_spec is None:
             logger.warning(
                 "rust server: no Rust MM pipeline for model_type=%r; "
@@ -1413,17 +1426,41 @@ class RustServer:
             return b""
 
     @classmethod
-    def _build_mm_spec(cls, spec: RustMmSpec) -> MmSpec:
+    def _build_mm_spec(cls, spec: Union[RustMmSpec, RustMmModelDirSpec]) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
-        family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
+        family = {
+            "qwen_vl": ext.MmFamily.QwenVl,
+            "glm5_next": ext.MmFamily.Glm5Next,
+            "nemotron_vl": ext.MmFamily.NemotronVl,
+        }[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample
         ]
+        if isinstance(spec, RustMmModelDirSpec):
+            nemotron = spec.nemotron
+            family_args = (
+                {}
+                if nemotron is None
+                else dict(
+                    max_model_len=nemotron.max_model_len,
+                    video_target_num_patches=nemotron.video_target_num_patches,
+                    video_maintain_aspect_ratio=nemotron.video_maintain_aspect_ratio,
+                    video_pruning_rate=nemotron.video_pruning_rate,
+                )
+            )
+            return ext.MmSpec.from_model_dir(
+                family=family,
+                model_path=spec.model_path,
+                revision=spec.revision,
+                resample=resample,
+                feature_shm=spec.feature_shm,
+                **family_args,
+            )
         return ext.MmSpec(
             family=family,
             feature_shm=spec.feature_shm,
