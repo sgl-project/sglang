@@ -180,8 +180,7 @@ class PrefixModel(nn.Module):
         return torch.cat((current, future))[None]
 
     def forward(self, images, img_masks, lang_tokens, lang_masks, image_grid_thw):
-        # Serving admits one observation. The image processor produces equal grids
-        # for the configured cameras, including masked views.
+        # All configured views, including masked ones, use the same grid.
         grids = image_grid_thw.reshape(-1, 3)
         vision = self.qwen.visual
         x = vision.patch_embed(images.reshape(-1, images.shape[-1]))
@@ -196,8 +195,8 @@ class PrefixModel(nn.Module):
             if i in vision.deepstack_visual_indexes:
                 deepstack.append(vision.deepstack_merger_list[len(deepstack)](x))
         image = vision.merger(x)
-        cameras = img_masks.shape[1]
-        image = image.reshape(1, cameras, -1, image.shape[-1])
+        batch, cameras = img_masks.shape
+        image = image.reshape(batch, cameras, -1, image.shape[-1])
         config = self.qwen.config
         lm = self.qwen.language_model
         boundary = torch.tensor(
@@ -207,18 +206,18 @@ class PrefixModel(nn.Module):
         start, end = (
             lm.embed_tokens(boundary)
             .reshape(2, 1, 1, 1, -1)
-            .expand(-1, 1, cameras, -1, -1)
+            .expand(-1, batch, cameras, -1, -1)
         )
         framed = torch.cat((start, image, end), dim=2).flatten(1, 2)
         image_ids = lang_tokens.new_full(
-            (1, cameras, image.shape[2] + 2), config.image_token_id
+            (batch, cameras, image.shape[2] + 2), config.image_token_id
         )
         image_ids[:, :, 0], image_ids[:, :, -1] = boundary.unbind()
         image_ids = image_ids.flatten(1)
         image_mask = img_masks.repeat_interleave(image.shape[2] + 2, dim=1)
-        queries = self._queries()
+        queries = self._queries().expand(batch, -1, -1)
         query_ids = lang_tokens.new_full(
-            (1, queries.shape[1]), config.text_config.eos_token_id
+            (batch, queries.shape[1]), config.text_config.eos_token_id
         )
         ids = torch.cat((image_ids, lang_tokens, query_ids), dim=1)
         mask = torch.cat(
@@ -263,7 +262,7 @@ class PrefixModel(nn.Module):
                 hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
                 if index < len(deepstack):
                     hidden[visual_positions] += deepstack[index][active_patches]
-        offset = position.masked_fill(~mask[None], 0).amax() + 1
+        offset = position.masked_fill(~mask[None], 0).amax(dim=(0, 2)) + 1
         return kv, mask, offset
 
 
@@ -452,7 +451,7 @@ class ActionModel(nn.Module):
         suffix_mask = torch.ones((batch, n, n), device=noise.device, dtype=torch.bool)
         suffix_mask[:, 0, 1:] = False
         mask = torch.cat((mask, suffix_mask), dim=-1)
-        positions = (offset + torch.arange(n, device=noise.device))[None, None].expand(
+        positions = (offset.view(-1, 1) + torch.arange(n, device=noise.device)).expand(
             3, batch, -1
         )
         cos, sin = self.rotary(positions.new_empty((), dtype=torch.float32), positions)

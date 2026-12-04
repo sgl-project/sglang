@@ -277,6 +277,29 @@ def test_fixed_noise_and_seed_run_full_policy(tiny_policy, observation):
     assert torch.equal(torch.random.get_rng_state(), global_state)
 
 
+@pytest.mark.parametrize("size", [2, 4])
+def test_grouped_actions_match_individual(tiny_policy, observation, size):
+    samples, noises, seeds = [], [], list(range(size))
+    for i in seeds:
+        obs = {k: v.clone() for k, v in observation.items()}
+        for key in ("images", "image_grid_thw", "img_masks"):
+            obs[key] = torch.cat((obs[key], obs[key]), dim=1)
+        obs["images"] += i
+        obs["img_masks"][0, 1] = i % 2 == 0
+        obs["lang_masks"][0, 2] = i % 2 != 0
+        obs["state"] += i
+        samples.append(obs)
+        noises.append(torch.full((50, 4), 0.1 * i) if i % 2 else None)
+    expected = torch.stack(
+        [
+            tiny_policy.predict(obs, noise=noise, seed=seed, num_steps=2)
+            for obs, noise, seed in zip(samples, noises, seeds, strict=True)
+        ]
+    )
+    actual = tiny_policy.predict_grouped(samples, noises, seeds, num_steps=2)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_image_pad_in_prompt_is_a_language_token(tiny_policy, observation):
     qwen = tiny_policy.prefix_model.qwen
     image_pad = qwen.config.image_token_id
@@ -411,6 +434,22 @@ def test_action_graph_refreshes_inputs_and_preserves_previous_result(
         2,
         0,
     )
+    model.grouped_action_graph = VLATensorGraphRunner(
+        "LingBot grouped action", enabled=True, max_entries=2
+    )
+    for size, seed in ((2, 11), (4, 17), (2, 23)):
+        args = (
+            [observation, changed] * (size // 2),
+            [None] * size,
+            range(seed, seed + size),
+            10,
+        )
+        eager = model.predict_grouped(*args, enable_cuda_graph=False)
+        torch.testing.assert_close(model.predict_grouped(*args), eager, rtol=0, atol=0)
+    grouped = model.grouped_action_graph.cache_info()
+    assert (grouped.captures, grouped.hits, grouped.evictions) == (2, 1, 0)
+    torch.testing.assert_close(predict(cases[-1]), expected[-1], rtol=0, atol=0)
+    assert model.action_graph.cache_info().captures == info.captures
 
 
 @pytest.mark.parametrize("requested", [None, "release", "1" * 40])

@@ -54,6 +54,40 @@ def make_processor(robotwin):
     return LingBotVLA2Processor(qwen, robotwin=robotwin)
 
 
+def test_grouped_robotwin_requests_keep_their_own_actions_and_format():
+    processor = make_processor(True)
+    model = Mock()
+    canonical = torch.stack([torch.full((50, 55), v) for v in (-0.5, 0.5)])
+    model.predict_grouped.return_value = canonical
+    requests = [
+        SimpleNamespace(
+            extra={
+                "vla": {
+                    "observation": {},
+                    "observation_batch": i,
+                    "options": {"output_format": fmt, "return_timing": False},
+                }
+            },
+            request_id=str(i),
+            seed=i,
+            num_inference_steps=10,
+            metrics=None,
+        )
+        for i, fmt in enumerate(("list", "numpy"))
+    ]
+    result = LingBotActionStage(model, processor).run_grouped_requests(requests, None)
+    model.predict_grouped.assert_called_once_with(
+        [0, 1], [None, None], [0, 1], 10, enable_cuda_graph=True
+    )
+    for i, output in enumerate(result):
+        row = output.output[0]
+        assert row["request_id"] == str(i)
+        assert isinstance(row["actions"], (list, np.ndarray)[i])
+        np.testing.assert_array_equal(
+            row["actions"], processor.decode(canonical[i]).numpy()
+        )
+
+
 def test_robotwin_request_returns_calibrated_actions():
     processor = make_processor(True)
     frame = np.full((16, 32, 3), 91, dtype=np.uint8)

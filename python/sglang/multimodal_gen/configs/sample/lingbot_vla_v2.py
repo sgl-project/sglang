@@ -60,7 +60,7 @@ class LingBotVLA2SamplingParams(ActionSamplingParams):
         super()._validate()
         if isinstance(self.seed, list) or self.seed >= 2**64:
             raise ValueError("LingBot-VLA-2.0 needs one integer seed in [0, 2**64)")
-        if self.num_outputs_per_prompt != 1 or self.allow_dynamic_batching:
+        if self.num_outputs_per_prompt != 1:
             raise ValueError(
                 "LingBot-VLA-2.0 accepts one observation and returns one action chunk"
             )
@@ -115,7 +115,6 @@ class LingBotVLA2SamplingParams(ActionSamplingParams):
                 f"RoboTwin requires all three cameras: {config.image_keys}"
             )
         self.images = frames
-        self.allow_dynamic_batching = False
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()

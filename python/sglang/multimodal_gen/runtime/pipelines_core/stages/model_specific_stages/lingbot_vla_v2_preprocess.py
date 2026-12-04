@@ -198,9 +198,13 @@ class LingBotVLA2Processor:
 
     def decode(self, actions: torch.Tensor) -> torch.Tensor:
         actions = actions.detach().to(device="cpu", dtype=torch.float32)
-        if actions.shape != (50, 55) or not actions.isfinite().all():
+        if (
+            actions.ndim not in (2, 3)
+            or actions.shape[-2:] != (50, 55)
+            or not actions.isfinite().all()
+        ):
             raise ValueError("Expected finite canonical actions of shape [50, 55]")
         if self.robotwin:
-            selected = actions[:, _CANONICAL_SLOTS]
+            selected = actions[..., _CANONICAL_SLOTS]
             return (((selected + 1) / 2) * self.action_range + self.action_low).float()
         return actions

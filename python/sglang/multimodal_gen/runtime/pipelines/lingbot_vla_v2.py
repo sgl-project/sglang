@@ -43,7 +43,36 @@ class LingBotActionStage(PipelineStage):
             seed=batch.seed,
             enable_cuda_graph=options.get("enable_cuda_graph", True),
         )
-        actions = self.processor.decode(canonical).numpy()
+        return self._output(batch, self.processor.decode(canonical).numpy(), start)
+
+    def run_grouped_requests(self, batches, server_args):
+        results = [None] * len(batches)
+        for steps, group in self._group_requests_by_fingerprint(
+            batches, lambda req: req.num_inference_steps
+        ):
+            if len(group) == 1:
+                index, req = group[0]
+                results[index] = self(req, server_args)
+                continue
+            start = perf_counter()
+            states = [req.extra["vla"] for _, req in group]
+            canonical = self.model.predict_grouped(
+                [s["observation_batch"] for s in states],
+                [s["observation"].get("noise") for s in states],
+                [req.seed for _, req in group],
+                steps,
+                enable_cuda_graph=all(
+                    s["options"].get("enable_cuda_graph", True) for s in states
+                ),
+            )
+            actions = self.processor.decode(canonical).numpy()
+            for (index, req), row in zip(group, actions, strict=True):
+                results[index] = self._output(req, row, start)
+        return results
+
+    @staticmethod
+    def _output(batch, actions, start):
+        options = batch.extra["vla"]["options"]
         payload = {
             "request_id": batch.request_id,
             "actions": actions

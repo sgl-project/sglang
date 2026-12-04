@@ -89,10 +89,12 @@ def test_model_and_request_contract(
             "noise": noise,
             "seed": 67,
             "num_inference_steps": 4,
+            "runtime": {"allow_dynamic_batching": True},
         },
         args,
     )
     assert (req.seed, req.num_inference_steps) == (67, 4)
+    assert req.allow_dynamic_batching is True
     obs = req.build_request_extra()["vla"]["observation"]
     assert obs["prompt"] == "pick"
     np.testing.assert_array_equal(obs["images"][camera], pixels)

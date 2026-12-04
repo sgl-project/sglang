@@ -40,11 +40,11 @@ Install the [SGLang Diffusion runtime](/docs/sglang-diffusion/installation). The
 sglang serve robbyant/lingbot-vla-v2-6b-robotwin --host 127.0.0.1 --port 30000
 ```
 
-For Base, pass `robbyant/lingbot-vla-v2-6b` to the same command. Base matched the fixed-order reference end to end in BF16 and FP32 on H20. Pass `--revision <tag-or-commit>` to select a policy snapshot.
+For Base, pass `robbyant/lingbot-vla-v2-6b` to the same command. Base was not bit-exact against the unmodified release. It matched the two tested observations in BF16 and FP32 after the reference implementation used the same expert accumulation order. Pass `--revision <tag-or-commit>` to select a policy snapshot.
 
 Both policies load all model weights from the LingBot checkpoint. Transformers fetches the backbone configuration, tokenizer, chat template, and processor settings from `Qwen/Qwen3-VL-4B-Instruct` on demand and reuses the Hugging Face cache on subsequent starts.
 
-RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base uses the same graph runner on NVIDIA Ampere and newer GPUs with grouped expert projections. Base runs the denoising steps eagerly on its other expert path. The runner caches one graph. Requests with the same input shapes replay it with the current state, noise, prefix keys, values, mask, and position offset. A new eligible input shape replaces the cached graph. Other step counts use eager execution. To run either checkpoint entirely in eager mode, pass `--pipeline-config-path eager.json` with the following file.
+RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base uses the same graph runner on NVIDIA Ampere and newer GPUs with grouped expert projections. Base runs the denoising steps eagerly on its other expert path. For single requests, the runner caches one graph. Requests with the same input shapes replay it with the current state, noise, prefix keys, values, mask, and position offset. A new eligible input shape replaces the cached graph. Other step counts use eager execution. To run either checkpoint entirely in eager mode, pass `--pipeline-config-path eager.json` with the following file.
 
 ```json
 {"enable_action_cuda_graph": false}
@@ -52,7 +52,7 @@ RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base u
 
 For a single eager request, set `runtime.cuda_graph` to `false` in the HTTP request or `enable_cuda_graph` to `false` in the OpenPI observation.
 
-Each policy call processes one observation. Multiple cameras belong to that observation; concurrent clients are not grouped into one model forward. The action graph replays all ten steps together, without scheduler boundaries between steps.
+Each API request carries one observation. For a single robot, keep the default batch size of one. For independent clients, set `--batching-max-size 4` to let compatible requests share one prefix forward and one batched denoising loop. Ten-step batches of two and four can capture their own action graphs on first use, consuming extra GPU memory only when used. Other grouped sizes run eagerly. Grouped calls do not replace the single-observation graph. Batch shape can affect floating-point results; validate action quality on your workload before enabling batching.
 
 ## 3. Request actions
 
@@ -71,9 +71,9 @@ Send the instruction, camera images, and state to `POST /v1/actions/generations`
 With either checkpoint running, start the benchmark in a second terminal using the same SGLang environment.
 
 ```bash
-python -m sglang.multimodal_gen.benchmarks.bench_lingbot_vla_v2 --url ws://127.0.0.1:30000
+python -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.0.0.1:30000
 ```
 
 The client reads the camera names and tensor dimensions from the server. It sends one request at a time over an uncompressed OpenPI WebSocket, with a fixed instruction and a seeded sequence of RGB images, states, and noise tensors. By default, it warms up with 10 requests and measures the next 50. To compare BF16 and FP32, restart the same checkpoint with `--dit-precision fp32` and repeat the command with the same `--seed`, `--warmup`, and `--requests`.
 
-The JSON output reports P50 and P95 in milliseconds. `infer_ms_*` measures the server's action inference call. `round_trip_ms_*` measures the client from sending the packed observation through decoding the response. Input generation and MessagePack encoding happen before the timer starts.
+The JSON output reports P50 and P95 in milliseconds. `infer_ms_*` measures the server's action inference call. `round_trip_ms_*` measures the client from sending the packed observation through decoding the response. Input generation and MessagePack encoding happen before the timer starts. To measure multi-client throughput, use `--concurrency 4` and compare servers with `--batching-max-size 1` and `4`. Each client issues one request per round. To replay recorded OpenPI observations instead of synthetic ones, pass `--observation sample.msgpack` once per sample.

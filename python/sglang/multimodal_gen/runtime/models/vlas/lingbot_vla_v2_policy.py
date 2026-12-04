@@ -174,6 +174,7 @@ class LingbotVlaV2Policy(nn.Module):
         self.device = torch.device(device)
         self.action_dim = expert.action_dim
         self.action_graph = None
+        self.grouped_action_graph = None
 
     @classmethod
     def from_pretrained(
@@ -234,6 +235,9 @@ class LingbotVlaV2Policy(nn.Module):
                 model.action_graph = VLATensorGraphRunner(
                     "LingBot action", enabled=True, max_entries=1
                 )
+                model.grouped_action_graph = VLATensorGraphRunner(
+                    "LingBot grouped action", enabled=True, max_entries=2
+                )
         return model.requires_grad_(False).eval()
 
     def _denoise_ten_steps(self, state, noise, mask, offset, *cache):
@@ -250,8 +254,32 @@ class LingbotVlaV2Policy(nn.Module):
         num_steps: int,
         enable_cuda_graph: bool = True,
     ) -> torch.Tensor:
-        if type(num_steps) is not int or num_steps < 1:
-            raise ValueError("num_steps must be a positive integer")
+        return self._predict(
+            observation,
+            self._noise(noise, seed)[None],
+            num_steps,
+            self.action_graph if enable_cuda_graph else None,
+        )[0]
+
+    @torch.inference_mode()
+    def predict_grouped(
+        self, observations, noises, seeds, num_steps, *, enable_cuda_graph=True
+    ):
+        observation = {
+            k: torch.cat([obs[k] for obs in observations]) for k in observations[0]
+        }
+        noise = torch.stack(
+            [self._noise(n, seed) for n, seed in zip(noises, seeds, strict=True)]
+        )
+        # Bound graph residency independently of the server's batch size cap.
+        graph = (
+            self.grouped_action_graph
+            if enable_cuda_graph and len(seeds) in (2, 4)
+            else None
+        )
+        return self._predict(observation, noise, num_steps, graph)
+
+    def _noise(self, noise, seed):
         dtype = self.action_model.state_proj.weight.dtype
         shape = (50, self.action_dim)
         if noise is None:
@@ -269,6 +297,12 @@ class LingbotVlaV2Policy(nn.Module):
             if noise.shape != shape or not noise.isfinite().all():
                 raise ValueError(f"noise requires finite values shaped {shape}")
             noise = noise.to(self.device)
+        return noise
+
+    def _predict(self, observation, noise, num_steps, graph):
+        if type(num_steps) is not int or num_steps < 1:
+            raise ValueError("num_steps must be a positive integer")
+        dtype = noise.dtype
         with torch.autocast(self.device.type, enabled=False):
             obs = {
                 k: v.to(
@@ -279,19 +313,17 @@ class LingbotVlaV2Policy(nn.Module):
             }
             state = obs.pop("state")
             prefix = self.prefix_model(**obs)
-            if enable_cuda_graph and self.action_graph is not None and num_steps == 10:
+            if graph is not None and num_steps == 10:
                 kv, mask, offset = prefix
                 inputs = (
                     state,
-                    noise[None],
+                    noise,
                     mask,
                     offset,
                     *(t for pair in kv for t in pair),
                 )
                 # Graph replay overwrites its output. Own the returned action chunk.
-                actions = self.action_graph.run(self._denoise_ten_steps, inputs)[
-                    0
-                ].clone()
+                actions = graph.run(self._denoise_ten_steps, inputs)[0].clone()
             else:
-                actions = self.action_model(state, noise[None], prefix, num_steps)
-        return actions[0]
+                actions = self.action_model(state, noise, prefix, num_steps)
+        return actions

@@ -218,6 +218,15 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
     def supports_openpi_endpoint(self) -> bool:
         return True
 
+    def supports_dynamic_batching(self):
+        return True
+
+    def supports_native_grouped_requests(self):
+        return True
+
+    def estimate_request_cost(self, batch) -> float:
+        return float(self.action_horizon * self.action_dim * batch.num_inference_steps)
+
     def custom_action_router(self):
         if self.inputs_normalized or self.output_action_dim != 14:
             return None
