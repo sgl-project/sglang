@@ -13,7 +13,7 @@ from sglang.srt.dllm.algorithm import get_algorithm_cls
 from sglang.srt.dllm.algorithm.hierarchy_block import HierarchyBlock
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
@@ -27,6 +27,7 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.models.fast_dvlm import _flatten_weight_name
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -388,6 +389,11 @@ class TestHierarchyBlockPrefixReuse(unittest.TestCase):
 
 
 class TestHierarchyBlockResultProcessing(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
+
     def _scheduler(self, inherits):
         return SimpleNamespace(
             dllm_config=SimpleNamespace(

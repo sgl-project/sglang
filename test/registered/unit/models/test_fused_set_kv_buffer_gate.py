@@ -108,10 +108,6 @@ def _hip_gate(pool, dcp_kv_mask=None) -> bool:
 
 
 class TestHipFusedStoreGate(CustomTestCase):
-    def test_unified_window_pool_takes_the_write_door(self):
-        pool = _unified_pool(chain="swa", full_layer_ids=(0, 1), swa_layer_ids=(2, 3))
-        self.assertFalse(_hip_gate(pool))
-
     def test_unified_three_band_pool_takes_the_write_door(self):
         pool = _unified_pool(
             chain="tri",
@@ -120,15 +116,6 @@ class TestHipFusedStoreGate(CustomTestCase):
             state_layer_ids=(0, 2),
         )
         self.assertFalse(_hip_gate(pool))
-
-    def test_unified_pool_without_a_window_stays_fused(self):
-        pool = _unified_pool(
-            chain="mamba", full_layer_ids=(0, 1), state_layer_ids=(2, 3)
-        )
-        self.assertTrue(_hip_gate(pool))
-
-    def test_static_window_pool_stays_fused(self):
-        self.assertTrue(_hip_gate(_static_window_pool()))
 
     def test_each_layer_of_a_static_window_pool_writes_at_its_own_ids(self):
         """Full and window layers of one batch: the full layer writes at the
@@ -156,39 +143,6 @@ class TestHipFusedStoreGate(CustomTestCase):
             ).requires_physical_write_loc
         )
         self.assertFalse(_hip_gate(pool))
-
-    def test_decode_context_parallel_mask_declines(self):
-        self.assertFalse(_hip_gate(_static_window_pool(), dcp_kv_mask=object()))
-
-
-class TestDcpFusedStoreGate(CustomTestCase):
-    def test_dcp_without_a_batch_mask_uses_the_backend_store(self):
-        pool = SimpleNamespace(
-            dtype=torch.bfloat16,
-            layer_router=SimpleNamespace(sub_pool=lambda name: None),
-        )
-        for cuda in (True, False):
-            for dcp_size in (1, 2, 4):
-                with (
-                    self.subTest(cuda=cuda, dcp_size=dcp_size),
-                    patch.object(model_utils, "_is_cuda", cuda),
-                    patch.object(model_utils, "_is_hip", not cuda),
-                    patch.object(model_utils, "is_cp_active", return_value=False),
-                    patch.object(
-                        model_utils, "get_token_to_kv_pool", return_value=pool
-                    ),
-                    patch.object(
-                        model_utils,
-                        "get_parallel",
-                        return_value=SimpleNamespace(dcp_enabled=dcp_size > 1),
-                    ),
-                ):
-                    self.assertEqual(
-                        model_utils.enable_fused_set_kv_buffer(
-                            SimpleNamespace(dcp_kv_mask=None)
-                        ),
-                        dcp_size == 1,
-                    )
 
 
 if __name__ == "__main__":

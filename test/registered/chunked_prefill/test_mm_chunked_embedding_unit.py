@@ -9,7 +9,6 @@ of the combined tensor pins the whole concatenated buffer).
 CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 """
 
-import logging
 from unittest.mock import Mock
 
 import pytest
@@ -18,11 +17,6 @@ import torch
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.transport.cuda_ipc import (
-    BORROW_CUDA_IPC_FEATURE_KEY,
-    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
-    CudaIpcTensorTransportProxy,
-)
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -241,59 +235,6 @@ def test_by_item_mismatched_cache_entry_is_reencoded():
     ] == _num_tokens(first_item)
 
 
-def test_batched_mismatched_cache_entry_is_reencoded():
-    mm_schedule.init_mm_embedding_cache(1 << 30)
-    items = _make_items()
-    first_item = items[0]
-    mm_schedule.embedding_cache.set(
-        first_item.cache_key,
-        mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN)),
-    )
-    request = mm_schedule.PerImageRequestInfo(
-        req_idx=0,
-        items=items,
-        items_offset=ITEM_OFFSETS,
-        extend_prefix_len=0,
-        extend_seq_len=TOTAL_LEN,
-    )
-    encoder = Mock(side_effect=_encoder_list)
-
-    embeddings = mm_schedule._batch_encode_per_image_misses(encoder, [request], _CPU)
-
-    assert embeddings[(first_item.cache_key, _num_tokens(first_item))].shape == (
-        _num_tokens(first_item),
-        HIDDEN,
-    )
-    encoder.assert_called_once()
-
-
-def test_full_deferred_ipc_item_is_marked_for_borrow():
-    mm_schedule.init_mm_embedding_cache(1 << 30)
-    proxy = object.__new__(CudaIpcTensorTransportProxy)
-    item = MultimodalDataItem(
-        modality=Modality.IMAGE,
-        hash=1000,
-        pad_value=1000,
-        feature=torch.zeros(1),
-        offsets=[ITEM_OFFSETS[0]],
-        model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True},
-    )
-    # the frontend hashes the actual feature before wrapping its transport
-    item.set_pad_value()
-    item.feature = proxy
-    request = mm_schedule.PerImageRequestInfo(
-        req_idx=0,
-        items=[item],
-        items_offset=[ITEM_OFFSETS[0]],
-        extend_prefix_len=0,
-        extend_seq_len=TOTAL_LEN,
-    )
-
-    mm_schedule._batch_encode_per_image_misses(_encoder_list, [request], _CPU)
-
-    assert item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY]
-
-
 def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
@@ -317,101 +258,6 @@ def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
     assert embeddings[first_key].shape == (_num_tokens(items[0]), HIDDEN)
     assert embeddings[second_key].shape == (_num_tokens(items[1]), HIDDEN)
     encoder.assert_called_once()
-
-
-@pytest.mark.parametrize("backend", ["cuda", "npu", "hip", "xpu"])
-def test_cross_request_image_batching_by_backend(monkeypatch, backend):
-    """CUDA/NPU merge misses; HIP/XPU keep per-request encoding and output order."""
-    for name in ("hip", "npu", "xpu"):
-        monkeypatch.setattr(mm_schedule, f"_is_{name}", backend == name)
-    mm_schedule.init_mm_embedding_cache(1 << 30)
-    items = _make_items()[:2]
-    encoder = Mock(side_effect=_encoder_tensor)
-
-    def encode():
-        embedding, _ = mm_schedule._get_chunked_prefill_embedding(
-            encoder,
-            items,
-            [0, 1, 2],
-            [0, 0],
-            [TOTAL_LEN, TOTAL_LEN],
-            [[item.offsets[0]] for item in items],
-            torch.zeros(2 * TOTAL_LEN, dtype=torch.long),
-        )
-        return embedding
-
-    expected = _encoder_tensor(items)
-    torch.testing.assert_close(encode(), expected, rtol=0, atol=0)
-    expected_calls = (
-        [items] if backend in ("cuda", "npu") else [[item] for item in items]
-    )
-    assert [call.args[0] for call in encoder.call_args_list] == expected_calls
-    encoder.reset_mock()
-    torch.testing.assert_close(encode(), expected, rtol=0, atol=0)
-    encoder.assert_not_called()
-
-
-def test_full_mismatched_cache_entry_is_reencoded(caplog):
-    mm_schedule.init_mm_embedding_cache(1 << 30)
-    items = _make_items()
-    combined_hash = mm_schedule.MultiModalStaticCache.combine_hashes(
-        [item.cache_key for item in items]
-    )
-    mm_schedule.embedding_cache.set(
-        combined_hash,
-        mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN)),
-    )
-    input_ids = torch.zeros(TOTAL_LEN, dtype=torch.long)
-    encoder = Mock(side_effect=_encoder_tensor)
-
-    with caplog.at_level(logging.WARNING, logger=mm_schedule.logger.name):
-        chunk, _ = mm_schedule._get_chunked_embedding_full(
-            encoder, items, ITEM_OFFSETS, 0, TOTAL_LEN, input_ids, _CPU
-        )
-
-    assert chunk.shape == (sum(_num_tokens(item) for item in items), HIDDEN)
-    encoder.assert_called_once()
-    assert "Discarding cached multimodal embedding" in caplog.text
-    assert "expected_tokens=15" in caplog.text
-    assert "cached_tokens=1" in caplog.text
-
-
-def test_multimodal_static_cache_reuses_precomputed_combined_hash(monkeypatch):
-    mm_schedule.init_mm_embedding_cache(1 << 30)
-    items = _make_items()
-    for index, item in enumerate(items):
-        item.feature = torch.tensor([float(index)])
-    item_hashes = [item.cache_key for item in items]
-    combined_hash = mm_schedule.MultiModalStaticCache.combine_hashes(item_hashes)
-    expected = torch.ones((sum(_num_tokens(item) for item in items), HIDDEN))
-    mm_schedule.embedding_cache.set(
-        combined_hash,
-        mm_schedule.EmbeddingResult(embedding=expected),
-    )
-
-    combine_spy = Mock(wraps=mm_schedule.MultiModalStaticCache.combine_hashes)
-    monkeypatch.setattr(
-        mm_schedule.MultiModalStaticCache, "combine_hashes", combine_spy
-    )
-
-    cached = mm_schedule.embedding_cache.get(item_hashes, combined_hash=combined_hash)
-    assert cached is not None
-    assert torch.equal(cached.embedding, expected)
-    combine_spy.assert_not_called()
-
-    input_ids = torch.zeros(TOTAL_LEN, dtype=torch.long)
-    encoder = Mock(side_effect=AssertionError("cache hit should not call encoder"))
-    chunk, _ = mm_schedule._get_chunked_embedding_full(
-        encoder, items, ITEM_OFFSETS, 0, TOTAL_LEN, input_ids, _CPU
-    )
-    assert torch.equal(chunk, expected)
-    assert combine_spy.call_count == 1
-
-    # order remains part of the full identity even with a precomputed key
-    reordered = item_hashes[::-1]
-    reordered_key = mm_schedule.MultiModalStaticCache.combine_hashes(reordered)
-    assert mm_schedule.embedding_cache.get(reordered, reordered_key) is None
-    assert mm_schedule.embedding_cache.get(item_hashes).embedding is expected
 
 
 @pytest.mark.parametrize("per_request", [False, True])

@@ -14,7 +14,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 _is_npu = is_npu()
 
