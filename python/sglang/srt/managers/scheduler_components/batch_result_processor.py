@@ -224,7 +224,8 @@ class SchedulerBatchResultProcessor:
 
         Honors the caller's absolute start so the response covers
         `[start_len, seqlen - 1)`. The default start_len is 0, which returns
-        the full sequence.
+        the full sequence. A PD decode server starts at the prompt length
+        instead: prefill computed and returned the prompt rows.
 
         Logs a soft warning if the resulting tensor's row count differs from
         the expected `seqlen - 1 - start_len`, to catch silent regressions.
@@ -236,6 +237,8 @@ class SchedulerBatchResultProcessor:
         if capturer is None or not capturer.has_host_cache:
             return
         start_len = req.routed_experts_start_len
+        # Decode received the prompt KV by transfer and never ran those tokens, so
+        # its host cache holds zeros or another request's rows in the prompt slots.
         if current_disaggregation_mode() == DisaggregationMode.DECODE:
             start_len = max(start_len, len(req.origin_input_ids))
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
@@ -261,7 +264,7 @@ class SchedulerBatchResultProcessor:
                 seqlen,
                 req.seqlen,
                 req.cached_tokens,
-                req.routed_experts_start_len,
+                start_len,
             )
 
     def _maybe_collect_indexer_topk(self, req: Req):
@@ -824,7 +827,11 @@ class SchedulerBatchResultProcessor:
                     for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows)
                     if row_still_in_batch
                 )
-                if not has_consumed_output and len(batch.reqs) > 0:
+                if (
+                    not has_consumed_output
+                    and len(batch.reqs) > 0
+                    and not batch.pp_linker_load
+                ):
                     chunked = batch.chunked_req
                     logger.warning(
                         f"PP non-skip output comm: no req consumed next_token_ids. "
