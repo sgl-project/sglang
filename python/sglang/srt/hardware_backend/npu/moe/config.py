@@ -278,12 +278,22 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     )
     if target.fused_op_provider == "deepgemm":
         _validate_deepgemm_prefill(view, decode=target.decode == "fused_op")
-    if has_draft and draft.fused_op_provider == "deepgemm":
-        raise ValueError("AscendOps DeepGEMM does not support draft workers")
+    deepgemm_draft = has_draft and draft.fused_op_provider == "deepgemm"
+    if deepgemm_draft and not (
+        view.speculative_algorithm == "DSPARK"
+        and target.fused_op_provider == "deepgemm"
+        and target.decode == draft.decode == "fused_op"
+        and draft_json is not None
+    ):
+        raise ValueError(
+            "DeepGEMM draft requires DSpark with target and draft DeepGEMM "
+            "decode=fused_op and an explicit --speculative-moe-ascend-ops-config"
+        )
     if (
         view.speculative_algorithm == "DSPARK"
         and target.uses_fused_op
         and draft.uses_fused_op
+        and not deepgemm_draft
     ):
         _validate_dspark_mega_moe_geometry(view, target, draft)
     logger.info(
