@@ -8,10 +8,14 @@ top-k indices, across chunk splits and heterogeneous per-sequence params.
 """
 
 import unittest
+import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers import logprob_processor
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
@@ -127,6 +131,109 @@ def _shape_of(nested):
 
 
 class TestFastInputLogprobs(CustomTestCase):
+    def test_full_scoring_chunk_storage(self):
+        cases = (
+            ("full", [(6, 0)], 3, [True, True]),
+            ("partial", [(2, 0), (1, 1), (3, 0)], 3, [False, True]),
+            ("hole", [(1, 0), (1, 1), (4, 0)], 3, [False, True]),
+            ("zero", [(1, 1)] * 3 + [(3, 0)], 3, [False, True]),
+            ("mixed", [(5, 0), (1, 1), (3, 0)], 3, [True, False, True]),
+            ("single", [(6, 0)], 6, [False]),
+            ("noncontiguous", [(6, 0)], 3, [False, False]),
+            ("bf16", [(6, 0)], 3, [False, False]),
+            ("fast_disabled", [(6, 0)], 3, [False, False]),
+            ("borrowed_logits", [(6, 0)], 3, [False, False]),
+            ("selector", [(6, 0)], 3, [False, False]),
+        )
+        for case, specs, chunk_size, expected in cases:
+            with self.subTest(case=case):
+                dtype = torch.bfloat16 if case == "bf16" else torch.float32
+                states, sampled_ids, scoring_ids, seqs, metadata = _build_batch(
+                    specs, dtype
+                )
+                if case == "selector":
+                    metadata.input_candidate_selectors = [object()]
+                    metadata.extend_return_top_logprob = False
+                processor = InputLogprobProcessor(vocab_size=VOCAB)
+                processor.enable_fast_input_logprobs = case != "fast_disabled"
+
+                def run(borrow, retain=False):
+                    raw_refs, raw_ptrs, retained, hits = [], [], [], []
+
+                    def get_logits(chunk, lm_head, logits_metadata, **kwargs):
+                        if raw_refs and not retain:
+                            self.assertIsNone(raw_refs[-1]())
+                        logits = (
+                            chunk.T.contiguous().T
+                            if case == "noncontiguous"
+                            else chunk.clone()
+                        )
+                        raw_refs.append(weakref.ref(logits))
+                        raw_ptrs.append(logits.data_ptr())
+                        if retain:
+                            retained.append((logits, chunk))
+                        return logits
+
+                    fast = processor.enable_fast_input_logprobs
+                    owner = logprob_processor if fast else torch.nn.functional
+                    name = "compute_row_log_normalizer" if fast else "log_softmax"
+                    normalize = getattr(owner, name)
+
+                    def observe(logits, *args, **kwargs):
+                        hits.append(logits is raw_refs[-1]())
+                        return normalize(logits, *args, **kwargs)
+
+                    with (
+                        patch.object(owner, name, new=observe),
+                        patch.object(
+                            logprob_processor,
+                            "borrow_graph_pool",
+                            new=lambda **_: nullcontext(),
+                        ),
+                    ):
+                        result, sampled = processor._forward_by_chunk(
+                            states,
+                            sampled_ids,
+                            scoring_ids,
+                            seqs,
+                            None,
+                            get_logits,
+                            metadata,
+                            chunk_size,
+                            borrow_logits_memory=borrow,
+                        )
+                    if not retain:
+                        self.assertTrue(all(ref() is None for ref in raw_refs))
+                    for original, expected_logits in retained:
+                        torch.testing.assert_close(
+                            original, expected_logits, rtol=0, atol=0
+                        )
+                    self.assertNotIn(sampled.data_ptr(), raw_ptrs)
+                    torch.testing.assert_close(
+                        sampled, states[sampled_ids], rtol=0, atol=0
+                    )
+                    return result, hits
+
+                reference, baseline_hits = run(borrow=True)
+                candidate, hits = run(borrow=case == "borrowed_logits")
+                self.assertEqual(baseline_hits, [False] * len(expected))
+                self.assertEqual(hits, expected)
+                torch.testing.assert_close(
+                    candidate.token_logprobs, reference.token_logprobs, rtol=0, atol=0
+                )
+                for field in (
+                    "top_logprobs_val",
+                    "top_logprobs_idx",
+                    "token_ids_logprobs_val",
+                    "token_ids_logprobs_idx",
+                ):
+                    self.assertEqual(
+                        getattr(candidate, field), getattr(reference, field)
+                    )
+                if any(expected):
+                    _, retained_hits = run(borrow=False, retain=True)
+                    self.assertEqual(retained_hits, expected)
+
     def _sweep(self, dtype, rtol, atol):
         torch.manual_seed(0)
         proc = InputLogprobProcessor(vocab_size=VOCAB)
@@ -279,7 +386,9 @@ class TestFastInputLogprobs(CustomTestCase):
         for k in (1, 2, 3, 5, 8):
             for dtype in (torch.float32, torch.bfloat16):
                 logits = torch.randn(64, 151936, dtype=dtype, device="cuda")
+                saved_logits = logits.clone()
                 got_m, got_ls, got_v, got_i = row_logsumexp_topk(logits, k)
+                self.assertTrue(torch.equal(logits, saved_logits))
                 # The (max, log_sum) pair is bitwise the non-fused kernel's.
                 ref_m, ref_ls = row_logsumexp(logits)
                 self.assertTrue(torch.equal(got_m, ref_m), (k, dtype))
