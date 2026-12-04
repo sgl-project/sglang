@@ -2212,6 +2212,14 @@ class KVCacheConfigurator:
                         self.layer_info.end_layer,
                     )
                 )
+            elif not self.is_draft_worker:
+                # P1 supplies layer_ids; ordinary PP retains its existing call.
+                layer_ids = getattr(self.layer_info, "layer_ids", None)
+                if layer_ids is not None and tuple(layer_ids) != tuple(
+                    range(self.layer_info.start_layer, self.layer_info.end_layer)
+                ):
+                    kv_layout_kwargs["layer_ids"] = layer_ids
+                    kv_layout_kwargs["allow_remote_sources"] = True
 
         unified_fp8 = unified_fp8_for_dsv4_pool(
             is_draft_worker=self.is_draft_worker,

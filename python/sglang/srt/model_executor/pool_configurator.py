@@ -1183,6 +1183,12 @@ def compute_swa_request_cap(
         )
     else:
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
+        if get_parallel().pp_size > 1:
+            # PP retains every microbatch's SWA chunk until its output returns
+            # from the final stage, even with overlap scheduling disabled.
+            chunks_in_flight = (
+                get_parallel().pp_size + get_parallel().pp_async_batch_depth
+            )
         return (
             per_request * num_reqs
             + chunks_in_flight * get_schedule().chunked_prefill_size
@@ -1344,19 +1350,29 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
         )
         self.context_len = kvc.model_config.context_len
-        # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
+        # Matches the pool's actual ownership, including interleaved VPP stages.
         stage = range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
-        self.stage_compress_ratios = cfg.compress_ratios[stage.start : stage.stop]
+        layer_ids = getattr(kvc.layer_info, "layer_ids", None)
+        if (
+            layer_ids is not None
+            and not _is_npu
+            and not getattr(cfg, "mla_layer_ids", None)
+        ):
+            stage = layer_ids
+        self.stage_compress_ratios = [cfg.compress_ratios[idx] for idx in stage]
         if kvc.pp_size > 1:
             logger.info(
-                f"DSV4 pool PP slice: rank={kvc.pp_group.rank_in_group} "
-                f"layers=[{stage.start},{stage.stop}) "
+                f"DSV4 pool stage: rank={kvc.pp_group.rank_in_group} "
+                f"layers={tuple(stage)} "
                 f"local={len(self.stage_compress_ratios)}/{len(cfg.compress_ratios)}"
             )
         # Layers of this stage that own compressed storage, per ratio. Same rule
         # as the pool, so a ratio budgeted here is one it allocates.
         self.stage_owner_layers = collect_sources_by_ratio(
             cfg.compress_ratios, cfg.hf_config.kv_source_layer_ids, stage
+        )
+        self.stage_c2_producer_count = sum(
+            layer in stage for layer in self.stage_owner_layers.get(2, ())
         )
         self.operator_swa_ratio = _operator_swa_full_tokens_ratio()
         self.swa_ratio = (
@@ -1850,7 +1866,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_c2_state_fixed_bytes(self, max_running_requests: int) -> int:
         """Ratio-2 pending-pair state, one fp32 (kv, score) ring per request slot
         on each ratio-2 kv_source layer; mirrors _make_pair_state_pool."""
-        num_layers = self.num_layers(2)
+        num_layers = getattr(self, "stage_c2_producer_count", self.num_layers(2))
         if num_layers == 0:
             return 0
 

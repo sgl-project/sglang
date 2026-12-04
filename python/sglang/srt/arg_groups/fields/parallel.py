@@ -74,6 +74,11 @@ class Parallel(msgspec.Struct):
         int,
         "The async batch depth of pipeline parallelism.",
     ] = 0
+    pp_vpp_max_inflight: A[
+        int,
+        "Maximum number of inflight VPP microbatches (at least 2). "
+        "Controls admission slots; wave size and activation send credits stay at 2.",
+    ] = 8
     dp_size: A[
         int,
         Arg(

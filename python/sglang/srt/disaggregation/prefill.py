@@ -392,6 +392,11 @@ class PrefillBootstrapQueue:
         kv_args = kv_args_class()
         kv_args.engine_rank = self.tp_rank
         kv_args.pp_rank = self.pp_rank
+        from sglang.srt.disaggregation.vpp import vpp_transfer_layers
+
+        kv_args.vpp_layers = vpp_transfer_layers(
+            self.scheduler.tp_worker.model_runner.model
+        )
         kv_args.system_dp_rank = get_parallel().dp_rank
         kv_args.rust_http_port = (
             self.scheduler.rust_server.http_port
@@ -715,7 +720,11 @@ class PrefillBootstrapQueue:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def move_bootstrapped(
-        self, dst: ReqList, polls: Optional[List[int]] = None
+        self,
+        dst: ReqList,
+        polls: Optional[List[int]] = None,
+        *,
+        outcomes: Optional[dict[str, bool]] = None,
     ) -> List[Req]:
         """Move the reqs which have finished bootstrapping into `dst`, and
         return them.
@@ -723,7 +732,7 @@ class PrefillBootstrapQueue:
         ``polls`` is a PP consensus poll of ``self.queue`` the caller already synced.
         """
 
-        if polls is None:
+        if polls is None and outcomes is None:
             self.admit_room_waiters()
         bootstrapped_reqs = []
 
@@ -734,7 +743,7 @@ class PrefillBootstrapQueue:
         queue = list(self.queue)
         if polls is not None:
             pass
-        elif self.pp_size > 1:
+        elif self.pp_size > 1 and outcomes is None:
             polls = poll_and_all_reduce_prefill_pp(
                 [req.disagg_kv_sender for req in queue],
                 self.scheduler.attn_cp_cpu_group,
@@ -753,6 +762,13 @@ class PrefillBootstrapQueue:
             )
 
         for req, poll in zip(queue, polls):
+            if outcomes is not None:
+                if req.rid not in outcomes:
+                    continue
+                if outcomes[req.rid]:
+                    poll = KVPoll.Failed
+                elif poll != KVPoll.WaitingForInput:
+                    continue
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
             elif poll == KVPoll.Bootstrapping:
@@ -1535,9 +1551,15 @@ class SchedulerDisaggregationPrefillMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     @rank_consensus(same_results=["[req.rid for req in result]"])
-    def process_disagg_prefill_transfer_queue(self: Scheduler) -> List[Req]:
+    def process_disagg_prefill_transfer_queue(
+        self: Scheduler, rids_to_check: Optional[dict[str, bool]] = None
+    ) -> List[Req]:
         """
         Poll the requests in the middle of transfer. If done, return the request.
+
+        VPP supplies its control-ring consensus as {rid: failed}. These calls
+        poll only attention TP/CP ranks and release selected terminal transfers;
+        ordinary PP continues to use its own release consensus below.
         """
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
@@ -1547,7 +1569,7 @@ class SchedulerDisaggregationPrefillMixin:
         parallel = get_parallel()
         # The polls are reduced across ranks in this order.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
-        if parallel.pp_size > 1:
+        if parallel.pp_size > 1 and rids_to_check is None:
             # Parked requests resolve on the bootstrap consensus poll instead
             # (move_bootstrapped_and_resolve_parked_pp): none has started
             # sending, so a failure on any stage fails them at once. Every
@@ -1558,7 +1580,7 @@ class SchedulerDisaggregationPrefillMixin:
             if not transfer_queue:
                 return []
         senders = [req.disagg_kv_sender for req in transfer_queue]
-        if parallel.pp_size > 1:
+        if parallel.pp_size > 1 and rids_to_check is None:
             # PP0 decides from every stage's status; each stage applies the
             # decision so all stages release the same requests the same way.
             polls, requested_aborts = poll_and_all_reduce_transfer_release_pp(
@@ -1586,6 +1608,15 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
+            if rids_to_check is not None:
+                if req.rid not in rids_to_check or poll not in (
+                    KVPoll.Success,
+                    KVPoll.Failed,
+                ):
+                    continue
+                if rids_to_check[req.rid]:
+                    poll = KVPoll.Failed
+
             if (
                 req.pending_bootstrap
                 and req.kv_sent_on_transfer_info
