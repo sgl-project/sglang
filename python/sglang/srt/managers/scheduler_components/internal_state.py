@@ -17,7 +17,7 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_spec
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -169,18 +169,18 @@ class SchedulerInternalStateController:
 
     def _add_chain_topp(self, state: Dict[str, Any]) -> None:
         # Reads the device counters (host sync), per query only.
-        if not envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING.get():
-            return
         import torch
 
+        if not (
+            get_spec().speculative_use_chain_top_p_sampling
+            and torch.cuda.is_available()
+        ):
+            return
         from sglang.srt.speculative.chain_topp_sampling import chain_topp_record
 
         record = chain_topp_record(torch.device("cuda", torch.cuda.current_device()))
-        state["chain_topp_sampling"] = {
-            "attn_dp_rank": get_parallel().attn_dp_rank,
-            "status": "NOT_CALLED" if record is None else "OK",
-            **(record or {}),
-        }
+        if record is not None:
+            state["chain_topp_sampling"] = record
 
     # ------------------------------------------------------------------ update
 

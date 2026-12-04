@@ -1,7 +1,7 @@
 """Sampled top-k 1 chain verify, MTP5 rows (6 per request), GLM-5-class vocabulary:
 verify_topp_chain + the fused chain acceptance against the reference path (JIT softmax,
-deterministic AIR top-p renorm, coins, target-only tree sampler; one-CTA or multi-CTA).
-The reference's rank-0 broadcast of the result is not included."""
+deterministic AIR top-p renorm, coins, target-only tree sampler). The reference's
+rank-0 broadcast of the result is not included."""
 
 import torch
 
@@ -54,64 +54,43 @@ def chain(logits, temperatures, top_ps, candidates, index, nxt, sibling, state):
     )
 
 
-def _reference(multi_cta: bool):
-    def run(logits, temperatures, top_ps, candidates, index, nxt, sibling, state):
-        from flashinfer.sampling import top_p_renorm_probs
+def reference(logits, temperatures, top_ps, candidates, index, nxt, sibling, state):
+    from flashinfer.sampling import top_p_renorm_probs
 
-        from sglang.kernels.ops.sampling import softmax
-        from sglang.kernels.ops.sampling.top_p_renorm_multi_cta import (
-            air_top_p_renorm_multi_cta,
-        )
-        from sglang.kernels.ops.speculative.sampling import (
-            tree_speculative_sampling_target_only,
-            tree_speculative_sampling_target_only_multi_cta,
-        )
+    from sglang.kernels.ops.sampling import softmax
+    from sglang.kernels.ops.speculative.sampling import (
+        tree_speculative_sampling_target_only,
+    )
 
-        bs = candidates.shape[0]
-        probs = softmax(logits, temperatures, rows_per_request=NUM_DRAFT)
-        row_top_ps = top_ps.repeat_interleave(NUM_DRAFT, dim=0)
-        if multi_cta:
-            probs = air_top_p_renorm_multi_cta(probs, row_top_ps)
-        else:
-            probs = top_p_renorm_probs(probs, row_top_ps, is_deterministic=True)
-        target_probs = probs.view(bs, NUM_DRAFT, -1)
-        sample = (
-            tree_speculative_sampling_target_only_multi_cta
-            if multi_cta
-            else tree_speculative_sampling_target_only
-        )
-        sample(
-            torch.zeros((bs * NUM_DRAFT,), dtype=torch.int32, device=logits.device),
-            torch.full((bs, NUM_DRAFT), -1, dtype=torch.int32, device=logits.device),
-            torch.empty((bs,), dtype=torch.int32, device=logits.device),
-            candidates,
-            index,
-            nxt,
-            sibling,
-            torch.rand((bs, NUM_DRAFT), device=logits.device),
-            torch.rand((bs,), device=logits.device),
-            target_probs,
-            torch.zeros_like(target_probs),
-            1.0,
-            1.0,
-            True,
-        )
-
-    return run
+    bs = candidates.shape[0]
+    probs = softmax(logits, temperatures, rows_per_request=NUM_DRAFT)
+    row_top_ps = top_ps.repeat_interleave(NUM_DRAFT, dim=0)
+    probs = top_p_renorm_probs(probs, row_top_ps, is_deterministic=True)
+    target_probs = probs.view(bs, NUM_DRAFT, -1)
+    tree_speculative_sampling_target_only(
+        torch.zeros((bs * NUM_DRAFT,), dtype=torch.int32, device=logits.device),
+        torch.full((bs, NUM_DRAFT), -1, dtype=torch.int32, device=logits.device),
+        torch.empty((bs,), dtype=torch.int32, device=logits.device),
+        candidates,
+        index,
+        nxt,
+        sibling,
+        torch.rand((bs, NUM_DRAFT), device=logits.device),
+        torch.rand((bs,), device=logits.device),
+        target_probs,
+        torch.zeros_like(target_probs),
+        1.0,
+        1.0,
+        True,
+    )
 
 
-FN_MAP = {
-    "chain_topp": chain,
-    "reference": _reference(False),
-    "reference_multi_cta": _reference(True),
-}
+FN_MAP = {"chain_topp": chain, "reference": reference}
 
 
 @marker.parametrize("vocab_size", [154880], [154880])
 @marker.parametrize("batch_size", [1, 2, 4, 8, 12, 16, 24, 32, 64], [1, 8, 32])
-@marker.benchmark(
-    "impl", ["chain_topp", "reference", "reference_multi_cta"], gate=["chain_topp"]
-)
+@marker.benchmark("impl", ["chain_topp", "reference"], gate=["chain_topp"])
 def benchmark(vocab_size: int, batch_size: int, impl: str):
     from sglang.kernels.ops.sampling.verify_topp_chain import new_state
 

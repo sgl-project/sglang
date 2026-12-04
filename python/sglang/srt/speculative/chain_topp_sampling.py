@@ -1,5 +1,5 @@
 """Sampled EAGLE chain verify from one target sample per verify row
-(SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING).
+(--speculative-use-chain-top-p-sampling).
 
 For a top-k 1 chain with both acceptance thresholds at 1, the target-only walk
 (accept draft x with probability p'(x), else draw from p' without x) has the same
@@ -12,10 +12,9 @@ attention-TP group, so no broadcast is needed, and differs across DP groups and
 workers, so their draws are independent.
 """
 
-# Adapted from NVIDIA-internal GB300 GLM-5.3 SGLang work.
-
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import struct
@@ -23,7 +22,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +30,7 @@ logger = logging.getLogger(__name__)
 _KEY_SALT = 0x5EED_70B0_C4A1_7380
 _U64_MASK = (1 << 64) - 1
 
-
-class _Stream:
-    key: Optional[int] = None
-    logged: set = set()
+_logged: set[str] = set()
 
 
 def worker_tag(*, dist_init_addr: Optional[str], nccl_port: Optional[int]) -> str:
@@ -64,28 +60,23 @@ def stream_key(
     return int.from_bytes(digest, "little") & KEY_MASK
 
 
+@functools.cache
 def _key() -> int:
-    if _Stream.key is None:
-        from sglang.srt.runtime_context import get_parallel, get_server_args
-
-        parallel = get_parallel()
-        server_args = get_server_args()
-        # TpModelWorker broadcasts world rank 0's seed and seeds every device with it.
-        _Stream.key = stream_key(
-            seed=torch.cuda.initial_seed(),
-            dp_rank=parallel.dp_rank,
-            attn_dp_rank=parallel.attn_dp_rank,
-            worker_tag=worker_tag(
-                dist_init_addr=server_args.dist_init_addr,
-                nccl_port=server_args.nccl_port,
-            ),
-        )
-    return _Stream.key
+    parallel = get_parallel()
+    # TpModelWorker broadcasts world rank 0's seed and seeds every device with it.
+    return stream_key(
+        seed=torch.cuda.initial_seed(),
+        dp_rank=parallel.dp_rank,
+        attn_dp_rank=parallel.attn_dp_rank,
+        worker_tag=worker_tag(
+            dist_init_addr=parallel.dist_init_addr, nccl_port=parallel.nccl_port
+        ),
+    )
 
 
 def _log_once(key: str, msg: str, *args) -> None:
-    if key not in _Stream.logged:
-        _Stream.logged.add(key)
+    if key not in _logged:
+        _logged.add(key)
         logger.info(msg, *args)
 
 
@@ -103,8 +94,6 @@ def chain_topp_applies(
 ) -> bool:
     """Whether a sampled (not greedy) full-logits verify takes this path; the same on
     every rank of an attention-TP group."""
-    if not envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING.get():
-        return False
     from sglang.kernels.ops.sampling.verify_topp_chain import MAX_ROWS, MAX_VOCAB
 
     ok = (
@@ -167,7 +156,7 @@ def chain_topp_sample(
         logits.shape[0],
         "per request" if top_ps is not None else "1",
     )
-    tokens, argmax = verify_topp_chain_sample(
+    return verify_topp_chain_sample(
         logits,
         temperatures,
         top_ps,
@@ -176,7 +165,6 @@ def chain_topp_sample(
         want_argmax=want_argmax,
         state=state,
     )
-    return tokens, argmax
 
 
 def chain_topp_record(device: torch.device) -> Optional[dict]:
@@ -191,10 +179,10 @@ def chain_topp_record(device: torch.device) -> Optional[dict]:
     state = existing_state(device)
     if state is None:
         return None
-    step, _, multi, capped = (int(x) for x in state.tolist())
+    call_ct, _, multi_round_row_ct, capped_row_ct = (int(x) for x in state.tolist())
     return {
-        "kernel_calls": step,
-        "multi_round_rows": multi,
-        "capped_rows": capped,
+        "kernel_call_ct": call_ct,
+        "multi_round_row_ct": multi_round_row_ct,
+        "capped_row_ct": capped_row_ct,
         "round_cap": MAX_ROUNDS,
     }

@@ -1,4 +1,4 @@
-"""Chain top-p verify sampling (SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING) in the EAGLE verify.
+"""Chain top-p verify sampling (--speculative-use-chain-top-p-sampling) in the EAGLE verify.
 
 The coin key replaces the rank-0 broadcast: every rank of an attention-TP group must
 derive the same key, in separate processes, while attention-DP groups, DP replicas and
@@ -10,15 +10,15 @@ acceptance length drawn on the host keeps the reference outputs."""
 import os
 import subprocess
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import chain_topp_sampling, eagle_utils, spec_utils
 from sglang.srt.speculative.chain_topp_sampling import stream_key, worker_tag
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -87,16 +87,13 @@ class _ReferenceSampled(Exception):
 def _verify_case(*, need_top_k=False, seed=53):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     info = SimpleNamespace(
-        is_all_greedy=False,
-        need_top_k_sampling=need_top_k,
-        need_top_p_sampling=True,
-        need_min_p_sampling=False,
+        facts=SamplingFacts(need_top_k=need_top_k, need_top_p=True),
         top_ks=torch.full((_BS,), 20, device="cuda", dtype=torch.int32),
         top_ps=torch.full((_BS,), 0.95, device="cuda"),
         min_ps=None,
         temperatures=torch.ones((_BS, 1), device="cuda"),
-        sampling_seed=None,
-        step_penalties=None,
+        sampling_seeds=None,
+        penalties=None,
         logit_bias=None,
     )
     nxt = torch.arange(1, _WIDTH + 1, device="cuda").repeat(_BS, 1)
@@ -123,47 +120,36 @@ def _verify_case(*, need_top_k=False, seed=53):
     return verify_input, batch, logits
 
 
-@contextmanager
-def _server_args(**kwargs):
-    override = get_context().override_server_args(**kwargs)
-    override.install()
-    try:
-        yield
-    finally:
-        override.restore()
-
-
 def _run(verify_input, batch, logits, *, flag, simulate=False, sim_seed=0):
-    parallel = SimpleNamespace(
-        tp_group=SimpleNamespace(world_size=1),
-        attn_tp_group=SimpleNamespace(world_size=1),
-    )
+    single_rank = SimpleNamespace(world_size=1)
     with ExitStack() as stack:
-        stack.enter_context(envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING.override(flag))
-        stack.enter_context(
-            _server_args(tp_size=1, enable_deterministic_inference=True)
+        override = get_context().override_server_args(
+            tp_size=1,
+            enable_deterministic_inference=True,
+            speculative_use_chain_top_p_sampling=flag,
         )
+        override.install()
+        stack.callback(override.restore)
+        stack.enter_context(
+            get_parallel().override(tp_group=single_rank, attn_tp_group=single_rank)
+        )
+        stack.enter_context(get_flags().dp.override(enabled=False))
         stack.enter_context(patch.object(chain_topp_sampling, "_key", lambda: _KEY))
-        stack.enter_context(
-            patch("sglang.srt.runtime_context.get_parallel", lambda: parallel)
-        )
-        stack.enter_context(
-            patch(
-                "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
-                lambda: False,
-            )
-        )
         if simulate:
             stack.enter_context(patch.object(spec_utils, "SIMULATE_ACC_LEN", 3.0))
             stack.enter_context(
                 patch.object(spec_utils, "SIMULATE_ACC_TOKEN_MODE", "real-draft-token")
             )
+        logits = logits.clone()
         return eagle_utils.eagle_sample(
             verify_input,
             batch,
             SimpleNamespace(
-                next_token_logits=logits.clone(), next_token_logits_vocab_shard=None
+                next_token_logits=logits, next_token_logits_vocab_shard=None
             ),
+            logits,
+            batch.sampling_info,
+            watermark=False,
             simulated_acc_len_rng=torch.Generator().manual_seed(sim_seed),
         )
 

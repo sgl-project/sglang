@@ -932,16 +932,17 @@ def _tree_accept(
     )
     topp_samples = None
     if (
-        not greedy
+        get_spec().speculative_use_chain_top_p_sampling
+        and not greedy
         and not sparse
         and vocab_shard is None
         and not use_rejection_sampling
         and chain_topp_applies(
             logits=next_token_logits,
             temperatures=sampling_info.temperatures,
-            need_top_k=sampling_info.need_top_k_sampling,
-            need_min_p=sampling_info.need_min_p_sampling,
-            has_seed=sampling_info.sampling_seed is not None,
+            need_top_k=sampling_info.facts.need_top_k,
+            need_min_p=sampling_info.facts.need_min_p,
+            has_seed=sampling_info.facts.seeded,
             chain=_chain_accept_shape(
                 verify_input=verify_input,
                 logits=next_token_logits,
@@ -956,9 +957,7 @@ def _tree_accept(
         topp_samples = chain_topp_sample(
             logits=next_token_logits,
             temperatures=sampling_info.temperatures,
-            top_ps=(
-                sampling_info.top_ps if sampling_info.need_top_p_sampling else None
-            ),
+            top_ps=sampling_info.top_ps if sampling_info.facts.need_top_p else None,
             num_draft=verify_input.draft_token_num,
             want_argmax=SIMULATE_ACC_LEN > 0,
         )

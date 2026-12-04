@@ -7,8 +7,6 @@ device step counter, so equal logits and keys give equal tokens on every rank,
 eagerly and under CUDA-graph replay.
 """
 
-# Adapted from NVIDIA-internal GB300 GLM-5.3 SGLang work.
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
