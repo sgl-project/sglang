@@ -393,7 +393,10 @@ class Sampler(nn.Module):
                     # Apply top-p before top-k renormalization to preserve the original
                     # nucleus and match the other samplers' joint support.
                     probs = top_p_renorm_prob(probs, sampling_info.top_ps)
-                    probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+                    top_ks = sampling_info.top_ks
+                    if return_sampling_mask:
+                        top_ks = top_ks.clamp(max=probs.shape[-1])
+                    probs = top_k_renorm_prob(probs, top_ks)
                     batch_next_token_ids = min_p_sampling_from_probs(
                         probs, sampling_info.min_ps
                     )
@@ -431,7 +434,11 @@ class Sampler(nn.Module):
                         # tie, and joint-support semantics so captured positive
                         # support exactly describes the sampler's action space.
                         capture_probs = select_capture_rows(probs)
-                        capture_top_ks = select_capture_rows(sampling_info.top_ks)
+                        # A finite-k peer makes need_top_k true for the batch.
+                        # Never send TOP_K_ALL's large sentinel to a renorm kernel.
+                        capture_top_ks = select_capture_rows(
+                            sampling_info.top_ks
+                        ).clamp(max=probs.shape[-1])
                         capture_top_ps = select_capture_rows(sampling_info.top_ps)
                         capture_tokens = select_capture_rows(batch_next_token_ids)
                         filtered_probs = capture_probs

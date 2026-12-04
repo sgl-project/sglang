@@ -121,6 +121,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    _is_fake_transfer,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
     lacks_decode_peer,
@@ -418,6 +419,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -3833,10 +3835,8 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
-        if self._lacks_decode_peer(req) and req.sampling_params.max_new_tokens not in (
-            0,
-            1,
-        ):
+        standalone_prefill = self._lacks_decode_peer(req)
+        if standalone_prefill and req.sampling_params.max_new_tokens not in (0, 1):
             self._reject_bad_request(
                 req,
                 "A prefill request without a bootstrap host has no decode to "
@@ -3844,6 +3844,31 @@ class Scheduler(
                 f"max_new_tokens={req.sampling_params.max_new_tokens}.",
             )
             return
+        # Backend admission must inspect the requested feature before zero-output
+        # requests disable capture. Fake decode has no prefill distribution.
+        if (
+            req.return_sampling_mask
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+        ):
+            if self.transfer_backend == TransferBackend.FAKE or _is_fake_transfer(req):
+                self._reject_bad_request(
+                    req,
+                    "Fake PD decode synthesizes its first token without a sampler. "
+                    "return_sampling_mask requires a real prefill result.",
+                )
+                return
+            if req.bootstrap_host is None:
+                self._reject_bad_request(
+                    req,
+                    "PD decode sampling-mask requests require a bootstrap_host "
+                    "identifying the real prefill peer.",
+                )
+                return
+
+        if req.sampling_params.max_new_tokens == 0:
+            # Both real PD endpoints must skip capture too: the internal handoff
+            # token is not client output when decode's requested budget is zero.
+            req.return_sampling_mask = False
 
         if (
             self.disaggregation_mode != DisaggregationMode.NULL
@@ -3864,6 +3889,7 @@ class Scheduler(
         if req.return_sampling_mask:
             if (
                 self.disaggregation_mode != DisaggregationMode.NULL
+                and not standalone_prefill
                 and not self.disagg_metadata_buffers.enable_sampling_mask
             ):
                 self._reject_bad_request(
@@ -3873,15 +3899,10 @@ class Scheduler(
                     "decode servers when using disaggregated serving.",
                 )
                 return
-            top_k = req.sampling_params.top_k
-            sampling_mask_cap = self.server_args.sampling_mask_max_tokens
-            if top_k != 1 and not (1 < top_k <= sampling_mask_cap):
-                error_msg = (
-                    "return_sampling_mask requires top_k=1 for greedy sampling "
-                    f"or finite 1 < top_k <= {sampling_mask_cap}; got top_k="
-                    f"{top_k}. Lower top_k or increase "
-                    "--sampling-mask-max-tokens."
-                )
+            error_msg = validate_sampling_mask_request(
+                req.sampling_params, self.server_args.sampling_mask_max_tokens
+            )
+            if error_msg is not None:
                 self._reject_bad_request(req, error_msg)
                 return
 

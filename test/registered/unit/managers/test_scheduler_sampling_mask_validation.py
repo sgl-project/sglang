@@ -6,38 +6,50 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
+from sglang.srt.disaggregation.utils import TransferBackend, prepare_abort
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_sampling_mask import (
+    validate_spec_sampling_mask_request,
+)
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-def _handle_pd_request(mode, req):
+def _handle_pd_request(
+    mode, req, *, enable_sampling_mask=False, backend=TransferBackend.MOONCAKE
+):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
     scheduler.model_config = SimpleNamespace(
         hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=120
     )
     scheduler.disaggregation_mode = mode
-    scheduler.transfer_backend = TransferBackend.MOONCAKE
-    scheduler.disagg_metadata_buffers = SimpleNamespace(enable_sampling_mask=False)
+    scheduler.transfer_backend = backend
+    scheduler.disagg_metadata_buffers = SimpleNamespace(
+        enable_sampling_mask=enable_sampling_mask
+    )
     scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
     scheduler.tokenizer = None
     scheduler.dllm_config = None
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = SimpleNamespace(
+        is_none=lambda: True,
         is_dflash_family=lambda: False,
         uses_block_verify=lambda: False,
         is_uno=lambda: False,
@@ -50,31 +62,176 @@ def _handle_pd_request(mode, req):
     scheduler.uocr_runtime = None
     scheduler.send_abort_output = MagicMock()
     scheduler.sampling_params_pool = idle_sampling_params_pool()
+    scheduler.server_args = SimpleNamespace(sampling_mask_max_tokens=64)
+    scheduler.max_req_len = scheduler.max_req_input_len = 128
+    scheduler.max_total_num_tokens = 128
+    scheduler.kv_shard_widening = scheduler.page_size = scheduler.logical_page_size = 1
+    scheduler.max_new_tokens_limit = None
+    scheduler._embedding_preserve_last_token_id = None
+    scheduler.invariant_checker = SimpleNamespace(expect_output=lambda req: None)
+    scheduler.grammar_manager = SimpleNamespace(
+        process_req_with_grammar=lambda req: False
+    )
+    scheduler.tree_cache.cache_controller = None
+    scheduler.tree_cache.supports_prefix_sharing.return_value = False
+    scheduler.tree_cache.window_checkpoint_interval.return_value = 0
+    scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+        size=128, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
+    )
+    scheduler.sliding_window_size = scheduler.chunked_prefill_size = None
+    scheduler.truncation_align_size = 1
     scheduler.init_request_retirer()
     recv_req = MagicMock(
         session_params=None,
         session_id=None,
         input_embeds=None,
+        mm_inputs=None,
+        return_logprob=False,
+        logprob_start_len=-1,
+        token_ids_logprob=None,
+        token_ids_logprob_rows=None,
+        return_routed_experts=False,
         bootstrap_port=1,
         bootstrap_room=9,
     )
     req.exit_via = req.send_via = req.kv.retraction_backup = None
-    req.kv.holds_kv = req.kv.holds_mamba = False
+    if isinstance(req, MagicMock):
+        req.kv.holds_kv = req.kv.holds_mamba = False
     with (
         patch(
             "sglang.srt.managers.scheduler.BeamCoordinator.request_beam_width",
             return_value=1,
         ),
         patch("sglang.srt.managers.scheduler.Req", return_value=req) as make_req,
-        patch("sglang.srt.managers.scheduler.prepare_abort") as abort,
+        patch(
+            "sglang.srt.managers.scheduler.prepare_abort", wraps=prepare_abort
+        ) as abort,
     ):
         scheduler.handle_generate_request(recv_req)
     return abort, scheduler._add_request_to_queue, make_req
 
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(tp_size=1)
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_decode_sampling_mask_requires_a_real_prefill_source(self):
+        """Zero output must not bypass backend and peer checks before queueing."""
+        for backend, host, budget, wire_enabled, error in (
+            (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 1, True, "synthesizes"),
+            (TransferBackend.FAKE, None, 1, True, "synthesizes"),
+            (TransferBackend.FAKE, "127.0.0.1", 1, True, "synthesizes"),
+            (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 0, True, "synthesizes"),
+            (TransferBackend.FAKE, None, 0, False, "synthesizes"),
+            (TransferBackend.FAKE, "127.0.0.1", 0, False, "synthesizes"),
+            (TransferBackend.MOONCAKE, None, 0, False, "bootstrap_host"),
+            (TransferBackend.MOONCAKE, None, 0, True, "bootstrap_host"),
+            (TransferBackend.MOONCAKE, None, 1, True, "bootstrap_host"),
+        ):
+            with (
+                self.subTest(backend=backend, host=host, budget=budget),
+                get_context().override_server_args(
+                    disaggregation_transfer_backend=backend.value
+                ),
+            ):
+                req = Req(
+                    rid="fake-capture",
+                    origin_input_text="",
+                    origin_input_ids=array("q", [1, 2]),
+                    sampling_params=SamplingParams(max_new_tokens=budget, top_k=1),
+                    bootstrap_host=host,
+                    return_sampling_mask=True,
+                    return_logprob=False,
+                )
+                abort, add_to_queue, _ = _handle_pd_request(
+                    DisaggregationMode.DECODE,
+                    req,
+                    enable_sampling_mask=wire_enabled,
+                    backend=backend,
+                )
+                self.assertTrue(
+                    abort.called, "sampling-mask source validation was bypassed"
+                )
+                self.assertIn(error, abort.call_args.args[1])
+                self.assertEqual(
+                    abort.call_args.kwargs["status_code"], HTTPStatus.BAD_REQUEST
+                )
+                add_to_queue.assert_not_called()
+
+    def test_sampling_mask_admission_reaches_queue_on_each_pd_role(self):
+        """Every role must wire parameter admission into its actual queue path."""
+        cases = (
+            ({"top_p": 0.7}, True),
+            ({"top_p": 1.0}, False),
+        )
+        for mode in (
+            DisaggregationMode.NULL,
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            for params, admitted in cases:
+                with self.subTest(role=mode, params=params):
+                    req = Req(
+                        rid="mask-admission",
+                        origin_input_text="",
+                        origin_input_ids=array("q", [1, 2]),
+                        sampling_params=SamplingParams(max_new_tokens=1, **params),
+                        return_sampling_mask=True,
+                        bootstrap_host="127.0.0.1",
+                    )
+                    abort, queue, _ = _handle_pd_request(
+                        mode, req, enable_sampling_mask=True
+                    )
+                    self.assertEqual(not abort.called, admitted)
+                    self.assertEqual(queue.called, admitted)
+                    if admitted:
+                        self.assertIs(queue.call_args.args[0], req)
+                        self.assertIsNone(req.finished_reason)
+                    else:
+                        self.assertIn(
+                            "return_sampling_mask requires", abort.call_args.args[1]
+                        )
+
+    def test_zero_output_disables_capture_without_requiring_wire_buffers(self):
+        """No output row needs capture, even for real PD with wire masks disabled."""
+        for mode, host, wire_enabled in (
+            (DisaggregationMode.NULL, None, False),
+            (DisaggregationMode.PREFILL, None, False),
+            (DisaggregationMode.PREFILL, "127.0.0.1", False),
+            (DisaggregationMode.DECODE, "127.0.0.1", False),
+            (DisaggregationMode.PREFILL, "127.0.0.1", True),
+            (DisaggregationMode.DECODE, "127.0.0.1", True),
+        ):
+            with self.subTest(role=mode, host=host, wire_enabled=wire_enabled):
+                req = Req(
+                    rid="zero-output-handoff",
+                    origin_input_text="",
+                    origin_input_ids=array("q", [1, 2]),
+                    sampling_params=SamplingParams(max_new_tokens=0, top_p=0.7),
+                    return_sampling_mask=True,
+                    bootstrap_host=host,
+                )
+                abort, queue, _ = _handle_pd_request(
+                    mode, req, enable_sampling_mask=wire_enabled
+                )
+                self.assertFalse(abort.called)
+                self.assertTrue(queue.called)
+                self.assertFalse(req.return_sampling_mask)
+
+    def test_dflash_family_sampling_mask_requires_finite_top_k(self):
+        """Ordinary top-p-only admission must not admit finite-k verifiers."""
+        req = SimpleNamespace(sampling_params=SamplingParams(top_p=0.7))
+        for algorithm in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
+            with self.subTest(algorithm=algorithm):
+                self.assertIn(
+                    "finite top_k",
+                    validate_spec_sampling_mask_request(req, algorithm),
+                )
+
     def test_disabled_pd_masks_return_bad_request_before_admission(self):
-        """Neither PD role may queue mask requests without metadata buffers."""
+        """Neither end of a real handoff may queue masks without wire buffers."""
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
             with self.subTest(mode=mode):
                 abort, add_to_queue, make_req = _handle_pd_request(
