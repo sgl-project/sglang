@@ -878,6 +878,90 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
             _ = plat_mod.nonexistent_attribute
 
 
+class TestMLUGraphBackendValidation(CustomTestCase):
+    def test_async_assert_keeps_mlu_graphs_eager(self):
+        """CPU assertion fallbacks in KV writes and embeddings cannot be captured."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for device, enabled, backends, expected in (
+            ("mlu", True, ("full", "breakable"), ("disabled", "disabled")),
+            ("mlu", True, ("disabled", "breakable"), ("disabled", "disabled")),
+            ("mlu", True, ("full", "disabled"), ("disabled", "disabled")),
+            ("mlu", False, ("full", "breakable"), ("full", "breakable")),
+            ("cuda", True, ("full", "breakable"), ("full", "breakable")),
+            ("mlu", True, ("disabled", "disabled"), ("disabled", "disabled")),
+        ):
+            with (
+                self.subTest(device=device, enabled=enabled, backends=backends),
+                envs.SGLANG_ENABLE_ASYNC_ASSERT.override(enabled),
+            ):
+                args = ServerArgs(
+                    model_path="unused",
+                    device=device,
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {
+                            "decode": {"backend": backends[0]},
+                            "prefill": {"backend": backends[1]},
+                        }
+                    ),
+                )
+                handle_mlu_backends(args)
+                graph_config = resolving_view(args).cuda_graph_config
+                self.assertEqual(
+                    (graph_config.decode.backend, graph_config.prefill.backend),
+                    expected,
+                )
+                self.assertEqual(envs.SGLANG_ENABLE_ASYNC_ASSERT.get(), enabled)
+
+    def test_metadata_glue_is_rejected(self):
+        """Reject CUDA-only metadata capture before initializing the MLU runner."""
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        with envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.override(True):
+            for backend in (Backend.FULL, Backend.DISABLED):
+                with self.subTest(decode_backend=backend):
+                    args = ServerArgs(
+                        model_path="unused",
+                        device="mlu",
+                        cuda_graph_config=CudaGraphConfig.from_dict(
+                            {"decode": {"backend": backend}}
+                        ),
+                    )
+                    if backend == Backend.FULL:
+                        with self.assertRaisesRegex(ValueError, "METADATA_GLUE_GRAPH"):
+                            handle_mlu_backends(args)
+                    else:
+                        handle_mlu_backends(args)
+
+    def test_unsupported_graph_backends_are_rejected(self):
+        """Reject full prefill and breakable decode during argument validation."""
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for phase, backend, error in (
+            ("prefill", Backend.FULL, "MLU prefill graph.*breakable"),
+            ("decode", Backend.BREAKABLE, "MLU decode graph.*full.*disabled"),
+        ):
+            with self.subTest(phase=phase, backend=backend):
+                args = ServerArgs(
+                    model_path="unused",
+                    device="mlu",
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {phase: {"backend": backend}}
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    handle_mlu_backends(args)
+
+
 if __name__ == "__main__":
     import unittest
 

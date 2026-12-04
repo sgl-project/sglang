@@ -190,6 +190,7 @@ srt_sail = [
 
 # Keep vendor pins in sync with scripts/ci/mlu/component_versions.properties.
 srt_mlu = [
+  "torch_memory_saver @ git+https://github.com/fzyzcjy/torch_memory_saver.git@f67956841b39ffc1ab3103f23a717d7fcdc36222",
   "sglang[runtime_common]",
   "torch-mlu==1.35.1+torch2.14.0",
   "torch-mlu-ops==1.15.1+torch2.14.0",
