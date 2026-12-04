@@ -1,9 +1,10 @@
 name: PR Test (Rust extensions)
 
 # In-crate checks for the Rust extensions bundled with the `sglang` wheel
-# (rust/sglang-mm). The pyo3 bindings themselves are exercised by the Python
-# unit suite (base-a-test-cpu), which builds the extensions from source; this
-# job covers the pure-Rust core, exactly as sglang-server links it, plus lints.
+# (rust/sglang-mm, and the rust/sglang-media-fetch crate it links). The pyo3
+# bindings themselves are exercised by the Python unit suite (base-a-test-cpu),
+# which builds the extensions from source; this job covers the pure-Rust core,
+# plus lints.
 #
 # Scoped to sglang-mm on purpose: sglang-server has no
 # in-crate test suite yet, so a `rust/**` trigger would spawn a job that does
@@ -14,6 +15,7 @@ on:
     branches: [ main ]
     paths:
       - "rust/sglang-mm/**"
+      - "rust/sglang-media-fetch/**"
       - "rust/Cargo.toml"
       - ".github/workflows/pr-test-rust-exts.yml"
   pull_request:
@@ -21,6 +23,7 @@ on:
     types: [opened, synchronize, reopened, labeled]
     paths:
       - "rust/sglang-mm/**"
+      - "rust/sglang-media-fetch/**"
       - "rust/Cargo.toml"
       - ".github/workflows/pr-test-rust-exts.yml"
   workflow_dispatch:
@@ -59,15 +62,13 @@ jobs:
       - name: cargo clippy (test targets)
         run: |
           rustup component add clippy
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p sglang-mm -p sglang-media-fetch --all-targets -- -D warnings
 
-      # Default features are exactly what sglang-server links: no pyo3, no
-      # rayon. `rlib_is_single_threaded` only runs in this shape.
-      - name: cargo test (rlib shape — no pyo3, no rayon)
-        run: cargo test
+      # Default features: no pyo3, no rayon. Runs the decode and fetch tests.
+      - name: cargo test (default features)
+        run: cargo test -p sglang-mm -p sglang-media-fetch
 
-      # The wheel's shape (minus pyo3, whose extension-module crates cannot
-      # link test binaries). Both shapes must pass: `common::par` has two
-      # implementations and results are required to be identical.
-      - name: cargo test (parallel shape)
+      # The wheel's features (minus pyo3, whose extension-module crates cannot
+      # link test binaries). Adds the rayon pool test.
+      - name: cargo test (parallel feature)
         run: cargo test --features parallel
