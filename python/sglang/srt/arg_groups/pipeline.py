@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    _token_parallel_sampling_validation,
     declare_resolution,
     run_post_process_pass,
 )
@@ -397,6 +398,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_debug_utils, server_args)
 
     run_hook(handle_other_validations, server_args)
+    run_post_process_pass(server_args, _token_parallel_sampling_validation)
     run_hook(validate_cuda_graph_persistence, server_args)
 
     # Apply model-capability constraints after backend selection.

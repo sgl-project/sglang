@@ -47,6 +47,7 @@ from sglang.srt.sampling.grammar_mask import (
     build_verify_grammar_mask,
 )
 from sglang.srt.sampling.logit_bias import apply_logit_bias
+from sglang.srt.sampling.token_parallel import TokenParallelRows
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
@@ -76,6 +77,7 @@ _Accept = TypeVar("_Accept", bound=VerifyAccept)
 class SamplingPipeline(msgspec.Struct, frozen=True):
     sampler: Sampler
     watermark: Optional[WatermarkEngine]
+    enable_token_parallel: bool = False
 
     def sample(
         self,
@@ -94,6 +96,79 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         `uncommitted_output_ids`: per row, the output ids the queued results have yet to
         append, read by the custom logit processors.
         """
+        if (
+            self.enable_token_parallel
+            and logits_output.next_token_logits is not None
+            and forward_batch.forward_mode.is_decode()
+            and forward_batch.batch_size > 0
+        ):
+            return self._sample_token_parallel(
+                logits_output,
+                forward_batch,
+                observer=observer,
+                graph_token_ids=graph_token_ids,
+            )
+        return self._sample_rows(
+            logits_output,
+            forward_batch,
+            observer=observer,
+            graph_token_ids=graph_token_ids,
+            uncommitted_output_ids=uncommitted_output_ids,
+            commit=True,
+        )
+
+    def _sample_token_parallel(
+        self,
+        logits_output: LogitsProcessorOutput,
+        forward_batch: ForwardBatch,
+        *,
+        observer: Optional[SamplingObserver],
+        graph_token_ids: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        sampling_info = forward_batch.sampling_info
+        if observer is not None and observer.is_active(sampling_info):
+            raise NotImplementedError(
+                "--enable-token-parallel-sampling does not support SamplingObserver."
+            )
+        if sampling_info.sampling_mask_batch_indices is not None:
+            raise NotImplementedError(
+                "--enable-token-parallel-sampling does not support return_sampling_mask."
+            )
+        if graph_token_ids is not None:
+            raise NotImplementedError(
+                "--enable-token-parallel-sampling does not support graph-sampled token IDs."
+            )
+        rows = TokenParallelRows.for_rank(forward_batch.batch_size)
+        local_batch = rows.local_forward_batch(forward_batch)
+        local_token_ids = self._sample_rows(
+            logits_output,
+            local_batch,
+            observer=None,
+            graph_token_ids=None,
+            uncommitted_output_ids=None,
+            commit=False,
+        )
+        next_token_ids = rows.gather(local_token_ids)
+        if forward_batch.return_logprob:
+            rows.gather_logprobs(
+                logits_output,
+                forward_batch.top_logprobs_nums,
+                forward_batch.token_ids_logprobs,
+            )
+        if sampling_info.penalties is not None:
+            sampling_info.penalties.commit(next_token_ids)
+        return next_token_ids
+
+    def _sample_rows(
+        self,
+        logits_output: LogitsProcessorOutput,
+        forward_batch: ForwardBatch,
+        *,
+        observer: Optional[SamplingObserver],
+        graph_token_ids: Optional[torch.Tensor],
+        uncommitted_output_ids: Optional[List[List[int]]],
+        commit: bool,
+    ) -> torch.Tensor:
         sampling_info = forward_batch.sampling_info
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
@@ -156,10 +231,11 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 observer_state, next_token_ids
             )
 
-        if watermark is not None:
-            watermark.commit(next_token_ids)
-        if sampling_info.penalties is not None:
-            sampling_info.penalties.commit(next_token_ids)
+        if commit:
+            if watermark is not None:
+                watermark.commit(next_token_ids)
+            if sampling_info.penalties is not None:
+                sampling_info.penalties.commit(next_token_ids)
         return next_token_ids
 
     def compute_logprobs_only(
