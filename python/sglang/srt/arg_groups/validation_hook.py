@@ -149,6 +149,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
     "delete_ckpt_after_loading",
+    # The Rust server does not serve the /checkpoint routes.
+    "checkpoint_prepare_on_startup",
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",

@@ -227,7 +227,7 @@ from sglang.srt.utils import (
     is_mps,
     kill_process_tree,
 )
-from sglang.srt.utils.auth import add_api_key_middleware, bearer_auth_headers
+from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
     SGLangORJSONResponse,
     dumps_json,
@@ -2745,7 +2745,7 @@ def _prepare_on_startup(server_args: ServerArgs) -> bool:
         try:
             res = requests.post(
                 server_args.url() + "/checkpoint/prepare",
-                headers=bearer_auth_headers(get_serving().admin_api_key),
+                headers=admin_auth_headers(get_serving().admin_api_key),
                 timeout=60,
                 verify=ssl_verify_of(server_args),
             )

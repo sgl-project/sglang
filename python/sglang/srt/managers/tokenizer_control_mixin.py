@@ -1003,9 +1003,7 @@ class TokenizerControlMixin:
 
     async def _refuse_continue_during_checkpoint(self: TokenizerManager) -> None:
         # Continuing while the KV cache is released would schedule requests
-        # without one. Preparing requires the memory saver, so check only then.
-        if not get_exec().features.enable_memory_saver:
-            return
+        # without one.
         out = await self._call_checkpoint(CheckpointReqType.STATE)
         if out.state != CheckpointState.RUNNING:
             raise ValueError("Cannot continue generation during a process checkpoint")
