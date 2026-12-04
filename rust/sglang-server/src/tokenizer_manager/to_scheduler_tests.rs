@@ -843,7 +843,7 @@ fn oversized_rid_is_rejected() {
 
 #[test]
 fn namespaced_rids_are_accepted_without_rewriting() {
-    for byte_len in [32, 128, 129, 200, MAX_RID_LEN] {
+    for byte_len in [32, 128, 129, 200, 257, 279, MAX_RID_LEN] {
         let public_id = format!("caller_namespace_{}", "x".repeat(byte_len - 17));
         assert_eq!(public_id.len(), byte_len);
         let mut req = generate_req(53, SamplingParams::default());

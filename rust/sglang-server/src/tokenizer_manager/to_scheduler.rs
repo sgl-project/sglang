@@ -25,8 +25,9 @@ use crate::utils::{
 };
 
 /// Longest client-supplied rid accepted, in UTF-8 bytes. Namespaced caller IDs
-/// can exceed a UUID; keep their per-step wire and detokenizer-table cost bounded.
-pub(super) const MAX_RID_LEN: usize = 256;
+/// run to hundreds of bytes and the Python server takes any length; the bound
+/// only keeps their per-step wire and detokenizer-table cost finite.
+pub(super) const MAX_RID_LEN: usize = 4096;
 
 /// Intake FSM dispatcher stage. Owns its inbox + downstream handles, so the
 /// runtime spawns it as a [`Runnable`] rather than calling a free `run_*` fn
