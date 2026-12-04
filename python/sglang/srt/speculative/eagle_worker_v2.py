@@ -810,16 +810,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 and isinstance(runner, EAGLEDraftCudaGraphRunner)
             ):
                 # Participate in TP admission even if this rank cannot use a graph.
-                shape_key = (
-                    runner.replay_shape_key(forward_batch)
-                    if can_run_decode_cuda_graph
-                    else None
-                )
                 chain = self._replay_draft_megakernel(
                     runner=runner,
                     batch=batch,
                     forward_batch=forward_batch,
-                    shape_key=shape_key,
+                    can_run_graph=can_run_decode_cuda_graph,
                 )
             if chain is not None:
                 parent_list = self._topk1_parents_prealloc[: chain.shape[0]]
