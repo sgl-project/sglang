@@ -1,6 +1,7 @@
 """Routed and shared contributions must each receive their scale exactly once."""
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -395,6 +396,51 @@ class TestFusedSharedExpertScaling(CustomTestCase):
                 torch.empty(logits.shape[0], 1), logits, topk_config
             )
         return out.topk_ids, out.topk_weights
+
+    def test_hash_topk_fold_with_a_fused_shared_slot_matches_later_scaling(self):
+        """Folding scales the whole row, shared column included, by the factor
+        the runner or model applies later without it, so the fused shared
+        expert keeps the weight it has without folding."""
+        from sglang.srt.layers.moe import hash_topk as hash_topk_module
+
+        logits = torch.randn(3, 8)
+        input_ids = torch.tensor([0, 5, 9])
+        for per_rank in (False, True):
+            outputs = {}
+            for fold in (False, True):
+                with (
+                    self.subTest(per_rank=per_rank, fold=fold),
+                    get_context().override_server_args(
+                        model_path="dummy", device="cpu"
+                    ),
+                    get_model().override(
+                        shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
+                    ),
+                    get_parallel().override(moe_ep_size=1, moe_ep_rank=0),
+                    patch.object(
+                        hash_topk_module,
+                        "has_per_rank_fused_shared_slots",
+                        return_value=per_rank,
+                    ),
+                    envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
+                ):
+                    router = hash_topk_module.HashTopK(
+                        2,
+                        8,
+                        vocab_size=16,
+                        routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
+                        apply_routed_scaling_factor_on_output=fold,
+                        layer_id=0,
+                        is_draft=True,
+                    )
+                    outputs[fold] = router(torch.zeros(3, 4), logits, input_ids)
+            self.assertEqual(
+                outputs[True].topk_ids.tolist(), outputs[False].topk_ids.tolist()
+            )
+            torch.testing.assert_close(
+                outputs[True].topk_weights,
+                outputs[False].topk_weights * self.ROUTED_SCALING_FACTOR,
+            )
 
     def test_per_rank_slot_routes_like_no_fusion(self):
         """With per-rank shared slots the router must pick and renormalize the
