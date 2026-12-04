@@ -260,13 +260,15 @@ class LingbotVlaV2Policy(nn.Module):
                 shape, device=self.device, dtype=dtype, generator=generator
             )
         else:
+            # Validate client noise before uploading it to avoid a GPU sync.
             noise = (
-                torch.tensor(noise, device=self.device, dtype=dtype)
-                if not isinstance(noise, torch.Tensor)
-                else noise.to(self.device, dtype)
+                noise.to(dtype=dtype)
+                if isinstance(noise, torch.Tensor)
+                else torch.tensor(noise, dtype=dtype, device="cpu")
             )
             if noise.shape != shape or not noise.isfinite().all():
                 raise ValueError(f"noise requires finite values shaped {shape}")
+            noise = noise.to(self.device)
         with torch.autocast(self.device.type, enabled=False):
             obs = {
                 k: v.to(

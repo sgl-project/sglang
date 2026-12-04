@@ -265,10 +265,12 @@ def test_fixed_noise_and_seed_run_full_policy(tiny_policy, observation):
     assert not torch.equal(actions, noise)
     torch.testing.assert_close(noise, original)
     torch.testing.assert_close(
-        actions, tiny_policy.predict(**dict(inputs, seed=30), noise=noise)
+        actions, tiny_policy.predict(**dict(inputs, seed=30), noise=noise.tolist())
     )
     with pytest.raises(ValueError, match="noise"):
         tiny_policy.predict(**inputs, noise=torch.ones(50, 2))
+    with pytest.raises(ValueError, match="finite"):
+        tiny_policy.predict(**inputs, noise=torch.full_like(noise, float("nan")))
     global_state = torch.random.get_rng_state()
     first = tiny_policy.predict(**inputs, noise=None)
     torch.testing.assert_close(first, tiny_policy.predict(**inputs, noise=None))

@@ -52,6 +52,8 @@ RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base u
 
 For a single eager request, set `runtime.cuda_graph` to `false` in the HTTP request or `enable_cuda_graph` to `false` in the OpenPI observation.
 
+Each policy call processes one observation. Multiple cameras belong to that observation; concurrent clients are not grouped into one model forward. The action graph replays all ten steps together, without scheduler boundaries between steps.
+
 ## 3. Request actions
 
 Send RGB frames as integers in `[0, 255]` or floats in `[0, 1]`. SGLang uses the input dtype to preserve dark integer frames. Robbyant's reference server infers the range from the brightest pixel after resizing, which can brighten those frames.
