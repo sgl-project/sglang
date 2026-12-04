@@ -73,6 +73,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     dispatch_block_fp8_mxfp8_linear,
     dispatch_w8a8_block_fp8_linear,
     dispatch_w8a8_mxfp8_linear,
+    get_fp8_gemm_runner_backend,
     gfx1250_mxfp8_prepare_weight,
     input_to_float8,
     mxfp8_group_quantize,
@@ -122,6 +123,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_musa,
@@ -150,6 +152,7 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
+_is_gfx942_supported = is_gfx942_supported()
 _is_gfx95_supported = is_gfx95_supported()
 
 if _is_hip:
@@ -427,6 +430,18 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUBlockFp8MoEMethod(self)
+
+            if (
+                _is_xpu
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and not self.is_fp4_experts
+            ):
+                from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
+                    XPUOnlineFp8MoEMethod,
+                )
+
+                return XPUOnlineFp8MoEMethod(self)
 
             fp8_method = Fp8MoEMethod(self)
 
@@ -946,6 +961,45 @@ class Fp8LinearMethod(LinearMethodBase):
                     "BF16 weight caches are active: captured CUDA graphs retain "
                     "these derived weights. Restart with "
                     "SGLANG_OPT_HOPPER_BLOCK_FP8_BF16=0 to allow online updates."
+                )
+        if (
+            _is_gfx942_supported
+            and weight.is_cuda
+            and weight.dtype == torch.float8_e4m3fnuz
+            and self.weight_block_size == [32, 32]
+            and getattr(self.quant_config, "scale_fmt", None) == "ue8m0"
+            and getattr(layer, "orig_dtype", None) == torch.bfloat16
+            and not self.use_marlin
+            and not getattr(layer, "keep_plain_weight_layout", False)
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+
+            # Set from the config alone, so all ranks holding such layers reject
+            # together; a reload cannot re-normalize FNUZ weights.
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for group32 FP8 "
+                "weights on gfx942: reloads cannot re-normalize FNUZ weights, "
+                "and captured CUDA graphs retain any BF16 expansions."
+            )
+            # FNUZ normalization halves the E4M3 values and doubles the scales, so the
+            # exact range above shifts by one; reject non-power-of-two scales.
+            exact_bf16_scales = (
+                (weight_scale >= 2.0**-116)
+                & (weight_scale <= 2.0**120)
+                & (torch.frexp(weight_scale)[0] == 0.5)
+            ).all()
+            # Built under batch-invariant mode too: that mode routes F.linear through
+            # its own mm/addmm, so a later-loaded draft model stays on this path.
+            if (
+                not get_fp8_gemm_runner_backend().is_triton()
+                and exact_bf16_scales.item()
+            ):
+                # Group32 FP8 GEMMs on gfx942 are K-loop bound; serve BF16 inputs from
+                # a BF16 expansion, keeping the FP8 weights for pre-quantized inputs.
+                layer.register_buffer(
+                    "_block_fp8_bf16_weight",
+                    block_quant_dequant(weight, weight_scale, [32, 32], torch.bfloat16),
+                    persistent=False,
                 )
         if self.block_fp8_as_mxfp8:
             self._prepare_block_fp8_as_mxfp8(layer)
@@ -1665,6 +1719,68 @@ def _refined_block_scale_loader(weight_loader, *, repeats: tuple[int, int]):
     return load
 
 
+def _rocm_deterministic_fp8_moe_on_triton() -> bool:
+    """gfx950 with AITER, deterministic inference and the auto MoE runner: AITER's
+    FP8 MoE gives a token a result that depends on its batch, while the Triton runner
+    uses one fixed config in deterministic mode. False at once off gfx950 (the
+    platform flags are module constants), so CUDA and gfx1250 keep their behaviour.
+    The runner backend is read on every call: a draft model may use another one."""
+    if not (_is_hip and _use_aiter and _is_gfx95_supported):
+        return False
+    from sglang.srt.runtime_context import get_exec
+
+    return (
+        get_exec().deterministic.enable_deterministic_inference
+        and get_moe_runner_backend().is_auto()
+    )
+
+
+# True only while Fp8MoEMethod.create_weights builds experts that deterministic mode
+# runs on Triton (gfx950); other callers of create_fp8_moe_weight_, such as Quark's
+# FP8 staging for MXFP4 requantization, keep AITER's layout.
+_rocm_triton_expert_layout = False
+
+
+def _block_fp8_experts_on_triton(
+    *, block_quant: bool, is_fp4_expert: bool, use_mxfp8: bool
+) -> bool:
+    """Whether this layer's experts run on Triton for deterministic mode: block-FP8
+    only. Per-tensor FP8, MXFP4 / MXFP8 experts and INT4 weights keep their runner."""
+    return (
+        _rocm_deterministic_fp8_moe_on_triton()
+        and block_quant
+        and not is_fp4_expert
+        and not use_mxfp8
+        and not _use_hip_int4
+    )
+
+
+def _check_rocm_deterministic_block_fp8_moe(
+    *, intermediate_size_per_partition: int, block_n: int
+) -> None:
+    """Startup check for block-FP8 experts moved to Triton by deterministic mode."""
+    a2a_backend = get_moe_a2a_backend()
+    if not a2a_backend.is_none():
+        # Other dispatchers hand the runner a layout Triton has no adapter for.
+        raise ValueError(
+            "Deterministic inference runs block-FP8 MoE experts through the Triton "
+            "runner on gfx950, which needs the standard token dispatcher, but "
+            f"--moe-a2a-backend is {a2a_backend.value}. Drop --moe-a2a-backend or "
+            "--enable-deterministic-inference."
+        )
+    if intermediate_size_per_partition % block_n != 0:
+        # Triton reads the gate and up halves on the scale grid unpadded; a shard off
+        # that grid (192 wide with 128 x 128 blocks at TP1) loads only padded for AITER.
+        raise ValueError(
+            "Deterministic inference runs block-FP8 MoE experts through the Triton "
+            "runner on gfx950, which needs the expert width per GPU "
+            f"({intermediate_size_per_partition}) to be a multiple of the weight scale "
+            f"block ({block_n}); this checkpoint is served only by AITER's padded "
+            "layout. Use a TP size that splits the experts on the block grid, or drop "
+            "--enable-deterministic-inference."
+        )
+
+
 class Fp8MoEMethod(FusedMoEMethodBase):
     """MoE method for FP8.
     Supports loading FP8 checkpoints with static weight scale and
@@ -1700,7 +1816,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # they never call create_moe_runner, so moe_runner_config is unset.
         self._owns_moe_runner = False
         self._moe_runner_backend = None
-        if get_moe_runner_backend().is_cutlass():
+        # The configured MoE runner of the layer this method is built for.
+        self._configured_runner_backend = get_moe_runner_backend()
+        if self._configured_runner_backend.is_cutlass():
             assert cutlass_fp8_supported(), (
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
             )
@@ -1803,10 +1921,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         tp_size = layer.moe_tp_size
         w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
+        # Whether the experts are laid out (padded) for AITER's MoE runner; not when
+        # deterministic mode runs these block-FP8 experts on Triton (gfx950 only).
+        is_aiter_moe = _use_aiter and not _rocm_triton_expert_layout
 
         w13_up_dim, w2_up_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
-            is_aiter_moe=_use_aiter,
+            is_aiter_moe=is_aiter_moe,
             is_concat=layer.moe_runner_config.is_gated,
             is_packed=False,
         )
@@ -1820,9 +1941,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if block_quant:
             block_n, block_k = weight_block_size[0], w2_weight_block_size[1]
 
-            padding_size = get_moe_padding_size(_use_aiter)
+            padding_size = get_moe_padding_size(is_aiter_moe)
             if not (
-                (_use_aiter and padding_size == block_n == block_k)
+                (is_aiter_moe and padding_size == block_n == block_k)
                 or allow_fp8_blockwise_tail
             ):
                 # NOTE(HandH1998): To ensure proper alignment of the block-wise quantization scales, the output_size of the weights for both the gate and up layers must be divisible by block_n.
@@ -2039,7 +2160,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # If loading fp8 checkpoint, pass the weight loaders.
         # If loading an fp16 checkpoint, do not (we will quantize in
         #   process_weights_after_loading()
-        if quant_config.is_checkpoint_fp8_serialized:
+        # Online MXFP8 keeps them too: a weight update may deliver the experts
+        # already quantized, with their scales.
+        if quant_config.is_checkpoint_fp8_serialized or use_mxfp8:
             for weight_scale, scale_block_size in (
                 (w13_weight_scale, weight_block_size),
                 (w2_weight_scale, w2_weight_block_size),
@@ -2059,7 +2182,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     }
                 set_weight_attrs(weight_scale, scale_attrs)
 
-            if _is_hip and _use_hip_int4:
+            if quant_config.is_checkpoint_fp8_serialized and _is_hip and _use_hip_int4:
                 extra_weight_attrs.update(
                     {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
                 )
@@ -2105,6 +2228,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size_per_partition,
         )
+        global _rocm_triton_expert_layout
+        triton_layout = _block_fp8_experts_on_triton(
+            block_quant=self.block_quant,
+            is_fp4_expert=self.is_fp4_expert,
+            use_mxfp8=self.use_mxfp8,
+        )
+        if triton_layout:
+            _check_rocm_deterministic_block_fp8_moe(
+                intermediate_size_per_partition=intermediate_size_per_partition,
+                block_n=self.weight_block_size[0],
+            )
+        # A failed create raises out of model loading, so no reset is needed then.
+        _rocm_triton_expert_layout = triton_layout
         Fp8MoEMethod.create_fp8_moe_weight_(
             layer=layer,
             num_experts=num_experts,
@@ -2122,6 +2258,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             allow_fp8_blockwise_tail=self._supports_blockwise_fp8_tail(layer),
             **extra_weight_attrs,
         )
+        _rocm_triton_expert_layout = False
 
         if (
             not self.is_fp4_expert
@@ -2238,7 +2375,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.intermediate_pad = padded_inter - inter_per_part
                 layer.hidden_pad = 0
                 if padded_inter != inter_per_part:
-                    pad_amount = padded_inter - inter_per_part
                     fp4_block_k = 32
 
                     # Pad w13_weight: (E, 2*inter, K_packed) → (E, 2*padded, K_packed)
@@ -2460,8 +2596,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
             return
         elif self.use_mxfp8:
+            # A weight update may have loaded the experts already quantized.
+            is_quantized = layer.w13_weight.dtype in (
+                torch.float8_e4m3fn,
+                torch.float8_e4m3fnuz,
+            )
             self._process_mxfp8_moe_weights(
-                layer, quantize=not self.quant_config.is_checkpoint_fp8_serialized
+                layer,
+                quantize=not self.quant_config.is_checkpoint_fp8_serialized
+                and not is_quantized,
             )
             return
 
@@ -2935,6 +3078,34 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
 
+    def process_weights_after_loading_online_quant(self, layer: Module) -> None:
+        # If ROCm, fp8_dtype will be float8_e4m3fnuz (MI300x HW)
+        w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
+        w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
+
+        # Re-initialize w13_scale because we directly quantize
+        # merged w13 weights and generate a single scaling factor.
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.ones(
+                layer.num_local_experts,
+                dtype=torch.float32,
+                device=w13_weight.device,
+            ),
+            requires_grad=False,
+        )
+        for expert in range(layer.num_local_experts):
+            w13_weight[expert, :, :], layer.w13_weight_scale[expert] = scaled_fp8_quant(
+                layer.w13_weight.data[expert, :, :]
+            )
+            w2_weight[expert, :, :], layer.w2_weight_scale[expert] = scaled_fp8_quant(
+                layer.w2_weight.data[expert, :, :]
+            )
+        layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
+
+        if _is_hip:
+            self.process_weights_hip_scale_padding(layer)
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if _is_hip and _use_hip_int4:
             self.process_weights_hip_int4(layer)
@@ -2945,32 +3116,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         # If checkpoint is fp16 or bfloat16, quantize in place.
         elif not self.quant_config.is_checkpoint_fp8_serialized:
-            # If ROCm, fp8_dtype will be float8_e4m3fnuz (MI300x HW)
-            w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
-            w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
-
-            # Re-initialize w13_scale because we directly quantize
-            # merged w13 weights and generate a single scaling factor.
-            layer.w13_weight_scale = torch.nn.Parameter(
-                torch.ones(
-                    layer.num_local_experts,
-                    dtype=torch.float32,
-                    device=w13_weight.device,
-                ),
-                requires_grad=False,
-            )
-            for expert in range(layer.num_local_experts):
-                w13_weight[expert, :, :], layer.w13_weight_scale[expert] = (
-                    scaled_fp8_quant(layer.w13_weight.data[expert, :, :])
-                )
-                w2_weight[expert, :, :], layer.w2_weight_scale[expert] = (
-                    scaled_fp8_quant(layer.w2_weight.data[expert, :, :])
-                )
-            layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
-            layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-
-            if _is_hip:
-                self.process_weights_hip_scale_padding(layer)
+            self.process_weights_after_loading_online_quant(layer)
 
         # If checkpoint is fp8, we need to handle that the
         # MoE kernels require single activation scale and single weight
@@ -3305,6 +3451,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 _is_hip
                 and (_use_aiter or _use_hip_int4)
                 and get_moe_a2a_backend().supports_aiter()
+                and not _block_fp8_experts_on_triton(
+                    block_quant=self.block_quant,
+                    is_fp4_expert=self.is_fp4_expert,
+                    use_mxfp8=self.use_mxfp8,
+                )
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
             else:
@@ -3473,7 +3624,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         if (
             _is_xpu
-            and not get_moe_runner_backend().is_triton()
+            and not self._configured_runner_backend.is_triton()
             and (
                 self.is_fp4_expert
                 or can_use_xpu_fp8_moe(
@@ -3532,7 +3683,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             return StandardCombineInput(hidden_states=output)
 
-        if get_moe_runner_backend().is_cutlass():
+        if self._configured_runner_backend.is_cutlass():
             from sglang.srt.layers.moe.cutlass_moe import cutlass_fused_experts_fp8
 
             with use_symmetric_memory(

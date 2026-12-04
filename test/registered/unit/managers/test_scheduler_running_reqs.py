@@ -304,7 +304,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.is_generation = True
         s.enable_unified_memory = False
         s._apply_war_barrier = Mock()
-        s.launch_batch_sample_if_needed = Mock()
         # Scheduling: no admission; every step decodes.
         s.scheduler_stage_metrics = None
         s.process_pending_chunked_abort = Mock()
@@ -331,7 +330,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.scripted_scheduler_hook = None
         s.profiler_manager = MagicMock()
         s.forward_sleep_time = None
-        s.enable_overlap = True
         s.sampling_params_pool = SamplingParamsPool(
             num_rows=8, vocab_size=1, device="cpu"
         )
