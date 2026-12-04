@@ -448,6 +448,69 @@ class TestAllocationIntegration(CustomTestCase):
                 receiver.failure_exception()
             self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
+        self,
+    ):
+        """Refill truncates to remaining capacity and keeps overflow set on concurrent enqueue."""
+        receivers = [self.receiver(room=210 + i) for i in range(6)]
+        self.flush()
+
+        self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
+        self.prefill.BOOTSTRAP_NOTIFY_DRAIN_SLICE = 1
+        max_len_seen = 0
+        orig_pending = self.prefill.deferred_bootstrap.pending_failures_for
+        injected = False
+        orig_send = self.prefill.send_kv_status_message
+
+        def tracking_send(**kwargs):
+            nonlocal max_len_seen
+            dq = self.prefill._bootstrap_notify_queues.get(DECODE)
+            if dq is not None:
+                max_len_seen = max(max_len_seen, len(dq))
+            orig_send(**kwargs)
+
+        def pending_with_concurrent_enqueue(endpoint, limit):
+            nonlocal injected
+            res = orig_pending(endpoint, limit)
+            if not injected:
+                injected = True
+                # Fill the peer queue while _drain_bootstrap_peer is outside the lock.
+                self.prefill.fail_before_sender(214, status_code=400)
+                self.prefill.fail_before_sender(215, status_code=400)
+            return res
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def gated_send(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            tracking_send(**kwargs)
+
+        with (
+            patch.object(
+                self.prefill, "send_kv_status_message", side_effect=gated_send
+            ),
+            patch.object(
+                self.prefill.deferred_bootstrap,
+                "pending_failures_for",
+                side_effect=pending_with_concurrent_enqueue,
+            ),
+        ):
+            try:
+                self.prefill.fail_before_sender(210, status_code=400)
+                self.assertTrue(entered.wait(1))
+                for room in range(211, 214):
+                    self.prefill.fail_before_sender(room, status_code=400)
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertLessEqual(max_len_seen, 2)
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+
     def test_bootstrap_notify_yields_worker_for_healthy_peer(self):
         """A busy peer yields its worker after a bounded slice so another peer runs."""
         stalled_peer = ("stalled", 1)

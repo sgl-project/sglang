@@ -1115,7 +1115,13 @@ class CommonKVManager(BaseKVManager):
                 if not self.__dict__.get("_bootstrap_notify_closed", False):
                     dq = self._bootstrap_notify_queues.get(endpoint)
                     if dq is not None and items:
-                        dq.extend((room, True, sc) for room, sc in items)
+                        remaining = max(0, self.BOOTSTRAP_NOTIFY_BACKLOG - len(dq))
+                        if remaining > 0:
+                            dq.extend(
+                                (room, True, sc) for room, sc in items[:remaining]
+                            )
+                        if len(items) > remaining:
+                            has_more = True
                     if has_more and overflow_peers is not None:
                         overflow_peers.add(endpoint)
 
