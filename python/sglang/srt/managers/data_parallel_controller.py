@@ -1043,6 +1043,9 @@ class DataParallelController:
         # Explicit ranks still own placement. Remember a valid override so that
         # the next unpinned turn follows it; validation happens before rebinding.
         already_sent = self.maybe_external_dp_rank_routing(req)
+        active = self._routable_workers()
+        if not active:
+            raise DPRoutingUnavailable("No active DP workers are available for routing.")
         input_tokens = len(
             req.input_ids if req.input_ids is not None else req.input_embeds
         )
@@ -1051,7 +1054,7 @@ class DataParallelController:
             getattr(req, "session_id", None),
             input_tokens,
             (params.max_new_tokens or 0) if params is not None else 0,
-            self._active_workers,
+            active,
             self.dp_budget.total_tokens,
             self.dp_budget.total_requests,
             self.dp_budget.capacity,
