@@ -1760,6 +1760,143 @@ class TestTritonAttention(CustomTestCase):
                 tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
 
+    def test_extend_attention_bidirectional_custom_mask(self):
+        """Bidirectional image spans in custom_mask require is_causal=False so the
+        Triton extend kernel does not clip upper-triangular (k > q) attention."""
+        device = get_device()
+        dtype = torch.bfloat16
+        heads_q, heads_kv, head_dim = 8, 2, 128
+        sm_scale = head_dim**-0.5
+
+        img_start_rel = 16
+        img_len = 160  # spans past BLOCK_M=128 so causal clipping breaks image tokens
+        extend_len = 224
+
+        for prefix_len in (0, 64):
+            total_len = prefix_len + extend_len
+            q_ext = torch.randn(
+                extend_len, heads_q, head_dim, dtype=dtype, device=device
+            )
+            k_full = torch.randn(
+                total_len, heads_kv, head_dim, dtype=dtype, device=device
+            )
+            v_full = torch.randn_like(k_full)
+
+            img_begin = prefix_len + img_start_rel
+            img_end = img_begin + img_len - 1
+            mask = torch.ones(
+                (extend_len, total_len), dtype=torch.bool, device=device
+            ).tril(diagonal=prefix_len)
+            mask[img_start_rel : img_start_rel + img_len, img_begin : img_end + 1] = (
+                True
+            )
+
+            # Exact PyTorch reference
+            k_ref = k_full.repeat_interleave(heads_q // heads_kv, dim=1).float()
+            v_ref = v_full.repeat_interleave(heads_q // heads_kv, dim=1).float()
+            scores = torch.einsum("qhd,khd->qhk", q_ext.float(), k_ref) * sm_scale
+            scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
+            expected = torch.einsum(
+                "qhk,khd->qhd", torch.softmax(scores, dim=-1), v_ref
+            )
+
+            qo_indptr = torch.tensor([0, extend_len], dtype=torch.int32, device=device)
+            kv_indptr = torch.tensor([0, prefix_len], dtype=torch.int32, device=device)
+            kv_indices = torch.arange(prefix_len, dtype=torch.int64, device=device)
+            mask_indptr = torch.tensor(
+                [0, extend_len * total_len], dtype=torch.int64, device=device
+            )
+            mask_flat = mask.flatten()
+            k_buf = k_full[:prefix_len] if prefix_len > 0 else k_full[:1]
+            v_buf = v_full[:prefix_len] if prefix_len > 0 else v_full[:1]
+            k_ext = k_full[prefix_len:]
+            v_ext = v_full[prefix_len:]
+
+            # 1) Standard 2-stage extend kernel with is_causal=False must match bidirectional ref
+            o_noncausal = torch.empty_like(q_ext)
+            extend_attention_fwd(
+                q_ext,
+                k_ext,
+                v_ext,
+                o_noncausal,
+                k_buf,
+                v_buf,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                mask_flat,
+                False,
+                mask_indptr,
+                extend_len,
+                1.0,
+                1.0,
+                sm_scale=sm_scale,
+            )
+            torch.testing.assert_close(
+                o_noncausal.float(), expected, atol=2e-2, rtol=2e-2
+            )
+
+            # Regression guard: passing is_causal=True truncates upper-triangular entries
+            o_clipped = torch.empty_like(q_ext)
+            extend_attention_fwd(
+                q_ext,
+                k_ext,
+                v_ext,
+                o_clipped,
+                k_buf,
+                v_buf,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                mask_flat,
+                True,
+                mask_indptr,
+                extend_len,
+                1.0,
+                1.0,
+                sm_scale=sm_scale,
+            )
+            img_diff = (
+                (
+                    o_clipped[img_start_rel : img_start_rel + img_len - 1].float()
+                    - expected[img_start_rel : img_start_rel + img_len - 1]
+                )
+                .abs()
+                .max()
+            )
+            self.assertGreater(img_diff.item(), 5e-2)
+
+            # 2) Deterministic unified 1-stage kernel must also match bidirectional ref
+            u_indptr, u_indices, u_pref = build_unified_kv_indices(
+                kv_indptr,
+                kv_indices,
+                torch.tensor([0], dtype=torch.int32, device=device),
+                torch.tensor([extend_len], dtype=torch.int32, device=device),
+                torch.arange(prefix_len, total_len, dtype=torch.int64, device=device),
+                1,
+            )
+            o_unified = torch.empty_like(q_ext)
+            extend_attention_fwd_unified(
+                q_ext,
+                o_unified,
+                k_full,
+                v_full,
+                1.0,
+                1.0,
+                qo_indptr,
+                u_indptr,
+                u_indices,
+                u_pref.to(torch.int32),
+                extend_len,
+                custom_mask=mask_flat,
+                mask_indptr=mask_indptr,
+                sm_scale=sm_scale,
+                is_causal=False,
+            )
+            torch.testing.assert_close(
+                o_unified.float(), expected, atol=2e-2, rtol=2e-2
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -167,6 +167,10 @@ class ForwardMetadata:
     # Gemma 4 image masks apply only to sliding-window layers. Generic masks
     # (including speculative trees and DiffusionGemma) apply to every layer.
     custom_mask_sliding_layers_only: bool = False
+    # True when custom_mask permits upper-triangular (k > q) attention (e.g.,
+    # bidirectional image spans), so extend_attention_fwd must not clip the KV
+    # loop at the causal diagonal.
+    custom_mask_bidirectional: bool = False
     # Every window rail of the forward, keyed by the sub-pool its window layers
     # read (`TritonAttnBackend.window_lengths`).
     windows: Dict[str, WindowRail] = field(default_factory=dict)
@@ -1962,6 +1966,8 @@ class TritonAttnBackend(AttentionBackend):
 
         logits_soft_cap = logit_capping_mod(layer.logit_capping_method, layer.logit_cap)
 
+        custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
+
         causal = True
         if (
             layer.is_cross_attention
@@ -1974,6 +1980,11 @@ class TritonAttnBackend(AttentionBackend):
                     # padding adds requests, never tokens inside a canvas.
                     or forward_batch.forward_mode.is_dllm_extend()
                 )
+            )
+            or (
+                self.forward_metadata.custom_mask_bidirectional
+                and custom_mask is not None
+                and not forward_batch.forward_mode.is_target_verify()
             )
         ):
             causal = False
@@ -2027,8 +2038,6 @@ class TritonAttnBackend(AttentionBackend):
                 lse=lse,
             )
             return (o, lse) if return_lse else o
-
-        custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
 
         # Normal mode: use original 2-stage kernel
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
