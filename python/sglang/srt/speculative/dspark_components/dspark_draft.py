@@ -693,7 +693,9 @@ class DraftBlockProposer:
                 draft_req_pool_indices,
             ) = direct_bufs
         else:
-            draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
+            draft_block_ids = self.draft_block_ids_view(
+                bs=bs, device=prefix_lens.device
+            )
             if not anchor_prepared:
                 draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
             draft_positions = positions_2d[:, :query_token_num].reshape(-1)

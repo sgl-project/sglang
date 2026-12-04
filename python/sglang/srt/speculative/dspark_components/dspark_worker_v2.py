@@ -15,6 +15,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -1092,17 +1093,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         target_model = self.target_worker.model_runner.model
         draft_runner = self.draft_model_runner.decode_cuda_graph_runner
         draft_nt = bs * self.query_token_num
+        draft_full = self.draft_model_runner.runner_ids.space(IdSpaceKind.FULL)
+        target_full = self.model_runner.runner_ids.space(IdSpaceKind.FULL)
         direct_draft = None
         if (
             self._prepare_inputs_once
             and draft_runner is not None
-            and batch.can_run_decode_cuda_graph
+            and (batch.can_run_decode_cuda_graph or not draft_runner.require_mlp_sync)
             and bs <= draft_runner.max_bs
             and draft_nt <= draft_runner.buffers.input_ids.numel()
             and self._mask_token_id >= 0
             and draft_runner.buffers.seq_lens.dtype == prefix_lens.dtype
             and draft_runner.buffers.req_pool_indices.dtype
             == batch.req_pool_indices.dtype
+            and draft_full is not None
+            and draft_full.write is None
+            and target_full is not None
+            and target_full.write is None
             and not self.draft_model_runner.runner_ids.reads_are_translated
             and not self.model_runner.runner_ids.reads_are_translated
             and not self.draft_model_runner.runner_ids.is_translating
