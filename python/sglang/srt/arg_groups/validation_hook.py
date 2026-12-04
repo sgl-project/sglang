@@ -365,6 +365,16 @@ def check_server_args(server_args: Any):
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
 
+    if cfg.checkpoint_prepare_on_startup:
+        assert cfg.enable_memory_saver, (
+            "--checkpoint-prepare-on-startup requires --enable-memory-saver"
+        )
+        # /checkpoint/prepare and /checkpoint/restore are ADMIN_FORCE.
+        assert cfg.admin_api_key, (
+            "--checkpoint-prepare-on-startup requires --admin-api-key "
+            "(or SGLANG_ADMIN_API_KEY)"
+        )
+
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1), (
         "multi-node data-parallel replicas are not supported; use attention DP "
         "(--attn-dp-size) across nodes"
