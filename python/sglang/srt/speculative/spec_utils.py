@@ -732,6 +732,68 @@ def generate_simulated_accept_index_device(
     return sim_accept_index
 
 
+def simulated_accept_tree_supported(verify_input) -> bool:
+    """Whether a forced acceptance can follow a root path of this verify's draft
+    tree: an EAGLE tree (topk > 1) on ROCm whose tree tables are on the GPU."""
+    next_token = getattr(verify_input, "retrieve_next_token", None)
+    return (
+        _is_hip
+        and getattr(verify_input, "topk", 1) > 1
+        and next_token is not None
+        and next_token.is_cuda
+    )
+
+
+def generate_simulated_accept_index_tree(
+    *,
+    verify_input,
+    accept_index: torch.Tensor,
+    predict: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: Optional[torch.Tensor],
+    simulated_acc_len: Optional[torch.Tensor] = None,
+    simulate_acc_len: float = SIMULATE_ACC_LEN,
+    simulate_acc_method: str = SIMULATE_ACC_METHOD,
+    simulate_acc_token_mode: str = SIMULATE_ACC_TOKEN_MODE,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """generate_simulated_accept_index for a draft tree (topk > 1): the forced
+    length accepts a root path instead of the request's first rows, see
+    ``kernels/ops/speculative/simulated_accept_tree.py``. Writes ``accept_index``,
+    ``predict`` and ``num_correct_drafts`` in place; a tree shallower than the
+    forced length accepts its deepest path, so lengths can differ per request.
+
+    ``simulated_acc_len`` is the length already drawn on the device (int64 [1]);
+    otherwise it is drawn here from ``generator``."""
+    from sglang.kernels.ops.speculative.simulated_accept_tree import (
+        simulated_accept_tree,
+    )
+
+    width = accept_index.shape[1]
+    if simulated_acc_len is None:
+        assert simulate_acc_len > 0.0
+        accept_len = sample_simulated_acc_len(
+            simulate_acc_len, simulate_acc_method, width, generator=generator
+        )
+    else:
+        accept_len = simulated_acc_len
+    simulated_accept_tree(
+        accept_index=accept_index,
+        predict=predict,
+        num_correct_drafts=num_correct_drafts,
+        candidates=candidates,
+        target_tokens=target_predict,
+        retrieve_index=verify_input.retrieve_index,
+        retrieve_next_token=verify_input.retrieve_next_token,
+        retrieve_next_sibling=verify_input.retrieve_next_sibling,
+        topk=verify_input.topk,
+        accept_len=accept_len,
+        real_tokens=simulate_acc_token_mode == "real-draft-token",
+    )
+    return accept_index
+
+
 def load_token_map(token_map_path: str) -> List[int]:
     if not os.path.exists(token_map_path):
         repo_id = os.path.dirname(token_map_path)
@@ -1191,6 +1253,7 @@ def commit_mamba_states_after_verify(
         )
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
+        is_tree = (get_spec().speculative_eagle_topk or 1) > 1
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
             # The ring rows the forward resolved, never the live request table.
@@ -1206,6 +1269,9 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            # a draft tree: the fold follows the accepted path through the ring
+            accept_index=accept_index if is_tree else None,
+            draft_token_num=draft_token_num,
         )
         return
 

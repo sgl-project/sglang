@@ -14,6 +14,7 @@ try:
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     from .kernel import create_kda_verify_kernel
+    from .kernel_tree import create_kda_tree_verify_kernel
 
     _import_error = None
 except ImportError as e:
@@ -109,9 +110,13 @@ def kda_verify_gfx950(
     replayssm_beta,
     ring_indices,
     block_v: Optional[int] = None,
+    tree_schedule: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Returns o [seq_len, HV, V], or None if the kernel is unavailable or fails to
-    build, in which case the caller runs the Triton kernel."""
+    build, in which case the caller runs the Triton kernel.
+
+    ``tree_schedule`` ([B, SCHEDULE_WORDS] int32, ``KdaTreeSchedule``): the draft
+    tokens of a request are the nodes of a tree, verified in the schedule's order."""
     global _disabled
     if not kda_verify_gfx950_available():
         return None
@@ -126,7 +131,12 @@ def kda_verify_gfx950(
     # guard, so an aiter / FlyDSL API or LLVM option mismatch surfaces here. Device-side
     # faults are asynchronous and are not caught.
     try:
-        launch = create_kda_verify_kernel(
+        create = (
+            create_kda_verify_kernel
+            if tree_schedule is None
+            else create_kda_tree_verify_kernel
+        )
+        launch = create(
             T,
             bvc,
             num_q_heads,
@@ -157,6 +167,7 @@ def kda_verify_gfx950(
             ptr(replayssm_g),
             ptr(replayssm_beta),
             ptr(ring_indices if ring_indices is not None else cache_indices),
+            *(() if tree_schedule is None else (ptr(tree_schedule),)),
             mixed_qkv.stride(0),
             conv_state.stride(0),
             conv_state.stride(2),
