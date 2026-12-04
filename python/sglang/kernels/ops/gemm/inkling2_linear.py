@@ -235,13 +235,18 @@ def uses_k_groups(
     x: torch.Tensor, weight: torch.Tensor, *, partials: bool = False
 ) -> bool:
     # gfx950's 160 KB LDS fits the split-K partials path only up to 128 rows; with
-    # partials (the caller sums them) ROCm also takes the 1-, 2- and 4-output weights
+    # partials (the caller sums them) ROCm also takes the 1-, 2- and 4-output weights.
+    # The row limit ties a row's sum to its batch: off under deterministic inference.
     return (
         x.is_cuda
         and torch.cuda.get_device_capability(x.device)[0] in (9, 10)
         and (
             not _is_hip
-            or (x.numel() <= 128 * x.shape[-1] and _k_group_tiles(x, weight) < 256)
+            or (
+                x.numel() <= 128 * x.shape[-1]
+                and _k_group_tiles(x, weight) < 256
+                and not is_batch_invariant_mode_enabled()
+            )
         )
         and x.dtype == weight.dtype == torch.bfloat16
         and x.stride(-1) == weight.stride(-1) == 1

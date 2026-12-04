@@ -984,7 +984,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
                         forward_batch.sampling_info.top_ks,
-                        sampling_seed=forward_batch.sampling_info.sampling_seed,
+                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
                         fused=self.use_fused_draft_sample,
@@ -1342,7 +1342,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 batch.sampling_info.temperatures,
                 # Greedy argmax is free in the fused kernel; the stock chain would add a full-vocab one.
                 batch.sampling_info.top_ks if self.use_fused_draft_sample else None,
-                sampling_seed=batch.sampling_info.sampling_seed,
+                sampling_seeds=batch.sampling_info.sampling_seeds,
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
             )
@@ -1530,7 +1530,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
                     batch.sampling_info.top_ks,
-                    sampling_seed=batch.sampling_info.sampling_seed,
+                    sampling_seeds=batch.sampling_info.sampling_seeds,
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
