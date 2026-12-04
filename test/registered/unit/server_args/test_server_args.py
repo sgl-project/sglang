@@ -3822,6 +3822,56 @@ class TestAscendOpsArgs(CustomTestCase):
             {"speculative_moe_a2a_backend": "ascend_ops"},
         )
 
+    def test_speculative_ascend_ops_shares_target_configuration(self):
+        from sglang.srt.configs.model_execution import (
+            ModelExecutionConfig,
+            ModelRole,
+            build_moe_backends,
+            model_role_scope,
+        )
+        from sglang.srt.layers.moe.utils import (
+            get_moe_a2a_backend,
+            get_moe_ascend_ops_config,
+            initialize_moe_config,
+        )
+        from sglang.srt.runtime_context import (
+            create_context,
+            install_model_execution_configs,
+            use_context,
+        )
+
+        args = prepare_server_args(
+            [
+                "--model-path",
+                "dummy",
+                "--speculative-algorithm",
+                "NEXTN",
+                "--moe-a2a-backend",
+                "ascend_ops",
+                "--moe-ascend-ops-config",
+                '{"prefill":"fused_op","decode":"fused_op",'
+                '"fused_op_max_tokens_per_rank":96}',
+            ]
+        )
+        args.resolve_once()
+        with use_context(create_context(args, role="test")):
+            initialize_moe_config()
+            install_model_execution_configs(
+                {
+                    role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                    for role in (ModelRole.TARGET, ModelRole.DRAFT)
+                }
+            )
+            with model_role_scope(ModelRole.TARGET):
+                target = get_moe_ascend_ops_config()
+                self.assertEqual(
+                    (target.prefill, target.decode), ("fused_op", "fused_op")
+                )
+                self.assertEqual(target.fused_op_max_tokens_per_rank, 96)
+            with model_role_scope(ModelRole.DRAFT):
+                self.assertTrue(get_moe_a2a_backend().is_ascend_ops())
+                self.assertIs(get_moe_ascend_ops_config(), target)
+
     # Protects the inverse invariant: a non-Ascend main backend cannot use
     # Ascend Ops only for the speculative draft model.
     def test_non_ascend_ops_rejects_ascend_ops_draft_backend(self):

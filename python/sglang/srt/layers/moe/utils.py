@@ -147,6 +147,7 @@ class AscendOpsConfig:
     decode: str = "low_latency"
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
+    fused_op_max_tokens_per_rank: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.prefill not in self.PREFILL_CHOICES:
@@ -158,6 +159,13 @@ class AscendOpsConfig:
             raise ValueError(
                 f"invalid moe-ascend-ops-config decode mode {self.decode!r}; "
                 f"expected one of {self.DECODE_CHOICES}"
+            )
+
+        capacity = self.fused_op_max_tokens_per_rank
+        if capacity is not None and (type(capacity) is not int or capacity < 1):
+            raise ValueError(
+                "moe-ascend-ops-config fused_op_max_tokens_per_rank must be "
+                "a positive integer"
             )
 
     @property
@@ -186,18 +194,18 @@ class AscendOpsConfig:
             "decode",
             "ll_dispatch_alg",
             "ll_combine_alg",
+            "fused_op_max_tokens_per_rank",
         }
         if unknown:
             raise ValueError(
-                f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
-                "only 'prefill', 'decode', 'll_dispatch_alg' and "
-                "'ll_combine_alg' are supported"
+                f"moe-ascend-ops-config has unknown keys {sorted(unknown)}"
             )
         return cls(
             prefill=data.get("prefill", cls.prefill),
             decode=data.get("decode", cls.decode),
             ll_dispatch_alg=data.get("ll_dispatch_alg", cls.ll_dispatch_alg),
             ll_combine_alg=data.get("ll_combine_alg", cls.ll_combine_alg),
+            fused_op_max_tokens_per_rank=data.get("fused_op_max_tokens_per_rank"),
         )
 
 
@@ -865,7 +873,7 @@ def get_deepep_config() -> str:
 
 
 def get_moe_ascend_ops_config() -> AscendOpsConfig:
-    """Return the validated ``ascend_ops`` configuration for the active scope."""
+    """Return the shared ``ascend_ops`` configuration for target and draft."""
     moe = get_flags().moe
     if moe.moe_ascend_ops_config is None:
         moe.moe_ascend_ops_config = AscendOpsConfig()
