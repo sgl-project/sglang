@@ -110,6 +110,39 @@ class TestIndexerTopkNpuSupport(CustomTestCase):
             )
         )
 
+    def test_kpool_rejects_indexer_topk_capture(self):
+        config = _model_config("GlmMoeDsaForCausalLM", index_kpool=4)
+        with mock.patch.object(
+            indexer_topk_mod, "get_exec", return_value=self._enabled_exec()
+        ):
+            with self.assertRaisesRegex(ValueError, "IndexerKPool"):
+                indexer_topk_mod.create_indexer_capturer(
+                    model_config=config,
+                    num_tokens=32,
+                    max_running_requests=4,
+                    device="cuda",
+                )
+
+    def test_rocm_rejects_plain_tp_indexer_topk_capturer(self):
+        parallel = SimpleNamespace(
+            attn_tp_size=2,
+            attn_dp_enabled=False,
+            attn_dcp_size=1,
+            attn_cp_size=1,
+        )
+        with (
+            mock.patch.object(indexer_topk_mod, "get_parallel", return_value=parallel),
+            mock.patch.object(indexer_topk_mod, "is_hip", return_value=True),
+        ):
+            with self.assertRaisesRegex(AssertionError, "plain CUDA TP"):
+                indexer_topk_mod.IndexerTopkCapturer(
+                    num_tokens=32,
+                    num_indexer_layers=1,
+                    index_topk=8,
+                    max_running_requests=4,
+                    device="cuda",
+                )
+
 
 class TestKimiIndexerSlots(CustomTestCase):
     def test_capture_and_output_store_splits_use_compact_slots(self):

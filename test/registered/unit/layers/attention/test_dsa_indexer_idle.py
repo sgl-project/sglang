@@ -98,6 +98,54 @@ class TestDSAIndexerIdle(unittest.TestCase):
             indexer.weights_proj.weight.data_ptr(), captured[4:].data_ptr()
         )
 
+    def test_rocm_merged_k_gate_keeps_graph_storage_on_reload(self):
+        from sglang.srt.layers.attention.dsa.indexer_prologue_hip import (
+            RocmNoPEPrologue,
+        )
+
+        prologue = RocmNoPEPrologue()
+        indexer = SimpleNamespace(
+            head_dim=4,
+            wk=torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16),
+            weights_proj=torch.nn.Linear(8, 2, bias=False, dtype=torch.bfloat16),
+        )
+        with torch.no_grad():
+            prologue.merge_k_gate(indexer)
+            captured = prologue.k_gate_weight
+            indexer.wk.weight.data.fill_(2)
+            indexer.weights_proj.weight.data = torch.full_like(
+                indexer.weights_proj.weight, 3
+            )
+            prologue.merge_k_gate(indexer)
+        self.assertIs(captured, prologue.k_gate_weight)
+        self.assertTrue(torch.all(captured[:4] == 2))
+        self.assertTrue(torch.all(captured[4:] == 3))
+        self.assertEqual(
+            indexer.weights_proj.weight.data_ptr(), captured[4:].data_ptr()
+        )
+
+    def test_broadcast_skips_split_op_when_attn_tp_size_is_one(self):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import (
+            _broadcast_indexer_topk_from_rank0,
+        )
+
+        indices = torch.zeros((4, 2), dtype=torch.int32)
+        with (
+            patch(
+                f"{_INDEXER}.get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=1),
+            ),
+            patch(f"{_INDEXER}.is_in_tc_piecewise_cuda_graph", return_value=True),
+            patch(
+                f"{_INDEXER}.get_global_indexer_capturer", return_value=object()
+            ),
+            patch(
+                f"{_INDEXER}._broadcast_indexer_topk_from_rank0_impl",
+                side_effect=AssertionError("must not broadcast when attn_tp_size == 1"),
+            ),
+        ):
+            self.assertIs(_broadcast_indexer_topk_from_rank0(indices), indices)
+
 
 if __name__ == "__main__":
     unittest.main()

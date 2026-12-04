@@ -216,6 +216,12 @@ if _is_cuda or _is_hip:
         scale_head_gate_graph,
     )
 
+    @register_custom_op(mutates_args=["topk_indices"])
+    @register_split_op()
+    def broadcast_indexer_topk_from_rank0_(topk_indices: torch.Tensor) -> None:
+        _broadcast_indexer_topk_from_rank0_impl(topk_indices)
+
+
 if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
         fused_k_indexer_norm_rope,
@@ -224,11 +230,6 @@ if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_q import (
         fused_q_indexer_rope_first_quant,
     )
-
-    @register_custom_op(mutates_args=["topk_indices"])
-    @register_split_op()
-    def broadcast_indexer_topk_from_rank0_(topk_indices: torch.Tensor) -> None:
-        _broadcast_indexer_topk_from_rank0_impl(topk_indices)
 
 
 def _broadcast_indexer_topk_from_rank0_impl(topk_indices: torch.Tensor) -> None:
@@ -258,9 +259,13 @@ def _broadcast_indexer_topk_from_rank0(
     # be chunked differently across ranks, which would make collectives diverge.
     # A top-k capture returns rank 0's selection for every head, so while one is
     # installed all ranks must attend that selection, not their own.
-    if topk_indices is None or not (
-        envs.SGLANG_DSA_TOPK_BROADCAST.get()
-        or get_global_indexer_capturer() is not None
+    if (
+        topk_indices is None
+        or get_parallel().attn_tp_size == 1
+        or not (
+            envs.SGLANG_DSA_TOPK_BROADCAST.get()
+            or get_global_indexer_capturer() is not None
+        )
     ):
         return topk_indices
 
@@ -1885,7 +1890,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
             )
         capture = get_global_indexer_capturer() is not None
-        raw_result = torch.full_like(topk_result, -1) if capture else None
+        raw_result = (
+            torch.full(
+                (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
+            )
+            if capture
+            else None
+        )
         if batch_size == 0:
             return topk_result, raw_result
 

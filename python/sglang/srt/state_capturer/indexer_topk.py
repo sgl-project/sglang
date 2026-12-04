@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.configs.model_config import (
     ModelConfig,
+    get_dsa_index_kpool,
     get_num_indexer_layers,
     kimi_indexer_layer_ids,
 )
@@ -18,6 +19,7 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.utils.device import is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +49,12 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         parallel = get_parallel()
         assert parallel.attn_tp_size == 1 or (
             device == "cuda"
+            and not is_hip()
             and not parallel.attn_dp_enabled
             and parallel.attn_dcp_size == 1
             and parallel.attn_cp_size == 1
         ), (
-            "IndexerTopkCapturer supports DP attention with attn_tp_size 1 or plain TP attention"
+            "IndexerTopkCapturer supports DP attention with attn_tp_size 1 or plain CUDA TP attention"
         )
 
         # The output rank stores one local batch. Other ranks still participate in the top-k broadcast.
@@ -139,6 +142,10 @@ def create_indexer_capturer(
         return None
 
     hf_text_config = model_config.hf_text_config
+    if enable and get_dsa_index_kpool(hf_text_config) > 1:
+        raise ValueError(
+            "enable_return_indexer_topk is not supported with DSA IndexerKPool (index_kpool > 1)."
+        )
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     layer_ids = kimi_indexer_layer_ids(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
