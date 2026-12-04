@@ -290,15 +290,22 @@ def _q_fp8_kernel(
     AMAX,
     OUT,
     DESCALE,
+    KD,
     n_rows,
     stride_q,
     W: tl.constexpr,
     BW: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    FOLD: tl.constexpr,
 ):
     pid = tl.program_id(0)
     # torch divides by a Python scalar as a multiply by its fp32 reciprocal
     descale = tl.maximum(tl.load(AMAX) * (1.0 / 448.0), 1e-12)
+    if FOLD > 0:
+        # FOLD = scale * log2(e): the smallest descale not below it that makes descale * k_descale * FOLD a power of two
+        g = tl.load(KD) * FOLD
+        e = ((descale * g).to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23
+        descale = tl.math.div_rn((e << 23).to(tl.float32, bitcast=True), g)
     if pid == 0:
         tl.store(DESCALE, descale)
     r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -311,10 +318,13 @@ def _q_fp8_kernel(
     tl.store(OUT + r[:, None] * W + c[None, :], q, mask=mask)
 
 
-def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
+def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8, fold=None):
     """Per-tensor FP8 E4M3 of the extend query ``q`` [tokens, heads * head_dim] (rows may be strided): returns
     ([tokens, heads, head_dim] FP8, descale [1] fp32), equal to ``(q.abs().amax().float() / 448).clamp_min(1e-12)``
-    and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy."""
+    and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy.
+
+    ``fold=(k_descale, scale)`` raises the descale, by less than 2x, so that ``descale * k_descale * scale * log2(e)``
+    is a power of two (for the folded FlyDSL extend kernel)."""
     n, w = q.shape
     amax = torch.zeros(1, dtype=torch.float32, device=q.device)
     descale = torch.empty(1, dtype=torch.float32, device=q.device)
@@ -322,8 +332,9 @@ def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
     grid = (triton.cdiv(n, block_rows),)
     bw = triton.next_power_of_2(w)
     _q_absmax_kernel[grid](q, amax, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows)
+    k, c = (fold[0], float(fold[1]) * LOG2E) if fold else (amax, 0.0)
     _q_fp8_kernel[grid](
-        q, amax, out, descale, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows
+        q, amax, out, descale, k, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows, FOLD=c
     )
     return out.view(n, heads, w // heads), descale
 

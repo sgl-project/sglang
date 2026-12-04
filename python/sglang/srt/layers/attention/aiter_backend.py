@@ -1111,6 +1111,13 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
+        # ... with the score scale folded into its K Q^T MFMA (Q from quantize_q_fp8)
+        self.muse_extend_fly_fold = (
+            bool(self.muse_extend_fly)
+            and quantize_q_fp8 is not None
+            and fp8_dtype == torch.float8_e4m3fn
+            and envs.SGLANG_ROCM_MUSE_EXTEND_FLY_FOLD.get()
+        )
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -2008,6 +2015,7 @@ class AiterAttnBackend(AttentionBackend):
         swa_gluon = (
             self.muse_extend_swa_gluon or self.muse_extend_gfx1250
         ) and uni_window == (2046, 0)
+        q_fold = self.muse_extend_fly_fold and not swa_gluon
         if (
             self.muse_extend_fp8_q
             and (uni_window == (-1, -1) or swa_gluon)
@@ -2033,7 +2041,9 @@ class AiterAttnBackend(AttentionBackend):
             # runs it when the KV cache is FP8.
             if quantize_q_fp8 is not None and fp8_dtype == torch.float8_e4m3fn:
                 q_u, q_descale = quantize_q_fp8(
-                    q_u.view(q_u.shape[0], -1), layer.tp_q_head_num
+                    q_u.view(q_u.shape[0], -1),
+                    layer.tp_q_head_num,
+                    fold=(k_descale, layer.scaling) if q_fold else None,
                 )
             else:
                 q_descale = (q_u.abs().amax().float() / 448.0).clamp_min(1e-12).view(1)
@@ -2041,10 +2051,11 @@ class AiterAttnBackend(AttentionBackend):
             if not self._muse_extend_fp8_logged:
                 self._muse_extend_fp8_logged = True
                 logger.info(
-                    "Muse extend FP8 (a8) for full%s layers, q=%d max_q=%d",
+                    "Muse extend FP8 (a8) for full%s layers, q=%d max_q=%d, fly fold=%s",
                     " and sliding" if self.muse_extend_swa_gluon else "",
                     q_u.shape[0],
                     self.forward_metadata.max_q_len,
+                    self.muse_extend_fly_fold,
                 )
         k_paged = k_cache.view(
             -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
@@ -2095,6 +2106,7 @@ class AiterAttnBackend(AttentionBackend):
                 v_descale,
                 layer.scaling,
                 window=uni_window[0] + 1 if swa_gluon else 0,
+                **({"fold": True} if q_fold else {}),
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         unified_attention(
