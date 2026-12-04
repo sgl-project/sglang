@@ -107,6 +107,7 @@ class Sm120Bf16Linear:
             or not _is_sm120(x.device.index)
         ):
             return None
+        # This cuBLASLt path gets its runner and autotuner from FlashInfer.
         if backend is linear_bf16_cublaslt and not get_platform().has_flashinfer:
             return None
         key = (backend, x.device.index, x.numel() // x.shape[-1], *weight.shape)

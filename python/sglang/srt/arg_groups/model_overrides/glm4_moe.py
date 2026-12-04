@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     resolving_view,
 )
 from sglang.srt.configs.quant_utils import LOADER_RESOLVED_QUANT_METHODS
@@ -36,8 +37,7 @@ def _glm4_moe_overrides(server_args: Any, hf_config: Any) -> dict:
         if (
             quantization in {"modelopt_fp4", None}
             and cfg.moe_a2a_backend == "none"
-            and cfg.moe_runner_backend == "auto"
-            and get_platform().has_flashinfer
+            and can_default_to_flashinfer_moe(cfg)
         ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             logger.info(

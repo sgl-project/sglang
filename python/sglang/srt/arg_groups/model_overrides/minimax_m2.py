@@ -5,6 +5,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     model_config_of,
     resolving_view,
 )
@@ -22,8 +23,7 @@ def _minimax_m2_overrides(server_args: Any, hf_config: Any) -> dict:
     )
     if (
         get_platform().is_sm100
-        and get_platform().has_flashinfer
-        and cfg.moe_runner_backend == "auto"
+        and can_default_to_flashinfer_moe(cfg)
         and model_config_of(server_args).quantization == "modelopt_fp4"
     ):
         overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"

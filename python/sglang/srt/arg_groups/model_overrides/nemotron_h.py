@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     is_attention_backend_not_set,
     model_config_of,
     resolving_view,
@@ -99,9 +100,8 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
             )
     elif (
         uses_expert_remap
-        and cfg.moe_runner_backend == "auto"
+        and can_default_to_flashinfer_moe(cfg)
         and get_platform().is_sm100
-        and get_platform().has_flashinfer
         and cfg.moe_a2a_backend == "none"
     ):
         # flashinfer_trtllm routes inside the kernel and cannot take the remap.

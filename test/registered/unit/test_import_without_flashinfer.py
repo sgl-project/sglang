@@ -39,6 +39,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.kernels.ops.speculative.uno_tree import build_uno_tree_proposal
 from sglang.srt.arg_groups.model_override_base import get_default_attn_backend
 from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
 from sglang.srt.runtime_context import override_platform
@@ -70,6 +71,19 @@ with override_platform(is_sm100=True, is_hopper_with_cuda_12_3=False):
     args = ServerArgs(model_path="dummy")
     assert get_default_attn_backend(args, False, model_config) == "triton"
     assert get_default_attn_backend(args, True, model_config) == "triton"
+
+try:
+    build_uno_tree_proposal(
+        torch.zeros(1, device="cuda", dtype=torch.long),
+        torch.zeros((1, 1, 8), device="cuda"),
+        max_nodes=2,
+        candidate_top_k=1,
+        temperature=1.0,
+    )
+except RuntimeError as error:
+    assert "UNO tree construction requires enabled FlashInfer support" in str(error)
+else:
+    raise AssertionError("UNO tree construction accepted disabled FlashInfer")
 
 probs = torch.tensor([[0.5, 0.3, 0.2]], device="cuda")
 expected = torch.tensor([[0.625, 0.375, 0.0]], device="cuda")

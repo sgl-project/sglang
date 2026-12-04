@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     is_attention_backend_not_set,
     model_config_of,
     resolving_view,
@@ -32,8 +33,7 @@ def _mimo_v2_overrides(server_args: Any, hf_config: Any) -> dict:
     # using the routed-expert layout already resolved by ModelConfig.
     if (
         get_platform().is_sm100
-        and get_platform().has_flashinfer
-        and cfg.moe_runner_backend == "auto"
+        and can_default_to_flashinfer_moe(cfg)
         and get_quantization_config(hf_config) == "fp8"
     ):
         # Let the all-to-all backend choose its compatible runner.

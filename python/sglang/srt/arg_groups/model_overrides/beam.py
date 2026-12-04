@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     is_attention_backend_not_set,
     resolving_view,
 )
@@ -41,8 +42,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     if (
         quantization in ("modelopt_fp4", "NVFP4")
         and get_platform().is_sm100
-        and get_platform().has_flashinfer
-        and cfg.moe_runner_backend == "auto"
+        and can_default_to_flashinfer_moe(cfg)
         and cfg.moe_a2a_backend == "none"
     ):
         logger.info("Use flashinfer_trtllm as MoE runner backend for quantized Beam")
