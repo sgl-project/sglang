@@ -19,6 +19,8 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     DiffusionServerArgs,
     DiffusionTestCase,
     FLUX3_ACTION_CI_sampling_params,
+    HUNYUANVIDEO15_I2V_CI_sampling_params,
+    HUNYUANVIDEO15_T2V_CI_sampling_params,
     IDEOGRAM4_CI_sampling_params,
     JOY_ECHO_T2V_CI_sampling_params,
     LINGBOT_VIDEO_T2V_CI_sampling_params,
@@ -417,6 +419,20 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
         DiffusionServerArgs(
             model_path="FastVideo/FastHunyuan-diffusers",
         ),
+    ),
+    DiffusionTestCase(
+        "hunyuanvideo15_t2v",
+        DiffusionServerArgs(
+            model_path="hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+        ),
+        HUNYUANVIDEO15_T2V_CI_sampling_params,
+    ),
+    DiffusionTestCase(
+        "hunyuanvideo15_i2v_step_distilled",
+        DiffusionServerArgs(
+            model_path="hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled",
+        ),
+        HUNYUANVIDEO15_I2V_CI_sampling_params,
     ),
     # === Text and Image to Video (TI2V) ===
     DiffusionTestCase(
@@ -1070,6 +1086,17 @@ FOUR_GPU_H100_CASES = (
 )
 
 TWO_GPU_CASES = [
+    # 121 frames give 31 latent frames, so the DiT splits its joint token
+    # sequence across the ranks instead of whole frames
+    DiffusionTestCase(
+        "hunyuanvideo15_t2v_2gpu_ulysses",
+        DiffusionServerArgs(
+            model_path="hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+            num_gpus=2,
+            ulysses_degree=2,
+        ),
+        HUNYUANVIDEO15_T2V_CI_sampling_params,
+    ),
     DiffusionTestCase(
         "minimax_h3_t2va_2gpu_h100",
         DiffusionServerArgs(

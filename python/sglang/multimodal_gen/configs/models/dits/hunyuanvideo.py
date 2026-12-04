@@ -158,3 +158,58 @@ class HunyuanVideoConfig(DiTConfig):
     arch_config: DiTArchConfig = field(default_factory=HunyuanVideoArchConfig)
 
     prefix: str = "Hunyuan"
+
+
+@dataclass
+class HunyuanVideo15ArchConfig(DiTArchConfig):
+    param_names_mapping: dict = field(
+        default_factory=lambda: {
+            **HunyuanVideoArchConfig().param_names_mapping,
+            r"^time_embed\.timestep_embedder\.linear_1\.(.*)$": r"time_in.mlp.fc_in.\1",
+            r"^time_embed\.timestep_embedder\.linear_2\.(.*)$": r"time_in.mlp.fc_out.\1",
+            r"^time_embed\.timestep_embedder_r\.linear_1\.(.*)$": r"time_r_in.mlp.fc_in.\1",
+            r"^time_embed\.timestep_embedder_r\.linear_2\.(.*)$": r"time_r_in.mlp.fc_out.\1",
+            r"^context_embedder_2\.(.*)$": r"byt5_in.\1",
+            r"^image_embedder\.(.*)$": r"vision_in.\1",
+            r"^cond_type_embed\.(.*)$": r"cond_type_embedding.\1",
+        }
+    )
+
+    reverse_param_names_mapping: dict = field(default_factory=lambda: {})
+
+    in_channels: int = 65
+    out_channels: int = 32
+    num_attention_heads: int = 16
+    attention_head_dim: int = 128
+    num_layers: int = 54
+    num_refiner_layers: int = 2
+    mlp_ratio: float = 4.0
+    patch_size: int = 1
+    patch_size_t: int = 1
+    qk_norm: str = "rms_norm"
+    text_embed_dim: int = 3584
+    text_embed_2_dim: int = 1472
+    image_embed_dim: int = 1152
+    rope_theta: float = 256.0
+    rope_axes_dim: tuple[int, int, int] = (16, 56, 56)
+    # Pixel-space resolution bucket the checkpoint was trained at (640 is 480p).
+    target_size: int = 640
+    task_type: str = "t2v"
+    use_meanflow: bool = False
+    dtype: torch.dtype | None = None
+    exclude_lora_layers: list[str] = field(
+        default_factory=lambda: ["img_in", "txt_in", "time_in", "byt5_in", "vision_in"]
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.hidden_size: int = self.attention_head_dim * self.num_attention_heads
+        # 32 noise channels; the other 33 input channels carry the condition.
+        self.num_channels_latents: int = self.out_channels
+
+
+@dataclass
+class HunyuanVideo15Config(DiTConfig):
+    arch_config: DiTArchConfig = field(default_factory=HunyuanVideo15ArchConfig)
+
+    prefix: str = "HunyuanVideo15"

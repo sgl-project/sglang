@@ -947,7 +947,7 @@ class PlainStateDictComponentLoader(WeightOverrideComponentLoader):
 class ImageProcessorLoader(ComponentLoader):
     """Loader for image processor."""
 
-    component_names = ["image_processor"]
+    component_names = ["image_processor", "feature_extractor"]
     expected_library = "transformers"
 
     def load_customized(

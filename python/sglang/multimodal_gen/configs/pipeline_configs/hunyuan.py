@@ -1,20 +1,34 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TypedDict
 
+import PIL.Image
 import torch
 
 from sglang.multimodal_gen.configs.models import DiTConfig, EncoderConfig, VAEConfig
-from sglang.multimodal_gen.configs.models.dits import HunyuanVideoConfig
+from sglang.multimodal_gen.configs.models.dits import (
+    HunyuanVideo15Config,
+    HunyuanVideoConfig,
+)
 from sglang.multimodal_gen.configs.models.encoders import (
     BaseEncoderOutput,
     CLIPTextConfig,
+    ImageEncoderConfig,
     LlamaConfig,
 )
-from sglang.multimodal_gen.configs.models.vaes import HunyuanVAEConfig
+from sglang.multimodal_gen.configs.models.encoders.qwen_image import (
+    Qwen2_5VLConfig,
+    QwenImageArchConfig,
+)
+from sglang.multimodal_gen.configs.models.encoders.t5 import T5ArchConfig, T5Config
+from sglang.multimodal_gen.configs.models.vaes import (
+    HunyuanVAEConfig,
+    HunyuanVideo15VAEConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     PipelineConfig,
     TextConditioningOutput,
@@ -23,6 +37,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 
 PROMPT_TEMPLATE_ENCODE_VIDEO = (
     "<|start_header_id|>system<|end_header_id|>\n\nDescribe the video by detailing the following aspects: "
@@ -171,12 +186,264 @@ class FastHunyuanConfig(HunyuanConfig):
         )
 
 
+# HunyuanVideo-1.5: Qwen2.5-VL prompt template; the first 108 tokens are the
+# system turn and are cropped from the conditioning.
+HUNYUANVIDEO15_SYSTEM_MESSAGE = (
+    "You are a helpful assistant. Describe the video by detailing the following aspects: \
+        1. The main content and theme of the video. \
+        2. The color, shape, size, texture, quantity, text, and spatial relationships of the objects. \
+        3. Actions, events, behaviors temporal relationships, physical movement changes of the objects. \
+        4. background environment, light, style and atmosphere. \
+        5. camera angles, movements, and transitions used in the video."
+)
+HUNYUANVIDEO15_TEXT_CROP_START = 108
+HUNYUANVIDEO15_TEXT_MAX_LENGTH = 1000
+HUNYUANVIDEO15_GLYPH_MAX_LENGTH = 256
+_GLYPH_PATTERN = re.compile(r"\"(.*?)\"|\u201c(.*?)\u201d")
+
+
+def hunyuanvideo15_chat_prompt(prompt: str) -> str:
+    # an empty prompt becomes one space, as in the reference
+    return (
+        f"<|im_start|>system\n{HUNYUANVIDEO15_SYSTEM_MESSAGE}<|im_end|>\n"
+        f"<|im_start|>user\n{prompt or ' '}<|im_end|>\n<|im_start|>assistant\n"
+    )
+
+
+def hunyuanvideo15_glyph_prompt(prompt: str) -> str:
+    """Quoted text the ByT5 glyph encoder renders; empty when there is none."""
+    texts = [a or b for a, b in _GLYPH_PATTERN.findall(prompt)]
+    if len(texts) > 1:
+        texts = list(dict.fromkeys(texts))
+    if not texts:
+        return ""
+    return ". ".join(f'Text "{text}"' for text in texts) + ". "
+
+
+def _masked_conditioning(
+    embeds: torch.Tensor, mask: torch.Tensor
+) -> TextConditioningOutput:
+    mask = mask.to(device=embeds.device, dtype=torch.bool)
+    seq_lens = [int(n) for n in mask.sum(dim=1).tolist()]
+    return TextConditioningOutput(embeds, mask, seq_lens)
+
+
+def hunyuanvideo15_postprocess_text(
+    outputs: BaseEncoderOutput, text_inputs
+) -> TextConditioningOutput:
+    # third-to-last hidden state, before the final norm
+    embeds = outputs.hidden_states[-3][:, HUNYUANVIDEO15_TEXT_CROP_START:]
+    mask = text_inputs["attention_mask"][:, HUNYUANVIDEO15_TEXT_CROP_START:]
+    return _masked_conditioning(embeds, mask)
+
+
+def hunyuanvideo15_postprocess_glyph(
+    outputs: BaseEncoderOutput, text_inputs
+) -> TextConditioningOutput:
+    mask = text_inputs["attention_mask"]
+    # an empty glyph prompt tokenizes to the end-of-sequence token alone
+    has_glyph = (mask.sum(dim=1, keepdim=True) > 1).to(mask.dtype)
+    return _masked_conditioning(outputs.last_hidden_state, mask * has_glyph)
+
+
+def _valid_text_tokens(
+    embeds: list[torch.Tensor], seq_lens: list[list[int]]
+) -> list[torch.Tensor]:
+    """Drop the padded rows of each encoder's output; the reference masks them
+    out of every attention. The DiT then sees the lengths as tensor shapes."""
+    valid = []
+    for states, lens in zip(embeds, seq_lens, strict=True):
+        if len(set(lens)) != 1:
+            raise NotImplementedError(
+                f"HunyuanVideo-1.5 batches need one text length per encoder, got {lens}"
+            )
+        valid.append(states[:, : lens[0]])
+    return valid
+
+
+def hunyuanvideo15_bucket_size(
+    height: int, width: int, target_size: int, patch: int = 16
+) -> tuple[int, int]:
+    """(height, width) of the reference's aspect-ratio bucket at target_size."""
+    num_patches = round((target_size / patch) ** 2)
+    buckets = []
+    rows, cols = num_patches, 1
+    while rows > 0:
+        if max(rows, cols) / min(rows, cols) <= 4.0:
+            buckets.append((rows * patch, cols * patch))
+        if (cols + 1) * rows <= num_patches:
+            cols += 1
+        else:
+            rows -= 1
+    aspect = height / width
+    # a landscape request takes the closest bucket no wider, a portrait one no taller
+    candidates = [
+        (h, w)
+        for h, w in buckets
+        if (round(h / w, 5) <= aspect if aspect >= 1 else round(h / w, 5) >= aspect)
+    ]
+    return min(candidates, key=lambda hw: abs(round(hw[0] / hw[1], 5) - aspect))
+
+
+@dataclass
+class HunyuanVideo15PipelineConfig(PipelineConfig):
+    """HunyuanVideo-1.5 text-to-video."""
+
+    task_type: ModelTaskType = ModelTaskType.T2V
+
+    dit_config: DiTConfig = field(default_factory=HunyuanVideo15Config)
+    vae_config: VAEConfig = field(default_factory=HunyuanVideo15VAEConfig)
+    text_encoder_configs: tuple[EncoderConfig, ...] = field(
+        default_factory=lambda: (
+            Qwen2_5VLConfig(
+                arch_config=QwenImageArchConfig(
+                    text_len=HUNYUANVIDEO15_TEXT_CROP_START
+                    + HUNYUANVIDEO15_TEXT_MAX_LENGTH
+                )
+            ),
+            T5Config(
+                arch_config=T5ArchConfig(text_len=HUNYUANVIDEO15_GLYPH_MAX_LENGTH)
+            ),
+        )
+    )
+    preprocess_text_funcs: tuple[Callable[[str], str] | None, ...] = field(
+        default_factory=lambda: (
+            hunyuanvideo15_chat_prompt,
+            hunyuanvideo15_glyph_prompt,
+        )
+    )
+    postprocess_text_funcs: tuple[Callable[..., TextConditioningOutput], ...] = field(
+        default_factory=lambda: (
+            hunyuanvideo15_postprocess_text,
+            hunyuanvideo15_postprocess_glyph,
+        )
+    )
+
+    # the reference runs the DiT in bf16, the prompt encoder and VAE in fp16
+    dit_precision: str = "bf16"
+    vae_precision: str = "fp16"
+    text_encoder_precisions: tuple[str, ...] = field(
+        default_factory=lambda: ("fp16", "fp32")
+    )
+    # CFG parallel combines the branches as the serial path does
+    cfg_policy: CFGPolicy = field(
+        default_factory=lambda: CFGPolicy(parallel_uses_serial_arithmetic=True)
+    )
+
+    def __post_init__(self):
+        self.vae_config.load_encoder = self.task_type == ModelTaskType.I2V
+        self.vae_config.load_decoder = True
+
+    def tokenize_prompt(self, prompt: list[str], tokenizer, tok_kwargs) -> dict:
+        return tokenizer(prompt, **{**tok_kwargs, "padding": "max_length"})
+
+    def shard_latents_for_sp(self, batch, latents):
+        # the DiT splits its joint token sequence across SP ranks itself
+        return latents, False
+
+    def get_pos_prompt_embeds(self, batch):
+        return _valid_text_tokens(batch.prompt_embeds, batch.prompt_seq_lens)
+
+    def get_neg_prompt_embeds(self, batch):
+        return _valid_text_tokens(
+            batch.negative_prompt_embeds, batch.negative_prompt_seq_lens
+        )
+
+
+@dataclass
+class HunyuanVideo15I2VPipelineConfig(HunyuanVideo15PipelineConfig):
+    """HunyuanVideo-1.5 image-to-video: SigLIP tokens join the condition stream
+    and the encoded first frame is concatenated to the noise latent."""
+
+    task_type: ModelTaskType = ModelTaskType.I2V
+
+    image_encoder_config: EncoderConfig = field(default_factory=ImageEncoderConfig)
+    image_encoder_precision: str = "fp16"
+
+    def preprocess_vae_encode(self, image, vae):
+        # the reference encodes the reference frame alone
+        return image[:, :, :1]
+
+    def postprocess_image_latent(self, latent_condition, batch):
+        """[first-frame latent, zero frames | frame mask] condition channels."""
+        temporal = self.vae_config.arch_config.temporal_compression_ratio
+        num_latent_frames = (batch.num_frames - 1) // temporal + 1
+        b, c, _, h, w = latent_condition.shape
+        condition = latent_condition.new_zeros(b, c + 1, num_latent_frames, h, w)
+        condition[:, :c, :1] = latent_condition[:, :, :1]
+        condition[:, c, 0] = 1.0
+        return condition
+
+    def resize_condition_image(
+        self, image: PIL.Image.Image, height: int, width: int
+    ) -> PIL.Image.Image:
+        """Cover (height, width) with a Lanczos resize, then center-crop."""
+        scale = max(width / image.width, height / image.height)
+        resized = image.convert("RGB").resize(
+            (round(image.width * scale), round(image.height * scale)),
+            PIL.Image.Resampling.LANCZOS,
+        )
+        left = (resized.width - width) // 2
+        top = (resized.height - height) // 2
+        return resized.crop((left, top, left + width, top + height))
+
+
 def register():
     from sglang.multimodal_gen.configs.sample.hunyuan import (
         FastHunyuanSamplingParam,
         HunyuanSamplingParams,
+        HunyuanVideo15DistilledSamplingParams,
+        HunyuanVideo15SamplingParams,
+        HunyuanVideo15StepDistilledSamplingParams,
+        HunyuanVideo15720pDistilledSamplingParams,
+        HunyuanVideo15720pSamplingParams,
     )
     from sglang.multimodal_gen.registry import register_configs
+
+    repo = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-"
+    for sampling_param_cls, pipeline_config_cls, variant in (
+        (HunyuanVideo15SamplingParams, HunyuanVideo15PipelineConfig, "480p_t2v"),
+        (
+            HunyuanVideo15DistilledSamplingParams,
+            HunyuanVideo15PipelineConfig,
+            "480p_t2v_distilled",
+        ),
+        (HunyuanVideo15720pSamplingParams, HunyuanVideo15PipelineConfig, "720p_t2v"),
+        (HunyuanVideo15SamplingParams, HunyuanVideo15I2VPipelineConfig, "480p_i2v"),
+        (
+            HunyuanVideo15DistilledSamplingParams,
+            HunyuanVideo15I2VPipelineConfig,
+            "480p_i2v_distilled",
+        ),
+        (
+            HunyuanVideo15StepDistilledSamplingParams,
+            HunyuanVideo15I2VPipelineConfig,
+            "480p_i2v_step_distilled",
+        ),
+        (HunyuanVideo15720pSamplingParams, HunyuanVideo15I2VPipelineConfig, "720p_i2v"),
+        (
+            HunyuanVideo15720pDistilledSamplingParams,
+            HunyuanVideo15I2VPipelineConfig,
+            "720p_i2v_distilled",
+        ),
+    ):
+        register_configs(
+            sampling_param_cls=sampling_param_cls,
+            pipeline_config_cls=pipeline_config_cls,
+            hf_model_paths=[repo + variant],
+        )
+    # Local checkpoints under other names resolve by their pipeline class with
+    # 480p defaults; registered before the HunyuanVideo detector, which also matches.
+    register_configs(
+        sampling_param_cls=HunyuanVideo15SamplingParams,
+        pipeline_config_cls=HunyuanVideo15I2VPipelineConfig,
+        model_detectors=[lambda name: "hunyuanvideo15imagetovideopipeline" in name],
+    )
+    register_configs(
+        sampling_param_cls=HunyuanVideo15SamplingParams,
+        pipeline_config_cls=HunyuanVideo15PipelineConfig,
+        model_detectors=[lambda name: "hunyuanvideo15pipeline" in name],
+    )
 
     register_configs(
         sampling_param_cls=HunyuanSamplingParams,
