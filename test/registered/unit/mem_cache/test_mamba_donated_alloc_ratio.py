@@ -450,7 +450,6 @@ class TestMambaDonationCheckpointIntegration(CustomTestCase):
         from sglang.srt.managers.scheduler import Scheduler
 
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.disaggregation_mode = None
         scheduler.tree_cache = cache
         scheduler.stash_chunked_request(req)
 
@@ -1045,7 +1044,6 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         dec_sb.reqs = [dec_bidir, dec_causal]
         dec_sb.has_bidir_reqs = True
         dec_sb.device = "cpu"
-        dec_sb.enable_overlap = True
         dec_sb.model_config = SimpleNamespace(is_encoder_decoder=False)
         dec_sb.spec_algorithm = SimpleNamespace(is_none=lambda: True)
         dec_sb.hisparse_coordinator = None

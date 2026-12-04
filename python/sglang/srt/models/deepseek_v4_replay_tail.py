@@ -148,6 +148,7 @@ class DecoderReplayTail:
         row_step: int,
         max_rows: int,
     ) -> None:
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self._model = model
         self._layer_ids = layer_ids
         self._layers = None
@@ -240,7 +241,7 @@ class DecoderReplayTail:
             )
         if scattered is not None:
             _, dp_rows, can_replay = scattered
-        elif get_moe_a2a_backend().is_none() and forward_batch.is_extend_in_batch:
+        elif self.moe_a2a_backend.is_none() and forward_batch.is_extend_in_batch:
             dp_rows = forward_batch.global_late_layer_num_tokens_cpu
             can_replay = forward_batch.global_late_layer_tail_graph_compatible
         else:
@@ -268,7 +269,7 @@ class DecoderReplayTail:
         prefill graph disabled."""
         if (
             get_parallel().attn_dp_size == 1
-            or get_moe_a2a_backend().is_none()
+            or self.moe_a2a_backend.is_none()
             or not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
             or not forward_batch.is_extend_in_batch
             or tail_in_graph
@@ -317,7 +318,7 @@ class DecoderReplayTail:
             # An idle DP rank runs the extend's graph, with no rows of its own.
             forward_batch = copy.copy(forward_batch)
             forward_batch.forward_mode = ForwardMode.EXTEND
-        gather = dp_rows is not None and get_moe_a2a_backend().is_none()
+        gather = dp_rows is not None and self.moe_a2a_backend.is_none()
         # Ranks in the DP layout the MoE sees: all of them when it gathers.
         layout = None if dp_rows is None else (len(dp_rows) if gather else 1)
         gather_ids = gather and self._model.late_layer_vl_routing
@@ -453,7 +454,7 @@ class DecoderReplayTail:
             forward_batch.forward_mode = ForwardMode.EXTEND
         tail_batch = copy.copy(forward_batch)
         tail_batch.global_num_token_non_padded_cpu = positions.shape[0]
-        gather = dp_rows is not None and get_moe_a2a_backend().is_none()
+        gather = dp_rows is not None and self.moe_a2a_backend.is_none()
         if input_ids_global is None or gather:
             input_ids_global = input_ids if not gather else None
         saved_dp = None

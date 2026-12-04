@@ -39,8 +39,15 @@ from sglang.srt.disaggregation.kv_events import (
 )
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
+from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.managers.mm_cache_proof import (
+    MM_PAGE_NAMESPACE,
+    MM_PAGE_PROOF_NAMESPACE,
+    MediaCacheProof,
+)
+from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -53,6 +60,7 @@ from sglang.srt.managers.req_types import (
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
+    media_kv_namespace_identities,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -61,6 +69,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
 from sglang.srt.multimodal.cache.digest import structured_digest
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     APIServerReqTimeStats,
@@ -304,6 +313,7 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    dllm_config: Optional[DllmConfig] = None
 
     def __init__(
         self,
@@ -467,8 +477,10 @@ class Req(ReqDllmMixin):
             extra_key = _escape_causal_extra_key(extra_key)
 
         self.extra_key = extra_key
-        self.cache_salt = cache_salt or None
-        self._user_cache_salt = self.cache_salt
+        self._user_cache_salt = cache_salt or None
+        self.mm_cache_proof: Optional[MediaCacheProof] = None
+        self.media_prefix_enabled = False
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         self.lora_id = lora_id
         self.routing_key = routing_key
 
@@ -502,6 +514,8 @@ class Req(ReqDllmMixin):
 
         # For multimodal inputs
         self.multimodal_inputs: Optional[MultimodalInputs] = None
+        # Raw client ids are not range-checked and may hold sentinel ids without media.
+        self.bind_multimodal_cache_namespace()
         # Pre-computed multimodal prompt token counts; populated on the prefill
         # node and transferred to decode via the metadata buffer in disagg (PD) mode.
         self.mm_image_tokens: int = 0
@@ -522,6 +536,15 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # PP external linker: the prefix PP0 found restorable on every stage,
+        # which later stages reuse instead of probing the store. None outside PP.
+        self.external_cache_hit_length: Optional[int] = None
+        self.pp_external_boundary_frozen = False
+        # Where the part of that prefix PP0 found in the store starts, or None.
+        self.external_cache_store_start: Optional[int] = None
+        # Prefix end whose load verdict the PP ring still owes this request.
+        self.pp_linker_verdict_end = 0
+        self.pp_linker_verdict_pending = False
         # The branching point seqlen to track mamba state. If set, given by prefix
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
@@ -531,6 +554,8 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # Prefix end restorable from the external store, looked up once for ranking.
+        self.external_hit_end: Optional[int] = None
         # gamma-Ada step clock when a sort pass first saw it (tp or pp > 1); kept on retraction.
         self.uniboost_first_seen_step: Optional[int] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
@@ -738,6 +763,9 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Its last KV send is with the KV manager, queued when decode's transfer
+        # info arrives.
+        self.kv_sent_on_transfer_info = False
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
@@ -905,7 +933,7 @@ class Req(ReqDllmMixin):
             )
         self.spec_cap_lens_histogram[cap_len] += 1
 
-    def extend_image_inputs(self, image_inputs):
+    def extend_image_inputs(self, image_inputs, *, cache_page_size: int = 0):
         if self.mm_token_counts_ready:
             image_tokens, audio_tokens, video_tokens = (
                 image_inputs.compute_mm_token_counts()
@@ -919,20 +947,61 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = image_inputs
         else:
             self.multimodal_inputs.merge(image_inputs)
-        self.bind_multimodal_cache_namespace()
+        self.bind_multimodal_cache_namespace(cache_page_size=cache_page_size)
 
-    def bind_multimodal_cache_namespace(self) -> None:
-        """Protect KV lookup with full identities, not partial pad-token matches.
+    def _plain_cache_salt(self) -> Optional[str]:
+        # Caller-supplied salts must stay outside the cache-only token domain.
+        salt = self._user_cache_salt
+        if salt and salt.startswith((MM_PAGE_NAMESPACE, "sglang-mm-v1:")):
+            return MM_PAGE_NAMESPACE + "user:" + salt
+        return salt
 
-        A media span can contain only one token, so even wide pad sentinels
-        cannot carry its entire digest. Scope both the radix tree and storage
-        to the ordered media identities. This deliberately gives up text-prefix
-        sharing across different media while preserving same-media reuse.
-        """
-        if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
-            identities = tuple(
-                item.cache_key for item in self.multimodal_inputs.mm_items
+    def cache_key_token_ids(self, token_ids: array) -> array:
+        """Project an absolute prefix for KV matching; never change model inputs."""
+        if self.mm_cache_proof is None:
+            return token_ids
+        return self.mm_cache_proof.apply(token_ids)
+
+    def bind_multimodal_cache_namespace(self, *, cache_page_size: int = 0) -> None:
+        """Bind request or prefix identities for the active cache backend."""
+        self.mm_cache_proof = None
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
+        if items and (
+            envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+            or self.session is not None
+            or self.session_id is not None
+            or self.input_embeds is not None
+            or self.positional_embed_overrides is not None
+            or not self.multimodal_inputs.has_causal_image_positions
+        ):
+            identities = tuple(item.cache_key for item in items)
+        else:
+            if (
+                items
+                and self.media_prefix_enabled
+                and self.multimodal_inputs.causal_media_prefix
+            ):
+                prefix = media_prefix_for_prompt(self.origin_input_ids, items)
+                if prefix is not None:
+                    self.media_prefix_identity = prefix
+                    self.cache_salt = self._plain_cache_salt()
+                    return
+            if items and cache_page_size:
+                self.mm_cache_proof = MediaCacheProof.build(
+                    self.origin_input_ids, items, cache_page_size
+                )
+                if self.mm_cache_proof is not None:
+                    self.cache_salt = MM_PAGE_PROOF_NAMESPACE + (
+                        self._user_cache_salt or ""
+                    )
+                    return
+            identities = media_kv_namespace_identities(
+                input_ids=self.origin_input_ids, mm_items=items
             )
+        if identities is None:
+            self.cache_salt = self._plain_cache_salt()
+        else:
             self.cache_salt = (
                 "sglang-mm-v1:"
                 + structured_digest((self._user_cache_salt, identities)).hex()
@@ -1032,6 +1101,12 @@ class Req(ReqDllmMixin):
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
 
+    def get_extend_ids(self) -> array:
+        """``get_fill_ids()[prefix_len:]`` without first copying the prefix.
+        ``extend_end`` can run past the array (mix_with_running,
+        convert_decode_to_extend); the slice clamps as ``get_fill_ids`` does."""
+        return self.full_untruncated_fill_ids[self.prefix_len : self.extend_end]
+
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
         appending only the new output tokens.
@@ -1128,6 +1203,11 @@ class Req(ReqDllmMixin):
                     self.multimodal_inputs.mrope_positions, len(self.output_ids)
                 )
             )
+
+    def pp_linker_owed_verdict_end(self) -> int:
+        if self.external_cache_store_start is None:
+            return 0
+        return self.external_cache_hit_length or 0
 
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
@@ -1435,6 +1515,7 @@ class Req(ReqDllmMixin):
         self.last_node = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.external_hit_end = None
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
@@ -1452,6 +1533,9 @@ class Req(ReqDllmMixin):
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        # A retracted request may load its published boundary again.
+        self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
+        self.pp_linker_verdict_pending = False
 
         # When using input_embeds, we cannot easily mix the original input embeddings
         # with the newly generated output token IDs during re-prefill of retracted request.
@@ -1593,6 +1677,13 @@ class Req(ReqDllmMixin):
         # Session requests share historical multimodal inputs with their prior
         # request. The session owns and releases those features when it closes.
         self.release_mm_inputs_on_abort()
+        if (
+            self.dllm_config is not None
+            and self.session is not None
+            and not self.session.streaming
+            and self.session.turns.get(self.rid) is self
+        ):
+            self.session.turns.pop(self.rid, None)
         self.grammar = None
         self.origin_input_ids = array(
             "q", [0]

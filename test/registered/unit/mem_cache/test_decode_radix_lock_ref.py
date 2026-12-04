@@ -107,6 +107,7 @@ class MockReq:
         self.extra_key = None
         self.bidir_prefix_len = -1
         self.cache_salt = None
+        self.media_prefix_identity = None
         self._user_cache_salt = None
         self.prefix_len = 0
         self.priority = 0
@@ -600,7 +601,6 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             token_to_kv_pool_allocator=None,
             tree_cache=cache,
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=None,
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )

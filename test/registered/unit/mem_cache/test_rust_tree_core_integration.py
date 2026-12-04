@@ -62,6 +62,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.rust_tree_core import adapter as rust_adapter
 from sglang.srt.mem_cache.rust_tree_core.adapter import (
     RustUnifiedTreeCore,
     _tlru_float_config,
@@ -90,6 +91,10 @@ from sglang.srt.mem_cache.utils import (
     get_hash_str,
     get_storage_hash_str,
     hash_str_to_int64,
+)
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, publish, reset_context
@@ -219,6 +224,51 @@ def test_multimodal_hash_collision_does_not_reuse_image_kv(
     assert _path_indices(core, different.last_device_node).tolist() == list(
         range(text_hit_len)
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("page_size", [1, 4, 16])
+@pytest.mark.parametrize("is_eagle", [False, True])
+def test_media_query_identity_survives_partial_matches_and_node_splits(
+    backend, page_size, is_eagle
+):
+    """Full media history, not colliding token IDs, bounds each reusable prefix."""
+    core = _tree_core(
+        backend, page_size=page_size, is_eagle=is_eagle, enable_media_prefix=True
+    )
+    tokens = array("q", [7] * (32 + is_eagle))
+    first = MediaCacheSpan(5, 6, b"a" * 32)
+    second = MediaCacheSpan(19, 20, b"b" * 32)
+    original = MediaPrefixIdentity.from_spans([first, second])
+    key = RadixKey(tokens, is_bigram=is_eagle, media_identity=original)
+    _pump_insert(core, InsertParams(key=key, value=torch.arange(32)))
+
+    for spans, raw_hit in (
+        ([first, second], len(tokens)),
+        ([first, second, MediaCacheSpan(27, 28, b"c" * 32)], 27),
+        ([first, MediaCacheSpan(19, 20, b"b" * 31 + b"c")], 19),
+        ([MediaCacheSpan(5, 6, b"a" * 31 + b"b"), second], 5),
+        ([], 5),
+    ):
+        query = RadixKey(
+            tokens,
+            is_bigram=is_eagle,
+            media_identity=MediaPrefixIdentity.from_spans(spans),
+        )
+        expected = max(0, raw_hit - is_eagle) // page_size * page_size
+        assert core.match_full_device_prefix(query)[0] == expected
+        result = core.match_prefix(MatchPrefixParams(key=query))
+        assert result.device_prefix_len == expected
+        assert _path_indices(core, result.last_device_node).tolist() == list(
+            range(expected)
+        )
+        assert core.match_full_device_prefix(query)[0] == expected
+
+    # previous partial matches split nodes but must preserve the original full path
+    result = core.match_prefix(MatchPrefixParams(key=key))
+    assert result.device_prefix_len == 32
+    assert _path_indices(core, result.last_device_node).tolist() == list(range(32))
+    core.reset()
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -1918,6 +1968,121 @@ def test_dynamo_format_events_match_python_hashes_and_name_the_adapter():
     assert core.take_events() == [
         BlockRemoved(block_hashes=namespaced, medium=StorageMedium.GPU)
     ]
+
+
+@pytest.mark.parametrize("dynamo_format", [False, True])
+@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize(
+    "salt, request_salt, adapter",
+    [
+        (None, None, None),
+        ("tenant-a", "tenant-a", None),
+        (None, None, "adapter-a"),
+        ("tenant-a", "tenant-a", "adapter-a"),
+        # A multimodal namespace keeps the caller's own salt, or its absence.
+        ("sglang-mm-v1:00", "tenant-a", None),
+        ("sglang-mm-v1:00", None, "adapter-a"),
+    ],
+)
+def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
+    dynamo_format, is_eagle, salt, request_salt, adapter
+):
+    """A backup (tree node, native on Rust) and a prefetch (Python span rebuild)
+    give a page one wire identity, even on a non-publishing shard."""
+    lora_id = "a" * 32
+    extra_key = None if adapter is None else "user-" + lora_id
+    tokens = array("q", range(1, 9 + is_eagle))
+    namespace = dict(
+        extra_key=extra_key,
+        cache_salt=salt,
+        request_cache_salt=request_salt,
+        is_bigram=is_eagle,
+    )
+    key = RadixKey(tokens, **namespace)
+    storage_keys = get_storage_hash_str(key, page_size=2)
+    published_salt = request_salt if request_salt != salt else msgspec.UNSET
+    backups = {}
+    for backend in ("python", "rust"):
+        lora_names = KvEventLoraNames()
+        if adapter is not None:
+            lora_names.register(lora_id=lora_id, lora_name=adapter)
+            lora_names.register(SimpleNamespace(extra_key=extra_key, lora_id=lora_id))
+        core = _tree_core(
+            backend,
+            enable_kv_cache_events=False,
+            page_size=2,
+            dynamo_kv_event_format=dynamo_format,
+            kv_event_lora_names=lora_names,
+            is_eagle=is_eagle,
+        )
+        core.keep_request_cache_salt()  # As a publishing backend does at launch.
+        # Two inserts split the path, so the leaf links to a non-root parent.
+        parent = _pump_insert(
+            core,
+            InsertParams(key=key[:4], value=torch.arange(10, 14, dtype=torch.int64)),
+        ).last_device_node
+        leaf = _pump_insert(
+            core, InsertParams(key=key, value=torch.arange(10, 18, dtype=torch.int64))
+        ).last_device_node
+        backup = core.storage_event_metadata(parent) | core.storage_event_metadata(leaf)
+        assert list(backup) == storage_keys
+        assert {page.request_cache_salt for page in backup.values()} == {
+            published_salt if dynamo_format else msgspec.UNSET
+        }
+        for prefix_pages in range(4):
+            split = 2 * prefix_pages
+            # As the controller builds it, from the hit query's storage keys.
+            prefetch = core.kv_events.prefetch_storage_metadata(
+                RadixKey(tokens[split:], **namespace),
+                tokens[:split].tolist(),
+                storage_keys[prefix_pages - 1] if prefix_pages else None,
+                storage_keys=storage_keys[prefix_pages:],
+            )
+            assert prefetch == {
+                page: backup[page] for page in storage_keys[prefix_pages:]
+            }
+        assert core.take_events() == []
+        backups[backend] = backup
+    assert backups["rust"] == backups["python"]
+
+
+@pytest.mark.parametrize(
+    "events, publishing, kept",
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+def test_rust_core_keeps_caller_salt_only_for_events_or_a_publishing_backend(
+    events, publishing, kept
+):
+    core = _tree_core(
+        enable_kv_cache_events=events, page_size=2, dynamo_kv_event_format=True
+    )
+    if publishing:
+        core.keep_request_cache_salt()
+    key = RadixKey(
+        array("q", [1, 2, 3, 4]),
+        cache_salt="sglang-mm-v1:00",
+        request_cache_salt="tenant-a",
+    )
+    node = _pump_insert(
+        core, InsertParams(key=key, value=torch.arange(10, 14, dtype=torch.int64))
+    ).last_device_node
+    assert {
+        page.request_cache_salt for page in core.storage_event_metadata(node).values()
+    } == {"tenant-a" if kept else msgspec.UNSET}
+
+
+def test_rust_snapshot_skips_multimodal_routing_spans(monkeypatch):
+    """Identities drop the spans, so a dynamo-format snapshot never computes them."""
+
+    def fail(*args):
+        raise AssertionError("snapshot computed multimodal routing spans")
+
+    monkeypatch.setattr(rust_adapter, "mm_routing_spans", fail)
+    core = _tree_core(page_size=2, dynamo_kv_event_format=True)
+    node = _insert(core, [1, 2, 7, 8], [10, 11, 12, 13]).last_device_node
+    metadata = core.storage_event_metadata(node)
+    assert len(metadata) == 2
+    assert all(page.mm_routing_spans is None for page in metadata.values())
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
