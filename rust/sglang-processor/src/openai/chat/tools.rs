@@ -63,9 +63,7 @@ impl Tool {
 
     fn call_schema(&self) -> Value {
         let parameters = match &self.function.parameters {
-            Value::Object(parameters) if !parameters.is_empty() => {
-                Value::Object(parameters.clone())
-            }
+            parameters if is_python_truthy(parameters) => parameters.clone(),
             _ => json!({"type": "object", "properties": {}}),
         };
         json!({
@@ -244,6 +242,17 @@ fn contains_definitions(value: &Value) -> bool {
     }
 }
 
+fn is_python_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::slice;
@@ -373,6 +382,53 @@ mod tests {
                 "required": ["name", "parameters"]}}))
         );
         assert_eq!(constraint(&tools, json!("auto"), true), Ok(None));
+    }
+
+    #[test]
+    fn falsy_parameters_take_the_empty_object_schema() {
+        let empty_object = json!({"type": "object", "properties": {}});
+        let city = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        for (tool, parameters) in [
+            (json!({"function": {"name": "f"}}), &empty_object),
+            (tool("f", Value::Null), &empty_object),
+            (tool("f", json!({})), &empty_object),
+            (tool("f", json!(false)), &empty_object),
+            (tool("f", json!(true)), &json!(true)),
+            (tool("f", city.clone()), &city),
+        ] {
+            let schema = constraint(slice::from_ref(&tool), json!("required"), true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                &schema["items"]["anyOf"][0]["properties"]["parameters"], parameters,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn truthiness_follows_python() {
+        for falsy in [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(-0.0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(!is_python_truthy(&falsy), "{falsy}");
+        }
+        for truthy in [
+            json!(true),
+            json!(1),
+            json!(0.5),
+            json!(" "),
+            json!([0]),
+            json!({"a": null}),
+        ] {
+            assert!(is_python_truthy(&truthy), "{truthy}");
+        }
     }
 
     /// A required choice merges only `$defs`; a named one keeps both keys of its tool.
