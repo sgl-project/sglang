@@ -73,6 +73,8 @@ class InklingOutputParser:
         self._end_message_id = tokenizer.encode_special("end_message")
         self._thinking_id = tokenizer.encode_special("content_thinking")
         self._message_ids: list[int] = []
+        # Tokens after <|message_model|> while its content kind is still unknown.
+        self._header: list[int] | None = None
         self._streamed = ""
         self._held_reasoning = ""
         self._held_recovered = ""
@@ -205,6 +207,29 @@ class InklingOutputParser:
                 f"Generated token {token_id} is a reserved token of this checkpoint"
             )
         is_special = self._tml.tokenizer.is_special_token(token_id)
+        opener_id, text_kind_id = self._text_opener_ids
+        if self._header is not None:
+            # Between <|message_model|> and its content kind: the tokens are a
+            # header only if a kind follows. Hold them until that is known.
+            if not is_special:
+                self._header.append(token_id)
+                return
+            header, self._header = self._header, None
+            # TODO(seungwoos): a kindless message that ends without <|end_message|>
+            # (end of sampling, max_tokens) is still dropped; _flush sees no payload.
+            if token_id != self._end_message_id:
+                replay = [opener_id, *header, token_id]
+            elif header:
+                # The message closed without a kind, so it was a text block.
+                replay = [opener_id, text_kind_id, *header, token_id]
+            else:
+                replay = []
+            for replay_id in replay:
+                self._parse(replay_id, delta)
+            return
+        if token_id == opener_id and not self._message_ids:
+            self._header = []
+            return
         if self._in_unframed_text and is_special:
             # Inside a real text block TML reads most specials as text; the
             # sampler never emitted an opener here, so a special is framing.
