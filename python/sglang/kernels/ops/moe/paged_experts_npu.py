@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 _MAX_GROUP_ENTRIES = 256
 _INT64_MAX = (1 << 63) - 1
+_ACL_BASE_FORMATS = (0, 1, 2)  # NCHW, NHWC, ND
+_ACL_MEMCPY_HOST_TO_DEVICE = 1
+_ACL_MEMCPY_DEVICE_TO_HOST = 2
 
 # Maps host tensor storage data_ptr -> device virtual address (DVA) when
 # registered via MemFabric or ACL.
@@ -493,3 +496,135 @@ def npu_paged_experts_gather(
             )
             if status is not None and status != 0:
                 raise RuntimeError(f"MemFabric group_pack_copy failed: status={status}")
+
+
+def is_opaque_npu_tensor(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` resides on NPU in a non-ND opaque format (e.g. FRACTAL_NZ)."""
+    if tensor.device.type != "npu":
+        return False
+    fmt = int(torch.ops.npu.get_npu_format(tensor))
+    return fmt not in _ACL_BASE_FORMATS
+
+
+def get_npu_format(tensor: torch.Tensor) -> int:
+    """Return the ACL format integer of an NPU tensor (2 = ND, 29 = FRACTAL_NZ)."""
+    return int(torch.ops.npu.get_npu_format(tensor))
+
+
+def npu_storage_nbytes(tensor: torch.Tensor) -> int:
+    """Actual physical byte size of an NPU tensor's backing storage."""
+    if tensor.device.type != "npu":
+        return tensor.numel() * tensor.element_size()
+    try:
+        import torch_npu
+
+        storage_elems = int(torch_npu.get_storage_size(tensor))
+        nbytes = storage_elems * tensor.element_size()
+        if nbytes > 0:
+            return nbytes
+    except Exception:
+        pass
+    return int(tensor.untyped_storage().nbytes())
+
+
+def npu_row_nbytes(tensor: torch.Tensor) -> int:
+    """Physical bytes per expert row (axis 0) of an NPU tensor."""
+    if tensor.shape[0] == 0:
+        return 0
+    total = npu_storage_nbytes(tensor)
+    if total % tensor.shape[0] != 0:
+        raise RuntimeError(
+            f"Opaque NPU tensor storage ({total} bytes) is not evenly divisible by "
+            f"{tensor.shape[0]} expert slots"
+        )
+    return total // tensor.shape[0]
+
+
+def npu_copy_storage_d2h(
+    host_dst: torch.Tensor, gpu_src: torch.Tensor, num_rows: Optional[int] = None
+) -> None:
+    """Copy raw physical storage bytes of ``num_rows`` leading experts from NPU to CPU."""
+    import acl
+
+    rows = gpu_src.shape[0] if num_rows is None else num_rows
+    if rows == 0:
+        return
+    row_bytes = npu_row_nbytes(gpu_src)
+    total_bytes = rows * row_bytes
+    if total_bytes == 0:
+        return
+    torch.npu.current_stream(gpu_src.device).synchronize()
+    ret = acl.rt.memcpy(
+        host_dst.data_ptr(),
+        total_bytes,
+        gpu_src.untyped_storage().data_ptr(),
+        total_bytes,
+        _ACL_MEMCPY_DEVICE_TO_HOST,
+    )
+    if ret != 0:
+        raise RuntimeError(f"acl.rt.memcpy D2H failed with status={ret}")
+
+
+def npu_copy_storage_h2d(
+    gpu_dst: torch.Tensor,
+    host_src: torch.Tensor,
+    *,
+    num_rows: Optional[int] = None,
+    slot_offset: int = 0,
+    non_blocking: bool = False,
+) -> None:
+    """Copy raw physical storage bytes from CPU to NPU slot(s) without format conversion."""
+    import acl
+
+    rows = host_src.shape[0] if num_rows is None else num_rows
+    if rows == 0:
+        return
+    row_bytes = npu_row_nbytes(gpu_dst)
+    total_bytes = rows * row_bytes
+    if total_bytes == 0:
+        return
+    dst_ptr = gpu_dst.untyped_storage().data_ptr() + slot_offset * row_bytes
+    src_ptr = host_src.data_ptr()
+    stream = torch.npu.current_stream(gpu_dst.device)
+    if non_blocking:
+        stream_ptr = int(getattr(stream, "npu_stream", stream.cuda_stream))
+        ret = acl.rt.memcpy_async(
+            dst_ptr,
+            total_bytes,
+            src_ptr,
+            total_bytes,
+            _ACL_MEMCPY_HOST_TO_DEVICE,
+            stream_ptr,
+        )
+        if ret != 0:
+            raise RuntimeError(f"acl.rt.memcpy_async H2D failed with status={ret}")
+    else:
+        stream.synchronize()
+        ret = acl.rt.memcpy(
+            dst_ptr,
+            total_bytes,
+            src_ptr,
+            total_bytes,
+            _ACL_MEMCPY_HOST_TO_DEVICE,
+        )
+        if ret != 0:
+            raise RuntimeError(f"acl.rt.memcpy H2D failed with status={ret}")
+
+
+def npu_alloc_opaque_slot_table(
+    shape: Tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    npu_format: int,
+) -> torch.Tensor:
+    """Allocate a K-slot NPU tensor with the preserved ACL format descriptor."""
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
+
+    raw = torch.empty(shape, dtype=dtype, device=device)
+    try:
+        acl_fmt = NPUACLFormat(npu_format)
+    except ValueError:
+        acl_fmt = None
+    if acl_fmt is not None:
+        return npu_format_cast(raw, acl_fmt)
+    return torch.ops.npu.npu_format_cast(raw, npu_format)
