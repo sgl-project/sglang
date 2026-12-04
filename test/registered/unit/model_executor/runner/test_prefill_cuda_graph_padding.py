@@ -277,6 +277,23 @@ class TestFullPrefillGraphTailZeroingAndMultimodalGate(CustomTestCase):
 
         raw_gpu = torch.tensor([5], dtype=torch.int32)
         row_indices = torch.arange(16, dtype=torch.int32)
+
+        # 1. Primary path with precomputed pad_mask_gpu
+        pad_mask = row_indices >= raw_gpu
+        out_fast = torch.arange(32, dtype=torch.float32).view(8, 4)
+        out_fast[5:] = float("nan")
+        with prefill_graph_scope(
+            full_graph=True,
+            raw_num_tokens=None,
+            zero_padded_tail=True,
+            pad_mask_gpu=pad_mask,
+        ):
+            _zero_padded_tokens(out_fast, None)
+        self.assertTrue(torch.isfinite(out_fast).all())
+        self.assertTrue(torch.equal(out_fast[:5], torch.arange(20.0).view(5, 4)))
+        self.assertTrue(torch.all(out_fast[5:] == 0))
+
+        # 2. Fallback path via raw_num_tokens_gpu and row_indices_gpu
         out_2d = torch.arange(32, dtype=torch.float32).view(8, 4)
         out_2d[5:] = float("nan")
         out_3d = torch.ones((8, 2, 4), dtype=torch.float32)

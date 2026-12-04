@@ -1847,6 +1847,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 shape_inputs[name] = s[name][:bs]
         if self._full_cg_raw_num_tokens_gpu is not None:
             self._full_cg_raw_num_tokens_gpu.fill_(num_tokens)
+        if self._full_cg_pad_mask_gpu is not None:
+            self._full_cg_pad_mask_gpu[:num_tokens].zero_()
 
         registry = self.buffer_registry
 
