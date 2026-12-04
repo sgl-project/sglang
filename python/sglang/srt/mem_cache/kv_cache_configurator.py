@@ -40,9 +40,9 @@ from sglang.srt.configs.model_config import (
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
 )
+from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_verify_backend
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -3650,7 +3650,9 @@ class KVCacheConfigurator:
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
             # Only the Triton verify kernel writes the tuples.
-            and resolve_linear_attn_verify_backend().is_triton()
+            and model_execution_config(
+                ModelRole.TARGET
+            ).linear_attn_backends.verify.is_triton()
             and not get_memory().enable_unified_memory
             # The verify reshapes the batch to a fixed draft width.
             and read_ragged_verify_mode() is RaggedVerifyMode.STATIC

@@ -388,7 +388,12 @@ def _launch_argv(argv):
 
 # Recipes with CLI options only available on a model-support branch. A model
 # may have both parseable and branch-only recipes; parsing does not prove it runs.
-BRANCH_ONLY_CLI_MODES = {}
+BRANCH_ONLY_CLI_MODES = {
+    # --reasoning-parser qwen4 and --tool-call-parser qwen4 land with #55182.
+    "Qwen/Qwen4-35B-A3B": None,  # every recipe
+    "Qwen/Qwen4-35B-A3B-FP8": None,  # every recipe
+    "RadixArk/Qwen4-35B-A3B-NVFP4": None,  # every recipe
+}
 
 
 def _requires_branch_cli(model, entry):
