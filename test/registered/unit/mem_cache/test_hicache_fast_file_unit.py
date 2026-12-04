@@ -771,6 +771,15 @@ class TestMLAOwnerGating(FastFileTestBase):
 
 
 class TestMetadataCacheIntegration(FastFileTestBase):
+    def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
+        b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
+        self.assertTrue(b.set("k1", _t(50, fill=1)))
+        os.remove(b._page_path(b._get_suffixed_key("k1")))
+
+        self.assertTrue(b.set("k1", _t(50, fill=2)))
+
+        self.assertTrue(torch.all(b.get("k1", _t(50)) == 2))
+
     def test_rewrite_of_deleted_page_does_not_evict_another_page(self):
         backend = self.make_backend(
             max_size=128,
@@ -791,15 +800,6 @@ class TestMetadataCacheIntegration(FastFileTestBase):
         self.assertTrue(torch.equal(backend.get("retry", _t(64)), _t(64, fill=5)))
         self.assertEqual(backend._evictor.snapshot()["total_bytes"], 128)
         self.assertEqual(backend._evictor.snapshot()["pending_writes"], 0)
-
-    def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
-        b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
-        self.assertTrue(b.set("k1", _t(50, fill=1)))
-        os.remove(b._page_path(b._get_suffixed_key("k1")))
-
-        self.assertTrue(b.set("k1", _t(50, fill=2)))
-
-        self.assertTrue(torch.all(b.get("k1", _t(50)) == 2))
 
     def test_metadata_is_published_before_the_write_becomes_evictable(self):
         b = self.make_backend(
