@@ -190,8 +190,8 @@ class DecodeKVCacheOffloadManager:
 
     @staticmethod
     def _slice_token_span(
-        origin_input_ids: list[int],
-        output_ids: list[int],
+        origin_input_ids,
+        output_ids,
         start: int,
         end: int,
     ) -> list[int]:
@@ -199,10 +199,10 @@ class DecodeKVCacheOffloadManager:
         copying the full prompt."""
         n_in = len(origin_input_ids)
         if start >= n_in:
-            return output_ids[start - n_in : end - n_in]
+            return list(output_ids[start - n_in : end - n_in])
         if end <= n_in:
-            return origin_input_ids[start:end]
-        return origin_input_ids[start:] + output_ids[: end - n_in]
+            return list(origin_input_ids[start:end])
+        return list(origin_input_ids[start:]) + list(output_ids[: end - n_in])
 
     def _resolve_offload_transfers(
         self, virtual_indices: torch.Tensor
@@ -234,7 +234,13 @@ class DecodeKVCacheOffloadManager:
         if self.cache_controller is None or self.decode_host_mem_pool is None:
             return False
 
-        if req.kv.req_pool_idx == -1 or len(req.output_ids) == 0:
+        finished_len = getattr(req, "finished_len", None)
+        output_ids = (
+            req.output_ids[:finished_len]
+            if isinstance(finished_len, int)
+            else req.output_ids
+        )
+        if req.kv.req_pool_idx == -1 or len(output_ids) == 0:
             return False
 
         token_indices = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
@@ -246,15 +252,31 @@ class DecodeKVCacheOffloadManager:
         prefill_offloaded_len = self._prefill_offloaded_len(req)
         state = self.offloaded_state.get(req)
         inc_len = state.inc_len if state is not None else 0
-        incremental_total = (
-            len(req.origin_input_ids) + len(req.output_ids) - 1 - prefill_offloaded_len
-        )
+        valid_seq_len = len(req.origin_input_ids) + len(output_ids) - 1
+        if req.finished() and get_serving().strip_thinking_cache:
+            owned_kv_len_fn = getattr(req, "owned_kv_len", None)
+            if callable(owned_kv_len_fn):
+                owned_len = owned_kv_len_fn()
+                if isinstance(owned_len, int):
+                    valid_seq_len = min(valid_seq_len, owned_len)
+        incremental_total = valid_seq_len - prefill_offloaded_len
         incremental_new = incremental_total - inc_len
         align = self.page_size if req.finished() else self.offload_stride
         incremental_aligned_len = incremental_new // align * align
 
         if incremental_aligned_len <= 0:
             return False
+
+        # Avoid per-step GPU->int64 casts and log storms when host memory is full.
+        available_fn = getattr(self.decode_host_mem_pool, "available_size", None)
+        if callable(available_fn):
+            avail = available_fn()
+            if isinstance(avail, int) and avail < incremental_aligned_len:
+                logger.debug(
+                    f"Deferring decode offload for request {req.rid}: "
+                    f"need {incremental_aligned_len} host tokens, {avail} available"
+                )
+                return False
 
         lookahead = int(self.is_eagle)
         if state is None:
@@ -273,7 +295,7 @@ class DecodeKVCacheOffloadManager:
         start = prefill_offloaded_len + state.inc_len
         end = start + incremental_aligned_len
         incremental_tokens = self._slice_token_span(
-            req.origin_input_ids, req.output_ids, start, end + lookahead
+            req.origin_input_ids, output_ids, start, end + lookahead
         )
         incremental_indices = token_indices[start:end].to(torch.int64)
         device_indices, pool_transfers = self._resolve_offload_transfers(
@@ -315,30 +337,42 @@ class DecodeKVCacheOffloadManager:
         if self.cache_controller is not None:
             self.cache_controller.start_writing()
 
-    def check_offload_progress(self):
+    def check_offload_progress(self, *, blocking: bool = False):
         """Check the progress of offload from device to host and backup from host to storage."""
         cc = self.cache_controller
 
-        qsizes = torch.tensor(
-            [
-                len(cc.ack_write_queue),
-                cc.ack_backup_queue.qsize(),
-            ],
-            dtype=torch.int,
-        )
-        if self.tp_world_size > 1:
+        if blocking:
+            n_write_local = len(cc.ack_write_queue)
+        else:
+            n_write_local = 0
+            for ack in cc.ack_write_queue:
+                query = getattr(ack.finish_event, "query", None)
+                if query is not None and not query():
+                    break
+                n_write_local += 1
+        n_backup_local = cc.ack_backup_queue.qsize()
+
+        if self.tp_world_size == 1:
+            if n_write_local == 0 and n_backup_local == 0:
+                return
+            n_write, n_backup = n_write_local, n_backup_local
+        else:
+            qsizes = torch.tensor(
+                [n_write_local, n_backup_local],
+                dtype=torch.int,
+            )
             torch.distributed.all_reduce(
                 qsizes, op=torch.distributed.ReduceOp.MIN, group=self.tp_group
             )
+            n_write, n_backup = map(int, qsizes.tolist())
 
-        n_write, n_backup = map(int, qsizes.tolist())
         self._check_offload_progress(n_write)
         self._check_backup_progress(n_backup)
 
     def drain_before_retraction(self):
         """Drain offloads, then refuse retraction on every rank if any rank still tracks a D2H copy."""
         self.flush_offloads()
-        self.check_offload_progress()
+        self.check_offload_progress(blocking=True)
         cc = self.cache_controller
         # Retraction frees the device KV these copies read. Storage backups read only
         # host memory, so they do not count.

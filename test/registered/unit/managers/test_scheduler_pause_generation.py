@@ -76,6 +76,9 @@ class _PendingCopy:
     def __init__(self):
         self.done = False
 
+    def query(self):
+        return self.done
+
     def synchronize(self):
         self.done = True
 
