@@ -407,6 +407,7 @@ class WeightCacheDaemon:
             attn_cp_size=self.attn_cp_size,
             moe_dense_tp_size=self.moe_dense_tp_size,
             moe_a2a_backend=self.moe_a2a_backend,
+            moe_runner_backend=get_exec().moe.moe_runner_backend,
             quant_method=quant_method,
             quant_config_hash=hash_quant_config(quant_config),
             dtype=str(model_config.dtype),
@@ -431,11 +432,17 @@ class WeightCacheDaemon:
         tic = time.perf_counter()
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
+        from sglang.srt.model_loader.loader import resolve_model_shared_experts
+        from sglang.srt.runtime_context import get_model
+
+        # No runner selects this model's values: bind its layout for the build.
+        shared_experts = resolve_model_shared_experts(model_config, load_config)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
-        self.model = loader.load_model(
-            model_config=model_config,
-            device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
-        )
+        with get_model().override(shared_experts=shared_experts):
+            self.model = loader.load_model(
+                model_config=model_config,
+                device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
+            )
 
         elapsed = time.perf_counter() - tic
         logger.info(
