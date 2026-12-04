@@ -30,6 +30,7 @@ import logging
 import os
 import pickle
 import sys
+import threading
 import warnings
 import weakref
 from collections import namedtuple
@@ -151,6 +152,210 @@ class P2PWork:
     def wait(self) -> None:
         if self.work is not None:
             self.work.wait()
+
+
+class _CPUWorkWaiter:
+    """Gloo receives progress through wait(), not necessarily is_completed()."""
+
+    def __init__(self, work: torch.distributed.Work):
+        self._work = work
+        self._done = threading.Event()
+        self._error = None
+        threading.Thread(target=self._wait, daemon=True).start()
+
+    def _wait(self) -> None:
+        try:
+            self._work.wait()
+        except Exception as exc:
+            self._error = exc
+        finally:
+            self._done.set()
+
+    def wait(self, block: bool) -> bool:
+        if not block and not self._done.is_set():
+            return False
+        self._done.wait()
+        if self._error is not None:
+            raise self._error
+        return True
+
+
+class TensorDictRecvHandle:
+    """Receive tensors using the existing send_tensor_dict wire format.
+
+    Only CPU metadata waits run on helper threads. The caller must progress and
+    finish the handle on its communication stream: CUDA Work.wait() establishes
+    stream dependencies, rather than proving the tensors are ready on the host.
+    Optional TP reconstruction must use a communicator separate from forward.
+    """
+
+    _MAX_METADATA_BYTES = 64 * 1024 * 1024
+
+    def __init__(
+        self,
+        coordinator: "GroupCoordinator",
+        src: int,
+        tag: int = 0,
+        all_gather_group: Optional["GroupCoordinator"] = None,
+        batch_p2p: bool = False,
+    ):
+        self._coordinator = coordinator
+        self._all_gather_group = all_gather_group
+        self._gather_shapes = {}
+        self._batch_p2p = batch_p2p
+        self._tag = tag
+        # src is group-local; torch.distributed P2P requires the global rank.
+        self._src_global_rank = coordinator.ranks[src]
+        self._metadata_size_tensor = torch.empty(1, dtype=torch.long, device="cpu")
+        self._serialized_metadata_tensor = None
+        # Allocated receive buffers do not imply payload completion.
+        self._received_tensor_dict = None
+        self._payload_recv_works = []
+        # CUDA waits establish stream dependencies, not host-visible completion.
+        self._payload_waits_issued = False
+        self._metadata_recv_waiter = self._post_metadata_recv(
+            self._metadata_size_tensor
+        )
+
+    def _post_metadata_recv(self, tensor: torch.Tensor) -> _CPUWorkWaiter:
+        """Post a CPU receive for the metadata length or serialized bytes."""
+        return _CPUWorkWaiter(
+            torch.distributed.irecv(
+                tensor,
+                src=self._src_global_rank,
+                group=self._coordinator.cpu_group,
+                tag=self._tag,
+            )
+        )
+
+    def _progress_metadata(self, block: bool) -> bool:
+        """Receive/decode metadata, allocate buffers and post payload receives."""
+        if self._received_tensor_dict is not None:
+            return True
+        if self._serialized_metadata_tensor is None:
+            if not self._metadata_recv_waiter.wait(block):
+                return False
+            metadata_size_bytes = int(self._metadata_size_tensor.item())
+            if not 0 < metadata_size_bytes <= self._MAX_METADATA_BYTES:
+                raise RuntimeError(
+                    f"Invalid tensor-dict metadata size: {metadata_size_bytes}"
+                )
+            self._serialized_metadata_tensor = torch.empty(
+                metadata_size_bytes, dtype=torch.uint8, device="cpu"
+            )
+            self._metadata_recv_waiter = self._post_metadata_recv(
+                self._serialized_metadata_tensor
+            )
+        if not self._metadata_recv_waiter.wait(block):
+            return False
+
+        metadata_entries = pickle.loads(
+            self._serialized_metadata_tensor.numpy().tobytes()
+        )
+        if not isinstance(metadata_entries, list):
+            raise RuntimeError("Tensor-dict metadata must be a list")
+        received_tensor_dict = {}
+        # Validate and allocate the whole message before posting any payload.
+        for entry in metadata_entries:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise RuntimeError("Invalid tensor-dict metadata entry")
+            key, value = entry
+            if key in received_tensor_dict:
+                raise RuntimeError(f"Duplicate tensor-dict metadata key: {key}")
+            received_tensor_dict[key] = (
+                torch.empty(
+                    value.size,
+                    dtype=value.dtype,
+                    device=(
+                        self._coordinator.device if value.device != "cpu" else "cpu"
+                    ),
+                )
+                if isinstance(value, TensorMetadata)
+                else value
+            )
+        payloads = []
+        for key, value in received_tensor_dict.items():
+            if isinstance(value, torch.Tensor) and value.numel():
+                gather_group = self._all_gather_group
+                if (
+                    gather_group is not None
+                    and value.numel() % gather_group.world_size == 0
+                ):
+                    self._gather_shapes[key] = value.shape
+                    value = value.reshape(gather_group.world_size, -1)[
+                        gather_group.rank_in_group
+                    ]
+                    received_tensor_dict[key] = value
+                payload_comm_group = (
+                    self._coordinator.cpu_group
+                    if value.is_cpu
+                    else self._coordinator.device_group
+                )
+                payloads.append((value, payload_comm_group))
+        if self._batch_p2p and payloads:
+            works = torch.distributed.batch_isend_irecv(
+                [
+                    torch.distributed.P2POp(
+                        torch.distributed.irecv,
+                        value,
+                        self._src_global_rank,
+                        group=group,
+                        tag=self._tag if value.is_cpu else 0,
+                    )
+                    for value, group in payloads
+                ]
+            )
+            self._payload_recv_works = [
+                P2PWork(work, value) for work, (value, _) in zip(works, payloads)
+            ]
+        else:
+            for value, group in payloads:
+                work = torch.distributed.irecv(
+                    value,
+                    src=self._src_global_rank,
+                    group=group,
+                    **({"tag": self._tag} if value.is_cpu else {}),
+                )
+                self._payload_recv_works.append(P2PWork(work, value))
+        self._received_tensor_dict = received_tensor_dict
+        return True
+
+    def poll_metadata_ready(self) -> bool:
+        """True means metadata is decoded and payload receives are posted.
+
+        Payload data may still be in flight; this does not wait for it.
+        """
+        return self._progress_metadata(block=False)
+
+    def wait(self) -> Dict[str, Any]:
+        """Wait for CPU payloads and order CUDA payloads on the current stream.
+
+        CUDA Work.wait() establishes stream dependencies without guaranteeing
+        host-visible GPU completion. The caller must use this handle on the same
+        communication stream and fence other consuming streams separately.
+        """
+        if not self._payload_waits_issued:
+            self._progress_metadata(block=True)
+            for item in self._payload_recv_works:
+                item.wait()
+            for key, shape in self._gather_shapes.items():
+                value = self._received_tensor_dict[key].contiguous()
+                output = torch.empty(shape, dtype=value.dtype, device=value.device)
+                gather_group = self._all_gather_group
+                # A CUDA coordinator's device group cannot gather CPU payloads.
+                work = torch.distributed.all_gather_into_tensor(
+                    output.view(-1),
+                    value,
+                    group=gather_group.cpu_group
+                    if value.is_cpu
+                    else gather_group.device_group,
+                    async_op=True,
+                )
+                work.wait()
+                self._received_tensor_dict[key] = output
+            self._payload_recv_works.clear()
+            self._payload_waits_issued = True
+        return self._received_tensor_dict
 
 
 def _split_tensor_dict(
@@ -379,6 +584,8 @@ class GroupCoordinator:
         if rank_offset > 0:
             group_ranks = [[r + rank_offset for r in ranks] for ranks in group_ranks]
         self.local_rank = local_rank
+        self.vpp_reverse_group = None
+        self.vpp_activation_tp_group = None
         self.device_group = None
         self.cpu_group = None
         # Which FlashInfer fusion workspace this group owns, or None when the
@@ -1935,9 +2142,12 @@ class GroupCoordinator:
         dst: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
         async_send: bool = False,
+        tag: int = 0,
+        batch_p2p: bool = False,
     ) -> Optional[List[P2PWork]]:
         """Send the input tensor dictionary.
         NOTE: `dst` is the local rank of the source rank.
+        `tag` separates CPU metadata/payloads; device payloads remain untagged.
         """
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
@@ -1967,8 +2177,11 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
-        p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
+        p2p_works = self.send_object(
+            metadata_list, dst=dst, async_send=async_send, tag=tag
+        )
 
+        payloads = []
         for tensor in tensor_list:
             if tensor.numel() == 0:
                 # Skip sending empty tensors.
@@ -1979,10 +2192,58 @@ class GroupCoordinator:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
             comm_group = metadata_group if tensor.is_cpu else group
-            work = send_func(tensor, self.ranks[dst], group=comm_group)
+            if batch_p2p:
+                payloads.append((tensor, comm_group))
+                continue
+            work = send_func(
+                tensor,
+                self.ranks[dst],
+                group=comm_group,
+                **({"tag": tag} if tensor.is_cpu else {}),
+            )
             if async_send:
                 p2p_works.append(P2PWork(work, tensor))
+        if payloads:
+            works = torch.distributed.batch_isend_irecv(
+                [
+                    torch.distributed.P2POp(
+                        torch.distributed.isend,
+                        tensor,
+                        self.ranks[dst],
+                        group=comm_group,
+                        tag=tag if tensor.is_cpu else 0,
+                    )
+                    for tensor, comm_group in payloads
+                ]
+            )
+            for work, (tensor, _) in zip(works, payloads):
+                if async_send:
+                    p2p_works.append(P2PWork(work, tensor))
+                else:
+                    work.wait()
         return p2p_works
+
+    def recv_tensor_dict_async(
+        self,
+        src: Optional[int] = None,
+        tag: int = 0,
+        all_gather_group: Optional["GroupCoordinator"] = None,
+        batch_p2p: bool = False,
+    ) -> TensorDictRecvHandle:
+        """Receive asynchronously, optionally reconstructing TP slices.
+
+        The sender and receiver must agree on the TP width and lane.
+        Use the same CPU tag on both sides; device payloads follow FIFO order.
+        """
+        if not torch.distributed.is_initialized() or self.world_size == 1:
+            raise RuntimeError("Async tensor-dict receive requires a distributed peer")
+        if src is None:
+            src = (self.rank_in_group - 1) % self.world_size
+        if not 0 <= src < self.world_size or src == self.rank_in_group:
+            raise ValueError(f"Invalid source rank ({src})")
+        return TensorDictRecvHandle(
+            self, src, tag=tag, all_gather_group=all_gather_group, batch_p2p=batch_p2p
+        )
 
     def recv_tensor_dict(
         self,
@@ -2237,6 +2498,11 @@ class GroupCoordinator:
         return tensor
 
     def destroy(self):
+        for name in ("vpp_activation_tp_group", "vpp_reverse_group"):
+            group = getattr(self, name, None)
+            if group is not None:
+                group.destroy()
+                setattr(self, name, None)
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:
@@ -3132,6 +3398,40 @@ def initialize_model_parallel(
         rank_offset=rank_offset,
         max_world_size=max_world_size,
     )
+
+    if (
+        pipeline_model_parallel_size == 2
+        and getattr(get_parallel(), "pp_virtual_stages", 1) > 1
+    ):
+        # PP2's forward and wraparound edges have the same peers. Separate NCCL
+        # communicators let each direction progress even when the other is
+        # waiting for a send that has not yet been submitted by the CPU.
+        _PP.vpp_reverse_group = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            group_name="vpp_pp_reverse",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+        activation_tp_ranks = [
+            list(range(start, start + attn_tp_size))
+            for start in range(0, world_size, attn_tp_size)
+        ]
+        _PP.vpp_activation_tp_group = init_model_parallel_group(
+            activation_tp_ranks,
+            get_world_group().local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            group_name="vpp_activation_tp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
 
     # The one-layer draft uses a singleton PP group; every rank creates all groups
     # because new_group is collective.
