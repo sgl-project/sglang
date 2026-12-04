@@ -614,5 +614,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "speculative_use_chain_top_p_sampling",
 )
 # fmt: on

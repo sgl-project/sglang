@@ -127,6 +127,15 @@ class Spec(msgspec.Struct):
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
         "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
     ] = False
+    speculative_use_chain_top_p_sampling: A[
+        bool,
+        "Sampled verify of a topk=1 EAGLE chain on CUDA SM90+ (no top-k, min-p, "
+        "per-request seed or rejection sampling; acceptance thresholds 1): one fused "
+        "kernel draws each verify row's top-p target sample with coins every "
+        "attention-TP rank derives alike, so the rank-0 broadcast of the result is "
+        "skipped. Same acceptance distribution as the default sampler, different "
+        "random draws; other batches keep the default sampler.",
+    ] = False
     speculative_token_map: A[
         Optional[str],
         "The path of the draft model's small vocab table.",
