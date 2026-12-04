@@ -451,6 +451,54 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 )
                 self.assertEqual(collapsed, ids)
 
+    def test_paddle_token_ids_keep_image(self):
+        from transformers import PaddleOCRVLImageProcessor as HFImageProcessor
+        from transformers import PaddleOCRVLProcessor
+
+        from sglang.srt.multimodal.processors.paddleocr_vlm import (
+            PaddleOCRVLImageProcessor,
+        )
+
+        tokenizer = _make_hf_processor(Qwen3VLProcessor, 16)._processor.tokenizer
+        start, image, end = "<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"
+        tokenizer.add_tokens([start, image, end], special_tokens=True)
+        tokenizer.image_token = image
+        tokenizer.image_token_id = tokenizer.convert_tokens_to_ids(image)
+        hf_processor = PaddleOCRVLProcessor(
+            image_processor=HFImageProcessor(), tokenizer=tokenizer
+        )
+        config = _qwen3_vl_config()
+        config.model_type = "paddleocr_vl"
+        ids = tokenizer.convert_tokens_to_ids([start, image, end])
+        (
+            config.vision_start_token_id,
+            config.image_token_id,
+            config.vision_end_token_id,
+        ) = ids
+        args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        reset_context()
+        publish(args, role="test")
+        processor = PaddleOCRVLImageProcessor(config, args, hf_processor, None)
+        self.addCleanup(processor.shutdown)
+        images = [Image.new("RGB", (64, 64))]
+        output = asyncio.run(
+            processor.process_mm_data_async(
+                images, ids, GenerateReqInput(input_ids=ids, image_data=images)
+            )
+        )
+        self.assertEqual(len(output.mm_items), 1)
+        ((first, last),) = output.mm_items[0].offsets
+        self.assertEqual(
+            output.input_ids[first : last + 1], [ids[1]] * (last - first + 1)
+        )
+
     def test_serving_output_matches_legacy_processor(self):
         """A model moved to token space must hand the scheduler the legacy output.
 
