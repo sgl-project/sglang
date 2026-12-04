@@ -70,7 +70,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
@@ -120,6 +120,8 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     intent); ``aux_xfers`` the staged transfers and riding sidecars; all are
     freed at the storage-write ack (host memory is never a cache tier).
     ``keys_by_pool`` are the keys the write stores, learned at the ack.
+    ``kv_event_metadata`` is captured at staging, while the node still
+    exists, for intents that make a page ready on a publishing shard.
     """
 
     intent: _UnifiedBackupIntent
@@ -128,6 +130,7 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     lock_params: DecLockRefParams
     occupied_units: int
     keys_by_pool: dict[PoolName, list[str]]
+    kv_event_metadata: Optional[dict] = None
 
 
 class _StagedPrefetch(msgspec.Struct):
@@ -146,6 +149,7 @@ class _StagedPrefetch(msgspec.Struct):
     aux_xfers: list[PoolTransfer]
     hash_values: list[str]
     operation_id: int
+    request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
@@ -292,7 +296,7 @@ class BufferModePipeline:
         cache: UnifiedRadixCache,
         swa_component: Optional[SWAComponent],
         write_backlog_cap: int,
-        max_context_len: int = 0,
+        context_length: int = 0,
         *,
         further_window_components: Sequence[SWAComponent] = (),
     ):
@@ -320,16 +324,16 @@ class BufferModePipeline:
             0,
             min(
                 int(envs.SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP.get() * full_pool.size),
-                full_pool.size - max_context_len,
+                full_pool.size - context_length,
             ),
         )
         if self.anchor_lock_cap_tokens == 0:
             logger.warning(
                 "BufferModePipeline anchor_lock_cap_tokens=0 (pool=%d, "
-                "max_context_len=%d): every prefetch launches with its splice "
+                "context_length=%d): every prefetch launches with its splice "
                 "base unpinned. Shrink --context-length or grow the KV pool.",
                 full_pool.size,
-                max_context_len,
+                context_length,
             )
         else:
             logger.info(
@@ -538,11 +542,10 @@ class BufferModePipeline:
             state.parent_node_id, ()
         ):
             return True
-        if (
-            state.parent_last_hash is not None
-            and self._cache.storage_existence_cache.pool(PoolName.KV).contains(
-                state.parent_last_hash
-            )
+        # A head split off a node in flight has no in-flight entry of its own:
+        # its pages ride the original node's write.
+        if state.parent_last_hash is not None and self._pool_covered(
+            PoolName.KV, [state.parent_last_hash]
         ):
             return True
         return any(
@@ -1157,6 +1160,19 @@ class BufferModePipeline:
             lock_params=lock_params,
             occupied_units=occupied_units,
             keys_by_pool=keys_by_pool,
+            # Trailing-window writes (SWA, Mamba) skip identities: the writes that make
+            # a page ready, KV or an all-pages pool beside a logical KV, carry them.
+            kv_event_metadata=(
+                cache.storage_kv_event_metadata(snapshot.node_id)
+                if cache.builds_storage_kv_event_metadata
+                and (
+                    intent.pool == PoolName.KV
+                    or any(
+                        t.hit_policy != PoolHitPolicy.TRAILING_PAGES for t in transfers
+                    )
+                )
+                else None
+            ),
         )
         self.write_staged_tokens_ += occupied_units
         self._release_queued_span(intent)
@@ -1210,12 +1226,17 @@ class BufferModePipeline:
                 prefix_keys = self._cache.cache_controller.extend_storage_prefix(
                     prefix_keys, snapshot.hash_values[:skipped_pages]
                 )
+        # Passed only when present, keeping every other call shape.
+        event_kwargs = {}
+        if entry.kv_event_metadata is not None:
+            event_kwargs["kv_event_metadata"] = entry.kv_event_metadata
         operation_id = self._cache.cache_controller.write_storage(
             entry.host_indices,
             snapshot.key.token_ids,
             hash_value,
             prefix_keys,
             extra_pools=storage_xfers or None,
+            **event_kwargs,
         )
         self.ongoing_backup[operation_id] = entry
 
@@ -1578,6 +1599,7 @@ class BufferModePipeline:
             extra_key=f.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=f.cache_salt,
+            request_cache_salt=f.request_cache_salt,
         )
         matched_len, node_id = self._match_full_device_anchor(key)
         if matched_len < f.matched_len:
@@ -1838,6 +1860,7 @@ class BufferModePipeline:
             ),
             extra_key=key.extra_key,
             cache_salt=key.cache_salt,
+            request_cache_salt=key.request_cache_salt,
             matched_len=len(prefix_tokens),
             num_tokens=num_tokens,
             occupied_tokens=occupied_tokens,

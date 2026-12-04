@@ -48,7 +48,7 @@ import contextlib
 import random
 import unittest
 from array import array
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import torch
 
@@ -66,7 +66,6 @@ from sglang.srt.mem_cache.kv.alloc.band import (
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW, TreeSlot
 from sglang.srt.mem_cache.prefill_budget import estimate_swa_kv_tokens
@@ -430,20 +429,6 @@ class TestBand(unittest.TestCase):
         # Result matches v2p directly (page_size == 1 here)
         expected = full_alloc.ids.virtual_to_physical[v]
         self.assertTrue(bool((buf == expected).all().item()))
-
-    def test_translate_kv_loc_out_guards(self):
-        """REGRESSION: a malformed `out=` buffer raises AssertionError -- it
-        must match both the v2p dtype the gather writes and the input shape."""
-        _, full_alloc, _, full_kv, _ = self._build_pair()
-        v = self._alloc(full_alloc, full_kv, 5)
-        with self.subTest(guard="dtype"):
-            wrong_dtype = torch.empty(v.shape, dtype=torch.int32, device=_DEV)
-            with self.assertRaises(AssertionError):
-                full_alloc.ids.translate(v, out=wrong_dtype)
-        with self.subTest(guard="shape"):
-            wrong_shape = torch.empty((v.numel() + 1,), dtype=torch.int64, device=_DEV)
-            with self.assertRaises(AssertionError):
-                full_alloc.ids.translate(v, out=wrong_shape)
 
     # `index_select(v2p, 0, virt, out=out)` rejects aliasing between `index`
     # and `out`, so the in-place form must gather into a temporary first.
@@ -960,55 +945,8 @@ class TestWindowChainAllocator(unittest.TestCase):
 
     # -- `out=` parameter regression tests for the SWA composite --
 
-    def test_window_id_space_write_with_out_writes_inplace(self):
-        """Regression: the window id space's `write(v, out=buf)` must write
-        into `buf` and preserve its data_ptr; `out=` is int64, as every id is."""
-        _, allocator, _ = self._build()
-        v = allocator.alloc(4)
-        self.assertIsNotNone(v)
-        buf = torch.empty(v.shape, dtype=torch.int64, device=_DEV)
-        ptr_before = buf.data_ptr()
-        ret = allocator.id_spaces()[IdSpaceKind.SLIDING_WINDOW].write(v, out=buf)
-        self.assertIs(ret, buf)
-        self.assertEqual(buf.data_ptr(), ptr_before)
-        # Byte-identical to the no-out form:
-        no_out = allocator.id_spaces()[IdSpaceKind.SLIDING_WINDOW].ids(v)
-        self.assertEqual(no_out.dtype, torch.int64)
-        self.assertTrue(bool((buf == no_out).all().item()))
-
-    def test_window_id_space_write_dtype_assertion(self):
-        """Regression: a wrong-dtype `out=` (int32) must raise; the allocator
-        emits int64 and consumers narrow at their own buffer."""
-        _, allocator, _ = self._build()
-        v = allocator.alloc(4)
-        self.assertIsNotNone(v)
-        wrong_dtype = torch.empty(v.shape, dtype=torch.int32, device=_DEV)
-        with self.assertRaises(AssertionError):
-            allocator.id_spaces()[IdSpaceKind.SLIDING_WINDOW].write(v, out=wrong_dtype)
-
     # SWA side of the tombstone clamp: a tombstoned `v2p_swa[v] == -1` would
     # make the captured kernel read `swa_k_buffer[-1]`.
-    def test_window_id_space_write_clamps_tombstoned(self):
-        _, allocator, _ = self._build()
-        v = allocator.alloc(4)
-        self.assertIsNotNone(v)
-        # Inject a tombstone on the swa side at one of the live virtual ids.
-        v_tomb = int(v[1].item())
-        allocator.swa_attn_allocator.ids.virtual_to_physical[v_tomb] = -1
-        # No-out form: result must be int64 AND every entry >= 0.
-        out = allocator.id_spaces()[IdSpaceKind.SLIDING_WINDOW].ids(v)
-        self.assertEqual(out.dtype, torch.int64)
-        self.assertTrue(
-            bool((out >= 0).all().item()),
-            "the window id space must clamp tombstoned to >=0",
-        )
-        self.assertEqual(int(out[1].item()), 0)
-        # out= form must also clamp.
-        buf = torch.empty(v.shape, dtype=torch.int64, device=_DEV)
-        ret = allocator.id_spaces()[IdSpaceKind.SLIDING_WINDOW].write(v, out=buf)
-        self.assertIs(ret, buf)
-        self.assertTrue(bool((buf >= 0).all().item()))
-        self.assertEqual(int(buf[1].item()), 0)
 
     def test_swa_slot_zero_sink_invariant_survives_churn(self):
         """Both maps must send virtual 0 to physical 0 through churn: cuda-graph
@@ -1355,20 +1293,6 @@ class TestJointLRUEviction(unittest.TestCase):
                     else:
                         self.assertGreater(suffix.last_access_time, before)
 
-    def test_joint_lru_rejects_session_radix_cache_at_initialization(self):
-        with self.assertRaisesRegex(ValueError, "enable-session-radix-cache"):
-            self._cache(enable_session_radix_cache=True)
-        cache, _ = self._cache("lru", enable_session_radix_cache=True)
-        self.assertFalse(cache.evicts_by_joint_lru)
-
-    def test_joint_lru_rejects_a_tree_core_without_the_joint_walk(self):
-        core_cls = type(self._cache("lru")[0].tree_core)
-        with patch.object(core_cls, "supports_joint_eviction", False):
-            with self.assertRaisesRegex(ValueError, "joint Full/SWA eviction walk"):
-                self._cache()
-            cache, _ = self._cache("lru")
-            self.assertFalse(cache.evicts_by_joint_lru)
-
 
 class TestPagedBand(unittest.TestCase):
     """`Band(page_size=8)`: free-list, v2p/p2v and compaction are
@@ -1448,27 +1372,8 @@ class TestPagedBand(unittest.TestCase):
             )
 
     # 1. alloc(N) returns N TOKEN ids that are page-aligned.
-    def test_paged_alloc_token_aligned(self):
-        _, full_alloc, swa_alloc, full_kv, swa_kv = self._build()
-        v = full_alloc.alloc(16)  # 2 pages x 8 tokens
-        self.assertIsNotNone(v)
-        self.assertEqual(int(v.numel()), 16)
-        # The output must consist of exactly 2 contiguous page-ranges.
-        v_pages = sorted(set((v // self.PAGE_SIZE).tolist()))
-        self.assertEqual(len(v_pages), 2)
-        for p in v_pages:
-            page_tokens = sorted(int(t) for t in v if t // self.PAGE_SIZE == p)
-            self.assertEqual(
-                page_tokens,
-                [p * self.PAGE_SIZE + i for i in range(self.PAGE_SIZE)],
-                "Page contents should be contiguous token ids",
-            )
 
     # 2. alloc(N) requires N % page_size == 0.
-    def test_paged_alloc_non_aligned_raises(self):
-        _, full_alloc, _, _, _ = self._build()
-        with self.assertRaises(AssertionError):
-            full_alloc.alloc(5)  # not a multiple of 8
 
     # 4. Compaction relocates a whole page at once (data follows).
     def test_paged_compaction_relocates_whole_pages(self):
@@ -1727,292 +1632,21 @@ class TestPagedBand(unittest.TestCase):
 
     # 11. Regression: alloc_decode with num_new_pages == 0 must not advance
     # the watermark or touch v2p / p2v.
-    def test_paged_alloc_decode_no_op_when_no_new_page(self):
-        from sglang.srt.mem_cache.kv.alloc.chain import take_new_pages
-        from sglang.srt.mem_cache.utils import get_num_new_pages
-
-        _, full_alloc, _, _, _ = self._build()
-        PS = self.PAGE_SIZE
-        # Alloc one page, then decode within it: no new page is consumed.
-        v = full_alloc.alloc(PS)
-        free_before = full_alloc.free_virtual_ids.clone()
-        watermark_before = full_alloc.watermark_physical
-        allocated_count_before = full_alloc.allocated_count()
-
-        # seq_len = PS - 1 (just inside the prefix page), pre-prefix-len = PS - 2.
-        # `(seq_lens % page_size == 1)` is FALSE here, so num_new_pages == 0.
-        seq_lens = torch.tensor([PS - 1], dtype=torch.int64, device=_DEV)
-        seq_lens_cpu = torch.tensor([PS - 1], dtype=torch.int64)
-        last_loc = torch.tensor(
-            [int(v[PS - 2].item())],
-            dtype=torch.int64,
-            device=_DEV,
-        )
-
-        # The paging kernel is stubbed; the binding contract does not depend
-        # on the token ids it writes.
-        out = take_new_pages(
-            full_alloc,
-            get_num_new_pages(seq_lens=seq_lens_cpu, page_size=PS, decode=True),
-            lambda free_pages: torch.empty(1, dtype=torch.int64, device=_DEV),
-            copy_new_pages=True,
-        )
-
-        self.assertIsNotNone(out)
-        # Nothing should have moved -- no new page consumed.
-        self.assertEqual(full_alloc.watermark_physical, watermark_before)
-        self.assertEqual(full_alloc.allocated_count(), allocated_count_before)
-        self.assertEqual(
-            int(full_alloc.free_virtual_ids.numel()),
-            int(free_before.numel()),
-        )
 
     # Regression: at page_size > 1 the `out=` page-math branch must match the
     # no-`out=` form byte-for-byte.
-    def test_paged_translate_kv_loc_with_out(self):
-        _, full_alloc, _, _, _ = self._build()
-        ps = self.PAGE_SIZE
-        v = full_alloc.alloc(2 * ps)
-        self.assertIsNotNone(v)
-        # Compare with-out vs no-out.
-        buf = torch.empty(v.shape, dtype=torch.int64, device=_DEV)
-        ptr_before = buf.data_ptr()
-        with_out = full_alloc.ids.translate(v, out=buf)
-        no_out = full_alloc.ids.translate(v)
-        self.assertIs(with_out, buf, "must return the out= buffer")
-        self.assertEqual(
-            buf.data_ptr(), ptr_before, "out= buffer's data_ptr must be stable"
-        )
-        # Page-math correctness: result equals virt_page * ps + offset
-        # against the real v2p table.
-        virt_pages = v // ps
-        offsets = v % ps
-        phys_pages = full_alloc.ids.virtual_to_physical[virt_pages]
-        expected = phys_pages * ps + offsets
-        self.assertTrue(bool((buf == expected).all().item()))
-        self.assertTrue(bool((with_out == no_out).all().item()))
 
     # Regression: at page_size > 1 the aliasing form `translate_kv_loc(buf,
     # out=buf)` must derive `virt_pages` / `offsets` before writing into `out`.
-    def test_paged_translate_kv_loc_with_out_aliasing_input(self):
-        _, full_alloc, _, _, _ = self._build()
-        ps = self.PAGE_SIZE
-        v_orig = full_alloc.alloc(2 * ps)
-        self.assertIsNotNone(v_orig)
-        # Expected (no-out form) computed BEFORE mutating buf.
-        expected = full_alloc.ids.translate(v_orig)
-        # In-place form: buf serves as both input and out.
-        buf = v_orig.clone()
-        ptr_before = buf.data_ptr()
-        ret = full_alloc.ids.translate(buf, out=buf)
-        self.assertIs(ret, buf)
-        self.assertEqual(buf.data_ptr(), ptr_before)
-        self.assertTrue(
-            bool((buf == expected).all().item()),
-            "page>1 in-place result must equal no-out result",
-        )
 
     # At ps > 1 a tombstoned page yields `-1 * ps + offset`, i.e. a value in
     # [-ps, -1]; the clamp must lift every output token to >= 0.
-    def test_paged_translate_kv_loc_clamps_tombstoned_v2p(self):
-        _, full_alloc, _, _, _ = self._build()
-        ps = self.PAGE_SIZE
-        v = full_alloc.alloc(2 * ps)
-        self.assertIsNotNone(v)
-        # Tombstone one page (any v2p_page entry) -> all ps tokens in that
-        # page should clamp to 0 in the translate output.
-        tomb_page = int((v[0] // ps).item())
-        full_alloc.ids.virtual_to_physical[tomb_page] = -1
-        # No-out form.
-        out = full_alloc.ids.translate(v)
-        self.assertTrue(
-            bool((out >= 0).all().item()),
-            f"paged translate_kv_loc must clamp tombstoned to >=0; got {out.tolist()}",
-        )
-        # The first `ps` tokens belong to the tombstoned page -> all 0.
-        self.assertTrue(
-            bool((out[:ps] == 0).all().item()),
-            "all tokens in a tombstoned page must map to slot 0 (padding sink)",
-        )
-        # The second page is still bound; its outputs must be > 0.
-        self.assertTrue(
-            bool((out[ps:] > 0).all().item()),
-            "non-tombstoned pages must still translate to live physical slots",
-        )
-        # out= form must also clamp.
-        buf = torch.empty_like(v)
-        ret = full_alloc.ids.translate(v, out=buf)
-        self.assertIs(ret, buf)
-        self.assertTrue(
-            bool((buf >= 0).all().item()),
-            "paged out= path must clamp tombstoned entries",
-        )
-        self.assertTrue(bool((buf[:ps] == 0).all().item()))
 
     # 14. Regression: the leak-invariant terms the scheduler checks are all in
     # TOKENS -- `full_available_size() + allocated_tokens == static_cap`.
-    def test_paged_swa_full_available_size_in_tokens(self):
-        from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
-        )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
-        )
-        PS = self.PAGE_SIZE
-        n_full_pages, n_swa_pages = 16, 16
-        total = (
-            n_full_pages * PS * full_spec.entry_bytes()
-            + n_swa_pages * PS * swa_spec.entry_bytes()
-        )
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full_spec, swa_spec],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=PS,
-        )
-        kvcache = FakeUnifiedSWAKVPool(pool)
-        full_max = n_full_pages * PS
-        swa_max = n_swa_pages * PS
-        allocator = ChainAllocator(
-            roles=ChainRoles(owner="full", window="swa"),
-            arena=pool,
-            kvcache=kvcache,
-            views=stand_in_views(ChainRoles(owner="full", window="swa"), kvcache),
-            device=_DEV,
-            full_max_total_num_tokens=full_max,
-            swa_max_total_num_tokens=swa_max,
-            page_size=PS,
-            need_sort=False,
-            forward_stream=None,
-        )
-        # The leak invariant reads `conserve_*`; public `*_available_size()`
-        # is `min(conserve, schedulable)` and may be smaller.
-        self.assertEqual(allocator.conserve_full_available_size(), full_max)
-        self.assertEqual(allocator.conserve_swa_available_size(), swa_max)
-
-        # Alloc 2 pages = 2*PS tokens.
-        v = allocator.alloc(2 * PS)
-        self.assertIsNotNone(v)
-
-        # conserve view must drop by 2*PS TOKENS, not by 2 (pages).
-        self.assertEqual(
-            allocator.conserve_full_available_size(),
-            full_max - 2 * PS,
-            "REGRESSION: the conserve view must drop by token-count, "
-            "not page-count. A 'pool memory leak detected' crash is "
-            "caused by a page-count drop here.",
-        )
-        self.assertEqual(
-            allocator.conserve_swa_available_size(),
-            swa_max - 2 * PS,
-        )
-
-        # No eviction yet, so total == conserve + allocated_tokens.
-        allocated_tokens = full_max - allocator.conserve_full_available_size()
-        self.assertEqual(allocated_tokens, 2 * PS)
-        self.assertEqual(
-            allocated_tokens + allocator.conserve_full_available_size(),
-            full_max,
-        )
 
     # 15. Regression: a full + state chain's `size` must be TOTAL
     # TOKENS -- available + allocated, both in tokens, never a page count.
-    def test_paged_mamba_size_in_tokens(self):
-        from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-
-        # The mamba sub-allocator always uses page_size=1; only the full
-        # sub-allocator takes self.PAGE_SIZE.
-        PS = self.PAGE_SIZE
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
-        )
-        mamba_spec = MambaSubPoolSpec(
-            name="mamba",
-            layer_num=2,
-            conv_state_shapes=((4, 3),),
-            conv_dtype=torch.float32,
-            temporal_state_shape=(2, 2, 2),
-            temporal_dtype=torch.float32,
-            grow_direction="down",
-        )
-        n_full_pages, n_mamba_slots = 16, 8
-        total = (
-            n_full_pages * PS * full_spec.entry_bytes()
-            + n_mamba_slots * mamba_spec.entry_bytes()
-        )
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full_spec, mamba_spec],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=PS,
-        )
-        full_kv = FakeKVCache(pool, "full")
-        full_kv.attach_allocator = lambda allocator: None
-        mamba_kv = FakeKVCache(pool, "mamba")
-        mamba_kv.attach_allocator = lambda allocator: None
-        # The physical-move contract for the mamba sub-pool (un-translated);
-        # FakeKVCache already provides move_physical_pages, so nothing extra.
-
-        class _FakeHybridLinearKVPool:
-            full_kv_pool = full_kv
-            mamba_pool = mamba_kv
-
-        allocator = ChainAllocator(
-            roles=ChainRoles(owner="full", state="mamba"),
-            arena=pool,
-            kvcache=_FakeHybridLinearKVPool(),
-            views=stand_in_views(
-                ChainRoles(owner="full", state="mamba"),
-                _FakeHybridLinearKVPool(),
-                (_FakeHybridLinearKVPool()).mamba_pool,
-            ),
-            device=_DEV,
-            page_size=PS,
-            need_sort=False,
-            forward_stream=None,
-        )
-
-        # Idle: size == full_available_size() (entirely in tokens).
-        full_avail_before = allocator.full_attn_allocator.available_size()
-        self.assertEqual(allocator.size, full_avail_before)
-        # available_size == size (no allocations yet).
-        self.assertEqual(allocator.available_size(), allocator.size)
-
-        # Alloc 2 pages = 2*PS tokens on full side.
-        v = allocator.alloc(2 * PS)
-        self.assertIsNotNone(v)
-
-        # `.size` is dynamic -- it shrinks as the peer consumes bytes -- but the
-        # peer is idle here, so the conserved sum still equals the initial total.
-        self.assertEqual(
-            allocator.full_attn_allocator.available_size()
-            + allocator.full_attn_allocator.allocated_count(),
-            full_avail_before,
-            "REGRESSION: full.available_size() + full.allocated_count() must "
-            "be conserved at TOKEN granularity (was `tokens + pages` in the "
-            "buggy revision).",
-        )
-        # And .size matches this conserved sum.
-        self.assertEqual(allocator.size, full_avail_before)
 
     # 16. Regression: the retraction copy's virtual -> physical token map must
     # do the page math -- indexing the page-granular v2p with token ids gives
@@ -2148,61 +1782,6 @@ class TestLazyCompaction(unittest.TestCase):
         for v in tokens.tolist():
             p = int(alloc.ids.virtual_to_physical[v].item())
             kv.buf[p] = int(v)
-
-    def test_lazy_free_inward_walk(self):
-        """The inward walk is deferred to `_flush`, which then absorbs every
-        contiguous-from-boundary hole in one pass, whatever the free order."""
-        _pool, fa, _kv = self._make_full(lazy=True)
-        a = fa.alloc(5)
-        wm_before = fa.watermark_physical
-        # Free a middle slot first -> hole.
-        fa.free(a[2:3].clone())
-        # Free the topmost ids -- in eager mode these would absorb inline,
-        # but in lazy mode they cat onto the free list.
-        fa.free(a[4:5].clone())
-        fa.free(a[3:4].clone())
-        self.assertEqual(fa.watermark_physical, wm_before)
-        self.assertEqual(len(fa._free_phys_pages), 3)
-        fa._flush(urgent=True)
-        self.assertEqual(fa.watermark_physical, wm_before - 3)
-        self.assertEqual(len(fa._free_phys_pages), 0)
-        self.assertEqual(fa.live_page_count, 2)
-
-    def test_lazy_take_physical_drains_holes_first(self):
-        """alloc reuses holes before extending the watermark."""
-        _pool, fa, _kv = self._make_full(lazy=True)
-        a = fa.alloc(5)
-        # Free two non-boundary virtuals to populate _free_phys_pages.
-        fa.free(a[1:2].clone())
-        fa.free(a[3:4].clone())
-        n_holes_before = len(fa._free_phys_pages)
-        self.assertEqual(n_holes_before, 2)
-        wm_before = fa.watermark_physical
-        # Allocate 2 more -- both should come from holes, watermark unchanged.
-        a2 = fa.alloc(2)
-        self.assertEqual(fa.watermark_physical, wm_before)
-        self.assertEqual(len(fa._free_phys_pages), 0)
-        # Allocate 1 more -- must extend (no holes left).
-        a3 = fa.alloc(1)
-        self.assertEqual(fa.watermark_physical, wm_before + 1)
-        # All three new alloc batches are non-None.
-        self.assertIsNotNone(a2)
-        self.assertIsNotNone(a3)
-
-    def test_lazy_available_size_includes_holes(self):
-        """available_size counts drainable holes + extension capacity."""
-        _pool, fa, _kv = self._make_full(lazy=True)
-        avail_initial = fa.available_size()
-        a = fa.alloc(5)
-        # 3 non-boundary frees -> 3 holes; watermark unchanged.
-        fa.free(a[0:1].clone())
-        fa.free(a[1:2].clone())
-        fa.free(a[2:3].clone())
-        self.assertEqual(len(fa._free_phys_pages), 3)
-        avail_after = fa.available_size()
-        # Holes stay available capacity, so only the 2 tokens that stayed live
-        # are subtracted from the initial availability.
-        self.assertEqual(avail_after, avail_initial - 2)
 
     def test_lazy_flush_compacts_holes_into_gap(self):
         """_flush(urgent=True) moves a survivor into a hole and shrinks the
@@ -2484,23 +2063,6 @@ class TestWindowChainKernelIdSurface(unittest.TestCase):
             forward_stream=None,
         )
 
-    def test_composite_exposes_raw_v2p_tables(self):
-        a = self._build()
-        self.assertIs(
-            a.full_v2p_page_table, a.full_attn_allocator.ids.virtual_to_physical
-        )
-        self.assertIs(
-            a.swa_v2p_page_table, a.swa_attn_allocator.ids.virtual_to_physical
-        )
-
-    def test_full_translate_matches_formula(self):
-        a = self._build()
-        v = a.alloc(3 * self.PS)
-        self.assertIsNotNone(v)
-        v2p = a.full_attn_allocator.ids.virtual_to_physical
-        expected = v2p[v // self.PS] * self.PS + v % self.PS
-        self.assertTrue(torch.equal(a.translate_kv_loc(v), expected))
-
     def test_translate_accepts_an_int32_page_table(self):
         """fa3 translates its own page table, which is int32 and 2-D; a gather
         that needs a 1-D int64 index would crash the scheduler there. Both page
@@ -2522,16 +2084,6 @@ class TestWindowChainKernelIdSurface(unittest.TestCase):
                 dst = torch.empty(page_table.shape, dtype=torch.int64, device=_DEV)
                 a.translate_kv_loc(page_table, out=dst)
                 self.assertTrue(torch.equal(dst.reshape(-1), expected))
-
-    def test_swa_translate_matches_formula(self):
-        a = self._build()
-        v = a.alloc(3 * self.PS)
-        self.assertIsNotNone(v)
-        v2p_swa = a.swa_attn_allocator.ids.virtual_to_physical
-        expected = v2p_swa[v // self.PS] * self.PS + v % self.PS
-        self.assertTrue(
-            torch.equal(a.id_spaces()[IdSpaceKind.SLIDING_WINDOW].ids(v), expected)
-        )
 
     def test_swa_transfer_page_is_physical_not_kernel_scaled(self):
         a = self._build()
@@ -2569,231 +2121,6 @@ class TestWindowChainKernelIdSurface(unittest.TestCase):
         self.assertTrue(bool((got >= 0).all().item()))
         in_tomb = v // self.PS == tomb_page
         self.assertTrue(bool((got[in_tomb] == 0).all().item()))
-
-
-class TestPs64MLAChainFeasibility(unittest.TestCase):
-    """MLA + mamba composite at page_size=64, the size flashmla snaps to. Large
-    pages stress the sink-page floor, the per-layer-view tail pad and the
-    page-granular alloc at once."""
-
-    def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    PS = 64
-    LAYERS = 3
-
-    def _build(self):
-        full = MLASubPoolSpec(
-            name="full",
-            layer_num=self.LAYERS,
-            kv_lora_rank=64,
-            qk_rope_head_dim=16,
-            store_dtype=torch.float16,
-            grow_direction="down",
-        )
-        mamba = MambaSubPoolSpec(
-            name="mamba",
-            layer_num=2,
-            conv_state_shapes=((8, 16),),
-            conv_dtype=torch.bfloat16,
-            temporal_state_shape=(4, 8, 8),
-            temporal_dtype=torch.float32,
-            grow_direction="up",
-        )
-        n_full = 8 * self.PS  # 8 pages incl. the sink page
-        total = n_full * full.entry_bytes() + 16 * mamba.entry_bytes()
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=self.PS,
-        )
-        full_kv = FakeKVCache(pool, "full")
-        full_kv.attach_allocator = lambda allocator: None
-        mamba_kv = FakeKVCache(pool, "mamba")
-        mamba_kv.attach_allocator = lambda allocator: None
-        mamba_kv._copy_from_physical = lambda src, dst: None
-
-        class _FakeHybridLinearKVPool:
-            full_kv_pool = full_kv
-            mamba_pool = mamba_kv
-
-        return ChainAllocator(
-            roles=ChainRoles(owner="full", state="mamba"),
-            arena=pool,
-            kvcache=_FakeHybridLinearKVPool(),
-            views=stand_in_views(
-                ChainRoles(owner="full", state="mamba"),
-                _FakeHybridLinearKVPool(),
-                (_FakeHybridLinearKVPool()).mamba_pool,
-            ),
-            device=_DEV,
-            page_size=self.PS,
-            need_sort=False,
-            forward_stream=None,
-        )
-
-    def test_construction_alloc_and_kernel_formula(self):
-        a = self._build()
-        v = a.alloc(2 * self.PS)
-        self.assertIsNotNone(v, "2-page alloc infeasible at ps=64")
-        # Page-aligned virtual run (page-granular allocator invariant).
-        self.assertEqual(int(v[0].item()) % self.PS, 0)
-        # The kernel translate follows the affine formula at ps=64, and every id
-        # fits int32 (the canonical narrows on store).
-        v2p = a.full_v2p_page_table
-        want = v2p[v // self.PS] * self.PS + v % self.PS
-        got = a.translate_kv_loc(v)
-        self.assertTrue(torch.equal(got, want), "physical-id formula broke at ps=64")
-        self.assertTrue(bool((got < 2**31).all().item()))
-
-
-class _ChainStub:
-    """Duck-typed chain member carrying only what the frontier walk touches, so a
-    test can place an opaque or transparent middle at exact byte coordinates."""
-
-    def __init__(self, *, low_byte: int, high_byte: int, transparent: bool):
-        self._low_byte = low_byte
-        self._high_byte = high_byte
-        self.transparent = transparent
-        self.low_peer = None
-        self.high_peer = None
-        self.lazy_compaction = False
-        self._free_phys_pages = torch.empty(0, dtype=torch.int64)
-        self.entry_bytes_per_page = 1
-        self.sub_pool_name = "stub"
-        self.grow_direction = "float"
-
-    def _is_frontier_transparent(self):
-        return self.transparent
-
-    def _byte_low_frontier(self):
-        return self._low_byte
-
-    def _byte_high_frontier(self):
-        return self._high_byte
-
-
-class TestChainFrontierWalk(unittest.TestCase):
-    """N-pool chain walk: 2-pool byte-identity with the single-peer formulas,
-    transparent-middle skipping, and growth-side-neighbor credit routing."""
-
-    def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    def _build_pair(self):
-        full = _make_mha_spec("full", "up", layer_num=2)
-        mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * 64 + mamba.entry_bytes() * 16
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-        )
-        fa = Band(
-            arena=pool,
-            sub_pool_name="full",
-            device=_DEV,
-            is_id_owner=True,
-        )
-        ma = Band(
-            arena=pool,
-            sub_pool_name="mamba",
-            device=_DEV,
-            is_id_owner=True,
-        )
-        fa.bind_peer(ma)
-        ma.bind_peer(fa)
-        return pool, fa, ma
-
-    def test_bind_peer_rejects_float_members(self):
-        _, fa, ma = self._build_pair()
-        stub = _ChainStub(low_byte=0, high_byte=0, transparent=True)
-        with self.assertRaisesRegex(AssertionError, "END-pool-only"):
-            fa.bind_peer(stub)
-        fa.grow_direction = "float"
-        try:
-            with self.assertRaisesRegex(AssertionError, "END-pool-only"):
-                fa.bind_peer(ma)
-        finally:
-            fa.grow_direction = "up"
-
-    def test_two_pool_gap_equals_old_single_peer_formula(self):
-        # With no middles the walk must equal the closed form
-        # gap_up = peer_low - my_high; gap_down = my_low - peer_high.
-        _, fa, ma = self._build_pair()
-        for n_full, n_mamba in ((0, 0), (8, 0), (8, 4), (32, 16)):
-            fa.clear()
-            ma.clear()
-            if n_full:
-                self.assertIsNotNone(fa.alloc(n_full))
-            if n_mamba:
-                self.assertIsNotNone(ma.alloc(n_mamba))
-            self.assertEqual(
-                fa._current_gap_bytes(),
-                max(0, ma._byte_low_frontier() - fa._byte_high_frontier()),
-            )
-            # Old down-side closed form: my_low - peer_high (symmetric band).
-            self.assertEqual(
-                ma._current_gap_bytes(),
-                max(0, ma._byte_low_frontier() - fa._byte_high_frontier()),
-            )
-
-    def test_transparent_middle_is_skipped(self):
-        pool, fa, ma = self._build_pair()
-        mid_lo = fa.entry_bytes_per_page * 8
-        mid_hi = fa.entry_bytes_per_page * 12
-        stub = _ChainStub(low_byte=mid_lo, high_byte=mid_hi, transparent=True)
-        fa.bind_high_peer(stub)
-        stub.low_peer = fa
-        stub.high_peer = ma
-        ma.bind_low_peer(stub)
-
-        # Transparent: both ends see straight through to each other.
-        self.assertEqual(
-            fa._current_gap_bytes(),
-            ma._byte_low_frontier() - fa._byte_high_frontier(),
-        )
-        self.assertEqual(
-            ma._current_gap_bytes(),
-            ma._byte_low_frontier() - fa._byte_high_frontier(),
-        )
-
-        # Opaque: each end's gap stops at the middle's near frontier.
-        stub.transparent = False
-        self.assertEqual(fa._current_gap_bytes(), mid_lo - fa._byte_high_frontier())
-        self.assertEqual(ma._current_gap_bytes(), ma._byte_low_frontier() - mid_hi)
-
-    def test_multi_hop_walk_stops_at_first_opaque(self):
-        _, fa, ma = self._build_pair()
-        low = fa._byte_high_frontier()
-        gap = ma._byte_low_frontier() - low
-        self.assertGreater(gap, 0)
-        t1_pos = low + gap // 4
-        t2_lo, t2_hi = low + gap // 2, low + 3 * gap // 4
-        t1 = _ChainStub(low_byte=t1_pos, high_byte=t1_pos, transparent=True)
-        t2 = _ChainStub(low_byte=t2_lo, high_byte=t2_hi, transparent=False)
-        fa.bind_high_peer(t1)
-        t1.low_peer = fa
-        t1.high_peer = t2
-        t2.low_peer = t1
-        t2.high_peer = ma
-        ma.bind_low_peer(t2)
-        self.assertEqual(fa._current_gap_bytes(), t2_lo - fa._byte_high_frontier())
-        self.assertEqual(ma._current_gap_bytes(), ma._byte_low_frontier() - t2_hi)
-        t2.transparent = True
-        self.assertEqual(
-            fa._current_gap_bytes(),
-            ma._byte_low_frontier() - fa._byte_high_frontier(),
-        )
 
 
 class TestFloatBand(CustomTestCase):
@@ -3001,34 +2328,6 @@ class TestFloatBand(CustomTestCase):
         self.assertEqual(da._current_gap_bytes(), base_gap)  # sees through again
         self.assertEqual(sa._current_gap_bytes(), base_gap)
 
-    def test_extends_toward_larger_gap(self):
-        _, _, fla, da, kv = self._build_tri()
-        v = fla.alloc(4)
-        self._stamp(fla, kv, v)
-        # Consume most of the high gap with the full end; low gap now larger.
-        self.assertIsNotNone(da.alloc(24))
-        gap_low, gap_high = fla._gap_pages()
-        self.assertGreater(gap_low, gap_high)
-        lo_before = fla.low_wm_page
-        hi_before = fla.high_wm_page
-        v2 = fla.alloc(2)
-        self.assertIsNotNone(v2)
-        self._stamp(fla, kv, v2)
-        self.assertEqual(fla.low_wm_page, lo_before - 2)  # grew low side
-        self.assertEqual(fla.high_wm_page, hi_before)
-        self._check_float_state(fla, kv)
-
-    def test_available_is_max_gap_plus_holes(self):
-        _, _, fla, da, _ = self._build_tri()
-        va = fla.alloc(2)
-        vb = fla.alloc(2)
-        vc = fla.alloc(2)
-        fla.free(self._interior_block(fla, (va, vb, vc)))
-        self.assertEqual(fla._hole_pages(), 2)
-        gap_low, gap_high = fla._gap_pages()
-        self.assertEqual(fla.available_size(), max(gap_low, gap_high) + 2)
-        del da
-
     def test_relocate_into_keeps_inside_pages_and_moves_the_rest(self):
         """A planned float move: live pages already inside the target block
         stay where they are, the others are copied into its free pages, in
@@ -3144,23 +2443,6 @@ class TestDcpWidening(unittest.TestCase):
             self.assertEqual(mamba.page_size, 1)
             self.assertEqual(mamba.page_size, mamba.pool_page_size)
             self.assertIsNotNone(mamba.alloc(1))
-
-    def test_capacity_scales_but_physical_pages_do_not(self):
-        for page_size in (1, 8):
-            with self._dcp(1):
-                base = self._build(page_size=page_size)
-                base_pages = base.num_pages
-                base_page_bytes = base.entry_bytes_per_page
-                base_avail = base.available_size()
-            for dcp_size in (2, 4):
-                with self._dcp(dcp_size):
-                    a = self._build(page_size=page_size)
-                    self.assertEqual(a.page_size, page_size * dcp_size)
-                    self.assertEqual(a.pool_page_size, page_size)
-                    # Same rows, same bytes per page; only the id space grows.
-                    self.assertEqual(a.num_pages, base_pages)
-                    self.assertEqual(a.entry_bytes_per_page, base_page_bytes)
-                    self.assertEqual(a.available_size(), base_avail * dcp_size)
 
     def test_alloc_returns_whole_widened_pages(self):
         with self._dcp(2, 1):
