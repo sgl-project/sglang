@@ -1311,6 +1311,12 @@
                     ]
                   },
                   {
+                    "group": "Answer.AI",
+                    "pages": [
+                      "cookbook/autoregressive/AnswerAI/ModernBERT"
+                    ]
+                  },
+                  {
                     "group": "Baidu",
                     "pages": [
                       "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
