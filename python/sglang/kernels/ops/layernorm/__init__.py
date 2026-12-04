@@ -122,7 +122,7 @@ for _op, _target, _backends in (
     (
         "muse_spark_rmsnorm_nvfp4_quant",
         "muse_spark_rmsnorm_nvfp4_quant:_FUSED_NORM_FP4_QUANT",
-        ("torch", "jit", "helion"),
+        ("torch", "jit"),
     ),
     (
         "beam_sandwich_residual_rmsnorm",
