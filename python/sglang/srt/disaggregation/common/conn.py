@@ -1678,9 +1678,6 @@ class CommonKVManager(BaseKVManager):
                 "URL from bootstrap info.",
             )
             return
-        # The HTTP callback can now race the scheduler's poll() and clear().
-        if isinstance(kv_receiver._lifecycle_lock, nullcontext):
-            kv_receiver._lifecycle_lock = threading.RLock()
         self._ensure_prefill_recompute_executor().submit(
             self._run_prefill_recompute, kv_receiver, prefill_url, payload
         )
@@ -1698,13 +1695,14 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if not kv_receiver._owns_bootstrap_room:
-                return
-            if (
-                kv_receiver.conclude_state == KVPoll.Success
+            if self.defer_decode_allocation and (
+                not kv_receiver._owns_bootstrap_room
+                or kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
             ):
                 # The HTTP response can arrive after KV transfer has succeeded.
+                # Serialize errors with polling/retirement so an old callback
+                # cannot leave a failure record for a reused room.
                 return
             kv_receiver.abort()
             self.record_failure(kv_receiver.bootstrap_room, reason)
@@ -2606,9 +2604,10 @@ class CommonKVManager(BaseKVManager):
         data = msg[5]
 
         with self._status_lock:
-            # clear() removes the room under this lock before its slot can be reused.
-            status = self.request_status.get(room)
-            if status is None or status == KVPoll.Failed:
+            # clear() removes the room under this lock before its slot can be
+            # reused. After a dropped row, the marker written below must stay.
+            dropped = self._dropped_aux_rooms
+            if room not in self.request_status or (dropped and room in dropped):
                 return
             try:
                 if len(data) != data_length:
@@ -2623,7 +2622,8 @@ class CommonKVManager(BaseKVManager):
                 if self._dropped_aux_rooms is None:
                     self._dropped_aux_rooms = set()
                 self._dropped_aux_rooms.add(room)
-                self._fail_decode_room_locked(room, f"AUX_DATA rejected: {exc}")
+                self.record_failure(room, f"AUX_DATA rejected: {exc}")
+                self.request_status[room] = KVPoll.Failed
                 # Wake the metadata gate even if the room marker was the dropped row.
                 AuxDataCodec.deserialize_data_to_buffer(
                     self.kv_args,
@@ -2631,11 +2631,6 @@ class CommonKVManager(BaseKVManager):
                     aux_index,
                     struct.pack("Q", room or 1),
                 )
-
-    def _fail_decode_room_locked(self, room: int, reason: str) -> None:
-        """Fail a live decode room while holding the same lock as clear()."""
-        self.record_failure(room, reason)
-        self.request_status[room] = KVPoll.Failed
 
     def _on_heartbeat_success(self, bootstrap_addr: str):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
@@ -2675,17 +2670,15 @@ class CommonKVManager(BaseKVManager):
 
         affected_rooms = []
         for room in possible_affected_rooms:
-            with self._status_lock:
-                if self.request_status.get(room) in (
-                    None,
-                    KVPoll.Success,
-                    KVPoll.Failed,
-                ):
-                    continue
-                self._fail_decode_room_locked(
+            if (
+                room in self.request_status
+                and self.check_status(room) != KVPoll.Success
+            ):
+                self.record_failure(
                     room,
                     f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr})",
                 )
+                self.update_status(room, KVPoll.Failed)
                 affected_rooms.append(room)
 
         logger.error(
@@ -3626,7 +3619,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
-        self._owns_bootstrap_room = False
+        if self.kv_mgr.defer_decode_allocation:
+            self._owns_bootstrap_room = False
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed

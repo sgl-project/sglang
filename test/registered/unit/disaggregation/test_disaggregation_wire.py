@@ -3192,13 +3192,14 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         receive(11, 1, 1, struct.pack("Q", 11))
         # Room 9 was cleared and slot 1 now belongs to room 11.
         receive(9, 1, 1, struct.pack("Q", 9))
+        # Room 13 failed for another reason and still owns slot 2.
         receive(13, 0, 2, struct.pack("Q", 5))
         receive(9, 0, 1, b"\x01" * 16)
         receive(15, 1, 2, b"", declared_len=8)
         self.assertEqual(manager.request_status[15], KVPoll.Failed)
         self.assertIn("expected 8 bytes, received 0", manager.failure_records[15])
         self.assertNotIn(9, manager.failure_records)
-        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [1, 11, 15]))
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [1, 11, 15]))
         self.assertTrue(receiver.dropped_aux_row())
         with self.assertRaisesRegex(KVTransferError, "AUX_DATA rejected"):
             receiver.failure_exception()
