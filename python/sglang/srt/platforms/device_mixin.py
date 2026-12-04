@@ -180,6 +180,10 @@ class DeviceMixin:
         """[Active] Temporarily remap a physical device to logical device 0."""
         yield device_id
 
+    def assigned_device_id(self, device_id: int) -> int:
+        """[Active] Map a logical device id back to the device reindex_device_id pinned."""
+        return device_id
+
     # ------------------------------------------------------------------
     # Device operations.  The ones still marked [Planned] are reserved:
     # core does not call them yet.
