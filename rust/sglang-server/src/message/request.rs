@@ -1338,6 +1338,21 @@ mod tests {
     }
 
     #[test]
+    fn http_generate_rejects_resume_opt_in_during_normalization() {
+        let enabled = r#"{"input_ids":[1],"stream":true,"enable_resume":true}"#;
+        let Err(error) = requests(enabled) else {
+            panic!("HTTP must reject resume opt-in");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("only supported by native Decode gRPC")
+        );
+        let disabled = r#"{"input_ids":[1],"stream":true,"enable_resume":false}"#;
+        assert!(requests(disabled).is_ok());
+    }
+
+    #[test]
     fn encoder_handoff_keeps_unexpanded_ids_without_media_work() {
         let (mut parsed, _) = requests(
             r#"{"rid":"r1","input_ids":[4,2,4],"encoder_handoff":{"encoder_url":"http://e:30000"}}"#,
