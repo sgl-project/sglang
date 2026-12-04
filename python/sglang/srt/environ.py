@@ -1759,6 +1759,9 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # NVFP4 Marlin MoE on SM120 with 2..8 tokens (speculative verify) runs the
+    # fused Marlin-layout kernels instead of align + Marlin + act + Marlin + sum.
+    SGLANG_DISABLE_SM120_NVFP4_MOE_LOWM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
