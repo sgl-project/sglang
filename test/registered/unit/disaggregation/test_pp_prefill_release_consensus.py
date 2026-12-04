@@ -216,6 +216,52 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
     def _both(self, rid, room):
         return self.pp0.transfer(rid, room), self.pp1.transfer(rid, room)
 
+    def test_vpp_releases_only_selected_terminal_requests(self):
+        """VPP's release decision must not enter ordinary PP synchronization."""
+        selected = self.pp0.transfer("selected", 80, KVPoll.Success)
+        unselected = self.pp0.transfer("unselected", 81, KVPoll.Success)
+        transient = self.pp0.transfer("transient", 82)
+        with (
+            get_parallel().override(pp_rank=0, pp_size=2, tp_rank=0),
+            patch.object(
+                prefill_module,
+                "poll_and_all_reduce_transfer_release_pp",
+                side_effect=AssertionError("VPP must not enter ordinary PP sync"),
+            ),
+        ):
+            released = self.pp0.process_disagg_prefill_transfer_queue(
+                {"selected": False, "transient": True}
+            )
+        self.assertEqual(released, [selected])
+        self.assertEqual(
+            list(self.pp0.disagg_prefill_transfer_queue), [unselected, transient]
+        )
+        self.assertEqual(
+            self.pp0.req_to_metadata_buffer_idx_allocator.available_size(), 2
+        )
+
+    def test_vpp_peer_failure_overrides_local_success(self):
+        """A failed peer transfer must abort a locally successful request."""
+        req = self.pp0.transfer("x", 83, KVPoll.Success)
+        with get_parallel().override(pp_rank=0, pp_size=2, tp_rank=0):
+            released = self.pp0.process_disagg_prefill_transfer_queue({"x": True})
+        self.assertEqual(released, [req])
+        self.assertEqual(self.pp0.streamed, [("x", "error")])
+        self.pp0.metrics_collector.increment_transfer_failed_reqs.assert_called_once()
+        self.assertEqual(
+            self.pp0.req_to_metadata_buffer_idx_allocator.available_size(), 4
+        )
+
+    def test_vpp_local_requested_abort_preserves_classification(self):
+        """Applying VPP consensus must preserve a user abort's classification."""
+        req = self.pp0.transfer("x", 84)
+        self.pp0.fail(84, ABORT_REASON_REQUEST)
+        with get_parallel().override(pp_rank=0, pp_size=2, tp_rank=0):
+            released = self.pp0.process_disagg_prefill_transfer_queue({"x": True})
+        self.assertEqual(released, [req])
+        self.assertEqual(self.pp0.streamed, [("x", "abort")])
+        self.pp0.metrics_collector.increment_transfer_failed_reqs.assert_not_called()
+
     def test_release_waits_for_every_stage_then_frees_together(self):
         self._both("x", 8)
         self.pp0.store[8] = KVPoll.Success

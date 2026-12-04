@@ -1529,9 +1529,15 @@ class SchedulerDisaggregationPrefillMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     @rank_consensus(same_results=["[req.rid for req in result]"])
-    def process_disagg_prefill_transfer_queue(self: Scheduler) -> List[Req]:
+    def process_disagg_prefill_transfer_queue(
+        self: Scheduler, rids_to_check: Optional[dict[str, bool]] = None
+    ) -> List[Req]:
         """
         Poll the requests in the middle of transfer. If done, return the request.
+
+        VPP supplies its control-ring consensus as {rid: failed}. These calls
+        poll only attention TP/CP ranks and release selected terminal transfers;
+        ordinary PP continues to use its own release consensus below.
         """
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
@@ -1541,7 +1547,7 @@ class SchedulerDisaggregationPrefillMixin:
         parallel = get_parallel()
         # The polls are reduced across ranks in this order.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
-        if parallel.pp_size > 1:
+        if parallel.pp_size > 1 and rids_to_check is None:
             # Parked requests resolve on the bootstrap consensus poll instead
             # (move_bootstrapped_and_resolve_parked_pp): none has started
             # sending, so a failure on any stage fails them at once. Every
@@ -1552,7 +1558,7 @@ class SchedulerDisaggregationPrefillMixin:
             if not transfer_queue:
                 return []
         senders = [req.disagg_kv_sender for req in transfer_queue]
-        if parallel.pp_size > 1:
+        if parallel.pp_size > 1 and rids_to_check is None:
             # PP0 decides from every stage's status; each stage applies the
             # decision so all stages release the same requests the same way.
             polls, requested_aborts = poll_and_all_reduce_transfer_release_pp(
@@ -1580,6 +1586,15 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
+            if rids_to_check is not None:
+                if req.rid not in rids_to_check or poll not in (
+                    KVPoll.Success,
+                    KVPoll.Failed,
+                ):
+                    continue
+                if rids_to_check[req.rid]:
+                    poll = KVPoll.Failed
+
             if (
                 req.pending_bootstrap
                 and req.kv_sent_on_transfer_info
