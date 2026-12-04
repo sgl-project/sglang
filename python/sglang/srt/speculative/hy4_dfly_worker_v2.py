@@ -28,6 +28,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dfly import can_fuse_dfly_inputs, plan_dfly_inputs
 from sglang.srt.configs.hy_v4_dfly import hyv4_dfly_cuda_graph_conflicts
+from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
@@ -348,6 +349,7 @@ class VLDFlyExecution:
             mrope_positions=mrope,
         )
 
+    @in_draft_model_scope
     def draft_into_verify(
         self, *, input_ids: torch.Tensor, forward_batch: ForwardBatch
     ) -> None:
@@ -382,6 +384,7 @@ class VLDFlyExecution:
         self._candidates[:bs].copy_(candidates)
         input_ids.copy_(verify_ids)
 
+    @in_draft_model_scope
     def _forward_block(
         self, forward_batch: ForwardBatch, inputs: VLDFlyDraftInputs
     ) -> torch.Tensor:
@@ -848,6 +851,7 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
             **values,
         )
 
+    @in_draft_model_scope
     def _draft_with_runner(
         self,
         batch: ScheduleBatch,
@@ -902,17 +906,18 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
 
     def _share_embed_and_head(self) -> None:
         embed, head = self._target_model.get_embed_and_head()
-        draft_embed, draft_head = self.draft_model.get_embed_and_head()
-        for name, shared, own in (
-            ("embedding", embed, draft_embed),
-            ("LM head", head, draft_head),
-        ):
-            if shared.dtype != torch.bfloat16 or shared.shape != own.shape:
-                raise ValueError(
-                    f"DFLY shares the target's BF16 {name}; got {shared.dtype} "
-                    f"{tuple(shared.shape)} for a draft {name} of {tuple(own.shape)}"
-                )
-        self.draft_model.set_embed_and_head(embed, head)
+        with draft_model_scope():
+            draft_embed, draft_head = self.draft_model.get_embed_and_head()
+            for name, shared, own in (
+                ("embedding", embed, draft_embed),
+                ("LM head", head, draft_head),
+            ):
+                if shared.dtype != torch.bfloat16 or shared.shape != own.shape:
+                    raise ValueError(
+                        f"DFLY shares the target's BF16 {name}; got {shared.dtype} "
+                        f"{tuple(shared.shape)} for a draft {name} of {tuple(own.shape)}"
+                    )
+            self.draft_model.set_embed_and_head(embed, head)
 
     def _check_attention_backends(self) -> bool:
         target = self.model_runner.attn_backend
