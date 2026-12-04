@@ -38,6 +38,7 @@ from sglang.srt.function_call.response_template_structural_tag import (
     holds_arguments,
     message_start_anchors,
     message_start_openers,
+    reasoning_end_markers,
     typed_parameters,
 )
 from sglang.srt.parser.chat_parsing.content_parsers import _apply_transform
@@ -54,6 +55,7 @@ from sglang.srt.parser.chat_parsing.response_templates import (
 logger = logging.getLogger(__name__)
 
 _THINKING_FIELD = "thinking"
+_REASONING_CONTENT_FIELD = "reasoning_content"
 _CONTENT_FIELD = "content"
 _TOOL_FIELD = "tool_calls"
 _PASSTHROUGH_FIELD = "normal"
@@ -93,6 +95,14 @@ def _derive_serving_templates(template: dict) -> _ServingTemplates:
 @functools.lru_cache(maxsize=8)
 def _derive_serving_templates_from_json(template_json: str) -> _ServingTemplates:
     template = json.loads(template_json)
+    fields = template.get("fields") if isinstance(template, dict) else None
+    if isinstance(fields, dict) and _REASONING_CONTENT_FIELD in fields:
+        if _THINKING_FIELD in fields:
+            raise ValueError(
+                "response_template cannot declare both 'thinking' and "
+                "'reasoning_content' fields"
+            )
+        fields[_THINKING_FIELD] = fields.pop(_REASONING_CONTENT_FIELD)
     loaded = load_response_template(template)
     _check_serving_fields(loaded)
     content = loaded.fields.get(_CONTENT_FIELD)
@@ -142,7 +152,8 @@ def _check_serving_fields(loaded: ResponseTemplate) -> None:
         if (
             field.content != "text"
             or field.transform is not None
-            or field.join is not None
+            # The streaming adapter concatenates regions without a separator.
+            or field.join not in (None, "")
         ):
             raise ValueError(
                 f"response_template field {name!r} uses semantics that cannot "
@@ -603,6 +614,11 @@ class ResponseTemplateReasoningDetector:
             if thinking and thinking.close_literals
             else self._default_think_end
         )
+        self.tool_start_token = None
+        if not self.think_end_token and thinking and thinking.close_re:
+            self.think_end_token, self.tool_start_token = reasoning_end_markers(
+                thinking.close_re.pattern
+            )
         self._thinking_field = thinking
         self._content_field = templates.source.fields.get(_CONTENT_FIELD)
         self._tool_field = templates.source.fields.get(_TOOL_FIELD)
@@ -640,7 +656,24 @@ class ResponseTemplateReasoningDetector:
         )
 
     def get_think_end_token_ids(self, tokenizer) -> list[int]:
+        # A lookahead that is not one token cannot be matched by the scheduler's
+        # counter, so the reasoning end is not tracked by token at all.
+        if not self.think_end_token or (
+            self.tool_start_token and self.get_think_end_lookahead_id(tokenizer) is None
+        ):
+            return []
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
+
+    def get_think_end_lookahead_id(self, tokenizer) -> int | None:
+        if self.tool_start_token is None:
+            return None
+        # An added token stays atomic next to the preceding reasoning text.
+        token_id = tokenizer.get_added_vocab().get(self.tool_start_token)
+        if token_id is not None and tokenizer.encode(
+            self.tool_start_token, add_special_tokens=False
+        ) == [token_id]:
+            return token_id
+        return None
 
     def get_self_opened_think_start_token_ids(self, tokenizer) -> list[int] | None:
         return None

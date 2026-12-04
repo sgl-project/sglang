@@ -2,7 +2,7 @@ import os
 import platform
 import sys
 from array import array
-from functools import lru_cache
+from functools import lru_cache, singledispatch
 from typing import Any, Optional
 
 
@@ -40,7 +40,14 @@ def _load_native_hash_module() -> Any:
             with_cuda=False,
         )
     except Exception as exc:
-        raise RuntimeError("Failed to load HiCache native hash extension") from exc
+        raise RuntimeError(
+            "Failed to build or load the HiCache native hash extension; it needs "
+            "OpenSSL headers and libcrypto (e.g. apt-get install libssl-dev)."
+        ) from exc
+
+
+def ensure_native_hash() -> None:
+    _load_native_hash_module()
 
 
 def _native_hash_input(token_ids: Any) -> tuple[array, int, int, bool]:
@@ -78,10 +85,19 @@ def _native_hash_input(token_ids: Any) -> tuple[array, int, int, bool]:
     return array("q", raw[:logical_len]), logical_len, 1, is_bigram
 
 
+@singledispatch
 def get_native_hash(
     token_ids: Any, prior_digest: Optional[bytes], page_size: Optional[int] = None
 ) -> str | list[str]:
     raw, logical_len, unit_width, is_bigram = _native_hash_input(token_ids)
     return _load_native_hash_module().get_hash(
         raw, logical_len, unit_width, is_bigram, prior_digest, page_size
+    )
+
+
+def get_native_media_hash(
+    raw, logical_len, is_bigram, boundaries, prior_digest, page_size
+):
+    return _load_native_hash_module().get_media_hash(
+        raw, logical_len, is_bigram, boundaries, prior_digest, page_size
     )
