@@ -43,7 +43,9 @@ from sglang.srt.utils.device import is_npu
 if is_npu():
     try:
         from sgl_kernel_npu.operators import norm as npu_norm_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_norm_ops = None
 
 if TYPE_CHECKING:
@@ -84,7 +86,9 @@ def npu_wrapper_rmsnorm_forward(func):
         if residual is not None:
             try:
                 from sgl_kernel_npu.operators.norm import add_rmsnorm_bias
-            except ImportError:
+            except ModuleNotFoundError as exc:
+                if exc.name != "sgl_kernel_npu":
+                    raise
                 raise RuntimeError(
                     "ModelSlim RMSNorm with residual requires sgl_kernel_npu on Ascend"
                 ) from None

@@ -174,13 +174,21 @@ if _is_npu:
     import torch_npu
     try:
         from sgl_kernel_npu.operators import norm as npu_norm_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_norm_ops = None
 
     try:
         from sgl_kernel_npu.operators.norm import gemma_rmsnorm as npu_gemma_rms_norm
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_gemma_rms_norm = getattr(torch_npu, "npu_gemma_rms_norm", None)
+    except ImportError:
+        # Wheels built before the Gemma provider expose only the torch_npu
+        # operator, which is what that provider binds to on A2/A3.
+        npu_gemma_rms_norm = torch_npu.npu_gemma_rms_norm
 
 if _is_mlu:
     import torch_mlu_ops

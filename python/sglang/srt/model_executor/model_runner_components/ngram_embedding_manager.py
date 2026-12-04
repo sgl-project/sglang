@@ -26,7 +26,9 @@ _is_npu = is_npu()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators.embedding import update_oe_token_table
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         update_oe_token_table = None
 else:
     from sglang.kernels.ops.embeddings.ngram_embedding import update_token_table

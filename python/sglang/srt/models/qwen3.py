@@ -101,7 +101,9 @@ if _use_aiter:
 if _is_npu:
     try:
         from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         split_qkv_rmsnorm_rope = None
 
     from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream

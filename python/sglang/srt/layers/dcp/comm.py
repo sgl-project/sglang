@@ -51,7 +51,9 @@ _is_npu = is_npu()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators.attention import attention_update
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         attention_update = None
 
 

@@ -80,7 +80,9 @@ if is_npu():
     import torch_npu
     try:
         from sgl_kernel_npu.operators import sampler as npu_sampler_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_sampler_ops = None
 
 logger = logging.getLogger(__name__)

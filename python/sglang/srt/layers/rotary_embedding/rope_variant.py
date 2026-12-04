@@ -41,7 +41,9 @@ _is_cpu_amx_available = cpu_has_amx_support()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_rope_ops = None
 
 if _use_aiter_rope_gfx1250:

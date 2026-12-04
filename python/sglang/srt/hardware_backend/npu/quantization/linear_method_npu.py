@@ -28,11 +28,15 @@ from sglang.srt.utils.device import is_npu
 if is_npu():
     try:
         from sgl_kernel_npu.operators import matmul as npu_matmul_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_matmul_ops = None
     try:
         from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_quant_ops = None
 
 logger = logging.getLogger(__name__)

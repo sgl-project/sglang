@@ -35,7 +35,9 @@ _is_npu = is_npu()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators import sampler as npu_sampler_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_sampler_ops = None
 
 if _is_cuda:

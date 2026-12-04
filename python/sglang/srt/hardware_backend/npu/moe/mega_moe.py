@@ -13,7 +13,9 @@ from sglang.srt.utils.device import is_npu
 if is_npu():
     try:
         from sgl_kernel_npu.operators.data_move import format_cast
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         format_cast = None
 
 if TYPE_CHECKING:

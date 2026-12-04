@@ -13,7 +13,9 @@ from .modelslim_kv_cache import ModelSlimKVCacheLayout, ModelSlimKVCacheScheme
 if is_npu():
     try:
         from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_quant_ops = None
 
 logger = logging.getLogger(__name__)

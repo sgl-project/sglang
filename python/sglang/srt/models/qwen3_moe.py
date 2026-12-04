@@ -113,7 +113,9 @@ _is_npu = is_npu()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         split_qkv_rmsnorm_rope = None
 
 

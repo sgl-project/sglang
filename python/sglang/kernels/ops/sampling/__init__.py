@@ -173,7 +173,9 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
         ):
             try:
                 from sgl_kernel_npu.operators.sample import row_argmax
-            except ImportError:
+            except ModuleNotFoundError as exc:
+                if exc.name != "sgl_kernel_npu":
+                    raise
                 row_argmax = None
 
             if row_argmax is not None:

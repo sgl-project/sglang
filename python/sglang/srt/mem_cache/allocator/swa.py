@@ -22,7 +22,9 @@ _is_npu = is_npu()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         scatter_nd_update_ = None
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (

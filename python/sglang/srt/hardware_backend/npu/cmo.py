@@ -2,7 +2,9 @@ import torch
 
 try:
     from sgl_kernel_npu.operators import data_move as npu_data_move_ops
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "sgl_kernel_npu":
+        raise
     npu_data_move_ops = None
 
 cmo_stream = None

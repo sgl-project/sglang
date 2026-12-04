@@ -53,7 +53,9 @@ if _is_npu:
             transfer_kv_all_layer_direct_lf_pf,
             transfer_kv_per_layer_direct_pf_lf,
         )
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         reason = "this build has no sgl_kernel_npu (the Ascend operator package)"
         transfer_kv_all_layer_direct_lf_pf = unavailable_stub(
             "transfer_kv_all_layer_direct_lf_pf", reason

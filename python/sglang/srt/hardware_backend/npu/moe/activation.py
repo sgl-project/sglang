@@ -13,7 +13,9 @@ from sglang.srt.utils.device import is_npu
 if is_npu():
     try:
         from sgl_kernel_npu.operators import activation as npu_activation_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_activation_ops = None
 
 

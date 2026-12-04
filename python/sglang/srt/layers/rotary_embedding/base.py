@@ -51,7 +51,9 @@ if _is_cuda:
 if _is_npu:
     try:
         from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_rope_ops = None
 
     # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with

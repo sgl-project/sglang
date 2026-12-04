@@ -53,7 +53,9 @@ if is_npu():
     import torch_npu
     try:
         from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_quant_ops = None
 
 # Routing and MC2 use different quant-mode enums.

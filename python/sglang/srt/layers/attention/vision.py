@@ -52,7 +52,9 @@ _is_xpu = is_xpu()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators.attention import fused_infer_attention_score
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         fused_infer_attention_score = None
 
 if _is_cuda:

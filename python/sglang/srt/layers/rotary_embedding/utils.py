@@ -17,7 +17,9 @@ _is_cpu_amx_available = cpu_has_amx_support()
 if _is_npu:
     try:
         from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_rope_ops = None
 
     NPU_ROTARY_MUL_MAX_NUM_HEADS = 1000

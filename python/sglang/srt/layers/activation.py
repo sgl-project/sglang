@@ -126,7 +126,9 @@ if _use_aiter:
 if _is_npu:
     try:
         from sgl_kernel_npu.operators import activation as npu_activation_ops
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "sgl_kernel_npu":
+            raise
         npu_activation_ops = None
 
 if is_mlu():
@@ -234,7 +236,9 @@ class SituAndMul(BaseFusedOp):
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         try:
             from sgl_kernel_npu.operators.activation import situ_and_mul
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "sgl_kernel_npu":
+                raise
             return self.forward_native(x)
 
         return situ_and_mul(x)
