@@ -146,11 +146,15 @@ def _keep_scheduler_splits() -> bool:
     return _KEEP_SCHEDULER_SPLITS
 
 
-def _v_tokens_last(batch: int) -> bool:
-    # Measured on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for one request,
-    # slower for batches. Other GPUs keep the default form until they are measured.
+def _v_tokens_last(batch: int, kv_dtype: torch.dtype) -> bool:
+    # Measured with bf16 K/V on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for
+    # one request, slower for batches; with fp8 K/V it was slower at head dim 64 and 128.
     arch = current_arch()
-    return batch == 1 and (arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(10, 3))
+    return (
+        batch == 1
+        and kv_dtype.itemsize > 1
+        and (arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(10, 3))
+    )
 
 
 def _grouped_head_tiles(head_num: int, kv_group_num: int) -> int:
@@ -1015,7 +1019,8 @@ def _decode_grouped_att_m_fwd(
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
         SPLIT_STRIDE=split_stride,
-        V_TOKENS_LAST=_v_tokens_last(batch),
+        # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
+        V_TOKENS_LAST=not has_mla and _v_tokens_last(batch, v_buffer.dtype),
         **extra_kargs,
     )
 
