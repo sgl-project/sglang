@@ -1673,9 +1673,11 @@ class USPAttention(nn.Module):
             or get_request_skip_softmax_params() is not None
         ):
             return None
-        qkv_format = self.attn_impl.ulysses_qkv_format(
-            q, k, v, get_sp_group().ulysses_group
-        )
+        # duck-typed impls that are not AttentionImpl subclasses offer no format
+        offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+        if offer is None:
+            return None
+        qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
         if qkv_format is None:
             return None
         return ulysses_attention_in_format(qkv_format, q, k, v)
