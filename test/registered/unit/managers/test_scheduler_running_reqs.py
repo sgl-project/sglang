@@ -17,7 +17,6 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
@@ -147,7 +146,6 @@ class _Scheduler(Scheduler):
 
 def _invariant_checker(s):
     return SchedulerInvariantChecker(
-        disaggregation_mode=DisaggregationMode.NULL,
         page_size=1,
         tree_cache=None,
         token_to_kv_pool_allocator=None,
@@ -166,7 +164,6 @@ def _scheduler():
     s.dllm_manager = SimpleNamespace(waiting_queue=IndexedReqList(ListKind.DLLM))
     s.running_batch = ScheduleBatch(reqs=[])
     s.invariant_checker = _invariant_checker(s)
-    s.disaggregation_mode = DisaggregationMode.NULL
     s.enable_hisparse = False
     # run_batch up to the forward
     s.scheduler_stage_metrics = None
@@ -360,7 +357,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.running_batch = running
         s.last_batch = None
         move(running.reqs, s.running_reqs)
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.enable_hisparse = False
         s.invariant_checker = _invariant_checker(s)
         s._confidence_budget_prepare = None
@@ -372,13 +368,13 @@ class TestRunningReqsHooks(CustomTestCase):
         s.is_generation = True
         s.enable_unified_memory = False
         s._apply_war_barrier = Mock()
-        s.launch_batch_sample_if_needed = Mock()
         # Scheduling: no admission; every step decodes.
         s.scheduler_stage_metrics = None
         s.process_pending_chunked_abort = Mock()
         s._process_hicache_events = Mock()
         s.require_mlp_sync = False
         s.spec_algorithm = SpeculativeAlgorithm.NGRAM
+        s.is_mixed_chunk = False
         s._should_defer_prefill = Mock(return_value=False)
         s.get_new_batch_prefill = lambda b: NextBatchPlan(None, b)
         s.update_running_batch = lambda b: b
@@ -398,7 +394,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.scripted_scheduler_hook = None
         s.profiler_manager = MagicMock()
         s.forward_sleep_time = None
-        s.enable_overlap = True
         s.sampling_params_pool = SamplingParamsPool(
             num_rows=8, vocab_size=1, device="cpu"
         )
@@ -462,10 +457,10 @@ class TestRunningReqsHooks(CustomTestCase):
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_before_matching(self, req):
+            def preempt_before_matching(self, req, request_retirer):
                 return True
 
-            def preempt_after_matching(self, req, *, needs_row, **_):
+            def preempt_after_matching(self, req, request_retirer, *, needs_row, **_):
                 asked.append(needs_row)
                 if len(asked) == 2:
                     raise _PassSeen
@@ -505,10 +500,10 @@ class TestRunningReqsHooks(CustomTestCase):
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_before_matching(self, req):
+            def preempt_before_matching(self, req, request_retirer):
                 return True
 
-            def preempt_after_matching(self, req, **_):
+            def preempt_after_matching(self, req, request_retirer, **_):
                 req.init_next_round_input.assert_called_once()
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
                 return True

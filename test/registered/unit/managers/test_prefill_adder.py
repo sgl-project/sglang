@@ -655,7 +655,7 @@ class TestPrefillAdder(CustomTestCase):
 
         new_req = self.create_mock_req("new1", priority=1, max_new_tokens=49)
 
-        success = adder.preempt_to_schedule(new_req)
+        success = adder.preempt_to_schedule(new_req, MagicMock())
 
         self.assertTrue(success)
         self.assertIn(running_reqs[0], adder.preempt_list)
@@ -774,7 +774,7 @@ class TestPrefillAdder(CustomTestCase):
         )
 
         success_by_priority_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
+            new_req_fail_by_priority_check, MagicMock()
         )
         self.assertFalse(success_by_priority_check)
 
@@ -782,7 +782,7 @@ class TestPrefillAdder(CustomTestCase):
             "new2", priority=1, max_new_tokens=110
         )
         success_by_capacity_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
+            new_req_fail_by_priority_check, MagicMock()
         )
         self.assertFalse(success_by_capacity_check)
 
@@ -809,7 +809,7 @@ class TestPrefillAdder(CustomTestCase):
         first_req = self.create_mock_req(
             "new_req_prio_1", priority=1, max_new_tokens=49
         )
-        first_success = adder.preempt_to_schedule(first_req)
+        first_success = adder.preempt_to_schedule(first_req, MagicMock())
         self.assertTrue(first_success)
         self.assertIn(running_reqs[0], adder.preempt_list)
         self.assertEqual(adder.memory_budget.total_offset, 175)
@@ -820,7 +820,7 @@ class TestPrefillAdder(CustomTestCase):
         second_req = self.create_mock_req(
             "second_new_req_prio_1", priority=1, max_new_tokens=76
         )
-        second_success = adder.preempt_to_schedule(second_req)
+        second_success = adder.preempt_to_schedule(second_req, MagicMock())
 
         self.assertFalse(second_success)
         self.assertEqual(adder.memory_budget.total_offset, 175)
@@ -852,7 +852,7 @@ class TestPrefillAdder(CustomTestCase):
 
         new_req = self.create_mock_req("new1", priority=1, max_new_tokens=75)
 
-        success = adder.preempt_to_schedule(new_req)
+        success = adder.preempt_to_schedule(new_req, MagicMock())
         self.assertTrue(success)
         self.assertIn(running_reqs[2], adder.preempt_list)
         self.assertEqual(
@@ -884,7 +884,7 @@ class TestPrefillAdder(CustomTestCase):
         new_req.priority = 5
         self.assertFalse(self._selects_prefill(adder, new_req))
 
-        self.assertTrue(adder.preempt_to_schedule(new_req))
+        self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [low])
         self.assertEqual(adder.preempt_aborted, [])
         running_batch.release_req.assert_called_once()
@@ -901,7 +901,7 @@ class TestPrefillAdder(CustomTestCase):
         new_req.priority = 5
         new_req.full_untruncated_fill_ids = list(range(100_000))
 
-        self.assertFalse(adder.preempt_to_schedule(new_req))
+        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [])
         running_batch.release_req.assert_not_called()
         self.assertEqual(adder.memory_budget.total_offset, 1000)
@@ -921,7 +921,7 @@ class TestPrefillAdder(CustomTestCase):
         new_req.full_untruncated_fill_ids = list(range(length + 16))
         self.assertFalse(self._selects_prefill(adder, new_req))
 
-        self.assertTrue(adder.preempt_to_schedule(new_req))
+        self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [low])
 
     def test_unified_preemption_credits_a_state_slot_the_request_leaves(self):
@@ -983,7 +983,7 @@ class TestPrefillAdder(CustomTestCase):
         new_req.priority = 5
         new_req.full_untruncated_fill_ids = list(range(length))
 
-        self.assertTrue(adder.preempt_to_schedule(new_req))
+        self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertCountEqual(adder.preempt_list, victims)
 
     def test_preemption_skips_a_streaming_session_turn(self):
@@ -997,7 +997,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_token_allocator.available_size.return_value = 50
         new_req = self.create_mock_req("new", priority=1, max_new_tokens=49)
 
-        self.assertFalse(adder.preempt_to_schedule(new_req))
+        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
         running_batch.release_req.assert_not_called()
 
     def test_preempted_memory_admits_the_request_in_the_same_pass(self):
@@ -1014,6 +1014,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertTrue(
             adder.preempt_after_matching(
                 new_req,
+                MagicMock(),
                 needs_row=False,
                 has_chunked_req=False,
                 truncation_align_size=None,
@@ -1046,6 +1047,7 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertTrue(
                     adder.preempt_after_matching(
                         new_req,
+                        MagicMock(),
                         needs_row=False,
                         has_chunked_req=False,
                         truncation_align_size=None,
@@ -1102,7 +1104,7 @@ class TestPrefillAdder(CustomTestCase):
                 continue
             found = True
             adder, req = adder_after(held, park_victim=False)
-            self.assertTrue(adder.preempt_to_schedule(req))
+            self.assertTrue(adder.preempt_to_schedule(req, MagicMock()))
             break
         self.assertTrue(found, "no pool state where only a smaller chunk fits")
 
@@ -1131,7 +1133,9 @@ class TestPrefillAdder(CustomTestCase):
                 new_req.sampling_params.ignore_eos = True
                 new_req.origin_input_ids = list(range(12))
 
-                self.assertEqual(adder.preempt_to_schedule(new_req), not survivor_stays)
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, MagicMock()), not survivor_stays
+                )
 
     def test_preemption_tries_each_ignore_eos_victim_set_in_order(self):
         """A shorter decode that stays can make room when it finishes, so
@@ -1155,7 +1159,7 @@ class TestPrefillAdder(CustomTestCase):
         new_req.sampling_params.ignore_eos = True
         new_req.origin_input_ids = list(range(12))
 
-        self.assertTrue(adder.preempt_to_schedule(new_req))
+        self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [running[0]])
 
     def test_preemption_stops_at_the_prefill_request_limit(self):
@@ -1169,8 +1173,8 @@ class TestPrefillAdder(CustomTestCase):
         new_req = self.create_shared_req("new")
         new_req.priority = 5
 
-        self.assertFalse(adder.preempt_before_matching(new_req))
-        self.assertFalse(adder.preempt_to_schedule(new_req))
+        self.assertFalse(adder.preempt_before_matching(new_req, MagicMock()))
+        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
         running_batch.release_req.assert_not_called()
 
     def test_preemption_prices_the_load_back_reservation(self):
@@ -1191,6 +1195,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertTrue(
             adder.preempt_after_matching(
                 new_req,
+                MagicMock(),
                 needs_row=False,
                 has_chunked_req=False,
                 truncation_align_size=None,
@@ -1239,6 +1244,7 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertFalse(
                     adder.preempt_after_matching(
                         req,
+                        MagicMock(),
                         needs_row=True,
                         has_chunked_req=False,
                         truncation_align_size=None,
@@ -1254,7 +1260,11 @@ class TestPrefillAdder(CustomTestCase):
         """With the batch full, ``req``'s preemption releases only if
         ``released``."""
         admits = adder.preempt_after_matching(
-            req, needs_row=True, has_chunked_req=False, truncation_align_size=None
+            req,
+            MagicMock(),
+            needs_row=True,
+            has_chunked_req=False,
+            truncation_align_size=None,
         )
         self.assertEqual(admits, released)
         self.assertEqual(running_batch.release_req.called, released)
@@ -1350,7 +1360,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_token_allocator.available_size.return_value = 50
         new_req = self.create_mock_req("new", priority=1, max_new_tokens=49)
 
-        self.assertTrue(adder.preempt_to_schedule(new_req))
+        self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [])
         self.assertEqual(adder.preempt_aborted, [victim])
         (reason,), _ = victim.request_finish.call_args
@@ -1621,9 +1631,7 @@ class TestPrefillAdder(CustomTestCase):
         for shard_size in (1, 2, 4):
             capacity = shard_size * tokens_per_rank
             queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
-            queue.scheduler = SimpleNamespace(
-                request_retirer=SimpleNamespace(retire_unadmitted=MagicMock())
-            )
+            queue.request_retirer = SimpleNamespace(retire_unadmitted=MagicMock())
             queue.max_input_len = max_bootstrap_input_len(
                 capacity=capacity, page_size=page_size, shard_size=shard_size
             )
@@ -2610,7 +2618,9 @@ class TestPrefillAdder(CustomTestCase):
                 adder.chunked_req_waits = waits
                 new_req = self.create_mock_req("new", priority=1, max_new_tokens=49)
                 # Without a waiting chunk the same request preempts run1.
-                self.assertEqual(adder.preempt_to_schedule(new_req), not waits)
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, MagicMock()), not waits
+                )
                 self.assertEqual(adder.preempt_list, [] if waits else [running[0]])
 
     def test_mamba_chunk_continuation_does_not_charge_restored_state_again(self):

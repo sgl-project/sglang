@@ -34,6 +34,17 @@ class SchedulerDllmMixin:
             if get_exec().dllm.dllm_algorithm is not None
             else None
         )
+        if (
+            self.dllm_config is not None
+            and self.dllm_config.algorithm == "NemotronFastDiffuser"
+            and self.max_req_input_len < 2
+        ):
+            raise ValueError(
+                f"NemotronFastDiffuser block_size ({self.dllm_config.block_size}) "
+                f"leaves no prompt headroom "
+                f"(max_req_len={self.max_req_len}, "
+                f"max_req_input_len={self.max_req_input_len})"
+            )
         self.dllm_manager = DllmManager(
             dllm_config=self.dllm_config,
             abort=self._abort_dllm_req,
@@ -96,7 +107,9 @@ class SchedulerDllmMixin:
     ):
         # Commits every row without a membership check, so no step may be in
         # flight when a request leaves; server args turn overlap off for dLLM.
-        assert not self.enable_overlap, "dLLM requires overlap scheduling off"
+        assert not get_schedule().launches_before_result, (
+            "dLLM requires overlap scheduling off"
+        )
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
@@ -104,6 +117,10 @@ class SchedulerDllmMixin:
             self.dllm_config.requires_separate_context_encoding
             and not batch.forward_mode.is_dllm_extend()
         ):
+            # A causal context pass can seed the following denoising block.
+            if result.dllm_algo_state is not None:
+                for req, state in zip(batch.reqs, result.dllm_algo_state):
+                    req.dllm_algo_state = state
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,
@@ -287,7 +304,6 @@ class SchedulerDllmMixin:
             self.priority_scheduling_preemption_threshold,
             prefill_max_requests=get_schedule().prefill_max_requests,
             dllm_config=self.dllm_config,
-            request_retirer=self.request_retirer,
             can_requeue=self.can_requeue_preempted,
         )
 
@@ -362,7 +378,6 @@ class SchedulerDllmMixin:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
         )
@@ -406,7 +421,7 @@ class SchedulerDllmMixin:
             if needs_row:
                 if (
                     not self.enable_priority_preemption
-                    or not adder.preempt_before_matching(req)
+                    or not adder.preempt_before_matching(req, self.request_retirer)
                 ):
                     break
 
@@ -414,6 +429,7 @@ class SchedulerDllmMixin:
             req.init_next_round_input(self.tree_cache)
             if self.enable_priority_preemption and not adder.preempt_after_matching(
                 req,
+                self.request_retirer,
                 needs_row=needs_row,
                 has_chunked_req=True,
                 truncation_align_size=self.truncation_align_size,
