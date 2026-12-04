@@ -403,17 +403,17 @@ def _permute_moe_fp4_scales_for_marlin(
     group_size: int,
     process_scales: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    tensor_list = []
-    for i in range(num_experts):
-        scale = scales[i].T.contiguous()
-        marlin_scales = marlin_permute_scales(
-            s=scale,
-            size_k=size_k,
-            size_n=size_n,
-            group_size=group_size,
-        )
-        tensor_list.append(process_scales(marlin_scales))
-    return torch.stack(tensor_list)
+    # The permutation and every process_scales work on whole rows of one expert,
+    # so all experts go through at once: no per-expert host syncs.
+    scale = scales[:num_experts].transpose(1, 2).contiguous()
+    marlin_scales = marlin_permute_scales(
+        s=scale,
+        size_k=size_k,
+        size_n=size_n,
+        group_size=group_size,
+    )
+    processed = process_scales(marlin_scales)
+    return processed.reshape(num_experts, -1, processed.shape[-1])
 
 
 def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
