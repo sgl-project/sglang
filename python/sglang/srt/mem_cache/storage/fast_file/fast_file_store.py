@@ -691,6 +691,23 @@ class HiCacheFastFile(HiCacheFile):
             self.metadata_cache.add(suffixed)
         return True
 
+    def batch_exists(
+        self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> int:
+        if self._read_executor is None or self.metadata_cache is not None:
+            return super().batch_exists(keys, extra_info)
+        if not keys or not self.exists(keys[0]):
+            return 0
+        # Keep a first-page miss cheap and limit speculative probes to one window.
+        for start in range(1, len(keys), self.read_workers):
+            results = self._parallel_map(
+                self.exists, keys[start : start + self.read_workers]
+            )
+            for offset, present in enumerate(results):
+                if not present:
+                    return start + offset
+        return len(keys)
+
     def _present_filename(self, filename: str) -> Optional[str]:
         stem = filename[:-4]
         if self.metadata_cache is not None and self.metadata_cache.contains(stem):

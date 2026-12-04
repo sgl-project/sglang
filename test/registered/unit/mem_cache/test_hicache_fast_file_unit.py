@@ -597,6 +597,47 @@ class TestParallelReads(FastFileTestBase):
                 start.assert_not_called()
 
 
+class TestParallelPrefixLookup(FastFileTestBase):
+    def test_prefix_lookup_stops_after_first_incomplete_window(self):
+        backend = self.make_backend(read_workers=2)
+        keys = [f"page-{index}" for index in range(8)]
+        for index, key in enumerate(keys):
+            if index != 3:
+                self.assertTrue(backend.set(key, _t(32)))
+
+        with mock.patch.object(backend, "exists", wraps=backend.exists) as exists:
+            self.assertEqual(backend.batch_exists([]), 0)
+            exists.assert_not_called()
+            self.assertEqual(backend.batch_exists(["missing", *keys]), 0)
+            exists.assert_called_once_with("missing")
+            exists.reset_mock()
+
+            self.assertEqual(backend.batch_exists(keys), 3)
+            self.assertCountEqual(
+                [call.args[0] for call in exists.call_args_list], keys[:5]
+            )
+
+        self.assertTrue(backend.set(keys[3], _t(32)))
+        self.assertEqual(backend.batch_exists(keys), len(keys))
+
+    def test_prefix_lookup_keeps_metadata_cache_probe_order(self):
+        backend = self.make_backend(read_workers=2, enable_metadata_cache=True)
+        self.assertTrue(backend.set("first", _t(32)))
+        self.assertTrue(backend.set("tail", _t(32)))
+        backend.metadata_cache.clear()
+
+        with mock.patch.object(backend._read_executor, "submit") as submit:
+            self.assertEqual(backend.batch_exists(["first", "gap", "tail"]), 1)
+            submit.assert_not_called()
+
+        self.assertTrue(
+            backend.metadata_cache.contains(backend._get_suffixed_key("first"))
+        )
+        self.assertFalse(
+            backend.metadata_cache.contains(backend._get_suffixed_key("tail"))
+        )
+
+
 class TestCapEviction(FastFileTestBase):
     def test_external_delete_drops_stale_accounting_on_read(self):
         b = self.make_backend(max_size="200")
