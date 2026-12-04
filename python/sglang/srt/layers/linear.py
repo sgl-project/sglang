@@ -1778,11 +1778,9 @@ class RowParallelLinear(LinearBase):
                 # local outputs; they do not need a collective memory window.
                 disabled=self.tp_group is None or not is_allocation_symmetric(),
             )
-        # Every rank must run the same GEMM inside the symmetric pool. A
-        # rank-0-only bias epilogue can take a different BLAS path whose
-        # workspace grows the pool on rank 0 alone, and the collective segment
-        # registration at context exit then deadlocks. Add the bias in place
-        # after the context instead.
+        # Keep the GEMM identical on every rank inside the symmetric pool, so
+        # that pool growth and segment registration stay collective. The
+        # rank-0-only bias is added after the context.
         defer_bias = bias_ is not None and isinstance(symm_ctx, SymmetricMemoryContext)
         gemm_bias = None if defer_bias else bias_
         with symm_ctx:
