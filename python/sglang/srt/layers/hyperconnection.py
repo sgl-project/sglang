@@ -5,20 +5,19 @@ import msgspec
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.srt.environ import envs
-from sglang.srt.layers.hc_triton import (
-    hc_combine_norm,
-    hc_combine_norm_supported,
-    hc_mix_prefill,
-    hc_mix_prefill_supported,
-)
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
     flydsl_hc_mix_supported,
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
+)
+from sglang.srt.layers.hc_triton import (
+    hc_combine_norm,
+    hc_combine_norm_supported,
+    hc_mix_prefill,
+    hc_mix_prefill_supported,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 

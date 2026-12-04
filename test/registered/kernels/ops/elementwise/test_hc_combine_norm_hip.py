@@ -20,8 +20,7 @@ def _torch_combine_norm(
 ):
     # Match _hc_combine_norm_kernel: BF16-store the mix, then Gemma-RMSNorm that value.
     gates = (
-        2
-        * torch.sigmoid(F.linear(normed_residual.float(), inject_weight.float()) / hc)
+        2 * torch.sigmoid(F.linear(normed_residual.float(), inject_weight.float()) / hc)
     ).view(-1, hc, 1)
     r = residual.float().view(-1, hc, hs)
     mixed = (r + gates * block_output.float().unsqueeze(1)).to(residual.dtype)
