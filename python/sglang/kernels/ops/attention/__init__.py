@@ -347,6 +347,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.dsa_union_dedup",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.union_dedup:union_dedup",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.topk_transform_kpool_v2",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_kpool_v2",
