@@ -318,6 +318,19 @@ from sglang.srt.lora.lora_config import (  # noqa: F401
     LORA_FUSED_MEMBER_SLOTS,
     LORA_FUSED_MEMBERS,
 )
+
+
+def is_routed_only_fused_moe(module: torch.nn.Module) -> bool:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    return (
+        isinstance(module, FusedMoE)
+        and not getattr(module, "is_shared_fused_moe", False)
+        and not getattr(module, "num_fused_shared_experts", 0)
+    )
+
+
+
 def get_stacked_multiply(
     module_name: str, base_model: Optional[torch.nn.Module] = None
 ) -> int:
@@ -429,6 +442,8 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "up_proj",
         "gate_up_proj",
         "down_proj",
+        "gate_up_proj_moe",
+        "down_proj_moe",
         "fc1_latent_proj",
         "fc2_latent_proj",
         "embed_tokens",
