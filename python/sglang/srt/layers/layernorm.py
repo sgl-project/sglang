@@ -1452,9 +1452,9 @@ class GemmaRMSNorm(BaseFusedOp):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get():
             return self.forward_native(x, residual)
-        if npu_norm_ops is None:
-            return self.forward_native(x, residual, post_residual_addition)
         if residual is not None:
+            if npu_norm_ops is None:
+                return self.forward_native(x, residual, post_residual_addition)
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
             norm_out, _, residual = npu_norm_ops.add_rms_norm(
