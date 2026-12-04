@@ -25,6 +25,7 @@ _PREVIOUSLY_SUPPORTED_MODELS: Dict[str, str] = {
     "QWenLMHeadModel": "1.0.0",
     "TeleFLMForCausalLM": "1.0.0",
     "XverseForCausalLM": "1.0.0",
+    "YiVLForCausalLM": "1.0.0",
 }
 
 
