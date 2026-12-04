@@ -533,7 +533,7 @@ def slice_gemm(
     # warp split-K compiles per M: only captured batches (a fixed set of M) take it,
     # and its 16- or 32-column output tiles must divide N (not the TP16 front's 1048)
     if m <= _SLICE_WARP_SPLITK_MAX_TOKENS and n % 16 == 0 and get_is_capture_mode():
-        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
             default_tactic,
             run_warp_splitk_dense,
         )
