@@ -633,6 +633,84 @@ class TestCapEviction(FastFileTestBase):
         self.assertEqual(snapshot["entries"], 1)
         self.assertEqual(snapshot["total_bytes"], 100)
 
+    def test_failed_unlink_keeps_charge_and_allows_admission(self):
+        for policy in ("cap", "free-space"):
+            with self.subTest(policy=policy):
+                with mock.patch.object(
+                    LRUFileEvictor, "_fs_stats", return_value=(180, 180)
+                ):
+                    b = self.make_backend(
+                        max_size="80" if policy == "cap" else None,
+                        min_free="100" if policy == "free-space" else None,
+                    )
+                    self.assertTrue(b.set("blocked", _t(40)))
+                    self.assertTrue(b.set("reclaimable", _t(40)))
+
+                blocked = b._page_path(b._get_suffixed_key("blocked"))
+                real_remove = os.remove
+
+                def remove(path):
+                    if path == blocked:
+                        raise PermissionError("controlled unlink failure")
+                    real_remove(path)
+
+                def fs_stats():
+                    used = sum(
+                        entry.stat().st_size
+                        for entry in os.scandir(b.file_path)
+                        if entry.is_file()
+                    )
+                    return 180, 180 - used
+
+                with (
+                    mock.patch("os.remove", side_effect=remove),
+                    mock.patch.object(b._evictor, "_fs_stats", side_effect=fs_stats),
+                ):
+                    self.assertTrue(b.set("new", _t(40)))
+                self.assertTrue(b.exists("blocked"))
+                self.assertFalse(b.exists("reclaimable"))
+                self.assertEqual(b._evictor.snapshot()["total_bytes"], 80)
+
+    def test_failed_unlinks_have_a_bounded_admission_pass(self):
+        b = self.make_backend(max_size="120")
+        for index in range(12):
+            self.assertTrue(b.set(str(index), _t(10)))
+
+        with mock.patch("os.remove", side_effect=PermissionError("controlled")) as unlink:
+            self.assertFalse(b.set("new", _t(10)))
+        self.assertEqual(unlink.call_count, 8)
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 120)
+        self.assertTrue(b.set("new", _t(10)))
+        self.assertFalse(b.exists("8"))
+        self.assertTrue(b.exists("0"))
+
+    def test_failed_unlink_does_not_consume_background_batch_slot(self):
+        b = self.make_backend(
+            max_size="200",
+            evict_high_watermark=0.5,
+            evict_low_watermark=0.2,
+            evict_batch_size=1,
+        )
+        for key in ("blocked", "first", "second"):
+            self.assertTrue(b.set(key, _t(40)))
+
+        blocked = b._page_path(b._get_suffixed_key("blocked"))
+        real_remove = os.remove
+
+        def remove(path):
+            if path == blocked:
+                raise PermissionError("controlled unlink failure")
+            real_remove(path)
+
+        with mock.patch("os.remove", side_effect=remove):
+            self.assertEqual(b._evictor._preevict_batch(), 40)
+        self.assertTrue(b.exists("blocked"))
+        self.assertFalse(b.exists("first"))
+        self.assertTrue(b.exists("second"))
+        snapshot = b._evictor.snapshot()
+        self.assertEqual(snapshot["total_bytes"], 80)
+        self.assertEqual(snapshot["background_evicted_entries"], 1)
+
     def test_transient_read_error_keeps_the_page(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100, fill=4)))
