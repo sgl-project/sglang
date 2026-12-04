@@ -1,0 +1,405 @@
+"""CPU checks for native GB300 admission, routing and failure reporting.
+
+These orchestration checks run before SGLang is installed, so they deliberately
+use the standard-library harness instead of importing its GPU test utilities.
+"""
+
+import copy
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+from nvidia_gb300_profile import SUITE, load_profile, validate
+
+HEAD = "a" * 40
+
+
+def valid_environment():
+    return {
+        "GITHUB_REPOSITORY": "sgl-project/sglang",
+        "GITHUB_EVENT_NAME": "pull_request_target",
+        "GITHUB_BASE_REF": "main",
+        "EXPECTED_HEAD": HEAD,
+        "LOGICAL_RUNNER": "4-gpu-gb300",
+        "SUITE_NAME": SUITE,
+        "SCHEDULED": "false",
+        "SKIP_PREBUILT_RUST_EXT": "false",
+        "EXTRA_PYTEST_PATH": "",
+        "WARMUP_DEEP_GEMM_MODELS": "",
+        "WARMUP_SERVER_MODELS": "",
+        "RUST_ARTIFACT": "rust-ext-aarch64",
+        "ROUTER_ARTIFACT": "sgl-router-aarch64",
+        "CALLER_INPUTS": "{}",
+        "CHECK_CHANGES": json.dumps(
+            {
+                "main_package": "true",
+                "sgl_kernel": "false",
+                "continue_on_error": "false",
+            }
+        ),
+        "PARTITIONS": json.dumps(
+            {
+                SUITE: {"size": 2, "arr": [0, 1], "max_parallel": 2},
+                "base-b-test-1-gpu-small": {"size": 1, "arr": [0], "max_parallel": 1},
+            }
+        ),
+    }
+
+
+class TestNativeProfilePolicy(unittest.TestCase):
+    def test_native_pr_and_branch_dispatch_keep_full_plan_and_failfast_policy(self):
+        for event in ("pull_request_target", "workflow_dispatch"):
+            for continue_on_error in ("false", "true"):
+                with self.subTest(event=event, continue_on_error=continue_on_error):
+                    env = valid_environment()
+                    env["GITHUB_EVENT_NAME"] = event
+                    changes = json.loads(env["CHECK_CHANGES"])
+                    changes["continue_on_error"] = continue_on_error
+                    env["CHECK_CHANGES"] = json.dumps(changes)
+                    output = validate(env, HEAD)
+                    self.assertEqual(output["runs_on"], "nvoss-sg-l-gb300-4-a")
+                    self.assertEqual(output["max_parallel"], "1")
+                    self.assertEqual(
+                        json.loads(output["container"])["options"], "--user 1001"
+                    )
+
+    def test_rejects_stale_source_and_unsupported_execution_context(self):
+        for field, value in {
+            "EXPECTED_HEAD": "main",
+            "GITHUB_REPOSITORY": "someone/sglang",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_BASE_REF": "release",
+            "LOGICAL_RUNNER": "2-gpu-gb300",
+            "SUITE_NAME": "nightly-test-4-gpu-gb300",
+            "SCHEDULED": "true",
+            "SKIP_PREBUILT_RUST_EXT": "true",
+            "RUST_ARTIFACT": "rust-ext-x86_64",
+            "ROUTER_ARTIFACT": "",
+            "EXTRA_PYTEST_PATH": "test/manual",
+            "WARMUP_DEEP_GEMM_MODELS": "Qwen/Qwen3-8B:4",
+            "WARMUP_SERVER_MODELS": "Qwen/Qwen3-8B:4",
+        }.items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate(dict(valid_environment(), **{field: value}), HEAD)
+        with self.assertRaisesRegex(ValueError, "admitted source"):
+            validate(valid_environment(), "b" * 40)
+        with self.assertRaises(ValueError):
+            validate(dict(valid_environment(), GITHUB_EVENT_NAME="schedule"), HEAD)
+
+    def test_caller_cannot_substitute_source_or_select_another_runner(self):
+        for caller in (
+            {"git_ref": "main"},
+            {"git_ref": "b" * 40},
+            {"runner_filter": "4-gpu-b200"},
+        ):
+            with self.subTest(caller=caller), self.assertRaises(ValueError):
+                validate(
+                    dict(valid_environment(), CALLER_INPUTS=json.dumps(caller)), HEAD
+                )
+        for caller in (
+            {"git_ref": HEAD},
+            {"runner_filter": "all"},
+            {"run_all_tests": True},
+        ):
+            with self.subTest(caller=caller):
+                validate(
+                    dict(valid_environment(), CALLER_INPUTS=json.dumps(caller)), HEAD
+                )
+        with self.assertRaisesRegex(ValueError, "did not select CUDA"):
+            validate(dict(valid_environment(), CHECK_CHANGES="{}"), HEAD)
+
+    def test_rejects_bad_json_and_incomplete_partition_coverage(self):
+        for field in ("CALLER_INPUTS", "CHECK_CHANGES", "PARTITIONS"):
+            for value in ("null", "[]", "{broken"):
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaises(ValueError),
+                ):
+                    validate(dict(valid_environment(), **{field: value}), HEAD)
+        for plan in (
+            None,
+            {"size": 2, "arr": [0], "max_parallel": 1},
+            {"size": 2, "arr": [0, 0], "max_parallel": 1},
+            {"size": 2, "arr": [1, 0], "max_parallel": 1},
+            {"size": 2, "arr": [False, True], "max_parallel": 1},
+            {"size": True, "arr": [0], "max_parallel": 1},
+            {"size": 0, "arr": [], "max_parallel": 1},
+            {"size": 2, "arr": [0, 1], "max_parallel": 0},
+            {"size": 2, "arr": [0, 1], "max_parallel": 3},
+            {"size": 2, "arr": [0, 1], "max_parallel": True},
+        ):
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                validate(
+                    dict(valid_environment(), PARTITIONS=json.dumps({SUITE: plan})),
+                    HEAD,
+                )
+        with self.assertRaisesRegex(ValueError, "Missing GB300"):
+            validate(dict(valid_environment(), PARTITIONS="{}"), HEAD)
+
+    def test_profile_cannot_drop_image_pin_or_rootless_execution(self):
+        for field, value in {
+            "suite": "nightly-test-4-gpu-gb300",
+            "image": "lmsysorg/sglang-ci:latest",
+            "uid": 0,
+            "max_parallel": 12,
+            "runs_on": "pool\ncontainer=override",
+        }.items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate(
+                    valid_environment(), HEAD, dict(load_profile(), **{field: value})
+                )
+
+    def test_profile_resolution_does_not_change_default_runner_map(self):
+        result = subprocess.check_output(
+            [
+                sys.executable,
+                str(ROOT / "scripts/ci/runner_configs.py"),
+                "--map",
+                "b200-build",
+            ],
+            text=True,
+            cwd=ROOT,
+        )
+        mapping = json.loads(result.strip().split("=", 1)[1])
+        self.assertEqual(mapping["4-gpu-gb300"], "4-gpu-gb300")
+        self.assertEqual(mapping["2-gpu-gb300"], "2-gpu-gb300")
+        self.assertEqual(mapping["4-gpu-b200"], "b200-build")
+        self.assertNotIn("nvidia-gb300", mapping)
+
+
+class TestNativeWorkflowContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.caller = yaml.load(
+            (ROOT / ".github/workflows/pr-test.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        cls.stage = yaml.load(
+            (ROOT / ".github/workflows/_pr-test-stage.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+
+    def test_live_admission_recheck_rejects_stale_or_withdrawn_prs(self):
+        steps = self.stage["jobs"]["nvidia-checks"]["steps"]
+        script = next(
+            step["with"]["script"]
+            for step in steps
+            if step.get("uses") == "actions/github-script@v8"
+        )
+        context = {
+            "repo": {"owner": "sgl-project", "repo": "sglang"},
+            "eventName": "pull_request_target",
+            "payload": {"pull_request": {"number": 123, "head": {"sha": HEAD}}},
+        }
+        current = {
+            "state": "open",
+            "draft": False,
+            "head": {"sha": HEAD},
+            "base": {"ref": "main", "repo": {"full_name": "sgl-project/sglang"}},
+            "labels": [{"name": "run-ci"}],
+        }
+        cases = [
+            {"name": "admitted head", "context": context, "pr": current, "pass": True}
+        ]
+        for name, field, value in (
+            ("stale head", "head", {"sha": "b" * 40}),
+            ("draft restored", "draft", True),
+            ("closed PR", "state", "closed"),
+            ("label removed", "labels", []),
+            (
+                "base changed",
+                "base",
+                {"ref": "release", "repo": {"full_name": "sgl-project/sglang"}},
+            ),
+        ):
+            cases.append(
+                {
+                    "name": name,
+                    "context": context,
+                    "pr": dict(current, **{field: value}),
+                    "pass": False,
+                }
+            )
+        for event, expected in (
+            ("workflow_dispatch", True),
+            ("schedule", False),
+            ("pull_request", False),
+        ):
+            cases.append(
+                {
+                    "name": event,
+                    "context": dict(context, eventName=event),
+                    "pr": current,
+                    "pass": expected,
+                }
+            )
+        foreign = copy.deepcopy(context)
+        foreign["repo"]["owner"] = "someone"
+        cases.append(
+            {
+                "name": "foreign repository",
+                "context": foreign,
+                "pr": current,
+                "pass": False,
+            }
+        )
+        missing = copy.deepcopy(context)
+        missing["payload"] = {}
+        cases.append(
+            {
+                "name": "missing PR payload",
+                "context": missing,
+                "pr": current,
+                "pass": False,
+            }
+        )
+        # Execute the actual workflow body. Mock only the external GitHub API;
+        # copying its predicate here would fail to catch admission regressions.
+        harness = """
+const fs = require('fs');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+(async () => {
+  const result = [];
+  for (const test of input.cases) {
+    let calls = 0;
+    const github = {rest: {pulls: {get: async () => {calls++; return {data: test.pr};}}}};
+    try {
+      await new AsyncFunction('context', 'github', input.script)(test.context, github);
+      result.push({name: test.name, pass: true, calls});
+    } catch (error) {
+      result.push({name: test.name, pass: false, calls, error: error.message});
+    }
+  }
+  process.stdout.write(JSON.stringify(result));
+})().catch(error => {console.error(error); process.exit(1);});
+"""
+        output = subprocess.check_output(
+            ["node", "-e", harness],
+            input=json.dumps({"script": script, "cases": cases}),
+            text=True,
+        )
+        results = json.loads(output)
+        self.assertEqual(len(results), len(cases))
+        for case, actual in zip(cases, results):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(actual["pass"], case["pass"], actual)
+        self.assertEqual(results[0]["calls"], 1)
+        self.assertEqual(
+            next(item for item in results if item["name"] == "workflow_dispatch")[
+                "calls"
+            ],
+            0,
+        )
+
+    def test_additive_lane_requires_opt_in_native_gate_and_stage_dependencies(self):
+        jobs = self.caller["jobs"]
+        lane = jobs["base-c-test-nvidia-gb300"]
+        self.assertIn("vars.ENABLE_NVIDIA_GB300_CI == 'true'", lane["if"])
+        self.assertIn("github.repository == 'sgl-project/sglang'", lane["if"])
+        self.assertIn("needs.call-gate.outputs.opted-in != 'false'", lane["if"])
+        self.assertIn("!failure() && !cancelled()", lane["if"])
+        self.assertNotIn("secrets", lane)
+        self.assertNotIn("continue-on-error", lane)
+        self.assertEqual(jobs["call-gate"]["with"]["approval-mode"], "commit")
+        for dependency in (
+            "call-gate",
+            "check-changes",
+            "wait-for-base-a",
+            "wait-for-base-b",
+            "rust-ext-build-aarch64",
+            "sgl-router-build-aarch64",
+        ):
+            self.assertIn(dependency, lane["needs"])
+        self.assertEqual(lane["with"]["self_name"], SUITE)
+        self.assertEqual(
+            lane["with"]["partitions"], "${{ needs.check-changes.outputs.partitions }}"
+        )
+        self.assertEqual(lane["with"]["caller_inputs"], "${{ toJson(inputs) }}")
+        self.assertEqual(lane["with"]["nvidia_gb300"], "true")
+
+    def test_existing_host_lane_and_default_stage_remain_available(self):
+        host = self.caller["jobs"]["base-c-test-aarch64"]
+        self.assertNotIn("nvidia_gb300", host["with"])
+        rows = host["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            next(row for row in rows if row["runner_config"] == "4-gpu-gb300"),
+            {
+                "runner_config": "4-gpu-gb300",
+                "run_timeout": "30",
+                "timeout_per_file": "1800",
+            },
+        )
+        self.assertEqual(
+            self.stage["on"]["workflow_call"]["inputs"]["nvidia_gb300"]["default"],
+            "false",
+        )
+        run = self.stage["jobs"]["run"]
+        self.assertIn(
+            "!inputs.nvidia_gb300 && needs.nvidia-checks.result == 'skipped'", run["if"]
+        )
+        self.assertIn(
+            "fromJson(fromJson(inputs.check_changes).runs_on_map)[inputs.runner_config]",
+            run["runs-on"],
+        )
+        self.assertIn("|| ''", run["container"])
+
+    def test_failure_aggregation_includes_nvidia_and_does_not_hide_test_errors(self):
+        finish = self.caller["jobs"]["pr-test-finish"]
+        self.assertIn("base-c-test-nvidia-gb300", finish["needs"])
+        self.assertEqual(finish["if"], "always()")
+        checker = next(
+            step
+            for step in finish["steps"]
+            if step.get("name") == "Check all dependent job statuses"
+        )
+        self.assertIn('.result == "failure" or .result == "cancelled"', checker["run"])
+        self.assertIn("exit 1", checker["run"])
+        run = self.stage["jobs"]["run"]
+        test_step = next(
+            step for step in run["steps"] if step.get("name") == "Run test"
+        )
+        self.assertNotIn("continue-on-error", test_step)
+        self.assertIn(
+            "run_suite.py --hw cuda --suite ${{ inputs.self_name }}", test_step["run"]
+        )
+        self.assertIn("--auto-partition-id", test_step["run"])
+        self.assertIn("--auto-partition-size", test_step["run"])
+        self.assertIn("$CONTINUE_ON_ERROR_FLAG", test_step["run"])
+
+    def test_gpu_job_retains_artifact_identity_and_private_cache_cleanup(self):
+        steps = self.stage["jobs"]["run"]["steps"]
+        named = {step["name"]: step for step in steps if "name" in step}
+        for step in steps:
+            if step.get("uses", "").startswith("./"):
+                self.assertIn("!inputs.nvidia_gb300", step["if"])
+        for name in (
+            "Download native ARM64 Rust extensions",
+            "Download native ARM64 sgl-router",
+        ):
+            step = named[name]
+            self.assertNotIn("continue-on-error", step)
+            self.assertNotIn("run-id", step["with"])
+        self.assertIn(
+            "!inputs.nvidia_gb300", named["Prefetch Hugging Face models"]["if"]
+        )
+        before = named["Verify NVIDIA native suite environment"]
+        self.assertIn("rootless_runtime_contract.py before-suite", before["run"])
+        after = named["Observe NVIDIA model cache after the native suite"]
+        self.assertIn("always()", after["if"])
+        self.assertIn("rootless_runtime_contract.py cache-provenance", after["run"])
+        cleanup = named["Cleanup NVIDIA private state"]
+        self.assertIn("always()", cleanup["if"])
+        self.assertIn("ci_cleanup_rootless.sh", cleanup["run"])
+        self.assertLess(steps.index(before), steps.index(named["Run test"]))
+        self.assertLess(steps.index(named["Run test"]), steps.index(after))
+        self.assertLess(steps.index(after), steps.index(cleanup))
+
+
+if __name__ == "__main__":
+    unittest.main()

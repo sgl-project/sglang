@@ -70,6 +70,7 @@ from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
 from sglang.srt.model_loader.ci_weight_validation import (
+    _raise_if_read_only_cache,
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
@@ -175,6 +176,10 @@ temp_dir = tempfile.gettempdir()
 def get_lock(
     model_name_or_path: str, cache_dir: Optional[str] = None, suffix: str = ""
 ):
+    if cache_dir is not None:
+        _raise_if_read_only_cache(
+            "an explicit download directory would place a lock in the model cache"
+        )
     lock_dir = cache_dir or temp_dir
     os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
     model_name = model_name_or_path.replace("/", "-")
@@ -854,6 +859,10 @@ def download_weights_from_hf(
             # Valid local cache found, skip download
             return path
 
+        _raise_if_read_only_cache(
+            f"no complete validated snapshot for {model_name_or_path}"
+        )
+
         # In CI, skip HF API calls if we're in offline mode or want to avoid rate limits
         # But we already checked for local cache above, so if we're here we need to download
         if not huggingface_hub.constants.HF_HUB_OFFLINE:
@@ -929,7 +938,10 @@ def download_safetensors_index_file_from_hf(
                 filename=index_file,
                 cache_dir=cache_dir,
                 revision=revision,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=(
+                    huggingface_hub.constants.HF_HUB_OFFLINE
+                    or envs.SGLANG_HF_CACHE_READ_ONLY.get()
+                ),
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
