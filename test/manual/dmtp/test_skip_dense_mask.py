@@ -35,6 +35,7 @@ class SkipMaskTests(unittest.TestCase):
         backend = SimpleNamespace(fa_impl_ver=3, topk=1, page_size=1)
         adapter = Adapter()
         adapter.backend, adapter.slots = backend, 8
+        adapter.window = 4096
         backend.mtp_anchor_fa3 = backend.forward_extend = adapter
         owner = SimpleNamespace(
             worker=SimpleNamespace(

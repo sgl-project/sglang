@@ -311,7 +311,7 @@ class ProposalTests(unittest.TestCase):
                 return torch.tensor([1]), torch.tensor([9]), None
 
             with patch(
-                "sglang.srt.speculative.dflash_worker_v2.accept_sampling",
+                "sglang.srt.speculative.dflash_worker_v2.AcceptSampling.execute",
                 side_effect=verify,
             ):
                 worker._selector_sampling_accept(
@@ -319,7 +319,7 @@ class ProposalTests(unittest.TestCase):
                     next_token_logits=torch.zeros(8, 16),
                     candidate_ids=ids,
                     q_rows=q,
-                    sampling_info=object(),
+                    sampling_info=SimpleNamespace(is_any_greedy=False),
                     draft_input=object(),
                 )
             self.assertEqual(torch.count_nonzero(worker._draft_probs_buf).item(), 0)
