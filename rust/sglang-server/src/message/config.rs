@@ -1258,14 +1258,16 @@ impl ServerArgs {
         self.disaggregation_mode != DisaggregationMode::Null
     }
 
-    /// Serve the PD KV bootstrap registry on the api listener: every prefill
-    /// rust server hosts it, unconditionally — no extra topology gating. KV
+    /// Serve the PD KV bootstrap registry on the api listener. Prefills and
+    /// role-switchable decodes host it for the lifetime of the listener. KV
     /// managers and decode nodes reach the registry at the resolved
     /// `disaggregation_bootstrap_port`, which rust-server mode aliases to the
     /// api port, so whichever prefill server that port names is the one that
     /// receives the registrations.
     pub fn enable_pd_bootstrap(&self) -> bool {
         self.disaggregation_mode == DisaggregationMode::Prefill
+            || (self.disaggregation_mode == DisaggregationMode::Decode
+                && self.deployment_info.enable_pd_role_switch)
     }
 
     /// Whether the served model is multimodal, from the scheduler's config. See

@@ -5,13 +5,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
+import asyncio
 import struct
 import threading
 import unittest
 from collections import defaultdict
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import msgspec
 import numpy as np
@@ -87,6 +88,7 @@ class _FetchingReceiver(_ConcreteReceiver):
 
 def _fetching_receiver(connection_pool):
     receiver = object.__new__(_FetchingReceiver)
+    receiver.prefill_info = SimpleNamespace(bootstrap_epoch=None)
     receiver.kv_mgr = SimpleNamespace(
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
@@ -105,6 +107,113 @@ def _fetching_receiver(connection_pool):
 
 
 class TestReceiverConnectionPool(CustomTestCase):
+    def test_heartbeat_rediscovers_rebuilt_prefill(self):
+        addr = "prefill:8998"
+        epoch_header = "X-SGLang-Bootstrap-Epoch"
+        with patch.object(CommonKVBootstrapServer, "run"):
+            server = CommonKVBootstrapServer("127.0.0.1", 8998, role_switch=True)
+        row = dict(
+            attn_tp_size=2,
+            attn_cp_size=1,
+            attn_dp_size=1,
+            pp_size=1,
+            system_dp_size=1,
+            attn_tp_rank=0,
+            attn_cp_rank=0,
+            attn_dp_rank=0,
+            pp_rank=0,
+            system_dp_rank=0,
+            rank_ip="127.0.0.1",
+            rank_port=17000,
+            page_size=1,
+            kv_cache_dtype="auto",
+        )
+
+        def register(rank, epoch):
+            req = SimpleNamespace(
+                json=AsyncMock(return_value=dict(row, attn_tp_rank=rank)),
+                headers={epoch_header: epoch},
+            )
+            return asyncio.run(server._handle_route_put(req)).status
+
+        def get(**query):
+            return asyncio.run(server._handle_route_get(SimpleNamespace(query=query)))
+
+        def topology():
+            return get(
+                prefill_dp_rank="-1",
+                prefill_cp_rank="-1",
+                target_tp_rank="-1",
+                target_pp_rank="-1",
+            )
+
+        old = get(epoch="1").headers[epoch_header]
+        self.assertEqual(register(0, old), 200)
+        self.assertEqual(register(1, old), 200)
+        info = SimpleNamespace(bootstrap_epoch=topology().headers[epoch_header])
+        self.assertEqual(info.bootstrap_epoch, old)
+        key = f"{addr}_0_0_0"
+        stale = [{"rank_ip": row["rank_ip"], "rank_port": row["rank_port"]}]
+        manager = _manager()
+        manager.connection_lock = threading.Lock()
+        manager.session_pool_lock = threading.Lock()
+        manager.connection_pool = {key: stale, "other:8998_0_0_0": []}
+        fixed_addr = "other:8998"
+        manager.prefill_info_table = {
+            addr: info,
+            fixed_addr: SimpleNamespace(bootstrap_epoch=None),
+        }
+        session = Mock()
+        fixed_session = Mock()
+        fixed_session.get.return_value.status_code = 200
+        manager.session_pool = {addr: session, fixed_addr: fixed_session}
+        manager.heartbeat_failures = {}
+        manager.max_failures = 3
+        manager.heartbeat_interval = 0
+        # D misses the entire P->D->P. Neither a delayed retirement nor a
+        # stale PUT may erase or repopulate the rebuilt topology.
+        retire = SimpleNamespace(
+            method="DELETE",
+            headers={"Authorization": "Bearer test", epoch_header: old},
+        )
+        with patch(
+            "sglang.srt.disaggregation.common.conn.get_serving",
+            return_value=SimpleNamespace(admin_api_key="test"),
+        ):
+            self.assertEqual(asyncio.run(server._handle_route(retire)).status, 204)
+            self.assertEqual(topology().status, 503)
+            new = get(epoch="1").headers[epoch_header]
+            self.assertNotEqual(old, new)
+            self.assertEqual(register(0, old), 409)
+            self.assertEqual(register(0, new), 200)
+            self.assertEqual(register(0, new), 200)
+            self.assertEqual(topology().status, 503)
+            self.assertEqual(register(1, new), 200)
+            self.assertEqual(asyncio.run(server._handle_route(retire)).status, 204)
+        self.assertEqual(topology().status, 200)
+        session.get.return_value = SimpleNamespace(
+            status_code=200, headers=get(epoch="1").headers
+        )
+        manager._heartbeat_shutdown = Mock()
+        manager._heartbeat_shutdown.is_set.return_value = False
+        manager._heartbeat_shutdown.wait.side_effect = [False, True]
+        with patch.object(CommonKVReceiver, "disconnect_endpoint") as disconnect:
+            manager._start_heartbeat_checker_thread().join(5)
+            disconnect.assert_called_once_with("tcp://127.0.0.1:17000")
+        self.assertEqual(session.get.call_args.args[0], f"http://{addr}/route?epoch=1")
+        self.assertEqual(
+            fixed_session.get.call_args.args[0], f"http://{fixed_addr}/health"
+        )
+        self.assertIn(fixed_addr, manager.prefill_info_table)
+        self.assertNotIn(addr, manager.prefill_info_table)
+        self.assertEqual(manager.connection_pool, {"other:8998_0_0_0": []})
+        receiver = _fetching_receiver(manager.connection_pool)
+        receiver.prefill_info = SimpleNamespace(bootstrap_epoch=new)
+        receiver.kv_mgr.prefill_info_table = {addr: receiver.prefill_info}
+        receiver._register_kv_args = Mock(return_value=True)
+        receiver._setup_bootstrap_infos()
+        receiver._register_kv_args.assert_called_once()
+
     def test_next_receiver_refetches_after_invalidation(self):
         stale = [{"rank_ip": "10.0.0.1", "rank_port": 1001}]
         connection_pool = {"prefill:8998_0_0_0": stale}

@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -260,6 +260,8 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
         if q is not None:
             km = getattr(q, "kv_manager", None)
             if km is not None:
+                if isinstance(km, CommonKVManager):
+                    km.retire_prefill_routes()
                 km.teardown()
             scheduler.disagg_prefill_bootstrap_queue = None
     elif mode == DisaggregationMode.DECODE:

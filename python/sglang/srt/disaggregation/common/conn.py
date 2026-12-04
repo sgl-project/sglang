@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
+import uuid
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
@@ -69,6 +70,7 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.auth import AuthLevel, bearer_auth_headers, decide_request_auth
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -77,6 +79,8 @@ from sglang.srt.utils.network import (
 )
 
 logger = logging.getLogger(__name__)
+
+_BOOTSTRAP_EPOCH = "X-SGLang-Bootstrap-Epoch"
 
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
@@ -159,6 +163,7 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
+    bootstrap_epoch: Optional[str] = None
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
@@ -309,6 +314,7 @@ class SendRecord:
 
 
 class CommonKVManager(BaseKVManager):
+    _registered_bootstrap: Optional[Tuple[str, str]] = None
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -490,10 +496,16 @@ class CommonKVManager(BaseKVManager):
             # registering: in multi-node prefill, registration targets
             # `dist_init_addr` (rank 0) but each rank's local port may
             # differ when the launcher auto-reserves a free port per host.
+            if envs.SGLANG_RUST_SERVER.get() and get_disagg().enable_pd_role_switch:
+                # An instance launched as D also hosts the registry on its API port.
+                self.bootstrap_port = get_serving().port
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
-            self.register_to_bootstrap()
+            if get_disagg().enable_pd_role_switch:
+                self._run_bootstrap_collectively(self.register_to_bootstrap)
+            else:
+                self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
             self.decode_kv_args_table = {}
@@ -1499,6 +1511,7 @@ class CommonKVManager(BaseKVManager):
                 info = PrefillServerInfo(
                     **{key: value for key, value in data.items() if key in known}
                 )
+                info.bootstrap_epoch = response.headers.get(_BOOTSTRAP_EPOCH)
             else:
                 logger.error(
                     f"Failed to get prefill server info: {response.status_code}, {response.text}"
@@ -1846,7 +1859,17 @@ class CommonKVManager(BaseKVManager):
         max_retries, initial_delay, max_delay = 5, 1.0, 30.0
         for attempt in range(max_retries):
             try:
-                response = requests.put(url, json=payload, timeout=5)
+                headers = {}
+                if get_disagg().enable_pd_role_switch:
+                    if self._registered_bootstrap is None:
+                        probe = requests.get(url, params={"epoch": "1"}, timeout=5)
+                        probe.raise_for_status()
+                        self._registered_bootstrap = (
+                            url,
+                            probe.headers[_BOOTSTRAP_EPOCH],
+                        )
+                    headers[_BOOTSTRAP_EPOCH] = self._registered_bootstrap[1]
+                response = requests.put(url, json=payload, headers=headers, timeout=5)
                 if response.status_code == 200:
                     logger.debug("Prefill successfully registered to bootstrap server.")
                     return
@@ -1867,9 +1890,49 @@ class CommonKVManager(BaseKVManager):
                 0.75 + 0.25 * (time.monotonic() % 1)
             )
             time.sleep(delay)
-        logger.error(
-            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
-        )
+        msg = f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
+        if get_disagg().enable_pd_role_switch:
+            raise RuntimeError(msg)
+        logger.error(msg)
+
+    @staticmethod
+    def _run_bootstrap_collectively(action):
+        # A non-listener rank can otherwise return success (or enter a later
+        # collective) while a sibling has failed to update its registry.
+        error = None
+        try:
+            action()
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        group = get_parallel().world_group
+        errors = group.all_gather_object(error) if group.world_size > 1 else [error]
+        for error in errors:
+            if error is not None:
+                raise RuntimeError(error)
+
+    def retire_prefill_routes(self):
+        def retire():
+            if self._registered_bootstrap is None:  # Non-listener in Rust attention DP.
+                return
+            url, epoch = self._registered_bootstrap
+            headers = bearer_auth_headers(get_serving().admin_api_key)
+            headers[_BOOTSTRAP_EPOCH] = epoch
+            for attempt in range(2):
+                try:
+                    response = requests.delete(
+                        url, headers=headers, timeout=5, allow_redirects=False
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    if attempt == 0:
+                        continue  # The registry may have retired this epoch before the reply was lost.
+                    raise
+                if response.status_code != 204:
+                    raise RuntimeError(
+                        f"Failed to retire prefill routes: HTTP {response.status_code}"
+                    )
+                return
+
+        self._run_bootstrap_collectively(retire)
 
     def _connect(self, endpoint: str, is_ipv6: bool = False):
         with self._socket_lock:
@@ -2221,12 +2284,15 @@ class CommonKVManager(BaseKVManager):
                     addresses = list(self.prefill_info_table.keys())
 
                 for bootstrap_addr in addresses:
+                    info = self.prefill_info_table.get(bootstrap_addr)
+                    epoch = getattr(info, "bootstrap_epoch", None)
                     session = None
                     try:
                         with self.session_pool_lock:
                             session = self.session_pool[bootstrap_addr]
+                        path = "/route?epoch=1" if epoch else "/health"
                         response = session.get(
-                            f"http://{bootstrap_addr}/health",
+                            f"http://{bootstrap_addr}{path}",
                             timeout=(2, 3),
                             # The Rust server's /health skips its generation probe for this.
                             headers={
@@ -2234,6 +2300,13 @@ class CommonKVManager(BaseKVManager):
                                 "X-SGLang-Bootstrap-Heartbeat": "1",
                             },
                         )
+                        if epoch and response.status_code in (200, 503):
+                            current = response.headers.get(_BOOTSTRAP_EPOCH)
+                            if current is not None and current != epoch:
+                                self._handle_node_failure(
+                                    bootstrap_addr, expected_info=info
+                                )
+                                continue
                         if response.status_code == 200:
                             self.heartbeat_failures[bootstrap_addr] = 0
                             self._on_heartbeat_success(bootstrap_addr)
@@ -2271,9 +2344,15 @@ class CommonKVManager(BaseKVManager):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
 
-    def _handle_node_failure(self, failed_bootstrap_addr: str):
-        """Handle failure of a prefill node."""
+    def _handle_node_failure(self, failed_bootstrap_addr: str, *, expected_info=None):
+        """Retire cached endpoints and unfinished rooms bound to this prefill."""
         with self.connection_lock:
+            if (
+                expected_info is not None
+                and self.prefill_info_table.get(failed_bootstrap_addr)
+                is not expected_info
+            ):
+                return
             keys_to_remove = [
                 k
                 for k in self.connection_pool
@@ -2303,23 +2382,23 @@ class CommonKVManager(BaseKVManager):
         for endpoint in stale_endpoints:
             CommonKVReceiver.disconnect_endpoint(endpoint)
 
+        reason = (
+            "Prefill manager changed"
+            if expected_info is not None
+            else "Lost connection with prefill instance"
+        )
+        message = f"{reason} (bootstrap_addr: {failed_bootstrap_addr})"
         affected_rooms = []
         for room in possible_affected_rooms:
             if (
                 room in self.request_status
                 and self.check_status(room) != KVPoll.Success
             ):
-                self.record_failure(
-                    room,
-                    f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr})",
-                )
+                self.record_failure(room, message)
                 self.update_status(room, KVPoll.Failed)
                 affected_rooms.append(room)
 
-        logger.error(
-            f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr}), "
-            f"{len(affected_rooms)} requests affected"
-        )
+        logger.error("%s, %d requests affected", message, len(affected_rooms))
 
 
 class CommonKVSender(BaseKVSender):
@@ -2741,7 +2820,8 @@ class CommonKVReceiver(BaseKVReceiver):
     def init(self, prefill_dp_rank: int):
         if self.conclude_state == KVPoll.Failed:
             return
-        if self.bootstrap_addr not in self.kv_mgr.prefill_info_table:
+        self.prefill_info = self.kv_mgr.prefill_info_table.get(self.bootstrap_addr)
+        if self.prefill_info is None:
             self.kv_mgr.record_failure(
                 self.bootstrap_room,
                 f"Prefill server with bootstrap_addr: {self.bootstrap_addr} is healthy before, but now it is down. Request (bootstrap_room: {self.bootstrap_room}) has been marked as failed.",
@@ -2751,7 +2831,6 @@ class CommonKVReceiver(BaseKVReceiver):
             return
 
         # Read pre-computed rank mapping from prefill_info (computed in try_ensure_parallel_info)
-        self.prefill_info = self.kv_mgr.prefill_info_table[self.bootstrap_addr]
         info = self.prefill_info
         policy = get_disagg().disaggregation_decode_allocation_policy
         reason = None
@@ -2898,6 +2977,17 @@ class CommonKVReceiver(BaseKVReceiver):
                     return
 
                 with self.kv_mgr.connection_lock:
+                    if (
+                        self.prefill_info.bootstrap_epoch is not None
+                        and self.kv_mgr.prefill_info_table.get(self.bootstrap_addr)
+                        is not self.prefill_info
+                    ):
+                        self.kv_mgr.record_failure(
+                            self.bootstrap_room, "Prefill changed during bootstrap"
+                        )
+                        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+                        self.conclude_state = KVPoll.Failed
+                        return
                     cached_bootstrap_infos = self.kv_mgr.connection_pool.setdefault(
                         bootstrap_key, self.bootstrap_infos
                     )
@@ -3242,7 +3332,7 @@ class CommonKVReceiver(BaseKVReceiver):
 
 
 class CommonKVBootstrapServer(BaseKVBootstrapServer):
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, *, role_switch: bool = False):
         self.host = host
         self.port = port
         self.app = web.Application()
@@ -3273,6 +3363,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ] = {}
         self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
         self._registered_count = 0
+        self._bootstrap_epoch = uuid.uuid4().hex if role_switch else None
         self.entry_cleanup_interval = (
             envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
         )
@@ -3311,6 +3402,26 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
     async def _handle_route(self, request: web.Request):
         method = request.method
+        if method == "DELETE" and self._bootstrap_epoch:
+            decision = decide_request_auth(
+                method=method,
+                path="/route",
+                authorization_header=request.headers.get("Authorization"),
+                api_key=None,
+                admin_api_key=get_serving().admin_api_key,
+                auth_level=AuthLevel.ADMIN_FORCE,
+            )
+            if not decision.allowed:
+                return web.Response(status=decision.error_status_code)
+            expected = request.headers.get(_BOOTSTRAP_EPOCH)
+            if not expected:
+                return web.Response(status=400)
+            async with self.lock:
+                if expected == self._bootstrap_epoch:
+                    self._bootstrap_epoch = uuid.uuid4().hex
+                    self.prefill_port_table.clear()
+                    self._registered_count = 0
+            return web.Response(status=204)
         if method == "PUT":
             return await self._handle_route_put(request)
         elif method == "GET":
@@ -3339,6 +3450,15 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
     async def _handle_route_put(self, request: web.Request):
         data = await request.json()
+        async with self.lock:
+            if (
+                self._bootstrap_epoch
+                and request.headers.get(_BOOTSTRAP_EPOCH) != self._bootstrap_epoch
+            ):
+                return web.Response(status=409)
+            return self._register_rank(data)
+
+    def _register_rank(self, data: dict):
         attn_tp_size = data["attn_tp_size"]
         attn_tp_rank = data["attn_tp_rank"]
         attn_cp_size = data["attn_cp_size"]
@@ -3439,18 +3559,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         else:
             dp_group = system_dp_rank
 
-        # Add lock to make sure thread-safe
-        async with self.lock:
-            dp_group_table = self.prefill_port_table.setdefault(dp_group, {})
-            cp_group_table = dp_group_table.setdefault(attn_cp_rank, {})
-            tp_group_table = cp_group_table.setdefault(attn_tp_rank, {})
-
-            if pp_rank not in tp_group_table:
-                self._registered_count += 1
-            tp_group_table[pp_rank] = PrefillRankInfo(
-                rank_ip=rank_ip,
-                rank_port=rank_port,
-            )
+        dp_group_table = self.prefill_port_table.setdefault(dp_group, {})
+        cp_group_table = dp_group_table.setdefault(attn_cp_rank, {})
+        tp_group_table = cp_group_table.setdefault(attn_tp_rank, {})
+        if pp_rank not in tp_group_table:
+            self._registered_count += 1
+        tp_group_table[pp_rank] = PrefillRankInfo(rank_ip=rank_ip, rank_port=rank_port)
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
         logger.debug(
@@ -3461,6 +3575,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         return web.Response(text="OK", status=200)
 
     async def _handle_route_get(self, request: web.Request):
+        headers = (
+            {_BOOTSTRAP_EPOCH: self._bootstrap_epoch} if self._bootstrap_epoch else {}
+        )
+        if "epoch" in request.query and headers:
+            return web.Response(headers=headers)
         prefill_dp_rank = request.query.get("prefill_dp_rank")
         prefill_cp_rank = request.query.get("prefill_cp_rank")
         target_tp_rank = request.query.get("target_tp_rank")
@@ -3484,6 +3603,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     text=f"Prefill server not fully registered yet"
                     f" ({self._registered_count} workers registered).",
                     status=503,
+                    headers=headers,
                 )
             info = PrefillServerInfo(
                 attn_tp_size=self.attn_tp_size,
@@ -3509,6 +3629,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            # The epoch travels in a header so older decodes can parse the body.
+            payload.pop("bootstrap_epoch")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:
@@ -3521,7 +3643,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("state_wire")
             if not info.state_wires:
                 payload.pop("state_wires")
-            return web.json_response(payload, status=200)
+            return web.json_response(payload, status=200, headers=headers)
 
         if not self._is_ready():
             return web.Response(

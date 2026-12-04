@@ -205,12 +205,15 @@ pub async fn serve(
     // runs before decompression, so an unauthenticated body is never inflated.
     app = auth::apply(app, &server_args.api_keys);
 
-    // Prefill-only KV bootstrap registry. Merged AFTER `with_state` — its
+    // KV bootstrap registry. Merged AFTER `with_state` — its
     // router carries its own Arc<Registry> state, so it cannot merge into the
     // Router<Arc<AppState>> above — and before `log::apply`, so bootstrap traffic
     // shows in the access log.
     if server_args.enable_pd_bootstrap() {
-        let (routes, sweeper) = pd_bootstrap::router_and_sweeper();
+        let (routes, sweeper) = pd_bootstrap::router_and_sweeper(
+            server_args.deployment_info.enable_pd_role_switch,
+            server_args.api_keys.admin_api_key.clone(),
+        );
         tokio::spawn(sweeper); // cancelled with the runtime on shutdown
         app = app.merge(routes);
         tracing::info!("PD KV bootstrap registry mounted on the api listener");
