@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Collect per-rank Cache-DiT statistics for MiniMax H3."""
+"""Online risk and error calibration for Cache-DiT."""
 
 import torch
 import torch.distributed as dist
