@@ -173,7 +173,11 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
                 dst = getattr(output_buffer, name)
                 if src is None and dst is None:
                     continue
-                if not torch.is_tensor(src) or not torch.is_tensor(dst):
+                if torch.is_tensor(src) != torch.is_tensor(dst):
+                    raise ValueError(
+                        f"BCG LogitsProcessorOutput.{name} changed between capture sizes"
+                    )
+                if not torch.is_tensor(src):
                     continue
                 scale = self._logits_field_row_scales.get(name, 1)
                 rows = min(num_tokens * scale, src.shape[0], dst.shape[0])

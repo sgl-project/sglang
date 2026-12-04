@@ -1318,6 +1318,22 @@ class TestXPUGraphMetadata(CustomTestCase):
             torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 5], dtype=torch.int32))
         )
 
+        # Replay with extend_seq_lens_cpu=None (falls back to q_len_per_req without D2H sync)
+        draft_extend_no_cpu = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=None,
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=None,
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_no_cpu, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 4)
+
         # 3. Switching back to plain DECODE:
         # First replay bs=1, which must fully restore the underlying identity ramp.
         plain_decode_bs1 = SimpleNamespace(
@@ -1436,6 +1452,14 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(sliced_logits.next_token_logits.shape, (2, 16))
             self.assertEqual(sliced_logits.hidden_states.shape, (6, 8))
             self.assertTrue(torch.all(sliced_logits.hidden_states == 7.0).item())
+
+            # Fail-fast if tensor presence changes between capture sizes
+            mismatched_logits = LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=torch.ones((6, 8), dtype=torch.float32),
+            )
+            with self.assertRaisesRegex(ValueError, "changed between capture sizes"):
+                bcg_backend._copy_output_to_buffer(mismatched_logits, buf_logits, 2)
 
             # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
             full_backend.cleanup()

@@ -2092,7 +2092,7 @@ class XPUAttentionBackend(AttentionBackend):
             metadata.max_seq_len_q = (
                 int(max(extend_seq_lens_cpu[:bs], default=q_len_per_req))
                 if extend_seq_lens_cpu
-                else int(extend_seq_lens.max().item())
+                else q_len_per_req
             )
             metadata.cu_seqlens_q[0] = 0
             metadata.cu_seqlens_q[1 : bs + 1].copy_(
