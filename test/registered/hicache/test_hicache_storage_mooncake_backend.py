@@ -321,6 +321,7 @@ class TestKVShardMooncakeIO(CustomTestCase):
             page_size=self.page_size,
             dtype=torch.bfloat16,
             layer_num=self.layers,
+            end_layer=self.layers,  # Unified storage uses an exclusive layer bound.
             device="cuda",
             enable_memory_saver=False,
         )
