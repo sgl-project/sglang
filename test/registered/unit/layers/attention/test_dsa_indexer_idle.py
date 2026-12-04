@@ -136,9 +136,7 @@ class TestDSAIndexerIdle(unittest.TestCase):
                 return_value=SimpleNamespace(attn_tp_size=1),
             ),
             patch(f"{_INDEXER}.is_in_tc_piecewise_cuda_graph", return_value=True),
-            patch(
-                f"{_INDEXER}.get_global_indexer_capturer", return_value=object()
-            ),
+            patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=object()),
             patch(
                 f"{_INDEXER}._broadcast_indexer_topk_from_rank0_impl",
                 side_effect=AssertionError("must not broadcast when attn_tp_size == 1"),
