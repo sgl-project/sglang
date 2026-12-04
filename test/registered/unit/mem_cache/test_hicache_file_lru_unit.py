@@ -16,15 +16,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
-import concurrent.futures
-import uuid
 import os
 import shutil
 import tempfile
-import threading
 import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import torch
@@ -237,7 +233,22 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertEqual(b._evictor._total_bytes, 100)
         self.assertEqual(len(b._evictor._lru), 1)
 
+    def test_clear_resets_state(self):
+        b = self.make_backend(max_size="300")
+        b.set("a", _t(100))
+        b.set("b", _t(100))
+        self.assertEqual(b._evictor._total_bytes, 200)
+        self.assertTrue(b.clear())
+        self.assertEqual(b._evictor._total_bytes, 0)
+        self.assertEqual(len(b._evictor._lru), 0)
+        self.assertFalse(b.exists("a"))
+
+
+class TestDuplicateFileWriteReservation(HiCacheFileLRUTestBase):
     def test_same_key_writers_cannot_unpin_an_unfinished_write(self):
+        import concurrent.futures
+        import threading
+
         # Both committing and aborting a duplicate used to clear the original
         # writer's reservation, allowing it to publish after eviction.
         for fail_duplicate in (False, True):
@@ -295,15 +306,64 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
                 self.assertFalse(b.exists("same"))
                 torch.testing.assert_close(b.get("other", _t(128)), _t(128, fill=9))
 
-    def test_clear_resets_state(self):
-        b = self.make_backend(max_size="300")
-        b.set("a", _t(100))
-        b.set("b", _t(100))
-        self.assertEqual(b._evictor._total_bytes, 200)
-        self.assertTrue(b.clear())
-        self.assertEqual(b._evictor._total_bytes, 0)
-        self.assertEqual(len(b._evictor._lru), 0)
-        self.assertFalse(b.exists("a"))
+    def test_duplicate_inflight_write_preserves_free_space_watermark(self):
+        import concurrent.futures
+        import threading
+        import uuid
+        from pathlib import Path
+
+        backend = self.make_backend(max_size="0", min_free="100")
+        value = _t(40, fill=3)
+        paused = threading.Event()
+        release = threading.Event()
+        original_uuid = uuid.uuid4
+        original_replace = os.replace
+        free_samples = []
+
+        def free_bytes():
+            used = sum(
+                entry.stat().st_size
+                for entry in Path(backend.file_path).iterdir()
+                if entry.is_file()
+            )
+            return 200 - used
+
+        def allocate_temporary_name():
+            if threading.current_thread().name.startswith("first-writer"):
+                paused.set()
+                if not release.wait(5):
+                    raise TimeoutError("first writer was not released")
+            return original_uuid()
+
+        def sample_before_replace(source, target):
+            # The tempfile is on disk while the old destination may still exist.
+            free_samples.append(free_bytes())
+            return original_replace(source, target)
+
+        with (
+            mock.patch.object(
+                backend._evictor, "_fs_stats", side_effect=lambda: (200, free_bytes())
+            ),
+            mock.patch("uuid.uuid4", side_effect=allocate_temporary_name),
+            mock.patch("os.replace", side_effect=sample_before_replace),
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="first-writer"
+            ) as executor,
+        ):
+            first = executor.submit(backend.set, "same", value)
+            try:
+                self.assertTrue(paused.wait(5))
+                duplicate = backend.set("same", value)
+                distinct = backend.set("other", value)
+            finally:
+                release.set()
+            self.assertTrue(first.result(timeout=5))
+
+        self.assertGreaterEqual(min(free_samples), 100)
+        self.assertFalse(duplicate)
+        self.assertTrue(distinct)
+        for key in ("same", "other"):
+            torch.testing.assert_close(backend.get(key, _t(40)), value)
 
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
@@ -460,61 +520,6 @@ class TestMinFreeSpaceWatermark(HiCacheFileLRUTestBase):
             self.assertTrue(b.set("newk", _t(60)))
         self.assertFalse(b.exists("victim"))
         self.assertTrue(b.exists("newk"))
-
-
-    def test_duplicate_inflight_write_preserves_free_space_watermark(self):
-        backend = self.make_backend(max_size="0", min_free="100")
-        value = _t(40, fill=3)
-        paused = threading.Event()
-        release = threading.Event()
-        original_uuid = uuid.uuid4
-        original_replace = os.replace
-        free_samples = []
-
-        def free_bytes():
-            used = sum(
-                entry.stat().st_size
-                for entry in Path(backend.file_path).iterdir()
-                if entry.is_file()
-            )
-            return 200 - used
-
-        def allocate_temporary_name():
-            if threading.current_thread().name.startswith("first-writer"):
-                paused.set()
-                if not release.wait(5):
-                    raise TimeoutError("first writer was not released")
-            return original_uuid()
-
-        def sample_before_replace(source, target):
-            # The tempfile is on disk while the old destination may still exist.
-            free_samples.append(free_bytes())
-            return original_replace(source, target)
-
-        with (
-            mock.patch.object(
-                backend._evictor, "_fs_stats", side_effect=lambda: (200, free_bytes())
-            ),
-            mock.patch("uuid.uuid4", side_effect=allocate_temporary_name),
-            mock.patch("os.replace", side_effect=sample_before_replace),
-            concurrent.futures.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="first-writer"
-            ) as executor,
-        ):
-            first = executor.submit(backend.set, "same", value)
-            try:
-                self.assertTrue(paused.wait(5))
-                duplicate = backend.set("same", value)
-                distinct = backend.set("other", value)
-            finally:
-                release.set()
-            self.assertTrue(first.result(timeout=5))
-
-        self.assertGreaterEqual(min(free_samples), 100)
-        self.assertFalse(duplicate)
-        self.assertTrue(distinct)
-        for key in ("same", "other"):
-            torch.testing.assert_close(backend.get(key, _t(40)), value)
 
 
 class TestPreReservationConcurrency(HiCacheFileLRUTestBase):
