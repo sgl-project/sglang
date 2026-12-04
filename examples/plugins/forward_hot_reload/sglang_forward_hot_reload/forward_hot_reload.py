@@ -21,6 +21,9 @@ restoring the original callable cannot undo:
 Anything else a candidate changes outside the callable it returns survives the
 restore unless its module defines ``teardown()``, which ``restore_forward``
 calls on every rank before the original forward is captured again.
+
+A recapture captures custom all-reduce through its init-time input buffer (see
+``custom_allreduce``), so an engine can recapture without a limit.
 """
 
 import contextlib
@@ -39,6 +42,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from . import custom_allreduce
 from .process_state_guard import ProcessStateGuard
 
 ORIGINAL = "original"
@@ -173,7 +177,8 @@ def _recapture(runner) -> None:
             "cannot recapture prefill CUDA graphs; launch with "
             "--disable-prefill-cuda-graph"
         )
-    runner.recapture_decode_cuda_graph()
+    with custom_allreduce.copy_in():
+        runner.recapture_decode_cuda_graph()
 
 
 def _all_ranks(scheduler, check):
@@ -361,7 +366,12 @@ def hot_reload_forward(
     return _report(
         scheduler,
         status_dir,
-        {"active": sha256, "capture_s": capture_s, "calls": calls},
+        {
+            "active": sha256,
+            "capture_s": capture_s,
+            "custom_ar_capture": custom_allreduce.capture_mode(),
+            "calls": calls,
+        },
     )
 
 
@@ -369,8 +379,9 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
     _all_ranks(scheduler, lambda: _preflight(scheduler, runner, slot))
-    capture_s = calls = None
+    capture_s = calls = custom_ar_capture = None
     if slot.active != ORIGINAL:
+        custom_ar_capture = custom_allreduce.capture_mode()
         calls = _every_rank(scheduler, dict(slot.calls))
         teardown = _teardown(slot)
         if teardown is not None:
@@ -389,6 +400,7 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
         {
             "active": ORIGINAL,
             "capture_s": capture_s,
+            "custom_ar_capture": custom_ar_capture,
             "env_moved": [] if moved is None else moved["env"],
             "calls": calls,
         },
