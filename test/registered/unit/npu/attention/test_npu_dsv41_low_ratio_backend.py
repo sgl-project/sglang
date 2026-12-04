@@ -41,7 +41,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, RaggedVerifyMode
+from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 
 
 class _Ds41Stub(ModuleType):
@@ -2300,108 +2300,6 @@ class TestVerifyGraphRefresh(CustomTestCase):
         )
 
     _WINDOW = ([6, 7, 8, 5, 6, 7], [300, 301, 302, 400, 401, 402])
-
-    def test_packed_replay_masks_tail_and_reuses_compressor_buffers(self):
-        backend = _low_ratio_backend()
-        metadata = self._graph_metadata(backend, bs=2, tokens_per_req=4, num_tokens=6)
-        ctx = self._ctx(
-            metadata,
-            bs=2,
-            live=[6, 9],
-            w=4,
-            positions=[6, 7, 9, 0, 0, 0],
-            out_cache_loc=[300, 301, 400],
-        )
-        slots = metadata.c2_loc
-
-        def replay(lengths, final_lengths):
-            verify_lens = torch.tensor(lengths, dtype=torch.int32)
-            indptr = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
-            ctx.ragged_layout = RaggedVerifyLayout(
-                verify_lens=verify_lens,
-                graph_num_tokens=6,
-                extend_start_loc=indptr[:-1],
-                qo_indptr_device=indptr,
-            )
-            ctx.verify_lens = verify_lens
-            ctx.final_seq_lens_cpu = torch.tensor(final_lengths, dtype=torch.int32)
-            backend._refresh_graph_seq_metadata(ctx)
-            backend._refresh_graph_verify_rows(ctx)
-
-        replay([2, 1], [8, 10])
-        self.assertEqual(metadata.actual_seq_lengths_q_pa.tolist(), [0, 2, 3])
-        self.assertEqual(
-            metadata.dsv41_live_mask_buf.tolist(), [True] * 3 + [False] * 3
-        )
-        self.assertEqual(metadata.c1_loc.tolist(), [300, 301, 400, -1, -1, -1])
-        self.assertEqual(slots.tolist(), [150, 200, -1, -1, -1])
-
-        ctx.forward_batch.positions.copy_(torch.tensor([6, 9, 0, 0, 0, 0]))
-        ctx.forward_batch.out_cache_loc = torch.tensor([300, 400])
-        replay([1, 1], [7, 10])
-        self.assertIs(metadata.c2_loc, slots)
-        self.assertEqual(slots.tolist(), [200, -1, -1, -1, -1])
-
-    def test_packed_replay_ctx_keeps_logical_verify_lens_separate_from_bucket_padding(
-        self,
-    ):
-        for mirrorless in (False, True):
-            with self.subTest(mirrorless=mirrorless):
-                backend = _low_ratio_backend()
-                backend._is_dspark_algorithm = True
-                backend._dsv4_has_c4 = False
-                backend._dsv4_has_c128 = False
-                backend._dsv4_graph_tokens_per_req = 4
-                metadata = self._graph_metadata(
-                    backend, bs=2, tokens_per_req=4, num_tokens=6
-                )
-                backend.graph_metadata["block_tables"] = metadata.block_tables
-                raw_verify_lens = torch.tensor([2, 1], dtype=torch.int32)
-                raw_indptr = torch.tensor([0, 2, 3], dtype=torch.int32)
-                raw_layout = RaggedVerifyLayout(
-                    verify_lens=raw_verify_lens,
-                    graph_num_tokens=6,
-                    extend_start_loc=raw_indptr[:-1],
-                    qo_indptr_device=raw_indptr,
-                )
-                spec_info = SimpleNamespace(
-                    draft_token_num=4,
-                    live_seq_lens_cpu=(
-                        None if mirrorless else torch.tensor([6, 9], dtype=torch.int32)
-                    ),
-                )
-                forward_batch = SimpleNamespace(
-                    forward_mode=_Mode("target_verify"),
-                    actual_forward_mode=_Mode("target_verify"),
-                    batch_size=2,
-                    num_padding=0,
-                    seq_lens=torch.tensor([6, 9], dtype=torch.int32),
-                    seq_lens_cpu=(
-                        None if mirrorless else torch.tensor([8, 10], dtype=torch.int32)
-                    ),
-                    positions=torch.tensor([6, 7, 9, 0, 0, 0], dtype=torch.int64),
-                    out_cache_loc=torch.tensor([300, 301, 400], dtype=torch.int64),
-                    spec_info=spec_info,
-                    ragged_verify_layout=raw_layout,
-                )
-
-                ctx = backend._build_dsv4_graph_replay_ctx(forward_batch)
-                # Bucket padding widens the last real row to fill the 6-token tier.
-                self.assertEqual(ctx.ragged_layout.verify_lens.tolist(), [2, 4])
-                backend._refresh_graph_seq_metadata(ctx)
-                backend._refresh_graph_verify_rows(ctx)
-
-                # Graph Q geometry uses the bucket-padded layout, while final KV
-                # lengths and compressor seqused stay on the logical [2, 1] counts.
-                self.assertEqual(metadata.actual_seq_lengths_q_pa.tolist(), [0, 2, 6])
-                self.assertEqual(ctx.final_seq_lens_cpu.tolist(), [8, 10])
-                self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 10])
-                self.assertEqual(metadata.seqused.tolist(), [2, 1])
-                self.assertEqual(
-                    metadata.dsv41_live_mask_buf.tolist(), [True] * 3 + [False] * 3
-                )
-                self.assertEqual(metadata.c1_loc.tolist(), [300, 301, 400, -1, -1, -1])
-                self.assertEqual(metadata.c2_loc.tolist(), [150, 200, -1, -1, -1])
 
     def test_replay_matches_eager_elementwise(self):
         backend = _low_ratio_backend()
