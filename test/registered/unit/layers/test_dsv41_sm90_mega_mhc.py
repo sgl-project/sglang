@@ -60,6 +60,43 @@ class TestSM90MegaMHC(unittest.TestCase):
                 mhc.mega_mhc_is_decode(SimpleNamespace(forward_mode=mode))
             )
 
+    def test_mlp_sync_relabel_does_not_enable_prefill_on_decode(self):
+        # MAX_LEN MLP sync pads decode/verify ranks as one-token EXTENDs.
+        # The prefill-only switch must not enable those ranks' MegaMHC path.
+        fn = SimpleNamespace(supported_architectures=(9, 10))
+        with (
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL.override(True),
+            patch.dict(sys.modules, {"deep_gemm": SimpleNamespace(mega_mhc=fn)}),
+        ):
+            for original in (
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.DRAFT_EXTEND_V2,
+            ):
+                with self.subTest(original=original):
+                    batch = SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND,
+                        _original_forward_mode=original,
+                    )
+                    is_decode = mhc.mega_mhc_is_decode(batch)
+                    self.assertIs(is_decode, True)
+                    self.assertFalse(mhc._can_use_mega_mhc(self.cfg, is_decode))
+                    with envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.override(True):
+                        self.assertTrue(mhc._can_use_mega_mhc(self.cfg, is_decode))
+            prefill = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND, _original_forward_mode=None
+            )
+            self.assertTrue(
+                mhc._can_use_mega_mhc(self.cfg, mhc.mega_mhc_is_decode(prefill))
+            )
+
+    def test_idle_rank_ignores_stale_saved_mode(self):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.IDLE,
+            _original_forward_mode=ForwardMode.DECODE,
+        )
+        self.assertIsNone(mhc.mega_mhc_is_decode(batch))
+
     def test_cp_is_local_and_phase_switches_are_independent(self):
         fn = SimpleNamespace(supported_architectures=(9, 10))
         with patch.dict(sys.modules, {"deep_gemm": SimpleNamespace(mega_mhc=fn)}):

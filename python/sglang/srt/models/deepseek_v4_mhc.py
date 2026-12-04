@@ -51,6 +51,7 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     deepgemm_pair_takes_flashinfer,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
@@ -788,10 +789,14 @@ def _compute_triplet(
 
 
 def mega_mhc_is_decode(forward_batch: Optional[ForwardBatch]) -> Optional[bool]:
-    """Classify speculative verification as decode, independent of padded rows."""
+    """Classify the semantic phase before MLP-sync relabeling and row padding."""
     if forward_batch is None:
         return None
     mode = forward_batch.forward_mode
+    if mode == ForwardMode.EXTEND:
+        # MAX_LEN MLP sync presents decode/verify (and idle) ranks as EXTEND.
+        # Only unwrap that label; a reused IDLE batch may retain a saved mode.
+        mode = getattr(forward_batch, "_original_forward_mode", None) or mode
     if mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2():
         return True
     if mode.is_extend():
