@@ -2818,6 +2818,15 @@ class Envs:
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
+    # GDN ReplaySSM tiled compact commit (bit-identical to stock commit for bf16/fp16).
+    SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT = EnvBool(False)
+    # GDN ReplaySSM tiled commit: list active fold/track rows, then fold only those rows.
+    SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS = EnvBool(False)
+    # GDN target verify: run draft-window causal conv in a CUDA kernel instead of Triton.
+    SGLANG_OPT_GDN_VERIFY_CONV_CUDA = EnvBool(False)
+    # Verify cycle fusion for hybrid GDN models: strided verify QKV views, one-pass PLE
+    # verify conv, wider conv-window scatter, and BF16 greedy draft logits.
+    SGLANG_OPT_SPEC_VERIFY_FUSION = EnvBool(False)
 
     # ===================================================================
     # Plugin system

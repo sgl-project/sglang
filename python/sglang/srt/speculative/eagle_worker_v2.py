@@ -925,105 +925,121 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
-        with IndexTopKShareState.mtp_iteration(
-            forward_batch,
-            enabled=self.index_share_for_mtp_iteration,
-            keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
-        ):
-            for i in range(self.speculative_num_steps):
-                if draft_tokens_topk1 is not None:
-                    input_ids = topk_index.flatten()
-                else:
-                    input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
-                        i, topk_p, topk_index, hidden_states, scores, self.topk
-                    )
-                    score_list.append(tree_info[0])
-                    token_list.append(tree_info[1])
-                    parents_list.append(tree_info[2])
-
-                if i == self.speculative_num_steps - 1:
-                    break
-
-                forward_batch.input_ids = input_ids
-                forward_batch.out_cache_loc = out_cache_loc[i]
-                spec_info.hidden_states = hidden_states
-
-                canary_index_ctx = (
-                    c.with_active_single_forward_manager(i)
-                    if (c := self.draft_runner.canary_manager) is not None
-                    else contextlib.nullcontext()
-                )
-                with (
-                    forward_context(
-                        ForwardContext(
-                            attn_backend=self.draft_attn_backend.attn_backends[i]
-                        ),
-                        forward_batch=forward_batch,
-                    ),
-                    canary_index_ctx,
-                ):
-                    logits_output = self.draft_runner.forward(
-                        forward_batch
-                    ).logits_output
-                maybe_detect_nan(
-                    logits_output.next_token_logits, f"draft_forward step {i}"
-                )
-                maybe_detect_inf(
-                    logits_output.next_token_logits, f"draft_forward step {i}"
-                )
-                if needs_draft_probs:
-                    probs, topk_p, topk_index = sample_draft_proposal(
-                        logits_output.next_token_logits,
-                        forward_batch.sampling_info.temperatures,
-                        forward_batch.sampling_info.top_ks,
-                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
-                        positions=forward_batch.positions + 1,
-                        draft_step=i + 1,
-                        fused=self.use_fused_draft_sample,
-                    )
-                    draft_probs_list.append(probs)
-                    forward_batch.positions.add_(1)
-                elif self.topk == 1:
-                    if fold is not None:
-                        topk_p, topk_index = fold.finalize(
-                            logits_output.next_token_logits,
-                            forward_batch.positions,
-                            draft_tokens_topk1,
-                            i + 1,
-                            mrope,
-                        )
-                    elif _is_cuda or _is_hip:
-                        topk_p, topk_index = draft_topk1_postprocess(
-                            logits_output.next_token_logits,
-                            forward_batch.positions,
-                            draft_tokens_topk1,
-                            i + 1,
-                        )
+        keep_bf16_logits = (
+            envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get()
+            and draft_tokens_topk1 is not None
+            and fold is None
+            and (_is_cuda or _is_hip)
+        )
+        if keep_bf16_logits:
+            self.draft_runner.model.logits_processor.keep_decode_logits_dtype = True
+        try:
+            with IndexTopKShareState.mtp_iteration(
+                forward_batch,
+                enabled=self.index_share_for_mtp_iteration,
+                keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
+            ):
+                for i in range(self.speculative_num_steps):
+                    if draft_tokens_topk1 is not None:
+                        input_ids = topk_index.flatten()
                     else:
-                        topk_index = torch.argmax(
-                            logits_output.next_token_logits, dim=-1, keepdim=True
+                        input_ids, hidden_states, scores, tree_info = (
+                            select_top_k_tokens(
+                                i, topk_p, topk_index, hidden_states, scores, self.topk
+                            )
                         )
-                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
-                        forward_batch.positions.add_(1)
-                else:
-                    probs = renorm_draft_probs(
-                        logits_output.next_token_logits,
-                        forward_batch.sampling_info,
-                        needs_draft_probs,
+                        score_list.append(tree_info[0])
+                        token_list.append(tree_info[1])
+                        parents_list.append(tree_info[2])
+
+                    if i == self.speculative_num_steps - 1:
+                        break
+
+                    forward_batch.input_ids = input_ids
+                    forward_batch.out_cache_loc = out_cache_loc[i]
+                    spec_info.hidden_states = hidden_states
+
+                    canary_index_ctx = (
+                        c.with_active_single_forward_manager(i)
+                        if (c := self.draft_runner.canary_manager) is not None
+                        else contextlib.nullcontext()
                     )
-                    topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
-                    forward_batch.positions.add_(1)
-                if self.draft_runner.model_config.model_is_mrope and mrope is None:
-                    forward_batch.mrope_positions.add_(1)
-                maybe_detect_oob(
-                    topk_index,
-                    0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    with (
+                        forward_context(
+                            ForwardContext(
+                                attn_backend=self.draft_attn_backend.attn_backends[i]
+                            ),
+                            forward_batch=forward_batch,
+                        ),
+                        canary_index_ctx,
+                    ):
+                        logits_output = self.draft_runner.forward(
+                            forward_batch
+                        ).logits_output
+                    maybe_detect_nan(
+                        logits_output.next_token_logits, f"draft_forward step {i}"
+                    )
+                    maybe_detect_inf(
+                        logits_output.next_token_logits, f"draft_forward step {i}"
+                    )
+                    if needs_draft_probs:
+                        probs, topk_p, topk_index = sample_draft_proposal(
+                            logits_output.next_token_logits,
+                            forward_batch.sampling_info.temperatures,
+                            forward_batch.sampling_info.top_ks,
+                            sampling_seeds=forward_batch.sampling_info.sampling_seeds,
+                            positions=forward_batch.positions + 1,
+                            draft_step=i + 1,
+                            fused=self.use_fused_draft_sample,
+                        )
+                        draft_probs_list.append(probs)
+                        forward_batch.positions.add_(1)
+                    elif self.topk == 1:
+                        if fold is not None:
+                            topk_p, topk_index = fold.finalize(
+                                logits_output.next_token_logits,
+                                forward_batch.positions,
+                                draft_tokens_topk1,
+                                i + 1,
+                                mrope,
+                            )
+                        elif _is_cuda or _is_hip:
+                            topk_p, topk_index = draft_topk1_postprocess(
+                                logits_output.next_token_logits,
+                                forward_batch.positions,
+                                draft_tokens_topk1,
+                                i + 1,
+                            )
+                        else:
+                            topk_index = torch.argmax(
+                                logits_output.next_token_logits, dim=-1, keepdim=True
+                            )
+                            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                            forward_batch.positions.add_(1)
+                    else:
+                        probs = renorm_draft_probs(
+                            logits_output.next_token_logits,
+                            forward_batch.sampling_info,
+                            needs_draft_probs,
+                        )
+                        topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+                        forward_batch.positions.add_(1)
+                    if self.draft_runner.model_config.model_is_mrope and mrope is None:
+                        forward_batch.mrope_positions.add_(1)
+                    maybe_detect_oob(
+                        topk_index,
+                        0,
+                        logits_output.next_token_logits.shape[-1],
+                        f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    )
+                    if self.hot_token_id is not None:
+                        topk_index = self.hot_token_id[topk_index]
+                    hidden_states = logits_output.hidden_states
+        finally:
+            if keep_bf16_logits:
+                self.draft_runner.model.logits_processor.keep_decode_logits_dtype = (
+                    False
                 )
-                if self.hot_token_id is not None:
-                    topk_index = self.hot_token_id[topk_index]
-                hidden_states = logits_output.hidden_states
         forward_batch.draft_step_fold = captured_fold
 
         # Organize the results
