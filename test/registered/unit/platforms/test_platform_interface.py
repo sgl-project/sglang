@@ -5,10 +5,13 @@ Tests DeviceMixin, SRTPlatform, PlatformEnum, CpuArchEnum, DeviceCapability,
 and the platform discovery / lazy initialization mechanism.
 """
 
+import os
+from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.platforms import _load_platform_class, _resolve_platform, interface
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
@@ -17,9 +20,11 @@ from sglang.srt.platforms.device_mixin import (
     DeviceMixin,
     PlatformEnum,
 )
-from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -95,6 +100,16 @@ _CUDA_ALIKE = [
 class TestDeviceMixin(CustomTestCase):
     """Tests for DeviceMixin base class."""
 
+    def test_sail_detection_keeps_hip_context_uninitialized(self):
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_name") as get_device_name,
+        ):
+            self.assertFalse(is_sail_available.__wrapped__())
+            self.assertFalse(is_sail.__wrapped__())
+            get_device_name.assert_not_called()
+
     def test_platform_identity_methods(self):
         """Each platform type returns True for its identity method."""
         for enum_val, name, dtype, method in _PLATFORM_IDENTITY:
@@ -137,6 +152,74 @@ class TestDeviceMixin(CustomTestCase):
 # ---------------------------------------------------------------------------
 # SRTPlatform
 # ---------------------------------------------------------------------------
+
+
+class TestFlashInferAvailability(CustomTestCase):
+    class OutOfTreePlatform(SRTPlatform):
+        _enum = PlatformEnum.OOT
+
+    class FlashInferPlatform(OutOfTreePlatform):
+        capabilities = PlatformCapabilities(supports_flashinfer=True)
+
+    def test_platform_capability_package_and_environment(self):
+        from sglang.srt.runtime_context import get_platform
+        from sglang.srt.utils import device
+
+        cases = (
+            (CudaSRTPlatform(), True, True, True),
+            (self.OutOfTreePlatform(), True, True, False),
+            (self.FlashInferPlatform(), True, True, True),
+            (self.FlashInferPlatform(), False, True, False),
+            (self.FlashInferPlatform(), True, False, False),
+        )
+        self.addCleanup(device.is_flashinfer_available.cache_clear)
+        for platform, installed, enabled, expected in cases:
+            with (
+                self.subTest(
+                    platform=type(platform).__name__,
+                    installed=installed,
+                    enabled=enabled,
+                ),
+                patch.object(device, "current_platform", platform),
+                patch.object(
+                    device, "find_spec", return_value=object() if installed else None
+                ),
+                patch.dict(
+                    "os.environ", SGLANG_IS_FLASHINFER_AVAILABLE=str(int(enabled))
+                ),
+            ):
+                device.is_flashinfer_available.cache_clear()
+                self.assertEqual(device.is_flashinfer_available(), expected)
+                self.assertEqual(get_platform().has_flashinfer, expected)
+
+    def test_cuda_arch_export_uses_platform_identity(self):
+        from sglang.srt.utils import device
+
+        for probe in (device.is_cuda, device.is_flashinfer_available):
+            probe.cache_clear()
+            self.addCleanup(probe.cache_clear)
+
+        cases = (
+            (CudaSRTPlatform(), "9.0a"),
+            (SailSRTPlatform(), "9.0a"),
+            (self.FlashInferPlatform(), None),
+        )
+        for platform, expected in cases:
+            with (
+                self.subTest(platform=type(platform).__name__),
+                patch.object(device, "current_platform", platform),
+                patch.object(device, "find_spec", return_value=object()),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.version, "cuda", "12.8"),
+                patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+                patch.dict(os.environ, SGLANG_IS_FLASHINFER_AVAILABLE="1"),
+            ):
+                device.is_flashinfer_available.cache_clear()
+                os.environ.pop("FLASHINFER_CUDA_ARCH_LIST", None)
+                self.assertTrue(device.is_cuda())
+                self.assertTrue(device.is_flashinfer_available())
+                device.set_cuda_arch()
+                self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
 
 
 class TestNpuDeviceMixin(CustomTestCase):
@@ -497,9 +580,10 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_cuda_available")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_activates_cuda_fallback(
-        self, mock_envs, mock_is_cuda_available, mock_load
+        self, mock_envs, _mock_is_cpu, mock_is_cuda_available, mock_load
     ):
         """When CUDA is available and no plugin activates, return CUDA defaults."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -511,9 +595,15 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_mps_available", return_value=False)
     @patch("sglang.srt.platforms._is_cuda_available")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_no_cuda_activates_base_fallback(
-        self, mock_envs, mock_is_cuda_available, _mock_is_mps_available, mock_load
+        self,
+        mock_envs,
+        _mock_is_cpu,
+        mock_is_cuda_available,
+        _mock_is_mps_available,
+        mock_load,
     ):
         """When no plugin or CUDA is available, return the abstract base platform."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -546,9 +636,10 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms.torch")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_rocm_does_not_activate_cuda_fallback(
-        self, mock_envs, mock_torch, mock_load
+        self, mock_envs, _mock_is_cpu, mock_torch, mock_load
     ):
         """ROCm exposes torch.cuda but must not use the CUDA fallback platform."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -560,6 +651,58 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
         self.assertIsInstance(result, SRTPlatform)
         self.assertNotIsInstance(result, CudaSRTPlatform)
+
+    def test_cpu_fallback_requires_the_cpu_install_or_legacy_flag(self):
+        from sglang.srt.utils.device import is_cpu
+
+        self.addCleanup(is_cpu.cache_clear)
+        cases = [
+            ("0", True, CpuSRTPlatform),
+            ("1", False, CpuSRTPlatform),
+            ("0", False, CudaSRTPlatform),
+        ]
+        for flag, cpu_installed, expected in cases:
+            with (
+                self.subTest(flag=flag, cpu_installed=cpu_installed),
+                envs.SGLANG_PLATFORM.override(""),
+                envs.SGLANG_USE_CPU_ENGINE.override(flag),
+                patch("sglang.srt.platforms.distribution") as lookup,
+                patch("sglang.srt.platforms.load_plugins_by_group", return_value={}),
+                patch("sglang.srt.platforms._is_cuda_available", return_value=True),
+                patch("sglang.srt.platforms.is_sail_available", return_value=False),
+            ):
+                if cpu_installed:
+                    lookup.return_value = MagicMock(version="0.0.1")
+                else:
+                    lookup.side_effect = PackageNotFoundError("sglang-cpu")
+                platform = _resolve_platform()
+                self.assertIsInstance(platform, expected)
+                is_cpu.cache_clear()
+                with patch("sglang.srt.utils.device.current_platform", platform):
+                    self.assertEqual(is_cpu(), expected is CpuSRTPlatform)
+
+    def test_legacy_cpu_flag_does_not_override_active_platform_plugin(self):
+        from sglang.srt.utils.device import is_cpu
+
+        activate = MagicMock(return_value="plugin.Platform")
+        with (
+            envs.SGLANG_PLATFORM.override(""),
+            envs.SGLANG_USE_CPU_ENGINE.override("1"),
+            patch(
+                "sglang.srt.platforms.load_plugins_by_group",
+                return_value={"plugin": (activate, "plugin-dist")},
+            ),
+            patch(
+                "sglang.srt.platforms._load_platform_class",
+                return_value=CudaSRTPlatform,
+            ),
+        ):
+            platform = _resolve_platform()
+        self.assertIsInstance(platform, CudaSRTPlatform)
+        is_cpu.cache_clear()
+        self.addCleanup(is_cpu.cache_clear)
+        with patch("sglang.srt.utils.device.current_platform", platform):
+            self.assertFalse(is_cpu())
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_cuda_available")
@@ -733,6 +876,90 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
 
         with self.assertRaises(AttributeError):
             _ = plat_mod.nonexistent_attribute
+
+
+class TestMLUGraphBackendValidation(CustomTestCase):
+    def test_async_assert_keeps_mlu_graphs_eager(self):
+        """CPU assertion fallbacks in KV writes and embeddings cannot be captured."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for device, enabled, backends, expected in (
+            ("mlu", True, ("full", "breakable"), ("disabled", "disabled")),
+            ("mlu", True, ("disabled", "breakable"), ("disabled", "disabled")),
+            ("mlu", True, ("full", "disabled"), ("disabled", "disabled")),
+            ("mlu", False, ("full", "breakable"), ("full", "breakable")),
+            ("cuda", True, ("full", "breakable"), ("full", "breakable")),
+            ("mlu", True, ("disabled", "disabled"), ("disabled", "disabled")),
+        ):
+            with (
+                self.subTest(device=device, enabled=enabled, backends=backends),
+                envs.SGLANG_ENABLE_ASYNC_ASSERT.override(enabled),
+            ):
+                args = ServerArgs(
+                    model_path="unused",
+                    device=device,
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {
+                            "decode": {"backend": backends[0]},
+                            "prefill": {"backend": backends[1]},
+                        }
+                    ),
+                )
+                handle_mlu_backends(args)
+                graph_config = resolving_view(args).cuda_graph_config
+                self.assertEqual(
+                    (graph_config.decode.backend, graph_config.prefill.backend),
+                    expected,
+                )
+                self.assertEqual(envs.SGLANG_ENABLE_ASYNC_ASSERT.get(), enabled)
+
+    def test_metadata_glue_is_rejected(self):
+        """Reject CUDA-only metadata capture before initializing the MLU runner."""
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        with envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.override(True):
+            for backend in (Backend.FULL, Backend.DISABLED):
+                with self.subTest(decode_backend=backend):
+                    args = ServerArgs(
+                        model_path="unused",
+                        device="mlu",
+                        cuda_graph_config=CudaGraphConfig.from_dict(
+                            {"decode": {"backend": backend}}
+                        ),
+                    )
+                    if backend == Backend.FULL:
+                        with self.assertRaisesRegex(ValueError, "METADATA_GLUE_GRAPH"):
+                            handle_mlu_backends(args)
+                    else:
+                        handle_mlu_backends(args)
+
+    def test_unsupported_graph_backends_are_rejected(self):
+        """Reject full prefill and breakable decode during argument validation."""
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for phase, backend, error in (
+            ("prefill", Backend.FULL, "MLU prefill graph.*breakable"),
+            ("decode", Backend.BREAKABLE, "MLU decode graph.*full.*disabled"),
+        ):
+            with self.subTest(phase=phase, backend=backend):
+                args = ServerArgs(
+                    model_path="unused",
+                    device="mlu",
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {phase: {"backend": backend}}
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    handle_mlu_backends(args)
 
 
 if __name__ == "__main__":

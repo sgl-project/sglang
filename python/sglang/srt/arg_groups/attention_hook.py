@@ -290,17 +290,52 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
 
+def ssm_state_dtype(server_args: Any) -> str:
+    """The SSM state dtype the model's linear-attention pool is built with:
+    ``--mamba-ssm-dtype``, else ``linear_state_dtype``.
+    """
+    import torch
+
+    from sglang.srt.configs.hybrid_arch import linear_state_dtype
+
+    cfg = resolving_view(server_args)
+    if cfg.mamba_ssm_dtype is not None:
+        return cfg.mamba_ssm_dtype
+    dtype = linear_state_dtype(model_config_of(server_args))
+    return {
+        torch.float32: "float32",
+        torch.bfloat16: "bfloat16",
+        torch.float16: "float16",
+    }[dtype]
+
+
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
 
+    # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
+    # one; settle it before the defaults and checks below read the dtype.
+    if cfg.enable_linear_replayssm_spec and cfg.mamba_ssm_dtype is None:
+        logger.info(
+            "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
+            "float32 (cached replay uses compensated checkpoint "
+            "projection and materialization)."
+        )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            mamba_ssm_dtype="float32",
+        )
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
+    # ReplaySSM decodes on Triton (or Helion), so no default overrides it.
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
+        and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
         # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
@@ -353,14 +388,14 @@ def handle_linear_attn_backend(server_args: Any):
 
     if (
         decode == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-decode-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     verify = cfg.linear_attn_verify_backend
@@ -385,14 +420,14 @@ def handle_linear_attn_backend(server_args: Any):
         )
     if (
         verify == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-verify-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     # SM100+ FlashInfer GDN prefill requires CUDA 13+ (CuTe DSL kernel)
@@ -529,18 +564,7 @@ def handle_linear_attn_backend(server_args: Any):
                 "with incompatible cursor protocols (per-decode-forward vs "
                 "per-verify-commit advance)."
             )
-        if cfg.mamba_ssm_dtype is None:
-            logger.info(
-                "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
-                "float32 (cached replay uses compensated checkpoint "
-                "projection and materialization)."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_linear_attn_backend",
-                mamba_ssm_dtype="float32",
-            )
-        elif cfg.mamba_ssm_dtype != "float32":
+        if cfg.mamba_ssm_dtype != "float32":
             logger.warning(
                 "--enable-linear-replayssm-spec with --mamba-ssm-dtype=%s: the "
                 "compact checkpoint is materialized after each accepted "
@@ -631,6 +655,18 @@ def handle_deterministic_inference(server_args: Any):
                 server_args,
                 "_handle_deterministic_inference",
                 enable_aiter_allreduce_fusion=False,
+            )
+
+        # A mixed batch runs its decode tokens through the prefill (extend) kernels,
+        # so a decode step's result would depend on whether a prefill shares the batch.
+        if cfg.enable_mixed_chunk:
+            logger.warning(
+                "Disable --enable-mixed-chunk because deterministic inference is enabled."
+            )
+            declare_resolution(
+                server_args,
+                "_handle_deterministic_inference",
+                enable_mixed_chunk=False,
             )
 
         # Moved to the resolution pipeline (arg_groups/overrides.py:

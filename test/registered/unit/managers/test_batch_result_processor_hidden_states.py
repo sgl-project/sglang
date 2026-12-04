@@ -11,8 +11,8 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskOutput,
     SamplingMaskStatus,
 )
-from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -21,8 +21,10 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -47,7 +49,6 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     )
     return SchedulerBatchResultProcessor(
         is_generation=True,
-        disaggregation_mode=None,
         model_config=SimpleNamespace(
             think_end_ids=None, self_opened_think_start_ids=None
         ),
@@ -265,7 +266,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                     next_token_ids=torch.tensor([0, 1]),
                     extend_input_len_per_req=[2, 3],
                     extend_logprob_start_len_per_req=None,
-                    grammar_advanced=False,
+                    output_ids=None,
                     can_run_cuda_graph=False,
                     skipped_output_comm=False,
                 )
@@ -335,7 +336,7 @@ class TestRowsStillInBatch(CustomTestCase):
                     next_token_ids=torch.tensor([7, 8]),
                     extend_input_len_per_req=[2, 3],
                     extend_logprob_start_len_per_req=None,
-                    grammar_advanced=False,
+                    output_ids=None,
                     can_run_cuda_graph=False,
                     skipped_output_comm=False,
                 )
@@ -373,6 +374,7 @@ class TestRowsStillInBatch(CustomTestCase):
             req.return_logprob = True
         batch = SimpleNamespace(
             reqs=[left, kept],
+            forward_mode=ForwardMode.DECODE,
             return_logprob=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             batch_size=lambda: 2,
@@ -424,6 +426,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         req.update_finish_state = Mock()
         batch = SimpleNamespace(
             reqs=[req],
+            forward_mode=ForwardMode.DECODE,
             return_logprob=False,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             batch_size=lambda: 1,
@@ -447,6 +450,85 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
         release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
         processor.output_streamer.stream_output.assert_called_once_with([req], False)
+
+
+class _TerminateOnFirstToken:
+    """A grammar the first accepted token terminates, or rejects."""
+
+    def __init__(self, reject: bool):
+        self.reject = reject
+        self.accepted = []
+        self.finished = False
+
+    def accept_token(self, token_id: int):
+        if self.reject:
+            raise ValueError(f"Tokens not accepted: {token_id}")
+        self.accepted.append(token_id)
+
+    def is_terminated(self) -> bool:
+        return bool(self.accepted)
+
+
+class TestNonSpecDecodeGrammar(CustomTestCase):
+    """Non-spec decode advances the grammar before the row's finish check."""
+
+    def _decode_one_token(self, grammar):
+        sp = SamplingParams(max_new_tokens=16, temperature=0)
+        sp.normalize(None)
+        req = Req(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=[1, 2, 3],
+            sampling_params=sp,
+        )
+        req.output_ids = [5]
+        req.grammar = grammar
+        batch = SimpleNamespace(
+            reqs=[req],
+            forward_mode=ForwardMode.DECODE,
+            return_logprob=False,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            batch_size=lambda: 1,
+            forward_iter=1,
+        )
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=torch.tensor([8]),
+        )
+        with (
+            patch.object(
+                SchedulerBatchResultProcessor, "_maybe_update_reasoning_tokens"
+            ),
+            patch.object(
+                SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
+            ),
+        ):
+            processor = _make_processor(self)
+            processor.tree_cache.finish = Mock()
+            processor.process_batch_result_decode(batch, result)
+        return req, processor
+
+    def test_grammar_terminating_token_finishes_its_own_step(self):
+        # Token 8 is in no stop set: only the grammar ends the request.
+        req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=False))
+
+        self.assertEqual(req.output_ids, [5, 8])
+        self.assertEqual(req.grammar.accepted, [8])
+        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(req.finished_reason.matched, 8)
+        self.assertTrue(req.grammar.finished)
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
+
+    def test_rejected_token_aborts_its_own_step_released_without_checkpoint(self):
+        req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=True))
+
+        self.assertEqual(req.output_ids, [5])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertTrue(req.grammar.finished)
+        processor.tree_cache.finish.assert_called_once_with(
+            req.cache_request_handle, CacheRequestOutcome.ABORT
+        )
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):
