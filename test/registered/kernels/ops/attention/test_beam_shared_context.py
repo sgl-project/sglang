@@ -172,6 +172,21 @@ def _run(kernel, case, *, poison_partials=False, **kwargs):
 
 class TestBeamSharedContextAttention(CustomTestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_qsa_full_context_head_layouts_match_reference(self):
+        for q_heads in (16, 24):
+            with self.subTest(q_heads=q_heads):
+                case = _case(
+                    {64: ([1024, 2048], [2, 3])},
+                    q_heads=q_heads,
+                    kv_heads=2,
+                    head_dim=256,
+                )
+                actual = _run(shared_context_attention, case)
+                torch.testing.assert_close(
+                    actual.float(), case.reference, atol=3e-3, rtol=2e-2
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_ragged_mla_suffix_matches_independent_attention(self):
         torch.manual_seed(0)
         device = "cuda"

@@ -83,7 +83,9 @@ class TestBeamDecodeBatchPrep(CustomTestCase):
                 attention_arch=AttentionArch.MHA,
             ),
             decode_attention_backend_str="flashinfer",
-            token_to_kv_pool_allocator=SimpleNamespace(storage=None),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                storage=None, get_kvcache=lambda: None
+            ),
             sliding_window_size=None,
             kv_cache_dtype=torch.bfloat16,
             model=torch.nn.Sequential(),

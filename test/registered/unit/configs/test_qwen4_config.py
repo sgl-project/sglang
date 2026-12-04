@@ -5,6 +5,10 @@ import unittest
 from pathlib import Path
 
 from sglang.srt.hf_transformers import AutoConfig, get_config
+from sglang.srt.layers.attention.qsa.config import (
+    parse_qsa_profile,
+    qsa_covers_full_context,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -93,6 +97,21 @@ class TestQwen4Config(CustomTestCase):
         self.assertEqual(text_config.ple_layer_ids, [2])
         self.assertEqual(text_config.source_model_type, "qwen4_moe")
         self.assertEqual(text_config.rope_theta, 10000000)
+
+    def test_qsa_budget_preserves_the_uncompressed_tail(self):
+        config = get_config(self._write(_QWEN4_MOE_CONFIG), trust_remote_code=False)
+        profile = parse_qsa_profile(config)
+        assert profile is not None
+        for length, expected in ((2048, True), (2051, True), (2052, False)):
+            with self.subTest(length=length):
+                self.assertEqual(
+                    qsa_covers_full_context(
+                        seq_len=length,
+                        budget=profile.budget,
+                        compress_ratio=profile.compress_ratio,
+                    ),
+                    expected,
+                )
 
     def test_dense_checkpoint_has_no_experts(self):
         dense = copy.deepcopy(_QWEN4_MOE_CONFIG)

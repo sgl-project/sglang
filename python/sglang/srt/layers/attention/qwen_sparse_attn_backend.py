@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -2238,6 +2239,24 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if shared_context_attention.qsa_shared_context(forward_batch) is not None:
+            kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            if save_kv_cache:
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, forward_batch.out_cache_loc, k, v
+                )
+            from sglang.kernels.ops.attention.beam_shared_context import (
+                shared_context_attention as shared_attention_kernel,
+            )
+
+            return shared_context_attention.forward(
+                q=q,
+                layer=layer,
+                forward_batch=forward_batch,
+                k_buffer=kv.key(),
+                v_buffer=kv.value(),
+                shared_context_kernel=shared_attention_kernel,
+            )
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         if save_kv_cache:

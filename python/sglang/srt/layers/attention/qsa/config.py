@@ -94,8 +94,14 @@ def is_qwen_qsa(config) -> bool:
     return parse_qsa_profile(config) is not None
 
 
+def qsa_covers_full_context(*, seq_len: int, budget: int, compress_ratio: int) -> bool:
+    # The uncompressed suffix is always visible, in addition to the selected blocks.
+    return seq_len // compress_ratio <= budget // compress_ratio
+
+
 __all__ = [
     "QSAProfile",
     "is_qwen_qsa",
     "parse_qsa_profile",
+    "qsa_covers_full_context",
 ]

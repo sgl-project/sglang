@@ -63,6 +63,8 @@ class BeamAttentionBucket(msgspec.Struct):
 class BeamAttentionMetadata(msgspec.Struct):
     buckets: list[BeamAttentionBucket]
     num_rows: int
+    qsa_full_context: bool = False
+    qsa_keep_indexer_state: bool = True
 
 
 def enabled() -> bool:
@@ -103,9 +105,18 @@ def has_shared_context(forward_batch: ForwardBatch) -> bool:
     )
 
 
+def qsa_shared_context(forward_batch: ForwardBatch) -> Optional[BeamAttentionMetadata]:
+    beam = forward_batch.beam
+    metadata = None if beam is None else beam.attention_metadata
+    return metadata if metadata is not None and metadata.qsa_full_context else None
+
+
 def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.configs.model_config import AttentionArch
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
     from sglang.srt.runtime_context import (
         get_exec,
         get_memory,
@@ -118,13 +129,25 @@ def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
         for layer in model_runner.model.modules()
         if isinstance(layer, RadixAttention)
     ]
+    allocator = model_runner.token_to_kv_pool_allocator
+    pool = allocator.get_kvcache()
+    qsa = isinstance(pool, QSATokenToKVPool)
     relative_bias = model_runner.decode_attention_backend_str == "fa4" and any(
         layer.beam_shared_relative_bias for layer in layers
     )
-    if relative_bias:
+    if qsa:
+        if (
+            type(pool.full_kv_pool) is not MHATokenToKVPool
+            or pool.full_kv_pool.use_hnd
+            or pool.full_kv_pool.is_quantized_kv_cache
+            or is_batch_invariant_mode_enabled()
+        ):
+            return (
+                "shared QSA needs an unquantized NHD KV pool and non-deterministic mode"
+            )
+    elif relative_bias:
         if not get_platform().is_sm90:
             return "shared relative-bias attention uses the Hopper FA4 reduction order"
-        allocator = model_runner.token_to_kv_pool_allocator
         if (
             model_runner.model_config.is_hybrid_swa
             or allocator.page_size != 1
@@ -203,6 +226,21 @@ def build_metadata(
     if sum(widths) != len(batch.seq_lens):
         return None
 
+    from sglang.srt.layers.attention.qsa.config import qsa_covers_full_context
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+    pool = model_runner.token_to_kv_pool_allocator.get_kvcache()
+    qsa = isinstance(pool, QSATokenToKVPool)
+    if qsa and any(
+        not qsa_covers_full_context(
+            seq_len=int(batch.seq_lens_cpu[entry.leader_idx]),
+            budget=pool.qsa_token_topk,
+            compress_ratio=pool.qsa_compress_ratio,
+        )
+        for entry in entries
+    ):
+        return None
+
     num_base_rows = batch.beam_tail.num_base_rows
     req_to_token = model_runner.req_to_token_pool.req_to_token
     entries_by_width: dict[int, list] = {}
@@ -247,7 +285,13 @@ def build_metadata(
             BeamAttentionBucket.from_packed(packed, private, beam_width=beam_width)
         )
 
-    return BeamAttentionMetadata(buckets=buckets, num_rows=len(batch.seq_lens))
+    return BeamAttentionMetadata(
+        buckets=buckets,
+        num_rows=len(batch.seq_lens),
+        qsa_full_context=qsa,
+        qsa_keep_indexer_state=not qsa
+        or any(not entry.group.next_step_is_final() for entry in entries),
+    )
 
 
 def forward(

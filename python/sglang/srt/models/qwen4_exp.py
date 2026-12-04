@@ -17,6 +17,7 @@ from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.beam_search.shared_context_attention import qsa_shared_context
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
     Qwen4ExpConfig,
@@ -2189,8 +2190,10 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        shared_qsa = qsa_shared_context(forward_batch) if self.is_qsa else None
         overlap_indexer = (
             self.is_qsa
+            and shared_qsa is None
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2213,7 +2216,20 @@ class Qwen4ExpAttentionDecoderLayer(
             k = self._kv_fp4_round_trip(k)
             v = self._kv_fp4_round_trip(v)
 
-        if overlap_indexer:
+        if shared_qsa is not None:
+            if shared_qsa.qsa_keep_indexer_state:
+                from sglang.srt.layers.attention.qsa.glue import (
+                    get_qsa_indexer_metadata,
+                )
+
+                self.indexer.update_decode_keys(
+                    hidden_states,
+                    positions,
+                    get_qsa_indexer_metadata(
+                        get_attn_backend(), self.layer_id, forward_batch
+                    ),
+                )
+        elif overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
                     hidden_states, positions, forward_batch
