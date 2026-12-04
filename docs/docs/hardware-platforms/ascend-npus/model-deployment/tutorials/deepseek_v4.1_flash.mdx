@@ -590,7 +590,7 @@ for i in "${!D_IPS[@]}"; do
       --mem-fraction-static 0.85 \
       --moe-a2a-backend deepep \
       --deepep-mode low_latency \
-      --cuda-graph-bs-decode 1 2 4 8 10 12\
+      --cuda-graph-bs-decode 1 2 4 8 10 12 \
       --tokenizer-worker-num 8 \
       --enable-metrics \
       --language-model-only \
@@ -776,7 +776,7 @@ for i in "${!D_IPS[@]}"; do
       --mem-fraction-static 0.85 \
       --moe-a2a-backend deepep \
       --deepep-mode low_latency \
-      --cuda-graph-bs-decode 1 2 4\
+      --cuda-graph-bs-decode 1 2 4 \
       --tokenizer-worker-num 8 \
       --enable-metrics \
       --language-model-only \
