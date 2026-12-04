@@ -17,7 +17,10 @@ from typing import (
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
@@ -166,7 +169,6 @@ def _rows_to_lists(rows: List[Union[torch.Tensor, list]]) -> List[list]:
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerBatchResultProcessor:
     is_generation: bool
-    disaggregation_mode: DisaggregationMode
     model_config: ModelConfig
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     tree_cache: BasePrefixCache
@@ -192,7 +194,7 @@ class SchedulerBatchResultProcessor:
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
-        assert self.disaggregation_mode == DisaggregationMode.DECODE
+        assert current_disaggregation_mode() == DisaggregationMode.DECODE
         use_free_group = get_disagg().disaggregation_decode_enable_radix_cache
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_begin()
@@ -587,7 +589,10 @@ class SchedulerBatchResultProcessor:
                         self._apply_prefill_grammar(
                             req=req,
                             next_token_id=next_token_id,
-                            already_advanced=result.output_ids is not None,
+                            # The sampling barrier may have advanced the FSM over
+                            # this token; a prefill-only batch sampled no token.
+                            advance=result.output_ids is None
+                            and not batch.is_prefill_only,
                         )
 
                 else:
@@ -817,7 +822,11 @@ class SchedulerBatchResultProcessor:
                     for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows)
                     if row_still_in_batch
                 )
-                if not has_consumed_output and len(batch.reqs) > 0:
+                if (
+                    not has_consumed_output
+                    and len(batch.reqs) > 0
+                    and not batch.pp_linker_load
+                ):
                     chunked = batch.chunked_req
                     logger.warning(
                         f"PP non-skip output comm: no req consumed next_token_ids. "
@@ -910,10 +919,9 @@ class SchedulerBatchResultProcessor:
         )
 
     def _apply_prefill_grammar(
-        self, *, req: Req, next_token_id: int, already_advanced: bool = False
+        self, *, req: Req, next_token_id: int, advance: bool
     ) -> None:
-        # The sampling barrier may have advanced the FSM over this token already.
-        if not already_advanced:
+        if advance:
             # FIXME: this try-except block is for handling unexpected xgrammar issue.
             try:
                 req.grammar.accept_token(next_token_id)
@@ -1101,7 +1109,12 @@ class SchedulerBatchResultProcessor:
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
                     self._accept_grammar_tokens(req, next_token_ids[i])
-                output_ids.append([next_token_ids[i]])
+                if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
+                    req
+                ):
+                    output_ids.append([])
+                else:
+                    output_ids.append([next_token_ids[i]])
         result.output_ids = output_ids
         result.grammar_rejected_rows = grammar_rejected_rows
         return output_ids
