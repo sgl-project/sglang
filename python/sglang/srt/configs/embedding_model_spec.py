@@ -144,15 +144,23 @@ _EMBEDDING_ARCHITECTURES = {
         EmbeddingExecution.ENCODER_ONLY,
         PoolingStrategy.CLS,
     ),
+    "Lfm2BidirectionalModel": (
+        "lfm2_bidirectional",
+        EmbeddingExecution.ENCODER_ONLY,
+        PoolingStrategy.CLS,
+    ),
 }
 
-_CLASSIFICATION_ARCHITECTURES = {
+_BIDIRECTIONAL_CLASSIFICATION_ARCHITECTURES = {
     "BertForSequenceClassification",
+    "XLMRobertaForSequenceClassification",
+}
+
+_CAUSAL_CLASSIFICATION_ARCHITECTURES = {
     "LlamaForSequenceClassification",
     "LlamaForSequenceClassificationWithNormal_Weights",
     "Qwen2ForSequenceClassification",
     "Qwen3ForSequenceClassification",
-    "XLMRobertaForSequenceClassification",
 }
 
 
@@ -228,6 +236,7 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
+    disable_prefix_reuse = execution != EmbeddingExecution.DECODER_POOLING
     return EmbeddingModelSpec(
         family=family,
         task=EmbeddingTask.EMBED,
@@ -246,19 +255,27 @@ def _native_embedding_spec(
         supports_multimodal=execution == EmbeddingExecution.MULTIMODAL,
         requires_embedding_flag=False,
         auto_enable_embedding=True,
-        bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
+        bidirectional_attention=disable_prefix_reuse,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=disable_prefix_reuse,
+        safe_disable_chunked_prefill=disable_prefix_reuse,
     )
 
 
 def _classification_spec(
-    *, family: str, task: EmbeddingTask, requires_embedding_flag: bool
+    *,
+    family: str,
+    task: EmbeddingTask,
+    requires_embedding_flag: bool,
+    bidirectional: bool = False,
 ) -> EmbeddingModelSpec:
     return EmbeddingModelSpec(
         family=family,
         task=task,
         execution=EmbeddingExecution.CLASSIFICATION,
-        attention=AttentionPattern.NONE,
+        attention=(
+            AttentionPattern.BIDIRECTIONAL if bidirectional else AttentionPattern.NONE
+        ),
         pooling=PoolingStrategy.MODEL_DEFINED,
         normalize=False,
         postprocessor="model_defined",
@@ -268,8 +285,10 @@ def _classification_spec(
         supports_multimodal=False,
         requires_embedding_flag=requires_embedding_flag,
         auto_enable_embedding=False,
-        bidirectional_attention=False,
+        bidirectional_attention=bidirectional,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=bidirectional,
+        safe_disable_chunked_prefill=bidirectional,
     )
 
 
@@ -338,7 +357,15 @@ def resolve_embedding_model_spec(
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
 
-    if architecture_set & _CLASSIFICATION_ARCHITECTURES:
+    if architecture_set & _BIDIRECTIONAL_CLASSIFICATION_ARCHITECTURES:
+        return _classification_spec(
+            family="sequence_classification",
+            task=EmbeddingTask.CLASSIFY,
+            requires_embedding_flag=False,
+            bidirectional=True,
+        )
+
+    if architecture_set & _CAUSAL_CLASSIFICATION_ARCHITECTURES:
         return _classification_spec(
             family="sequence_classification",
             task=EmbeddingTask.CLASSIFY,
