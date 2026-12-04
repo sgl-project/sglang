@@ -2356,6 +2356,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        if _is_musa and get_moe_a2a_backend().is_megamoe():
+            from sglang.srt.hardware_backend.musa.mega_moe import stage_weights
+
+            stage_weights(layer)
+            return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(

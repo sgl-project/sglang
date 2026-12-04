@@ -37,6 +37,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils.device import is_musa
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -49,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
+_is_musa = is_musa()
 
 
 def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
@@ -222,6 +224,10 @@ def _destroy_mega_moe_localizer() -> None:
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
+    if _is_musa:
+        from sglang.srt.hardware_backend.musa.mega_moe import is_ready
+
+        return is_ready(experts)
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
@@ -242,6 +248,10 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         return False
     if not is_mega_moe_experts_ready(moe.experts):
         return False
+    if _is_musa:
+        # The MATE adapter stripes larger forwards and agrees on shapes across
+        # the EP group instead of making a rank-local fallback decision.
+        return True
     if get_is_capture_mode():
         return True
 
@@ -281,6 +291,8 @@ def forward_mega_moe(
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _is_musa and get_is_capture_mode():
+        raise RuntimeError("MUSA MegaMoE currently requires eager execution")
     if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
@@ -337,6 +349,13 @@ def forward_mega_moe(
 
 
 def _mega_moe_buffer(moe: DeepseekV2MoE):
+    if _is_musa:
+        return _musa_mega_moe_buffer(
+            moe.experts,
+            moe.config.num_experts_per_tok,
+            moe.config.hidden_size,
+            moe.config.moe_intermediate_size,
+        )
     from sglang.srt.runtime_context import get_parallel
 
     return _get_mega_moe_symm_buffer(
@@ -355,11 +374,36 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
+def _musa_mega_moe_buffer(experts, top_k: int, hidden: int, intermediate: int):
+    from sglang.srt.hardware_backend.musa.mega_moe import get_buffer
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_buffer(
+        experts,
+        top_k,
+        hidden,
+        intermediate,
+        group=get_parallel().moe_ep_group.cpu_group,
+        capacity=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(),
+    )
+
+
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
+        return
+    if _is_musa:
+        from sglang.srt.hardware_backend.musa.mega_moe import prepare_experts
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.runtime_context import get_parallel
+
+        prepare_experts(
+            (module for module in model.modules() if isinstance(module, FusedMoE)),
+            group=get_parallel().moe_ep_group.cpu_group,
+            capacity=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(),
+        )
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
@@ -414,6 +458,8 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
 def mega_moe_input_target(
     moe: DeepseekV2MoE, hidden_states: torch.Tensor, forward_batch
 ) -> Optional[MegaMoeInput]:
+    if _is_musa:
+        return None
     if not (
         should_use_mega_gate(moe, hidden_states, forward_batch)
         and moe.moe_a2a_backend.is_megamoe()
@@ -463,7 +509,7 @@ def _run_mega_routed(
     buf = _mega_moe_buffer(moe)
 
     routing = None
-    if should_use_mega_gate(moe, hidden_states, forward_batch):
+    if not _is_musa and should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
@@ -575,6 +621,30 @@ def run_mega_routed_experts(
     eplb_load_row: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
+    if _is_musa:
+        from sglang.srt.hardware_backend.musa.mega_moe import run_routed_experts
+
+        if buf is None:
+            buf = _musa_mega_moe_buffer(experts, top_k, hidden_size, intermediate_size)
+        return run_routed_experts(
+            experts,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+            activation=activation,
+            num_shared_experts=num_shared_experts,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            routing_in_buffer=routing_in_buffer,
+            buf=buf,
+            eplb_load_row=eplb_load_row,
+        )
     import deep_gemm
 
     from sglang.srt.runtime_context import get_parallel
