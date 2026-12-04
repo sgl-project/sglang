@@ -2052,7 +2052,10 @@ def create_memory_pool_configurator(
             return Ernie5_5PoolConfigurator(kvc)
         return DSV4PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
-        if SWARequestCapPoolConfigurator.is_applicable(kvc):
+        if (
+            _operator_swa_full_tokens_ratio() is None
+            and SWARequestCapPoolConfigurator.is_applicable(kvc)
+        ):
             return SWARequestCapPoolConfigurator(kvc)
         return HybridSWAPoolConfigurator(kvc)
     # Future: MambaPoolConfigurator
