@@ -326,6 +326,17 @@ def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
     from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.hardware_backend.sail.kernels.kda import configure_pla
+
+    configure_pla()
+    _disable_sail_unsupported_mhc_paths()
+
+    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
+    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
+    if not envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.is_set():
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.set(0)
 
     _disable_sail_unsupported_mhc_paths()
 
@@ -335,10 +346,7 @@ def handle_sail_backends(server_args: Any):
         envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
 
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend == "megamoe":
-        raise ValueError(
-            "SAIL does not support MegaMoE; please use --moe-a2a-backend none."
-        )
+    # mega_moe_hook validates MegaMoE device and vendor API requirements.
     valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
     mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
     # The flags are not published yet, so hand the guard the values being

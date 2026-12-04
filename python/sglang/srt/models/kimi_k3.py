@@ -1032,6 +1032,12 @@ class KimiK3MoE(nn.Module):
         )
 
     def _mega_moe_buffer(self):
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                mega_moe_buffer_kimi,
+            )
+
+            return mega_moe_buffer_kimi(self)
         from sglang.srt.layers.moe.mega_moe import (
             _get_mega_moe_symm_buffer,
             _mega_moe_mma_type,
@@ -1061,6 +1067,14 @@ class KimiK3MoE(nn.Module):
         equivalent to `self.experts(routed_input, topk_output)` on an a2a
         backend (combine returns fully-summed rows; `_reduce_latent` then only
         applies the norm)."""
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                forward_mega_experts_kimi,
+            )
+
+            return forward_mega_experts_kimi(
+                self, routed_input, topk_output, valid_token_count=valid_token_count
+            )
         import deep_gemm
 
         from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
@@ -2589,8 +2603,18 @@ class KimiK3DeltaAttention(nn.Module):
 
         heads = self.local_num_heads
         seg = heads * 128
+        # SAIL serves the same path through PLA, which covers a wider head set.
+        sail_kda = None
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.kernels import kda as sail_kda
+
+        supported_heads = (
+            sail_kda.supported_fused_decode_heads(kda_fused_decode.SUPPORTED_HEADS)
+            if sail_kda is not None
+            else kda_fused_decode.SUPPORTED_HEADS
+        )
         if (
-            heads not in kda_fused_decode.SUPPORTED_HEADS
+            heads not in supported_heads
             or w is None
             or w.ndim != 2
             or w.shape != (3 * seg, 4)
@@ -2604,7 +2628,7 @@ class KimiK3DeltaAttention(nn.Module):
         ):
             rank0_log(
                 f"K3 fused KDA decode disabled: {heads} local heads "
-                f"(kernel supports {sorted(kda_fused_decode.SUPPORTED_HEADS)}) or "
+                f"(kernel supports {sorted(supported_heads)}) or "
                 "unexpected conv/A_log/dt_bias "
                 f"layout (conv {None if w is None else tuple(w.shape)}, "
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
@@ -2636,6 +2660,8 @@ class KimiK3DeltaAttention(nn.Module):
                 target.copy_(source)
         else:
             layer._k3_fused_decode_args = fused_decode_args
+        if sail_kda is not None:
+            sail_kda.bind_fused_decode_weight(layer)
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
@@ -3420,8 +3446,13 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
-        # (matching the idle skip in other DP-attention models).
-        if forward_batch.forward_mode.is_idle():
+        # (matching the idle skip in other DP-attention models). Hybrid
+        # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
+        # the saved logical mode as well as the physical routing mode.
+        original_mode = getattr(forward_batch, "_original_forward_mode", None)
+        if forward_batch.forward_mode.is_idle() or (
+            original_mode is not None and original_mode.is_idle()
+        ):
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the
@@ -4358,8 +4389,10 @@ class KimiK3LinearForCausalLM(nn.Module):
                 continue
             if isinstance(layer.mlp, KimiK3MoE):
                 layer.mlp._merge_front_weights()
-                if layer.mlp._use_mega_moe and get_parallel().attn_cp_size > 1:
-                    # Under prefill CP the shared EP workspace must count
+                if layer.mlp._use_mega_moe and (
+                    _is_sail or get_parallel().attn_cp_size > 1
+                ):
+                    # Under SAIL or prefill CP the shared EP workspace must count
                     # against the KV budget, not first appear during warmup or
                     # graph capture. Other MegaMoE recipes are sized with the
                     # workspace taken from the non-static slack, as on main.

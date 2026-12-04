@@ -39,7 +39,11 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_mega_moe
+
+        validate_mega_moe(platform.device_sm)
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
@@ -86,6 +90,12 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
     validate_flydsl_decode_capacity(server_args)
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+            validate_mega_moe_token_budget_for_model as validate_sail_model_budget,
+        )
+
+        return validate_sail_model_budget(server_args, cfg)
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         return
     model_config = model_config_of(server_args)
@@ -248,12 +258,29 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
-def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
+def validate_mega_moe_token_budget(
+    server_args: ServerArgs,
+    model_label: str,
+    *,
+    require_eager_decode_bound: bool = False,
+    ppu_channelwise_fp8: bool = False,
+) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
     if get_platform().is_hip:
         return
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+            validate_mega_moe_token_budget as validate_sail_token_budget,
+        )
+
+        return validate_sail_token_budget(
+            cfg,
+            model_label,
+            require_eager_decode_bound=require_eager_decode_bound,
+            ppu_channelwise_fp8=ppu_channelwise_fp8,
+        )
 
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
@@ -320,6 +347,7 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
             prefill_tokens = max(
                 prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
             )
+    if kimi:
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)

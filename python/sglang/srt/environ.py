@@ -1630,6 +1630,8 @@ class Envs:
     # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
     # Marlin/VALU mode above.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Select FP8 activations for SAIL MegaMoE; mutually exclusive with W4A16.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
     # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
@@ -1738,6 +1740,11 @@ class Envs:
     # all-vm, ppu_10, ppu_15, vm_10, vm_15. "native" builds for the local
     # device only, matching how the nvcc path pins -gencode to this GPU.
     SGLANG_SAIL_GPU_ARCH = EnvStr("native")
+    # Shared SAIL PLA switch for GDN/KDA prefill and existing decode/MTP
+    # paths. handle_sail_backends enables it when PLA imports; an explicit 0
+    # keeps the community kernels. State/Graph compatibility guards and
+    # explicitly selected non-Triton GDN prefill backends still apply.
+    SGLANG_SAIL_PLA = EnvBool(False)
 
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)

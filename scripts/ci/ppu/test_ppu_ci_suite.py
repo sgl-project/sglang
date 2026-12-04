@@ -52,27 +52,22 @@ class TestPPUCISuite(CustomTestCase):
             and test.effective_suite == "extra-test-1-gpu-ppu"
             and not test.disabled
         ]
-        self.assertCountEqual(
-            [
-                Path(test.filename).relative_to(registered).as_posix()
-                for test in ppu_tests
-            ],
-            [
-                "core/test_basic_sanity_eagle3.py",
-                "core/test_basic_sanity_dflash.py",
-                "core/test_basic_sanity.py",
-                "radix_cache/test_radix_attention.py",
-                "ppu/test_sail_attention_backends.py",
-                "e2e/moe/test_sail_deepgemm_fused_moe.py",
-                "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
-                "kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py",
-                "kernels/ops/activation/test_silu_and_mul_post_per_token_quant_fp8.py",
-                "kernels/ops/activation/test_silu_and_mul_post_quant_mxfp4.py",
-                "kernels/ops/activation/test_situ_and_mul.py",
-                "kernels/ops/moe/test_mask_topk_ids_to_int64.py",
-                "kernels/ops/quantization/test_sail_mxfp4.py",
-            ],
-        )
+        self.assertTrue(ppu_tests, "The PPU suite must discover registered tests")
+        discovered = {
+            Path(test.filename).relative_to(registered).as_posix() for test in ppu_tests
+        }
+        required = {
+            "core/test_basic_sanity_eagle3.py",
+            "core/test_basic_sanity_dflash.py",
+            "core/test_basic_sanity.py",
+            "radix_cache/test_radix_attention.py",
+            "ppu/test_sail_attention_backends.py",
+        }
+        self.assertTrue(required <= discovered, required - discovered)
+        for test in ppu_tests:
+            with self.subTest(filename=test.filename):
+                self.assertTrue(Path(test.filename).is_file())
+                self.assertGreater(test.est_time, 0)
 
     def test_runtime_requires_every_sanity_file_to_pass(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()

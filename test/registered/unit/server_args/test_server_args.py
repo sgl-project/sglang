@@ -847,6 +847,7 @@ class TestPrepareServerArgs(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "overlap"):
                 args.resolve_once()
 
+    @override_platform(is_sail=False)
     def test_megamoe_requires_sm90_or_sm100(self):
         # is_hip is pinned as well: override_platform only replaces the facts it is
         # given, so on a ROCm host these would otherwise describe a machine that is
@@ -867,6 +868,34 @@ class TestPrepareServerArgs(CustomTestCase):
             is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
         ):
             ServerArgs(model_path="dummy", moe_a2a_backend="megamoe").resolve_once()
+
+    def test_megamoe_requires_sail_sm89_or_newer(self):
+        """Gate SAIL on its own SM capability, not its emulated CUDA capability."""
+        for sm in (88, 89, 90):
+            with (
+                self.subTest(sm=sm),
+                override_platform(
+                    is_sail=True,
+                    device_sm=sm,
+                    is_cuda=True,
+                    is_sm90=False,
+                    is_sm100=False,
+                    is_hip=False,
+                ),
+                patch(
+                    "sglang.srt.hardware_backend.sail.moe.mega_moe."
+                    "_require_ppu_mega_moe_deep_gemm_apis"
+                ),
+            ):
+                args = ServerArgs(model_path="dummy", moe_a2a_backend="megamoe")
+                if sm < 89:
+                    with self.assertRaisesRegex(ValueError, "SM89"):
+                        args.resolve_once()
+                else:
+                    args.resolve_once()
+                    self.assertEqual(
+                        resolution_result(args, "moe_a2a_backend"), "megamoe"
+                    )
 
     def test_megamoe_token_budget_must_cover_chunked_prefill(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -934,7 +963,12 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             self.assertTrue(mega_moe_needs_token_budget(arch, {}, None), arch)
         # MXFP4 DeepSeek-family models keep their runtime fallback.
-        self.assertFalse(mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, None))
+        for arch in (
+            "DeepseekV3ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+        ):
+            self.assertFalse(mega_moe_needs_token_budget(arch, {}, None), arch)
         # NVFP4 experts are repacked at load: every model is checked.
         self.assertTrue(
             mega_moe_needs_token_budget(
@@ -5031,16 +5065,6 @@ class TestGrpcServerArgs(CustomTestCase):
     def test_start_sidecar_passes_endpoint_and_provider_argv_separately(self):
         from sglang.srt.runtime_context import get_context as get_context_for_config
 
-        server_args = SimpleNamespace(
-            sidecar="example.sidecar",
-            sidecar_args=[
-                "--sidecar-shutdown-timeout",
-                "42",
-                "--grpc-connections",
-                "2",
-            ],
-            host="127.0.0.1",
-        )
         # Every value the sidecar reads is resolved config, so the case states
         # them all through the context rather than half here and half in a
         # stand-in the readers no longer consult.

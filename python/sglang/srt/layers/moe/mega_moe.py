@@ -36,7 +36,7 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils import is_hip, is_sail, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
+_is_sail = is_sail()
 
 
 def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
@@ -57,6 +58,12 @@ def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
 
 
 def _mega_moe_mma_type(experts) -> str:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            _mega_moe_mma_type as sail_mma_type,
+        )
+
+        return sail_mma_type(experts)
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
     # Per layer: a draft may differ from the target (its resolved MoE choices).
@@ -69,6 +76,12 @@ def _mega_moe_mma_type(experts) -> str:
 
 @functools.lru_cache(maxsize=1)
 def _mega_moe_max_num_sms() -> Optional[int]:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            _mega_moe_max_num_sms as sail_max_num_sms,
+        )
+
+        return sail_max_num_sms()
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
@@ -83,6 +96,14 @@ def _mega_moe_max_num_sms() -> Optional[int]:
 
 @contextmanager
 def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            _configure_mega_moe_deep_gemm_num_sms as sail_num_sms,
+        )
+
+        with sail_num_sms(deep_gemm):
+            yield
+        return
     max_num_sms = _mega_moe_max_num_sms()
     if max_num_sms is None:
         yield
@@ -105,6 +126,12 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
 
 
 def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
+    if _is_sail and mma_type == "fp8xfp8":
+        from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+            check_shapes,
+        )
+
+        return check_shapes(hidden, intermediate)
     # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
     # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
     # from token TMA loads, so intermediate % 128 suffices, including V4.1
@@ -160,6 +187,22 @@ def _get_mega_moe_symm_buffer(
     mma_type: str,
     activation: str = "swiglu",
 ) -> SymmBuffer:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            _get_mega_moe_symm_buffer as sail_symm_buffer,
+        )
+
+        return sail_symm_buffer(
+            group,
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            num_shared_experts,
+            mma_type=mma_type,
+            activation=activation,
+        )
     import deep_gemm
 
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
@@ -222,6 +265,12 @@ def _destroy_mega_moe_localizer() -> None:
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            is_mega_moe_experts_ready as sail_experts_ready,
+        )
+
+        return sail_experts_ready(experts)
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
@@ -238,6 +287,12 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
         return should_use_flydsl_mega_moe(moe, hidden_states)
 
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            should_use_mega_moe as should_use_sail_mega_moe,
+        )
+
+        return should_use_sail_mega_moe(moe, hidden_states)
     if not moe.moe_a2a_backend.is_megamoe():
         return False
     if not is_mega_moe_experts_ready(moe.experts):
@@ -290,6 +345,14 @@ def forward_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
 
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            forward_mega_moe as forward_sail_mega_moe,
+        )
+
+        return forward_sail_mega_moe(
+            moe, hidden_states, forward_batch, input_ids_global
+        )
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
@@ -566,6 +629,7 @@ def run_mega_routed_experts(
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
     activation: str = "swiglu",
+    activation_alpha: Optional[float] = None,
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
@@ -573,6 +637,31 @@ def run_mega_routed_experts(
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            run_mega_routed_experts as run_sail_experts,
+        )
+
+        return run_sail_experts(
+            experts,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+            activation=activation,
+            activation_alpha=activation_alpha,
+            num_shared_experts=num_shared_experts,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            routing_in_buffer=routing_in_buffer,
+            buf=buf,
+            eplb_load_row=eplb_load_row,
+        )
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
 

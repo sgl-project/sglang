@@ -1026,6 +1026,12 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         experts_shared_outer_loras: bool = False,
         max_lora_rank: Optional[int] = None,
     ):
+        from sglang.srt.utils import is_sail
+
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_lora
+
+            validate_lora(base_layer)
         # initializes FusedMoE with its own moe_runner for base path
         super().__init__(base_layer, lora_backend)
 
