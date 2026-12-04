@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -957,7 +957,7 @@ class Pi05PolicyModel(nn.Module):
             current_image_masks = list(current_inputs[image_count : 2 * image_count])
             current_tokens = current_inputs[-2]
             current_token_masks = current_inputs[-1]
-            past_key_values, prefix_pad_masks, full_attention = (
+            past_key_values, prefix_pad_masks, full_attention, camera_token_counts = (
                 self.core_model.encode_prefix(
                     current_images,
                     current_image_masks,
@@ -965,6 +965,7 @@ class Pi05PolicyModel(nn.Module):
                     current_token_masks,
                     prefix_full_attention_hint=prefix_full_attention_hint,
                     tokens_trimmed=preserve_token_shape,
+                    return_camera_token_counts=True,
                 )
             )
             past_key_values = self._materialize_prefix_kv_for_action(past_key_values)
@@ -976,6 +977,7 @@ class Pi05PolicyModel(nn.Module):
                     "full_attention": full_attention,
                     "prompt_token_bucket": prompt_bucket,
                     "cuda_graph_eligible": not prompt_bucket_miss,
+                    "camera_token_counts": camera_token_counts,
                 },
             )
 
@@ -1179,6 +1181,80 @@ class Pi05PolicyModel(nn.Module):
         end = start + local_len
         return x_t[:, start:end].contiguous(), start
 
+    def _compact_action_prefix(
+        self,
+        observation: VLAObservationBatch,
+        context: PrefixContext,
+    ) -> PrefixContext:
+        camera_tokens = context.layout.get("camera_token_counts", ())
+        cache = context.past_key_values
+        if (
+            len(camera_tokens) < 3
+            or not isinstance(cache, VLADensePrefixCache)
+            or not cache
+            or not cache[0][0].is_cuda
+            or not current_platform.is_cuda()
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return context
+
+        camera_order = observation.metadata["camera_order"]
+        third_camera_mask = observation.image_masks[camera_order[2]]
+        if not third_camera_mask.is_cpu or third_camera_mask.any().item():
+            return context
+
+        # Retain partial tiles so the surviving tokens keep their positions in
+        # the key tiles used by the fused attention kernels.
+        tile_size = 128
+        camera_start = sum(camera_tokens[:2])
+        camera_end = camera_start + camera_tokens[2]
+        start = (camera_start + tile_size - 1) // tile_size * tile_size
+        end = camera_end // tile_size * tile_size
+        length = context.prefix_len
+        if start >= end:
+            return context
+
+        def retain_tokens(tensor: torch.Tensor, dim: int) -> torch.Tensor:
+            return torch.cat(
+                (tensor.narrow(dim, 0, start), tensor.narrow(dim, end, length - end)),
+                dim=dim,
+            )
+
+        removed = end - start
+        remaining_camera_tokens = (
+            *camera_tokens[:2],
+            camera_tokens[2] - removed,
+            *camera_tokens[3:],
+        )
+        prompt_len = length - sum(camera_tokens)
+        prompt_mask = observation.token_masks[:, :prompt_len]
+        masks = [
+            observation.image_masks[camera]
+            for camera, count in zip(camera_order, remaining_camera_tokens, strict=True)
+            if count
+        ]
+        masks.append(prompt_mask)
+
+        # Only false entries are removed, so action positions still start
+        # after the same number of visible prefix tokens.
+        return replace(
+            context,
+            past_key_values=VLADensePrefixCache(
+                (retain_tokens(key, -2), retain_tokens(value, -2), window)
+                for key, value, window in cache
+            ),
+            prefix_pad_masks=retain_tokens(context.prefix_pad_masks, -1),
+            prefix_len=length - removed,
+            layout={
+                **context.layout,
+                "camera_token_counts": remaining_camera_tokens,
+                # A prompt bucket can extend beyond the host mask.
+                "full_attention": prompt_mask.shape[1] == prompt_len
+                and all(mask.is_cpu and mask.all().item() for mask in masks),
+            },
+        )
+
     def sample_actions(
         self,
         observation: VLAObservationBatch,
@@ -1214,6 +1290,9 @@ class Pi05PolicyModel(nn.Module):
         action_position_offset = 0
         if action_sp_enabled:
             x_t, action_position_offset = self._shard_action_sequence(x_t)
+
+        if split is None and observation is not None:
+            prefix_context = self._compact_action_prefix(observation, prefix_context)
 
         full_attention = bool(prefix_context.layout.get("full_attention", False))
         graph_enabled = (
