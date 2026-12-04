@@ -241,9 +241,9 @@ class DeepEPBuffer:
         state.num_experts = num_experts
 
         # Collective: every rank reaches this together, unlike the config constructor.
-        DeepEPConfig.get_instance().resolve_topology(
-            group, enable_normal=deepep_mode.enable_normal()
-        )
+        # Low-latency-only buffers never read DeepEPConfig, so they do not build it.
+        if deepep_mode.enable_normal():
+            DeepEPConfig.get_instance().resolve_topology(group, enable_normal=True)
 
         num_nvl_bytes, num_rdma_bytes = 0, 0
         if deepep_mode.enable_normal():
