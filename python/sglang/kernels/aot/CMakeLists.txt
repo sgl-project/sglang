@@ -201,7 +201,7 @@ if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.8")
     list(APPEND SGL_KERNEL_CUDA_FLAGS
         "-gencode=arch=compute_120a,code=sm_120a"
     )
-    # refer sm_121, sm_110 and sm_101 description  https://github.com/pytorch/pytorch/pull/156176
+    # CUDA 13 renamed sm_101 to sm_110: https://github.com/pytorch/pytorch/pull/156176
     if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "13.0")
         list(APPEND SGL_KERNEL_CUDA_FLAGS
             "--compress-mode=size"
@@ -210,12 +210,6 @@ if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.8")
             list(APPEND SGL_KERNEL_CUDA_FLAGS
                 "-gencode=arch=compute_110a,code=sm_110a"
                 "-gencode=arch=compute_121a,code=sm_121a"
-            )
-        endif()
-    else()
-        if (CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-            list(APPEND SGL_KERNEL_CUDA_FLAGS
-                "-gencode=arch=compute_101a,code=sm_101a"
             )
         endif()
     endif()
