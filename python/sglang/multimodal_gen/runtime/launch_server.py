@@ -138,17 +138,16 @@ def shutdown_scheduler_processes(
     _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
 
 
-def _ulysses_peer_devices(server_args: ServerArgs, local_num_gpus: int) -> dict:
+def _ulysses_peer_devices(server_args: ServerArgs, devices: list[int]) -> dict:
     """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
     group whose exchanges run over CUDA IPC (else none)."""
     if (
         server_args.nnodes != 1
-        or local_num_gpus < 2
-        or server_args.ulysses_degree != local_num_gpus
+        or len(devices) < 2
+        or server_args.ulysses_degree != len(devices)
         or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
     ):
         return {}
-    devices = range(local_num_gpus)
     return {i: tuple(d for d in devices if d != i) for i in devices}
 
 
@@ -255,7 +254,7 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         server_args_payload,
         [(gpu_id, rank_offset + i) for i, gpu_id in enumerate(local_gpu_ids)],
         "sglang-diffusionWorker-",
-        _ulysses_peer_devices(server_args, local_num_gpus),
+        _ulysses_peer_devices(server_args, local_gpu_ids),
     )
 
     logger.debug("All workers are ready")

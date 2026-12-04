@@ -3,6 +3,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
@@ -23,20 +25,18 @@ def _args(over_cuda_ipc: bool = True, **overrides) -> SimpleNamespace:
     return SimpleNamespace(**args)
 
 
-def test_a_node_wide_ulysses_group_gets_every_other_gpu():
-    assert _ulysses_peer_devices(_args(), 4) == {
-        0: (1, 2, 3),
-        1: (0, 2, 3),
-        2: (0, 1, 3),
-        3: (0, 1, 2),
+@pytest.mark.parametrize("devices", [[0, 1, 2, 3], [6, 2, 7, 1]])
+def test_a_node_wide_ulysses_group_gets_every_other_gpu(devices):
+    assert _ulysses_peer_devices(_args(), devices) == {
+        device: tuple(peer for peer in devices if peer != device) for device in devices
     }
 
 
 def test_other_layouts_get_none():
-    assert _ulysses_peer_devices(_args(ulysses_degree=2), 4) == {}
-    assert _ulysses_peer_devices(_args(nnodes=2), 4) == {}
-    assert _ulysses_peer_devices(_args(ulysses_degree=1), 1) == {}
-    assert _ulysses_peer_devices(_args(over_cuda_ipc=False), 4) == {}
+    assert _ulysses_peer_devices(_args(ulysses_degree=2), [0, 1, 2, 3]) == {}
+    assert _ulysses_peer_devices(_args(nnodes=2), [0, 1, 2, 3]) == {}
+    assert _ulysses_peer_devices(_args(ulysses_degree=1), [0]) == {}
+    assert _ulysses_peer_devices(_args(over_cuda_ipc=False), [0, 1, 2, 3]) == {}
 
 
 def test_minimax_h3_declares_it_for_pipelined_dense_attention(monkeypatch):

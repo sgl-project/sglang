@@ -15,11 +15,14 @@ class TestMonolithicGpuIds(unittest.TestCase):
             nnodes=nnodes,
             node_rank=node_rank,
             gpu_ids=gpu_ids,
+            stage_role=None,
+            ulysses_degree=1,
         )
         workers = [Mock() for _ in range(num_gpus // nnodes)]
         with (
             patch.object(launcher, "apply_plugin_hooks"),
             patch.object(launcher, "configure_logger"),
+            patch.object(launcher.ServerArgsPayload, "capture"),
             patch.object(
                 launcher, "_start_scheduler_processes", return_value=workers
             ) as start,
