@@ -300,6 +300,7 @@ class LRUFileEvictor:
         """
         if not self._eviction_enabled:
             return
+        size_from_stat = size is None
         if size is None:
             with self._lock:
                 if suffixed_key in self._lru:
@@ -310,6 +311,10 @@ class LRUFileEvictor:
             except OSError:
                 return
         with self._lock:
+            # A writer may have reserved or committed while stat ran outside the lock.
+            if size_from_stat and suffixed_key in self._lru:
+                self._lru.move_to_end(suffixed_key, last=True)
+                return
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous

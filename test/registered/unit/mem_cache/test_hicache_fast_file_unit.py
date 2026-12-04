@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -598,6 +599,68 @@ class TestParallelReads(FastFileTestBase):
 
 
 class TestCapEviction(FastFileTestBase):
+    def test_delayed_read_stat_preserves_replacement_size(self):
+        for writer_pending in (True, False):
+            with self.subTest(writer_pending=writer_pending):
+                b = self.make_backend(max_size="200")
+                key = b._get_suffixed_key("same")
+                path = b._page_path(key)
+                # Model a page added by a peer after this instance's LRU scan.
+                with open(path, "wb") as file:
+                    file.write(bytes([1]) * 10)
+
+                stat_sampled = threading.Event()
+                release_stat = threading.Event()
+                write_started = threading.Event()
+                release_write = threading.Event()
+                getsize = os.path.getsize
+                writev = b._writev_exact
+
+                def delayed_getsize(name):
+                    size = getsize(name)
+                    if name == path and threading.current_thread().name.startswith(
+                        "cache-reader"
+                    ):
+                        stat_sampled.set()
+                        if not release_stat.wait(timeout=10):
+                            raise TimeoutError("reader was not released")
+                    return size
+
+                def delayed_write(fd, buffers):
+                    if writer_pending:
+                        write_started.set()
+                        if not release_write.wait(timeout=10):
+                            raise TimeoutError("writer was not released")
+                    return writev(fd, buffers)
+
+                with (
+                    mock.patch("os.path.getsize", side_effect=delayed_getsize),
+                    mock.patch.object(b, "_writev_exact", side_effect=delayed_write),
+                    ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="cache-reader"
+                    ) as reader_pool,
+                    ThreadPoolExecutor(max_workers=1) as writer_pool,
+                ):
+                    read = reader_pool.submit(b.get, "same", _t(10))
+                    try:
+                        self.assertTrue(stat_sampled.wait(timeout=10))
+                        write = writer_pool.submit(b.set, "same", _t(80, fill=2))
+                        if writer_pending:
+                            self.assertTrue(write_started.wait(timeout=10))
+                        else:
+                            self.assertTrue(write.result(timeout=10))
+                        release_stat.set()
+                        torch.testing.assert_close(
+                            read.result(timeout=10), _t(10, fill=1)
+                        )
+                        self.assertEqual(b._evictor.snapshot()["total_bytes"], 80)
+                    finally:
+                        release_stat.set()
+                        release_write.set()
+                    self.assertTrue(write.result(timeout=10))
+                self.assertEqual(getsize(path), 80)
+                torch.testing.assert_close(b.get("same", _t(80)), _t(80, fill=2))
+
     def test_external_delete_drops_stale_accounting_on_read(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100)))
