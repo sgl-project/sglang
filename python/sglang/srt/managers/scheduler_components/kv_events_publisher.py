@@ -23,7 +23,7 @@ from sglang.srt.disaggregation.kv_events import (
     select_kv_publisher_dp_rank,
 )
 from sglang.srt.managers.io_struct import hook_custom_types, sock_send
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils.network import is_unreachable_host
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ class SchedulerKvEventsPublisher:
         self.storage_publishes_kv_events = storage_publishes
         if storage_publishes and not kv_events_config:
             raise ValueError(
-                "The HiCache storage backend publishes KV events; configure "
+                "The storage backend or linker publishes KV events; configure "
                 "a publisher with --kv-events-config."
             )
 
@@ -87,7 +87,7 @@ class SchedulerKvEventsPublisher:
                 # only the dynamo event format.
                 if config.format != "dynamo":
                     raise ValueError(
-                        "The HiCache storage backend publishes KV events under a "
+                        "The storage backend or linker publishes KV events under a "
                         'cache owner; set "format": "dynamo" in --kv-events-config.'
                     )
                 owner = hashlib.sha256(
@@ -96,7 +96,12 @@ class SchedulerKvEventsPublisher:
                 # The owner changes with each engine incarnation, so a reused
                 # TCP port never mixes a replacement engine's stream into a
                 # subscriber still attached to the previous owner.
-                config.topic = f"{config.topic}/owner/{owner}"
+                if get_memory().enable_unified_cache_external_linker:
+                    # Dynamo requires a linker worker's raw topic to be exactly
+                    # its owner digest (worker_raw_topic of its one owner).
+                    config.topic = owner[:16]
+                else:
+                    config.topic = f"{config.topic}/owner/{owner}"
                 kv_events_config = config.model_dump_json()
                 self.storage_advertise_host = urlsplit(
                     owner_source["source_control_endpoint"]
@@ -121,7 +126,7 @@ class SchedulerKvEventsPublisher:
         if host is None or is_unreachable_host(host):
             self.kv_event_publisher.shutdown()
             raise ValueError(
-                "The HiCache storage backend publishes KV events for a subscriber "
+                "The storage backend or linker publishes KV events for a subscriber "
                 "on another host; --kv-events-config needs a zmq publisher bound "
                 'to a wildcard or routable TCP endpoint, e.g. "tcp://*:5557".'
             )

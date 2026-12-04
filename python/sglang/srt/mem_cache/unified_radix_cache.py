@@ -26,6 +26,11 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.disaggregation.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -41,6 +46,7 @@ from sglang.srt.mem_cache.allocator.page_interleave import (
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     CacheRequestHandle,
+    CacheRequestOutcome,
     DecLockRefParams,
     DecLockRefResult,
     EvictParams,
@@ -247,6 +253,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_events_drained_at: float = float("-inf")
     # The attention groups the drain gathers over, resolved on first use.
     _storage_event_groups: Optional[list] = None
+    # The attached external linker; None without one (see init_cache_linker).
+    linker: Optional[UnifiedCacheLinkerWrapper] = None
 
     def __init__(
         self,
@@ -802,6 +810,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def supports_prefix_sharing(self) -> bool:
         return not self.disable
 
+    def storage_kv_hint_sources(self) -> list[dict]:
+        # HiCache storage and the external linker are mutually exclusive.
+        if self.cache_controller is not None or self.linker is None:
+            return super().storage_kv_hint_sources()
+        return self.linker.cache_linker.get_kv_hint_sources()
+
     def forwards_kv_hints(self) -> bool:
         controller = self.cache_controller
         return (
@@ -837,7 +851,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @property
     def storage_kv_events_enabled(self) -> bool:
-        """Whether the launch-time storage backend publishes its own residency."""
+        """Whether the launch-time storage backend or external linker publishes
+        its own residency."""
+        if self.linker is not None:
+            return self.linker.cache_linker.publishes_kv_events
+        return self._hicache_publishes_kv_events
+
+    @property
+    def _hicache_publishes_kv_events(self) -> bool:
         return (
             self._storage_event_reducer is not None
             and self.cache_controller.storage_backend is not None
@@ -846,7 +867,9 @@ class UnifiedRadixCache(BasePrefixCache):
     @property
     def builds_storage_kv_event_metadata(self) -> bool:
         """Whether this rank's backup and prefetch IO carries page identities."""
-        return self.storage_kv_events_enabled and self._storage_kv_event_shard_in_range
+        return (
+            self._hicache_publishes_kv_events and self._storage_kv_event_shard_in_range
+        )
 
     def storage_kv_event_metadata(self, node_id: NodeId) -> dict:
         """The node's storage page identities, for a backend that publishes them."""
@@ -1704,10 +1727,15 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._heals_storage_swa_gap:
             # The request already carries its branch point; a retracted one re-queries.
             self._storage_swa_gap_end_by_reqid.pop(req.cache_request_handle, None)
-        return self.session.try_cache_finished_req(req)
+        claimed = self.session.try_cache_finished_req(req)
+        if claimed and self.linker is not None and req.finished():
+            self.linker.release_request(req.cache_request_handle, cancel_load=False)
+        return claimed
 
     @rank_consensus(same_params=["req.rid", "checkpointed"])
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
+        if self.linker is not None and req.finished():
+            self.linker.release_request(req.cache_request_handle, cancel_load=False)
         if checkpointed:
             return
         for comp in self._components_tuple:
@@ -3694,6 +3722,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # The other stop policies end the prefetch when progress is checked.
         return self.enable_storage and self.prefetch_stop_policy == "wait_complete"
 
+    def finish(self, handle: CacheRequestHandle, outcome: CacheRequestOutcome) -> None:
+        if outcome == CacheRequestOutcome.SUCCESS and self.linker is not None:
+            self.linker.release_request(handle, cancel_load=False)
+        super().finish(handle, outcome)
+
     @rank_consensus(same_params=True)
     def _abandon_attempt(self, request: CacheRequestHandle) -> None:
         rid = request.rid
@@ -4542,7 +4575,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Publishing backends add a 0/1 column, 0 when this rank's events are due;
         # its MIN is 0 iff any rank is due, so all ranks enter the same drain.
         event_column = ()
-        if self.storage_kv_events_enabled:
+        if self._hicache_publishes_kv_events:
             # Coalesce for an interval, unless the drain needs no collective.
             due = self.cache_controller.storage_backend.pending_kv_events() and (
                 not self._storage_event_gather_groups()
@@ -4620,7 +4653,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         # A publishing backend's event column makes a dense storage row 9 wide.
-        width = 8 + int(self.storage_kv_events_enabled)
+        width = 8 + int(self._hicache_publishes_kv_events)
         return get_shm_exchange(group, "hicache", multihost=True, width=width)
 
     def _storage_event_gather_groups(self) -> list:
@@ -4976,21 +5009,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
-            finish_counts = torch.tensor(
-                [self.linker.num_completed_offloads()],
-                dtype=torch.int,
-                device="cpu",
-            )
-            self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
-            offload_count = int(finish_counts.item())
-            local_successes = self.linker.take_completed_offloads(offload_count)
-            if local_successes:
-                successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
-                self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
-                self.linker.commit_completed_offloads(
-                    [bool(success) for success in successes.tolist()]
-                )
-            self.linker.check_prefetch_events()
+            self.linker.poll_events()
             return
 
         if self.enable_storage:
@@ -5435,8 +5454,29 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.root_node
 
     def take_events(self):
-        # Drain the KV event queue from the TreeCore.
-        return self.tree_core.take_events()
+        events = self.tree_core.take_events()
+        if self.linker is not None:
+            backend = self.linker.cache_linker
+            if backend.local_storage_ownership is not None:
+                # Linker and HiCache are exclusive, so only the Linker owns this tier.
+                owned_events = []
+                for event in events:
+                    if (
+                        isinstance(event, (BlockStored, BlockRemoved))
+                        and event.medium == backend.local_storage_medium
+                    ):
+                        event.ownership = backend.local_storage_ownership
+                    owned_events.append(event)
+                    if (
+                        isinstance(event, AllBlocksCleared)
+                        and event.ownership is None
+                        and backend.get_kv_hint_sources()
+                    ):
+                        owned_events.append(
+                            AllBlocksCleared(ownership=backend.local_storage_ownership)
+                        )
+                events = owned_events
+        return events
 
     def resolve_node_handle(self, node_handle):
         """Look up the node object from its NodeId.

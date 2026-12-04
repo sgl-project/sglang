@@ -8,12 +8,14 @@ the router can subscribe per replica (the `dp_size` it reads from
 """
 
 import atexit
+import hashlib
 import json
 import threading
 import time
 import unittest
 from collections import OrderedDict, deque
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import msgspec
@@ -80,6 +82,80 @@ class TestLocalKvEventSource(CustomTestCase):
         self.assertEqual(
             publisher.describe_local_source(64)["endpoint"], f"tcp://127.0.0.1:{port}"
         )
+
+    def test_publishing_linker_reports_an_owner_scoped_raw_source(self):
+        """Dynamo's linker state agent needs a raw source per rank whose topic
+        is exactly the owner digest, reachable at the router source host."""
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.kv_events_publisher import (
+            SchedulerKvEventsPublisher,
+        )
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        owner = "owner-unique-to-this-engine"
+        hint = {
+            "dp_rank": 0,
+            "capabilities": ["router_hint", "kvcr_inventory"],
+            "cache_owner_id": owner,
+            "source_control_endpoint": "tcp://192.0.2.10:19500",
+        }
+        tree = SimpleNamespace(
+            storage_kv_events_enabled=True, storage_kv_hint_sources=lambda: [hint]
+        )
+        port = get_free_port()
+        config = json.dumps(
+            {
+                "publisher": "zmq",
+                "format": "dynamo",
+                "topic": "",
+                "endpoint": f"tcp://*:{port}",
+            }
+        )
+        with (
+            get_context().override_server_args(
+                model_path="dummy", enable_unified_cache_external_linker=True
+            ),
+            get_parallel().override(
+                pp_rank=0, attn_tp_rank=0, attn_cp_rank=0, attn_dp_rank=0, dp_rank=None
+            ),
+        ):
+            component = SchedulerKvEventsPublisher(
+                kv_events_config=config,
+                tree_cache=tree,
+                send_metrics_from_scheduler=None,
+                max_running_requests=1,
+                max_total_num_tokens=1,
+                get_stats=lambda: None,
+            )
+            atexit.unregister(component.kv_event_publisher.shutdown)
+            self.addCleanup(component.kv_event_publisher.shutdown)
+            self.assertTrue(component.storage_publishes_kv_events)
+            self.assertEqual(
+                component.local_kv_event_sources(64),
+                [
+                    {
+                        "dp_rank": 0,
+                        "endpoint": f"tcp://192.0.2.10:{port}",
+                        "topic": hashlib.sha256(owner.encode()).hexdigest()[:16],
+                        "block_size": 64,
+                        "format": "dynamo",
+                    }
+                ],
+            )
+            scheduler = Scheduler.__new__(Scheduler)
+            scheduler.max_total_num_tokens = 64
+            scheduler.max_req_len = 32
+            scheduler.max_req_input_len = 32
+            scheduler.startup_time = {}
+            scheduler.page_size = 64
+            scheduler.rust_server = None
+            scheduler._hicache_l3_layout = lambda: None
+            scheduler.enable_hierarchical_cache = False
+            scheduler.tree_cache = tree
+            scheduler.kv_events_publisher = component
+            info = scheduler.get_init_info()
+        self.assertEqual(info["kv_hint_sources"], [hint])
+        self.assertEqual(info["kv_event_sources"], component.local_kv_event_sources(64))
 
     def _assert_event_received(self, publisher, source):
         with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:

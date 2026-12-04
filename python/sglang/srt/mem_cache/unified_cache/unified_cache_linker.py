@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -60,11 +61,16 @@ from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
+
+# Steps between storage-removal syncs; idle steps join no collective.
+# Arbitrary; removals only retract advertised inventory.
+_STORAGE_REMOVAL_CHECK_STEPS = 16
 device_module = get_device_module()
 
 # The token and state components the linker stores, besides the tree's window
@@ -235,6 +241,29 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    local_storage_medium: StorageMedium | None = None
+    local_storage_ownership: str | None = None
+    # Whether this linker's local residency is published as owned KV events,
+    # like HiCacheStorage.publishes_kv_events. Fixed for the worker's lifetime.
+    publishes_kv_events: bool = False
+    requires_lookup_confirmation: bool = False
+
+    def set_request_context(
+        self, handle: CacheRequestHandle, kv_hints: KvHintsEnvelope | None
+    ) -> None:
+        """Snapshot attempt-scoped hints; accepted loads retain their own scope."""
+
+    def release_request_context(self, handle: CacheRequestHandle) -> None:
+        """Release request scope without revoking accepted transfers."""
+
+    def pop_storage_removals(self) -> list[str]:
+        """Consume storage hashes whose local KVCR copies were removed."""
+        return []
+
+    def get_kv_hint_sources(self) -> list[dict]:
+        """Router sources this linker owns on this rank; see storage_kv_hint_sources."""
+        return []
+
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -247,7 +276,14 @@ class UnifiedCacheLinker(ABC):
         let the tree pick a length that is invalid on another rank.
 
         Local to this rank; the tree intersects the sets across ranks.
+        Backends requiring confirmation may return optimistic candidates.
         """
+
+    def confirm_lookup(
+        self, rid: str, transfers: list[PoolTransfer], hit_pages: int
+    ) -> bool:
+        """Confirm a shared boundary; zero discards unaccepted lookup claims."""
+        return True
 
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
@@ -376,6 +412,8 @@ class UnifiedCacheLinkerWrapper:
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
+        self._request_handles: dict[str, CacheRequestHandle] = {}
+        self._load_request_handles: dict[str, CacheRequestHandle] = {}
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -386,6 +424,7 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
+        self._event_steps = 0
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
@@ -404,6 +443,9 @@ class UnifiedCacheLinkerWrapper:
     # ---- match: probe the remote store and report host_hit_length ----
 
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+        previous = self.hit_markers.pop(req.rid, None)
+        if previous is not None and self.cache_linker.requires_lookup_confirmation:
+            self.cache_linker.confirm_lookup(req.rid, [], 0)
         cache = self.cache
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
@@ -428,12 +470,27 @@ class UnifiedCacheLinkerWrapper:
             lookup_transfers.append(transfer)
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
 
+        handle = req.cache_request_handle
+        previous = self._request_handles.get(req.rid)
+        if previous is not None and previous != handle:
+            self.release_request(previous, cancel_load=False)
+        self._request_handles[req.rid] = handle
+        self.cache_linker.set_request_context(handle, req.kv_hints)
+
+        def confirm(pages):
+            return self.cache_linker.confirm_lookup(req.rid, lookup_transfers, pages)
+
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+        confirming = self.cache_linker.requires_lookup_confirmation
         hit_pages, longest_pages = self._sync_restorable_prefix(
-            restorable, num_pages=len(tail_hashes), device_hit_pages=0
+            restorable,
+            num_pages=len(tail_hashes),
+            device_hit_pages=0,
+            confirm=confirm if confirming else None,
         )
-        if 0 < hit_pages < longest_pages:
+        # A confirmed prefix is already held by the backend at exactly hit_pages.
+        if not confirming and 0 < hit_pages < longest_pages:
             hit_pages = self._sync_leased_prefix(
                 rid=req.rid, hashes=tail_hashes, restorable=restorable, pages=hit_pages
             )
@@ -685,7 +742,12 @@ class UnifiedCacheLinkerWrapper:
             self.metrics.increment_linker_lookup_tokens(lookup_tokens, hit_tokens)
 
     def _sync_restorable_prefix(
-        self, restorable: list[int], *, num_pages: int, device_hit_pages: int
+        self,
+        restorable: list[int],
+        *,
+        num_pages: int,
+        device_hit_pages: int,
+        confirm: Callable[[int], bool] | None = None,
     ) -> tuple[int, int]:
         """Intersect the per-rank sets of restorable prefix lengths and return the
         longest one, or 0 when the ranks share none beyond the device prefix,
@@ -706,9 +768,16 @@ class UnifiedCacheLinkerWrapper:
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
         longest_pages = num_pages - int(mask[-1].item())
         common = mask[:-1].nonzero()
-        if common.numel() == 0:
-            return 0, longest_pages
-        return int(common[-1].item()), longest_pages
+        if confirm is None:
+            return (int(common[-1].item()) if common.numel() else 0), longest_pages
+        # Every rank must hold the same prefix, so fall back until all confirm one.
+        for pages in reversed(common.flatten().tolist()):
+            accepted = torch.tensor([int(confirm(pages))], dtype=torch.int)
+            self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+            if accepted.item():
+                return pages, longest_pages
+        confirm(0)
+        return 0, longest_pages
 
     def _sync_leased_prefix(
         self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
@@ -796,6 +865,8 @@ class UnifiedCacheLinkerWrapper:
                     component_transfers,
                     prefix_len,
                 )
+                if self.cache_linker.requires_lookup_confirmation:
+                    self.cache_linker.confirm_lookup(req.rid, [], 0)
                 return 0, req.last_node
             component_transfers.append((component, transfer))
 
@@ -817,6 +888,8 @@ class UnifiedCacheLinkerWrapper:
             self._update_load(
                 ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
             )
+            if self.cache_linker.requires_lookup_confirmation:
+                self.cache_linker.confirm_lookup(req.rid, [], 0)
             return 0, req.last_node
         self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
@@ -847,6 +920,8 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.append(req.rid)
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
+        if req.rid in self._request_handles:
+            self._load_request_handles[req.rid] = self._request_handles[req.rid]
         return len(full_transfer.device_indices), req.last_node
 
     def _take_sharded_load_slots(
@@ -1035,6 +1110,10 @@ class UnifiedCacheLinkerWrapper:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, success
             )
+            if success and self.cache_linker.local_storage_medium is not None:
+                self.cache.tree_core.record_external_cache_store(
+                    pending.publish_node_ids, self.cache_linker.local_storage_medium
+                )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
             if self.metrics is not None:
                 self.metrics.observe_linker_offload_duration(now - pending.queued_at)
@@ -1042,6 +1121,64 @@ class UnifiedCacheLinkerWrapper:
                     self.metrics.increment_linker_failures("offload")
         if self.metrics is not None and successes:
             self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
+
+    def poll_events(self) -> None:
+        """Per-step poll of offload completions, storage removals and prefetches.
+
+        Completions and removal flags share one MIN all-reduce, skipped when no
+        offload is pending and no removal check is due. ``pending_offloads``
+        and the step counter only change in lockstep tree operations, so every
+        rank takes the same branch and joins the same collectives.
+        """
+        self._event_steps += 1
+        medium = self.cache_linker.local_storage_medium
+        check_removals = (
+            medium is not None and self._event_steps % _STORAGE_REMOVAL_CHECK_STEPS == 0
+        )
+        if self.pending_offloads or check_removals:
+            hashes = self.cache_linker.pop_storage_removals() if check_removals else []
+            # MIN over [completed, -removed] = (min completed, max removed).
+            state = torch.tensor(
+                [self.num_completed_offloads(), -int(bool(hashes))], dtype=torch.int
+            )
+            self.cache._all_reduce_attn_groups(state, torch.distributed.ReduceOp.MIN)
+            offload_count, any_removed = int(state[0]), int(state[1]) < 0
+            local_successes = self.take_completed_offloads(offload_count)
+            if local_successes:
+                successes = torch.tensor(local_successes, dtype=torch.int)
+                self.cache._all_reduce_attn_groups(
+                    successes, torch.distributed.ReduceOp.MIN
+                )
+                self.commit_completed_offloads(
+                    [bool(success) for success in successes.tolist()]
+                )
+            if any_removed:
+                self._apply_storage_removals(hashes, medium)
+        self.check_prefetch_events()
+
+    def _apply_storage_removals(self, hashes: list[str], medium) -> None:
+        all_hashes = set(hashes)
+        groups = [
+            group
+            for group in (self.cache.attn_cp_group, self.cache.attn_tp_group)
+            if group is not None and torch.distributed.get_world_size(group=group) > 1
+        ]
+        if not groups and self.cache.tp_world_size > 1:
+            groups = [self.cache.tp_group]
+        for group in groups:
+            gathered = [None] * torch.distributed.get_world_size(group=group)
+            torch.distributed.all_gather_object(
+                gathered, sorted(all_hashes), group=group
+            )
+            all_hashes.update(key for rank_hashes in gathered for key in rank_hashes)
+        # Offload decisions must agree, but each rank advertises its own inventory.
+        remote_hashes = all_hashes.difference(hashes)
+        if remote_hashes:
+            self.cache.tree_core.remove_external_cache_storage(
+                sorted(remote_hashes), medium, publish=False
+            )
+        if hashes:
+            self.cache.tree_core.remove_external_cache_storage(hashes, medium)
 
     def start_layer_wise_loading(self) -> int:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
@@ -1079,6 +1216,7 @@ class UnifiedCacheLinkerWrapper:
         loaded_tokens = 0
         for rid in rids:
             indices = self.private_load_indices.pop(rid, None)
+            self._load_request_handles.pop(rid, None)
             if self.metrics is not None and indices is not None:
                 loaded_tokens += len(indices)
         if landed.item():
@@ -1106,6 +1244,8 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self._load_request_handles.clear()
+        self._release_request_contexts()
         for pending in self.pending_offloads:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False
@@ -1115,15 +1255,38 @@ class UnifiedCacheLinkerWrapper:
         if self.metrics is not None:
             self.metrics.set_linker_offloads_in_flight(0)
 
-    def release_request(self, request: CacheRequestHandle) -> None:
-        rid = request.rid
+    def release_request(
+        self, handle: CacheRequestHandle, *, cancel_load: bool = True
+    ) -> None:
+        rid = handle.rid
+        if cancel_load:
+            # Prefetches are keyed by handle, so an older attempt's is cancelled
+            # even after a newer attempt took over the rid.
+            self._cancel_prefetch(handle, reason="released")
+        current = self._request_handles.get(rid)
+        if current is not None and current != handle:
+            return
         self.hit_markers.pop(rid, None)
-        self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
-        if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):
+        owns_load = self._load_request_handles.get(rid, handle) == handle
+        if (
+            cancel_load
+            and owns_load
+            and rid in self.inflight_load_rids
+            and self.cache_linker.cancel_queued_load(rid)
+        ):
             self.inflight_load_rids.remove(rid)
             self.private_load_indices.pop(rid, None)
+            self._load_request_handles.pop(rid, None)
+        if current is not None:
+            self.cache_linker.release_request_context(handle)
+            self._request_handles.pop(rid)
+
+    def _release_request_contexts(self) -> None:
+        for handle in self._request_handles.values():
+            self.cache_linker.release_request_context(handle)
+        self._request_handles.clear()
 
     def close(self) -> None:
         self.cache_linker.close()

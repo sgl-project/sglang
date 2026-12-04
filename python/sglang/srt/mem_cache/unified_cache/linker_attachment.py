@@ -49,6 +49,12 @@ class LinkerAttachment:
             return False, (
                 "--enable-linker-mla-dedup does not support runtime attach or detach."
             )
+        if self._cache.storage_kv_events_enabled:
+            # The KV event publisher is configured for this owner at launch.
+            return False, (
+                "The external linker publishes KV events for the worker's "
+                "lifetime; restart the worker to change or detach it."
+            )
         if not attach:
             # A failed detach is fatal on every rank; let it terminate the scheduler.
             return True, self.detach()

@@ -2242,10 +2242,11 @@ class Scheduler(
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
 
-        # Reported only by a storage backend that owns a router source.
-        if self.enable_hierarchical_cache and (
-            hint_sources := self.tree_cache.storage_kv_hint_sources()
-        ):
+        # Reported only by a storage backend or linker that owns a router source.
+        if (
+            self.enable_hierarchical_cache
+            or get_memory().enable_unified_cache_external_linker
+        ) and (hint_sources := self.tree_cache.storage_kv_hint_sources()):
             result_dict["kv_hint_sources"] = hint_sources
 
         # A backend publishing its own residency needs a discoverable raw
