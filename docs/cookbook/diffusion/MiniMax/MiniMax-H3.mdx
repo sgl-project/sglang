@@ -1255,7 +1255,10 @@ linear branch and the gates and produce the wrong model. On Blackwell
 `--quantization bf16` opts out. Before SM100, `--quantization fp8` is base
 H3's per-channel fp8 path, and SM80 runs the bf16 DiT (62 GB; budget for
 `--layerwise-offload-components`). Ampere and Ada are enabled but not
-benchmarked. Ulysses sequence parallelism is supported; `--model-variant`,
+benchmarked. On AMD Instinct MI355X (gfx950) the same command serves VDN-H3
+with the window on AITER Triton varlen, and `--quantization fp8` is base H3's
+per-channel fp8 path; other ROCm GPUs take the same path but are not
+validated. Ulysses sequence parallelism is supported; `--model-variant`,
 `quality: "high"`, `--ring-degree` greater than 1, `torch.compile`, and
 breakable CUDA graph execution are rejected. The backend's
 `--attention-backend-config` keys are listed in

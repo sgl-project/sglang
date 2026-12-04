@@ -19,14 +19,12 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_
     window_mask_frames,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
-from sglang.multimodal_gen.runtime.platforms import current_platform
 
-# torch.cuda.is_available() is also True under ROCm, but the backend lives on the
-# CUDA platform only (RocmPlatform rejects hybrid_window_attn_h3 outright and has
-# no _prepare_flash_attention_for_blackwell), so gate on the platform itself.
+# ROCm admits the same backend and runs the window through AITER Triton varlen,
+# falling back to SDPA. HIP reports torch.cuda.is_available().
 requires_cuda = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="hybrid_window_attn_h3 kernels need NVIDIA CUDA",
+    not torch.cuda.is_available(),
+    reason="hybrid_window_attn_h3 kernels need a GPU",
 )
 
 # ragged on purpose: 70 and 100 are not tile multiples, 12 frames is not a chunk multiple
@@ -107,10 +105,13 @@ def _masked_reference(q, k, v, mask: torch.Tensor, used: int) -> torch.Tensor:
 
 
 def _prepare_flash_attention() -> None:
-    # the platform resolver runs this before the first forward; a direct impl must too
+    # the CUDA platform resolver runs this before the first forward; a direct
+    # impl must too. ROCm has no FlashAttention prepare step.
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
-    current_platform._prepare_flash_attention_for_blackwell()
+    prepare = getattr(current_platform, "_prepare_flash_attention_for_blackwell", None)
+    if prepare is not None:
+        prepare()
 
 
 def _impl() -> HybridWindowAttentionH3Impl:
@@ -288,6 +289,9 @@ def test_empty_cu_seqlens_host_falls_back_to_device_bounds(monkeypatch) -> None:
     must fall back to cu_seqlens instead of raising IndexError on bounds[1]."""
     from unittest.mock import Mock
 
+    # ROCm's dense_varlen calls _fa_varlen directly; BCG and the dense fallback are CUDA-only.
+    monkeypatch.setattr(torch.version, "hip", None)
+
     layout = _layout()
     q = torch.zeros(layout.seq_len, HEADS, HEAD_DIM)
     cu = torch.tensor([0, layout.used, layout.seq_len], dtype=torch.int32)
@@ -377,6 +381,7 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
         minimax_h3_vdn_attention as vdn_attn,
     )
 
+    monkeypatch.setattr(torch.version, "hip", None)
     layout = _layout()
     full_meta = HybridWindowAttentionH3MetadataBuilder().build(
         layout=layout, hybrid=_hybrid(radius=NUM_FRAMES), device=torch.device("cpu")
