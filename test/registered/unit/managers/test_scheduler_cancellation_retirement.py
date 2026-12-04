@@ -988,6 +988,32 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             "unsupported_execution_mode",
         )
 
+    def test_running_timeout_reason_survives_retract_all(self):
+        """Retract-all (pause path) must deliver the running timeout, not 503."""
+        from sglang.srt.managers.schedule_batch import retract_all
+
+        scheduler = self._scheduler()
+        req = self._req(scheduler)
+        survivor = self._req(scheduler, "survivor", "instance-b")
+        survivor.output_ids = array("q", [20])
+        move([req, survivor], scheduler.running_reqs)
+
+        # Simulate a running timeout: the scheduler set to_finish before the pause.
+        timeout_message = "Request running timeout reached."
+        req.request_finish(FINISH_ABORT(timeout_message, status_code=503))
+        self.assertEqual(req.to_finish.message, timeout_message)
+
+        # retract_all must not overwrite the pending reason with the unresumable 503.
+        to_abort = retract_all(
+            reqs=[req, survivor],
+            tree_cache=scheduler.tree_cache,
+            request_retirer=scheduler.request_retirer,
+            offload_kv=False,
+        )
+        self.assertIn(req, to_abort)
+        self.assertEqual(req.to_finish.message, timeout_message)
+        self.assertNotIn("input_embeds", req.to_finish.message)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
