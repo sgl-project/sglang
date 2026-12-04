@@ -280,7 +280,8 @@ def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
     for start in range(0, frames, STITCH_FRAME_CHUNK):
         stop = min(start + STITCH_FRAME_CHUNK, frames)
         if full_tile:
-            blended = torch.mul(first[:, start:stop], weight).div_(divisor)
+            blended = first[:, start:stop].to(weight.dtype).mul_(weight).div_(divisor)
+            out[:, start:stop].copy_(blended.clamp_(0, 255))
         else:
             blended = stitch_tiles_hanning(
                 [tile[:, start:stop].float() for tile in tiles],
@@ -289,5 +290,5 @@ def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
                 width,
                 scale=scale,
             )
-        out[:, start:stop].copy_(blended.clamp_(0, 255))
+            out[:, start:stop] = blended.clamp(0, 255).to(torch.uint8)
     return out
