@@ -275,7 +275,7 @@ def get_tp_group() -> GroupCoordinator:
 def init_distributed_environment(
     world_size: int = 1,
     rank: int = 0,
-    distributed_init_method: str = "env://",
+    distributed_init_method: str | None = "env://",
     local_rank: int = 0,
     backend: str | None = None,
     device_id: torch.device | None = None,
@@ -301,16 +301,19 @@ def init_distributed_environment(
         timeout,
     )
     if not torch.distributed.is_initialized():
-        assert distributed_init_method is not None, (
-            "distributed_init_method must be provided when initializing "
-            "distributed environment"
-        )
-
         extra_args = (
             dict(device_id=device_id)
             if current_platform.supports_distributed_device_id()
             else {}
         )
+
+        if distributed_init_method is None:
+            if world_size != 1 or rank != 0:
+                raise ValueError(
+                    "A multi-rank process group requires a rendezvous method"
+                )
+            # a standalone worker needs a process group, but has no peers to discover
+            extra_args["store"] = torch.distributed.HashStore()
 
         if timeout is not None:
             extra_args["timeout"] = datetime.timedelta(seconds=timeout)
@@ -667,7 +670,7 @@ def maybe_init_distributed_environment_and_model_parallel(
     ulysses_degree: int = 1,
     ring_degree: int = 1,
     dp_size: int = 1,
-    distributed_init_method: str = "env://",
+    distributed_init_method: str | None = "env://",
     dist_timeout: int | None = None,
     pp_size: int = 1,
 ):

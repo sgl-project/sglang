@@ -472,7 +472,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ring_degree=self.server_args.ring_degree,
             sp_size=self.server_args.sp_degree,
             dp_size=self.server_args.dp_size,
-            distributed_init_method=rendezvous_addr.to_tcp(),
+            distributed_init_method=(
+                None if self.server_args.num_gpus == 1 else rendezvous_addr.to_tcp()
+            ),
             dist_timeout=self.server_args.dist_timeout,
             pp_size=self.server_args.pp_size,
         )

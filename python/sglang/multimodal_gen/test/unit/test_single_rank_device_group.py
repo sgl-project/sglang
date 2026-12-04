@@ -1,5 +1,6 @@
 """Single-rank groups get gloo, so NCCL does not reserve device buffers for them."""
 
+import os
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -14,6 +15,8 @@ from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     new_device_group,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    destroy_distributed_environment,
+    init_distributed_environment,
     init_parallel_group_coordinator,
 )
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
@@ -57,7 +60,29 @@ def _check_pipeline_group_lifecycle(_rank):
             dist.destroy_process_group()
 
 
+def _check_standalone_rendezvous(_rank):
+    # a standalone worker must be able to start without a usable rendezvous port
+    with (
+        patch.dict(os.environ, MASTER_ADDR="127.0.0.1", MASTER_PORT="invalid"),
+        patch(
+            "sglang.multimodal_gen.runtime.distributed.group_coordinator.current_platform",
+            CpuPlatform(),
+        ),
+    ):
+        init_distributed_environment(distributed_init_method=None, backend="gloo")
+        try:
+            assert (dist.get_rank(), dist.get_world_size()) == (0, 1)
+            value = torch.tensor([3.0])
+            dist.all_reduce(value)
+            torch.testing.assert_close(value, torch.tensor([3.0]))
+        finally:
+            destroy_distributed_environment()
+
+
 class TestSingleRankDeviceGroup(CustomTestCase):
+    def test_standalone_rendezvous(self):
+        mp.spawn(_check_standalone_rendezvous, nprocs=1)
+
     def test_single_rank_group_avoids_the_device_backend(self):
         for ranks, requested in [([0], "nccl"), ([3], "hccl"), ([0], None)]:
             with self.subTest(ranks=ranks, requested=requested):
