@@ -19,9 +19,10 @@ class Mxfp8SwizzledInput(NamedTuple):
     scales: torch.Tensor
 
 
-def accepts_mxfp8_swizzled_input(linear) -> bool:
+def accepts_mxfp8_swizzled_input(linear, qm=None) -> bool:
     """Whether a linear can consume the explicit 128x4 producer contract."""
-    qm = getattr(linear, "quant_method", None)
+    if qm is None:
+        qm = getattr(linear, "quant_method", None)
     backend = getattr(qm, "mxfp8_dense_backend", None)
     return bool(
         backend is not None
@@ -37,11 +38,12 @@ def accepts_mxfp8_swizzled_input(linear) -> bool:
     )
 
 
-def accepts_mxfp8_deepgemm_input(linear) -> bool:
+def accepts_mxfp8_deepgemm_input(linear, qm=None) -> bool:
     """Whether a linear takes a ``(q, scale)`` pair with DeepGEMM's packed UE8M0 scales."""
     from sglang.srt.layers import deep_gemm_wrapper
 
-    qm = getattr(linear, "quant_method", None)
+    if qm is None:
+        qm = getattr(linear, "quant_method", None)
     backend = getattr(qm, "mxfp8_dense_backend", None)
     weight = getattr(linear, "weight", None)
     return bool(

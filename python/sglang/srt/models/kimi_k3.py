@@ -1049,12 +1049,32 @@ class KimiK3MoE(nn.Module):
             mma_type=_mega_moe_mma_type(self.experts),
         )
 
+    def _can_fuse_mega_moe_norm(self) -> bool:
+        """Whether `routed_expert_norm` can be fused into MegaMoE's combine epilogue."""
+        cached = getattr(self, "_mega_moe_norm_fusable", None)
+        if cached is not None:
+            return cached
+        fusable = (
+            self.routed_expert_norm is not None
+            and (
+                self.experts.should_fuse_routed_scaling_factor_in_topk
+                or self.routed_scaling_factor is None
+                or self.routed_scaling_factor == 1.0
+            )
+            and self.routed_expert_norm.weight.dtype == torch.bfloat16
+            and self.routed_expert_norm.weight.is_contiguous()
+            and self.routed_expert_norm.weight.data_ptr() % 16 == 0
+        )
+        self._mega_moe_norm_fusable = fusable
+        return fusable
+
     def _forward_mega_experts(
         self,
         routed_input: torch.Tensor,
         topk_output,
         *,
         valid_token_count: Optional[torch.Tensor] = None,
+        fuse_norm: bool = False,
     ) -> torch.Tensor:
         """Routed experts via deep_gemm MegaMoE: fused a2a dispatch + grouped
         GEMMs + SiTU + combine over the EP-group symmetric buffer. Semantically
@@ -1137,6 +1157,12 @@ class KimiK3MoE(nn.Module):
             dtype=torch.bfloat16,
             device=routed_input.device,
         )
+        epilogue_kwargs = {}
+        if fuse_norm:
+            epilogue_kwargs["combine_epilogue"] = deep_gemm.MegaMoECombineEpilogue(
+                rms_weights=self.routed_expert_norm.weight,
+                rms_eps=float(self.routed_expert_norm.variance_epsilon),
+            )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             deep_gemm.fp8_fp4_mega_moe(
                 y,
@@ -1147,6 +1173,7 @@ class KimiK3MoE(nn.Module):
                 activation="situ",
                 fast_math=True,
                 global_num_tokens=_mega_moe_global_tokens_hint(buf),
+                **epilogue_kwargs,
             )
         y = y[:num_tokens]
         # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
@@ -1431,11 +1458,20 @@ class KimiK3MoE(nn.Module):
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
 
+        fuse_mega_norm = (
+            self._use_mega_moe
+            and not fine_grained_overlap
+            and self._can_fuse_mega_moe_norm()
+        )
+
         def run_experts(expert_input, topk_output):
             if not fine_grained_overlap:
                 return (
                     self._forward_mega_experts(
-                        expert_input, topk_output, valid_token_count=valid_token_count
+                        expert_input,
+                        topk_output,
+                        valid_token_count=valid_token_count,
+                        fuse_norm=fuse_mega_norm,
                     )
                     if self._use_mega_moe
                     else self.experts(expert_input, topk_output)
@@ -1559,7 +1595,9 @@ class KimiK3MoE(nn.Module):
             # launches; the collective itself has already completed above.
             out = hidden_states.new_empty((0, hidden_states.shape[1]))
         else:
-            latent = self._reduce_latent(expert_output)
+            latent = (
+                expert_output if fuse_mega_norm else self._reduce_latent(expert_output)
+            )
             # up_proj is replicated, so the routed output is now fully reduced.
             out, _ = self.routed_expert_up_proj(latent)
         wait_and_finalize_shared_experts()
