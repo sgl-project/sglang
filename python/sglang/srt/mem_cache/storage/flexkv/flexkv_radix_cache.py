@@ -48,7 +48,7 @@ from sglang.srt.runtime_context import get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.server_args import ServerArgs
 
@@ -219,6 +219,7 @@ class FlexKVRadixCache(RadixCache):
                 key.extra_key,
                 key.is_bigram,
                 cache_salt=key.cache_salt,
+                request_cache_salt=key.request_cache_salt,
             ),
             value_numel=device_len,
         )
@@ -412,10 +413,9 @@ class FlexKVRadixCache(RadixCache):
         # the node we'll later unlock when the store completes.
         match_result = super().match_prefix(
             MatchPrefixParams(
-                key=RadixKey(
+                key=RadixKey.from_req(
+                    req,
                     token_ids,
-                    req.extra_key,
-                    cache_salt=req.cache_salt,
                 )
             )
         )
