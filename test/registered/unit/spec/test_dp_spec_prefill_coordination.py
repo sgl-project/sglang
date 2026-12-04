@@ -325,8 +325,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                         )
                     )
                     for name in (
-                        "speculative_moe_backend_context",
-                        "speculative_moe_a2a_backend_context",
+                        "draft_model_scope",
                         "spec_stage_span",
                     ):
                         stack.enter_context(
