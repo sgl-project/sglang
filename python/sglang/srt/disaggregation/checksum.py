@@ -160,14 +160,16 @@ class KvChecksumComputer:
 
     @classmethod
     def for_kv_args(cls, kv_args, device: torch.device) -> KvChecksumComputer:
-        """Leaves out a DFLASH draft KV ring's two entries (rows and floor): they
-        are addressed per position, not by the request's state slots."""
+        """Leaves out a DFLASH draft KV ring's and corrector window's two entries
+        (rows and floor): they are addressed per position, not by the request's
+        state slots."""
         from sglang.srt.disaggregation.base.conn import StateType
 
         keep = list(range(len(kv_args.state_types)))
-        if StateType.DRAFT_RING in kv_args.state_types:
-            ring = kv_args.state_types.index(StateType.DRAFT_RING)
-            keep = [i for i in keep if i not in (ring, ring + 1)]
+        for ring_type in (StateType.CORRECTOR_RING, StateType.DRAFT_RING):
+            if ring_type in kv_args.state_types:
+                ring = kv_args.state_types.index(ring_type)
+                keep = [i for i in keep if i not in (ring, ring + 1)]
         return cls(
             device=device,
             kv_data_ptrs=kv_args.kv_data_ptrs,
