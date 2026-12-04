@@ -482,6 +482,12 @@ export const Playground = ({ config }) => {
   };
   const cpEnabledIn = (flags) =>
     CP_ENABLE_HEADS.some((head) => hasFlag(flags, head));
+  const isSpeculativeFlag = (flag) => {
+    const head = flag.split(/[\s=]/)[0];
+    return head.startsWith("--speculative-") ||
+      ["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
+  };
+
   // Apply a speculative preset's CLI flags and environment as one selection.
   const applySpeculativeOption = ({ flags, env, value, fc, sel, h, derived }) => {
     if (value === "current") return { flags, env };
@@ -493,11 +499,7 @@ export const Playground = ({ config }) => {
       cpOn: cpEnabledIn(flags),
     }).disabled) return { flags, env };
 
-    flags = flags.filter((flag) => {
-      const head = flag.split(/[\s=]/)[0];
-      return !head.startsWith("--speculative-") &&
-        !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
-    });
+    flags = flags.filter((flag) => !isSpeculativeFlag(flag));
     const preset = (fc.options || []).find((p) => p.id === value);
     if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
 
@@ -1047,27 +1049,11 @@ export const Playground = ({ config }) => {
     speculative: {
       initState: () => "current",
 
-      // Match base's `--speculative-*` set against each option. No spec flags
+      // Match the base flags owned by this axis against each option. No spec flags
       // → "off"; some but no match → "current".
       deriveFromBase: (cell, fc) => {
         const flags = (cell && cell.flags) || [];
-        const baseSpec = flags.filter((f) => {
-          const head = f.split(/[\s=]/)[0];
-          return head === "--speculative-algorithm"
-              || head === "--speculative-num-steps"
-              || head === "--speculative-eagle-topk"
-              || head === "--speculative-num-draft-tokens"
-              // Adaptive draft depth is part of an EAGLE preset, not a
-              // separate knob: a base that carries it must strip it when
-              // another algorithm is picked, or the flag survives and the
-              // server warns it away (only EAGLE/EAGLE3 honor it).
-              || head === "--speculative-adaptive"
-              || head === "--speculative-dspark-block-size"
-              || head === "--speculative-use-block-verification"
-              || head === "--enable-linear-replayssm-spec"
-              || head === "--linear-replayssm-cache-len"
-              || head === "--speculative-ngram-max-bfs-breadth";
-        });
+        const baseSpec = flags.filter(isSpeculativeFlag);
         if (baseSpec.length === 0) return "off";
         for (const opt of (fc.options || [])) {
           if (!opt.flags || opt.flags.length !== baseSpec.length) continue;
