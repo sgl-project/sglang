@@ -2980,8 +2980,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+        self.post_load_weights()
 
         return loaded_params
+
+    def post_load_weights(self) -> None:
+        for module in self.modules():
+            if isinstance(module, GatedResidual):
+                module.prepare_fused_weights()
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics

@@ -852,3 +852,11 @@ register_kernel(
         capabilities=_SM90,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="gemm.hc_mix_sm100",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.hc_mix_sm100:hc_mix_sm100",
+        capabilities=_SM10X,
+    )
+)
