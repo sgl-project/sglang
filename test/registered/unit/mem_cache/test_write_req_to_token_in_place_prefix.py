@@ -188,8 +188,6 @@ def _held_req(pool, row, prefix, retained=()):
             kv_committed_len=n,
             kv_allocated_len=max(n + len(retained), 1),
         ),
-        # No streaming session slot for it to borrow.
-        borrow_session_slot=lambda: None,
     )
 
 
@@ -200,7 +198,6 @@ def _new_req(rid, prefix, device):
         prefix_len=len(prefix),
         dllm_incomplete_ids=array("q"),
         kv=ReqKvInfo(),
-        borrow_session_slot=lambda: None,
     )
 
 

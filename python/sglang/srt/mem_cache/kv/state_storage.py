@@ -109,11 +109,10 @@ class StateStorage:
 
     def pending_request_slots(self, table, req: Req) -> int:
         """Slots acquire will allocate for this request's working/tracking state."""
-        kv = req.admission_kv()
-        return int(not kv.holds_mamba) + (
+        return int(not req.kv.holds_mamba) + (
             table.mamba_initial_tracking_slots
             if table.enable_mamba_extra_buffer
-            and kv.mamba_ping_pong_track_buffer is None
+            and req.kv.mamba_ping_pong_track_buffer is None
             else 0
         )
 
@@ -121,16 +120,15 @@ class StateStorage:
         """Slots the request holds before acquire: its working and tracking
         slots once taken, and the cached checkpoint its working copy is made
         from; with `pending_request_slots`, every slot it occupies once acquired."""
-        kv = req.admission_kv()
         return (
-            int(kv.holds_mamba)
+            int(req.kv.holds_mamba)
             + (
                 table.mamba_initial_tracking_slots
                 if table.enable_mamba_extra_buffer
-                and kv.mamba_ping_pong_track_buffer is not None
+                and req.kv.mamba_ping_pong_track_buffer is not None
                 else 0
             )
-            + int(kv.mamba_cow_src_index is not None)
+            + int(req.kv.mamba_cow_src_index is not None)
         )
 
     def acquire(self, table, reqs: List[Req], rows: List[int]) -> None:

@@ -178,10 +178,7 @@ class TestUnifiedWindowLengths(CustomTestCase):
                 sent = _prefill_pages(storage, seq_len)
                 queue, _ = _host_receive_queue(storage, _TARGET_WINDOW)
                 req = SimpleNamespace(
-                    origin_input_ids=array("q", [1] * seq_len),
-                    kv=ReqKvInfo(),
-                    # No streaming session slot for it to borrow.
-                    borrow_session_slot=lambda: None,
+                    origin_input_ids=array("q", [1] * seq_len), kv=ReqKvInfo()
                 )
                 decode_req = SimpleNamespace(req=req)
                 with patch(
@@ -220,10 +217,7 @@ class TestUnifiedWindowLengths(CustomTestCase):
                 )
                 queue, _ = _host_receive_queue(storage, _TARGET_WINDOW)
                 req = SimpleNamespace(
-                    origin_input_ids=array("q", [1] * seq_len),
-                    kv=ReqKvInfo(),
-                    # No streaming session slot for it to borrow.
-                    borrow_session_slot=lambda: None,
+                    origin_input_ids=array("q", [1] * seq_len), kv=ReqKvInfo()
                 )
                 with patch(
                     "sglang.srt.disaggregation.decode.get_disagg",

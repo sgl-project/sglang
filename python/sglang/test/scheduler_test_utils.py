@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 from unittest.mock import MagicMock
 
-from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -34,10 +33,6 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
-    # No streaming session slot for it to borrow.
-    session_slot_to_borrow = None
-    admission_kv = Req.admission_kv
-    borrow_session_slot = Req.borrow_session_slot
     kv_sent_on_transfer_info = False
 
 
