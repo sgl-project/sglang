@@ -596,8 +596,10 @@ class TestNixlUnified(CustomTestCase):
         self.assertRegex(log, r" ([1-9]\d*) of \1 bytes transferred")
 
     def _failed_xfer_log(self, run) -> str:
-        self.hicache._batch_xfer = lambda keys, key_strs, host_buffers, direction: (
-            [False] * len(key_strs)
+        self.hicache._batch_xfer = (
+            lambda keys, key_strs, host_buffers, direction, **kwargs: (
+                [False] * len(key_strs)
+            )
         )
         with self.assertLogs(
             "sglang.srt.mem_cache.storage.nixl.hicache_nixl", level="DEBUG"
@@ -676,7 +678,8 @@ class TestNixlUnified(CustomTestCase):
         self.assertEqual(self.hicache.batch_exists(["key1", "key2"]), 1)
 
     def test_batch_exists_rejects_incomplete_files(self):
-        """Empty files miss lookup; truncated reads cannot publish partial KV."""
+        """Keep complete v1 pages before a torn file without reading past it."""
+        self.hicache.enable_storage_metrics = True
         keys = ["complete", "incomplete", "later"]
         for zero_copy in (False, True):
             with self.subTest(zero_copy=zero_copy):
@@ -703,10 +706,16 @@ class TestNixlUnified(CustomTestCase):
                         host.kv_buffer.fill_(9)
                         self.assertEqual(
                             self.hicache.batch_get_v1(keys, torch.arange(6)),
-                            [size >= full_size] * 3,
+                            [True, size >= full_size, size >= full_size],
+                        )
+                        stats = self.hicache.get_stats()
+                        self.assertEqual(
+                            stats.prefetch_pgs, [1 if size < full_size else 3]
                         )
                         if size < full_size:
-                            self.assertTrue(torch.all(host.kv_buffer == 9))
+                            pages = host.kv_buffer.movedim(1 if zero_copy else 2, 0)
+                            self.assertTrue(torch.all(pages[: host.page_size] == 0))
+                            self.assertTrue(torch.all(pages[host.page_size :] == 9))
 
     def test_batch_exists_v2_rejects_incomplete_sidecars(self):
         """Complete KV cannot make a truncated indexer or Mamba state a hit."""
@@ -1655,7 +1664,7 @@ class _ODirectDisk:
         self.files: dict[str, bytes] = {}
         self.refused: list[tuple[str, int, int]] = []
 
-    def transfer(self, keys, key_strs, host_buffers, direction):
+    def transfer(self, keys, key_strs, host_buffers, direction, **kwargs):
         results = []
         for key, (addr, size) in zip(key_strs, host_buffers):
             if addr % 4096 or size % 4096:
@@ -2023,8 +2032,10 @@ class TestNixlStorageMetrics(CustomTestCase):
         mock_host = MockMemPoolHost(is_zero_copy_mode=False)
         self.hicache.register_mem_pool_host(mock_host)
         self.hicache.register_mem_host_pool_v2(MockHybridPool(), PoolName.MAMBA)
-        self.hicache._batch_xfer = lambda keys, key_strs, host_buffers, direction: (
-            [True] * len(key_strs)
+        self.hicache._batch_xfer = (
+            lambda keys, key_strs, host_buffers, direction, **kwargs: (
+                [True] * len(key_strs)
+            )
         )
         keys = ["metrics_k0", "metrics_k1"]
         host_indices = torch.arange(len(keys) * mock_host.page_size, dtype=torch.int64)
