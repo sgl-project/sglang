@@ -30,6 +30,11 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    normalize_qwen4_config_dict,
+)
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, lru_cache_frozenset
 from sglang.srt.utils.hf_transformers_patches import _ensure_gguf_version
@@ -158,6 +163,15 @@ _LONGCAT_ARCHS = {
 }
 
 
+def _try_load_qwen4_config(model, config_dict, unused_kwargs):
+    normalized = normalize_qwen4_config_dict(config_dict)
+    if normalized is None:
+        return None
+    config = Qwen4ExpConfig.from_dict(normalized, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
 def _try_load_longcat_config(model, revision: Optional[str], **kwargs):
     config_dict, _ = PretrainedConfig.get_config_dict(
         model, revision=revision, **kwargs
@@ -221,7 +235,12 @@ class HfModelConfigParser(ModelConfigParserBase):
         revision: Optional[str] = None,
         **kwargs,
     ):
-        config = _try_load_longcat_config(model, revision, **kwargs)
+        config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
+            model, revision=revision, **kwargs
+        )
+        config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+        if config is None:
+            config = _try_load_longcat_config(model, revision, **kwargs)
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:
@@ -302,7 +321,9 @@ class HfModelConfigParser(ModelConfigParserBase):
             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
             from sglang.srt.configs.mamba2 import Mamba2Config
 
-            if not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+            if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
+                config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+            elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
                     model, revision=revision
                 )

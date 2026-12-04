@@ -1399,6 +1399,40 @@ class TestResolveAutoParsers(CustomTestCase):
                 self.assertEqual(_declared(args, "reasoning_parser"), reasoning)
                 self.assertEqual(_declared(args, "tool_call_parser"), tool_call)
 
+    def test_qwen4_checkpoints_use_qwen3_parsers(self):
+        cases = (
+            SimpleNamespace(architectures=None, model_type="qwen4_moe"),
+            SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"],
+                model_type="qwen4_exp",
+                text_config=SimpleNamespace(source_model_type="qwen4"),
+            ),
+        )
+        for config in cases:
+            with self.subTest(model_type=config.model_type):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                with _patch_hf_transformers(
+                    Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
+                ):
+                    resolve_auto_parsers(args)
+
+                self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+                self.assertEqual(_declared(args, "tool_call_parser"), "qwen3_coder")
+
+        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
+        config = SimpleNamespace(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            model_type="qwen4_exp",
+            text_config=SimpleNamespace(source_model_type=None),
+        )
+        with _patch_hf_transformers(
+            Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
+        ):
+            resolve_auto_parsers(args)
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+
     def test_deepseek_arch_fallback_runs_when_tokenizer_load_fails(self):
         args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
         config = SimpleNamespace(architectures=["DeepseekV32ForCausalLM"])

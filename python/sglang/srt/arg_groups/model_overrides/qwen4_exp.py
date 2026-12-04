@@ -48,6 +48,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         )
 
     text_config = getattr(hf_config, "text_config", hf_config)
+    if cfg.enable_layernorm_sp and getattr(text_config, "num_experts", None) is None:
+        raise ValueError("--enable-layernorm-sp does not support dense Qwen4-Exp yet")
     if (
         getattr(text_config, "num_experts", None) is not None
         and cfg.moe_dense_tp_size == 1

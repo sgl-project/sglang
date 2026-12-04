@@ -399,6 +399,49 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
+_QWEN4_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "preserve_thinking")
+_QWEN4_REASONING_EFFORTS = {
+    "none": "off",
+    "off": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "ultra": "xhigh",
+    "max": "xhigh",
+}
+
+
+def _qwen4_reasoning_effort(effort):
+    if isinstance(effort, str) and effort.lower() in _QWEN4_REASONING_EFFORTS:
+        return _QWEN4_REASONING_EFFORTS[effort.lower()]
+    if isinstance(effort, (int, float)) and not isinstance(effort, bool):
+        if 0 <= effort <= 1:
+            if effort == 0:
+                return "off"
+            return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
+    raise ValueError(
+        f"Unsupported reasoning_effort {effort!r} for Qwen4; expected one of "
+        f"{sorted(_QWEN4_REASONING_EFFORTS)} or a number in [0, 1]"
+    )
+
+
+def _normalize_qwen4_request(request: ChatCompletionRequest) -> None:
+    kwargs = dict(request.chat_template_kwargs or {})
+    dropped = sorted(set(kwargs) - set(_QWEN4_TEMPLATE_KWARGS) - {"thinking"})
+    if dropped:
+        logger.warning("Qwen4 tokenizer ignores chat_template_kwargs %s", dropped)
+    kwargs = {k: v for k, v in kwargs.items() if k in _QWEN4_TEMPLATE_KWARGS}
+    effort = kwargs.get("reasoning_effort", request.reasoning_effort)
+    if effort is not None:
+        kwargs["reasoning_effort"] = _qwen4_reasoning_effort(effort)
+        if kwargs["reasoning_effort"] == "off":
+            kwargs["enable_thinking"] = False
+    request.chat_template_kwargs = kwargs
+    request.reasoning_effort = None
+
+
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
@@ -467,6 +510,10 @@ class OpenAIServingChat(OpenAIServingBase):
             and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
             and self.tokenizer_manager.model_config.hf_config.model_type
             == "minimax_m3_vl"
+        )
+        self.is_qwen4_tokenizer = any(
+            cls.__name__.startswith("Qwen4Tokenizer")
+            for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
         )
 
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
@@ -1781,6 +1828,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
         if self.is_minimax_m3:
             _normalize_minimax_m3_request(request)
+        if self.is_qwen4_tokenizer:
+            _normalize_qwen4_request(request)
+            if self.reasoning_parser:
+                request.skip_special_tokens = False
 
         normalize_hunyuan_reasoning_effort(
             request, self.reasoning_parser, self.template_manager.reasoning_config
@@ -2159,6 +2210,12 @@ class OpenAIServingChat(OpenAIServingBase):
                         self.tokenizer_manager.served_model_name,
                         request.reasoning_effort,
                     )
+            if self.is_qwen4_tokenizer:
+                extra_template_kwargs = {
+                    k: v
+                    for k, v in extra_template_kwargs.items()
+                    if k in _QWEN4_TEMPLATE_KWARGS
+                }
 
             # Split apply_chat_template(tokenize=True) into render + encode so we
             # can skip add_special_tokens=False on tokenizers that don't auto-add
