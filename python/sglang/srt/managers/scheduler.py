@@ -6131,7 +6131,7 @@ class Scheduler(
                 batch_result = self.model_worker.forward_batch_generation(
                     batch, **kwargs
                 )
-                if batch_result.has_sampled_token_ids:
+                if batch_result.has_sampled_token_ids or is_beam_only_batch(batch):
                     # Non-spec: relay via future_map, gathered next iter.
                     self._relay_forward_payload(
                         batch, batch.req_pool_indices, batch_result

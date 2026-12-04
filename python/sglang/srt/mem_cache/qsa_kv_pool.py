@@ -293,6 +293,37 @@ class QSATokenToKVPool(HybridLinearKVPool):
         buffer = self.get_qsa_compressed_k_buffer(layer_id)
         buffer[loc.long()] = compressed_k.to(buffer.dtype)
 
+    def copy_beam_page_prefix(self, *, src: torch.Tensor, dst: torch.Tensor) -> None:
+        from sglang.kernels.ops.kvcache.copy_pages import copy_layered_pages
+
+        self.move_kv_cache(dst.flatten().long(), src.flatten().long())
+        ratio = self.qsa_compress_ratio
+        complete = src.shape[1] // ratio * ratio
+        if complete:
+            copy_layered_pages(
+                self.qsa_compressed_flat.view(
+                    len(self.qsa_compressed_k_buffer_pool),
+                    self.qsa_compressed_capacity,
+                    -1,
+                ),
+                src=src[:, :complete:ratio].flatten() // ratio,
+                dst=dst[:, :complete:ratio].flatten() // ratio,
+            )
+
+    def fork_beam_indexer_rows(
+        self, *, src: torch.Tensor, dst: torch.Tensor, seq_len: int
+    ) -> None:
+        ratio = self.qsa_compress_ratio
+        pending = seq_len % ratio
+        if not pending or dst.numel() == 0:
+            return
+        offsets = torch.arange(pending, device=src.device)
+        src_ring = src[:, None] * ratio + offsets
+        dst_ring = dst[:, None] * ratio + offsets
+        # A survivor may move to another live row; gather before any writes.
+        for buffer in (*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer):
+            buffer[dst_ring] = buffer[src_ring]
+
     @staticmethod
     def _get_paged_state_buf_infos(tensors, page_size: int):
         return (

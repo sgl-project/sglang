@@ -193,7 +193,7 @@ def copy_all_layer_kv_cache_tiled(
     src_ptr = base_ptr + src[:, None] * stride + byte_off[None, :]
     tgt_ptr = base_ptr + tgt[:, None] * stride + byte_off[None, :]
 
-    mask = mask_loc[:, None] & mask_byte[None, :]
+    mask = (mask_loc & (src != tgt))[:, None] & mask_byte[None, :]
     vals = tl.load(src_ptr, mask=mask)
     tl.store(tgt_ptr, vals, mask=mask)
 

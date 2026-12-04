@@ -82,11 +82,14 @@ class BeamGroup:
         read_only_terminal_state: bool = False,
         packed_replay_plan: Optional[PackedBeamReplayPlan] = None,
         defer_kv_reclaim: bool = False,
+        page_size: int = 1,
     ):
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
         self.length_penalty = length_penalty
         self.max_new_tokens = max_new_tokens
+        self.page_size = page_size
+        self.prompt_tail_slots: Optional[torch.Tensor] = None
         self.num_return = num_return if num_return is not None else beam_width
         self.stop_token_ids = torch.tensor(
             sorted(stop_token_ids), dtype=torch.int64, device=device
@@ -158,18 +161,59 @@ class BeamGroup:
             return 0
         end = self.leader.kv.kv_allocated_len
         start = self.prompt_len
+        page_size = self.page_size
+        if page_size > 1 and end > start:
+            page_start = start // page_size * page_size
+            page_end = (end + page_size - 1) // page_size * page_size
+            prompt_tail = page_size if start % page_size else 0
+            return (
+                (self.beam_width - 1) * (page_end - page_start)
+                + prompt_tail
+                - self.slots_freed
+            )
         # Host-side arithmetic, not distinct slots off req_to_token: that would
         # read the launch half's staged tensors, unsafe on the checker's stream.
         held = self.beam_width * (end - start) - self.slots_freed
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated suffix slots for groups that reserve a fixed-length decode."""
-        if self.retired or not self.device_history:
+        """Unallocated suffix slots when admission reserves the full decode."""
+        if self.retired:
+            return None
+        if self.page_size > 1:
+            end = self.leader.kv.kv_allocated_len
+            return self.paged_decode_budget(
+                self.prompt_len,
+                end,
+                self.max_new_tokens,
+                self.beam_width,
+                self.page_size,
+            )
+        if not self.device_history:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
         return self.beam_width * remaining_steps
+
+    @staticmethod
+    def paged_decode_budget(
+        prompt_len: int,
+        allocated_len: int,
+        max_new_tokens: int,
+        width: int,
+        page_size: int,
+    ) -> int:
+        final_len = prompt_len + max_new_tokens - 1
+        if max_new_tokens <= 1 or allocated_len >= final_len:
+            return 0
+        first_page = (
+            prompt_len // page_size
+            if allocated_len <= prompt_len
+            else (allocated_len + page_size - 1) // page_size
+        )
+        return (
+            width * ((final_len + page_size - 1) // page_size - first_page) * page_size
+        )
 
     def next_step_is_final(self) -> bool:
         """The upcoming selection hits max_new_tokens (decided host-side)."""

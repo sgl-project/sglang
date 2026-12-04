@@ -3021,7 +3021,15 @@ class KVCacheConfigurator:
             device=self.device,
             mamba_pool=state_pool,
             enable_memory_saver=get_exec().features.enable_memory_saver,
-            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            enable_kv_cache_copy=(
+                get_spec().speculative_algorithm is not None
+                or (
+                    qsa_profile is not None
+                    and get_platform().is_cuda
+                    and get_memory().disable_radix_cache
+                    and not get_schedule().launches_before_result
+                )
+            ),
             start_layer=self.layer_info.start_layer,
             full_kv_pool_class=full_pool_class,
             quant_method=quant_method,

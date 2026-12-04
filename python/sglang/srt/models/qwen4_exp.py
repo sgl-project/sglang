@@ -16,7 +16,12 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
-from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -2077,6 +2082,14 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.round_trip_kv_fp4 = config.source_model_type in QWEN4_MODEL_TYPES
+        self.fused_kv_fp4_round_trip = (
+            self.round_trip_kv_fp4
+            and _is_cuda
+            and torch.cuda.get_device_capability() >= (8, 9)
+            and self.head_dim % 16 == 0
+            and (self.head_dim & (self.head_dim - 1)) == 0
+        )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2196,6 +2209,9 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if self.round_trip_kv_fp4:
+            k = self._kv_fp4_round_trip(k)
+            v = self._kv_fp4_round_trip(v)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2266,6 +2282,18 @@ class Qwen4ExpAttentionDecoderLayer(
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
+
+    def _kv_fp4_round_trip(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused_kv_fp4_round_trip:
+            from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+                rope_tail_fake_quant_fp4,
+            )
+
+            y = rope_tail_fake_quant_fp4(
+                x.unflatten(-1, (-1, self.head_dim)), None, 0, compressed_kv=True
+            )
+            return y.flatten(-2)
+        return fake_quant_compressed_kv(x)
 
 
 ALL_DECODER_LAYER_TYPES = {

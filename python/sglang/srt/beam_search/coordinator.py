@@ -53,6 +53,7 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     plan_state_forks,
     remap_kv_mapping,
+    remap_paged_kv,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.recurrent import (
@@ -71,12 +72,16 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_platform,
+    get_schedule,
 )
 from sglang.srt.utils.device import async_h2d
 
@@ -86,6 +91,7 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -178,7 +184,33 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """beam_width of an incoming request (1 = not a beam request)."""
         return getattr(recv_req.sampling_params, "beam_width", None) or 1
 
-    def validate_and_init(self, req: Req, recv_req) -> Optional[str]:
+    def _validate_paged_request(
+        self, recv_req: TokenizedGenerateReqInput
+    ) -> Optional[str]:
+        allocator = self.token_to_kv_pool_allocator
+        if not isinstance(allocator.get_kvcache(), QSATokenToKVPool):
+            return "Beam search currently requires --page-size 1 outside QSA."
+        if (
+            type(allocator) is not PagedTokenToKVPoolAllocator
+            or allocator.storage is not None
+            or allocator.state is None
+            or not get_platform().is_cuda
+            or not get_memory().disable_radix_cache
+            or get_parallel().attn_cp_size > 1
+            or get_parallel().dcp_enabled
+            or get_schedule().launches_before_result
+        ):
+            return (
+                "QSA beam search requires a static CUDA KV pool without context "
+                "parallelism, --disable-radix-cache and --disable-overlap-schedule."
+            )
+        if recv_req.mm_inputs is not None or recv_req.input_embeds is not None:
+            return "QSA beam search currently supports text-only requests."
+        return None
+
+    def validate_and_init(
+        self, req: Req, recv_req: TokenizedGenerateReqInput
+    ) -> Optional[str]:
         """Validate a beam request and attach its group; returns an error or
         None. On success the leader's row params are neutralized."""
         user_params = req.sampling_params
@@ -188,8 +220,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search is not supported with speculative decoding."
         if get_disagg().disaggregation_mode != "null":
             return "Beam search is not supported with PD disaggregation."
-        if self.token_to_kv_pool_allocator.page_size != 1:
-            return "Beam search currently requires --page-size 1."
+        allocator = self.token_to_kv_pool_allocator
+        page_size = allocator.page_size
+        paged = page_size > 1
+        if paged and (error := self._validate_paged_request(recv_req)) is not None:
+            return error
         if self.dllm_enabled:
             return "Beam search is not supported with diffusion LLM."
         if get_memory().enable_hisparse:
@@ -285,6 +320,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         )
         read_only_terminal_state = (
             self.read_only_terminal_state
+            and not paged
             and state is not None
             and not conv_only
             and not stop_token_ids
@@ -321,13 +357,21 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         # A short, fixed-length suffix is budgeted in full and can skip orphan compaction.
         defer_kv_reclaim = (
             1 < max_new_tokens <= 4
+            and not paged
             and not stop_token_ids
             and (state is None or conv_only)
             and get_memory().disable_radix_cache
             and self.token_to_kv_pool_allocator.storage is None
         )
-        if fixed_length or conv_only or defer_kv_reclaim:
-            required_kv_slots = prompt_len + beam_width * (max_new_tokens - 1)
+        if paged or fixed_length or conv_only or defer_kv_reclaim:
+            if paged:
+                required_kv_slots = (
+                    prompt_len + page_size - 1
+                ) // page_size * page_size + BeamGroup.paged_decode_budget(
+                    prompt_len, prompt_len, max_new_tokens, beam_width, page_size
+                )
+            else:
+                required_kv_slots = prompt_len + beam_width * (max_new_tokens - 1)
             if required_kv_slots + self.token_to_kv_pool_allocator.page_size >= (
                 self.token_to_kv_pool_allocator.size
             ):
@@ -370,6 +414,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             read_only_terminal_state=read_only_terminal_state,
             packed_replay_plan=packed_plan,
             defer_kv_reclaim=defer_kv_reclaim,
+            page_size=page_size,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -542,6 +587,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             [leader.kv.req_pool_idx], dtype=torch.int64, device=device
         )
         group.all_rows = torch.cat([leader_row, member_rows])
+        if group.page_size > 1:
+            self._qsa_pool().fork_beam_indexer_rows(
+                src=leader_row.expand_as(member_rows),
+                dst=member_rows,
+                seq_len=group.prompt_len,
+            )
         state = self.token_to_kv_pool_allocator.state
         if state is not None:
             pool = self.req_to_token_pool
@@ -773,15 +824,28 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if parent_idx is not None:
             # Final steps skip this: their KV is never read again. Orphans are
             # staged, not freed here -- the set difference must not block launch.
-            old_map, new_map = remap_kv_mapping(
-                self.req_to_token_pool.req_to_token,
-                rows=rows,
-                parent_idx=parent_idx,
-                prefix_len=group.prompt_len,
-                # All rows are synchronized; the leader's committed length
-                # covers the KV computed through this step.
-                seq_len=group.leader.kv.kv_committed_len,
-            )
+            table = self.req_to_token_pool.req_to_token
+            seq_len = group.leader.kv.kv_committed_len
+            if group.page_size > 1:
+                pool = self._qsa_pool()
+                old_map, new_map = remap_paged_kv(
+                    group=group,
+                    req_to_token=table,
+                    pool=pool,
+                    parents=parent_idx,
+                    seq_len=seq_len,
+                )
+                pool.fork_beam_indexer_rows(
+                    src=rows[parent_idx], dst=rows, seq_len=seq_len
+                )
+            else:
+                old_map, new_map = remap_kv_mapping(
+                    table,
+                    rows=rows,
+                    parent_idx=parent_idx,
+                    prefix_len=group.prompt_len,
+                    seq_len=seq_len,
+                )
             retained = group.retained_kv_columns
             if retained is None:
                 group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
@@ -812,6 +876,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             group.leader.output_ids.append(0)
         self._stash_next_tokens(rows[: next_tokens.numel()], next_tokens)
         return state_fork
+
+    def _qsa_pool(self) -> QSATokenToKVPool:
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        assert isinstance(pool, QSATokenToKVPool)
+        return pool
 
     def _copy_state_forks(self, forks: list[_StateFork]) -> None:
         if not forks:
@@ -848,7 +917,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         for entry in staged:
             orphans = collect_orphan_slots(entry.old_mapping, entry.new_mapping)
             if orphans.numel():
-                group.slots_freed += orphans.numel()
+                group.slots_freed += orphans.numel() * group.page_size
                 storage.free_tokens(orphans)
 
     def _finish_group(self, group: BeamGroup) -> None:

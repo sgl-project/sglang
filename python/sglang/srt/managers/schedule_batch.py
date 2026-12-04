@@ -57,7 +57,8 @@ from sglang.srt.beam_search.batch_tail import (
     append_beam_tail,
     beam_launch_complete,
     beam_retraction_order,
-    num_beam_member_rows,
+    extra_beam_decode_tokens,
+    prepare_paged_beam_decode,
     strip_beam_tail,
 )
 from sglang.srt.beam_search.fork import free_member_rows
@@ -1411,7 +1412,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return sum(
             ceil_align(target, page_size) - ceil_align(allocated, page_size)
             for allocated, target in zip(allocated_lens, target_lens)
-        ) + num_beam_member_rows(requests)
+        ) + extra_beam_decode_tokens(requests, page_size=page_size)
 
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
@@ -1729,6 +1730,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # tensors before allocation so alloc_for_decode covers them too.
         strip_beam_tail(self)
         append_beam_tail(self)
+        if self.beam_tail is not None and self.token_to_kv_pool_allocator.page_size > 1:
+            prepare_paged_beam_decode(self)
 
         # input_ids is set at end of previous run_batch (placeholder for
         # overlap; next_token_ids cast for non-overlap).
@@ -1789,7 +1792,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             self.mamba_track_mask_next_cpu = (
-                track_next_cpu.tolist() if get_schedule().launches_before_result else None
+                track_next_cpu.tolist()
+                if get_schedule().launches_before_result
+                else None
             )
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
             # objects remain shared. The next overlapped decode can therefore
