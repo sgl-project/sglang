@@ -261,7 +261,8 @@ def generate_perfetto_span_layout(engine_root_spans, slot_meta_data):
         )
 
     engine_root_spans = sorted(
-        engine_root_spans, key=lambda x: int(x["spans"][0]["startTimeUnixNano"])
+        (root for root in engine_root_spans if root["spans"]),
+        key=lambda x: int(x["spans"][0]["startTimeUnixNano"]),
     )
     graph = {}
     for root_span in engine_root_spans:
