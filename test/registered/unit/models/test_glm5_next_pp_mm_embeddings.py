@@ -32,6 +32,7 @@ class TestGlm5NextPPMmEmbeddings(CustomTestCase):
         forward_mode=ForwardMode.EXTEND,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
         capture_aux=False,
+        cached_output=None,
     ):
         batch = SimpleNamespace(
             mm_input_embeds=None,
@@ -60,6 +61,8 @@ class TestGlm5NextPPMmEmbeddings(CustomTestCase):
                 )
             hidden = torch.zeros(2, 4)
             result = hidden if last else PPProxyTensors({"hidden_states": hidden})
+            if cached_output is not None:
+                result = cached_output
             return (result, [hidden]) if capture_aux else result
 
         attention_context = SimpleNamespace(
@@ -116,6 +119,23 @@ class TestGlm5NextPPMmEmbeddings(CustomTestCase):
         output, batch = self._forward_stage(False, True, proxy=proxy)
         self.assertIsNone(batch.mm_input_embeds)
         self.assertIsNone(output.mm_input_embeds)
+
+    def test_text_prefill_does_not_inherit_embeddings_from_cached_proxy(self):
+        """An image prefill must not leave its embeddings on a reused graph output."""
+        hidden = torch.zeros(2, 4)
+        cached_output = PPProxyTensors({"hidden_states": hidden})
+        embeddings = torch.ones(2, 4)
+        image_proxy, _ = self._forward_stage(
+            True, False, embeddings, cached_output=cached_output
+        )
+        text_proxy, _ = self._forward_stage(True, False, cached_output=cached_output)
+        output, _ = self._forward_stage(False, True, proxy=text_proxy)
+
+        self.assertIsNone(output.mm_input_embeds)
+        self.assertIs(text_proxy, cached_output)
+        self.assertNotIn("mm_input_embeds", cached_output.tensors)
+        self.assertIs(image_proxy["hidden_states"], hidden)
+        torch.testing.assert_close(image_proxy["mm_input_embeds"], embeddings)
 
     def test_non_speculative_and_non_eagle_do_not_relay(self):
         for algorithm in (None, SpeculativeAlgorithm.DFLASH):

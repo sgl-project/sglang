@@ -1871,7 +1871,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 and forward_batch.spec_algorithm.is_eagle()
                 and forward_batch.mm_input_embeds is not None
             ):
-                hidden_states["mm_input_embeds"] = forward_batch.mm_input_embeds
+                # Breakable graph replay reuses this proxy for the same shape.
+                return PPProxyTensors(
+                    {
+                        **hidden_states.tensors,
+                        "mm_input_embeds": forward_batch.mm_input_embeds,
+                    }
+                )
             return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
