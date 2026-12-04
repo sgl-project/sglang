@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -23,6 +24,60 @@ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
             f"got {key_groups.shape}"
         )
     return key_groups.float().mean(dim=1).to(key_groups.dtype)
+
+
+# FlashInfer's FilteredTopK: FILTERED_TOPK_MAX_K and FILTERED_TOPK_SMEM_DYNAMIC in topk.cuh.
+_FILTERED_TOPK_MAX_K = 2048
+_FILTERED_TOPK_SMEM_BYTES = 128 * 1024
+
+
+@lru_cache(maxsize=8)
+def _flashinfer_graph_safe_topk_supported(device_index: int, topk: int) -> bool:
+    """Whether FlashInfer can run the deterministic, graph-safe ragged top-k here.
+
+    That call needs FilteredTopK (k <= 2048 and 128 KiB of shared memory per SM, the
+    check FlashInfer makes); CUB, its other graph-safe backend, has no deterministic
+    mode. GPUs with ~100 KiB per SM (SM86, SM89, SM120) raise NotImplementedError.
+    """
+    props = torch.cuda.get_device_properties(device_index)
+    return (
+        topk <= _FILTERED_TOPK_MAX_K
+        and props.shared_memory_per_multiprocessor >= _FILTERED_TOPK_SMEM_BYTES
+    )
+
+
+def _deterministic_topk_ragged(
+    logits: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Torch twin of FlashInfer's deterministic ragged top-k with small-index ties.
+
+    Each fp32 score maps to an order-preserving int64 key whose low 32 bits favour
+    the smaller column, so keys are unique and ``torch.topk`` is exact. Returns the
+    selected indices relative to each row's start in ascending order, padded with -1.
+    """
+    rows, width = logits.shape
+    cols = torch.arange(width, dtype=torch.int64, device=logits.device)
+    starts = starts.to(torch.int64).unsqueeze(1)
+    lengths = lengths.to(torch.int64).unsqueeze(1)
+    # + 0.0 folds -0.0 into +0.0 so both zeros compare equal, as in fp32 compares.
+    bits = (logits.float() + 0.0).contiguous().view(torch.int32)
+    bits = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    keys = bits.to(torch.int64).bitwise_left_shift_(32).bitwise_or_(0xFFFFFFFF - cols)
+    del bits
+    outside = (cols < starts) | (cols >= starts + lengths)
+    keys.masked_fill_(outside, torch.iinfo(torch.int64).min)
+    del outside
+    picked = torch.topk(keys, min(topk, width), dim=1, sorted=False).indices
+    del keys
+    picked -= starts
+    # Rows shorter than topk also pick masked columns, which lie outside the row.
+    padding = torch.iinfo(torch.int64).max
+    picked.masked_fill_((picked < 0) | (picked >= lengths), padding)
+    picked = picked.sort(dim=1).values
+    picked.masked_fill_(picked == padding, -1)
+    output = torch.full((rows, topk), -1, dtype=torch.int32, device=logits.device)
+    output[:, : picked.shape[1]] = picked
+    return output
 
 
 def qsa_fast_topk(
@@ -48,6 +103,8 @@ def qsa_fast_topk(
 
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
+            if not _flashinfer_graph_safe_topk_supported(logits.device.index, topk):
+                return _deterministic_topk_ragged(logits, starts, lengths, topk)
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(

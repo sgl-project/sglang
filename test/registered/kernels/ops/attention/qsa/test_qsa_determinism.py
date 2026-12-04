@@ -9,6 +9,7 @@ from sglang.srt.batch_invariant_ops import (
     disable_batch_invariant_mode,
     enable_batch_invariant_mode,
 )
+from sglang.srt.layers.attention.qsa import kernel as qsa_kernel_module
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
 from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
@@ -53,6 +54,40 @@ def test_qsa_topk_ragged_ties_and_graph(topk: int) -> None:
         captured = qsa_fast_topk(logits, starts, ends, topk)
     graph.replay()
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_qsa_topk_small_smem_fallback_matches_flashinfer(
+    monkeypatch: pytest.MonkeyPatch, topk: int
+) -> None:
+    # GPUs below FilteredTopK's 128 KiB of shared memory (SM86, SM89, SM120) take
+    # the torch fallback; it must select exactly what FlashInfer selects.
+    torch.manual_seed(0)
+    lengths = [0, 1, 31, 511, 512, 513, 2047, 2048, 2049, 4000]
+    logits = torch.randint(0, 64, (len(lengths), 4096), device="cuda").float()
+    logits[:, ::7] = float("-inf")
+    logits[:, 1::11] = -0.0
+    starts = torch.arange(len(lengths), dtype=torch.int32, device="cuda") * 9
+    ends = starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    reference = None
+    if qsa_kernel_module._flashinfer_graph_safe_topk_supported(
+        torch.cuda.current_device(), topk
+    ):
+        reference = qsa_fast_topk(logits, starts, ends, topk)
+    monkeypatch.setattr(
+        qsa_kernel_module, "_flashinfer_graph_safe_topk_supported", lambda *_: False
+    )
+    actual = qsa_fast_topk(logits, starts, ends, topk)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = qsa_fast_topk(logits, starts, ends, topk)
+    graph.replay()
+    torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+    if reference is not None:
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for row, length in enumerate(lengths):
+        count = min(length, topk)
+        assert (actual[row, :count] >= 0).all() and (actual[row, count:] == -1).all()
 
 
 def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
