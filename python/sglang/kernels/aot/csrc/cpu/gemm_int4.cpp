@@ -78,6 +78,13 @@ void _dequant_and_accum(
   }
 }
 
+#ifndef INT4_SMALL_M_MAX
+#define INT4_SMALL_M_MAX 16
+#endif
+// Largest M handled by the VNNI small-M kernel; larger M uses AMX.
+constexpr int64_t kSmallMMax = INT4_SMALL_M_MAX;
+constexpr int64_t kSmallMChunk = 8;
+
 template <int64_t M, int64_t N, int64_t ldb>
 void _dequant_gemm_accum_small_M(
     float* __restrict__ C,
@@ -145,7 +152,7 @@ void _dequant_gemm_accum_small_M(
 }
 
 #define CALL_DEQUANT_GEMM_ACCUM_SMALL_M(M) \
-  _dequant_gemm_accum_small_M<M, N, ldb>(C, A, scales_a, B, scales_b, qzeros_b, K, lda, ldc);
+  _dequant_gemm_accum_small_M<M, N, ldb>(C + m0 * ldc, A + m0 * lda, scales_a + m0, B, scales_b, qzeros_b, K, lda, ldc);
 #endif
 
 template <int64_t N, int64_t ldb>
@@ -166,21 +173,36 @@ void _dequant_gemm_accum(
     bool do_dequant) {
 #if defined(CPU_CAPABILITY_AVX512)
   if (!use_brgemm) {
-    switch (M) {
-      case 1:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(1);
-        break;
-      case 2:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(2);
-        break;
-      case 3:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(3);
-        break;
-      case 4:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(4);
-        break;
-      default:
-        TORCH_CHECK(false, "tinygemm_kernel: unexpected M for AVX path!");
+    // The weight block stays in L1/L2, so rows beyond the register budget are processed in chunks.
+    for (int64_t m0 = 0; m0 < M; m0 += kSmallMChunk) {
+      switch (std::min<int64_t>(M - m0, kSmallMChunk)) {
+        case 1:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(1);
+          break;
+        case 2:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(2);
+          break;
+        case 3:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(3);
+          break;
+        case 4:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(4);
+          break;
+        case 5:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(5);
+          break;
+        case 6:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(6);
+          break;
+        case 7:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(7);
+          break;
+        case 8:
+          CALL_DEQUANT_GEMM_ACCUM_SMALL_M(8);
+          break;
+        default:
+          TORCH_CHECK(false, "tinygemm_kernel: unexpected M for AVX path!");
+      }
     }
     return;
   }
@@ -232,7 +254,7 @@ void _da8w4_linear_impl(
     int64_t num_groups) {
   // weight + compensation shape = [Nc, Kc, BLOCK_N * _block_k / 2 + BLOCK_N * sizeof(int32_t)]
   // scales/qzeros shape = [Nc, G, BLOCK_N]
-  const bool use_brgemm = can_use_brgemm<int8_t>(M);
+  const bool use_brgemm = M > kSmallMMax && can_use_brgemm<int8_t>(M);
   const int64_t MB = div_up(M, BLOCK_M);
   const int64_t NB = N / BLOCK_N;
   const int64_t group_size = div_up(K, num_groups);
@@ -627,8 +649,8 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   int64_t num_groups = weight_scales.size(1);
 
   // Fine-grained groups make the per-group int8 epilogue dominate; for them dequantizing to bf16 and running a
-  // single AMX brgemm over K is faster (and more accurate). The small-M VNNI path (M <= 4) is kept as is.
-  constexpr int64_t kW4A16MinM = 5;
+  // single AMX brgemm over K is faster (and more accurate). Small M uses the VNNI path.
+  constexpr int64_t kW4A16MinM = kSmallMMax + 1;
   constexpr int64_t kW4A16MaxGroupSize = 64;
   if (M_a >= kW4A16MinM && st == at::kBFloat16 && output_dtype == at::kBFloat16 && K_a / num_groups <= kW4A16MaxGroupSize &&
       can_use_brgemm<at::BFloat16>(M_a)) {
@@ -662,7 +684,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const int8_t* b_qzeros_ptr = weight_qzeros.data_ptr<int8_t>();
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
   int num_threads = at::get_num_threads();
-  const bool use_brgemm = can_use_brgemm<int8_t>(M_a);
+  const bool use_brgemm = M_a > kSmallMMax && can_use_brgemm<int8_t>(M_a);
   const int64_t MB = div_up(M_a, BLOCK_M);
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
