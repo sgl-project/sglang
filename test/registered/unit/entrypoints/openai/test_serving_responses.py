@@ -30,7 +30,7 @@ from sglang.srt.entrypoints.context import (
     SimpleContext,
     StreamingHarmonyContext,
 )
-from sglang.srt.entrypoints.harmony_utils import get_encoding
+from sglang.srt.entrypoints.harmony_utils import get_encoding, parse_remaining_state
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     MessageProcessingResult,
@@ -124,6 +124,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
             ({"city": "Beijing"}, {}, '{"city":"Beijing"}'),
             # A truncated call this server emitted, echoed back by a stateless client.
             ('{"city": "Beij', {"status": "incomplete"}, "{}"),
+            ('{"city": "Beij', {"status": "in_progress"}, "{}"),
         ):
             for use_harmony in (False, True):
                 with self.subTest(arguments=arguments, use_harmony=use_harmony):
@@ -146,6 +147,24 @@ class InputMessageConstructionTestCase(CustomTestCase):
                             messages[0]["tool_calls"][0]["function"]["arguments"],
                             expected,
                         )
+
+    def test_harmony_truncated_call_echo_reaches_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        parser = Mock(
+            current_content='{"city": "Beij',
+            current_role=Role.ASSISTANT,
+            current_recipient="functions.weather",
+            current_channel="commentary",
+        )
+        (item,) = parse_remaining_state(parser)
+        serving = make_serving()
+        serving.use_harmony = True
+        request = ResponsesRequest(model="x", input=[item.model_dump()], store=False)
+        with patch.object(serving, "_make_request_with_harmony", side_effect=Rendered):
+            with self.assertRaises(Rendered):
+                asyncio.run(serving.create_responses(request))
 
     def test_stored_invalid_arguments_keep_legacy_fallback(self):
         for arguments in ('{"city": "Beij', "[]", "null", [], False):

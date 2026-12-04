@@ -159,8 +159,9 @@ NAMESPACE_MEMBERS_ERROR = (
 
 def _invalid_function_call_arguments(items: Any) -> Optional[str]:
     """Reject caller-supplied ``function_call`` arguments that are not a JSON
-    object, instead of rendering them as ``{}`` later. Items marked
-    ``status="incomplete"`` are echoes of a truncated call and stay lenient."""
+    object, instead of rendering them as ``{}`` later. Unfinished calls
+    (``status`` ``"incomplete"`` or ``"in_progress"``) are echoes of a truncated
+    call and stay lenient."""
     if isinstance(items, str):
         return None
     for index, item in enumerate(items):
@@ -168,7 +169,7 @@ def _invalid_function_call_arguments(items: Any) -> Optional[str]:
             item = item.model_dump()
         if not isinstance(item, dict) or item.get("type") != "function_call":
             continue
-        if item.get("status") == "incomplete":
+        if item.get("status") in ("incomplete", "in_progress"):
             continue
         raw = item.get("arguments")
         if raw is None or isinstance(raw, dict):
