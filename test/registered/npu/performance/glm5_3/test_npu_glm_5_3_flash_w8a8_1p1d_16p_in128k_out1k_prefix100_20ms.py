@@ -216,6 +216,7 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix100_20ms(
     repeat_rate = 1.0
     prefix_num = 1
     dp = 16
+    tpot = 20
     output_token_throughput = 670.56
 
     @classmethod
