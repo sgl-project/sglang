@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lossless PNG encoding that deflates horizontal strips in parallel.
+"""Lossless PNG output encoding, including parallel deflate for large frames.
 
 Each strip is filtered (PNG filter 2, Up), deflated as raw blocks ending in a
 full flush, and written as its own IDAT chunk. The concatenated chunks form one
@@ -7,12 +7,16 @@ zlib stream whose Adler-32 is combined from the per-strip checksums, so no
 step touches the whole image on one thread.
 """
 
+import io
 import os
 import struct
 import zlib
 from concurrent.futures import Executor, ThreadPoolExecutor
 
 import numpy as np
+from PIL import Image
+
+from sglang.multimodal_gen import envs
 
 # Measured at level 1 on 2048x2048 RGB: Pillow's single-threaded encoder is ~18x
 # slower than this path; below 4 MiB it costs only tens of ms.
@@ -28,6 +32,64 @@ _COLOR_TYPE = {1: 0, 3: 2, 4: 6}
 _ADLER_BASE = 65521
 
 _executor: ThreadPoolExecutor | None = None
+
+
+# PNG color type by channel count: gray, gray + alpha, RGB, RGBA
+_PNG_COLOR_TYPES = {1: 0, 2: 4, 3: 2, 4: 6}
+
+
+def _png_chunk(tag: bytes, data) -> bytes:
+    crc = zlib.crc32(data, zlib.crc32(tag))
+    return b"".join((struct.pack(">I", len(data)), tag, data, struct.pack(">I", crc)))
+
+
+def _encode_png_stored(frame: np.ndarray) -> bytes:
+    """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
+
+    PIL still filters every row at compress_level 0, which cannot shrink stored
+    blocks; skipping the filter writes the same pixels over ten times faster
+    """
+    height, width = frame.shape[:2]
+    channels = 1 if frame.ndim == 2 else frame.shape[2]
+    rows = np.zeros((height, 1 + width * channels), np.uint8)
+    rows[:, 1:] = frame.reshape(height, width * channels)
+    header = struct.pack(
+        ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
+    )
+    return b"".join(
+        (
+            b"\x89PNG\r\n\x1a\n",
+            _png_chunk(b"IHDR", header),
+            _png_chunk(b"IDAT", zlib.compress(rows, 0)),
+            _png_chunk(b"IEND", b""),
+        )
+    )
+
+
+def encode_png(frame: np.ndarray, output_compression: int | None) -> bytes:
+    # zlib level 0 skips compression: several times faster, ~3x the bytes, same pixels
+    compress_level = 0
+    if output_compression is not None and output_compression != 75:
+        compress_level = max(0, min(9, round(output_compression / 100 * 9)))
+    if frame.ndim == 3 and frame.shape[-1] == 1:
+        frame = frame[..., 0]
+    if compress_level == 0 and frame.dtype == np.uint8:
+        return _encode_png_stored(frame)
+    if (
+        frame.dtype == np.uint8
+        and (frame.ndim == 2 or (frame.ndim == 3 and frame.shape[-1] in (3, 4)))
+        and frame.nbytes >= PARALLEL_PNG_MIN_BYTES
+        and not envs.SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG
+    ):
+        return encode_png_parallel(
+            frame,
+            compress_level=compress_level,
+            num_strips=parallel_png_strip_count(frame),
+            executor=png_encoder_executor(),
+        )
+    buffer = io.BytesIO()
+    Image.fromarray(frame).save(buffer, format="PNG", compress_level=compress_level)
+    return buffer.getvalue()
 
 
 def _thread_count() -> int:
