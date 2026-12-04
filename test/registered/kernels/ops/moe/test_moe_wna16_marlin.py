@@ -881,7 +881,6 @@ def _check_marlin_inactive_routes(
     ):
         flags = get_flags().moe
         flag_values = {name: getattr(flags, name) for name in flags.__struct_fields__}
-        flag_values["in_speculative_scope"] = False
         with (
             flags.override(**flag_values),
             get_parallel().override(
