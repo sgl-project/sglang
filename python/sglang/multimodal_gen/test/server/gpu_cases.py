@@ -1785,6 +1785,7 @@ STANDALONE_FILES = {
         "../single_test_file/test_ipc_a2a_2_gpu.py",
         "../single_test_file/test_ipc_a2a_multi_gpu.py",
         "../single_test_file/test_usp_pipelined_attention_multi_gpu.py",
+        "../single_test_file/test_magi2_moe_pipelined_multi_gpu.py",
         "../single_test_file/test_encoder_fold_srt_linear_2_gpu.py",
         "../single_test_file/test_encoder_fold_srt_2_gpu.py",
         "../single_test_file/test_diffusion_bcg_tp2_zimage_turbo.py",
@@ -1876,6 +1877,8 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_ipc_a2a_multi_gpu.py": 30.0,
         # 2 ranks here (4 ranks skip below four GPUs); ~45 s on B300 with warm JIT
         "../single_test_file/test_usp_pipelined_attention_multi_gpu.py": 40.0,
+        # 2 ranks here (4 ranks skip below four GPUs); ~23 s on RTX 6000D
+        "../single_test_file/test_magi2_moe_pipelined_multi_gpu.py": 30.0,
         "../single_test_file/test_encoder_fold_srt_linear_2_gpu.py": 30.0,
         "../single_test_file/test_encoder_fold_srt_2_gpu.py": 100.0,
         "../single_test_file/test_diffusion_bcg_tp2_zimage_turbo.py": 70.0,
