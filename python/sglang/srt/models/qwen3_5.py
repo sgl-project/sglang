@@ -21,8 +21,6 @@ import torch
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
-from transformers.utils import cached_file
-
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
@@ -154,6 +152,7 @@ from sglang.srt.utils import (
     is_xpu,
     use_intel_amx_backend,
 )
+from transformers.utils import cached_file
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -173,7 +172,6 @@ _is_xpu = is_xpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
-
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
@@ -777,7 +775,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
         from aiter.ops.shuffle import shuffle_weight
-
         from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
         from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import (
             QuarkW8A8Fp8,

@@ -7,8 +7,8 @@ from unittest.mock import MagicMock
 from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
 from sglang.srt.models import qwen3_5 as q35
 from sglang.srt.models.qwen4_exp import (
-    Qwen4ExpForConditionalGeneration,
     _GFX950_ROWMAJOR_WEIGHTS,
+    Qwen4ExpForConditionalGeneration,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
