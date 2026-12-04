@@ -66,6 +66,7 @@ pub(crate) struct CoreConfig {
 /// depend on the full launch-configuration object.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CoreMetadata {
+    pub(super) media_policy: sglang_mm::common::fetch::MediaPolicy,
     pub(super) model_path: String,
     pub(super) served_model_name: String,
     pub(super) tokenizer_path: String,
@@ -86,6 +87,7 @@ pub(crate) struct CoreMetadata {
     pub(super) incremental_streaming_output: bool,
     pub(super) allow_auto_truncate: bool,
     pub(super) skip_tokenizer_init: bool,
+    pub(super) external_encoder_handoff: bool,
     pub(super) deployment_info: crate::message::config::DeploymentInfo,
     pub(super) launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     pub(super) launch_model_info: Arc<serde_json::Map<String, serde_json::Value>>,
@@ -112,6 +114,7 @@ impl CoreMetadata {
 impl From<&ServerArgs> for CoreMetadata {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            media_policy: args.media_policy.clone(),
             model_path: args.model_path.clone(),
             served_model_name: args.served_model_name.clone(),
             tokenizer_path: args.public_tokenizer_path.clone(),
@@ -132,6 +135,7 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             allow_auto_truncate: args.allow_auto_truncate,
             skip_tokenizer_init: args.skip_tokenizer_init,
+            external_encoder_handoff: args.external_encoder_handoff,
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             launch_model_info: args.launch_model_info.0.clone(),

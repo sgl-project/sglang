@@ -256,12 +256,6 @@ fast_mode = False
 intra_batch_mode = True if _use_mla_ps_kernel else False
 
 
-# Token-block parallel KV-index building is enabled only where it pays:
-# the speculative-decoding paths (target_verify / draft_extend / draft
-# decode) of long-context servers. Everything else keeps the historical
-# one-program-per-request launch.
-_KV_INDEX_BLOCKS_MIN_CONTEXT = 32768
-
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch

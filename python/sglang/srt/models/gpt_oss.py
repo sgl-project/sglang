@@ -206,6 +206,7 @@ class GptOssSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.activation = config.hidden_act
@@ -276,7 +277,7 @@ class GptOssSparseMoeBlock(nn.Module):
         if get_parallel().dwdp_size > 1:
             return self.forward_dwdp(hidden_states)
 
-        if not get_moe_a2a_backend().is_deepep():
+        if not self.moe_a2a_backend.is_deepep():
             return self.forward_normal(hidden_states)
         else:
             raise NotImplementedError("forward_deepep branch not implemented yet")
@@ -1009,6 +1010,9 @@ class GptOssForCausalLM(nn.Module):
             moe_tp_rank_end = min(
                 (moe_tp_rank + 1) * per_rank_intermediate_size,
                 original_intermediate_size,
+            )
+            experts.loaded_intermediate_size = max(
+                0, moe_tp_rank_end - moe_tp_rank_start
             )
 
             moe_ep_rank_start = moe_ep_rank * moe_num_local_experts
