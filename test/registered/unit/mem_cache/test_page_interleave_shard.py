@@ -752,6 +752,91 @@ class TestClassedAllocator(CustomTestCase):
             alloc.free_segment(row, start_pos=0, rotation_base=3)
 
 
+class TestReleaseByRotationBase(CustomTestCase):
+    """Request releases pass the row's host rotation base down to the sharded
+    allocator, so freeing the row's own pages reads nothing back."""
+
+    def _tree(self, device="cpu"):
+        allocator = _make_allocator(pages_per_rank=8, device=device)
+        req_pool = ReqToTokenPool(
+            size=8, row_width=256, device=device, enable_memory_saver=False
+        )
+        tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=PS,
+                eviction_policy="lru",
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        return tree, allocator
+
+    def _row(self, tree, allocator, n, base):
+        req = _GraftReq(range(n))
+        req.kv_rotation_base = base
+        tree.req_to_token_pool.req_to_token[0, :n] = _alloc_extend(
+            allocator, 0, n, rotation_base=base
+        )
+        return req
+
+    def test_free_kv_row_types_pages_by_the_rotation_base(self):
+        tree, allocator = self._tree()
+        n = 3 * PS + 5
+        req = self._row(tree, allocator, n, base=2)
+        real_free_pages = allocator._free_pages
+        start_classes = []
+
+        def spy(pages, start_class=None):
+            start_classes.append(start_class)
+            return real_free_pages(pages, start_class)
+
+        with unittest.mock.patch.object(allocator, "_free_pages", side_effect=spy):
+            tree.free_kv_row(req.kv, [(PS, n)], rotation_base=req.kv_rotation_base)
+        # Position-page 1 of a base-2 chain is owned by class 3.
+        self.assertEqual(start_classes, [3])
+        # Page 0 (class 2) is still held; pages 1-3 are back with classes 3, 0, 1.
+        self.assertEqual(allocator.class_free_page_counts(), [8, 8, 7, 8])
+        allocator.debug_check_classes()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_free_kv_row_issues_no_host_sync(self):
+        tree, allocator = self._tree("cuda")
+        n = 3 * PS + 5
+        req = self._row(tree, allocator, n, base=1)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            tree.free_kv_row(req.kv, [(0, n)], rotation_base=req.kv_rotation_base)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
+        allocator.debug_check_classes()
+
+    def test_release_rejects_a_base_out_of_sync_with_last_node(self):
+        from sglang.srt.mem_cache.common import release_kv_cache
+
+        tree, allocator = self._tree()
+        tokens = list(range(2 * PS))
+        _insert(
+            tree,
+            tokens,
+            rotation_base=1,
+            value=_alloc_extend(allocator, 0, len(tokens), rotation_base=1),
+        )
+        matched = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        req = _GraftReq(tokens + [7] * 4)
+        req.last_node = matched.last_device_node
+        req.kv_rotation_base = 2
+        req.kv.set_row_len(len(req.fill_ids))
+        req.owned_kv_len = lambda: len(req.fill_ids)
+        req.skip_radix_cache_insert = False
+        with self.assertRaisesRegex(AssertionError, "out of sync"):
+            release_kv_cache(req, tree, checkpoint=False)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
 class TestRotationBaseFreeNoHostSync(CustomTestCase):
     """A host sync in the free path waits on the scheduler stream, which may
@@ -1077,13 +1162,13 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         real_free_segments = allocator.free_segments
         real_free_segment = allocator.free_segment
 
-        def spy_segments(segments):
+        def spy_segments(segments, **kwargs):
             freed.extend(torch.as_tensor(seg).clone() for seg, _start in segments)
-            return real_free_segments(segments)
+            return real_free_segments(segments, **kwargs)
 
-        def spy_segment(free_index, start_pos):
+        def spy_segment(free_index, start_pos, **kwargs):
             freed.append(torch.as_tensor(free_index).clone())
-            return real_free_segment(free_index, start_pos=start_pos)
+            return real_free_segment(free_index, start_pos=start_pos, **kwargs)
 
         allocator.free_segments = spy_segments
         allocator.free_segment = spy_segment
