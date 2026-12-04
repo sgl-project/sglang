@@ -240,6 +240,7 @@ class PythonPath:
             ServerArgs(
                 model_path=str(model_dir),
                 model_impl="sglang",
+                device="cpu",
                 mm_feature_transport="cpu",
                 mm_process_config=mm_process_config,
                 image_processor_backend=backend,
