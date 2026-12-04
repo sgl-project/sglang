@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.npu_ops import optional_npu_ops
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.dp_attention import (
     get_cuda_graph_max_batch_size,
@@ -25,7 +25,9 @@ from sglang.srt.utils.device import async_h2d, is_npu
 _is_npu = is_npu()
 
 if _is_npu:
-    update_oe_token_table = optional_npu_ops("embedding", "update_oe_token_table")
+    update_oe_token_table = required_npu_ops(
+        "embedding", "update_oe_token_table", feature="n-gram embedding"
+    )
 else:
     from sglang.kernels.ops.embeddings.ngram_embedding import update_token_table
 
@@ -39,11 +41,6 @@ if TYPE_CHECKING:
 
 def _update_token_table(tokens, ne_token_table, row_indices, column_starts, req_lens):
     if _is_npu:
-        if update_oe_token_table is None:
-            raise RuntimeError(
-                "n-gram embedding requires sgl_kernel_npu on Ascend "
-                "(missing sgl_kernel_npu.operators.embedding.update_oe_token_table)"
-            )
         if row_indices.numel() == 0 or tokens.numel() == 0:
             return
         update_oe_token_table(
