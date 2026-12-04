@@ -201,7 +201,7 @@ def _poll_prefill_pp0(
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> List[int]:
     polls = _poll_with_failure_injection_pp(pollers)
-    return _all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    return all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
 
 
 def poll_and_all_reduce_transfer_release_pp(
@@ -717,7 +717,7 @@ def _agree_transfer_release(
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> Tuple[List[int], FrozenSet[int]]:
-    polls = _all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    polls = all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
     if KVPoll.Failed not in polls:
         return polls, frozenset()
     failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
@@ -727,11 +727,11 @@ def _agree_transfer_release(
         int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
         for i in failed
     ]
-    aborted = _all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
+    aborted = all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
     return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
 
 
-def _all_reduce_attn_tp_cp(
+def all_reduce_attn_tp_cp(
     flags: List[int],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
