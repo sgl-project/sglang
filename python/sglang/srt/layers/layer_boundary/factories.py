@@ -56,6 +56,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
 from sglang.srt.layers.layer_boundary.row_transport import RowTransport
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.moe import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.layers.moe.utils import bound_moe_backends
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
@@ -148,7 +149,13 @@ def _resolve_ffn(
             "dense FFN rows support local compute, the attention TP group or the "
             "full TP group"
         )
-    strategy = get_exec().comm.boundary_reduction
+    # The model's own value; the process-wide one when no model is selected.
+    bound = bound_moe_backends()
+    strategy = (
+        get_exec().comm.boundary_reduction
+        if bound is None
+        else bound.boundary_reduction
+    )
     if strategy not in ("ar", "rs", "rsv", "rs+rsv"):
         raise ValueError(
             "boundary_reduction must be resolved before model construction"
@@ -753,6 +760,13 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
         if variant is BatchVariant.ORDINARY and stage.ordinary_tp_group is not None
         else stage.tp_group
     )
+    if (
+        tp_group is SumGroup.TP
+        and sp
+        and get_parallel().attn_tp_size == get_parallel().tp_size
+    ):
+        # The compute gathers and reduce-scatters over the one TP group.
+        tp_group = SumGroup.ATTN_TP
     if tp_group is SumGroup.TP:
         parallel = get_parallel()
         if parallel.attn_dp_size != 1 or sp or scattered:

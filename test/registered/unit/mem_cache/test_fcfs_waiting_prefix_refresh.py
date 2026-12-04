@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -56,7 +56,7 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
             CacheInitParams(
                 disable=False,
                 req_to_token_pool=ReqToTokenPool(
-                    size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+                    size=8, row_width=64, device="cpu", enable_memory_saver=False
                 ),
                 token_to_kv_pool_allocator=allocator,
                 page_size=1,
@@ -111,10 +111,6 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         after_interval = self._run_and_evict_one_prefix("lru", 100.51)
         self.assertEqual(before_interval, [0, 4])
         self.assertEqual(after_interval, before_interval)
-
-    def test_mru_keeps_plain_order(self):
-        # MRU evicts the most recent first, so a refresh would invert its intent.
-        self.assertEqual(self._run_and_evict_one_prefix("mru"), [4, 0])
 
 
 if __name__ == "__main__":

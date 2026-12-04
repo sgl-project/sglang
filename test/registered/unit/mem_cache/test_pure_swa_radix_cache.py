@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictResult,
@@ -102,6 +102,8 @@ class TestPureSWARadixCache(CustomTestCase):
             full_untruncated_fill_ids=token_ids,
             extra_key=None,
             cache_salt=None,
+            media_prefix_identity=None,
+            _user_cache_salt=None,
             last_node=cache.root_node,
             lock=None,
             priority=0,
@@ -135,6 +137,8 @@ class TestDisabledPureSWARadixCache(CustomTestCase):
             full_untruncated_fill_ids=token_ids,
             extra_key=None,
             cache_salt=None,
+            media_prefix_identity=None,
+            _user_cache_salt=None,
             last_node=match.last_device_node,
             lock=cache.lock(match.last_device_node),
             priority=0,

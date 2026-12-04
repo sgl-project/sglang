@@ -19,14 +19,17 @@ _MAX_THREAD_N = 256
 @cache_once
 def _jit_moe_wna16_marlin_module(
     dtype: torch.dtype,
+    b_q_type_id: int,
     is_ep: bool,
     has_bias: bool,
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
 ) -> Module:
+    # Keyed by weight type: a module instantiates only that type's kernels.
     args = make_cpp_args(
         dtype,
+        b_q_type_id,
         is_ep,
         has_bias,
         expert_ids_are_sorted,
@@ -109,6 +112,11 @@ def moe_wna16_marlin_gemm(
     if size_m == 0:
         return c
 
+    if mul_topk_weights:
+        # The kernel reads the top-k weights as a flat float32 array, while a
+        # router may return them in the activation dtype.
+        topk_weights = topk_weights.to(torch.float32).contiguous()
+
     # Determine activation ordering
     has_act_order = (
         g_idx_or_none is not None
@@ -137,6 +145,20 @@ def moe_wna16_marlin_gemm(
             group_size = size_k // num_groups
         else:
             group_size = -1
+
+    if group_size == 32:
+        from sgl_kernel.scalar_type import scalar_types
+
+        # FP8 group-32 takes E8M0 scales (MXFP8) or activation-dtype scales with
+        # the FP8 exponent bias folded in (fp8_fused_exponent_bias_into_scales).
+        if b_q_type == scalar_types.float8_e4m3fn and b_scales.dtype not in (
+            torch.float8_e8m0fnu,
+            a.dtype,
+        ):
+            raise ValueError(
+                "FP8 Marlin group-32 scales must have dtype float8_e8m0fnu or "
+                f"the activation dtype {a.dtype}, got {b_scales.dtype}"
+            )
 
     # Allocate a_tmp for act_order column permutation
     if has_act_order:
@@ -167,6 +189,7 @@ def moe_wna16_marlin_gemm(
 
     module = _jit_moe_wna16_marlin_module(
         a.dtype,
+        b_q_type.id,
         is_ep,
         has_bias,
         expert_ids_are_sorted and not is_ep,

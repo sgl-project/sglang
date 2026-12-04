@@ -18,10 +18,15 @@ QuantizationMethods = Literal[
     "mxfp4",
     "mxfp4_npu",
     "convrot_int8",
+    "nvfp4",
     "w8a8_int",
 ]
 
 QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
+
+# Methods whose no-argument config loads BF16/FP16 weights and quantizes them
+# after loading; these are the ones that take --quantization-ignored-layers.
+ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4", "w8a8_int"})
 
 
 def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
@@ -54,6 +59,9 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         NPUMXFP4Config,
     )
     from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+    from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+        NVFP4OnlineConfig,
+    )
     from sglang.multimodal_gen.runtime.layers.quantization.w8a8_int_npu import (
         NPUOnlineW8A8DiffusionConfig,
     )
@@ -70,6 +78,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "mxfp8": MXFP8Config,
         "mxfp4_npu": NPUMXFP4Config,
         "convrot_int8": ConvRotInt8Config,
+        "nvfp4": NVFP4OnlineConfig,
         "w8a8_int": NPUOnlineW8A8DiffusionConfig,
     }
 
@@ -77,6 +86,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
 
 
 __all__ = [
+    "ONLINE_QUANTIZATIONS",
     "QuantizationMethods",
     "QuantizationConfig",
     "get_quantization_config",

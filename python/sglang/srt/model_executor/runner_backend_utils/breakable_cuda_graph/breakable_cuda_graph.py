@@ -25,7 +25,7 @@ captured region needs no other owner.
 import functools
 import threading
 import warnings
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
@@ -42,7 +42,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_musa, is_npu, is_xpu
+from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
+_is_mlu = is_mlu()
 
 __all__ = [
     "eager_on_graph",
@@ -119,7 +120,7 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
     # use the portable device API. On NVIDIA, keep querying the CUDA runtime
     # directly via cuda-python because torch.cuda.is_current_stream_capturing()
     # has proven unreliable there.
-    if is_npu() or is_hip() or is_musa() or _is_xpu:
+    if is_npu() or is_hip() or is_musa() or _is_xpu or _is_mlu:
         with get_device_module().stream(stream):
             return get_device_module().is_current_stream_capturing()
     return (
@@ -129,6 +130,8 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
 
 
 def _device_graph_cls():
+    if _is_mlu:
+        return torch.mlu.MLUGraph
     if is_npu():
         return torch.npu.NPUGraph
     if _is_xpu:
@@ -422,6 +425,7 @@ class BreakableCUDAGraphCapture:
         pool=None,
         stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
+        segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
     ):
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
@@ -430,6 +434,11 @@ class BreakableCUDAGraphCapture:
         self._pool = pool if pool is not None else (0, 0)
         self._stream = stream
         self._capture_error_mode = capture_error_mode
+        # A torch.cuda.graph-compatible context factory that captures each
+        # segment, such as the memory saver's pauseable capture; None calls
+        # capture_begin/capture_end directly.
+        self._segment_capture = segment_capture
+        self._segment_ctx: Optional[AbstractContextManager] = None
         self._stream_ctx = None
         self._capture_recorder_ctx = None
         self._stream_token = None
@@ -495,7 +504,16 @@ class BreakableCUDAGraphCapture:
         else:
             graph = graph_cls()
             self._current_graph_needs_instantiate = False
-        if _is_xpu:
+        if self._segment_capture is not None:
+            segment_ctx = self._segment_capture(
+                cuda_graph=graph,
+                pool=self._pool,
+                stream=get_current_stream(),
+                capture_error_mode=self._capture_error_mode,
+            )
+            segment_ctx.__enter__()
+            self._segment_ctx = segment_ctx
+        elif _is_xpu:
             # torch.xpu.XPUGraph.capture_begin takes only an optional pool.
             graph.capture_begin(pool=self._pool)
         else:
@@ -520,8 +538,12 @@ class BreakableCUDAGraphCapture:
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
-            graph.capture_end()
+            warnings.filterwarnings("ignore", message=r"The (CUDA|MLU) Graph is empty")
+            if self._segment_ctx is not None:
+                segment_ctx, self._segment_ctx = self._segment_ctx, None
+                segment_ctx.__exit__(None, None, None)
+            else:
+                graph.capture_end()
         self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
         self._current_graph = None
         self._current_graph_needs_instantiate = False

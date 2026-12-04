@@ -19,7 +19,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3", nightly=True)
 register_npu_ci(est_time=400, suite="nightly-test-2-npu-a3", nightly=True)
 
 
@@ -64,9 +64,7 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
                 *ADMIN_LAUNCH_ARGS_FOR_TEST,
             ],
             env={
-                "PYTORCH_NPU_ALLOC_CONF": (
-                    "expandable_segments:True,pin_memory_expandable_segments:True"
-                ),
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
                 "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1",
                 "HCCL_BUFFSIZE": "1024",
                 "DEEPEP_HYBRID_DEPLOYMENT": "1",

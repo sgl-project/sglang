@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.quantization import ONLINE_QUANTIZATIONS
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
     comfy_quant_key_filter,
@@ -79,11 +80,7 @@ class ComfyUICheckpointSpec:
     checkpoint_key_filter: Callable[[str], bool] | None = None
 
 
-# Methods whose no-arg config quantizes BF16 weights after loading.
-_ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8"})
-
 _SPEC_REGISTRY: dict[str, ComfyUICheckpointSpec] = {}
-_SPECS_DISCOVERED = False
 
 
 # Per-layer comfy_quant formats verified on the H3 single-file path: Comfy-Org's
@@ -97,28 +94,11 @@ def register_comfyui_checkpoint(
     _SPEC_REGISTRY[pipeline_name] = spec
 
 
-def _discover_checkpoint_specs() -> None:
-    global _SPECS_DISCOVERED
-    if _SPECS_DISCOVERED:
-        return
-    _SPECS_DISCOVERED = True
-    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (  # noqa: F401
-        flux,
-        ltx_2,
-        minimax_h3,
-        qwen_image,
-        qwen_image21,
-        zimage,
-    )
-
-
 def get_comfyui_checkpoint_spec(pipeline_name: str) -> ComfyUICheckpointSpec | None:
-    _discover_checkpoint_specs()
     return _SPEC_REGISTRY.get(pipeline_name)
 
 
 def get_registered_comfyui_pipeline_names() -> list[str]:
-    _discover_checkpoint_specs()
     return sorted(_SPEC_REGISTRY)
 
 
@@ -292,11 +272,11 @@ def _resolve_online_quant_spec(
         resolve_transformer_quant_load_spec,
     )
 
-    if server_args.quantization not in _ONLINE_QUANTIZATIONS:
+    if server_args.quantization not in ONLINE_QUANTIZATIONS:
         raise ValueError(
             f"--quantization {server_args.quantization} needs a pre-quantized "
             "checkpoint; a BF16 ComfyUI file can only be quantized online with "
-            f"one of {sorted(_ONLINE_QUANTIZATIONS)}"
+            f"one of {sorted(ONLINE_QUANTIZATIONS)}"
         )
     return resolve_transformer_quant_load_spec(
         hf_config={},
