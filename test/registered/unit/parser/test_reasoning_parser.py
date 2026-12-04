@@ -1124,6 +1124,66 @@ class TestReasoningParserAdvanced(CustomTestCase):
         parser = ReasoningParser("qwen3", request=request)
         self.assertTrue(parser.detector.continue_final_message)
 
+    def test_continue_final_message_with_none_and_list_content(self):
+        """Test continue_final_message handles None, text-only, and multimodal lists."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        req_none = ChatCompletionRequest(
+            model="qwen3",
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": None},
+            ],
+            continue_final_message=True,
+        )
+        parser_none = ReasoningParser("qwen3", request=req_none)
+        self.assertEqual(parser_none.detector.previous_content, "")
+        self.assertEqual(parser_none.detector.previous_count, 0)
+        reasoning, normal = parser_none.parse_non_stream("<think>plan</think>ok")
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(normal, "ok")
+
+        req_list = ChatCompletionRequest(
+            model="qwen3",
+            messages=[
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "<think>step 1"},
+                        {"type": "text", "text": "step 2"},
+                    ],
+                },
+            ],
+            continue_final_message=True,
+        )
+        parser_list = ReasoningParser("qwen3", request=req_list)
+        self.assertTrue(parser_list.detector.in_reasoning)
+        reasoning, normal = parser_list.parse_stream_chunk(" more</think>done")
+        self.assertEqual(reasoning, " more")
+        self.assertEqual(normal, "done")
+
+        req_mm = ChatCompletionRequest(
+            model="qwen3",
+            messages=[
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "<think>step 1"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "http://example.com/a.png"},
+                        },
+                    ],
+                },
+            ],
+            continue_final_message=True,
+        )
+        parser_mm = ReasoningParser("qwen3", request=req_mm)
+        self.assertEqual(parser_mm.detector.previous_content, "")
+        self.assertFalse(parser_mm.detector.in_reasoning)
+
     def test_force_nonempty_content_via_chat_template_kwargs(self):
         """Test that force_nonempty_content is passed via chat_template_kwargs."""
         from sglang.srt.entrypoints.openai.protocol import (

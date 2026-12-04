@@ -921,6 +921,7 @@ class ChatCompletionRequest(PDRoutingFields):
     # Set by an encoder that closed the final assistant turn's reasoning before
     # the continued text, so the continuation parses as answer text.
     _prompt_closed_reasoning: bool = PrivateAttr(default=False)
+    _continue_final_message_prefix: Optional[str] = PrivateAttr(default=None)
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
