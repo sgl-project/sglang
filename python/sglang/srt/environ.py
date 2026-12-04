@@ -2303,6 +2303,9 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # SM90 shifted Mega-mHC; CP prefill and decode/speculative verification.
+    SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL = EnvBool(False)
+    SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

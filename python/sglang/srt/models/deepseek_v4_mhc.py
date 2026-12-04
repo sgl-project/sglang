@@ -267,6 +267,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    is_decode: Optional[bool] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -306,6 +307,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    is_decode: Optional[bool] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -324,6 +326,7 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        is_decode=is_decode,
     )
 
 
@@ -784,18 +787,62 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig) -> bool:
-    """Opt-in single-pass Mega-mHC prefill.
-
-    SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
-    aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
-    Context-parallel prefill is unsupported on both.
-    """
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
+def mega_mhc_is_decode(forward_batch: Optional[ForwardBatch]) -> Optional[bool]:
+    """Classify speculative verification as decode, independent of padded rows."""
+    if forward_batch is None:
+        return None
+    mode = forward_batch.forward_mode
+    if mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2():
+        return True
+    if mode.is_extend():
         return False
+    return None
+
+
+def _can_use_mega_mhc(cfg: HcConfig, is_decode: Optional[bool]) -> bool:
+    platform = get_platform()
     if _is_hip:
-        return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
-    return get_platform().is_sm100
+        return (
+            is_decode is False
+            and envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
+            and not cfg.cp_prefill
+            and _is_gfx95_supported
+            and cfg.mult == 4
+            and cfg.hidden == 5120
+        )
+    if platform.is_sm100 and is_decode is False:
+        return envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() and not cfg.cp_prefill
+    if not (
+        platform.is_sm90
+        and cfg.pre_from_prev
+        and cfg.hidden == 5120
+        and cfg.mult == 4
+        and is_decode is not None
+    ):
+        return False
+    enabled = (
+        envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.get()
+        if is_decode
+        else envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL.get()
+    )
+    if not enabled:
+        return False
+    # The SM90 split-K heuristic changes reduction order with the row count.
+    if is_batch_invariant_mode_enabled():
+        return False
+    import deep_gemm
+
+    if 9 not in getattr(
+        getattr(deep_gemm, "mega_mhc", None), "supported_architectures", ()
+    ):
+        raise RuntimeError(
+            "SM90 MegaMHC was enabled but DeepGEMM does not advertise SM90 support. "
+            "Load a DeepGEMM build with mega_mhc.supported_architectures containing 9."
+        )
+    # CP attention and MoE have completed their collectives before this boundary.
+    # Residual, carried pre, and y share the same rank-local token ordering; all
+    # fused mHC operations are token-local and require no CP communication.
+    return True
 
 
 def _hip_flydsl_mega_mhc(
@@ -865,9 +912,13 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
-        and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
+        and _can_use_mega_mhc(
+            cfg,
+            next.is_decode
+            if next.is_decode is not None
+            else (False if next.extend else None),
+        )
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)

@@ -198,6 +198,7 @@ class HcReadCall(HcRead):
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
             extend=mhc.is_local_extend(self.batch),
+            is_decode=mhc.mega_mhc_is_decode(self.batch),
         )
 
     def _after_post(self, residual, norm):
