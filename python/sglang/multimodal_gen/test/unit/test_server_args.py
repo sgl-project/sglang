@@ -55,6 +55,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageLayeredPipelineConfig,
     QwenImagePipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
+    QwenImage21PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
     SanaWMPipelineConfig,
     SanaWMRealtimeConfig,
@@ -1147,6 +1150,27 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             )
 
         self.assertEqual(server_args.warmup_mode, "request")
+
+
+class TestRocmDefaultAttentionBackend(unittest.TestCase):
+    def _default_backend(self, *, gfx1151: bool) -> str | None:
+        platform = "sglang.multimodal_gen.runtime.platforms.current_platform"
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            mock_cuda_platform(),
+            patch(f"{platform}.is_cuda", return_value=False),
+            patch(f"{platform}.is_rocm", return_value=True),
+            patch(f"{platform}.is_gfx1151", return_value=gfx1151),
+        ):
+            return ServerArgs.from_dict(
+                {"model_path": "/data/my-model"}
+            ).attention_backend
+
+    def test_gfx1151_sets_no_global_default(self):
+        self.assertIsNone(self._default_backend(gfx1151=True))
+
+    def test_other_rocm_archs_keep_aiter(self):
+        self.assertEqual(self._default_backend(gfx1151=False), "aiter")
 
 
 class TestWarmupModeNormalization(unittest.TestCase):
@@ -2873,6 +2897,22 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                         args.residency_mode("transformer"), LAYERWISE_OFFLOAD
                     )
 
+    def test_auto_qwen_image_21_streams_a_dit_that_overflows_the_card(self):
+        """Whole-DiT offload OOMed with 16 GiB free; 24 GiB still holds it."""
+        for memory_gb, mode in ((16, LAYERWISE_OFFLOAD), (24, COMPONENT_OFFLOAD)):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    QwenImage21PipelineConfig(),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=7_140_000_000,
+                    kwargs={
+                        "model_path": "Qwen/Qwen-Image-2.1",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.residency_mode("transformer"), mode)
+
     def test_auto_sizes_the_dit_at_the_precision_it_loads_in(self):
         # 16B parameters fit a 48 GB card in BF16 but not in FP32
         for pipeline_config, kwargs in (
@@ -3413,6 +3453,35 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ["text_encoder", "image_encoder"],
         )
         self.assertFalse(args.vae_cpu_offload)
+
+    def test_explicit_kv_gather_degree_limits_auto_cfg_parallel(self):
+        # kv_gather_degree must equal the SP group left after CFG parallel.
+        qwen = (QwenImagePipelineConfig, "Qwen/Qwen-Image")
+        # SANA-WM also takes the automatic FSDP policy
+        sana_wm = (SanaWMPipelineConfig, "Efficient-Large-Model/SANA-WM_bidirectional")
+        cases = (
+            (*qwen, 4, 4, False, False),
+            (*qwen, 4, 2, True, False),
+            (*sana_wm, 2, 2, False, True),
+            (*sana_wm, 4, 2, True, True),
+        )
+        for config_cls, model_path, num_gpus, kv_gather_degree, cfg, fsdp in cases:
+            with self.subTest(
+                model_path=model_path, num_gpus=num_gpus, kv_gather=kv_gather_degree
+            ):
+                args = self._from_dict_with_pipeline_config(
+                    config_cls(),
+                    kwargs={
+                        "model_path": model_path,
+                        "num_gpus": num_gpus,
+                        "kv_gather_degree": kv_gather_degree,
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.enable_cfg_parallel, cfg)
+                self.assertEqual(args.use_fsdp_inference, fsdp)
+                self.assertEqual(args.sp_degree, kv_gather_degree)
 
     def test_auto_multi_gpu_zimage_base_prefers_fsdp(self):
         args = self._from_dict_with_pipeline_config(
