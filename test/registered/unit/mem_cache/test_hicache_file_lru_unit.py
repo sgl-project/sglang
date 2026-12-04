@@ -478,26 +478,19 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
         b.set("k1", _t(50))
         b.set("k2", _t(50))
 
-        # Now patch os.scandir and os.path.exists
         with (
             mock.patch("os.scandir") as mock_scandir,
-            mock.patch("os.path.exists") as mock_exists,
+            mock.patch("os.path.isfile", return_value=True) as mock_isfile,
         ):
-            mock_exists.return_value = True
-
-            # batch_exists_v2 for k1 and k2 should hit the metadata cache and NOT call os.scandir or os.path.exists
             res = b.batch_exists_v2(["k1", "k2"])
             self.assertEqual(res.kv_hit_pages, 2)
             mock_scandir.assert_not_called()
-            mock_exists.assert_not_called()
+            mock_isfile.assert_not_called()
 
-            # Querying "k3" (miss) should fall back to os.path.exists once but still NOT call os.scandir
             res = b.batch_exists_v2(["k3"])
-            self.assertEqual(
-                res.kv_hit_pages, 1
-            )  # since mock_exists returns True, k3 exists physically
+            self.assertEqual(res.kv_hit_pages, 1)
             mock_scandir.assert_not_called()
-            mock_exists.assert_called_once()
+            mock_isfile.assert_called_once()
 
 
 def _dcp_config(rank=0, tp=4, dcp=2, **overrides):
@@ -787,6 +780,40 @@ class TestDcpStorage(unittest.TestCase):
 
 
 class TestUncachedBatchExists(HiCacheFileLRUTestBase):
+    def test_directory_is_not_a_cached_file_prefix(self):
+        for existed_at_startup in (True, False):
+            with self.subTest(existed_at_startup=existed_at_startup):
+                root = tempfile.mkdtemp(dir=self.tmpdir)
+                config = _make_config(extra_config={"enable_metadata_cache": True})
+                colliding_path = os.path.join(root, "gap_testmodel_0_1.bin")
+                if existed_at_startup:
+                    os.mkdir(colliding_path)
+                backend = HiCacheFile(config, file_path=root)
+                if not existed_at_startup:
+                    os.mkdir(colliding_path)
+                for key in ("first", "later"):
+                    self.assertTrue(backend.set(key, _t(8)))
+                hits = backend.batch_exists_v2(["first", "gap", "later"])
+                self.assertEqual(hits.kv_hit_pages, 1)
+                self.assertFalse(backend.exists("gap"))
+                self.assertFalse(backend.metadata_cache.contains("gap_testmodel_0_1"))
+
+    def test_directory_is_not_a_unified_file_prefix(self):
+        for caching in (False, True):
+            with self.subTest(enable_metadata_cache=caching):
+                root = tempfile.mkdtemp(dir=self.tmpdir)
+                cfg = _make_config(extra_config={"enable_metadata_cache": caching})
+                cfg.unified_suffixes = ("unit-test",)
+                backend = HiCacheFile(cfg, file_path=root)
+                gap_stem = backend._get_component_keys("gap")[0]
+                os.mkdir(os.path.join(root, f"{gap_stem}.bin"))
+                for key in ("first", "later"):
+                    self.assertTrue(backend.set(key, _t(8)))
+                self.assertEqual(
+                    backend.batch_exists_v2(["first", "gap", "later"]).kv_hit_pages, 1
+                )
+                self.assertFalse(backend.exists("gap"))
+
     def test_lookup_only_checks_requested_component_files(self):
         b = self.make_backend(enable_metadata_cache=False)
         for key in ("k1", "k2", "k1.mamba"):
