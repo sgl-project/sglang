@@ -8,14 +8,18 @@ by 8, so the byte's seven exponent/mantissa bits placed at fp16 bits [13:7],
 with its sign at bit 15, are exactly ``value * 2**-8``, subnormals included.
 """
 
+import functools
+
 import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 
 
+@functools.cache
 def fp8_loads_from_bytes() -> bool:
-    """True on CUDA GPUs whose Triton has no FP8 types (before SM89)."""
+    """True on CUDA GPUs whose Triton has no FP8 types (before SM89). Cached: the
+    kernels' wrappers call it on every launch, decode included."""
     cuda = current_arch().cuda
     return cuda is not None and not cuda.is_sm_at_least(8, 9)
 
