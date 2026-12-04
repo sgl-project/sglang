@@ -913,6 +913,34 @@ class TestMinimaxM3OptionalAndWhitespace(CustomTestCase):
             segments, {"content": content, "owner": {"name": "Ann \n"}}
         )
 
+    def test_optional_null_is_null_whole_and_streamed(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="write_file">',
+            "<label>null",
+            "</label>",
+            "<ids>null",
+            "</ids>",
+            "<limit>null",
+            "</limit>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        self._assert_whole_and_streamed(
+            segments, {"label": None, "ids": None, "limit": None}
+        )
+
+    def test_optional_string_starting_like_null_stays_text(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="write_file">',
+            "<label>nullable",
+            "</label>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        self._assert_whole_and_streamed(segments, {"label": "nullable"})
+
 
 if __name__ == "__main__":
     unittest.main()

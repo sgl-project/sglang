@@ -315,9 +315,16 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         self._current_param_buffer += self._buffer[:end]
-        value = self._parse_parameter(
-            self._current_param_buffer, self._current_param_schema
-        )
+        if (
+            self._schema_permits_null(self._current_param_schema)
+            and self._current_param_buffer.strip() in NULL_STRINGS
+        ):
+            # Optional[List[...]] / Optional[Dict[...]] given a literal null.
+            value = None
+        else:
+            value = self._parse_parameter(
+                self._current_param_buffer, self._current_param_schema
+            )
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
         self._buffer = self._buffer[end + len(end_token) :]
         self._clear_current_param()
@@ -335,9 +342,21 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         self._stream_scalar_text(self._buffer[:end], calls)
         if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
-            if not self._current_string_started:
+            held = self._current_param_buffer
+            if (
+                not self._current_string_started
+                and (held in NULL_STRINGS or held == "")
+                and self._schema_permits_null(self._current_param_schema)
+            ):
+                # Matches _convert_leaf_value: a nullable string given null
+                # (or nothing) is JSON null, not the text "null".
+                self._append_stream_call(calls, "null")
+            else:
+                if not self._current_string_started:
+                    self._append_stream_call(
+                        calls, '"' + json.dumps(held, ensure_ascii=False)[1:-1]
+                    )
                 self._append_stream_call(calls, '"')
-            self._append_stream_call(calls, '"')
         else:
             value = self._convert_leaf_value(
                 self._current_param_buffer, self._current_param_schema
@@ -353,6 +372,16 @@ class MinimaxM3Detector(BaseFormatDetector):
             return
 
         if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
+            if not self._current_string_started and self._schema_permits_null(
+                self._current_param_schema
+            ):
+                # Hold text that could still turn out to be a null literal.
+                self._current_param_buffer += text
+                held = self._current_param_buffer
+                if any(n.startswith(held) for n in NULL_STRINGS):
+                    return
+                text = held
+                self._current_param_buffer = ""
             escaped = json.dumps(text, ensure_ascii=False)[1:-1]
             if self._current_string_started:
                 self._append_stream_call(calls, escaped)
@@ -486,6 +515,9 @@ class MinimaxM3Detector(BaseFormatDetector):
                     ):
                         return self._array_branch(branch)
         return schema
+
+    def _schema_permits_null(self, schema: Any) -> bool:
+        return "null" in self._schema_types(schema)
 
     def _schema_has_type(self, schema: Any, schema_types: Tuple[str, ...]) -> bool:
         return any(t in self._schema_types(schema) for t in schema_types)
