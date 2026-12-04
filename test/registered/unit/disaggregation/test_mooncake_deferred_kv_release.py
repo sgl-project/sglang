@@ -162,6 +162,8 @@ class TestMooncakeAbortNotification(
             session = f"decode-session-{i}"
             manager.decode_kv_args_table[session] = MagicMock(
                 requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
                 dst_aux_ptrs=[0] * 8,
                 dst_aux_item_lens=None,
             )
