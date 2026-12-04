@@ -1,7 +1,7 @@
 ---
 title: "MiMo-V2.5-Pro"
 metatags:
-  description: "Deploy MiMo-V2.5-Pro model with SGLang on 950PR/DT Series NPUs, including single-node PD mixed and PD disaggregation deployments."
+  description: "Deploy MiMo-V2.5-Pro model with SGLang on 950PR/DT Series NPUs, including single-node PD mixed deployment."
 ---
 
 ## Introduction
@@ -10,9 +10,11 @@ MiMo-V2.5-Pro is a 1.02T-parameter Mixture-of-Experts (MoE) model developed by X
 token. It combines hybrid Sliding Window Attention (SWA) with Global Attention, supports a 1M-token context length, is
 text-only, and includes a 3-layer multi-token prediction (MTP) head.
 
-This document demonstrates the deployment of MiMo-V2.5-Pro on the 950PR/DT Series (SoC name A5) using SGLang, including
-single-node PD mixed and PD disaggregation deployments, feature configuration, and performance optimization. The MXFP4
-checkpoint used in this document requires the 950PR/DT Series.
+This document describes MiMo-V2.5-Pro on the 950PR/DT Series (SoC name A5) using SGLang, including supported
+features, prerequisites, single-node PD mixed deployment, functional verification, and performance testing. The
+multi-node PD disaggregation deployment is documented in the
+[MiMo-V2.5-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro) page.
+The MXFP4 checkpoint used in this document requires the 950PR/DT Series.
 
 This document is validated and written based on the `cann9.2.0-950-B060` validated build. It is recommended to use this
 build or a later one.
@@ -22,11 +24,11 @@ build or a later one.
 | Feature                       | Example usage                                                                                 |
 |-------------------------------|-----------------------------------------------------------------------------------------------|
 | Tensor Parallelism            | `--tp-size 8`                                                                                 |
-| PD Disaggregation             | `--disaggregation-mode prefill` (on the prefill node)<br/>`--disaggregation-mode decode` (on the decode node),<br/>`--disaggregation-transfer-backend ascend` |
-| Expert Parallelism            | `--moe-a2a-backend deepep \`<br/>`--deepep-mode normal` (prefill) or `--deepep-mode low_latency` (decode) |
-| Sliding Window Attention      | `--swa-full-tokens-ratio 0.3` (prefill) or `--swa-full-tokens-ratio 0.1` (decode)             |
+| PD Disaggregation             | `--disaggregation-mode prefill` (on the prefill node)<br/>`--disaggregation-mode decode` (on the decode node)<br/>`--disaggregation-transfer-backend ascend` |
+| Expert Parallelism            | `--moe-a2a-backend deepep \`<br/>`--deepep-mode normal` (prefill), `--deepep-mode low_latency` (decode), or `--deepep-mode auto` (single-node PD mixed) |
+| Sliding Window Attention      | `--swa-full-tokens-ratio 0.3` (prefill and single-node PD mixed) or `--swa-full-tokens-ratio 0.1` (decode) |
 | Quantization                  | MXFP4 weights loaded from the checkpoint (950PR/DT Series only)                               |
-| Chunked Prefill               | `--chunked-prefill-size 16384` (prefill)                                                      |
+| Chunked Prefill               | `--chunked-prefill-size 16384` (prefill and single-node PD mixed)                             |
 | NPU Graph                     | enabled by default; control range via `--cuda-graph-bs-decode`; e.g., `--cuda-graph-bs-decode 1 2 4 8 12 16` |
 | Speculative Decoding          | `--speculative-algorithm DFLASH \`<br/>`--speculative-draft-model-path /path/to/draft-model-weights \`<br/>`--speculative-num-draft-tokens 8` |
 | Overlap Schedule              | `export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`                                                  |
@@ -62,20 +64,19 @@ For multi-node deployment, download the weights to a shared directory accessible
 
 - [XiaomiMiMo/MiMo-V2.5-Pro-FP4-DFlash](https://huggingface.co/XiaomiMiMo/MiMo-V2.5-Pro-FP4-DFlash)
   (MXFP4, 1.02T-parameter MoE)
-- The DFLASH draft weights are in the `dflash/` subdirectory of that checkpoint. The minimal scripts below
-  do not enable speculative decoding; to enable DFLASH, set `DRAFT_MODEL_PATH` to `<checkpoint>/dflash`
-  and add the speculative flags from the
+- The DFLASH draft weights are in the `dflash/` subdirectory of that checkpoint. The single-node script below
+  does not enable speculative decoding; to enable DFLASH, pass `<checkpoint>/dflash` through
+  `--speculative-draft-model-path` and add the other speculative flags from the
   [MiMo-V2.5-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro)
   page.
 
 <Info>
 The validated production configuration runs on one prefill node and one decode node, 8 cards each on the 950PR/DT
-Series (`--tp-size 8` per role). The MXFP4 checkpoint also fits on one 950PR/DT Series node (8 cards), but that
-single-node deployment supports only limited concurrency; see
+Series (`--tp-size 8` per role); see
+[Multi-node PD disaggregation deployment](#multi-node-pd-disaggregation-deployment). A single-node PD mixed
+deployment supports only limited concurrency; see
 [Single-node PD mixed deployment](#single-node-pd-mixed-deployment).
 </Info>
-
-For optimized configurations, see [Best practices](#best-practices), which may require additional cards or nodes.
 
 For the hardware specifications (memory per die and dies per card),
 see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
@@ -133,8 +134,7 @@ docker exec -it "$NAME" bash
 ### Single-node PD mixed deployment
 
 The MXFP4 checkpoint fits on one 950PR/DT Series node (8 cards) with `--tp-size 8`, so prefill and decode can run in the
-same instance. This is the minimal startup configuration; for the complete optimized configuration, see the
-[MiMo-V2.5-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro) page.
+same instance.
 
 ```shell
 # ============================================================
@@ -148,7 +148,21 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 export ASCEND_USE_FIA=1
+export HCCL_BUFFSIZE=300
+export HCCL_HOST_SOCKET_PORT_RANGE=auto
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
+export SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1
+export SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+
+export DEEPEP_HYBRID_DEPLOYMENT=1
+export DEEPEP_HCCL_BUFFSIZE=2500
+export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=0
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=4096
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
 
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
@@ -157,110 +171,26 @@ python3 -m sglang.launch_server \
     --attention-backend ascend \
     --device npu \
     --tp-size 8 \
+    --chunked-prefill-size 16384 \
+    --max-running-requests 32 \
+    --mem-fraction-static 0.85 \
+    --max-total-tokens 800000 \
     --swa-full-tokens-ratio 0.3 \
+    --cuda-graph-bs-decode 1 2 4 8 12 16 20 24 28 32 \
     --moe-a2a-backend deepep \
     --deepep-mode auto
 ```
 
-### Prefill-decode disaggregation deployment
+### Multi-node PD disaggregation deployment
 
-Prefill and decode run on separate 950PR/DT nodes, and the router fans out requests to both workers. Repeat the
-installation above on both nodes. The scripts below form the minimal startup configuration; for the complete optimized
-configuration, see the
-[MiMo-V2.5-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro) page.
-
-```shell
-# ============================================================
-# Before running, update the following variables:
-#   P_IP: prefill node IP address
-#   D_IP: decode node IP address
-#   MODEL_PATH: path to the model weights directory
-#   ASCEND_MF_STORE_URL: prefill node IP with port
-# ============================================================
-
-P_IP=('<your prefill ip>')
-D_IP=('<your decode ip>')
-MODEL_PATH=/path/to/model-weights
-export ASCEND_MF_STORE_URL="tcp://<your prefill ip>:24670"
-export ASCEND_MF_TRANSFER_PROTOCOL=device_urma
-
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
-
-export ASCEND_USE_FIA=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
-
-LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
-LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
-
-# prefill
-for i in "${!P_IP[@]}";
-do
-    if [[ "$LOCAL_HOST1" == "${P_IP[$i]}" || "$LOCAL_HOST2" == "${P_IP[$i]}" ]];
-    then
-        python3 -m sglang.launch_server \
-        --model-path ${MODEL_PATH} \
-        --disaggregation-mode prefill \
-        --host ${P_IP[$i]} --port 8000 \
-        --disaggregation-bootstrap-port 8998 \
-        --trust-remote-code \
-        --attention-backend ascend \
-        --device npu \
-        --tp-size 8 \
-        --swa-full-tokens-ratio 0.3 \
-        --moe-a2a-backend deepep \
-        --deepep-mode normal \
-        --disable-radix-cache \
-        --disaggregation-transfer-backend ascend
-        break
-    fi
-done
-
-# decode
-for i in "${!D_IP[@]}";
-do
-    if [[ "$LOCAL_HOST1" == "${D_IP[$i]}" || "$LOCAL_HOST2" == "${D_IP[$i]}" ]];
-    then
-        python3 -m sglang.launch_server \
-        --model-path ${MODEL_PATH} \
-        --disaggregation-mode decode \
-        --host ${D_IP[$i]} --port 8001 \
-        --trust-remote-code \
-        --attention-backend ascend \
-        --device npu \
-        --tp-size 8 \
-        --swa-full-tokens-ratio 0.1 \
-        --moe-a2a-backend deepep \
-        --deepep-mode low_latency \
-        --disable-radix-cache \
-        --disaggregation-transfer-backend ascend
-        break
-    fi
-done
-```
-
-```shell
-# ============================================================
-# Before running, replace the following placeholders:
-#   <your prefill ip>: prefill node IP address
-#   <your decode ip>: decode node IP address
-#   /path/to/model-weights: the MODEL_PATH the workers were launched with
-# ============================================================
-
-sgl-router \
-    --model-id /path/to/model-weights \
-    --no-tokenizer \
-    --worker-urls http://<your prefill ip>:8000 http://<your decode ip>:8001 \
-    --host 127.0.0.1 \
-    --port 6688
-```
+For the multi-node PD disaggregation deployment commands and benchmark data, see
+[MiMo-V2.5-Pro Best Practice — PD Disaggregation](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro#pd-disaggregation).
 
 ## Functional verification
 
-The launch command runs the server in the foreground (for PD disaggregation, run the worker and router commands in
-separate terminals). Loading the weights and capturing graphs takes a few minutes. Once the server prints
-`The server is fired up and ready to roll!` (for PD disaggregation, once both workers print it and the router is
-listening), open another terminal (or another `docker exec -it ${NAME} bash` session) and invoke the model:
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:6688/v1/chat/completions \
@@ -274,9 +204,8 @@ curl http://127.0.0.1:6688/v1/chat/completions \
 Expected result: an HTTP 200 response with the generated text containing "Paris".
 
 <Tip>
-The commands on this page assume `127.0.0.1:6688`: the server address for single-node PD mixed deployment, or the router
-address for PD disaggregation. If you started the service or router with a different `--host` or `--port`, replace the
-address accordingly.
+The commands on this page assume `127.0.0.1:6688`, the server address from the launch command above. If you started the
+service with a different `--host` or `--port`, replace the address accordingly.
 </Tip>
 
 For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),

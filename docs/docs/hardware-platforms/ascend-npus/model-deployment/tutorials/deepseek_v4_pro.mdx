@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek-V4-Pro"
 metatags:
-  description: "Deploy DeepSeek-V4-Pro model with SGLang on Ascend NPUs, including multi-node PD mixed deployment."
+  description: "Deploy DeepSeek-V4-Pro model with SGLang on Ascend NPUs: supported features, prerequisites, and the multi-node PD mixed best practice."
 ---
 
 ## Introduction
@@ -11,11 +11,13 @@ parameters with 49B active parameters per token. It uses hybrid CSA + HCA attent
 up to approximately 1M tokens. The model provides three reasoning modes (Non-think, Think High, and Think Max) and a
 DSML tool-call format.
 
-This document demonstrates the deployment of DeepSeek-V4-Pro on Ascend NPUs using SGLang, including multi-node PD mixed
-mode, feature configuration, and performance optimization.
+This document describes DeepSeek-V4-Pro on Ascend NPUs using SGLang, including supported features, prerequisites,
+functional verification, and performance testing. The multi-node PD mixed deployment is documented in the
+[DeepSeek-V4-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro)
+page.
 
-This document is validated and written based on the `cann9.2.0-a3-B060` validated build. It is recommended to use this
-build or a later one.
+This document is written based on the `cann9.2.0-a3-B060` validated build. It is recommended to use this build or a
+later one.
 
 ## Supported features
 
@@ -70,13 +72,9 @@ The best-practice benchmark and DSpark configuration were validated with the `08
 reproduce the best-practice numbers.
 
 <Info>
-The validated configuration deploys the 1.6T-parameter checkpoint across two A3 Series nodes (16 cards, 32 dies,
-`--tp-size 32`). Because the checkpoint spans both nodes, this page provides the multi-node PD mixed script and no
-single-node PD mixed script.
+The best-practice configuration deploys the 1.6T-parameter checkpoint across two A3 Series nodes (16 cards, 32 dies,
+`--tp-size 32`).
 </Info>
-
-The minimum recommended configuration is two A3 Series nodes (16 cards, 32 dies). For the validated optimal
-configuration and benchmark data, see [Best practices](#best-practices).
 
 For the hardware specifications (memory per die and dies per card),
 see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
@@ -133,65 +131,13 @@ docker exec -it "$NAME" bash
 
 ### Multi-node PD mixed deployment
 
-The 1.6T-parameter checkpoint runs across two A3 Series nodes (16 cards, 32 dies) with `--tp-size 32`. The script below
-is the minimal startup configuration; for the complete optimized configuration, see the
-[DeepSeek-V4-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro) page.
-
-```shell
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-#   NODE_IPS: IP addresses of each node in the cluster
-#   HCCL_SOCKET_IFNAME: network interface name for HCCL (may differ per node)
-#   GLOO_SOCKET_IFNAME: network interface name for Gloo (may differ per node)
-# ============================================================
-
-MODEL_PATH=/path/to/DeepSeek-V4-Pro-0813-w4a8
-NODE_IPS=('<your node1 ip>' '<your node2 ip>')
-
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
-
-# Uncomment and set these when the node has multiple network interfaces.
-# export HCCL_SOCKET_IFNAME=<network-interface>
-# export GLOO_SOCKET_IFNAME=<network-interface>
-export SGLANG_DSV4_FP4_EXPERTS=False
-export SGLANG_OPT_FP8_WO_A_GEMM=0
-export SGLANG_OPT_FUSE_WQA_WKV=0
-export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
-export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
-export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
-export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
-export SGLANG_OPT_USE_TILELANG_MHC_POST=False
-
-LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
-LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
-
-for i in "${!NODE_IPS[@]}";
-do
-    if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]];
-    then
-        python3 -m sglang.launch_server \
-        --model-path $MODEL_PATH \
-        --host ${NODE_IPS[$i]} --port 6688 \
-        --nnodes 2 \
-        --dist-init-addr ${NODE_IPS[0]}:5000 \
-        --node-rank $i \
-        --trust-remote-code \
-        --attention-backend ascend \
-        --device npu \
-        --tp-size 32 \
-        --quantization modelslim \
-        --dtype bfloat16
-        break
-    fi
-done
-```
+For the multi-node PD mixed deployment commands and benchmark data, see
+[DeepSeek-V4-Pro Best Practice — Multi-node PD Mixed On A3 Series](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro#multi-node-pd-mixed).
 
 ## Functional verification
 
-The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+The best-practice launch command runs the server in the foreground. Loading the weights and capturing graphs takes a
+few minutes. Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
 `docker exec -it ${NAME} bash` session) and invoke the model:
 
 ```shell
@@ -214,9 +160,9 @@ curl http://${HOST}:${PORT}/v1/chat/completions \
 Expected result: an HTTP 200 response with the generated text containing "Paris".
 
 <Tip>
-The service binds each node's IP address (`--host ${NODE_IPS[$i]}`) instead of `127.0.0.1`, and this page has no
-single-node launch command. Set `HOST` to the IP of the rank-0 node (the first entry in `NODE_IPS`) and send requests
-to that node. If you started the service with a different `--port`, replace `PORT` accordingly.
+The best-practice launch command binds each node to its own IP (`--host ${NODE_IPS[$i]}`) instead of `127.0.0.1`.
+Set `HOST` to the IP of the rank-0 node (the first entry in `NODE_IPS`) and send requests to that node. These commands
+use port `6688`; if you started the service with a different `--port`, replace `PORT` accordingly.
 </Tip>
 
 For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
