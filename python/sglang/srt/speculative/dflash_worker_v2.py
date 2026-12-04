@@ -1261,6 +1261,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
+            self._bind_hot_vocab()
             if self._runtime is not None:
                 sampler = self._runtime.draft_sampler(lm_head)
                 if sampler is not None:
@@ -1860,6 +1861,20 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return int(resolved_id)
 
+    def _bind_hot_vocab(self) -> None:
+        token_map = get_spec().speculative_token_map
+        if token_map is None or self.draft_model.hot_token_ids is not None:
+            return
+        from sglang.srt.speculative.spec_utils import load_token_map
+
+        self.draft_model.set_hot_vocab(torch.tensor(load_token_map(token_map)))
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft candidates restricted to %d hot tokens from %s.",
+                self.draft_model.hot_token_ids.numel(),
+                token_map,
+            )
+
     def _propose_selector_block(
         self,
         *,
@@ -1873,6 +1888,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_model = self.draft_model
         if draft_model.lm_head is None:
             draft_model.lm_head = lm_head
+            self._bind_hot_vocab()
 
         draft_hidden = draft_logits_output.hidden_states
         if draft_hidden is None:
