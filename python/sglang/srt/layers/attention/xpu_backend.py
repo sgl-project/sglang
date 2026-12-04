@@ -2052,13 +2052,36 @@ class XPUAttentionBackend(AttentionBackend):
             extend_seq_lens_tensor = getattr(spec_info, "extend_seq_lens_tensor", None)
             extend_seq_lens_cpu = getattr(spec_info, "extend_seq_lens_cpu", None)
             if extend_seq_lens_tensor is not None:
-                extend_seq_lens = extend_seq_lens_tensor[:bs].to(torch.int32)
+                raw_tensor = extend_seq_lens_tensor.to(torch.int32)
+                if raw_tensor.numel() < bs:
+                    extend_seq_lens = torch.zeros(
+                        (bs,),
+                        dtype=torch.int32,
+                        device=metadata.cu_seqlens_q.device,
+                    )
+                    extend_seq_lens[: raw_tensor.numel()].copy_(raw_tensor)
+                else:
+                    extend_seq_lens = raw_tensor[:bs]
             elif extend_seq_lens_cpu is not None:
-                extend_seq_lens = torch.as_tensor(
-                    extend_seq_lens_cpu[:bs],
-                    dtype=torch.int32,
-                    device=metadata.cu_seqlens_q.device,
-                )
+                if len(extend_seq_lens_cpu) < bs:
+                    extend_seq_lens = torch.zeros(
+                        (bs,),
+                        dtype=torch.int32,
+                        device=metadata.cu_seqlens_q.device,
+                    )
+                    extend_seq_lens[: len(extend_seq_lens_cpu)].copy_(
+                        torch.as_tensor(
+                            extend_seq_lens_cpu,
+                            dtype=torch.int32,
+                            device=metadata.cu_seqlens_q.device,
+                        )
+                    )
+                else:
+                    extend_seq_lens = torch.as_tensor(
+                        extend_seq_lens_cpu[:bs],
+                        dtype=torch.int32,
+                        device=metadata.cu_seqlens_q.device,
+                    )
             else:
                 extend_seq_lens = torch.full(
                     (bs,),
@@ -2069,7 +2092,7 @@ class XPUAttentionBackend(AttentionBackend):
             metadata.max_seq_len_q = (
                 int(max(extend_seq_lens_cpu[:bs], default=q_len_per_req))
                 if extend_seq_lens_cpu
-                else q_len_per_req
+                else int(extend_seq_lens.max().item())
             )
             metadata.cu_seqlens_q[0] = 0
             metadata.cu_seqlens_q[1 : bs + 1].copy_(

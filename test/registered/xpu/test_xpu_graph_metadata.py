@@ -1299,6 +1299,25 @@ class TestXPUGraphMetadata(CustomTestCase):
             torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 9], dtype=torch.int32))
         )
 
+        # Replay with unpadded extend_seq_lens_tensor (length 2 < bs 3)
+        draft_extend_unpadded = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([22, 33, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3], dtype=torch.int32),
+                extend_seq_lens_cpu=[2, 3],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_unpadded, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 3)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 5], dtype=torch.int32))
+        )
+
         # 3. Switching back to plain DECODE:
         # First replay bs=1, which must fully restore the underlying identity ramp.
         plain_decode_bs1 = SimpleNamespace(
@@ -1382,7 +1401,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             if torch.xpu.is_available():
                 self.assertTrue(xpu_gr._fake_ops_registered)
 
-            # 3. Prefill BCG tensor buffer allocation, copy, and slicing
+            # 3a. Prefill BCG tensor buffer allocation, copy, and slicing
             out_tokens = torch.ones((16, 8), dtype=torch.float32)
             self.assertEqual(bcg_backend._output_rows(out_tokens, 16), 16)
             buf = bcg_backend._alloc_full_buffer(out_tokens, 16)
@@ -1392,6 +1411,31 @@ class TestXPUGraphMetadata(CustomTestCase):
             sliced = bcg_backend._slice_output(buf, 10)
             self.assertEqual(sliced.shape, (10, 8))
             self.assertTrue(torch.all(sliced == 3.0).item())
+
+            # 3b. Decode BCG LogitsProcessorOutput buffer allocation, copy, and slicing
+            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+            out_logits = LogitsProcessorOutput(
+                next_token_logits=shared_logits_buf[:4],
+                hidden_states=torch.ones((12, 8), dtype=torch.float32),
+            )
+            self.assertEqual(bcg_backend._output_rows(out_logits, 4), 4)
+            buf_logits = bcg_backend._alloc_full_buffer(out_logits, 4)
+            self.assertIsInstance(buf_logits, LogitsProcessorOutput)
+            self.assertEqual(
+                buf_logits.next_token_logits.data_ptr(), shared_logits_buf.data_ptr()
+            )
+            self.assertEqual(buf_logits.next_token_logits.shape, (4, 16))
+            self.assertEqual(buf_logits.hidden_states.shape, (12, 8))
+            live_logits = LogitsProcessorOutput(
+                next_token_logits=shared_logits_buf[:2],
+                hidden_states=torch.full((6, 8), 7.0, dtype=torch.float32),
+            )
+            bcg_backend._copy_output_to_buffer(live_logits, buf_logits, 2)
+            sliced_logits = bcg_backend._slice_output(buf_logits, 2)
+            self.assertEqual(sliced_logits.next_token_logits.shape, (2, 16))
+            self.assertEqual(sliced_logits.hidden_states.shape, (6, 8))
+            self.assertTrue(torch.all(sliced_logits.hidden_states == 7.0).item())
 
             # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
             full_backend.cleanup()

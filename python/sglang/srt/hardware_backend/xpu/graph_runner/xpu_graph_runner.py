@@ -156,7 +156,8 @@ def register_fake_ops() -> None:
             tensor.shape, tensor.stride(), dtype=tensor.dtype, device=tensor.device
         ),
     )
-    _fake_ops_registered = True
+    if any(n.startswith("sgl_kernel::") for n in all_op_names):
+        _fake_ops_registered = True
 
 
 def init_xpu_graph_runtime(owner: Optional[object] = None) -> None:
