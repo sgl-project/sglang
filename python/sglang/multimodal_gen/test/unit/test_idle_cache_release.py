@@ -10,6 +10,9 @@ import pytest
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_module
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+from sglang.multimodal_gen.runtime.managers.memory_managers.runtime_residency import (
+    RuntimeResidencyGovernor,
+)
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -40,6 +43,7 @@ def worker(monkeypatch):
     worker = GPUWorker.__new__(GPUWorker)
     worker.defer_cache_release = False
     worker._cache_release_due = None
+    worker._runtime_residency = RuntimeResidencyGovernor()
     worker.is_output_rank = True
     worker._materialize_output_transport = lambda *args: None
     worker._record_output_peak_memory = lambda *args, **kwargs: None
