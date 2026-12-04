@@ -17,7 +17,7 @@ import time
 import mlx.core as mx
 import numpy as np
 import torch
-from mlx_lm.models.gated_delta import gated_delta_kernel, normalize_qk
+from mlx_lm.models.gated_delta import gated_delta_kernel
 
 from sglang.kernels.ops.attention.linear.gdn_mps import gated_delta_rule_mps
 
@@ -80,7 +80,10 @@ def _mlx_arrays(tensors, batch, seq_len):
     q, k, v, a, b = (mx.array(t) for t in (q, k, v, a, b))
     g = mx.exp(-mx.exp(A_log) * mx.log(1 + mx.exp(a + dt_bias)))
     beta = mx.sigmoid(b)
-    q, k = normalize_qk(q, k, inv_scale=q.shape[-1] ** -0.5, eps=1e-6)
+    # L2-normalize each head and fold the attention scale into Q.
+    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6)
+    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    q = q * (q.shape[-1] ** -0.5)
     return q, k, v, g, beta, state
 
 

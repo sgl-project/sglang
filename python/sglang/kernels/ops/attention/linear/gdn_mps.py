@@ -89,7 +89,7 @@ def _conv_group(threads: int) -> int:
     return min(_CONV_GROUP_SIZE, threads)
 
 
-def _conv_args(x, conv_states, weight, bias, width):
+def _conv_args(x, weight, bias, width):
     if not 2 <= width <= 4:
         raise ValueError(f"conv width {width} outside the supported 2..4")
     if x.stride(-1) != 1:
@@ -118,11 +118,11 @@ def causal_conv1d_update_mps(
     """
     batch, channels = x.shape
     width = weight.shape[-1]
-    x, weight, bias, has_bias = _conv_args(x, conv_states, weight, bias, width)
-    lib = _conv_lib(x.dtype, conv_states.dtype, weight.dtype, width, has_bias)
+    x, weight, bias, has_bias = _conv_args(x, weight, bias, width)
     y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if batch * channels == 0:
         return y
+    lib = _conv_lib(x.dtype, conv_states.dtype, weight.dtype, width, has_bias)
     lib.gdn_conv1d_update(
         x,
         conv_states,
@@ -156,11 +156,11 @@ def causal_conv1d_varlen_mps(
     """
     num_tokens, channels = x.shape
     width = weight.shape[-1]
-    x, weight, bias, has_bias = _conv_args(x, conv_states, weight, bias, width)
-    lib = _conv_lib(x.dtype, conv_states.dtype, weight.dtype, width, has_bias)
+    x, weight, bias, has_bias = _conv_args(x, weight, bias, width)
     y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if num_tokens == 0 or cache_indices.numel() == 0:
         return y.zero_()
+    lib = _conv_lib(x.dtype, conv_states.dtype, weight.dtype, width, has_bias)
     slots = _i32(cache_indices)
     qsl = _i32(query_start_loc)
     initial = _flags(has_initial_state)
