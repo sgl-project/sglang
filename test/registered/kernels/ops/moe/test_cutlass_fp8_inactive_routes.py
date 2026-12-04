@@ -895,8 +895,8 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                         )
 
     def test_native_fp8_padding_survives_graph_replay(self):
-        if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
-            self.skipTest("CUTLASS block FP8 requires SM90, SM100 or SM120")
+        if torch.cuda.get_device_capability()[0] not in (9, 12):
+            self.skipTest("CUTLASS block FP8 requires SM90 or SM120")
         self._check_native()
 
     def _check_native(self):

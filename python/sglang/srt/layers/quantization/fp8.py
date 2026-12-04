@@ -1842,11 +1842,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
             )
             assert self.block_quant, "cutlass_fp8 MoE requires block quantization"
-            assert (
-                get_platform().is_sm100
-                or get_platform().is_sm90
-                or get_platform().is_sm120
-            ), "cutlass_fp8 MoE requires SM90, SM100, or SM120 GPUs"
+            assert get_platform().is_sm90 or get_platform().is_sm120, (
+                "cutlass_fp8 MoE requires SM90 or SM120 GPUs"
+            )
 
     @staticmethod
     def is_deepgemm_moe_runner_backend_enabled(
