@@ -694,7 +694,7 @@ class SchedulerPPMixin:
 
     def _pp_retract_microbatches(self: Scheduler) -> None:
         """Retract the requests of every micro-batch, none of them in flight."""
-        self._retract_batches(list(zip(self.running_mbs, self.last_mbs)))
+        self._retract_batches(list(self.running_mbs))
         for mb_id in range(self.pp_loop_size):
             self.last_mbs[mb_id] = None
         self.last_batch = None

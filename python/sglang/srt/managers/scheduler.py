@@ -341,6 +341,7 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
     SchedulerRecvSkipper,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
+    PAUSE_RETRACTED_KINDS,
     IndexedReqList,
     KeyedReqList,
     ListKind,
@@ -7054,66 +7055,41 @@ class Scheduler(
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
         self._start_pause_window()
-        self._retract_batches([(self.running_batch, self.last_batch)])
+        self._retract_batches([self.running_batch])
         self.last_batch = None
         self.cur_batch_for_debug = None
         self._publish_paused_state()
 
-    def _retract_batches(
-        self, batches: List[Tuple[ScheduleBatch, Optional[ScheduleBatch]]]
-    ) -> None:
-        """Retract every request that holds KV, once for the whole pause; `batches`
-        holds one `(running_batch, last_batch)` pair per PP micro-batch, none in
-        flight. PD prefill keeps the chunked request and a prefill already handed
-        to transfer."""
-        retract_reqs = []
-        for running_batch, last_batch in batches:
-            retract_reqs += [r for r in running_batch.reqs if not r.finished()]
-            if (
-                last_batch is not None
-                and last_batch.forward_mode.is_extend()
-                # A running batch that DP attention converted to extend is
-                # last_batch itself; its requests are already listed above.
-                and last_batch is not running_batch
-                # Skip merge for disagg prefill: completed prefill requests are
-                # already in disagg_prefill_transfer_queue. Merging them into
-                # running_batch leaks them, since the prefill event loop never
-                # calls update_running_batch to clean them up.
-                and self.disaggregation_mode != DisaggregationMode.PREFILL
-            ):
-                retract_reqs += [r for r in last_batch.reqs if not r.finished()]
-
-        # In disagg-PREFILL, keep a live mid-chunk chunked_req rather than retract it:
-        # freeing its KV under a live disagg KV-sender crashes move_bootstrapped or
-        # sends freed/reused KV to decode. Kept, it resumes prefill after the pause.
-        # TODO(disagg-prefill-retract): tear the sender down (abort + release metadata
-        # buffer + reset pending_bootstrap) before freeing KV, then retract for real.
-        # Until then a weight-update pause leaves stale-weight prefix KV (off-policy).
-        if (
-            self.chunked_req is not None
-            and not self.chunked_req.finished()
-            and self.disaggregation_mode != DisaggregationMode.PREFILL
-        ):
-            retract_reqs.append(self.chunked_req)
-
-        if self.hisparse_coordinator is not None:
-            # Only a running loop moves a staged request on;
-            # the whole queue, so TP ranks agree.
-            retract_reqs += list(self.hisparse_coordinator.ack_staging_queue)
-
-        if self.dllm_config is not None:
-            # A dLLM request keeps its row between rounds.
-            retract_reqs += [
-                r for r in self.dllm_manager.waiting_queue if r.kv.holds_kv
-            ]
-
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
-            # Transferred requests wait for a slot holding their row and KV;
-            # retract them too, so their KV is rebuilt under the new weights.
-            retract_reqs += [r for r in self.waiting_queue if r.kv.holds_kv]
-
-        # The chunked, a staged or a dLLM request may also sit in a batch.
-        retract_reqs = list(dict.fromkeys(retract_reqs))
+    def _retract_batches(self, running_batches: List[ScheduleBatch]) -> None:
+        """Retract every request that holds KV, once for the whole pause and
+        oldest first; `running_batches` holds one running batch per PP
+        micro-batch, none in flight. PD prefill keeps the chunked request and a
+        prefill already handed to transfer."""
+        kinds = PAUSE_RETRACTED_KINDS
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # In disagg-PREFILL, keep a live mid-chunk chunked_req rather than
+            # retract it: freeing its KV under a live disagg KV-sender crashes
+            # move_bootstrapped or sends freed/reused KV to decode. Kept, it resumes
+            # prefill after the pause.
+            # TODO(disagg-prefill-retract): tear the sender down (abort + release
+            # metadata buffer + reset pending_bootstrap) before freeing KV, then
+            # retract for real. Until then a weight-update pause leaves
+            # stale-weight prefix KV (off-policy).
+            # A launched prefill is handed to its KV sender, as is one already in
+            # the transfer queue: neither is retracted.
+            kinds = kinds - {ListKind.CHUNKED, ListKind.PREFILL_LAUNCHED}
+        lists = self.request_lists()
+        # Walked in ListKind order, so ranks break an arrival tie alike.
+        retract_reqs = sorted(
+            (
+                req
+                for kind in ListKind
+                if kind in kinds
+                for req in lists.get(kind, ())
+                if req.kv.holds_kv and not req.finished()
+            ),
+            key=lambda req: req.time_stats.scheduler_recv_time,
+        )
 
         if self.decode_offload_manager is not None:
             # Pending offload copies may still read the device KV that retraction frees,
@@ -7124,7 +7100,7 @@ class Scheduler(
             reqs_to_abort = retract_all(
                 reqs=retract_reqs, request_retirer=self.request_retirer
             )
-        for running_batch, _ in batches:
+        for running_batch in running_batches:
             # Empties the batch through filter_batch so a beam tail goes with the reqs.
             running_batch.filter_batch(keep_indices=[])
             running_batch.batch_is_full = False
