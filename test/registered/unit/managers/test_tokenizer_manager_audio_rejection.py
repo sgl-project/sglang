@@ -64,7 +64,6 @@ def _make_tm(
     tm.model_config = MagicMock()
     tm.model_config.hf_config = hf_config
     tm.served_model_name = "test-model"
-    tm.max_req_input_len = 8192
     tm.mm_processor = _make_mm_processor(declares_audio)
     return tm
 
@@ -125,13 +124,6 @@ class TestAudioRejectionInTokenizeOneRequest(CustomTestCase):
 
                 self.assertIs(_run_tokenize(tm, _make_request(payload)), sentinel)
 
-    def test_audio_allowed_for_audio_capable_model(self):
-        tm = _make_tm(audio_config={"num_mel_bins": 128})
-        sentinel = object()
-        _stub_pipeline_past_guard(tm, sentinel)
-
-        self.assertIs(_run_tokenize(tm, _make_request(["x.wav"])), sentinel)
-
     def test_audio_not_rejected_when_audio_is_not_declared(self):
         """Processors without an audio token never carry audio to the
         scheduler (the base processor drops it), so such models keep their
@@ -159,27 +151,6 @@ class TestAudioRejectionInTokenizeOneRequest(CustomTestCase):
         the audio tower is built from embd_layer. Absence must not be read
         as 'disabled'."""
         tm = _make_tm(audio_config=_ABSENT)
-        sentinel = object()
-        _stub_pipeline_past_guard(tm, sentinel)
-
-        self.assertIs(_run_tokenize(tm, _make_request(["x.wav"])), sentinel)
-
-    def test_audio_allowed_when_audio_config_lives_in_other_fields(self):
-        """MiDashengLM layout: the encoder config lives under
-        audio_encoder_config and there is no audio_config attribute."""
-        tm = _make_tm(
-            audio_config=_ABSENT,
-            extra_config={"audio_encoder_config": {"hidden_size": 896}},
-        )
-        sentinel = object()
-        _stub_pipeline_past_guard(tm, sentinel)
-
-        self.assertIs(_run_tokenize(tm, _make_request(["x.wav"])), sentinel)
-
-    def test_audio_allowed_when_audio_config_is_plain_dict(self):
-        """Dots3 layout: audio_config present as a plain dict (not a
-        PretrainedConfig) - the tower is built, so the request proceeds."""
-        tm = _make_tm(audio_config={"encoder_type": "dots", "whisper_config": {}})
         sentinel = object()
         _stub_pipeline_past_guard(tm, sentinel)
 

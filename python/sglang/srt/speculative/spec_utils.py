@@ -3,9 +3,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
 from huggingface_hub import snapshot_download
@@ -28,7 +27,6 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import mambaish_config
-from sglang.srt.constrained.base_grammar_backend import GrammarMask
 from sglang.srt.distributed.parallel_state import (
     get_self_pp_group,
     patch_pipeline_parallel_group,
@@ -57,7 +55,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.common import fast_topk
-from sglang.srt.utils.device import async_d2h as _async_d2h
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
@@ -66,12 +63,10 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 if TYPE_CHECKING:
-    from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 
 if _is_cuda:
@@ -123,13 +118,13 @@ def fast_sample(
     probs: torch.Tensor,
     num_samples: int = 1,
     *,
-    sampling_seed: Optional[torch.Tensor] = None,
+    sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
 ):
     """Draw from ``probs`` with the exponential-race form of Gumbel-max.
 
-    When ``sampling_seed`` is provided, derive one exponential variate per
+    When ``sampling_seeds`` is provided, derive one exponential variate per
     request, position, draft step, and vocabulary entry with ``murmur_hash32``.
     This makes draft proposals reproducible under batch reordering and CUDA
     graph replay. The midpoint uint32 mapping stays strictly inside ``(0, 1)``,
@@ -139,18 +134,18 @@ def fast_sample(
     Set ``SGLANG_OPT_USE_GUMBEL_SAMPLE=0`` to make that path fall back to
     ``torch.multinomial``.
     """
-    if sampling_seed is not None:
+    if sampling_seeds is not None:
         if positions is None:
             raise ValueError("positions are required for deterministic fast_sample")
-        if sampling_seed.shape != positions.shape:
+        if sampling_seeds.shape != positions.shape:
             raise ValueError(
-                "sampling_seed and positions must have matching shapes, got "
-                f"{sampling_seed.shape} and {positions.shape}"
+                "sampling_seeds and positions must have matching shapes, got "
+                f"{sampling_seeds.shape} and {positions.shape}"
             )
-        if sampling_seed.numel() != probs.shape[0]:
+        if sampling_seeds.numel() != probs.shape[0]:
             raise ValueError(
-                "sampling_seed must have one value per probability row, got "
-                f"{sampling_seed.numel()} seeds for {probs.shape[0]} rows"
+                "sampling_seeds must have one value per probability row, got "
+                f"{sampling_seeds.numel()} seeds for {probs.shape[0]} rows"
             )
 
         from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
@@ -167,7 +162,7 @@ def fast_sample(
 
         # Encode (draft_step, token_id) in the uint32 column block instead of
         # altering the request seed; step zero retains its established stream.
-        salted_seed = sampling_seed + _DRAFT_GUMBEL_SEED_SALT
+        salted_seed = sampling_seeds + _DRAFT_GUMBEL_SEED_SALT
         col_indices = torch.arange(
             col_offset,
             col_offset + vocab_size,
@@ -252,7 +247,7 @@ def sample_draft_proposal(
     temperatures: torch.Tensor,
     top_ks: Optional[torch.Tensor] = None,
     *,
-    sampling_seed: Optional[torch.Tensor] = None,
+    sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
     fused: bool = False,
@@ -284,7 +279,7 @@ def sample_draft_proposal(
     topk_p, topk_index = fast_sample(
         probs,
         num_samples=1,
-        sampling_seed=sampling_seed,
+        sampling_seeds=sampling_seeds,
         positions=positions,
         draft_step=draft_step,
     )
@@ -354,21 +349,16 @@ def check_simulate_acc_token_mode() -> None:
         )
 
 
-TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
-
-
-def draft_kv_indices_buffer_width(
-    num_seqs: int, topk: int, max_context_len: int
-) -> int:
+def draft_kv_indices_buffer_width(num_seqs: int, topk: int, max_kv_len: int) -> int:
     """Per-step row width of the EAGLE draft-decode kv_indices buffer.
 
-    num_seqs * topk branches each attend up to max_context_len KV slots; the topk
+    num_seqs * topk branches each attend up to max_kv_len KV slots; the topk
     factor is mandatory -- dropping it under-allocates and overflows the row (#27338, #27460).
     """
-    assert num_seqs * topk * max_context_len < 2**31, (
+    assert num_seqs * topk * max_kv_len < 2**31, (
         "kv_indices flat offset would overflow int32; reduce batch/topk/context"
     )
-    return num_seqs * topk * max_context_len
+    return num_seqs * topk * max_kv_len
 
 
 def draft_kv_indices_used_len(
@@ -740,227 +730,6 @@ def generate_simulated_accept_index_device(
         )
     )
     return sim_accept_index
-
-
-def traverse_tree(
-    retrieve_next_token: torch.Tensor,
-    retrieve_next_sibling: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    grammar: BaseGrammarObject,
-    allocate_token_bitmask: torch.Tensor,
-    vocab_size: Optional[int] = None,
-):
-    """
-    Traverse the tree constructed by the draft model to generate the logits mask.
-    """
-    assert (
-        retrieve_next_token.shape == retrieve_next_sibling.shape == draft_tokens.shape
-    )
-
-    def dfs(
-        curr: int,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        parent_pos: int,
-    ):
-        if curr == 0:
-            # the first token generated by the target model, and thus it is always
-            # accepted from the previous iteration
-            is_accepted = True
-        else:
-            parent_bitmask = allocate_token_bitmask[parent_pos]
-            current_token = draft_tokens[curr]
-            if vocab_size and current_token >= vocab_size:
-                is_accepted = False
-            else:
-                # 32 boolean bitmask values are packed into 32-bit integers
-                is_accepted = (
-                    parent_bitmask[current_token // 32] & (1 << (current_token % 32))
-                ) != 0
-
-        if is_accepted:
-            if curr != 0:
-                # Accept the current token
-                try:
-                    grammar.accept_token(int(draft_tokens[curr]))
-                except ValueError:
-                    # The matcher can reject a draft token that passed the parent
-                    # mask row (mask/matcher desync, e.g. a disagg retracted-request
-                    # double-accept). Clear it in the parent row so verify won't
-                    # accept it, and prune this branch rather than raising to -- and
-                    # killing -- the scheduler. The accept failed, so the grammar is
-                    # still at the parent state; no rollback is owed for this node.
-                    parent_bitmask[int(current_token) // 32] &= ~(
-                        1 << (int(current_token) % 32)
-                    )
-                    is_accepted = False
-            if is_accepted:
-                if not grammar.is_terminated():
-                    # Generate the bitmask for the current token
-                    grammar.fill_vocab_mask(allocate_token_bitmask, curr)
-                    if retrieve_next_token[curr] != -1:
-                        # Visit the child node
-                        dfs(
-                            int(retrieve_next_token[curr]),
-                            retrieve_next_token,
-                            retrieve_next_sibling,
-                            curr,
-                        )
-
-                if curr != 0:
-                    # Rollback the current token
-                    grammar.rollback(1)
-
-        if retrieve_next_sibling[curr] != -1:
-            # Visit the sibling node
-            dfs(
-                int(retrieve_next_sibling[curr]),
-                retrieve_next_token,
-                retrieve_next_sibling,
-                parent_pos,
-            )
-
-    dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
-
-
-def generate_token_bitmask(
-    reqs: List[Req],
-    retrieve_next_token_cpu: torch.Tensor,
-    retrieve_next_sibling_cpu: torch.Tensor,
-    draft_tokens_cpu: torch.Tensor,
-    vocab_size: int,
-) -> Tuple[Optional[torch.Tensor], Optional[BaseGrammarObject]]:
-    """
-    Generate the logit mask for structured output.
-    Draft model's token can be either valid or invalid with respect to the grammar.
-    We need to perform DFS to
-    1. figure out which tokens are accepted by the grammar.
-    2. if so, what is the corresponding logit mask.
-    """
-
-    num_draft_tokens = draft_tokens_cpu.shape[-1]
-
-    allocate_token_bitmask = None
-    assert len(reqs) == retrieve_next_token_cpu.shape[0]
-    grammar = None
-    for i, req in enumerate(reqs):
-        if req.grammar is not None:
-            if allocate_token_bitmask is None:
-                allocate_token_bitmask = req.grammar.allocate_vocab_mask(
-                    vocab_size=vocab_size,
-                    batch_size=draft_tokens_cpu.numel(),
-                    device="cpu",
-                )
-            grammar = req.grammar
-            s = time.perf_counter()
-            traverse_tree(
-                retrieve_next_token_cpu[i],
-                retrieve_next_sibling_cpu[i],
-                draft_tokens_cpu[i],
-                req.grammar,
-                allocate_token_bitmask[
-                    i * num_draft_tokens : (i + 1) * num_draft_tokens
-                ],
-                vocab_size=vocab_size,
-            )
-            tree_traverse_time = time.perf_counter() - s
-            if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
-                logger.warning(
-                    f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req.grammar}"
-                )
-
-    return allocate_token_bitmask, grammar
-
-
-class GrammarTree:
-    """The verify tree the grammar bitmask is built over, on the host.
-
-    ``from_device`` starts an async copy, so build it before the target verify
-    launch; ``from_host`` is for algorithms that build the tree there (NGRAM).
-    """
-
-    def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
-        self._host = host
-        self._done = done_event
-
-    @classmethod
-    def from_device(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> GrammarTree:
-        tensors = (retrieve_next_token, retrieve_next_sibling, draft_token)
-        host = tuple(_async_d2h(t) for t in tensors)
-        # Sources may be mixed -- an algorithm can synthesize part of the tree on
-        # the host -- so the event has to key off whichever one is on device.
-        device = next((t.device for t in tensors if t.device.type != "cpu"), None)
-        if device is None:
-            return cls(host, None)
-        done = torch.get_device_module(device).Event()
-        done.record()
-        return cls(host, done)
-
-    @classmethod
-    def from_host(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> GrammarTree:
-        return cls((retrieve_next_token, retrieve_next_sibling, draft_token), None)
-
-    @classmethod
-    def from_linear_chain(cls, verify_ids_2d: torch.Tensor) -> GrammarTree:
-        """Degenerate tree for chain-verify algorithms: node i's only child is i + 1.
-
-        ``verify_ids_2d`` is (bs, chain_len) with column 0 the already-committed
-        token, so mask rows line up with the target's logits rows one-for-one.
-        Only the ids need a copy; the links are fixed by the shape.
-        """
-        bs, chain_len = verify_ids_2d.shape
-        next_token = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        next_token[:, :-1] = torch.arange(1, chain_len, dtype=torch.int64)
-        next_sibling = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        return cls.from_device(next_token, next_sibling, verify_ids_2d)
-
-    def resolve(self) -> Tuple[torch.Tensor, ...]:
-        if self._done is not None:
-            self._done.synchronize()
-        return self._host
-
-
-def build_grammar_vocab_mask(
-    *,
-    reqs: List[Req],
-    tree: GrammarTree,
-    sampling_info: SamplingBatchInfo,
-    device,
-    barrier: Optional[Callable[[], None]],
-) -> Optional[GrammarMask]:
-    """Build the constrained-decoding bitmask over a verify tree and stage it on device.
-
-    Call it after the target verify launch -- every step here is host work, so it all
-    overlaps that forward. ``barrier`` advances the previous batch's FSM over its
-    committed tokens, which the traversal then reads, so it has to run first.
-    """
-    if barrier is not None:
-        barrier()
-    vocab_mask, grammar = generate_token_bitmask(
-        reqs,
-        *tree.resolve(),
-        sampling_info.vocab_size,
-    )
-    if vocab_mask is None:
-        return None
-
-    # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
-    # order keeps the copy ahead of the sampler's apply_vocab_mask.
-    vocab_mask = vocab_mask.to(device, non_blocking=True)
-    # Otherwise the extend stage's leftover mask is applied instead.
-    sampling_info.grammar_mask = None
-    return GrammarMask(grammar, vocab_mask)
 
 
 def load_token_map(token_map_path: str) -> List[int]:
@@ -1487,7 +1256,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
             mamba_track_grid(batch.tree_cache.page_size),
             max_speculative_num_draft_tokens(),
         )
-    if batch.spec_algorithm.is_dflash_family():
+    if batch.spec_algorithm.uses_block_verify():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
         from sglang.srt.speculative.uno_info import UnoDraftInput

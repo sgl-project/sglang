@@ -111,19 +111,24 @@ class Memory(msgspec.Struct):
         Arg(help="Enable hierarchical cache", aliases=["--enable-hicache"]),
     ] = False
     hicache_host_memory_mode: A[
-        str,
+        Optional[str],
         Arg(
-            help="Whether host memory is a persistent HiCache tier (cache) or a transient staging buffer between GPU and the storage backend (buffer_only). buffer_only requires --hicache-storage-backend.",
+            help="Whether host memory is a persistent HiCache tier (cache) or a transient staging buffer between GPU and the storage backend (buffer_only). buffer_only requires --hicache-storage-backend. Defaults to cache, or to buffer_only on a GPU that shares memory with the host (e.g. GB10) when a storage backend is set.",
             choices=["cache", "buffer_only"],
+            resolvable=True,
+            fallback="cache",
         ),
-    ] = "cache"
+    ] = None
     hicache_ratio: A[
         Optional[float],
         "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
     ] = None
     hicache_size: A[
         int,
-        "The size of host KV cache memory pool in gigabytes. Overrides --hicache-ratio in either host memory mode.",
+        Arg(
+            help="The size of host KV cache memory pool in gigabytes. Overrides --hicache-ratio in either host memory mode.",
+            resolvable=True,
+        ),
     ] = 0
     hicache_host_memory_fraction: A[
         Optional[float],
@@ -161,12 +166,13 @@ class Memory(msgspec.Struct):
     hicache_storage_backend: A[
         Optional[str],
         Arg(
-            help="The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, mooncake, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs. For dynamic backend, use --hicache-storage-backend-extra-config to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).",
+            help="The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, mooncake, kvcr, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs. For dynamic backend, use --hicache-storage-backend-extra-config to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).",
             choices=[
                 "file",
                 "fast_file",
                 "sim",
                 "mooncake",
+                "kvcr",
                 "npu_memcache",
                 "hf3fs",
                 "nixl",
@@ -310,6 +316,18 @@ class Memory(msgspec.Struct):
             help='A dictionary in JSON string format for hierarchical sparse attention configuration. Example: \'{"top_k": 2048, "device_buffer_size": 4096, "host_to_device_ratio": 2}\'',
             aliases=["--hierarchical-sparse-attention-extra-config"],
         ),
+    ] = None
+
+    # -------------------------------------------------------------------------
+    # Hierarchical engram
+    # -------------------------------------------------------------------------
+    enable_hi_engram: A[
+        bool,
+        "Enable HiCache Engram storage. Configure the backend through --hi-engram-config.",
+    ] = False
+    hi_engram_config: A[
+        Optional[str],
+        'A dictionary in JSON string format for hierarchical Engram storage. Example: {"backend": "local", "local_dir": "/dev/shm/sglang-engram"}',
     ] = None
 
     # -------------------------------------------------------------------------

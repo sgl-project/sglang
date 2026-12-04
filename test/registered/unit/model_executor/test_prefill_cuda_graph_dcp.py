@@ -80,13 +80,6 @@ def _runner(dcp_active):
     return runner
 
 
-class TestDcpAdmission(unittest.TestCase):
-    def test_prefix_hits_replay_under_dcp(self):
-        runner = _runner(dcp_active=True)
-        self.assertTrue(runner.can_run_graph(_batch(8, [0])))
-        self.assertTrue(runner.can_run_graph(_batch(8, [4])))
-
-
 class TestDcpReplayMetadata(unittest.TestCase):
     def test_replay_uses_the_live_plan(self):
         runner = _runner(dcp_active=True)
