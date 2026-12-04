@@ -140,7 +140,11 @@ def _write_gguf(path, names):
 
 def test_gguf_unet_loads_with_runtime_names(monkeypatch, tmp_path):
     """A GGUF unet loads as the DiT, keyed by runtime layer names for both quant
-    lookup and loading: Z-Image's qkv is to_qkv and its w1/w3 fuse into w13."""
+    lookup and loading: Z-Image's qkv is to_qkv and its w1/w3 fuse into w13.
+
+    Shards are concatenated only for a fused layer that uses GGUF; these F32
+    shards go to an unquantized w13, which the loader fills through the
+    model's own w1/w3 merge rules."""
     from dataclasses import replace
 
     from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
@@ -174,10 +178,11 @@ def test_gguf_unet_loads_with_runtime_names(monkeypatch, tmp_path):
     assert meta["layers.0.feed_forward.w13.weight"].logical_shape == (4, 4)
     assert list(weights) == [
         "layers.0.attention.to_qkv.weight",
+        "layers.0.feed_forward.w1.weight",
         "layers.0.feed_forward.w2.weight",
-        "layers.0.feed_forward.w13.weight",
+        "layers.0.feed_forward.w3.weight",
     ]
-    assert weights["layers.0.feed_forward.w13.weight"][:, 0].tolist() == [1, 1, 3, 3]
+    assert weights["layers.0.feed_forward.w3.weight"][:, 0].tolist() == [3, 3]
 
 
 def test_gguf_unet_architecture_is_detected_from_its_header(tmp_path):

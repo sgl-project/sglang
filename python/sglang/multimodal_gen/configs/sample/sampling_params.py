@@ -598,6 +598,12 @@ class SamplingParams:
         return None
 
     @classmethod
+    def default_image_generator_device(cls) -> str | None:
+        """Return a model-owned image API generator device when the request omits it."""
+
+        return None
+
+    @classmethod
     def lower_video_request_kwargs(
         cls,
         request: Any,
