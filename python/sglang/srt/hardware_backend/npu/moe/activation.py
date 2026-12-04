@@ -1,5 +1,4 @@
 from abc import ABC, abstractmethod
-from inspect import Parameter, signature
 from typing import Any, Optional, Tuple
 
 import torch
@@ -8,7 +7,6 @@ import torch.nn.functional as F
 from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
@@ -144,21 +142,13 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
         if swiglu_limit is not None and not fused_limit:
-            if is_npu_arch35():
-                return
+            from sgl_kernel_npu.operators import activation
 
-            from sgl_kernel_npu.operators.activation import swiglu_quant
-
-            try:
-                parameters = signature(swiglu_quant).parameters
-            except (TypeError, ValueError):
-                return
-            clamp_param = parameters.get("clamp_before_silu")
-            if clamp_param is not None and clamp_param.kind in (
-                Parameter.KEYWORD_ONLY,
-                Parameter.POSITIONAL_OR_KEYWORD,
-            ):
-                self._fused_clipped_quant = swiglu_quant
+            supports_clamp = getattr(
+                activation, "supports_swiglu_quant_clamp_before_silu", None
+            )
+            if supports_clamp is not None and supports_clamp():
+                self._fused_clipped_quant = activation.swiglu_quant
             return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
