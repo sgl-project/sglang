@@ -723,7 +723,7 @@ def assign_extend_cache_locs_uniform_func(
         )
     if anchor_out is not None:
         if draft_q_len > 0 and draft_mask_token_id >= 0:
-            anchor_out.fill_(draft_mask_token_id)
+            anchor_out[:, :draft_q_len].fill_(draft_mask_token_id)
         anchor_out[:, 0].copy_(anchor_src.view(-1))
     out_cache_loc = assign_extend_cache_locs_func(
         req_pool_indices=req_pool_indices,

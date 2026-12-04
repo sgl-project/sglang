@@ -19,6 +19,9 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -1098,7 +1101,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         direct_draft = None
         if (
             self._prepare_inputs_once
-            and draft_runner is not None
+            and isinstance(draft_runner, DecodeCudaGraphRunner)
             and (batch.can_run_decode_cuda_graph or not draft_runner.require_mlp_sync)
             and bs <= draft_runner.max_bs
             and draft_nt <= draft_runner.buffers.input_ids.numel()
