@@ -293,12 +293,13 @@ def retract_all(
             request_retirer=request_retirer,
             offload_kv=offload_kv,
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if req.to_finish is None:
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 

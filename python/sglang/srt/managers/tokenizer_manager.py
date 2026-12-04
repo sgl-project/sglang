@@ -3472,17 +3472,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         return
                     instance_id = state.request_instance_id
                     if instance_id in self._cancel_retirement_wait_instance_ids:
-                        prefix_matches_remain = any(
-                            other is not state and other.obj.rid.startswith(rid)
-                            for other in self.rid_to_state.values()
-                        )
-                        if not prefix_matches_remain:
-                            # An exact wait covers this instance until it resolves
-                            # or is refused; preserve independent disconnect intent.
-                            self._cancel_retirement_deferred_aborts[instance_id] = state
-                            return
-                        # The ordinary AbortReq also covers prefix-related RIDs,
-                        # which the exact-instance retirement does not own.
+                        # The ordinary AbortReq follows the CancellationRetirementReq
+                        # on the same socket. The scheduler sees the target already
+                        # cancelled and the AbortReq also covers any prefix-related
+                        # RIDs. No need to scan for siblings or defer.
                         cancellation_id = self._cancel_retirement_wait_instance_ids.pop(
                             instance_id
                         )
