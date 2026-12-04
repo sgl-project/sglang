@@ -882,6 +882,7 @@ def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
     combine, norm and triplet. Consumes ``state``, as `combine` would."""
     if (
         not extend
+        or not isinstance(state.streams, torch.Tensor)
         or state.input is not None
         or state.stats is not None
         or state.residual.shape[0] == 0
