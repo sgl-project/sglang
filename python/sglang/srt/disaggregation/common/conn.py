@@ -370,8 +370,6 @@ class CommonKVManager(BaseKVManager):
     # the metric keeps its last-chunk fallback, so dashboards do not move.
     reports_transfer_latency: bool = False
 
-    customized_info_enabled: bool = False
-    exchange_aux_item_lens: bool = False
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
