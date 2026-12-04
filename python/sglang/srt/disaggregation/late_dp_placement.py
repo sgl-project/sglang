@@ -364,9 +364,17 @@ class LatePlacementBroker:
         # A request that never reaches readiness (aborted or failed on its home
         # rank) is never handed back; its entry expires with the tombstones.
         if self._pending and next(iter(self._pending.values())).expires_at <= now:
-            self._pending = {
-                rid: p for rid, p in self._pending.items() if p.expires_at > now
-            }
+            kept = {}
+            for rid, pending in self._pending.items():
+                if pending.expires_at > now:
+                    kept[rid] = pending
+                elif pending.held:
+                    # No rank holds it any more: the next drain aborts it on one.
+                    pending.failure_reason = pending.failure_reason or (
+                        "Late DP placement: held past the bootstrap timeout"
+                    )
+                    kept[rid] = pending
+            self._pending = kept
 
     def _place(self, rid: str, rank: int) -> List[PlacementAction]:
         pending = self._pending.get(rid)
