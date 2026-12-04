@@ -16,7 +16,6 @@ from sglang.kernels.ops.attention.dsa.flashtopk import (
     configure_flashtopk_prefill,
     flashtopk_fp8_indexer_topk,
     flashtopk_kpool_indexer_topk,
-    is_flashtopk_installed,
     is_flashtopk_supported,
 )
 from sglang.kernels.ops.attention.dsa.flashtopk.prefill import (
@@ -33,8 +32,8 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=240, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 requires_flashtopk = pytest.mark.skipif(
-    not is_flashtopk_supported() or not is_flashtopk_installed(),
-    reason="Requires CUDA SM90/SM100 and the external `flashtopk` package",
+    not is_flashtopk_supported(),
+    reason="Requires CUDA SM90/SM100 GPU",
 )
 
 

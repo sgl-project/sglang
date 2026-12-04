@@ -2,8 +2,7 @@
 """FlashTopK prefill indexer top-k for DSA (`Indexer`) and KPool DSA (`IndexerKPool`).
 
 Wraps the external ``flashtopk`` package (https://github.com/Tencent-Hunyuan/FlashTopK,
-Apache-2.0, pinned at commit ``a5c9a277262876f236a3c133dc1f738835c2fa62`` until a PyPI
-wheel is published) for SM90 (Hopper) and SM100 (Blackwell) GPUs:
+Apache-2.0) for SM90 (Hopper) and SM100 (Blackwell) GPUs:
 
 - ``configure_flashtopk_prefill``: validates structural compatibility and resolves static
   per-arch routing thresholds once at indexer ``__init__``.
@@ -22,7 +21,6 @@ caching allocator and are freed on return without shrinking the static KV cache 
 from __future__ import annotations
 
 import functools
-import importlib.util
 import math
 import sys
 from dataclasses import dataclass
@@ -36,13 +34,6 @@ from sglang.kernels.jit.utils import cache_once
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     expand_pooled_groups_to_topk,
-)
-
-# Pinned upstream FlashTopK revision until PyPI wheels are published.
-FLASHTOPK_GIT_COMMIT = "a5c9a277262876f236a3c133dc1f738835c2fa62"
-FLASHTOPK_INSTALL_SPEC = (
-    "flashtopk @ "
-    f"git+https://github.com/Tencent-Hunyuan/FlashTopK.git@{FLASHTOPK_GIT_COMMIT}"
 )
 
 # FlashTopK operand contract: [rows, 32, 128] FP8 queries and [keys, 128] FP8 keys.
@@ -83,25 +74,12 @@ def is_flashtopk_supported() -> bool:
     return torch.cuda.get_device_capability()[0] in (9, 10)
 
 
-def is_flashtopk_installed() -> bool:
-    """True when the external ``flashtopk`` package is importable."""
-    return importlib.util.find_spec("flashtopk") is not None
-
-
 @functools.cache
 def _import_flashtopk():
-    """Import the external ``flashtopk`` package on first use; raises an actionable
-    ImportError if ``flashtopk`` or its runtime dependencies are missing."""
-    try:
-        import flashtopk
-        import flashtopk.plan
-    except ImportError as exc:
-        raise ImportError(
-            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 requires the external `flashtopk` "
-            "package (along with nvidia-cutlass-dsl and apache-tvm-ffi). "
-            "Install the pinned revision with:\n"
-            f'  pip install --no-deps "{FLASHTOPK_INSTALL_SPEC}"'
-        ) from exc
+    """Import ``flashtopk`` lazily on first use behind the opt-in flag."""
+    import flashtopk
+    import flashtopk.plan
+
     return flashtopk
 
 

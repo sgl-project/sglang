@@ -38,6 +38,7 @@ dependencies = [
   "einops",
   "fastapi",
   "flashinfer_python[cu13]==0.7.5.post1", # keep it aligned with jit-cache version in Dockerfile
+  "flashtopk==0.1.0",
   "gguf",
   "grpcio>=1.81.1",
   "grpcio-health-checking>=1.81.1",
