@@ -220,6 +220,21 @@ class UnifiedTreeCoreInterface(ABC):
         """Hand the queued KV placement events to the Controller."""
         return self.kv_events.take()
 
+    def storage_event_metadata(self, node_id: NodeId) -> dict:
+        """Map the node's storage pages to their BlockStored identities.
+
+        A snapshot for a publishing storage backend; publishes nothing.
+        """
+        return self.kv_events.storage_metadata(self.node_by_id(node_id))
+
+    def keep_request_cache_salt(self) -> None:
+        """Keep the caller's salt on new nodes, events or not.
+
+        Set at launch for a publishing storage backend: a non-publishing shard
+        must describe its pages as the publisher does. A tree that keeps the
+        whole RadixKey already has it.
+        """
+
     @abstractmethod
     def reset(self) -> None:
         """Drop the entire tree and reinitialize empty state."""
@@ -272,6 +287,10 @@ class UnifiedTreeCoreInterface(ABC):
         stays constructible, and its None means "sharding is off" -- never
         "sharding is on but unknown", which the constructor gate rules out.
         """
+        return None
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        """Return the rotation of the child that the first page would extend."""
         return None
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
@@ -653,6 +672,8 @@ class UnifiedTreeCoreInterface(ABC):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
         """Insert a host-side (backuped) tree path descending from the given node."""
         ...
