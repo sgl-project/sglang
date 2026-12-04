@@ -148,7 +148,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -3159,6 +3159,10 @@ class MQALayer(MqaAttentionBase):
             o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
         ):
             return self._project_wv_o_fused(o, positions, forward_batch)
+        if self._can_use_v41f_fp8_einsum(
+            o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+        ):
+            return self._project_wv_o_einsum(o, positions, forward_batch)
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -3425,6 +3429,79 @@ class MQALayer(MqaAttentionBase):
             (x_fp8, x_sf), self._v41f_wv, self._v41f_o, y
         )
         return y
+
+    def _can_use_v41f_fp8_einsum(
+        self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+    ) -> bool:
+        if (
+            not self.use_v41f_wv_o_proj
+            or defer_all_reduce
+            or inv_rope is not None
+            or wo_a_quant_freqs is not None
+            or not isinstance(o, torch.Tensor)
+            or o.shape[0] == 0
+            or o.dtype != torch.bfloat16
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+        ):
+            return False
+        import deep_gemm
+
+        return deep_gemm.get_num_sms() == 32
+
+    def _project_wv_o_einsum(self, o, positions, forward_batch):
+        # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
+        # but let fp8_einsum emit the intermediate MXFP8 + int16 UE8M0 so wo_b
+        # never sees a BF16 `mid`.
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, o.dtype, inverse=True
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            o,
+            None,
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        o = o.view(o.shape[0], self.n_local_groups, -1)
+        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+            o, dst_type=torch.float8_e4m3fn
+        )
+        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
+        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        t = x_fp8.shape[0]
+        mid_dim = self.n_local_groups * self.o_lora_rank
+        mid_fp8 = torch.empty(
+            (t, self.n_local_groups, self.o_lora_rank),
+            dtype=torch.float8_e4m3fn,
+            device=x_fp8.device,
+        )
+        mid_sf = torch.empty_strided(
+            (t, mid_dim // 64), (1, t), dtype=torch.int16, device=x_fp8.device
+        )
+        import deep_gemm
+
+        deep_gemm.fp8_einsum(
+            "bhr,hdr->bhd",
+            (x_fp8, x_sf),
+            self._v41f_wv,
+            (mid_fp8, mid_sf),
+            recipe=(1, 1, 32),
+        )
+        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(
+            t, mid_dim // 64, 2
+        )
+        e8m0 = torch.float8_e8m0fnu
+        return torch.ops.npu.npu_quant_matmul(
+            mid_fp8.flatten(1, 2),
+            self.wo_b.weight,
+            self.wo_b.weight_scale_inv,
+            scale_dtype=e8m0,
+            pertoken_scale=mid_sf_u8,
+            pertoken_scale_dtype=e8m0,
+            output_dtype=torch.bfloat16,
+            group_sizes=[1, 1, 32],
+        )
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
