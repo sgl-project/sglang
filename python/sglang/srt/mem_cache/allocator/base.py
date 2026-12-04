@@ -397,11 +397,13 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         )
         self.free(free_index)
 
-    def free_segments(self, segments):
+    def free_segments(self, segments, *, rotation_base: Optional[int] = None):
         """Free several ``(free_index, start_pos)`` segments of one request's
         kv row. Each covers pages ``[start_pos // ps, ceil(end / ps))``; starts
         are page-aligned and consecutive page ranges do not overlap, so every
-        page is released exactly once."""
+        page is released exactly once. ``rotation_base`` is the row's chain
+        rotation base under logical-page KV sharding; allocators without owner
+        classes ignore it."""
         for free_index, start_pos in self._page_disjoint(segments):
             self.free_segment(free_index, start_pos=start_pos)
 
