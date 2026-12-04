@@ -41,7 +41,7 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
-from sglang.benchmark.datasets import DatasetRow, get_dataset
+from sglang.benchmark.datasets import DATASET_RESULT_ARG_KEYS, DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
 from sglang.benchmark.goodput import (
     GOODPUT_SLO_METRICS,
@@ -54,10 +54,11 @@ from sglang.benchmark.utils import (
     remove_prefix,
     set_ulimit,
 )
+from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.environ import envs
+from sglang.srt.utils.auth import admin_auth_headers
 from sglang.srt.utils.network import resolve_base_url, resolve_host_port
-
-_ROUTING_KEY_HEADER = "X-SMG-Routing-Key"
 
 _EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "mooncake"}
 
@@ -66,12 +67,6 @@ TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) a
 )
 
 global args
-
-
-# don't want to import sglang package here
-def _get_bool_env_var(name: str, default: str = "false") -> bool:
-    value = os.getenv(name, default)
-    return value.lower() in ("true", "1")
 
 
 def _create_bench_client_session():
@@ -332,7 +327,7 @@ async def async_request_openai_completions(
 
         headers = get_request_headers()
         if request_func_input.routing_key:
-            headers[_ROUTING_KEY_HEADER] = request_func_input.routing_key
+            headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
         output = RequestFuncOutput.init_new(request_func_input)
 
@@ -488,7 +483,7 @@ async def async_request_openai_chat_completions(
 
         headers = get_request_headers()
         if request_func_input.routing_key:
-            headers[_ROUTING_KEY_HEADER] = request_func_input.routing_key
+            headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
         output = RequestFuncOutput.init_new(request_func_input)
 
@@ -725,7 +720,7 @@ async def async_request_sglang_generate(
 
         headers = get_request_headers()
         if request_func_input.routing_key:
-            headers[_ROUTING_KEY_HEADER] = request_func_input.routing_key
+            headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
         output = RequestFuncOutput.init_new(request_func_input)
 
@@ -839,7 +834,7 @@ async def async_request_openai_embeddings(
 
         headers = get_request_headers()
         if request_func_input.routing_key:
-            headers[_ROUTING_KEY_HEADER] = request_func_input.routing_key
+            headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
         output = RequestFuncOutput.init_new(request_func_input)
 
@@ -888,7 +883,7 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
 
                 output_dir = getattr(args, "profile_output_dir", None)
                 if output_dir is None:
-                    output_dir = os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")
+                    output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
                 output_dir = Path(os.path.abspath(os.path.normpath(output_dir))) / str(
                     time.time()
                 )
@@ -915,7 +910,10 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
                 body["start_step"] = str(args.profile_start_step)
             if hasattr(args, "profile_steps") and args.profile_steps is not None:
                 body["num_steps"] = str(args.profile_steps)
-            async with session.post(url=api_url, json=body) as response:
+            headers = admin_auth_headers(getattr(args, "admin_api_key", None))
+            async with session.post(
+                url=api_url, json=body, headers=headers
+            ) as response:
                 if response.status == 200:
                     output.success = True
                 else:
@@ -1015,6 +1013,7 @@ def flush_server_cache(
     base_url: str,
     backend: str,
     flush_cache_timeout: float = _DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
+    admin_api_key: Optional[str] = None,
 ) -> None:
     """Flush an engine's prefix cache after benchmark warmup."""
     if backend.startswith("vllm"):
@@ -1024,7 +1023,7 @@ def flush_server_cache(
     elif backend.startswith("sglang"):
         response = requests.post(
             base_url + "/flush_cache",
-            headers=get_auth_headers(),
+            headers=admin_auth_headers(admin_api_key) or get_auth_headers(),
             params={"timeout": flush_cache_timeout},
         )
     else:
@@ -1096,6 +1095,10 @@ async def get_request(
     slowdown_factor: float = 1.0,
 ) -> AsyncGenerator[DatasetRow, None]:
     if use_trace_timestamps:
+        if any(request.timestamp is None for request in input_requests):
+            raise ValueError(
+                "--use-trace-timestamps requires every request to have a timestamp"
+            )
         print(
             f"Using trace timestamps for request generation with slowdown factor {slowdown_factor}."
         )
@@ -1380,6 +1383,17 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
     return f
 
 
+def _dataset_specific_args(args: argparse.Namespace) -> Dict[str, Any]:
+    """Return dataset-shaping args relevant to ``args.dataset_name``.
+
+    For programmatic/manual namespaces, missing dataset-relevant fields are
+    tolerated and surfaced as ``None`` instead of raising ``AttributeError``.
+    """
+    dataset_name = getattr(args, "dataset_name", None)
+    result_keys = DATASET_RESULT_ARG_KEYS.get(dataset_name, ())
+    return {key: getattr(args, key, None) for key in result_keys}
+
+
 async def benchmark(
     backend: str,
     api_url: str,
@@ -1517,10 +1531,15 @@ async def benchmark(
     # request-local prefix reuse. vLLM exposes a different, development-mode
     # endpoint for the same purpose.
     should_flush_cache = (
-        "sglang" in backend and _get_bool_env_var("SGLANG_IS_IN_CI")
+        "sglang" in backend and envs.SGLANG_IS_IN_CI.get()
     ) or flush_cache
     if should_flush_cache:
-        flush_server_cache(base_url, backend, flush_cache_timeout)
+        flush_server_cache(
+            base_url,
+            backend,
+            flush_cache_timeout,
+            getattr(args, "admin_api_key", None),
+        )
 
     await asyncio.sleep(1.0)
 
@@ -1563,7 +1582,12 @@ async def benchmark(
         )
         pbar_total *= args.mooncake_num_rounds
     else:
-        request_generator = get_request(input_requests, request_rate)
+        request_generator = get_request(
+            input_requests,
+            request_rate,
+            use_trace_timestamps=use_trace_timestamps,
+            slowdown_factor=mooncake_slowdown_factor,
+        )
 
     # Prepare LoRA request distribution parameters
     if lora_request_distribution == "distinct":
@@ -1859,10 +1883,7 @@ async def benchmark(
             "dataset_name": args.dataset_name,
             "request_rate": "trace" if use_trace_timestamps else request_rate,
             "max_concurrency": max_concurrency,
-            "sharegpt_output_len": args.sharegpt_output_len,
-            "random_input_len": args.random_input_len,
-            "random_output_len": args.random_output_len,
-            "random_range_ratio": args.random_range_ratio,
+            **_dataset_specific_args(args),
             # Information
             "server_info": server_info,
             # Results
@@ -2024,9 +2045,6 @@ def run_benchmark(args_: argparse.Namespace):
 
     if not hasattr(args, "use_trace_timestamps"):
         args.use_trace_timestamps = False
-    if not hasattr(args, "mooncake_slowdown_factor"):
-        args.mooncake_slowdown_factor = 1.0
-
     if not hasattr(args, "mooncake_slowdown_factor"):
         args.mooncake_slowdown_factor = 1.0
 
@@ -2239,6 +2257,15 @@ def _finite_positive_float(value) -> float:
     if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError(f"expected a finite float > 0, got {value!r}")
     return parsed
+
+
+def _parse_request_rate(value: str) -> float:
+    rate = float(value)
+    if not rate > 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive rate or 'inf', got {value!r}"
+        )
+    return rate
 
 
 def _goodput_slo(pair: str) -> Tuple[str, float]:
@@ -2460,7 +2487,7 @@ def cli_main():
     )
     parser.add_argument(
         "--request-rate",
-        type=float,
+        type=_parse_request_rate,
         default=float("inf"),
         help="Number of requests per second. If this is inf, then all the requests are sent at time 0. "
         "Otherwise, we use Poisson process to synthesize the request arrival times. Default is inf.",
@@ -2582,6 +2609,13 @@ def cli_main():
         action="store_true",
         help="Use Torch Profiler. The endpoint must be launched with "
         "SGLANG_TORCH_PROFILER_DIR to enable profiler.",
+    )
+    parser.add_argument(
+        "--admin-api-key",
+        type=str,
+        default=None,
+        help="The server's --admin-api-key, which --profile requires and "
+        "--flush-cache uses when the server has one (default: SGLANG_ADMIN_API_KEY).",
     )
     parser.add_argument(
         "--plot-throughput",
@@ -2758,7 +2792,7 @@ def cli_main():
     group.add_argument(
         "--gsp-send-routing-key",
         action="store_true",
-        help="Send routing key in requests via X-SMG-Routing-Key header. Requests with the same prefix share the same routing key.",
+        help="Send routing key in requests via X-SGL-Routing-Key header. Requests with the same prefix share the same routing key.",
     )
     group.add_argument(
         "--gsp-num-turns",

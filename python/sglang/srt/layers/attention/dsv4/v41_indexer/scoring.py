@@ -17,16 +17,15 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     finish_paged_indexer_topk,
+    finish_prefill_indexer_topk,
     flat_selection_slots,
     fp4_index_logits_decode,
     fp4_index_logits_paged,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
-from sglang.kernels.ops.attention.dsv4.topk import (
-    plan_topk_v2,
-    topk_transform_paged_v2,
-)
+from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import async_h2d
 
@@ -35,6 +34,8 @@ from .types import DecodeInputs, PrefillInputs, RowShard
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    from .selector import TopKSelector
 
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
@@ -309,34 +310,8 @@ def score_tiles(
         starts=data.request_starts,
         lengths=data.compress_lens,
         context_lengths=data.lens_per_request,
-        budget_bytes=_DEEP_GEMM_SCORE_BUDGET_BYTES,
+        budget_bytes=_prefill_score_budget_bytes(_DEEP_GEMM_SCORE_BUDGET_BYTES),
     )
-
-
-def topk_ragged(
-    logits: torch.Tensor,
-    lens: torch.Tensor,
-    *,
-    out: torch.Tensor,
-    offsets: torch.Tensor,
-) -> None:
-    """Top-k of each row's first ``lens`` columns plus ``offsets`` into ``out``,
-    ``-1`` padded, unordered: DeepSelect for bf16 logits, top-k v2 for fp32."""
-    if logits.dtype == torch.bfloat16:
-        from sglang.kernels.ops.attention.deep_select import topk
-
-        topk(
-            logits,
-            out.shape[1],
-            end=lens,
-            output_idx=out,
-            output_idx_offset=offsets,
-            idx_oob_fill_value=-1,
-        )
-        return
-    from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
-
-    topk_transform_ragged_v2(logits, lens, out_offsets=offsets, out_indices=out)
 
 
 def dense_prefill_topk(
@@ -344,14 +319,20 @@ def dense_prefill_topk(
     kv: Tuple[torch.Tensor, torch.Tensor],
     *,
     out: torch.Tensor,
+    selector: TopKSelector,
 ) -> None:
     """Request-local compressed positions of the data's query rows into
     ``out``, one ``out`` row per scored row, ``-1`` padded, unordered."""
     lens = data.compress_lens
     # Score columns are request-relative, so a zero offset emits request-local positions.
-    zero_offsets = torch.zeros_like(lens)
+    zero_offsets = selector.zero_offsets(lens)
     for tile, logits in score_tiles(data, kv):
-        topk_ragged(logits, lens[tile], out=out[tile], offsets=zero_offsets[tile])
+        selector.ragged(
+            logits,
+            lens[tile],
+            out=out[tile],
+            offsets=None if zero_offsets is None else zero_offsets[tile],
+        )
         # Free this tile's logits before the generator scores the next one.
         del logits
 
@@ -362,12 +343,15 @@ def sharded_dense_prefill_topk(
     *,
     out: torch.Tensor,
     shard: RowShard,
+    selector: TopKSelector,
 ) -> None:
     """``dense_prefill_topk`` over this rank's share of the rows, all-gathered
     into ``out`` for every row."""
     num_rows = data.num_rows
     local = out.new_full((shard.rows_per_rank(num_rows), out.shape[1]), -1)
-    dense_prefill_topk(data.narrow(shard.local_rows(num_rows)), kv, out=local)
+    dense_prefill_topk(
+        data.narrow(shard.local_rows(num_rows)), kv, out=local, selector=selector
+    )
     out.copy_(shard.gather(local, num_rows))
 
 
@@ -376,6 +360,12 @@ def sharded_dense_prefill_topk(
 
 # Arbitrary cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
+
+
+def _prefill_score_budget_bytes(default: int) -> int:
+    if envs.SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET.get():
+        return 2 << 30
+    return default
 
 
 class RequestScores(msgspec.Struct, frozen=True):
@@ -494,7 +484,11 @@ def _score_chunks(
     candidate_only = can_use_candidate_scores(q, index_k, weights, candidate_width, lc)
     score_width = candidate_width if candidate_only else index_k.shape[0]
     # Chunk rows so the [rows, heads, score_width] BF16 scores stay under budget.
-    rows_per_chunk = max(1, _TORCH_SCORE_BUDGET_BYTES // (q.shape[1] * score_width * 2))
+    rows_per_chunk = max(
+        1,
+        _prefill_score_budget_bytes(_TORCH_SCORE_BUDGET_BYTES)
+        // (q.shape[1] * score_width * 2),
+    )
     for start in range(0, request.tok.numel(), rows_per_chunk):
         rows = slice(start, start + rows_per_chunk)
         tok_c, lens_c = request.tok[rows], request.lens[rows]
@@ -522,6 +516,22 @@ def write_prefill(
     idx: torch.Tensor,
 ) -> None:
     k, lc = request.k, request.lc
+    if (
+        envs.SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION.get()
+        and idx.is_cuda
+        and get_platform().is_sm90
+        and k <= 4096
+    ):
+        finish_prefill_indexer_topk(
+            idx,
+            request.slots,
+            chunk.tok,
+            chunk.lens,
+            inputs.out_raw_indices,
+            inputs.out_page_indices,
+            lc,
+        )
+        return
     idx = idx.sort(dim=-1).values
     reach = idx < chunk.lens[:, None]
     if inputs.out_page_indices is not None:
@@ -563,7 +573,7 @@ def decode_scores(
     ratio = inputs.compress_ratio
     indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
-    paged = get_platform().is_sm90
+    paged = get_platform().is_sm90 or get_platform().is_sm120
     bs = req.shape[0]
     assert pos.shape[0] == bs, (
         f"decode expects one token per request, {pos.shape=} {bs=}"
@@ -597,6 +607,12 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
+            rows_per_request=(
+                metadata.rows_per_request
+                if inputs.is_verify
+                and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
+                else 1
+            ),
         )
         return PagedDecodeScores(
             bs=bs,
@@ -621,13 +637,16 @@ def decode_scores(
 
 
 def select_decode(
-    inputs: DecodeInputs, d: DecodeScores | PagedDecodeScores, topk: int
+    inputs: DecodeInputs,
+    d: DecodeScores | PagedDecodeScores,
+    topk: int,
+    *,
+    selector: TopKSelector,
 ) -> None:
     k = min(topk, d.lmax)
     if isinstance(d, PagedDecodeScores):
-        assert d.plan is not None, "paged select_decode needs the top-k v2 plan"
         idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
-        topk_transform_paged_v2(d.scores, d.lens, None, idx, 1, d.plan)
+        selector.raw(d.scores, d.lens, out=idx, plan=d.plan)
         finish_paged_indexer_topk(
             idx,
             d.scores,
@@ -640,7 +659,7 @@ def select_decode(
             d.has_candidate_mask,
         )
     else:
-        write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
+        write_decode(inputs, d, selector.dense(d.scores, k)[1])
 
 
 def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> None:

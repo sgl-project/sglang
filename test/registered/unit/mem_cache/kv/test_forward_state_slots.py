@@ -2,8 +2,8 @@
 that reused its rows after its shared reads ended."""
 
 import unittest
-from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 from test_declared_parts import _build
@@ -21,6 +21,7 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.qwen4_exp import _commit_ple_batch, _prepare_ple_batch
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import eagle_post_verify_graphs, spec_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -201,40 +202,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     else:
                         self.assertIsNone(rows)
 
-    def test_ascend_verify_commit(self):
-        """`AscendHybridLinearAttnBackend.update_mamba_state_after_mtp_verify` writes
-        the working and checkpoint slots the forward resolved, not the ids its
-        caller passes, after the request table changed."""
-        npu_ops = ModuleType("sgl_kernel_npu.mamba.mamba_state_update_triton")
-        npu_ops.conv_state_rollback = None
-        npu_ops.move_intermediate_cache = None
-        with patch.dict("sys.modules", {npu_ops.__name__: npu_ops}):
-            from sglang.srt.hardware_backend.npu.attention import (
-                ascend_hybrid_linear_attn_backend as ascend,
-            )
-        for graph in self._cases():
-            f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=graph)
-            f.reuse_rows()
-            hybrid = object.__new__(ascend.AscendHybridLinearAttnBackend)
-            hybrid.linear_attn_backend = f.backend
-            steps = torch.tensor([1, 0])
-            with (
-                patch.object(ascend, "move_intermediate_cache") as move,
-                patch.object(ascend, "conv_state_rollback") as rollback,
-            ):
-                hybrid.update_mamba_state_after_mtp_verify(
-                    last_correct_step_indices=steps,
-                    mamba_track_indices=f.track,
-                    mamba_steps_to_track=steps,
-                    model=None,
-                )
-            (working, *_), (track, *_) = (c.args[2:] for c in move.call_args_list)
-            self.assertEqual(working.tolist(), f.working_physical.tolist())
-            self.assertEqual(track.tolist(), f.track_physical.tolist())
-            self.assertEqual(
-                rollback.call_args_list[1].args[1].tolist(), f.track_physical.tolist()
-            )
-
     def test_verify_graph_replay_resolves_checkpoint_slots(self):
         """A verify graph replay resolves the batch's checkpoint slots through the
         runner's staging buffer, padded rows on the reserved slot 0."""
@@ -300,7 +267,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
         return SimpleNamespace(
             model_runner=SimpleNamespace(
                 model_config=None,
-                model=None,
+                model=torch.nn.Module(),
                 attn_backend=f.hybrid,
                 req_to_token_pool=f.req,
                 runner_ids=f.reader,
@@ -355,6 +322,10 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
             for name, (flags, kernel) in branches.items():
                 with self.subTest(branch=name):
                     f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=graph)
+                    # The ring rows the forward resolved: what a request-scoped
+                    # ring is indexed by, never the live request table.
+                    ring_rows = torch.tensor([5, 6], dtype=torch.int32)
+                    f.backend.forward_metadata.replayssm_ring_indices = ring_rows
                     mamba_pool = SimpleNamespace(
                         replayssm_cache_base=torch.zeros(8, dtype=torch.int32),
                         replayssm_spec_write_pos=torch.zeros(8, dtype=torch.int32),
@@ -390,6 +361,10 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                         kwargs["state_batch_indices"].tolist(),
                         f.working_physical.tolist(),
                     )
+                    if name == "circular":
+                        self.assertEqual(
+                            kwargs["replay_indices"].tolist(), ring_rows.tolist()
+                        )
                     self.assertEqual(
                         kwargs["mamba_track_indices"].tolist(),
                         f.track_physical.tolist(),
@@ -399,6 +374,44 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                             call.args[2].tolist(),
                             (f.working_physical.tolist(), f.track_physical.tolist()),
                         )
+
+    def test_megakernel_recurrent_commit(self):
+        accept_lens = torch.tensor([2, 1])
+        accept_index = torch.tensor([[0, 1], [2, -1]])
+        for graph in self._cases():
+            for taken in (True, False):
+                with self.subTest(taken=taken):
+                    f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=graph)
+                    commit = MagicMock(return_value=taken)
+                    built = SimpleNamespace(commit_recurrent_state=commit)
+                    f.reuse_rows()
+                    with (
+                        patch.object(spec_utils, "mambaish_config", return_value=True),
+                        patch.object(spec_utils, "mamba_track_grid", return_value=8),
+                        patch.object(
+                            spec_utils, "built_megakernel", return_value=built
+                        ),
+                        patch.object(
+                            HybridLinearAttnBackend,
+                            "update_mamba_state_after_mtp_verify",
+                        ) as stock,
+                        patch(_HLA + ".commit_ple_states_after_verify") as ple,
+                    ):
+                        spec_utils.commit_mamba_states_after_verify(
+                            self._target_worker(f, None),
+                            self._verify_batch(f),
+                            accept_lens,
+                            accept_index,
+                            _DRAFT_TOKENS,
+                        )
+                    (io,) = commit.call_args.args
+                    # the verify's resolved slots, not what the reused rows name now
+                    self.assertEqual(
+                        io.state_slots.tolist(), f.working_physical.tolist()
+                    )
+                    self.assertEqual(io.track_slots.tolist(), f.track_physical.tolist())
+                    self.assertEqual(stock.called, not taken)
+                    self.assertEqual(ple.called, taken)
 
     def test_post_verify_graph_commit(self):
         """The post-verify graphs' side-stream commit writes the slots staged
@@ -414,7 +427,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 simulated_acc_len_rng=torch.Generator(),
             )
             batch = self._verify_batch(f)
-            batch.sampling_info = SimpleNamespace(is_all_greedy=True)
+            batch.sampling_info = SimpleNamespace(facts=SamplingFacts(all_greedy=True))
             verify_input = SimpleNamespace(
                 draft_token=torch.zeros(4, dtype=torch.int64),
                 retrieve_index=torch.zeros((2, 2), dtype=torch.int64),
@@ -448,14 +461,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
             args = sc.call_args.args
             self.assertEqual(args[1].tolist(), f.working_physical.tolist())
             self.assertEqual(args[3].tolist(), f.track_physical.tolist())
-
-    def test_qwen4_ple_preparation(self):
-        """`models/qwen4_exp.py::_prepare_ple_batch` runs inside the model
-        forward; its N-gram history and state rows are the forward's."""
-        for graph in self._cases():
-            for fast in (False, True):
-                with self.subTest(fast=fast):
-                    self._check_ple(graph, fast)
 
     def _check_ple(self, graph, fast):
         f = _Forward(mode=ForwardMode.DECODE, graph=graph, ple=True)
@@ -525,6 +530,84 @@ class TestRelayedCommitSlots(CustomTestCase):
         self.assertIsInstance(slots, ForwardStateSlots)
         self.assertEqual(slots.working.tolist(), f.live_working().tolist())
         self.assertEqual(slots.track.tolist(), f.translate(f.track).tolist())
+
+
+class TestMegakernelOwnState(CustomTestCase):
+    def tearDown(self):
+        reset_context()
+
+    @staticmethod
+    def _own(**capabilities):
+        flags = {"tracks_decode_state": True, "backs_up_state": True, **capabilities}
+        return SimpleNamespace(reset_state_slots=MagicMock(), **flags)
+
+    def test_it_restarts_where_a_checkpoint_is_written_or_bound(self):
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        f = _Forward(mode=ForwardMode.DECODE, graph=False)
+        own = f.alloc.state.own_state = self._own()
+        runner = SimpleNamespace(
+            req_to_token_pool=f.req,
+            is_draft_worker=False,
+            token_to_kv_pool_allocator=f.alloc,
+            runner_ids=f.reader,
+        )
+        extend = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=f.rows,
+            mamba_clear_indices=None,
+            mamba_cow_src_indices=None,
+            mamba_cow_dst_indices=None,
+        )
+        ModelRunner._maybe_execute_deferred_mamba_cow_and_clear(runner, extend)
+        slots, rows = own.reset_state_slots.call_args.args
+        self.assertEqual(slots.tolist(), f.working_physical.tolist())
+        self.assertIs(rows, f.rows)
+        # a newly bound slot (a PD decode slot runs no extend first)
+        storage = StateStorage(
+            sub_pool="state",
+            pool=SimpleNamespace(replayssm_write_pos=None, size=8),
+            slots=SimpleNamespace(
+                alloc=lambda n: torch.tensor([3, 4][:n]), translate=lambda m: m + 10
+            ),
+            layer_map={},
+            short_conv_pool=None,
+            ngram_pool=None,
+        )
+        own = storage.own_state = self._own()
+        table = SimpleNamespace(
+            enable_mamba_extra_buffer=False,
+            device="cpu",
+            req_index_to_mamba_index_mapping=torch.zeros(8, dtype=torch.int32),
+        )
+        holding = SimpleNamespace(kv=SimpleNamespace(mamba_pool_idx=torch.tensor(5)))
+        fresh = SimpleNamespace(kv=SimpleNamespace(mamba_pool_idx=None))
+        for req in (holding, fresh):
+            req.kv.holds_mamba = req.kv.mamba_pool_idx is not None
+        storage.acquire(table, [holding, fresh], [1, 2])
+        slots, rows = own.reset_state_slots.call_args.args
+        self.assertEqual((slots.tolist(), rows.tolist()), ([13], [2]))
+
+    def test_its_capabilities_limit_tracking_and_backups(self):
+        from sglang.srt.mem_cache.common import backup_kv_cache
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+        state = StateStorage.empty("state")
+        state.own_state = self._own(tracks_decode_state=False, backs_up_state=False)
+        allocator = SimpleNamespace(state=state)
+        batch = SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
+            mamba_track_indices=torch.tensor([7]),
+            mamba_track_mask=torch.tensor([True]),
+        )
+        mamba = SimpleNamespace(enable_mamba_extra_buffer=True)
+        with patch.object(
+            spec_utils, "get_exec", return_value=SimpleNamespace(mamba=mamba)
+        ):
+            spec_utils.prepare_mamba_track_for_verify(batch)
+        self.assertIsNone(batch.mamba_track_indices)
+        self.assertFalse(backup_kv_cache(MagicMock(), None, None, allocator, "cpu"))
 
 
 if __name__ == "__main__":

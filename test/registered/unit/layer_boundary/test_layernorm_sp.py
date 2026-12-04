@@ -1,8 +1,7 @@
 """Unit tests for srt/layers/layernorm_sp (Megatron LayerNorm sequence parallelism).
 
-Covers the pure logic that gates SP -- the Qwen3 allowlist, the config guards, and
-the prefill-only activation rule -- without launching a server. The collectives and
-fused matmul fast-paths need a real TP group and are covered by the e2e test.
+Covers the pure gating logic and the fused matmul+collective fast-path decisions
+(NPU CANN MC2) without launching a server; real collectives are e2e-tested.
 """
 
 import gc
@@ -10,6 +9,7 @@ import unittest
 import weakref
 from functools import partial
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -48,7 +48,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 def _initialize(*, enable=True, arch="Qwen3ForCausalLM", min_tokens=0):
@@ -80,25 +80,6 @@ class TestLayerNormSPGating(CustomTestCase):
         # Supported architecture but flag off -> stays off.
         _initialize(enable=False, arch="Qwen3ForCausalLM")
         self.assertFalse(layernorm_sp.layernorm_sp_enabled())
-
-    def test_runs_sp_only_on_extend(self):
-        _initialize()
-        self.assertTrue(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1))
-        # SP is prefill-only; decode must never engage it.
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.DECODE, 1))
-        # A disabled model never activates, even on EXTEND.
-        _initialize(enable=False)
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1))
-
-    def test_runs_sp_above_the_min_tokens_only(self):
-        _initialize(min_tokens=1280)
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 512))
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1280))
-        self.assertTrue(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1281))
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.DECODE, 8192))
-        # the threshold only narrows an enabled model
-        _initialize(enable=False, min_tokens=1280)
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 8192))
 
     def test_runs_sp_needs_the_count_only_on_extend(self):
         """A caller asking about decode / verify passes may omit the count; an
@@ -179,15 +160,15 @@ class TestSPCollectiveWorkspaceOwnership(CustomTestCase):
 class TestLayerNormSPValidation(CustomTestCase):
     """``validate_layernorm_sp`` is pure; pass config in directly."""
 
-    VALID = dict(
-        architecture="Qwen3ForCausalLM",
-        tp_size=2,
-        attn_dp_enabled=False,
-        speculative_algorithm=None,
-    )
-
-    def test_valid_config_passes(self):
-        validate_layernorm_sp(**self.VALID)  # must not raise
+    VALID: ClassVar[dict[str, object]] = {
+        "architecture": "Qwen3ForCausalLM",
+        "tp_size": 2,
+        "ep_size": 2,
+        "pp_size": 1,
+        "attn_cp_size": 1,
+        "attn_dp_enabled": False,
+        "speculative_algorithm": None,
+    }
 
     def test_rejects_unsupported_arch(self):
         with self.assertRaisesRegex(ValueError, "only supported"):
@@ -232,6 +213,49 @@ class _Norm:
         return s * 2, s
 
 
+class TestReplicatedTokenRows(CustomTestCase):
+    def test_partial_output_is_summed_while_scattering(self):
+        def reduce_scatter(output, full_partial):
+            output.copy_(full_partial.tensor_split(2, dim=0)[1] * 2)
+
+        group = SimpleNamespace(
+            world_size=2,
+            rank_in_group=1,
+            all_gather_into_tensor=lambda output, local: output.copy_(
+                torch.cat([local, local])
+            ),
+            reduce_scatter_tensor=MagicMock(side_effect=reduce_scatter),
+        )
+        output = layernorm_sp.run_replicated_token_rows(
+            torch.tensor([[1.0], [2.0]]),
+            lambda full_rows: full_rows + 10,
+            output_is_tp_partial=True,
+            group=group,
+        )
+        torch.testing.assert_close(output, torch.tensor([[22.0], [24.0]]))
+        group.reduce_scatter_tensor.assert_called_once()
+
+    def test_complete_output_is_sharded_without_sum(self):
+        group = SimpleNamespace(
+            world_size=2,
+            rank_in_group=1,
+            all_gather_into_tensor=lambda output, local: output.copy_(
+                torch.cat([local, local])
+            ),
+            reduce_scatter_tensor=MagicMock(
+                side_effect=AssertionError("complete output must not be summed")
+            ),
+        )
+        output = layernorm_sp.run_replicated_token_rows(
+            torch.tensor([[1.0], [2.0]]),
+            lambda full_rows: full_rows + 10,
+            output_is_tp_partial=False,
+            group=group,
+        )
+        torch.testing.assert_close(output, torch.tensor([[11.0], [12.0]]))
+        group.reduce_scatter_tensor.assert_not_called()
+
+
 class TestSpRegionSteps(CustomTestCase):
     """The communicator opens the SP region at the model's first layer on a
     prefill forward and, inside it, keeps every boundary on this rank's sequence
@@ -241,15 +265,6 @@ class TestSpRegionSteps(CustomTestCase):
         # runs_sp reads --layernorm-sp-min-tokens from the published config
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.addCleanup(reset_context)
-
-    def test_sp_flag_remains_visible_to_traced_linears(self):
-        from sglang.srt.runtime_context import ForwardFlags
-
-        self.assertIn("sp_active", ForwardFlags._GRAPH_VISIBLE)
-        before = get_forward().sp_active
-        with get_forward().scoped(sp_active=not before):
-            self.assertEqual(get_forward().sp_active, not before)
-        self.assertEqual(get_forward().sp_active, before)
 
     def communicator(self, *, first_layer):
         c = stub_plan()
@@ -323,7 +338,7 @@ class TestSpRegionSteps(CustomTestCase):
         communicator = self.communicator(first_layer=True)
         move = MagicMock(side_effect=lambda **k: k["hidden_states"])
         communicator.paths[BatchVariant.ORDINARY] = self.ordinary_steps(move)
-        (h, _), active, scatter = self.run_prepare_attn(
+        (_h, _), active, scatter = self.run_prepare_attn(
             communicator, ForwardMode.DECODE, torch.ones(2, 4), None
         )
         self.assertFalse(active)

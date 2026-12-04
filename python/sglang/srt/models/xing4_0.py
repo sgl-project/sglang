@@ -250,6 +250,7 @@ class Xing4_0DecoderLayer(nn.Module):
         alt_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.hidden_size = config.hidden_size
         self.config = config
 
@@ -342,7 +343,6 @@ class Xing4_0DecoderLayer(nn.Module):
             ).residual_ops()
 
         self.is_layer_sparse = self._is_layer_sparse(layer_id)
-        is_next_layer_sparse = self._is_layer_sparse(layer_id + 1)
 
         attn, ffn = self.stage_facts(config, layer_id, mhc=mhc)
         self.attn_boundary, self.ffn_boundary = append_stages(
@@ -499,7 +499,7 @@ class Xing4_0DecoderLayer(nn.Module):
         state.hidden_states_after_comm_pre_attn = self.attn_boundary.prepare(
             hidden_states, forward_batch
         )
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(
             dict(

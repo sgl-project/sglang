@@ -39,13 +39,14 @@ The SDK requires Python 3.11–3.13 and NumPy `>=2.1,<3`. Prepare a compatible S
 
 ## Start a simulator server
 
-Choose a fresh output directory for every run. The server owns the simulation mode and writes metrics to this directory.
+Choose a fresh output directory for every run. The server owns the simulation mode and writes metrics to this directory. `SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu` is installed (it is still required for standard `sglang` installs or source checkouts).
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
 export CUDA_VISIBLE_DEVICES=""
 export SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE
 export SGLANG_SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-quickstart
+export SGLANG_ADMIN_API_KEY=<key>
 
 python3 -m sglang_simulator.simulation.sglang.launch_server \
   --model-path tools/sglang-simulator/test/assets/qwen3-8b \
@@ -58,11 +59,12 @@ python3 -m sglang_simulator.simulation.sglang.launch_server \
 
 ## Send a workload
 
-In another terminal, export the same output directory and run the simulator-aware serving benchmark from the repository root:
+In another terminal, export the same output directory and admin key and run the simulator-aware serving benchmark from the repository root:
 
 ```bash
 export PYTHONPATH="$PWD/tools/sglang-simulator/src:$PWD/python"
 export SGLANG_SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-quickstart
+export SGLANG_ADMIN_API_KEY=<key>
 
 python3 benchmark/simulator/bench_serving.py \
   --simulator-mode offline \

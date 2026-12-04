@@ -7,8 +7,8 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -107,7 +107,7 @@ from sglang.test.tree_slots import (
 )
 
 register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=24, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=24, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestUnifiedRadixComponentRegistryOverride(CustomTestCase):
@@ -115,7 +115,7 @@ class TestUnifiedRadixComponentRegistryOverride(CustomTestCase):
         params = CacheInitParams(
             req_to_token_pool=ReqToTokenPool(
                 size=2,
-                max_context_len=8,
+                row_width=8,
                 device="cpu",
                 enable_memory_saver=False,
             ),
@@ -265,7 +265,7 @@ class TestUnifiedRadixAllocationEvictionRealComponents(
                     with (
                         mock.patch.object(cache, "cache_controller", mock.Mock()),
                         mock.patch.object(
-                            cache, "_execute_and_commit_kv_backup", return_value=0
+                            cache, "_execute_and_commit_kv_backup", return_value=None
                         ) as backup,
                     ):
                         cache._evict_components({ComponentType.FULL: 0, ct: 2}, tracker)
@@ -1657,9 +1657,12 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
             cache.checkpoint(req, up_to=forward_len)
 
-        # Only the branch point is cached; the forward past it is released.
+        # The branch point and the forward end are both cached.
+        self.assertEqual(req.kv.cache_protected_len, forward_len)
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, forward_len)
         self.assertEqual(
-            match_prefix(cache, tokens).device_prefix_len, branching_seqlen
+            match_prefix(cache, tokens[:branching_seqlen] + [0]).device_prefix_len,
+            branching_seqlen,
         )
         expected_evicted = forward_len - 1 - self.cfg.sliding_window_size
         self.assertEqual(
@@ -1667,7 +1670,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
 
         # The cached branch keeps SWA for its last window; the forward overshoot
-        # past it is released, and the request keeps its own live window.
+        # past it is released, and the tree keeps the forward end's live window.
         branch_freed = branching_seqlen - 1 - self.cfg.sliding_window_size
         mapping = allocator.full_to_swa_index_mapping
         self.assertEqual(
@@ -1691,6 +1694,97 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
         cache.unlock(req.lock)
         cache.sanity_check()
+
+    def _check_branch_checkpoint_keeps_prompt_end(self, *, tail_len, chunked):
+        """A prompt that branches below its end must stay matchable at its last
+        full page after decode retires the request's own window."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        ps = self.cfg.page_size
+        window_pages = -(-self.cfg.sliding_window_size // ps)
+        full_total = allocator.full_available_size()
+        swa_total = allocator.swa_available_size()
+
+        # An earlier turn left its prompt end with Full KV but no SWA window.
+        shared = self._make_seq(1, window_pages + 1)
+        branching_seqlen = len(shared)
+        earlier = shared + self._make_seq(1000, window_pages + 1)
+        earlier_kv = self._alloc(allocator, len(earlier))
+        allocator.free_swa_segment(earlier_kv[:branching_seqlen], start_pos=0)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", earlier)),
+                value=earlier_kv,
+                component_evicted_seqlens={ComponentType.SWA: branching_seqlen},
+            )
+        )
+
+        prompt = (
+            shared
+            + self._make_seq(2000, 2 * window_pages + 2)
+            + list(range(7000, 7000 + tail_len))
+        )
+        prompt_floor = len(prompt) // ps * ps
+        output = self._make_seq(3000, window_pages + 1)
+        match = match_prefix(cache, prompt)
+        self.assertEqual(match.swa_branching_seqlen, branching_seqlen)
+
+        req, _ = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, prompt, output, allocated=True
+        )
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.swa_branching_seqlen = match.swa_branching_seqlen
+        chunk_ends = [len(prompt)]
+        if chunked:
+            chunk_ends.insert(0, branching_seqlen + (window_pages + 1) * ps)
+        for end in chunk_ends:
+            req.extend_end = end
+            req.kv.kv_committed_len = end
+            cache.checkpoint(req, up_to=end)
+            # Earlier chunks stop at the branch point; the next one inserts the rest.
+            protected = end // ps * ps if end == len(prompt) else branching_seqlen
+            self.assertEqual(req.kv.cache_protected_len, protected)
+            cache.sanity_check()
+
+        # Decode moves past the window, then the request finishes.
+        owned = len(prompt) + len(output)
+        req.output_ids = array("q", output)
+        req.kv.kv_committed_len = owned
+        retire_window(req, owned - 1, cache)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+
+        follow_up = prompt + self._make_seq(4000, 1)
+        self.assertEqual(match_prefix(cache, follow_up).device_prefix_len, prompt_floor)
+        sibling = shared + self._make_seq(5000, 1)
+        self.assertEqual(
+            match_prefix(cache, sibling).device_prefix_len, branching_seqlen
+        )
+
+        self.assertEqual(
+            allocator.full_available_size() + cache.full_evictable_size(), full_total
+        )
+        self.assertEqual(
+            allocator.swa_available_size() + window_evictable(cache), swa_total
+        )
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_branch_checkpoint_keeps_prompt_end_window(self):
+        self._check_branch_checkpoint_keeps_prompt_end(tail_len=0, chunked=False)
+
+    @requires_swa_only
+    def test_swa_branch_checkpoint_keeps_unaligned_prompt_end_window(self):
+        # The prompt's last page is partial, as with page_size 256 in serving.
+        self._check_branch_checkpoint_keeps_prompt_end(
+            tail_len=max(1, self.cfg.page_size // 2), chunked=False
+        )
+
+    @requires_swa_only
+    def test_swa_branch_checkpoint_keeps_prompt_end_window_across_chunks(self):
+        self._check_branch_checkpoint_keeps_prompt_end(
+            tail_len=max(1, self.cfg.page_size // 2), chunked=True
+        )
 
 
 define_config_test_classes(UnifiedRadixCacheCoreSuite, globals())
@@ -1752,6 +1846,84 @@ class UnifiedLRUListBoundedRefreshTest(
             c, root, window_size=0, should_include=lambda _n: True
         )
         self.assertEqual(self._lru_order(lru), before)
+
+
+class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=128,
+        enable_mamba_extra_buffer=True,
+        hybrid_cache_checkpoints_level=2,
+        kv_size=1024,
+    )
+
+    def _checkpoint(self, cache, req, end):
+        req.kv.mamba_last_track_seqlen = end
+        cache.checkpoint(req, up_to=end)
+        return req.last_node
+
+    def test_finished_request_keeps_cross_node_prompt_window(self):
+        for output_len in (5, 256):
+            with self.subTest(output_len=output_len):
+                self._check_finished_prompt_window(output_len)
+
+    def _check_finished_prompt_window(self, output_len):
+        cache, allocator, pool = build_fixture(self.cfg)
+
+        # The final 64-token chunk needs the preceding node for its 128-token window.
+        prompt = list(range(192))
+        output = list(range(2000, 2000 + output_len))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        self._checkpoint(cache, req, 128)
+        self._checkpoint(cache, req, len(prompt))
+
+        other, _ = self._make_inflight_req(
+            cache, allocator, pool, range(1000, 1384), allocated=True
+        )
+        stale = self._checkpoint(cache, other, 128)
+        self._checkpoint(cache, other, 256)
+        self._checkpoint(cache, other, 384)
+        self.assertIsNone(node_device_value(cache, stale, ComponentType.MAMBA))
+        self.assertIsNotNone(node_device_value(cache, stale, ComponentType.SWA))
+
+        # Only the long reply reaches a new checkpoint after prefill.
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        if output_len >= self.cfg.page_size:
+            req.kv.mamba_last_track_seqlen = len(prompt) + output_len
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+
+        cache.evict(
+            EvictParams(
+                window_num_tokens={cache.window_sub_pool_of_slot(ComponentType.SWA): 64}
+            )
+        )
+        hit = match_prefix(cache, prompt + [3000])
+        self.assertEqual(hit.full_kv_hit_length, len(prompt))
+        self.assertEqual(hit.device_prefix_len, len(prompt))
+        cache.sanity_check()
+
+    def test_finish_after_reprefill_keeps_existing_node_boundaries(self):
+        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=128)
+        prompt = list(range(192))
+        output = list(range(1000, 1192))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        # Re-prefill includes output tokens. The original prompt ends inside
+        # the edge between the two published checkpoints.
+        self._checkpoint(cache, req, 128)
+        self._checkpoint(cache, req, 256)
+        req.kv.mamba_last_track_seqlen = len(prompt) + len(output)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+
+        (path,) = cache.tree_core.collect_path_info([req.last_node])
+        self.assertNotIn(len(prompt), [node.path_end for node in path])
+        cache.sanity_check()
 
 
 class TestUnifiedMambaLRUMatchRefresh(
