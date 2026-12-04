@@ -339,8 +339,13 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     output_ids = content["output_ids"]
                     if not get_serving().incremental_streaming_output:
                         n_prev_token_id = n_prev_token_ids.get(index, 0)
-                        chunk_token_ids = output_ids[n_prev_token_id:]
-                        n_prev_token_ids[index] = len(output_ids)
+                        total_output_tokens = content["meta_info"].get(
+                            "completion_tokens", len(output_ids)
+                        )
+                        chunk_token_ids = output_ids[
+                            n_prev_token_id:total_output_tokens
+                        ]
+                        n_prev_token_ids[index] = n_prev_token_id + len(chunk_token_ids)
                     else:
                         chunk_token_ids = output_ids
                     if is_first_chunk:
