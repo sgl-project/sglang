@@ -20,7 +20,6 @@ from sglang.srt.managers.schedule_batch import (
     _MambaRadixCacheV2TrackEntry,
 )
 from sglang.srt.managers.schedule_policy import (
-    CacheAwarePolicy,
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
@@ -249,41 +248,22 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
 
     def test_a_continuation_never_runs_below_a_strict_grid(self):
         """REGRESSION: where windows retire only behind checkpoints, a pass's
-        runtime limits (here a shortest-prefill reservation) must not cut a
-        continuing request below the checkpoint grid, nor starve it there."""
+        runtime limits (here holding a continuation ahead of short waiters) must
+        not cut a continuing request below the checkpoint grid, nor starve it."""
         from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
-        from sglang.srt.managers.schedule_policy import SchedulePolicy
 
-        # The chunk reservation reads the encoder replay flag.
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
-        policy = object.__new__(SchedulePolicy)
-        policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
-        policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
-        policy.shortest_prefill_aging_factor = 0.0
-        policy.shortest_prefill_load_scaling = None
         adder = self._adder(strict=True)
+        adder.logical_page_size = 16
+        adder.page_size = 16
+        adder.kv_shard_granule = 0
+        # On a 64-token strict grid, holding a 4096-token continuation reserves
+        # at least one full 64-token grid unit (leaving 0 for ahead waiters on
+        # a 64-token pass, or 64 on a 128-token pass).
+        self.assertEqual(adder._min_continuation_progress(4096), 64)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
-            chunked = SimpleNamespace(
-                full_untruncated_fill_ids=[0] * prompt,
-                prefix_len=prefix,
-                arrival_processed_tokens=0,
-            )
-            arrival = SimpleNamespace(
-                origin_input_ids=[0] * 32,
-                output_ids=[],
-                num_matched_prefix_tokens=0,
-                cache_request_handle=None,
-                arrival_processed_tokens=0,
-            )
-            limit = policy.shortest_prefill_chunk_limit(
-                chunked, [arrival], 64, 16, processed_tokens=0
-            )
-            self.assertEqual(limit, 32)
             remaining = prompt - prefix
-            limit = adder.grid_continuation_limit(limit, remaining)
+            limit = adder.grid_continuation_limit(64, remaining)
             chunk = adder.floor_chunked_tokens(min(remaining, limit), remaining)
             chunks.append(chunk)
             prefix += chunk
