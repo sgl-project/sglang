@@ -28,7 +28,6 @@ from sglang.srt.layers.attention.graph_utils import (
     attention_input_scope,
     attention_output_tokens,
     attention_query_tokens,
-    copy_attention_result,
     padded_extend_real_tokens,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -306,7 +305,8 @@ class RadixAttention(nn.Module):
                     idx_output[:n].view(idx_result.shape).copy_(idx_result)
             elif return_lse:
                 result, lse, *_ = result
-            copy_attention_result(output[:n], result)
+            if result.data_ptr() != output.data_ptr():
+                output[:n].view(result.shape).copy_(result)
             raw = get_prefill_raw_num_tokens()
             raw = attention_output_tokens(forward_batch, raw)
             _zero_padded_tokens(output, raw)

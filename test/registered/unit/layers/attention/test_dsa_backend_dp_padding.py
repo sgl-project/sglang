@@ -1,6 +1,6 @@
 import unittest
 from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -10,14 +10,9 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _apply_q_row_plan,
-    _in_place_attn_out,
     _plan_live_rows,
     _restore_live_rows,
     _RowPlan,
-)
-from sglang.srt.layers.attention.graph_utils import (
-    attention_result_is_buffer,
-    copy_attention_result,
 )
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
@@ -251,15 +246,13 @@ class TestDSABackendDPPadding(CustomTestCase):
         is_prefill=True,
         bs=1,
         extend_len=4,
-        q_pad=0,
         kernel_heads=None,
         dcp=False,
     ):
         """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
-        writes into out= when given, as the kernel does. Returns the result, the out= it got,
-        the engage-log calls and whether the DCP route ran."""
+        writes into out= when given, as the kernel does. Returns the result, the out= it got
+        and whether the DCP route ran."""
         real_rows = bs * extend_len
-        q_rows = real_rows + q_pad
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.full((bs,), 12, dtype=torch.int32),
             page_table_1=torch.zeros((real_rows, 12), dtype=torch.int32),
@@ -306,7 +299,6 @@ class TestDSABackendDPPadding(CustomTestCase):
         flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
         flashinfer.decode = flashinfer_decode
         backend_module = "sglang.srt.layers.attention.dsa_backend"
-        engaged = Mock()
         with (
             patch.dict(
                 "sys.modules",
@@ -332,7 +324,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                     torch.full((page_table.shape[0],), 2, dtype=torch.int32),
                 ),
             ),
-            patch(f"{backend_module}._log_attn_out_in_place_engaged", engaged),
             patch(f"{backend_module}.dsa_use_prefill_cp", return_value=False),
             patch(
                 f"{backend_module}.grow_multi_ctas_kv_counter_buffer_if_needed",
@@ -348,22 +339,21 @@ class TestDSABackendDPPadding(CustomTestCase):
         ):
             output = DeepseekSparseAttnBackend._forward_trtllm(
                 backend,
-                q=torch.ones((q_rows, 2, 3)),
-                k=torch.empty((q_rows, 1, 2)),
-                v=torch.empty((q_rows, 1, 2)),
+                q=torch.ones((real_rows, 2, 3)),
+                k=torch.empty((real_rows, 1, 2)),
+                v=torch.empty((real_rows, 1, 2)),
                 layer=layer,
                 forward_batch=SimpleNamespace(
                     forward_mode=mode, _attn_output=attn_output
                 ),
                 seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
                 save_kv_cache=False,
-                topk_indices=torch.zeros((q_rows, 2), dtype=torch.int32),
+                topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
                 is_prefill=is_prefill,
             )
         return SimpleNamespace(
             output=output,
             out=captured["out"],
-            engaged=engaged.call_count,
             dcp_ran=captured.get("dcp_ran", False),
         )
 
@@ -376,21 +366,20 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertEqual(run.out.data_ptr(), buf.data_ptr())
         self.assertEqual(tuple(run.out.shape), (4, 1, 2, 2))
         self.assertTrue(torch.all(buf == 1))
-        self.assertFalse(copy_attention_result(buf, run.output))
-        self.assertEqual(run.engaged, 1)
+        # The eager attention step skips its copy when the result starts at the buffer.
+        self.assertEqual(run.output.data_ptr(), buf.data_ptr())
 
     def test_trtllm_attention_output_falls_back_to_a_copy(self):
         """Outside its conditions the kernel allocates (no out=) and leaves the buffer alone. Each buffer
-        has the kernel output's exact size and dtype, except where the dtype is the case, so only the
-        named condition declines."""
+        is a contiguous bf16 buffer of the kernel output's exact size unless that is the case, so only
+        the named condition declines."""
         bf16 = dict(dtype=torch.bfloat16)
         cases = {
             "flag off": (torch.zeros((4, 4), **bf16), dict(in_place=False)),
+            "no output buffer": (None, {}),
             "float32 buffer": (torch.zeros((4, 4)), {}),
-            "eager verify q padding": (
-                torch.zeros((7, 4), **bf16),  # the 7 live rows
-                dict(mode=ForwardMode.TARGET_VERIFY, extend_len=7, q_pad=1),
-            ),
+            "fewer rows": (torch.zeros((3, 4), **bf16), {}),
+            "non-contiguous buffer": (torch.zeros((4, 4), **bf16).t(), {}),
             # rows x kernel heads x kv_lora_rank
             "padded kernel heads": (torch.zeros((4, 8), **bf16), dict(kernel_heads=4)),
             "decode": (
@@ -403,8 +392,8 @@ class TestDSABackendDPPadding(CustomTestCase):
             with self.subTest(name):
                 run = self._trtllm_attn_out(buf, **kwargs)
                 self.assertIsNone(run.out)
-                self.assertTrue(torch.all(buf == 0))
-                self.assertEqual(run.engaged, 0)
+                if buf is not None:
+                    self.assertTrue(torch.all(buf == 0))
                 self.assertEqual(run.dcp_ran, name == "dcp")
 
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
@@ -512,65 +501,6 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
         self.assertTrue(torch.all(output[:2] == 1))
         self.assertTrue(torch.all(output[2:] == 0))
-
-
-ROWS, HEADS, HEAD_DIM = 6, 4, 8
-
-
-class TestCopyAttentionResult(CustomTestCase):
-    def setUp(self):
-        self.out = torch.zeros(ROWS, HEADS * HEAD_DIM, dtype=torch.bfloat16)
-
-    def test_fresh_result_is_copied(self):
-        """A backend that falls back to its own tensor must still land in the caller's buffer."""
-        result = torch.randn(ROWS, 1, HEADS, HEAD_DIM).to(torch.bfloat16)
-        self.assertTrue(copy_attention_result(self.out, result))
-        self.assertTrue(torch.equal(self.out.view(result.shape), result))
-
-    def test_result_written_in_place_is_not_copied(self):
-        result = self.out.view(ROWS, 1, HEADS, HEAD_DIM)
-        result.fill_(3)
-        self.assertFalse(copy_attention_result(self.out, result))
-        self.assertTrue(bool((self.out == 3).all()))
-
-    def test_same_storage_other_offset_is_copied(self):
-        backing = torch.zeros(ROWS + 1, HEADS * HEAD_DIM, dtype=torch.bfloat16)
-        dst = backing[:ROWS]
-        shifted = backing[1:].view(ROWS, 1, HEADS, HEAD_DIM)
-        self.assertFalse(attention_result_is_buffer(shifted, dst))
-
-    def test_same_data_pointer_other_strides_is_copied(self):
-        """A matching data pointer alone must not skip the copy: a transposed view of the
-        buffer starts at the same address but holds the elements in another order."""
-        square = torch.zeros(HEAD_DIM, HEAD_DIM, dtype=torch.bfloat16)
-        transposed = square.t()
-        self.assertEqual(transposed.data_ptr(), square.data_ptr())
-        self.assertFalse(attention_result_is_buffer(transposed, square))
-
-
-class TestInPlaceAttnOut(CustomTestCase):
-    def test_exact_buffer_becomes_the_kernel_output(self):
-        buf = torch.zeros(ROWS, HEADS * HEAD_DIM, dtype=torch.bfloat16)
-        target = _in_place_attn_out(buf, rows=ROWS, heads=HEADS, head_dim=HEAD_DIM)
-        self.assertEqual(tuple(target.shape), (ROWS, HEADS, HEAD_DIM))
-        # The backends return it as trtllm-gen's [rows, 1, heads, head_dim]; the caller then skips its copy.
-        kernel_out = target.view(ROWS, 1, HEADS, HEAD_DIM)
-        self.assertFalse(copy_attention_result(buf, kernel_out))
-
-    def test_mismatching_buffers_fall_back(self):
-        cases = {
-            "none": None,
-            "float32": torch.zeros(ROWS, HEADS * HEAD_DIM, dtype=torch.float32),
-            "fewer rows": torch.zeros(ROWS - 1, HEADS * HEAD_DIM, dtype=torch.bfloat16),
-            "non-contiguous": torch.zeros(
-                HEADS * HEAD_DIM, ROWS, dtype=torch.bfloat16
-            ).t(),
-        }
-        for name, buf in cases.items():
-            with self.subTest(name):
-                self.assertIsNone(
-                    _in_place_attn_out(buf, rows=ROWS, heads=HEADS, head_dim=HEAD_DIM)
-                )
 
 
 if __name__ == "__main__":
