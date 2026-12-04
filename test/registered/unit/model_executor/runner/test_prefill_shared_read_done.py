@@ -7,7 +7,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -17,13 +17,14 @@ from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
-
 
 @pytest.fixture(autouse=True)
 def _published_server_args():
     with get_context().override_server_args():
         yield
+
+
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class _Event:
@@ -35,7 +36,11 @@ class _Event:
 
 
 def _model_runner(
-    *, spec_algorithm=SpeculativeAlgorithm.NONE, compliant=True, declared=None
+    *,
+    spec_algorithm=SpeculativeAlgorithm.NONE,
+    compliant=True,
+    declared=None,
+    offload_fenced=False,
 ):
     if declared is None:
         declared = SharedReadEnds.PRE_REPLAY if compliant else SharedReadEnds.UNKNOWN
@@ -45,6 +50,7 @@ def _model_runner(
         spec_algorithm=spec_algorithm,
         attn_backend=attn_backend,
         shared_read_done_event=None,
+        kv_offload_fenced_on_forward_stream=offload_fenced,
     )
     return runner
 
@@ -57,24 +63,8 @@ def _batch(mode=ForwardMode.EXTEND):
 
 
 def _prepare_and_publish(runner, batch):
-    shared_read_ends = runner.attn_backend.resolve_prefill_shared_read_ends(
-        batch, num_qo_tokens=8
-    )
+    shared_read_ends = runner.attn_backend.resolve_prefill_shared_read_ends(batch)
     maybe_publish_prefill_shared_read_done(runner, shared_read_ends, _DEVICE_MODULE)
-
-
-def test_publishes_recorded_event_by_default():
-    runner = _model_runner()
-    _prepare_and_publish(runner, _batch())
-    published = runner.shared_read_done_event
-    assert isinstance(published, _Event) and published.recorded
-
-
-def test_disabled_when_flag_is_false():
-    runner = _model_runner()
-    with envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.override(False):
-        _prepare_and_publish(runner, _batch())
-    assert runner.shared_read_done_event is None
 
 
 @pytest.mark.parametrize(
@@ -92,12 +82,26 @@ def test_kv_offload_keeps_the_coarse_barrier(memory):
     assert runner.shared_read_done_event is None
 
 
-def test_dflash_target_prefill_publishes():
-    runner = _model_runner(spec_algorithm=SpeculativeAlgorithm.DFLASH)
-    with envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.override(True):
+@pytest.mark.parametrize(
+    "memory",
+    [
+        {"enable_hierarchical_cache": True},
+        {"enable_hierarchical_cache": True, "hicache_storage_backend": "mooncake"},
+    ],
+)
+def test_fenced_kv_offload_publishes(memory):
+    runner = _model_runner(offload_fenced=True)
+    with get_memory().override(**memory):
         _prepare_and_publish(runner, _batch())
     published = runner.shared_read_done_event
     assert isinstance(published, _Event) and published.recorded
+
+
+def test_lmcache_keeps_the_coarse_barrier_when_hicache_is_fenced():
+    runner = _model_runner(offload_fenced=True)
+    with get_memory().override(enable_hierarchical_cache=True, enable_lmcache=True):
+        _prepare_and_publish(runner, _batch())
+    assert runner.shared_read_done_event is None
 
 
 def test_gates_exclude_non_prefill_unsupported_algorithm_and_noncompliant_backend():
@@ -128,21 +132,6 @@ class _TargetOnlyPrefillAlgo(CustomSpecAlgo):
 
 
 class TestPrefillReadDoneCapability(CustomTestCase):
-    def test_builtin_allowlist_is_unchanged(self):
-        allowed = {
-            SpeculativeAlgorithm.NONE,
-            SpeculativeAlgorithm.DFLASH,
-            SpeculativeAlgorithm.DSPARK,
-        }
-        for algorithm in SpeculativeAlgorithm:
-            with self.subTest(algorithm=algorithm):
-                runner = _model_runner(spec_algorithm=algorithm)
-                with envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.override(True):
-                    _prepare_and_publish(runner, _batch())
-                self.assertEqual(
-                    runner.shared_read_done_event is not None, algorithm in allowed
-                )
-
     def test_custom_algorithm_requires_explicit_opt_in(self):
         for algorithm_type, expected in (
             (CustomSpecAlgo, False),

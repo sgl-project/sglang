@@ -14,7 +14,9 @@ export const config = {
   // TTFT/TPOT were recorded as Mean (no percentile restated in the source runs).
   latencyPercentile: "Mean",
 
-  supportedHardware: ["h100", "h200", "b200"],
+  supportedHardware: ["h100", "h200", "b200", "arc_b"],
+  hardware: [{ id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" }],
+  runModes: (selection) => selection.hw === "arc_b" ? ["python"] : ["python", "docker"],
 
   variants: [
     { id: "8b-a1b",   label: "8B-A1B",        subtitle: "8.3B MoE · reasoning" },
@@ -62,7 +64,7 @@ export const config = {
   // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -157,6 +159,92 @@ sgl-eval run aime25 \\
   },
 
   cells: [
+    {
+      match: { hw: "arc_b", variant: "vl", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "8b-a1b", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "350m", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "230m", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "thinking", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "jp", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "instruct", quant: "bf16", strategy: "default", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     // ====================================================================
     // H100 (sm90) — default attention backend; parsers per variant
     // ====================================================================
@@ -244,10 +332,10 @@ sgl-eval run aime25 \\
       match: { hw: "h100", variant: "vl", quant: "bf16", strategy: "default", nodes: "single" },
       verified: true,
       env: [
-        "SGLANG_USE_CUDA_IPC_TRANSPORT=1",
         "SGLANG_USE_IPC_POOL_HANDLE_CACHE=1",
       ],
       flags: [
+        "--mm-feature-transport cuda_ipc",
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
@@ -260,10 +348,10 @@ sgl-eval run aime25 \\
       match: { hw: "h100", variant: "vl-450m", quant: "bf16", strategy: "default", nodes: "single" },
       verified: true,
       env: [
-        "SGLANG_USE_CUDA_IPC_TRANSPORT=1",
         "SGLANG_USE_IPC_POOL_HANDLE_CACHE=1",
       ],
       flags: [
+        "--mm-feature-transport cuda_ipc",
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
@@ -361,10 +449,10 @@ sgl-eval run aime25 \\
       match: { hw: "h200", variant: "vl", quant: "bf16", strategy: "default", nodes: "single" },
       verified: true,
       env: [
-        "SGLANG_USE_CUDA_IPC_TRANSPORT=1",
         "SGLANG_USE_IPC_POOL_HANDLE_CACHE=1",
       ],
       flags: [
+        "--mm-feature-transport cuda_ipc",
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
@@ -377,10 +465,10 @@ sgl-eval run aime25 \\
       match: { hw: "h200", variant: "vl-450m", quant: "bf16", strategy: "default", nodes: "single" },
       verified: true,
       env: [
-        "SGLANG_USE_CUDA_IPC_TRANSPORT=1",
         "SGLANG_USE_IPC_POOL_HANDLE_CACHE=1",
       ],
       flags: [
+        "--mm-feature-transport cuda_ipc",
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
@@ -486,10 +574,10 @@ sgl-eval run aime25 \\
       match: { hw: "b200", variant: "vl", quant: "bf16", strategy: "default", nodes: "single" },
       verified: true,
       env: [
-        "SGLANG_USE_CUDA_IPC_TRANSPORT=1",
         "SGLANG_USE_IPC_POOL_HANDLE_CACHE=1",
       ],
       flags: [
+        "--mm-feature-transport cuda_ipc",
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
@@ -504,10 +592,10 @@ sgl-eval run aime25 \\
       match: { hw: "b200", variant: "vl-450m", quant: "bf16", strategy: "default", nodes: "single" },
       verified: true,
       env: [
-        "SGLANG_USE_CUDA_IPC_TRANSPORT=1",
         "SGLANG_USE_IPC_POOL_HANDLE_CACHE=1",
       ],
       flags: [
+        "--mm-feature-transport cuda_ipc",
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 1",

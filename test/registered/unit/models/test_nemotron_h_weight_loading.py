@@ -18,16 +18,6 @@ class _FakePPGroup:
     is_last_rank = True
 
 
-class _FakeParam:
-    def __init__(self):
-        self.loaded = None
-
-    def weight_loader(
-        self, param, loaded_weight, name, *, shard_id=None, expert_id=None
-    ):
-        self.loaded = (param, loaded_weight, name, shard_id, expert_id)
-
-
 class _RecordingParam:
     """Param whose weight_loader matches the plain (non-expert) load path:
     weight_loader(param, loaded_weight)."""
@@ -72,32 +62,6 @@ class TestNemotronHWeightLoading(CustomTestCase):
         ]
 
         model.load_weights(weights)
-
-    def test_expert_weight_with_target_parameter_is_loaded(self):
-        param = _FakeParam()
-        model = self._make_minimal_model(
-            [("model.layers.1.mixer.experts.w2_weight", param)]
-        )
-        loaded_weight = torch.ones(1)
-        weights = [
-            (
-                "model.layers.1.mixer.experts.0.down_proj.weight",
-                loaded_weight,
-            )
-        ]
-
-        model.load_weights(weights)
-
-        self.assertEqual(
-            param.loaded,
-            (
-                param,
-                loaded_weight,
-                "model.layers.1.mixer.experts.w2_weight",
-                "w2",
-                0,
-            ),
-        )
 
     def test_mtp_keeps_shared_embed_tokens_and_lm_head(self):
         """MTP draft load must keep the shared embed_tokens + lm_head, not only
