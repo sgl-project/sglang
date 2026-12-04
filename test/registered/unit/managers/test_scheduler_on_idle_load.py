@@ -16,11 +16,15 @@ from unittest.mock import MagicMock, Mock, patch
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -47,10 +51,10 @@ class TestBatchResultPublish(CustomTestCase):
     def test_idle_and_extend_results_publish_every_step_decode_is_throttled(self):
         """An idle batch only joins the attention-DP collectives while other
         ranks work, so it is the rank's only chance to publish its queues."""
+        enter_scope(self, published_topology())
         s = Scheduler.__new__(Scheduler)
         s.deferred_responses = MagicMock()
         s.scheduler_stage_metrics = None
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.publish_load_snapshot = MagicMock(return_value=None)
         s.load_publisher = MagicMock()
         s.load_inquirer = MagicMock()
@@ -100,9 +104,9 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         return materializer, future, value
 
     def _idle_scheduler(self, materializer):
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -123,7 +127,6 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.waiting_queue = []
         scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.enable_hisparse = False
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.running_reqs = []
