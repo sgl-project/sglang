@@ -3,6 +3,8 @@
 The fp8 Q must be the fp32 rotated Q (the same kernel with an fp32 q_out) clamped to the e4m3 range and cast,
 and K/V cache writes must be unchanged."""
 
+import sys
+
 import pytest
 import torch
 
@@ -140,3 +142,7 @@ def test_fp8_q_graph_replay(gfx1250, tokens):
         assert torch.equal(kc.view(torch.uint8), kc_ref.view(torch.uint8))
         assert torch.equal(vc.view(torch.uint8), vc_ref.view(torch.uint8))
         assert torch.equal(qkv.view(torch.int16), before.view(torch.int16))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

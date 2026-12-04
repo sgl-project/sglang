@@ -1,5 +1,6 @@
 """CPU tests for the backend/writer contract; GPU tests cover RoPE numerics."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -210,3 +211,7 @@ def test_writer_to_unified_attention_contract(case, monkeypatch, window, enabled
     assert observed["k_descale"] is backend.k_scale
     assert observed["v_descale"] is backend.v_scale
     assert observed["window_size"] == ((2046, 0) if window > 0 else (-1, -1))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
