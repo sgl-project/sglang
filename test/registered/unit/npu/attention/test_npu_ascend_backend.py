@@ -150,7 +150,11 @@ class TestSparseAttentionLengthLifetime(CustomTestCase):
             req_to_token=torch.arange(2 * 64).view(2, 64)
         )
         backend.token_to_kv_pool = SimpleNamespace(
-            get_kv_buffer=lambda layer_id: (torch.zeros(1), torch.zeros(1))
+            dsa_kv_cache_store_fp8=packed,
+            get_kv_buffer=lambda layer_id: (
+                torch.zeros(1, dtype=torch.int8 if packed else torch.bfloat16),
+                torch.zeros(1),
+            )
         )
         return backend
 
@@ -190,7 +194,7 @@ class TestSparseAttentionLengthLifetime(CustomTestCase):
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend."
-                "torch_npu.npu_kv_quant_sparse_flash_attention",
+                "kv_quant_sparse_flash_attention_torch_npu",
                 side_effect=attention,
             ),
         ):
