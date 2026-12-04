@@ -10,7 +10,8 @@ Each token's sum over its experts is accumulated with atomics in fixed point
 (int64 at 2**30). Integer addition is associative, so the result doesn't depend
 on the order the programs finish in, nor on which experts the other tokens
 chose. Every tile row is its own dot product, in an order fixed by the shape,
-so a token's output doesn't depend on the batch either.
+so a token's output doesn't depend on the batch either, except across the
+GEMV path for one or two tokens, which ``batch_invariant`` turns off.
 
 Launch 1: gate/up GEMM + clamped SwiGLU * route weight + activation quant of
 the down input. Launch 2: down GEMM + fixed-point sum over each token's experts.
@@ -33,6 +34,8 @@ from sglang.kernels.ops.quantization.fp8_act_quant import (
 )
 
 FIXED_ONE = 2.0**30
+# Up to this many tokens one program per (slot, rows, K split), no sorting.
+GEMV_TOKENS = 2
 
 
 @triton.jit
@@ -222,6 +225,92 @@ def _down_kernel(
 
 
 @triton.jit
+def _gate_up_gemv(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    out_ptr,
+    x_stride,
+    slots,
+    topk,
+    inter,
+    hidden,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    slot = tl.program_id(0)
+    expert = tl.load(ids_ptr + slot).to(tl.int64)
+    if expert < 0:
+        return
+    base = expert * (2 * inter) * (hidden // 2)
+    scale_base = expert * (2 * inter) * (hidden // 32)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    n_ok = n < 2 * inter
+    acc = tl.zeros((BN,), tl.float32)
+    for tile in range(tl.program_id(2), hidden // BK, SPLIT):
+        k = tile * BK + tl.arange(0, BK)
+        a = fake_quant(tl.load(x_ptr + (slot // topk) * x_stride + k[None, :]), 1, BK)
+        w = load_fp4_block(
+            w_ptr, s_ptr, base, scale_base, n, n_ok, tile * BK, hidden, BN, BK
+        )
+        acc += tl.sum(w * a.to(tl.float32), axis=1)
+    tl.store(
+        out_ptr + (tl.program_id(2) * slots + slot) * (2 * inter) + n, acc, mask=n_ok
+    )
+
+
+@triton.jit
+def _act_down_gemv(
+    mid_ptr,
+    route_ptr,
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    out_ptr,
+    slots,
+    topk,
+    inter,
+    hidden,
+    limit,
+    fixed_one,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    slot = tl.program_id(0)
+    expert = tl.load(ids_ptr + slot).to(tl.int64)
+    if expert < 0:
+        return
+    base = expert * hidden * (inter // 2)
+    scale_base = expert * hidden * (inter // 32)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    n_ok = n < hidden
+    route = tl.load(route_ptr + slot).to(tl.float32)
+    mid = mid_ptr + slot * (2 * inter)
+    acc = tl.zeros((BN,), tl.float32)
+    for tile in range(0, inter // BK):
+        k = (tile * BK + tl.arange(0, BK))[None, :]
+        g = tl.zeros((1, BK), tl.float32)
+        u = tl.zeros((1, BK), tl.float32)
+        for part in range(0, SPLIT):  # fixed order
+            g += tl.load(mid + part * slots * (2 * inter) + k)
+            u += tl.load(mid + part * slots * (2 * inter) + inter + k)
+        a = fake_quant(swiglu(g, u, route, limit), 1, BK)
+        w = load_fp4_block(
+            w_ptr, s_ptr, base, scale_base, n, n_ok, tile * BK, inter, BN, BK
+        )
+        acc += tl.sum(w * a.to(tl.float32), axis=1)
+    tl.atomic_add(
+        out_ptr + (slot // topk) * hidden + n,
+        (acc.to(tl.bfloat16).to(tl.float32) * fixed_one).to(tl.int64),
+        mask=n_ok,
+        sem="relaxed",
+    )
+
+
+@triton.jit
 def _from_fixed_kernel(fixed_ptr, out_ptr, size, inverse, BLOCK: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     ok = i < size
@@ -249,6 +338,7 @@ def mxfp4_triton_moe(
     num_experts: int,
     swiglu_limit: float = float("inf"),
     packed: bool | None = None,
+    batch_invariant: bool = False,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     """MoE over ``x`` [T, hidden] BF16, before the TP reduce.
@@ -259,6 +349,8 @@ def mxfp4_triton_moe(
 
     packed: use the packed BF16 decoder (same bits, every scale code <= 128);
         None checks the scales here, which syncs.
+    batch_invariant: no GEMV path for 1-2 tokens, whose sums run in another
+        order, so that every batch size gives a token the same bits.
     """
     tokens, hidden = x.shape
     if tokens == 0:
@@ -273,6 +365,23 @@ def mxfp4_triton_moe(
     bn = 64 if inter % 64 == 0 else 32
     w13, s13, w2, s2 = [t.view(torch.uint8) for t in (w13, s13, w2, s2)]
     route = topk_weights.contiguous().view(-1)
+
+    if tokens <= GEMV_TOKENS and not batch_invariant:
+        ids = topk_ids.contiguous().view(-1)
+        split = 8
+        # Slots of skipped experts are never read, so this needs no zeroing.
+        middle = torch.empty(
+            split, slots, 2 * inter, dtype=torch.float32, device=x.device
+        )
+        _gate_up_gemv[(slots, triton.cdiv(2 * inter, 32), split)](
+            x, w13, s13, ids, middle, x.stride(0), slots, topk, inter, hidden,
+            BN=32, BK=128, SPLIT=split, num_warps=4,
+        )  # fmt: skip
+        _act_down_gemv[(slots, triton.cdiv(hidden, 32))](
+            middle, route, w2, s2, ids, out, slots, topk, inter, hidden,
+            float(swiglu_limit), FIXED_ONE, BN=32, BK=bn, SPLIT=split, num_warps=4,
+        )  # fmt: skip
+        return _from_fixed(out, out_dtype)
 
     from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
         moe_align_block_size,
