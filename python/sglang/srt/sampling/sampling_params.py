@@ -13,6 +13,7 @@
 # ==============================================================================
 """Sampling parameters for text generation."""
 
+import copy
 import logging
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Union
@@ -20,7 +21,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Union
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.sampling.watermarking.core import (
+from sglang.srt.sampling.stop_regex import validate_stop_regex
+from sglang.srt.sampling.watermarking.config import (
     WatermarkRequestConfig,
     normalize_watermark_request,
 )
@@ -42,6 +44,9 @@ CustomParamValue = Union[
 
 _SAMPLING_EPS = 1e-6
 TOP_K_ALL = 1 << 30
+# 2**64 / golden ratio: a request's samples get seeds far from each other and from
+# the small seeds clients pick by hand.
+_SAMPLE_SEED_STRIDE = 0x9E3779B97F4A7C15
 # The float32 bias is divided by a temperature of at least _SAMPLING_EPS; larger
 # values overflow to inf and NaN the softmax.
 LOGIT_BIAS_ABS_MAX = 1e30
@@ -139,6 +144,20 @@ def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> No
     custom_params = dict(sampling_params.get("custom_params") or {})
     custom_params[REQUEST_REASONING_IN_GRAMMAR_KEY] = True
     sampling_params["custom_params"] = custom_params
+
+
+def validate_custom_params(custom_params: Any) -> None:
+    if custom_params is None:
+        return
+    # The scheduler decodes this field against its declared type under
+    # msgpack IPC, and custom logit processors read it as a dict.
+    try:
+        msgspec.convert(custom_params, Dict[str, CustomParamValue])
+    except msgspec.ValidationError as e:
+        raise ValueError(
+            "custom_params must be an object whose values are scalars, "
+            f"lists of scalars, or objects of scalars: {e}"
+        ) from None
 
 
 def validate_n(n: Any) -> int:
@@ -336,6 +355,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     "sampling_seed must be in [-2**63, 2**63 - 1], got "
                     f"{self.sampling_seed}."
                 )
+        validate_custom_params(self.custom_params)
 
         get_request_reasoning_end_token_ids(
             self.custom_params,
@@ -398,8 +418,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                         f"stop_regex is {stop_regex_len} bytes, over the "
                         f"{MAX_STOP_REGEX_LEN}-byte limit"
                     )
+                parsed_stop_regex = validate_stop_regex(stop_regex)
                 stop_regex_max_len = max(
-                    stop_regex_max_len, get_max_seq_length(stop_regex)
+                    stop_regex_max_len, _max_length_from_subpattern(parsed_stop_regex)
                 )
 
             self.stop_regex_max_len = stop_regex_max_len
@@ -413,6 +434,22 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.stop = None
         self.stop_regex = None
         self.is_normalized = True
+
+    def for_sample(self, sample_index: int) -> "SamplingParams":
+        """These params for sample `sample_index` of the request's n samples.
+
+        Sample 0 keeps the request's seed, so n=1 is unchanged; the others get seeds
+        of their own, or n samples sharing a seed and prompt would be n copies. The
+        Rust server's `SamplingParams::for_sample` derives the same seeds.
+        """
+        if self.sampling_seed is None or sample_index == 0:
+            return self
+        seed = (self.sampling_seed + sample_index * _SAMPLE_SEED_STRIDE) % (1 << 64)
+        if seed >= 1 << 63:
+            seed -= 1 << 64
+        params = copy.copy(self)
+        params.sampling_seed = seed
+        return params
 
 
 # This function gets a strict upperbound on the maximum number of tokens that would need

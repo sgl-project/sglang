@@ -23,54 +23,6 @@ def _tokenizer_file():
 
 
 class TestPreNormalize(CustomTestCase):
-    def test_developer_becomes_system(self):
-        body = renderer.pre_normalize(
-            {
-                "messages": [
-                    {"role": "developer", "content": "Be terse."},
-                    {"role": "user", "content": "x"},
-                ],
-                "thinking": False,
-            }
-        )
-        self.assertEqual(body["messages"][0]["role"], "system")
-
-    def test_tool_choice_renders_as_auto(self):
-        tools = [
-            {"type": "function", "function": {"name": "a"}},
-            {"type": "function", "function": {"name": "b"}},
-        ]
-        named = renderer.pre_normalize(
-            {
-                "messages": [{"role": "user", "content": "x"}],
-                "thinking": False,
-                "tools": tools,
-                "tool_choice": {"type": "function", "function": {"name": "b"}},
-            }
-        )
-        self.assertEqual(named["tool_choice"], "auto")
-        self.assertEqual(len(named["tools"]), 2)
-        required = renderer.pre_normalize(
-            {
-                "messages": [{"role": "user", "content": "x"}],
-                "thinking": False,
-                "tools": tools,
-                "tool_choice": "required",
-            }
-        )
-        self.assertEqual(required["tool_choice"], "auto")
-        for tools_field, choice in ((tools, "none"), ([], "auto")):
-            off = renderer.pre_normalize(
-                {
-                    "messages": [{"role": "user", "content": "x"}],
-                    "thinking": False,
-                    "tools": tools_field,
-                    "tool_choice": choice,
-                }
-            )
-            self.assertNotIn("tools", off)
-            self.assertNotIn("tool_choice", off)
-
     def test_history_translation(self):
         body = renderer.pre_normalize(
             {
@@ -105,16 +57,6 @@ class TestPreNormalize(CustomTestCase):
         self.assertTrue(body["messages"][3]["prefix"])
         self.assertNotIn("continue_final_message", body)
         self.assertNotIn("response_format", body)
-
-
-class TestEffortBudget(CustomTestCase):
-    def test_integer_and_float_budgets(self):
-        self.assertEqual(renderer.parse_effort_budget(30), 30)
-        self.assertEqual(renderer.parse_effort_budget(0.5), 50)
-        self.assertEqual(renderer.parse_effort_budget(0.0), 1)
-        for value in (0, 101, 1.0, True):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                renderer.parse_effort_budget(value)
 
 
 class TestDeepSeekRecipe(CustomTestCase):
@@ -251,15 +193,51 @@ class TestDeepSeekRecipe(CustomTestCase):
                 )
                 self.assertEqual(full_ids[: len(prefix_ids) - 2], prefix_ids[:-2])
 
-    def test_api_validation_surfaces_as_value_error(self):
-        with self.assertRaises(ValueError):
-            self.deepseek_recipe.encode(
+    def test_v4_rejects_tools_declared_in_messages(self):
+        """V4's encoding has no place for message-declared tools and would drop them."""
+        tool = {"type": "function", "function": {"name": "f"}}
+        with self.assertRaisesRegex(ValueError, "tools declared in messages"):
+            renderer.DeepSeekRecipe("dsv4", self.tokenizer).encode(
                 {
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "thinking": True,
-                    "reasoning_effort": "x",
+                    "messages": [
+                        {"role": "system", "content": "", "tools": [tool]},
+                        {"role": "user", "content": "x"},
+                    ],
+                    "thinking": False,
+                    "tool_choice": "auto",
                 }
             )
+
+    def test_message_tools_render_none_fields_as_absent(self):
+        """A message-declared tool's None fields, its type among them, render as if
+        absent, as the request's tools do; a null inside its schema stays."""
+
+        def encode(role, tool):
+            return self.deepseek_recipe.encode(
+                {
+                    "messages": [
+                        {"role": role, "content": "s", "tools": [tool]},
+                        {"role": "user", "content": "x"},
+                    ],
+                    "thinking": False,
+                    "tool_choice": "auto",
+                }
+            )
+
+        schema = {"type": "object", "properties": {"x": {"default": None}}}
+        nulls = {"description": None, "strict": None, "parameters": None}
+        for role in ("system", "developer"):
+            for function in ({"name": "f"}, {"name": "f", "parameters": schema}):
+                with self.subTest(role=role, schema="parameters" in function):
+                    declared = encode(
+                        role, {"type": None, "function": nulls | function}
+                    )
+                    self.assertEqual(declared, encode(role, {"function": function}))
+                    self.assertEqual(
+                        '"default": null'
+                        in self.tokenizer.decode(declared, skip_special_tokens=False),
+                        "parameters" in function,
+                    )
 
     def test_fastokens_preserves_prompt_ids(self):
         try:

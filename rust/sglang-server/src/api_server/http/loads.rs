@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::app::AppState;
+use super::auth::DeclaredRoute;
 use super::native_api::native_error;
 
 /// The file header, Python's `HEADER_STRUCT` (`<4sHHI`): magic, version,
@@ -72,6 +73,10 @@ const CORE: &[(&str, Zero)] = &[
     ("utilization", Zero::Float),
     ("total_prefill_uncached_tokens", Zero::Int),
     ("total_prefill_busy_us", Zero::Int),
+    ("total_storage_prefetch_hit_tokens", Zero::Null),
+    ("total_storage_prefetch_unfulfilled_tokens", Zero::Null),
+    ("total_backuped_tokens", Zero::Null),
+    ("total_backup_dropped_tokens", Zero::Null),
     ("decode_moments", Zero::Null),
 ];
 
@@ -125,6 +130,8 @@ const SECTIONS: &[Section] = &[
             ("decode_retracted_queue_reqs", Some(Zero::Int)),
             ("kv_transfer_speed_gb_s", Some(Zero::Float)),
             ("kv_transfer_latency_ms", Some(Zero::Float)),
+            ("decode_host_pool_blocked", Some(Zero::Int)),
+            ("decode_host_staged_landed_reqs", Some(Zero::Int)),
         ],
     },
     Section {
@@ -144,7 +151,7 @@ const SECTIONS: &[Section] = &[
 const VALID_INCLUDES: &[&str] = &["all", "core", "disagg", "lora", "memory", "queues", "spec"];
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/loads", get(loads))
+    Router::new().declared_route("/v1/loads", get(loads))
 }
 
 #[derive(Deserialize)]
@@ -172,15 +179,22 @@ async fn loads(State(state): State<Arc<AppState>>, Query(query): Query<LoadsQuer
         Some(_) => Vec::new(),
     };
     let started = Instant::now();
-    let loads: Vec<Map<String, Value>> =
-        read_snapshots(Path::new(path), args.load_snapshot_dp_size, &ranks)
+    // The shared lock waits out the writer, which holds it exclusively for as
+    // long as its write takes: keep that wait off the async workers.
+    let path = path.to_owned();
+    let dp_size = args.load_snapshot_dp_size;
+    let loads: Vec<Map<String, Value>> = tokio::task::spawn_blocking(move || {
+        read_snapshots(Path::new(&path), dp_size, &ranks)
             .iter()
             .filter_map(|snapshot| to_dict(snapshot, include.as_ref()))
             .map(|mut load| {
                 load.insert("dp_rank".into(), Value::from(0));
                 load
             })
-            .collect();
+            .collect()
+    })
+    .await
+    .expect("reading load snapshots does not panic");
     if let Some(metrics) = state.core.metrics() {
         metrics.observe_get_loads(started.elapsed());
     }
@@ -203,6 +217,9 @@ async fn loads(State(state): State<Arc<AppState>>, Query(query): Query<LoadsQuer
         "num_accelerators".into(),
         Value::from(args.num_accelerators),
     );
+    if let Some(started) = process_start_time() {
+        body.insert("process_start_time".into(), Value::from(started));
+    }
     body.insert(
         "loads".into(),
         Value::Array(loads.into_iter().map(Value::Object).collect()),
@@ -338,6 +355,12 @@ fn json(value: &rmpv::Value) -> Option<Value> {
         rmpv::Value::F64(x) => Value::from(*x),
         rmpv::Value::String(s) => Value::from(s.as_str()?),
         rmpv::Value::Array(items) => Value::Array(items.iter().map(json).collect::<Option<_>>()?),
+        rmpv::Value::Map(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, value)| Some((key.as_str()?.to_owned(), json(value)?)))
+                .collect::<Option<_>>()?,
+        ),
         _ => return None,
     })
 }
@@ -391,6 +414,35 @@ fn prometheus_value(value: &Value) -> String {
 }
 
 /// `datetime.now(timezone.utc).isoformat()`.
+/// This process's start in Unix seconds, as Python's `/v1/loads` reports it (psutil's
+/// `create_time`: `/proc/self/stat` starttime after `/proc/stat` btime). It changes whenever the
+/// engine restarts, so a router can tell whether the engine that served a session before still
+/// holds its device cache. `None` where `/proc` cannot say.
+fn process_start_time() -> Option<f64> {
+    static STARTED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        // Field 22 (starttime, in clock ticks since boot), counting from the state after the
+        // parenthesized command name.
+        let ticks: f64 = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()?;
+        let boot: f64 = std::fs::read_to_string("/proc/stat")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        let hz = rustix::param::clock_ticks_per_second() as f64;
+        (hz > 0.0).then(|| boot + ticks / hz)
+    })
+}
+
 fn utc_now_isoformat() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
 }
@@ -400,6 +452,8 @@ mod tests {
     use super::*;
     use crate::message::config::ServerArgs;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../../testdata/load_snapshot.json")).unwrap()
@@ -484,6 +538,7 @@ mod tests {
                     metrics: None,
                     request_log: None,
                     generate_validator: None,
+                    abort_hook: None,
                 },
             ),
             generation_policy: crate::message::request::GenerationPolicy::from(&server_args),
@@ -530,8 +585,19 @@ mod tests {
                 "version",
                 "accelerator",
                 "num_accelerators",
+                "process_start_time",
                 "loads"
             ]
+        );
+        // This process's start: before now, and after its boot.
+        let started = body["process_start_time"].as_f64().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!(
+            started <= now && started > now - 7.0 * 86_400.0,
+            "{started} {now}"
         );
         let timestamp = body["timestamp"].as_str().unwrap();
         assert!(
@@ -572,5 +638,63 @@ mod tests {
 
         let (status, _) = get(ServerArgs::default(), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A writer holding the snapshot lock delays the polls waiting on it, not
+    /// the async workers they run on: with one poll per worker, a ticker on
+    /// the same workers keeps ticking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_snapshot_does_not_block_workers() {
+        const HOLD: Duration = Duration::from_millis(500);
+        const TICK: Duration = Duration::from_millis(5);
+        let file = SnapshotFile::new(2);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let path = file.0.clone();
+            std::thread::spawn(move || {
+                let file = File::open(path).unwrap();
+                flock(&file, FlockOperation::LockExclusive).unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(HOLD);
+            })
+        };
+        locked_rx.recv().unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let ticker = tokio::spawn({
+            let done = done.clone();
+            async move {
+                let mut worst = Duration::ZERO;
+                while !done.load(Ordering::Relaxed) {
+                    let tick = Instant::now();
+                    tokio::time::sleep(TICK).await;
+                    worst = worst.max(tick.elapsed().saturating_sub(TICK));
+                }
+                worst
+            }
+        });
+        let started = Instant::now();
+        let polls: Vec<_> = (0..2)
+            .map(|_| {
+                let args = ServerArgs {
+                    load_snapshot_path: Some(file.0.display().to_string()),
+                    load_snapshot_dp_size: 2,
+                    ..Default::default()
+                };
+                tokio::spawn(get(args, "include=core"))
+            })
+            .collect();
+        for poll in polls {
+            let (status, body) = poll.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["loads"].as_array().unwrap().len(), 1, "{body}");
+        }
+        let waited = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        let worst = ticker.await.unwrap();
+        writer.join().unwrap();
+        assert!(waited >= HOLD / 2, "the polls waited only {waited:?}");
+        assert!(worst < HOLD / 2, "a worker stalled for {worst:?}");
     }
 }

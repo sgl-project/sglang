@@ -4,12 +4,15 @@
 import json
 import os
 import posixpath
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
@@ -25,11 +28,20 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 
-# The assembled image VAE (CNN encoder + 2D ViT decoder) is one standard
-# diffusers component weight file, unlike the video VAE's source/ layout.
-IMAGE_VAE_WEIGHTS_NAME = "diffusion_pytorch_model.safetensors"
 # model_index.json ``_minimax_h3.tasks`` names -> the task types the HTTP layer resolves.
 _IMAGE_TASK_TYPES = {"t2i": ModelTaskType.T2I, "edit": ModelTaskType.I2I}
+
+
+def _dense_attention_backend() -> AttentionBackendEnum:
+    """The DiT's dense packed-varlen FlashAttention on this platform.
+
+    ROCm has no FA3 build (FA falls back to torch SDPA, which the deferred DiT
+    selection rejects); AITer runs the same packed varlen attention on gfx942
+    and gfx950.
+    """
+    if current_platform.is_rocm():
+        return AttentionBackendEnum.AITER
+    return AttentionBackendEnum.FA
 
 
 @dataclass
@@ -43,6 +55,9 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     supported_task_types: ClassVar[tuple[ModelTaskType, ...]] = (
         ModelTaskType.T2I,
         ModelTaskType.I2I,
+    )
+    text_encoder_configs: tuple[MiniMaxH3Qwen3VLConfig, ...] = field(
+        default_factory=lambda: (MiniMaxH3Qwen3VLConfig(vision_replicated=False),)
     )
     # The image decoder runs with BF16 weights under BF16 autocast.
     vae_decode_precision: str = "bf16"
@@ -69,13 +84,6 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     # None disables the canvas: requests then need 32px-aligned sizes and may
     # not set the field.
     min_generation_area: int | None = 2048 * 2048
-
-    def accepts_audio_input(self) -> bool:
-        return False
-
-    @property
-    def requires_audio_output(self) -> bool:
-        return False
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # Automatic layerwise offload, FSDP and compile policies stay separate
@@ -218,15 +226,35 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if self._server_arg_value(server_args.backend) not in ("auto", "sglang"):
             raise ValueError("MiniMax H3 image requires the native SGLang backend")
         selected_backend = self.resolve_transformer_attention_backend(server_args)
-        if selected_backend not in (None, AttentionBackendEnum.FA):
-            raise ValueError("MiniMax H3 image requires dense FlashAttention")
+        dense_backend = _dense_attention_backend()
+        supported_backends = (None, dense_backend)
+        if dense_backend is AttentionBackendEnum.FA:
+            supported_backends += (AttentionBackendEnum.FP8_FA_SM120,)
+        if selected_backend not in supported_backends:
+            raise ValueError(
+                "MiniMax H3 image requires dense FlashAttention "
+                f"(--attention-backend {dense_backend.name.lower()} on this platform); "
+                "CUDA also supports explicit fp8_fa_sm120 attention"
+            )
+        if (
+            server_args.ring_degree > 1
+            and selected_backend is AttentionBackendEnum.FP8_FA_SM120
+        ):
+            raise ValueError(
+                "MiniMax H3 image Ring parallelism requires FlashAttention"
+            )
+        if dense_backend is not AttentionBackendEnum.FA and server_args.ring_degree > 1:
+            # the DiT's ring exchange is built on the FA backend only
+            raise ValueError(
+                "MiniMax H3 image ring parallelism requires FA; use --ulysses-degree "
+                f"or --tp-size with {dense_backend.name.lower()}"
+            )
         for name in ("nnodes", "dp_size"):
             value = getattr(server_args, name)
             if type(value) is not int or value != 1:
                 raise ValueError(f"MiniMax H3 image requires {name}=1")
         # tp_size and ulysses_degree * ring_degree stay with the DiT's own
-        # head/alignment admission checks; ring already has the FA it needs
-        # because the image release forces FlashAttention below.
+        # head/alignment admission checks; Ring's FA requirement is checked above.
         if server_args.kv_gather_degree > 1 and not server_args.sp_split_auto:
             # The auto-assigned sp_degree=2 alias is fine: the H3 DiT exchanges
             # sequence shards with its own Ulysses all-to-all and never takes
@@ -287,11 +315,10 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
             "transformer"
         )
         if component_backend is None:
-            # Request FA for the transformer through the generic explicit-request
-            # path, so the loader refuses a transformer that does not run FA.
-            # Explicit global/component/forced choices were checked above.
-            server_args.component_attention_backends["transformer"] = "fa"
-            server_args._requested_component_attention_backends["transformer"] = "fa"
+            # preserve explicit choices through the component loader's strict path
+            backend = (selected_backend or dense_backend).name.lower()
+            server_args.component_attention_backends["transformer"] = backend
+            server_args._requested_component_attention_backends["transformer"] = backend
 
     def _configure_online_adaln(self, server_args) -> None:
         # Measured H200/B300, GB10 and RTX PRO 6000 Blackwell recipes avoid keeping
@@ -401,7 +428,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         raise ValueError("MiniMax H3 image does not support Cache-DiT")
 
 
-__all__ = ["IMAGE_VAE_WEIGHTS_NAME", "MiniMaxH3ImagePipelineConfig"]
+__all__ = ["MiniMaxH3ImagePipelineConfig"]
 
 
 def register():
