@@ -2044,6 +2044,7 @@ def test_check_hicache_events_commits_common_rank_results():
 def test_check_hicache_events_skips_the_reduction_without_pending_offloads():
     """The per-step CPU all-reduce costs every decode step when idle."""
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
     prefetch_checks = []
     cache.linker = SimpleNamespace(
         pending_offloads=[],
