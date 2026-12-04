@@ -259,37 +259,35 @@ def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
     """Hann-blend [C, T, H, W] tiles in frame chunks to bound memory."""
     height, width = plan.frame_hw
     scale = plan.tiling_scale
-    channels, frames = tiles[0].shape[:2]
+    first = tiles[0]
+    channels, frames = first.shape[:2]
     out = torch.empty(
         (channels, frames, height * scale, width * scale), dtype=torch.uint8
     )
-    tile = tiles[0]
-    if (
+    full_tile = (
         len(tiles) == 1
-        and plan.pixel_grid.tops == (0,)
-        and plan.pixel_grid.lefts == (0,)
-        and tile.dtype == torch.uint8
-        and tile.device.type == "cpu"
-        and tile.shape[-2:] == out.shape[-2:]
-    ):
-        # FP32 windowing affects uint8 truncation even with a single tile.
-        # Repeat the reference multiply and divide, omitting the zero-filled accumulators.
-        weight = tile_hann_window(*tile.shape[-2:], tile.device)
+        and plan.pixel_grid.tops == plan.pixel_grid.lefts == (0,)
+        and first.device.type == "cpu"
+        and first.dtype == torch.uint8
+        and first.shape[-2:] == out.shape[-2:]
+    )
+    if full_tile:
+        # Preserve the FP32 multiply and divide: rounding before the uint8 cast
+        # can make the blended pixel one less than the original value.
+        weight = tile_hann_window(*first.shape[-2:], first.device)
         divisor = weight.masked_fill(weight == 0, 1)
-        for start in range(0, frames, STITCH_FRAME_CHUNK):
-            stop = min(start + STITCH_FRAME_CHUNK, frames)
-            values = tile[:, start:stop] * weight
-            out[:, start:stop].copy_(values.div_(divisor).clamp_(0, 255))
-        return out
 
     for start in range(0, frames, STITCH_FRAME_CHUNK):
         stop = min(start + STITCH_FRAME_CHUNK, frames)
-        blended = stitch_tiles_hanning(
-            [tile[:, start:stop].float() for tile in tiles],
-            plan.pixel_grid,
-            height,
-            width,
-            scale=scale,
-        )
-        out[:, start:stop] = blended.clamp(0, 255).to(torch.uint8)
+        if full_tile:
+            blended = torch.mul(first[:, start:stop], weight).div_(divisor)
+        else:
+            blended = stitch_tiles_hanning(
+                [tile[:, start:stop].float() for tile in tiles],
+                plan.pixel_grid,
+                height,
+                width,
+                scale=scale,
+            )
+        out[:, start:stop].copy_(blended.clamp_(0, 255))
     return out
