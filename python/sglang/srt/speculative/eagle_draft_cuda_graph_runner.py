@@ -640,11 +640,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                         attention_variant=attention_variant,
                     ),
                     functools.partial(run_once, greedy=variant == _GREEDY_VARIANT),
-                    capture_inputs=(
-                        forward_batch
-                        if getattr(self.backend, "uses_capture_batch", False)
-                        else None
-                    ),
+                    capture_inputs=None,
                     post_warmup_hook=post_warmup_hook,
                 )
 
