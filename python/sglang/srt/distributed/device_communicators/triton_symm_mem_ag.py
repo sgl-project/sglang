@@ -597,7 +597,7 @@ def dp_rows_gather_inner(
 
 
 class MultimemDpRowGatherer:
-    """The logits path's DP gather of hidden-state rows (``SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS``)
+    """The logits path's DP gather of hidden-state rows (``--enable-logits-dp-gather-multimem``)
     as one multimem store per writer rank into a TP-group symmetric buffer, in place of the
     SUM_LEN all-reduce of a zero buffer. Built on the first eager call; ``gather`` returns
     False (caller takes the stock path) when the state or the input does not fit, on every
@@ -683,7 +683,7 @@ def _log_dp_row_gather(world_size: int, max_tokens: int) -> None:
 
     log_info_on_rank0(
         logger,
-        f"SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS: the logits path gathers DP hidden rows by "
+        f"--enable-logits-dp-gather-multimem: the logits path gathers DP hidden rows by "
         f"multimem stores over TP {world_size} (up to {max_tokens} rows) instead of an all-reduce",
     )
 

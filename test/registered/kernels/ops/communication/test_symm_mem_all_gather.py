@@ -182,7 +182,7 @@ def _init_dp_rows_state_once():
 
 @torch.inference_mode()
 def test_dp_rows_gather_matches_all_reduce_gather() -> None:
-    """The multimem DP row gather (SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS) must equal the
+    """The multimem DP row gather (--enable-logits-dp-gather-multimem) must equal the
     SUM_LEN gather by all-reduce bit for bit: one writer per DP group, a group with no
     rows, -0.0 inputs (the sum makes them +0.0), zero rows past the counts, and
     non-writers' rows never landing."""

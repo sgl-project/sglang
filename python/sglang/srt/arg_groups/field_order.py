@@ -615,5 +615,6 @@ POSITIONAL_FIELD_ORDER = (
     "_allow_legacy_dspine",
     "speculative_pad_verify_graph_rows",
     "speculative_use_chain_top_p_sampling",
+    "enable_logits_dp_gather_multimem",
 )
 # fmt: on
