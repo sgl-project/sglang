@@ -952,7 +952,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    int kTunedK = 0>
 void moe_wna16_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView c,
@@ -1216,47 +1217,108 @@ void moe_wna16_marlin_gemm(
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
 
-  device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
-          a.data_ptr(),
-          b_q_weight.data_ptr(),
-          c.data_ptr(),
-          c_tmp.data_ptr(),
-          b_bias.data_ptr(),
-          b_scales.data_ptr(),
-          global_scale.data_ptr(),
-          b_zeros.data_ptr(),
-          g_idx.data_ptr(),
-          perm.data_ptr(),
-          a_tmp.data_ptr(),
-          sorted_token_ids.data_ptr(),
-          expert_ids.data_ptr(),
-          num_tokens_post_padded.data_ptr(),
-          topk_weights.data_ptr(),
-          static_cast<int>(moe_block_size),
-          static_cast<int>(top_k),
-          mul_topk_weights,
-          is_ep,
-          static_cast<int>(size_m),
-          static_cast<int>(size_n),
-          static_cast<int>(size_k),
-          workspace.data_ptr(),
-          b_q_type,
-          b_s_type,
-          has_bias,
-          has_act_order,
-          is_k_full,
-          has_zp,
-          static_cast<int>(num_groups),
-          static_cast<int>(group_size),
-          dev,
-          stream,
-          thread_k,
-          thread_n,
-          sms,
-          use_atomic_add,
-          use_fp32_reduce,
-          is_zp_float);
+  if constexpr (kTunedK == 0) {
+    device::marlin_moe::
+        marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+            a.data_ptr(),
+            b_q_weight.data_ptr(),
+            c.data_ptr(),
+            c_tmp.data_ptr(),
+            b_bias.data_ptr(),
+            b_scales.data_ptr(),
+            global_scale.data_ptr(),
+            b_zeros.data_ptr(),
+            g_idx.data_ptr(),
+            perm.data_ptr(),
+            a_tmp.data_ptr(),
+            sorted_token_ids.data_ptr(),
+            expert_ids.data_ptr(),
+            num_tokens_post_padded.data_ptr(),
+            topk_weights.data_ptr(),
+            static_cast<int>(moe_block_size),
+            static_cast<int>(top_k),
+            mul_topk_weights,
+            is_ep,
+            static_cast<int>(size_m),
+            static_cast<int>(size_n),
+            static_cast<int>(size_k),
+            workspace.data_ptr(),
+            b_q_type,
+            b_s_type,
+            has_bias,
+            has_act_order,
+            is_k_full,
+            has_zp,
+            static_cast<int>(num_groups),
+            static_cast<int>(group_size),
+            dev,
+            stream,
+            thread_k,
+            thread_n,
+            sms,
+            use_atomic_add,
+            use_fp32_reduce,
+            is_zp_float);
+  } else {
+    // Tuned on H200 for Inkling-2-Mini experts: 256-wide N tiles, 128 threads, M from the routing block. 16-row
+    // blocks (speculative-verify batches) take 3 stages, and only NVFP4 gives each (M block, N tile) one CTA over
+    // all of K there; MXFP8 keeps split-K. 32- and 64-row blocks (larger batches) are full-K for both formats.
+    auto launch = [&](auto fp4_tag, auto m_blocks_tag) {
+      constexpr bool kFp4 = decltype(fp4_tag)::value;
+      constexpr int kMBlocks = decltype(m_blocks_tag)::value;
+      constexpr bool kFullK = kFp4 || kMBlocks > 1;
+      constexpr int kCtasPerSm = kMBlocks == 4 ? 2 : (kMBlocks == 2 || !kFp4) ? 3 : 4;
+      constexpr auto kernel = device::marlin_moe::Marlin<
+          scalar_t,
+          (kFp4 ? kFE2M1f : kFE4M3fn).id(),
+          (kFp4 ? kFE4M3fn : kBFloat16).id(),
+          128,
+          kMBlocks,
+          16,
+          4,
+          false,
+          (kMBlocks == 4 ? 4 : 3),
+          (kFp4 ? 1 : 2),
+          false,
+          kIsEP,
+          kHasBias,
+          kExpertIdsAreSorted,
+          kZeroInactiveOutput,
+          kHasInactivePrefixCount,
+          (kFullK ? kTunedK : 0)>;
+      int smem = 0;
+      RuntimeDeviceCheck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+      smem = smem / kCtasPerSm - device::marlin_moe::kSharedMemoryLaunchReserve;
+      RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      const int blocks = kFullK ? static_cast<int>(expert_ids.size(0) * (size_n / 256)) : sms * kCtasPerSm;
+      // clang-format off
+      kernel<<<blocks, 128, smem, stream>>>(
+          static_cast<const int4*>(a.data_ptr()), static_cast<const int4*>(b_q_weight.data_ptr()),
+          static_cast<int4*>(c.data_ptr()), static_cast<int4*>(c_tmp.data_ptr()),
+          static_cast<const int4*>(b_bias.data_ptr()), static_cast<const int4*>(b_scales.data_ptr()),
+          static_cast<const uint16_t*>(global_scale.data_ptr()), static_cast<const int4*>(b_zeros.data_ptr()),
+          static_cast<const int*>(g_idx.data_ptr()), static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+          static_cast<const int32_t*>(expert_ids.data_ptr()), static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()), static_cast<int>(top_k), mul_topk_weights, is_ep,
+          static_cast<int>(num_groups), static_cast<int>(size_m), static_cast<int>(size_n), static_cast<int>(size_k),
+          static_cast<int*>(workspace.data_ptr()), has_bias, use_atomic_add, use_fp32_reduce, smem);
+      // clang-format on
+    };
+    auto dispatch = [&](auto fp4_tag) {
+      if (moe_block_size == 16)
+        launch(fp4_tag, std::integral_constant<int, 1>{});
+      else if (moe_block_size == 32)
+        launch(fp4_tag, std::integral_constant<int, 2>{});
+      else {
+        RuntimeCheck(moe_block_size == 64, "tuned tiles take 16, 32 or 64-row blocks, got ", moe_block_size);
+        launch(fp4_tag, std::integral_constant<int, 4>{});
+      }
+    };
+    if (b_q_type == kFE2M1f)
+      dispatch(std::true_type{});
+    else
+      dispatch(std::false_type{});
+  }
 }
 
 }  // namespace sglang
