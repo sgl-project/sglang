@@ -343,6 +343,22 @@ class CudaVideoEncoder:
     """
 
     @classmethod
+    def can_open(
+        cls,
+        save_file_path: str,
+        *,
+        device: torch.device,
+        output_compression: Optional[int] = None,
+    ) -> bool:
+        """Whether this output target is eligible for CUDA video encoding."""
+        if "memfd_create" not in vars(os) or device.type != "cuda":
+            return False
+        if os.path.splitext(save_file_path)[1].lower() != ".mp4":
+            return False
+        quality = output_compression / 10 if output_compression is not None else 5
+        return 1 <= quality <= 10
+
+    @classmethod
     def open(
         cls,
         save_file_path: str,
@@ -365,13 +381,13 @@ class CudaVideoEncoder:
         elsewhere: the writer thread then calls it and starts ffmpeg once it
         returns, and the frames written until then wait in the queue.
         """
-        if not hasattr(os, "memfd_create") or device.type != "cuda":
-            return None
-        if os.path.splitext(save_file_path)[1].lower() != ".mp4":
+        if not cls.can_open(
+            save_file_path,
+            device=device,
+            output_compression=output_compression,
+        ):
             return None
         quality = output_compression / 10 if output_compression is not None else 5
-        if not 1 <= quality <= 10:
-            return None
         crf = int((1 - quality / 10.0) * 51)
         deferred_audio = audio if callable(audio) else None
         audio_np = None if deferred_audio else _normalize_audio_to_numpy(audio)
@@ -576,6 +592,9 @@ class CudaVideoEncoder:
                 memoryview(array).cast("B") as staged,
             ):
                 copy_stream = torch.cuda.Stream()
+                # A blocking event lets this thread sleep until the producer
+                # reaches the recorded point.
+                copied = torch.cuda.Event(blocking=True)
                 while (item := self._queue.get()) is not None:
                     chunk, ready = item
                     del item
@@ -583,7 +602,8 @@ class CudaVideoEncoder:
                     copy_stream.wait_event(ready)
                     with torch.cuda.stream(copy_stream):
                         frames[:count].copy_(chunk, non_blocking=True)
-                    copy_stream.synchronize()
+                    copied.record(copy_stream)
+                    copied.synchronize()
                     # the copy is done, so the allocator may hand this block out again
                     del chunk, ready
                     # write() copies into the pipe; sendfile would only lend it these

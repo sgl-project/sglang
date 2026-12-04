@@ -124,7 +124,7 @@ fastokens = [
 
 # Monokernels for gfx950 (--enable-amd-monokernel); the ROCm image checks out this pin too.
 monokernels_hip = [
-  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@48b650ef3c794c4872a83048d5158932e9ac0356",
+  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@b444319cecf484e6eb4d08499750a13d7fff206f",
 ]
 
 # HIP (Heterogeneous-computing Interface for Portability) for AMD
@@ -178,13 +178,14 @@ srt_hpu = ["sglang[runtime_common]"]
 
 # https://docs.sglang.io/hardware-platforms/sail
 srt_sail = [
-  "flash-attention-for-sail",
-  "flashinfer-for-sail",
-  "flashmla-for-sail",
+  "deep_gemm>=1.1.0",
+  "flash-attn",
+  "flashinfer-python",
+  "flash-mla",
   "sailify==1.0.0",
   "sglang[runtime_common]",
-  "torch-for-sail",
-  "triton-for-sail",
+  "torch",
+  "triton",
 ]
 
 # Keep vendor pins in sync with scripts/ci/mlu/component_versions.properties.
