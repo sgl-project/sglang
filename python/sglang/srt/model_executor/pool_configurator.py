@@ -1768,7 +1768,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             ) * self.low_ratio_index_bytes
             padding_bytes += (main_padding + index_padding) * num_layers
             if ratio == 1:
-                padding_bytes += (index_slots - full_tokens) * getattr(self, "sm90_index_side_bytes", 0)
+                padding_bytes += (index_slots - full_tokens) * getattr(
+                    self, "sm90_index_side_bytes", 0
+                )
         return padding_bytes
 
     def _get_bytes_per_full_token(self) -> float:
@@ -1777,9 +1779,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         swa_ratio = (
             0 if self._unified or self.swa_cap_tokens is not None else self.swa_ratio
         )
-        return getattr(self, "sm90_index_side_bytes", 0) + swa_ratio * self.bytes_per_swa_token + sum(
-            self._compressed_bytes_per_full_token(ratio) * len(layers)
-            for ratio, layers in self.stage_owner_layers.items()
+        return (
+            getattr(self, "sm90_index_side_bytes", 0)
+            + swa_ratio * self.bytes_per_swa_token
+            + sum(
+                self._compressed_bytes_per_full_token(ratio) * len(layers)
+                for ratio, layers in self.stage_owner_layers.items()
+            )
         )
 
     def _get_swa_fixed_bytes(self) -> float:

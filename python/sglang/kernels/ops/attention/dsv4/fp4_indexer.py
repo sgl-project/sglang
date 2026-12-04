@@ -413,7 +413,14 @@ def _fp4_index_logits_kernel(
             q_ptr, None, w_ptr, b, stride_qb, stride_qh, stride_wb, H, HALF_D, False
         )
         k0, k1 = _fp4_index_k_tile(
-            table_ptr, slot, valid, page_size, row_stride, BLOCK_L, HALF_D, False,
+            table_ptr,
+            slot,
+            valid,
+            page_size,
+            row_stride,
+            BLOCK_L,
+            HALF_D,
+            False,
             ALIGNED_PAGES=False,
         )
         logit = _fp4_index_logits_tile(q0, q1, w, k0, k1, valid, False)
@@ -717,14 +724,24 @@ def _fp4_index_k_tile(
 
 @triton.jit
 def _fp4_index_row_query(
-    q_ptr, scale_ptr, w_ptr, b, stride_qb, stride_qh, stride_wb,
-    H: tl.constexpr, HALF_D: tl.constexpr, USE_FP8: tl.constexpr,
+    q_ptr,
+    scale_ptr,
+    w_ptr,
+    b,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    H: tl.constexpr,
+    HALF_D: tl.constexpr,
+    USE_FP8: tl.constexpr,
 ):
     heads = tl.arange(0, H)
     q = q_ptr + b * stride_qb + heads[:, None] * stride_qh
     w = tl.load(w_ptr + b * stride_wb + heads).to(tl.float32)
     if USE_FP8:
-        q8 = tl.load(q + tl.arange(0, HALF_D * 2)[None, :]).to(tl.float8e4nv, bitcast=True)
+        q8 = tl.load(q + tl.arange(0, HALF_D * 2)[None, :]).to(
+            tl.float8e4nv, bitcast=True
+        )
         exp = tl.load(scale_ptr + b * H + heads).to(tl.int32)
         return q8, tl.exp2((exp - 127).to(tl.float32)), w
     else:
@@ -779,7 +796,16 @@ def _fp4_index_logits_paged_grouped_kernel(
         for offset in tl.range(GROUP, loop_unroll_factor=1):
             row = first + offset
             q0, q1, w = _fp4_index_row_query(
-                q, scale_ptr, weights, row, stride_qb, stride_qh, stride_wb, H, HALF_D, USE_FP8
+                q,
+                scale_ptr,
+                weights,
+                row,
+                stride_qb,
+                stride_qh,
+                stride_wb,
+                H,
+                HALF_D,
+                USE_FP8,
             )
             visible = cols < tl.minimum(tl.load(lens + row), width)
             logits = _fp4_index_logits_tile(q0, q1, w, k0, k1, visible, USE_FP8)
@@ -835,7 +861,16 @@ def _fp4_index_logits_paged_balanced_kernel(
         stop = tl.minimum(row_end, end)
         req = tl.load(req_ptr + b).to(tl.int64)
         q0, q1, w = _fp4_index_row_query(
-            q_ptr, scale_ptr, w_ptr, b, stride_qb, stride_qh, stride_wb, H, HALF_D, USE_FP8
+            q_ptr,
+            scale_ptr,
+            w_ptr,
+            b,
+            stride_qb,
+            stride_qh,
+            stride_wb,
+            H,
+            HALF_D,
+            USE_FP8,
         )
         for tile in range(t, stop):
             offs_l = (tile - row_start) * BLOCK_L + tl.arange(0, BLOCK_L)

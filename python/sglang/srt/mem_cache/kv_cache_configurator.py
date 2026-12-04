@@ -2213,7 +2213,9 @@ class KVCacheConfigurator:
                 kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
             )
             if not self.model_config.mla_layer_ids:
-                kv_layout_kwargs["sm90_decode_index_k"] = resolve_sm90_decode_index_k(self)
+                kv_layout_kwargs["sm90_decode_index_k"] = resolve_sm90_decode_index_k(
+                    self
+                )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (
                     Ernie5_5TokenToKVPool,

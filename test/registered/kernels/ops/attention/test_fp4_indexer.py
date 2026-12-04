@@ -479,7 +479,9 @@ def test_sm90_producer_scale_verify(tokens, ratio, masked, rows_per_request):
     raw[0, 0].zero_()
     angles = torch.randn(rows, 32, device=device)
     freqs = torch.polar(torch.ones_like(angles), angles)
-    request = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(tokens)
+    request = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(
+        tokens
+    )
     mapping = torch.zeros(2, width * ratio, device=device, dtype=torch.int32)
     mapping[:, ::ratio] = (slots[[0, -1]] * ratio).int()
     lengths = width - torch.arange(rows, device=device, dtype=torch.int32) % tokens
@@ -488,8 +490,18 @@ def test_sm90_producer_scale_verify(tokens, ratio, masked, rows_per_request):
     def run():
         q8, exponent = prepare_query(raw, freqs, 64, reuse_group_scale=True)
         scores = fp4_index_logits_paged(
-            q8, weights, request, mapping, lengths, table, PAGE_SIZE, width, ratio, mask,
-            rows_per_request=rows_per_request, q_scale=exponent,
+            q8,
+            weights,
+            request,
+            mapping,
+            lengths,
+            table,
+            PAGE_SIZE,
+            width,
+            ratio,
+            mask,
+            rows_per_request=rows_per_request,
+            q_scale=exponent,
         )
         return q8, exponent, scores
 
