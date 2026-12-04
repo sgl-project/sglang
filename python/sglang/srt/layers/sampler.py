@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch import nn
 
 from sglang._lazy_import import LazyImport
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.kernels.ops.sampling import argmax as sampler_argmax
 from sglang.kernels.ops.sampling import softmax as sampler_softmax
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
@@ -78,12 +79,8 @@ _disable_aiter_greedy_sample = (
 
 if is_npu():
     import torch_npu
-    try:
-        from sgl_kernel_npu.operators import sampler as npu_sampler_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_sampler_ops = None
+
+    npu_sampler_ops = optional_npu_ops("sampler")
 
 logger = logging.getLogger(__name__)
 

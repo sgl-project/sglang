@@ -1,11 +1,9 @@
 import torch
 
-try:
-    from sgl_kernel_npu.operators import data_move as npu_data_move_ops
-except ModuleNotFoundError as exc:
-    if exc.name != "sgl_kernel_npu":
-        raise
-    npu_data_move_ops = None
+from sglang.kernels.npu_ops import optional_npu_ops
+from sglang.srt.utils.device import is_npu
+
+npu_data_move_ops = optional_npu_ops("data_move") if is_npu() else None
 
 cmo_stream = None
 share_stream = None

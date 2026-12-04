@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import torch
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_emb,
@@ -49,12 +50,7 @@ if _is_cuda:
     from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_rope_ops = None
+    npu_rope_ops = optional_npu_ops("rope")
 
     # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with
     # `sgl_kernel_npu`. Older NPU CANN / sgl_kernel_npu builds may not include

@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.batch_invariant_ops import (
     fused_add_rms_norm_batch_invariant,
     is_batch_invariant_mode_enabled,
@@ -172,12 +173,8 @@ logger = logging.getLogger(__name__)
 
 if _is_npu:
     import torch_npu
-    try:
-        from sgl_kernel_npu.operators import norm as npu_norm_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_norm_ops = None
+
+    npu_norm_ops = optional_npu_ops("norm")
 
     try:
         from sgl_kernel_npu.operators.norm import gemma_rmsnorm as npu_gemma_rms_norm

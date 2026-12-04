@@ -7,6 +7,7 @@ from typing import Tuple
 
 import torch
 
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.utils import cpu_has_amx_support, get_compiler_backend, is_cpu, is_npu
 
 _is_npu = is_npu()
@@ -15,12 +16,7 @@ _is_cpu_amx_available = cpu_has_amx_support()
 
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_rope_ops = None
+    npu_rope_ops = optional_npu_ops("rope")
 
     NPU_ROTARY_MUL_MAX_NUM_HEADS = 1000
     NPU_ROTARY_MUL_MAX_HEAD_SIZE = 896

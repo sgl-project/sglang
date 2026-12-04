@@ -12,6 +12,7 @@ from typing import Any, NamedTuple, Optional
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
@@ -51,12 +52,8 @@ from sglang.srt.utils import is_npu
 
 if is_npu():
     import torch_npu
-    try:
-        from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_quant_ops = None
+
+    npu_quant_ops = required_npu_ops("quant", feature="NPU MXFP8 dispatch")
 
 # Routing and MC2 use different quant-mode enums.
 _MC2_QUANT_MODE = {
@@ -619,8 +616,6 @@ class AscendOpsDispatcher(BaseDispatcher):
         scales = None
         if quant_mode == MXFP8_QUANT_MODE:
             if hidden_states.shape[0] > 0:
-                if npu_quant_ops is None:
-                    raise RuntimeError("NPU MXFP8 dispatch requires sgl_kernel_npu on Ascend")
                 hidden_states, scales = npu_quant_ops.dynamic_mx_quant(
                     hidden_states, dst_type=torch.float8_e4m3fn
                 )

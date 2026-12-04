@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple
 
 import torch
 
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.kernels.ops.attention.rotary_triton import (
     triton_ernie45_rope_fused_inplace,
     triton_mrope_fused,
@@ -36,12 +37,7 @@ _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_rope_ops = None
+    npu_rope_ops = optional_npu_ops("rope")
 
 if _is_xpu:
     try:

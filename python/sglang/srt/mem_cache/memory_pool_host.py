@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.kernels.ops.kvcache.hicache import (
     can_use_write_back_jit_kernel,
 )
@@ -63,29 +64,21 @@ elif _is_xpu:
     )
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators.mem_cache import (
-            transfer_kv_all_layer_kv_split,
-            transfer_kv_all_layer_kv_split_lf_pf,
-            transfer_kv_per_layer_kv_split,
-            transfer_kv_per_layer_kv_split_pf_lf,
-        )
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        reason = "this build has no sgl_kernel_npu (the Ascend operator package)"
-        transfer_kv_all_layer_kv_split = unavailable_stub(
-            "transfer_kv_all_layer_kv_split", reason
-        )
-        transfer_kv_all_layer_kv_split_lf_pf = unavailable_stub(
-            "transfer_kv_all_layer_kv_split_lf_pf", reason
-        )
-        transfer_kv_per_layer_kv_split = unavailable_stub(
-            "transfer_kv_per_layer_kv_split", reason
-        )
-        transfer_kv_per_layer_kv_split_pf_lf = unavailable_stub(
-            "transfer_kv_per_layer_kv_split_pf_lf", reason
-        )
+    (
+        transfer_kv_all_layer_kv_split,
+        transfer_kv_all_layer_kv_split_lf_pf,
+        transfer_kv_per_layer_kv_split,
+        transfer_kv_per_layer_kv_split_pf_lf,
+    ) = required_npu_ops(
+        "mem_cache",
+        (
+            "transfer_kv_all_layer_kv_split",
+            "transfer_kv_all_layer_kv_split_lf_pf",
+            "transfer_kv_per_layer_kv_split",
+            "transfer_kv_per_layer_kv_split_pf_lf",
+        ),
+        feature="HiCache host<->device KV transfer",
+    )
 
 logger = logging.getLogger(__name__)
 

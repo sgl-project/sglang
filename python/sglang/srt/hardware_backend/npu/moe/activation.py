@@ -4,6 +4,7 @@ from typing import Any, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
@@ -11,12 +12,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    try:
-        from sgl_kernel_npu.operators import activation as npu_activation_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_activation_ops = None
+    npu_activation_ops = required_npu_ops("activation", feature="NPU MoE activation")
 
 
 # =============================================================================
@@ -34,8 +30,6 @@ class BaseActivation(ABC):
 # =============================================================================
 class NPUSwiglu(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
-        if npu_activation_ops is None:
-            raise RuntimeError("NPU MoE activation requires sgl_kernel_npu on Ascend")
         return npu_activation_ops.swiglu(hidden_states), None
 
 
@@ -296,8 +290,6 @@ class NPUSwigluStepAndMul(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
         if self._clamp_limit is not None:
             return self._swiglustep_and_mul(hidden_states, self._clamp_limit), None
-        if npu_activation_ops is None:
-            raise RuntimeError("NPU MoE activation requires sgl_kernel_npu on Ascend")
         return npu_activation_ops.swiglu(hidden_states), None
 
     @staticmethod

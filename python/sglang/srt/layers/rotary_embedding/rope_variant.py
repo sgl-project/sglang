@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding, _use_aiter
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_native,
@@ -39,12 +40,7 @@ _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators import rope as npu_rope_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_rope_ops = None
+    npu_rope_ops = optional_npu_ops("rope")
 
 if _use_aiter_rope_gfx1250:
     import aiter

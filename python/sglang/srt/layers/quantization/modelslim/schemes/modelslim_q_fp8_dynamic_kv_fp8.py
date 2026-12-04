@@ -5,18 +5,14 @@ import logging
 
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.utils.device import is_npu
 
 from .modelslim_kv_cache import ModelSlimKVCacheLayout, ModelSlimKVCacheScheme
 
 if is_npu():
-    try:
-        from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_quant_ops = None
+    npu_quant_ops = required_npu_ops("quant", feature="ModelSlim FP8 quantization")
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +68,6 @@ class ModelSlimQFP8DynamicKVFP8Scheme(ModelSlimKVCacheScheme):
     def quantize_query(self, q):
 
         shape = q.shape
-        if npu_quant_ops is None:
-            raise RuntimeError("ModelSlim FP8 quantization requires sgl_kernel_npu on Ascend")
         quantized, scale = npu_quant_ops.dynamic_quant(
             q.reshape(-1, shape[-1]), dst_type=torch.float8_e4m3fn
         )

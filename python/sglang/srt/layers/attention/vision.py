@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from sglang._lazy_import import LazyImport
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
@@ -50,12 +51,9 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators.attention import fused_infer_attention_score
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        fused_infer_attention_score = None
+    fused_infer_attention_score = required_npu_ops(
+        "attention", "fused_infer_attention_score", feature="Vision attention"
+    )
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
@@ -993,8 +991,6 @@ class VisionAscendAttention(nn.Module):
                 k = k[valid_indices]
                 v = v[valid_indices]
 
-        if fused_infer_attention_score is None:
-            raise RuntimeError("Vision attention requires sgl_kernel_npu on Ascend")
         attn_output = fused_infer_attention_score(
             query=q,
             key=k,

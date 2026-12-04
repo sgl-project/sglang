@@ -26,6 +26,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
@@ -111,12 +112,7 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        split_qkv_rmsnorm_rope = None
+    split_qkv_rmsnorm_rope = optional_npu_ops("norm", "split_qkv_rmsnorm_rope")
 
 
 def compute_yarn_parameters(

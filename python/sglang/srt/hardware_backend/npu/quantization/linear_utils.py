@@ -6,6 +6,7 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _dequant_e4m3fn_to_float32,
 )
@@ -13,20 +14,9 @@ from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    try:
-        from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_quant_ops = None
+    npu_quant_ops = required_npu_ops("quant", feature="NPU linear quantization")
 
 _NPU_ARCH35_MXFP8_BLOCK_SIZE = 32
-
-
-def _require_npu_quant_ops():
-    if npu_quant_ops is None:
-        raise RuntimeError("NPU linear quantization requires sgl_kernel_npu on Ascend")
-    return npu_quant_ops
 
 
 def create_unquantized_linear_weight(
@@ -156,9 +146,7 @@ def _layout_npu_arch35_e4m3_weights(
             block_k, dim=1
         )[:, :k_dim]
         bf16 = (_dequant_e4m3fn_to_float32(weight[r0:r1]) * s).to(torch.bfloat16)
-        qw_c, ws_c = _require_npu_quant_ops().dynamic_mx_quant(
-            bf16, dst_type=torch.float8_e4m3fn
-        )
+        qw_c, ws_c = npu_quant_ops.dynamic_mx_quant(bf16, dst_type=torch.float8_e4m3fn)
         qw[r0:r1] = qw_c
         if w_scale is None:
             w_scale = torch.empty(

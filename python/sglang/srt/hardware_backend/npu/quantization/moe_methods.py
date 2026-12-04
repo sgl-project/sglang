@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
@@ -35,30 +36,8 @@ from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    try:
-        from sgl_kernel_npu.operators import activation as npu_activation_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_activation_ops = None
-    try:
-        from sgl_kernel_npu.operators import quant as npu_quant_ops
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        npu_quant_ops = None
-
-
-def _require_npu_activation_ops():
-    if npu_activation_ops is None:
-        raise RuntimeError("NPU MoE activation requires sgl_kernel_npu on Ascend")
-    return npu_activation_ops
-
-
-def _require_npu_quant_ops():
-    if npu_quant_ops is None:
-        raise RuntimeError("NPU MoE quantization requires sgl_kernel_npu on Ascend")
-    return npu_quant_ops
+    npu_activation_ops = required_npu_ops("activation", feature="NPU MoE activation")
+    npu_quant_ops = required_npu_ops("quant", feature="NPU MoE quantization")
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +77,7 @@ def w4a8_mxfp_gmm(
                 "block_size": 32,
                 "scale_alg": scale_alg,
             }
-        x, x_scale = _require_npu_quant_ops().dynamic_mx_quant(input, **dynamic_quant_kwargs)
+        x, x_scale = npu_quant_ops.dynamic_mx_quant(input, **dynamic_quant_kwargs)
     else:
         x, x_scale = input, input_scale
 
@@ -173,7 +152,7 @@ def fused_moe_npu(
 
     # act_fn:
     if moe_runner_config.activation == "silu":
-        hidden_states = _require_npu_activation_ops().swiglu(hidden_states)
+        hidden_states = npu_activation_ops.swiglu(hidden_states)
     else:
         from sglang.srt.layers.activation import GeluAndMul
 
@@ -260,7 +239,7 @@ class _NPUMoEMethodBase(FusedMoEMethodBase):
             )
         if not weight.is_npu:
             weight = weight.to(f"npu:{torch.npu.current_device()}")
-        return _require_npu_quant_ops().dynamic_mx_quant(
+        return npu_quant_ops.dynamic_mx_quant(
             weight,
             dst_type=fp4_dtype,
             round_mode="rint",
@@ -1207,7 +1186,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # cpu offload may have moved the weight back to host memory.
         if not weight.is_npu:
             weight = weight.to(f"npu:{torch.npu.current_device()}")
-        return _require_npu_quant_ops().dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
+        return npu_quant_ops.dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
 
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
@@ -1320,7 +1299,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
     ) -> torch.Tensor:
         if weight_prefix == "w13":
             if pertoken_scale is None:
-                hidden_states, pertoken_scale = _require_npu_quant_ops().dynamic_mx_quant(
+                hidden_states, pertoken_scale = npu_quant_ops.dynamic_mx_quant(
                     hidden_states, dst_type=torch.float8_e4m3fn
                 )
             pertoken_scale = pertoken_scale.reshape(

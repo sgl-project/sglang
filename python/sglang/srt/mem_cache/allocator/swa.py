@@ -3,6 +3,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
@@ -20,12 +21,9 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if _is_npu:
-    try:
-        from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
-    except ModuleNotFoundError as exc:
-        if exc.name != "sgl_kernel_npu":
-            raise
-        scatter_nd_update_ = None
+    scatter_nd_update_ = required_npu_ops(
+        "mem_cache", "scatter_nd_update_", feature="SWA NPU mapping"
+    )
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
@@ -506,8 +504,6 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
 
         if _is_npu:
-            if scatter_nd_update_ is None:
-                raise RuntimeError("SWA NPU mapping requires sgl_kernel_npu on Ascend")
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
             scatter_nd_update_(
                 self.full_to_swa_index_mapping,
