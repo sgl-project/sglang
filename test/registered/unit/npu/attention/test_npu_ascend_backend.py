@@ -137,6 +137,7 @@ class TestReshapeKvForFiaNz(CustomTestCase):
             torch.equal(result.flatten().view(torch.uint8), tensor.view(torch.uint8))
         )
 
+
 class _HostLengthCopies:
     """Count host uploads; return separate storage as a real H2D copy would."""
 
@@ -149,14 +150,28 @@ class _HostLengthCopies:
         return self.tensor.to(*args, **kwargs).clone()
 
 
+class SparseAttentionCPU:
+    """Exercise the sparse path with CPU buffers and no NPU runtime."""
+
+    init_forward_metadata = AscendAttnBackend.init_forward_metadata
+    forward_sparse = AscendAttnBackend.forward_sparse
+    _forward_fp8_sparse = AscendAttnBackend._forward_fp8_sparse
+    _pad_topk_indices = AscendAttnBackend._pad_topk_indices
+    _get_ragged_verify_layout = AscendAttnBackend._get_ragged_verify_layout
+    _create_forward_metadata = AscendAttnBackend._create_forward_metadata
+    _get_sparse_attn_kv_lens = AscendAttnBackend._get_sparse_attn_kv_lens
+    _forward_unquantized_sparse = AscendAttnBackend._forward_unquantized_sparse
+
+
 class TestSparseAttentionLengthLifetime(CustomTestCase):
     """Eager layers must share one upload without reusing a previous batch's
     lengths or replacing the CPU lengths adjusted for speculative decoding.
     """
 
     def _backend(self, *, packed=False):
-        backend = object.__new__(AscendAttnBackend)
+        backend = SparseAttentionCPU()
         backend.device = "cpu"
+        backend.dspark_dsa_ragged_verify = False
         backend.dsa_dcp_target = False
         backend.dense_mla_dcp_target = False
         backend.page_size = 2
@@ -178,7 +193,11 @@ class TestSparseAttentionLengthLifetime(CustomTestCase):
             req_to_token=torch.arange(2 * 64).view(2, 64)
         )
         backend.token_to_kv_pool = SimpleNamespace(
-            get_kv_buffer=lambda layer_id: (torch.zeros(1), torch.zeros(1))
+            dsa_kv_cache_store_fp8=packed,
+            get_kv_buffer=lambda layer_id: (
+                torch.zeros(1, dtype=torch.int8 if packed else torch.bfloat16),
+                torch.zeros(1),
+            ),
         )
         return backend
 
@@ -218,7 +237,7 @@ class TestSparseAttentionLengthLifetime(CustomTestCase):
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend."
-                "torch_npu.npu_kv_quant_sparse_flash_attention",
+                "kv_quant_sparse_flash_attention_torch_npu",
                 side_effect=attention,
             ),
         ):
