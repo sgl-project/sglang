@@ -361,10 +361,15 @@ impl Preprocessor {
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
+        let streaming = fields.stream.unwrap_or(false);
+        let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
+            || (path == COMPLETIONS_PATH && fields.prompt_batch);
+        // The engine keeps one sample's tensor and sums `usage` over all of them.
+        let merges_routed_experts = fields.return_routed_experts && !streaming && !fans_out;
         Ok(PreparedRequest {
             path,
             model,
-            streaming: fields.stream.unwrap_or(false),
+            streaming,
             output_tokens,
             input_token_count: input_tokens,
             sequence_token_count: input_tokens,
@@ -377,15 +382,23 @@ impl Preprocessor {
                 .map(|body| cache_namespace(path, body))
                 .unwrap_or_default(),
             caller_set_rid: fields.caller_set_rid,
-            fans_out: requests_multiple_samples(&fields, &sampling_defaults)
-                || (path == COMPLETIONS_PATH && fields.prompt_batch),
+            fans_out,
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             parsed_body,
             sampling_defaults,
             responder: None,
-            prefill_metadata: PrefillMetadata::default(),
+            prefill_metadata: PrefillMetadata {
+                routed_experts_start: merges_routed_experts.then(|| {
+                    fields
+                        .routed_experts_start_len
+                        .and_then(|start| u64::try_from(start).ok())
+                        .unwrap_or(0)
+                }),
+                openai: true,
+                ..PrefillMetadata::default()
+            },
         })
     }
 
@@ -405,6 +418,7 @@ impl Preprocessor {
             request.prefill_metadata = PrefillMetadata {
                 input_logprobs: input_logprobs && !request.fans_out,
                 routed_experts_start,
+                openai: false,
             };
         }
         Ok(request)
@@ -830,6 +844,8 @@ pub(super) struct RoutingFields {
     prompt_batch: bool,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
+    return_routed_experts: bool,
+    routed_experts_start_len: Option<i64>,
 }
 
 impl RoutingFields {
@@ -983,6 +999,8 @@ enum RequestKey {
     Rid,
     Prompt,
     Messages,
+    ReturnRoutedExperts,
+    RoutedExpertsStartLen,
     Other,
 }
 
@@ -1005,6 +1023,8 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "rid" => RequestKey::Rid,
                     "prompt" => RequestKey::Prompt,
                     "messages" => RequestKey::Messages,
+                    "return_routed_experts" => RequestKey::ReturnRoutedExperts,
+                    "routed_experts_start_len" => RequestKey::RoutedExpertsStartLen,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
                         None => RequestKey::Other,
@@ -1072,6 +1092,13 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 }
                 RequestKey::Messages => {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
+                }
+                RequestKey::ReturnRoutedExperts => {
+                    fields.return_routed_experts =
+                        map.next_value::<Option<bool>>()?.unwrap_or(false);
+                }
+                RequestKey::RoutedExpertsStartLen => {
+                    fields.routed_experts_start_len = map.next_value()?;
                 }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.

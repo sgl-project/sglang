@@ -556,7 +556,10 @@ For a buffered PD request with `return_routed_experts: true`, the router
 returns the prompt's expert IDs from prefill and the generated-token IDs from
 decode in `meta_info.routed_experts`. Each sample in a batch uses its own
 prompt length. `routed_experts_start_len` skips the same initial prompt
-positions as on a plain worker.
+positions as on a plain worker. A buffered `/v1/completions` or
+`/v1/chat/completions` with `n` of 1 gets the same merge in
+`sglext.routed_experts`; with `n > 1` the engine keeps one sample's tensor and
+the router returns decode's response as is.
 
 ## OpenAI over /generate
 

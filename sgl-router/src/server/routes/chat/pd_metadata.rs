@@ -4,12 +4,31 @@
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde_json::Value;
 
-/// Metadata produced by both legs of a buffered native /generate request.
+/// Metadata produced by both legs of a buffered request to both PD workers.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PrefillMetadata {
     pub(super) input_logprobs: bool,
     pub(super) routed_experts_start: Option<u64>,
+    /// An OpenAI response forwarded as sent: one object whose token counts are
+    /// under `usage` and whose tensor is under `sglext`, absent when empty.
+    pub(super) openai: bool,
 }
+
+/// Where a response keeps its token counts and its routed-experts tensor.
+#[derive(Clone, Copy)]
+struct Layout {
+    counts: &'static str,
+    routes: &'static str,
+}
+
+const NATIVE: Layout = Layout {
+    counts: "meta_info",
+    routes: "meta_info",
+};
+const OPENAI: Layout = Layout {
+    counts: "usage",
+    routes: "sglext",
+};
 
 impl PrefillMetadata {
     pub(super) fn requested(self) -> bool {
@@ -31,14 +50,15 @@ impl PrefillMetadata {
             }
         }
         if let Some(start) = self.routed_experts_start {
+            let layout = if self.openai { OPENAI } else { NATIVE };
             match (&prefill, &mut decode) {
-                (Value::Array(p), Value::Array(d)) if p.len() == d.len() => {
+                (Value::Array(p), Value::Array(d)) if p.len() == d.len() && !self.openai => {
                     for (prefill, decode) in p.iter().zip(d) {
-                        changed |= merge_experts(prefill, decode, start).is_some();
+                        changed |= merge_experts(prefill, decode, start, layout).is_some();
                     }
                 }
                 (Value::Object(_), Value::Object(_)) => {
-                    changed |= merge_experts(&prefill, &mut decode, start).is_some();
+                    changed |= merge_experts(&prefill, &mut decode, start, layout).is_some();
                 }
                 _ => {}
             }
@@ -51,51 +71,60 @@ impl PrefillMetadata {
     }
 }
 
-fn merge_experts(prefill: &Value, decode: &mut Value, start: u64) -> Option<()> {
-    let meta = decode.get_mut("meta_info")?.as_object_mut()?;
+fn merge_experts(prefill: &Value, decode: &mut Value, start: u64, layout: Layout) -> Option<()> {
+    let counts = decode.get(layout.counts)?;
     let prompt_rows =
-        usize::try_from(meta.get("prompt_tokens")?.as_u64()?.checked_sub(start)?).ok()?;
-    let completion_tokens = meta.get("completion_tokens")?.as_u64()?;
-    let encoded = prefill.pointer("/meta_info/routed_experts")?.as_str()?;
-    if prompt_rows == 0 {
+        usize::try_from(counts.get("prompt_tokens")?.as_u64()?.checked_sub(start)?).ok()?;
+    let completion_tokens = counts.get("completion_tokens")?.as_u64()?;
+    let encoded = prefill
+        .get(layout.routes)?
+        .get("routed_experts")?
+        .as_str()?;
+    let merged = if prompt_rows == 0 {
         // An empty interval is still an encoded tensor on a plain worker.
         if completion_tokens <= 1 && encoded.is_empty() {
-            meta.insert("routed_experts".into(), encoded.into());
-            return Some(());
+            String::new()
+        } else {
+            return None;
         }
-        return None;
-    }
-    let mut prompt = BASE64_STANDARD.decode(encoded).ok()?;
-    let row_bytes = prompt.len() / prompt_rows;
-    if row_bytes == 0
-        || !row_bytes.is_multiple_of(size_of::<i32>())
-        || !prompt.len().is_multiple_of(prompt_rows)
-    {
-        return None;
-    }
-    match completion_tokens {
-        // PD prefill always computes its first output token. A plain worker's
-        // capture ends at seqlen - 1, omitting the final prompt row with no output.
-        0 => prompt.truncate(prompt.len() - row_bytes),
-        1 => {}
-        count => {
-            let generated_rows = usize::try_from(count - 1).ok()?;
-            let suffix_bytes = generated_rows.checked_mul(row_bytes)?;
-            let decode_routes = BASE64_STANDARD
-                .decode(meta.get("routed_experts")?.as_str()?)
-                .ok()?;
-            // Older workers also read back prompt slots on decode. Only prefill owns those rows.
-            let offset = decode_routes.len().checked_sub(suffix_bytes)?;
-            if offset != 0 && offset != prompt.len() {
-                return None;
+    } else {
+        let mut prompt = BASE64_STANDARD.decode(encoded).ok()?;
+        let row_bytes = prompt.len() / prompt_rows;
+        if row_bytes == 0
+            || !row_bytes.is_multiple_of(size_of::<i32>())
+            || !prompt.len().is_multiple_of(prompt_rows)
+        {
+            return None;
+        }
+        match completion_tokens {
+            // PD prefill always computes its first output token. A plain worker's
+            // capture ends at seqlen - 1, omitting the final prompt row with no output.
+            0 => prompt.truncate(prompt.len() - row_bytes),
+            1 => {}
+            count => {
+                let generated_rows = usize::try_from(count - 1).ok()?;
+                let suffix_bytes = generated_rows.checked_mul(row_bytes)?;
+                let decode_routes = BASE64_STANDARD
+                    .decode(decode.get(layout.routes)?.get("routed_experts")?.as_str()?)
+                    .ok()?;
+                // Older workers also read back prompt slots on decode. Only prefill owns those rows.
+                let offset = decode_routes.len().checked_sub(suffix_bytes)?;
+                if offset != 0 && offset != prompt.len() {
+                    return None;
+                }
+                prompt.extend_from_slice(&decode_routes[offset..]);
             }
-            prompt.extend_from_slice(&decode_routes[offset..]);
         }
-    }
-    meta.insert(
-        "routed_experts".into(),
-        BASE64_STANDARD.encode(prompt).into(),
-    );
+        BASE64_STANDARD.encode(prompt)
+    };
+    // The engine omits an empty `sglext`, so a 1-token decode has no object to fill.
+    let routes = decode
+        .as_object_mut()?
+        .entry(layout.routes)
+        .or_insert_with(|| Value::Object(Default::default()));
+    routes
+        .as_object_mut()?
+        .insert("routed_experts".into(), merged.into());
     Some(())
 }
 
@@ -124,5 +153,40 @@ mod tests {
         assert!(merge(json!([p.clone()]), json!([d.clone(), d.clone()])).is_none());
         assert!(merge(json!({"meta_info": {"routed_experts": "?"}}), d.clone()).is_none());
         assert!(merge(json!({}), d).is_none());
+    }
+
+    /// An OpenAI response keeps the counts under `usage` and the tensor under
+    /// `sglext`, which the engine omits when decode holds no rows.
+    #[test]
+    fn fills_the_openai_sglext_from_prefill() {
+        let flags = PrefillMetadata {
+            routed_experts_start: Some(0),
+            openai: true,
+            ..Default::default()
+        };
+        let merge = |p: Value, d: Value| {
+            let merged = flags.merge(
+                &serde_json::to_vec(&p).unwrap(),
+                &serde_json::to_vec(&d).unwrap(),
+            )?;
+            serde_json::from_slice::<Value>(&merged).ok()
+        };
+        let p = json!({"sglext": {"routed_experts": BASE64_STANDARD.encode([1_u8; 8])}});
+        let one_token = json!({"usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+        let merged = merge(p.clone(), one_token).unwrap();
+        assert_eq!(
+            merged["sglext"]["routed_experts"],
+            p["sglext"]["routed_experts"]
+        );
+        let two_tokens = json!({"usage": {"prompt_tokens": 2, "completion_tokens": 2},
+                                "sglext": {"routed_experts": BASE64_STANDARD.encode([8_u8; 4])}});
+        let merged = merge(p.clone(), two_tokens).unwrap();
+        assert_eq!(
+            merged["sglext"]["routed_experts"],
+            BASE64_STANDARD.encode([1, 1, 1, 1, 1, 1, 1, 1, 8, 8, 8, 8])
+        );
+        // A native pair is never read with the OpenAI layout.
+        let native = json!({"meta_info": {"prompt_tokens": 2, "completion_tokens": 1}});
+        assert!(merge(json!({"meta_info": p["sglext"].clone()}), native).is_none());
     }
 }
