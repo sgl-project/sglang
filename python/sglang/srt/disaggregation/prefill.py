@@ -53,6 +53,7 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_attn_tp_cp,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -328,8 +329,8 @@ class PrefillBootstrapQueue:
         self.pp_poll_send_window = PPSyncSendWindow(
             parallel.pp_size + parallel.pp_async_batch_depth
         )
-        # Retraction recomputes whose room's previous request has not been
-        # released yet; see add().
+        # Requests whose room may still hold the previous request; see
+        # admit_room_waiters().
         self.room_waiters = IndexedReqList(
             ListKind.PD_ROOM_WAITERS,
             abort=self._abort_room_waiters,
@@ -618,15 +619,12 @@ class PrefillBootstrapQueue:
         if is_unadmitted_reject(req):
             self.scheduler.request_retirer.retire_unadmitted(req)
             return
-        deferred = self.kv_manager.deferred_bootstrap
         if (
-            deferred is not None
+            self.kv_manager.deferred_bootstrap is not None
             and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
-            and deferred.awaits_release(req.bootstrap_room)
         ):
-            # Decode heard the previous request's Success from the transfer
-            # worker and recomputes before this side released the room. Every
-            # PP stage releases at the same loop iteration, so they agree.
+            # Its room may still hold the previous request; admit_room_waiters
+            # checks every rank in one reduce per loop iteration.
             move([(req, num_kv_heads)], self.room_waiters)
             return
         if self._check_if_req_exceed_kv_capacity(req):
@@ -635,12 +633,28 @@ class PrefillBootstrapQueue:
         move([req], self.queue)
 
     def admit_room_waiters(self) -> None:
-        """Enqueue the waiting recomputes whose rooms have been released."""
+        """Enqueue the waiters whose rooms every attention TP and CP rank has
+        released.
+
+        Decode may hear a request's Success from the transfer worker and
+        recompute it before this side released the room. Each rank's worker
+        concludes the room on its own clock, so the ranks agree here; every PP
+        stage releases at the same loop iteration.
+        """
         if not self.room_waiters:
             return
         deferred = self.kv_manager.deferred_bootstrap
-        for req, num_kv_heads in list(self.room_waiters.items()):
-            if deferred.awaits_release(req.bootstrap_room):
+        waiters = list(self.room_waiters.items())
+        released = all_reduce_attn_tp_cp(
+            [
+                int(not deferred.awaits_release(req.bootstrap_room))
+                for req, _ in waiters
+            ],
+            self.scheduler.attn_cp_cpu_group,
+            self.scheduler.attn_tp_cpu_group,
+        )
+        for (req, num_kv_heads), is_released in zip(waiters, released):
+            if not is_released:
                 continue
             # A refused request is retired out of room_waiters.
             if self._check_if_req_exceed_kv_capacity(req):
