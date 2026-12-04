@@ -51,7 +51,7 @@ use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData};
 use crate::message::response::ChunkExtras;
-use crate::message::sampling::SamplingParams;
+use crate::message::sampling::{CustomParamValue, SamplingParams};
 use crate::message::types::OneOrMany;
 use crate::utils::response::sse_response;
 
@@ -71,7 +71,69 @@ pub(super) struct ChatRequest {
     /// sampling default (drop them).
     skip_special_tokens: Option<bool>,
     #[serde(flatten)]
+    sampling_extensions: ChatSamplingExtensions,
+    #[serde(flatten)]
     routing: PDRoutingFields,
+}
+
+/// SGLang's sampling fields on a chat request, which the OpenAI request type
+/// does not carry. Python's `ChatCompletionRequest.to_sampling_params` reads
+/// them off the request; absent ones keep the sampling defaults.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ChatSamplingExtensions {
+    top_k: Option<i64>,
+    min_p: Option<f64>,
+    repetition_penalty: Option<f64>,
+    min_tokens: Option<i64>,
+    stop_token_ids: Option<Vec<i64>>,
+    stop_regex: Option<OneOrMany<String>>,
+    regex: Option<String>,
+    ebnf: Option<String>,
+    ignore_eos: Option<bool>,
+    no_stop_trim: Option<bool>,
+    custom_params: Option<BTreeMap<String, CustomParamValue>>,
+}
+
+impl ChatSamplingExtensions {
+    fn apply(&self, sampling: &mut SamplingParams) {
+        if let Some(top_k) = self.top_k {
+            sampling.top_k = top_k;
+        }
+        if let Some(min_p) = self.min_p {
+            sampling.min_p = min_p;
+        }
+        if let Some(repetition_penalty) = self.repetition_penalty {
+            sampling.repetition_penalty = repetition_penalty;
+        }
+        if let Some(min_tokens) = self.min_tokens {
+            sampling.min_new_tokens = min_tokens;
+        }
+        // `stop` may already carry token ids; the request's own list joins them.
+        if let Some(ids) = &self.stop_token_ids {
+            sampling
+                .stop_token_ids
+                .get_or_insert_with(Vec::new)
+                .extend(ids.iter().copied());
+        }
+        if self.stop_regex.is_some() {
+            sampling.stop_regex = self.stop_regex.clone();
+        }
+        if self.regex.is_some() {
+            sampling.regex = self.regex.clone();
+        }
+        if self.ebnf.is_some() {
+            sampling.ebnf = self.ebnf.clone();
+        }
+        if let Some(ignore_eos) = self.ignore_eos {
+            sampling.ignore_eos = ignore_eos;
+        }
+        if let Some(no_stop_trim) = self.no_stop_trim {
+            sampling.no_stop_trim = no_stop_trim;
+        }
+        if self.custom_params.is_some() {
+            sampling.custom_params = self.custom_params.clone();
+        }
+    }
 }
 
 /// A chat request with its raw JSON, which SGLang's renderers read for fields
@@ -102,6 +164,7 @@ async fn chat_completions(
             ChatRequest {
                 request,
                 skip_special_tokens,
+                sampling_extensions,
                 routing,
                 ..
             },
@@ -249,6 +312,7 @@ async fn chat_completions(
 
     let mut sampling = match chat_sampling(
         &request,
+        &sampling_extensions,
         SamplingDefaults::CHAT,
         parser.as_deref(),
         &tool_choice,
@@ -487,8 +551,10 @@ fn has_media_part(messages: &Value) -> bool {
 /// handler: endpoint defaults → tool-choice validation + constraint → clamp.
 /// The tool-choice checks run regardless of whether a parser is configured
 /// (see `apply_tool_constraint`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn chat_sampling(
     request: &CreateChatCompletionRequest,
+    extensions: &ChatSamplingExtensions,
     defaults: SamplingDefaults,
     parser: Option<&str>,
     tool_choice: &DynamoToolChoice,
@@ -500,6 +566,7 @@ pub(crate) fn chat_sampling(
         request,
         &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
     )?;
+    extensions.apply(&mut sampling);
     apply_tool_constraint(
         &mut sampling,
         parser,
@@ -1276,8 +1343,9 @@ mod tests {
         with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        ChatRequest, OutputParsing, SamplingDefaults, SamplingParams, chat_event_stream,
+        chat_logprobs, chat_media, chat_sampling, chat_sampling_params, dynamo_tool_choice,
+        merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
@@ -1335,6 +1403,110 @@ mod tests {
         ] {
             let no_url = serde_json::json!([{"role": "user", "content": [part]}]);
             assert!(chat_media(&no_url, true).is_err(), "{no_url}");
+        }
+    }
+
+    /// `chat_sampling` for a typed chat body, the way the handler resolves it.
+    fn typed_chat_sampling(body: serde_json::Value) -> Result<SamplingParams, String> {
+        let ChatRequest {
+            request,
+            sampling_extensions,
+            ..
+        } = serde_json::from_value(body).unwrap();
+        let tools =
+            sglang_processor::chat_tool_definitions(request.tools.as_deref(), &request.messages)
+                .unwrap();
+        chat_sampling(
+            &request,
+            &sampling_extensions,
+            SamplingDefaults::CHAT,
+            Some("qwen"),
+            &dynamo_tool_choice(&request.tool_choice),
+            &tools,
+            request.parallel_tool_calls,
+            &ServerArgs::default(),
+        )
+    }
+
+    fn tool_body(extra: serde_json::Value) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            }}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    /// The typed path (every request with tools on most parsers) reads
+    /// SGLang's sampling fields, as Python's `to_sampling_params` does.
+    #[test]
+    fn typed_chat_honors_sglang_sampling_fields() {
+        let sampling = typed_chat_sampling(tool_body(serde_json::json!({
+            "top_k": 1,
+            "min_p": 0.5,
+            "repetition_penalty": 1.3,
+            "min_tokens": 5,
+            "stop_token_ids": [7],
+            "stop_regex": "[0-9]{3}",
+            "ignore_eos": true,
+            "no_stop_trim": true,
+            "custom_params": {"k": 1},
+        })))
+        .unwrap();
+        assert_eq!(sampling.top_k, 1);
+        assert_eq!(sampling.min_p, 0.5);
+        assert_eq!(sampling.repetition_penalty, 1.3);
+        assert_eq!(sampling.min_new_tokens, 5);
+        assert_eq!(sampling.stop_token_ids, Some(vec![7]));
+        assert_eq!(sampling.stop_regex_strs, vec!["[0-9]{3}".to_owned()]);
+        assert!(sampling.ignore_eos && sampling.no_stop_trim);
+        assert!(sampling.custom_params.is_some());
+        // Absent fields keep the defaults (`normalize` widens top_k -1 to 1 << 30).
+        let plain = typed_chat_sampling(tool_body(serde_json::json!({}))).unwrap();
+        assert_eq!(
+            (plain.top_k, plain.min_new_tokens, plain.ignore_eos),
+            (1 << 30, 0, false)
+        );
+    }
+
+    /// A request's own output constraint replaces the automatic tool-call
+    /// tag, and is refused alongside a forced tool choice.
+    #[test]
+    fn request_constraint_wins_over_auto_tool_constraint() {
+        let auto = typed_chat_sampling(tool_body(serde_json::json!({}))).unwrap();
+        assert!(auto.structural_tag.is_some(), "qwen constrains auto calls");
+        for (extra, check) in [
+            (serde_json::json!({"regex": "(yes|no)"}), "regex"),
+            (serde_json::json!({"ebnf": "root ::= \"yes\""}), "ebnf"),
+            (
+                serde_json::json!({"response_format": {"type": "json_object"}}),
+                "json_schema",
+            ),
+        ] {
+            let sampling = typed_chat_sampling(tool_body(extra.clone())).unwrap();
+            assert!(sampling.structural_tag.is_none(), "{extra}");
+            let kept = match check {
+                "regex" => &sampling.regex,
+                "ebnf" => &sampling.ebnf,
+                _ => &sampling.json_schema,
+            };
+            assert!(kept.is_some(), "{extra}");
+        }
+        for choice in [
+            serde_json::json!("required"),
+            serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
+        ] {
+            let error = typed_chat_sampling(tool_body(
+                serde_json::json!({"tool_choice": choice, "regex": "(yes|no)"}),
+            ))
+            .unwrap_err();
+            assert!(error.contains("cannot be combined"), "{error}");
         }
     }
 
