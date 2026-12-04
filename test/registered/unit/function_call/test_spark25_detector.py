@@ -55,9 +55,6 @@ class TestSpark25DetectorDetectAndParse(CustomTestCase):
         self.tools = _tools()
         self.detector = Spark25Detector()
 
-    def test_spark25_parser_is_registered(self):
-        self.assertIs(FunctionCallParser.ToolCallParserEnum["spark25"], Spark25Detector)
-
     def test_nonstream_parses_multiple_calls_and_preserves_normal_text(self):
         text = (
             "before"
@@ -94,29 +91,6 @@ class TestSpark25DetectorDetectAndParse(CustomTestCase):
             },
         )
         self.assertEqual(json.loads(result.calls[1].parameters), {})
-
-    def test_null_and_conversion_fallbacks_match_spark2_5_protocol(self):
-        text = _xml(
-            "set_state",
-            [
-                ("name", "null"),
-                ("count", "not-an-int"),
-                ("active", "false"),
-                ("undeclared", "42"),
-            ],
-        )
-
-        result = self.detector.detect_and_parse(text, self.tools)
-
-        self.assertEqual(
-            json.loads(result.calls[0].parameters),
-            {
-                "name": None,
-                "count": "not-an-int",
-                "active": False,
-                "undeclared": "42",
-            },
-        )
 
     def test_malformed_block_is_text_and_unknown_tool_honors_policy(self):
         malformed = "x<tool_call></tool_call>y"

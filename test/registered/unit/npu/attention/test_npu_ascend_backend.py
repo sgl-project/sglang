@@ -1,5 +1,5 @@
 """
-Unit tests for sglang.srt.hardware_backend.npu.attention.ascend_backend.
+Unit tests for the Ascend attention backends.
 """
 
 import sys
@@ -9,29 +9,15 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-# Loaded before the torch_npu mock below: importing transformers runs
-# accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
-import sglang.srt.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
-# Mock NPU-only modules before importing the source module.
-for _ in (
-    "torch_npu",
-    "torch_npu.contrib",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.attention",
-    "sgl_kernel_npu.attention.sinks_attention",
-    "sgl_kernel_npu.operators",
-    "sgl_kernel_npu.operators.attention",
-    "sglang.srt.speculative",
-    "sglang.srt.speculative.decoupled_spec_io",
-    "sglang.srt.speculative.spec_info",
-    "sglang.srt.speculative.eagle_info",
-):
-    sys.modules.setdefault(_, MagicMock())
+maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
+from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
@@ -39,10 +25,14 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     _expand_dsa_sparse_indices,
     _reshape_kv_for_fia_nz,
 )
+from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 
 
-class TestExpandDsaSparseIndices(unittest.TestCase):
+class TestExpandDsaSparseIndices(CustomTestCase):
     def test_2d_input_adds_unsqueeze(self):
         """A [T, K] tensor becomes [T, 1, K]."""
         topk = torch.tensor([[1, 2, 3], [4, 5, 6]])
@@ -56,21 +46,8 @@ class TestExpandDsaSparseIndices(unittest.TestCase):
         self.assertEqual(result.shape, (2, 2, 2))
         self.assertTrue(torch.equal(result, topk))
 
-    def test_2d_shape_correctness(self):
-        topk = torch.zeros(5, 8)
-        result = _expand_dsa_sparse_indices(topk)
-        self.assertEqual(result.dim(), 3)
-        self.assertEqual(result.shape[0], 5)
-        self.assertEqual(result.shape[1], 1)
-        self.assertEqual(result.shape[2], 8)
 
-    def test_2d_single_row(self):
-        topk = torch.tensor([[1, 2, 3, 4]])
-        result = _expand_dsa_sparse_indices(topk)
-        self.assertEqual(result.shape, (1, 1, 4))
-
-
-class TestReshapeKvForFiaNz(unittest.TestCase):
+class TestReshapeKvForFiaNz(CustomTestCase):
     def test_output_shape(self):
         """Output shape is (-1, 1, num_heads*head_dim//16, page_size, 16)."""
         num_heads = 2
@@ -113,8 +90,27 @@ class TestReshapeKvForFiaNz(unittest.TestCase):
         result = _reshape_kv_for_fia_nz(tensor, num_heads, head_dim, page_size)
         self.assertEqual(result.data_ptr(), tensor.data_ptr())
 
+    def test_float8_uses_32_element_tile(self):
+        """float8_e4m3fn is tiled at 32 elements, not 16."""
+        num_heads = 2
+        head_dim = 64
+        page_size = 16
+        tile = 32
+        blocks = 2
+        total = blocks * 1 * (num_heads * head_dim // tile) * page_size * tile
+        tensor = torch.arange(total).to(torch.float8_e4m3fn)
+        result = _reshape_kv_for_fia_nz(tensor, num_heads, head_dim, page_size)
+        self.assertEqual(
+            result.shape, (blocks, 1, num_heads * head_dim // tile, page_size, tile)
+        )
+        self.assertEqual(result.dtype, torch.float8_e4m3fn)
+        # ``torch.equal`` is not implemented for fp8 on CPU; compare raw bytes.
+        self.assertTrue(
+            torch.equal(result.flatten().view(torch.uint8), tensor.view(torch.uint8))
+        )
 
-class TestGenerateMaskFlag(unittest.TestCase):
+
+class TestGenerateMaskFlag(CustomTestCase):
     def test_shape(self):
         mask = AscendAttnMaskBuilder.generate_mask_flag(8)
         self.assertEqual(mask.shape, (8, 8))
@@ -152,7 +148,7 @@ class TestGenerateMaskFlag(unittest.TestCase):
                 self.assertFalse(mask[j, i].item())
 
 
-class TestGenerateAttnMask(unittest.TestCase):
+class TestGenerateAttnMask(CustomTestCase):
     def test_shape(self):
         mask = AscendAttnMaskBuilder.generate_attn_mask(8, "norm", torch.float16)
         self.assertEqual(mask.shape, (8, 8))
@@ -235,7 +231,7 @@ class TestGenerateAttnMask(unittest.TestCase):
                     self.assertEqual(mask[i, i].item(), 0.0)
 
 
-class TestGetAttentionMaskId(unittest.TestCase):
+class TestGetAttentionMaskId(CustomTestCase):
     def test_flat_tensor(self):
         """Produces a flat tensor of arange ranges concatenated."""
         seq_lens = torch.tensor([10, 20])
@@ -259,14 +255,6 @@ class TestGetAttentionMaskId(unittest.TestCase):
         expected = torch.tensor([2, 4, 5, 6, 7, 8, 9])
         self.assertTrue(torch.equal(result, expected))
 
-    def test_total_length(self):
-        """Result length equals sum of extend_lens per row."""
-        seq_lens = torch.tensor([10, 20])
-        extend_lens = torch.tensor([3, 5])
-        result = AscendAttnMaskBuilder.get_attention_mask_id(seq_lens, extend_lens)
-        expected_len = 3 + 5
-        self.assertEqual(result.numel(), expected_len)
-
     def test_values_correct(self):
         seq_lens = torch.tensor([4, 8])
         extend_lens = torch.tensor([2, 3])
@@ -277,7 +265,7 @@ class TestGetAttentionMaskId(unittest.TestCase):
         self.assertEqual(result[4].item(), 7)
 
 
-class TestUpdateAttnCache(unittest.TestCase):
+class TestUpdateAttnCache(CustomTestCase):
     def setUp(self):
         self.builder = object.__new__(AscendAttnMaskBuilder)
         self.builder.device = "cpu"
@@ -323,18 +311,28 @@ class TestUpdateAttnCache(unittest.TestCase):
         self.assertEqual(result_mask.dtype, torch.float32)
         self.assertIsNot(result_mask, old_mask)
 
-    def test_no_change(self):
-        """When seqlen <= cached and dtype matches, nothing changes."""
-        old_mask = torch.ones(8, 8, dtype=torch.float16)
-        result_mask, result_len = self.builder.update_attn_cache(
-            seqlen=8,
-            mask_cache=old_mask,
-            seq_len_cached=8,
-            dtype=torch.float16,
-            mode="norm",
-        )
-        self.assertEqual(result_len, 8)
-        self.assertIs(result_mask, old_mask)
+    def test_regenerating_with_a_larger_seqlen_applies_the_requested_mode(self):
+        """Regeneration must forward ``mode`` to ``generate_attn_mask``.
+
+        bfloat16 distinguishes the modes: "norm" masks with 1 while "mix"
+        masks with -inf. (float16 cannot: the float32-min "norm" mask
+        overflows to -inf, so both modes look alike.)
+        """
+        for mode, expected_upper in (("norm", 1.0), ("mix", float("-inf"))):
+            with self.subTest(mode=mode):
+                old_mask = torch.zeros(4, 4, dtype=torch.bfloat16)
+                result_mask, result_len = self.builder.update_attn_cache(
+                    seqlen=8,
+                    mask_cache=old_mask,
+                    seq_len_cached=4,
+                    dtype=torch.bfloat16,
+                    mode=mode,
+                )
+                self.assertEqual(result_len, 8)
+                self.assertEqual(result_mask.shape, (8, 8))
+                self.assertEqual(result_mask.dtype, torch.bfloat16)
+                self.assertEqual(result_mask[0, 1].item(), expected_upper)
+                self.assertEqual(result_mask[1, 0].item(), 0.0)
 
     def test_seqlen_greater_and_dtype_change(self):
         """Both regeneration and dtype conversion happen."""
@@ -364,7 +362,7 @@ class TestUpdateAttnCache(unittest.TestCase):
         self.assertIs(result_mask, old_mask)
 
 
-class TestGetSplitfuseAttnMask(unittest.TestCase):
+class TestGetSplitfuseAttnMask(CustomTestCase):
     def setUp(self):
         self.builder = object.__new__(AscendAttnMaskBuilder)
         self.builder.device = "cpu"
@@ -401,7 +399,7 @@ class TestGetSplitfuseAttnMask(unittest.TestCase):
                 self.assertEqual(mask[i, j].item(), 1)
 
 
-class TestGetSwaMask(unittest.TestCase):
+class TestGetSwaMask(CustomTestCase):
     def setUp(self):
         self.builder = object.__new__(AscendAttnMaskBuilder)
         self.builder.device = "cpu"
@@ -481,7 +479,7 @@ class TestGetSwaMask(unittest.TestCase):
         self.assertEqual(mask.dtype, torch.bool)
 
 
-class TestGenerateAlibiBias(unittest.TestCase):
+class TestGenerateAlibiBias(CustomTestCase):
     def setUp(self):
         self.backend = object.__new__(AscendAttnBackend)
 
@@ -562,7 +560,7 @@ class TestGenerateAlibiBias(unittest.TestCase):
         self.assertEqual(result.dtype, torch.bfloat16)
 
 
-class TestMlaPrefixCacheDcp(unittest.TestCase):
+class TestMlaPrefixCacheDcp(CustomTestCase):
     def test_fp8_prefix_dequantized_before_projection_or_dcp_gather(self):
         from sglang.srt.hardware_backend.npu.attention.mla_cache import (
             build_mla_prefix_token_indices,
@@ -832,7 +830,7 @@ class TestMlaPrefixCacheDcp(unittest.TestCase):
                                 )
 
 
-class TestMlaPrefixFia(unittest.TestCase):
+class TestMlaPrefixFia(CustomTestCase):
     @staticmethod
     def _fia_reference(**kwargs):
         q, k, v = (kwargs[name] for name in ("query", "key", "value"))
@@ -973,11 +971,11 @@ class TestMlaPrefixFia(unittest.TestCase):
         with (
             patch(f"{module_name}.is_mla_preprocess_enabled", return_value=False),
             patch(
-                f"{module_name}.torch_npu.npu_fused_infer_attention_score_v2",
+                f"{module_name}.fused_infer_attention_score_v2",
                 side_effect=self._fia_reference,
             ) as fia,
             patch(
-                f"{module_name}.torch_npu.npu_attention_update",
+                f"{module_name}.attention_update",
                 side_effect=self._update_reference,
             ) as update,
             patch(f"{module_name}.torch_npu.atb", None),
@@ -1069,6 +1067,89 @@ class TestMlaPrefixFia(unittest.TestCase):
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
                 self._check_prefix([3, 1], [16, 32], dtype, 0, 4, page_size=16)
+
+
+class TestAscendKPoolPrefillCP(CustomTestCase):
+    def setUp(self):
+        self.strategy = InterleaveCPStrategy(cp_size=2)
+        self.enterContext(get_parallel().override(attn_cp_size=2, attn_cp_rank=1))
+        self.enterContext(patch.object(cp_base, "_STRATEGY", self.strategy))
+
+        # The requests extend prefixes of 6 and 14 tokens. Rank 1 gets
+        # global rows 1, 3, 5, and 7 of this uneven batch.
+        extend_lens = [3, 6]
+        cp_metadata = self.strategy.build_metadata(9, None, extend_lens)
+        pad_logical_token_to_physical(cp_metadata)
+        self.batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            extend_seq_lens_cpu=extend_lens,
+            extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+            positions=torch.tensor([6, 7, 8, 14, 15, 16, 17, 18, 19]),
+            attn_cp_metadata=cp_metadata,
+        )
+
+    def test_indexer_reads_each_query_at_its_original_causal_boundary(self):
+        """Interleaved queries cross a request boundary and an 8-token pool."""
+        backend_cls = ascend_dsa_backend.AscendDSAAttnBackend
+        backend = backend_cls.__new__(backend_cls)
+        backend.use_dsa = True
+        backend.dsa_index_kpool = 8
+        page_table = torch.tensor([[11, 12], [21, 22]], dtype=torch.int32)
+        backend.forward_metadata = ascend_dsa_backend.AscendDSAForwardMetadata(
+            pool_page_table=page_table,
+            block_tables=page_table.clone(),
+        )
+        global_positions = self.batch.positions.clone()
+
+        backend.prepare_dsa_cp_metadata(self.batch)
+
+        metadata = backend.forward_metadata
+        torch.testing.assert_close(self.batch.positions, global_positions)
+        read = metadata.cp_read_metadata
+        self.assertEqual(read.pool_query_ends.tolist(), [1, 2, 3, 4])
+        self.assertEqual(read.pool_key_lens.tolist(), [1, 1, 2, 2])
+        self.assertEqual(read.pool_tail_lens.tolist(), [0, 7, 1, 3])
+        self.assertEqual(
+            read.pool_page_table.tolist(), [[11, 12], [21, 22], [21, 22], [21, 22]]
+        )
+        self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
+        self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
+
+    def test_compression_writer_receives_paired_rows_in_sequence_order(self):
+        """KPool groups span ranks and should contain only real key/score pairs."""
+        key = torch.arange(1.0, 10.0).unsqueeze(1)
+        score = key * -10
+        packed = torch.cat((key, score), dim=1)
+
+        def all_gather(output, rank_one):
+            # Rank-major collective receives the even rows from rank 0.
+            output[:6].copy_(torch.nn.functional.pad(packed[::2], (0, 0, 0, 1)))
+            output[6:].copy_(rank_one)
+
+        group = SimpleNamespace(world_size=2, all_gather_into_tensor=all_gather)
+        with (
+            get_parallel().override(attn_cp_group=group),
+            patch.object(ascend_dsa_backend, "_compress_write_extend_npu") as write,
+        ):
+            ascend_dsa_backend._compress_write_npu(
+                key=self.strategy.shard_hidden_states(key, self.batch),
+                gate_score=self.strategy.shard_hidden_states(score, self.batch),
+                positions=self.strategy.shard_position_ids(
+                    self.batch.positions, self.batch
+                ),
+                forward_batch=self.batch,
+                layer_id=0,
+                metadata=ascend_dsa_backend.AscendDSAIndexerMetadata(
+                    ascend_dsa_backend.AscendDSAForwardMetadata()
+                ),
+                compress_ape=torch.zeros(8, 1),
+                index_kpool=8,
+            )
+
+        self.assertIsNotNone(write.call_args)
+        torch.testing.assert_close(write.call_args.kwargs["key"], key)
+        torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
 
 
 if __name__ == "__main__":

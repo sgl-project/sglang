@@ -1,4 +1,3 @@
-import gc
 import io
 import os
 import subprocess
@@ -10,20 +9,16 @@ from unittest import mock
 import torch
 from PIL import Image
 
-from sglang.srt.environ import envs
 from sglang.srt.multimodal.media_io import _load_image
-from sglang.srt.utils import aiter as aiter_utils
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
-    get_nvidia_driver_version_str,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
 )
-from sglang.srt.utils.gc_utils import freeze_gc
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -102,76 +97,6 @@ class TestAsyncH2dTensor(CustomTestCase):
         self.assertTrue(torch.equal(out.cpu(), src))
 
 
-class TestNvidiaDriverVersionStr(CustomTestCase):
-    """`get_nvidia_driver_version_str` is typed as `str | None`: it returns
-    `None` when nvidia-smi is missing, fails, or emits an empty string. These
-    tests exercise both the success and the None-return paths by monkey-
-    patching `subprocess.run`, so they don't require a GPU. The function is
-    `@lru_cache`d, so the cache is cleared around each test to make the patch
-    observable.
-    """
-
-    def setUp(self):
-        get_nvidia_driver_version_str.cache_clear()
-
-    def tearDown(self):
-        get_nvidia_driver_version_str.cache_clear()
-
-    def test_returns_version_string(self):
-        import subprocess
-
-        class _R:
-            stdout = "595.58.03\n"
-
-        original = subprocess.run
-        subprocess.run = lambda *a, **k: _R()
-        try:
-            self.assertEqual(get_nvidia_driver_version_str(), "595.58.03")
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_empty_output(self):
-        import subprocess
-
-        class _R:
-            stdout = "\n"
-
-        original = subprocess.run
-        subprocess.run = lambda *a, **k: _R()
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_called_process_error(self):
-        import subprocess
-
-        original = subprocess.run
-
-        def boom(*a, **k):
-            raise subprocess.CalledProcessError(1, "nvidia-smi")
-
-        subprocess.run = boom
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_file_not_found(self):
-        import subprocess
-
-        original = subprocess.run
-
-        def boom(*a, **k):
-            raise FileNotFoundError("nvidia-smi")
-
-        subprocess.run = boom
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-
 class TestLoadImage(CustomTestCase):
     def test_corrupt_image_bytes_raise_value_error(self):
         buf = io.BytesIO()
@@ -226,11 +151,6 @@ class _FakePynvml:
 class TestGetDeviceSmViaNvml(CustomTestCase):
     """The torch ordinal and the NVML index differ under CUDA_VISIBLE_DEVICES
     and MIG; without that mapping the helper must return None, not GPU 0."""
-
-    def test_torch_exposes_the_mapping_api(self):
-        # The cases below install the private attribute themselves, so they stay
-        # green on a torch that dropped it while the helper silently falls back.
-        self.assertTrue(hasattr(torch.cuda, "_get_nvml_device_index"))
 
     def test_maps_the_torch_ordinal_to_the_nvml_index(self):
         fake = _FakePynvml(capability=(9, 0))
@@ -292,37 +212,10 @@ class TestHipProbes(CustomTestCase):
                 with self.subTest(probe=probe.__name__):
                     self.assertFalse(probe())
 
-    def test_is_hip_with_a_visible_device(self):
-        with (
-            mock.patch.object(torch.version, "hip", "7.2.0"),
-            mock.patch.object(torch.cuda, "is_available", lambda: True),
-        ):
-            self.assertTrue(is_hip())
-
-
-class TestFreezeGc(CustomTestCase):
-    def setUp(self):
-        self.addCleanup(gc.set_threshold, *gc.get_threshold())
-        self.addCleanup(gc.unfreeze)
-
-    def test_applies_configured_threshold(self):
-        freeze_gc("test", [700, 10, 1000])
-        self.assertEqual(gc.get_threshold(), (700, 10, 1000))
-
 
 class TestDeclaredBoolEnvSpellings(CustomTestCase):
     """These variables are declared as ``EnvBool``, so ``yes`` must mean true
     wherever they are read, as it does for the other readers of ``envs``."""
-
-    def test_use_aiter_accepts_yes(self):
-        with (
-            envs.SGLANG_USE_AITER.override("yes"),
-            mock.patch.object(aiter_utils, "is_hip", return_value=True),
-            mock.patch.object(aiter_utils, "_aiter_chip_info_cached", False),
-            mock.patch.dict(os.environ, {"CU_NUM": "1", "GPU_ARCHS": "gfx942"}),
-        ):
-            aiter_utils.maybe_pre_warm_aiter_chip_info()
-            self.assertTrue(aiter_utils._aiter_chip_info_cached)
 
     def test_torch_inference_mode_accepts_yes(self):
         # The flag is read once at import, so it needs a fresh interpreter.

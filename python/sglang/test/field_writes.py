@@ -111,9 +111,16 @@ def scan(
 ) -> List[Tuple[str, str, int]]:
     """(scope, field, line) for each write outside `owner_scopes`, the dotted
     `Class` or `Class.method` scopes allowed to write the fields."""
+    source = path.read_text(encoding="utf-8-sig")
+    # Every write names a field, or calls a setattr whose string may be spelled
+    # another way; a file with none of these has nothing to report.
+    if not any(
+        name in source for name in (*fields, *owned_only_fields, "setattr", "delattr")
+    ):
+        return []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        tree = ast.parse(source)
     found = []
 
     def visit(node, scope, own_fields):

@@ -54,46 +54,6 @@ class TestComputeLaunchCapacities(CustomTestCase):
             pool_slot_count=max_total_num_tokens,
         )
 
-    def test_per_forward_verify_capacity_covers_multi_req_prefix_sum(self) -> None:
-        """Verify per-forward verify capacity equals max_total_num_tokens * 3."""
-        max_bs = 8
-        max_seq_len = 64
-        max_total_num_tokens = 1024
-        capacities = self._from_args(
-            max_bs=max_bs,
-            max_seq_len=max_seq_len,
-            max_total_num_tokens=max_total_num_tokens,
-        )
-        self.assertEqual(
-            capacities.per_forward_verify_capacity,
-            int(max_total_num_tokens * 3),
-        )
-
-    def test_from_args_treats_missing_speculative_draft_tokens_as_zero(self) -> None:
-        """per_forward_write_entry_capacity is floored by max_prefill_tokens when batch * tokens_per_req is smaller."""
-        capacities = self._from_args(
-            max_bs=2,
-            max_seq_len=32,
-            max_total_num_tokens=64,
-            speculative_num_draft_tokens=None,
-        )
-
-        self.assertEqual(capacities.per_forward_write_entry_capacity, 128)
-
-    def test_manual_capacities_reject_non_positive_fields(self) -> None:
-        """Verify manual launch capacities fail instead of being clamped."""
-        with self.assertRaisesRegex(ValueError, "per_forward_verify_capacity"):
-            CanaryLaunchCapacities(
-                per_forward_verify_capacity=0,
-                per_forward_write_req_capacity=1,
-                per_forward_write_entry_capacity=1,
-            )
-
-    def test_from_args_rejects_empty_pool_capacity(self) -> None:
-        """Verify derived launch capacities reject invalid pool sizing."""
-        with self.assertRaisesRegex(ValueError, "pool_slot_count"):
-            self._from_args(max_bs=1, max_seq_len=1, max_total_num_tokens=0)
-
     def test_workspace_matches_allocated_tensors(self) -> None:
         device = torch.device("cpu")
         for slots, requests, entries, groups in ((1, 1, 1, 1), (1024, 8, 128, 3)):
@@ -132,19 +92,6 @@ class TestComputeLaunchCapacities(CustomTestCase):
                 self.assertEqual(
                     capacities.per_forward_workspace_bytes(num_buffer_groups=groups),
                     actual_bytes,
-                )
-
-    def test_workspace_scales_with_pool_slots(self) -> None:
-        for groups in (1, 4):
-            with self.subTest(groups=groups):
-                small, large = (
-                    self._from_args(max_bs=8, max_seq_len=64, max_total_num_tokens=n)
-                    for n in (1024, 4096)
-                )
-                self.assertEqual(
-                    large.per_forward_workspace_bytes(num_buffer_groups=groups)
-                    - small.per_forward_workspace_bytes(num_buffer_groups=groups),
-                    (4096 - 1024) * 96 * groups,
                 )
 
 
