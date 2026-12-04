@@ -137,6 +137,8 @@ TWO_GPU_MUSA_CASES: list[DiffusionTestCase] = [
             extras=[
                 "--model-id",
                 "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
+                "--served-model-name",
+                hf_cached_model("Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"),
             ],
         ),
         TI2V_IMAGE_UPLOAD_PARAMS,
