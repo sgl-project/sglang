@@ -7,12 +7,14 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.npu_ops import optional_npu_ops
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.runtime_context import get_buffer, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    format_cast = optional_npu_ops("data_move", "format_cast")
+    format_cast = required_npu_ops(
+        "data_move", "format_cast", feature="MegaMoE weight preparation"
+    )
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -111,12 +113,6 @@ def prepare_mega_moe_arch22_weights(
 
     if is_npu_arch35():
         return False
-
-    if format_cast is None:
-        raise RuntimeError(
-            "MegaMoE weight preparation requires sgl_kernel_npu on Ascend "
-            "(missing sgl_kernel_npu.operators.data_move.format_cast)"
-        )
 
     # Slice the original ND tensor before the grouped matmul path casts the
     # entire stack to NZ. Each expert needs its own NZ storage descriptor.
