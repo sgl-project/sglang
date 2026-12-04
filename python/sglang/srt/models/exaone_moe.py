@@ -68,7 +68,10 @@ from sglang.srt.utils import LazyValue, is_cuda
 _is_cuda = is_cuda()
 
 
-def get_attention_sliding_window_size(config: PretrainedConfig) -> int:
+def get_attention_sliding_window_size(config: PretrainedConfig) -> Optional[int]:
+    # A full-attention checkpoint has no window (its sliding_window may be None).
+    if "sliding_attention" not in config.layer_types:
+        return None
     # HF counts the query token inside the window; SGLang counts only the
     # earlier tokens (see exaone4.py, gemma3_causal.py).
     return config.sliding_window - 1
@@ -715,8 +718,13 @@ class ExaoneMoEForCausalLM(nn.Module):
     def end_layer(self):
         return self.model.end_layer
 
-    def get_attention_sliding_window_size(self) -> int:
-        return get_attention_sliding_window_size(self.config)
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        # The keys the runner reads for a window layer's decode query, its own
+        # among them (the Triton decode gather takes min(seq_len, this)): HF's
+        # sliding_window, one more than the layers' left distance, which still
+        # masks the extend and verify reads.
+        window = get_attention_sliding_window_size(self.config)
+        return None if window is None else window + 1
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
