@@ -110,10 +110,15 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
 
 /// Guard the ids that will reach the embedding lookup. Multimodal requests run
 /// this after placeholder expansion; all other requests also run it at intake.
+/// It skips [`GenerateRequest::mm_feature_spans`].
 pub(super) fn validate_input_ids(g: &GenerateRequest, vocab_size: u64) -> Result<(), Error> {
     if let Some(ids) = &g.input_ids {
-        for &id in ids {
-            if id < 0 || id as u64 >= vocab_size {
+        for (position, &id) in ids.iter().enumerate() {
+            let feature = || {
+                (g.mm_feature_spans.iter())
+                    .any(|&(start, end)| (start as usize..=end as usize).contains(&position))
+            };
+            if (id < 0 || id as u64 >= vocab_size) && !feature() {
                 return Err(Error::Validation(format!(
                     "input_ids contains out-of-vocabulary token id {id}; \
                      valid range is [0, {vocab_size})"

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use sglang_mm::pipeline::{Tensor, TensorData};
 use sglang_processor::MmOutput;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
+use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
 
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
@@ -197,6 +198,9 @@ pub trait MmProcessor: Send + Sync {
     }
 }
 
+/// Inkling's `<|content_image|>` (Python's `INKLING_SPECIAL_TOKEN_IDS`).
+const INKLING_CONTENT_IMAGE: i32 = 200_005;
+
 /// The built-in path: SGLang's pipeline (`sglang_processor::mm`) over the
 /// request's resolved media bytes.
 struct BuiltinMmProcessor {
@@ -204,6 +208,22 @@ struct BuiltinMmProcessor {
     /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
     /// `skip_tokenizer_init`) refuses video.
     text: Option<TimestampText>,
+    /// Inkling's image placeholder, which Python's renderer writes after each
+    /// `<|content_image|>` and no chat text can spell.
+    image_placeholder: Option<i32>,
+}
+
+/// `ids` with `placeholder` after each `<|content_image|>` not already followed by it.
+fn seed_image_placeholders(ids: Vec<i32>, placeholder: i32) -> Vec<i32> {
+    let mut seeded = Vec::with_capacity(ids.len());
+    let mut ids = ids.into_iter().peekable();
+    while let Some(id) = ids.next() {
+        seeded.push(id);
+        if id == INKLING_CONTENT_IMAGE && ids.peek() != Some(&placeholder) {
+            seeded.push(placeholder);
+        }
+    }
+    seeded
 }
 
 /// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
@@ -214,6 +234,15 @@ impl dynamo::TextEncoder for TimestampText {
     fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
         use sglang_processor::TextTokenizer;
         (self.0.encode(text, false))
+            .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
+    }
+
+    /// `tokenizer.decode(ids, skip_special_tokens=False)`, as `nano_nemotron_vl.py`
+    /// reads a prompt of ids before its text path.
+    fn decode(&self, ids: &[i32]) -> sglang_processor::dynamo_multimodal::Result<String> {
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        (self.0.tokenizer().decode(&ids, false))
+            .map(String::from)
             .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
     }
 }
@@ -252,6 +281,17 @@ impl MmProcessor for BuiltinMmProcessor {
                     .map_err(|_| MediaError::Server(format!("mm: token id {id} out of range")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let input_ids = match self.image_placeholder {
+            Some(placeholder) => seed_image_placeholders(input_ids, placeholder),
+            None => input_ids,
+        };
+        let input_ids = match &self.text {
+            Some(text) if !media.videos.is_empty() => (self.pipeline)
+                .rewrite_prompt(&input_ids, (media.images.len(), media.videos.len()), text)
+                .map_err(|error| MediaError::Server(error.to_string()))?
+                .unwrap_or(input_ids),
+            _ => input_ids,
+        };
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
         let videos: Vec<sglang_processor::MmVideo> = (media.videos.iter())
             .zip(&media.video_hints)
@@ -305,6 +345,7 @@ fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
                         let meta = aux_meta(&name, tensor(aux)?)?;
                         Ok((name, meta))
                     })
+                    .chain(layout_meta(item.feature_token_count, item.geometry).map(Ok))
                     .collect::<Result<_, String>>()?,
             })
         })
@@ -324,11 +365,30 @@ fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
     })
 }
 
+/// The counts a drain derives a family's model kwargs from: the item's feature
+/// tokens and, for a video laid out by frame groups, the number of groups.
+fn layout_meta(
+    feature_tokens: usize,
+    geometry: Option<dynamo::Geometry>,
+) -> impl Iterator<Item = (String, MmMetaValue)> {
+    let groups = match geometry {
+        Some(dynamo::Geometry::FrameGroups { tokens, .. }) => Some(tokens.len()),
+        _ => None,
+    };
+    [
+        ("feature_tokens", Some(feature_tokens)),
+        ("frame_groups", groups),
+    ]
+    .into_iter()
+    .filter_map(|(name, count)| Some((name.to_owned(), MmMetaValue::Int(count? as i64))))
+}
+
 /// Dynamo's tensor as the one every processor hands the worker.
 fn tensor(tensor: dynamo::Tensor) -> Result<Tensor, String> {
     let data = match tensor.data {
         dynamo::TensorData::F32(values) => TensorData::F32(values),
         dynamo::TensorData::I64(values) => TensorData::I64(values),
+        dynamo::TensorData::Bf16(values) => TensorData::Bf16(values),
         _ => return Err("mm: unsupported tensor dtype from dynamo-multimodal".into()),
     };
     Ok(Tensor {
@@ -367,12 +427,17 @@ impl MmContext {
         tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     ) -> Result<Self, String> {
         let takes_video = spec.video.is_some();
+        let image_placeholder = match &spec.pipeline {
+            ProcessorSpec::Inkling(inkling) => Some(inkling.image_token_id),
+            _ => None,
+        };
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
                 text: tokenizer.filter(|_| takes_video).map(TimestampText),
+                image_placeholder,
             }),
             feature_shm: spec.feature_shm,
             limits: None,
@@ -522,6 +587,13 @@ impl Processed {
             .map_err(Error::Internal)?;
         Ok((self.input_ids, buffers))
     }
+
+    /// Each item's inclusive feature spans in `input_ids`.
+    fn feature_spans(&self) -> Vec<(u32, u32)> {
+        (self.result.items.iter())
+            .flat_map(|item| item.offsets.iter().copied())
+            .collect()
+    }
 }
 
 /// Run the processor for one request, up to its buffers
@@ -579,12 +651,16 @@ fn process(
 /// PreSendValidating); else `Error` -> Failed, which intake rejects to the
 /// client with the error's class.
 fn complete(ctx: &MmContext, req: &mut Request, processed: Result<Processed, Error>) {
+    let spans = processed
+        .as_ref()
+        .map_or_else(|_| Vec::new(), Processed::feature_spans);
     let outcome = processed.and_then(|processed| processed.into_buffers(ctx));
     let event = match (outcome, &mut req.kind) {
         (Ok((input_ids, buffers)), RequestKind::Generate(g)) => {
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
             g.input_ids = Some(input_ids);
             g.mm_buffers = buffers;
+            g.mm_feature_spans = spans;
             Event::EncodeDone
         }
         // Only a generate request gets processed.
@@ -807,6 +883,8 @@ mod tests {
                     dynamo_tensor(vec![], dynamo::TensorData::I64(vec![7])),
                 ),
             ],
+            feature_token_count: 2,
+            geometry: None,
             offsets,
             hash,
         };
@@ -837,6 +915,11 @@ mod tests {
             items[0].model_specific_data["clip_index"],
             MmMetaValue::Int(7)
         );
+        assert_eq!(
+            items[0].model_specific_data["feature_tokens"],
+            MmMetaValue::Int(2)
+        );
+        assert!(!items[0].model_specific_data.contains_key("frame_groups"));
         let mrope = encoded.result.mrope.as_ref().unwrap();
         assert_eq!((mrope.positions.len(), mrope.delta), (12, -2));
 
@@ -856,6 +939,8 @@ mod tests {
                     "scale".into(),
                     dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
                 )],
+                feature_token_count: 1,
+                geometry: None,
                 offsets: vec![(0, 0)],
                 hash: 1,
             }],
@@ -879,6 +964,8 @@ mod tests {
                     "video_grid_thw".into(),
                     dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![2, 1, 1])),
                 )],
+                feature_token_count: 2,
+                geometry: None,
                 offsets: vec![(2, 2), (5, 5)],
                 hash: 3,
             }],
@@ -889,29 +976,76 @@ mod tests {
         assert_eq!(item.offsets, [(2, 2), (5, 5)]);
     }
 
+    /// The family's prompt rewrite splits the decoded prompt at `<video>`, so decode
+    /// keeps special tokens, as `nano_nemotron_vl.py` does.
+    #[test]
+    fn decode_keeps_special_tokens() {
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/special_token_tokenizer.json"
+        );
+        let dir = std::env::temp_dir().join(format!("sglang-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tokenizer.json");
+        std::fs::copy(source, &file).unwrap();
+        let tokenizer = sglang_processor::DynamoTokenizer::load(file.to_str().unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+        let text = TimestampText(Arc::new(tokenizer.unwrap()));
+        assert_eq!(
+            dynamo::TextEncoder::decode(&text, &[0, 3, 1]).unwrap(),
+            "a<eot>b"
+        );
+    }
+
+    /// A bfloat16 feature rides as its bits (numpy uint16), with no aux and no
+    /// M-RoPE; a video laid out by frame groups reports the group count.
+    #[test]
+    fn bf16_feature_and_frame_groups_carry_over() {
+        let bits = vec![0x3F80, 0xBF80, 0x0000, 0x7F80, 0x3F81, 0x0001];
+        let output = MmOutput {
+            input_ids: vec![9; 12],
+            items: vec![MmOutputItem {
+                modality: dynamo::Modality::Video,
+                feature: dynamo_tensor(vec![3, 1, 1, 2], dynamo::TensorData::Bf16(bits.clone())),
+                aux: vec![],
+                feature_token_count: 5,
+                geometry: Some(dynamo::Geometry::FrameGroups {
+                    tokens: vec![3, 2],
+                    timestamps: vec![0.0, 0.5, 1.0],
+                }),
+                offsets: vec![(2, 4), (8, 9)],
+                hash: 4,
+            }],
+            positions: PositionOutput::Rope1D,
+        };
+        let mut encoded = encode_output(output).unwrap();
+        assert!(encoded.result.mrope.is_none());
+        let item = encoded.result.items.remove(0);
+        assert_eq!(item.feature.shape, [3, 1, 1, 2]);
+        let TensorData::Bf16(carried) = &item.feature.data else {
+            panic!("bf16 stays bf16");
+        };
+        assert_eq!(carried, &bits);
+        assert_eq!(
+            item.model_specific_data,
+            BTreeMap::from([
+                ("feature_tokens".to_owned(), MmMetaValue::Int(5)),
+                ("frame_groups".to_owned(), MmMetaValue::Int(2)),
+            ])
+        );
+        let buffers = place_features(vec![item.feature], false, |_| unreachable!());
+        assert_eq!(buffers[0].shape, [3, 1, 1, 2]);
+        let BufferStore::Inline(BufferData::U16(values)) = &buffers[0].store else {
+            panic!("a bf16 feature is a u16 buffer");
+        };
+        assert_eq!(values, &bits);
+    }
+
     /// Video is refused before any fetch when the pipeline cannot honor it: a
     /// `MediaRef` hint it does not read, or no video on this spec or server.
     #[test]
     fn builtin_check_media_refuses_unhonored_video() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
-                image_token_id: 1,
-                patch_size: 2,
-                merge_size: 2,
-                temporal_patch_size: 2,
-                min_pixels: 4,
-                max_pixels: 1 << 20,
-                image_mean: [0.5; 3],
-                image_std: [0.5; 3],
-                resample: Resampler::AtenU8,
-                video: None,
-            }),
-            video: None,
-        };
-        let ctx = MmContext::new(spec, None).unwrap();
+        let ctx = MmContext::new(qwen_spec(), None).unwrap();
         let video = |hints| MmData {
             video_data: vec![MmItem::Ref {
                 url: "v".into(),
@@ -944,6 +1078,69 @@ mod tests {
             ..Default::default()
         };
         assert!(ctx.processor.check_media(&images).is_ok());
+    }
+
+    /// A Qwen image spec whose placeholder is 1.
+    fn qwen_spec() -> MmSpec {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
+        MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+                image_token_id: 1,
+                patch_size: 2,
+                merge_size: 2,
+                temporal_patch_size: 2,
+                min_pixels: 4,
+                max_pixels: 1 << 20,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                resample: Resampler::AtenU8,
+                video: None,
+            }),
+            video: None,
+        }
+    }
+
+    /// An Inkling spec's pipeline gets the placeholder after each
+    /// `<|content_image|>`, once, as Python's renderer writes it; no other spec's does.
+    #[test]
+    fn inkling_processor_seeds_its_image_placeholder() {
+        use sglang_processor::dynamo_multimodal::models::inkling::InklingSpec;
+        assert_eq!(
+            seed_image_placeholders(vec![9, 200005, 13, 200005, -101, 13], -101),
+            [9, 200005, -101, 13, 200005, -101, 13]
+        );
+        let image = || MmData {
+            image_data: vec![MmItem::Source("/tiny_10x10.png".into())],
+            prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../sglang-processor/tests/fixtures/mm_parity/images/tiny_10x10.png"
+            )))],
+            ..Default::default()
+        };
+        let inkling = MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::Inkling(InklingSpec {
+                image_token_id: -101,
+                patch_size: 40,
+                rescale_image_frac: Some(2.0),
+                rescale_image_max_upscaled_long_edge: Some(2048),
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+            }),
+            video: None,
+        };
+        let inkling = MmContext::new(inkling, None).unwrap();
+        for ids in [vec![200005, 13], vec![200005, -101, 13]] {
+            let output = inkling.processor.process(ids, image()).unwrap();
+            assert_eq!(output.input_ids, [200005, -101, 13]);
+        }
+        let qwen = MmContext::new(qwen_spec(), None).unwrap();
+        let output = qwen
+            .processor
+            .process(vec![200005, 1, 13], image())
+            .unwrap();
+        assert_eq!(output.input_ids, [200005, 1, 1, 1, 1, 13]);
     }
 
     /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
@@ -1499,6 +1696,7 @@ mod tests {
         assert_eq!(g.input_ids.as_deref(), Some(&[1, 2][..]));
         assert!(find(&g.mm_buffers, "mm.feature.0").is_some());
         assert!(find(&g.mm_buffers, "mm.meta").is_some());
+        assert_eq!(g.mm_feature_spans, [(1, 1)]);
 
         // The processor's own failure and a malformed result (span past the
         // prompt) fail the request in place as the server's fault; a refusal,

@@ -981,9 +981,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.14"
+version = "0.2.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18d2d23e198d6ea7835245d2b9170a42df7b26a8eec22a0acb8dd58f1a53b350"
+checksum = "2a122ed484dda68cea3a4f602567a89cca2545efc83c660605c060a88a46a4dd"
 dependencies = [
  "blake3",
  "gif",

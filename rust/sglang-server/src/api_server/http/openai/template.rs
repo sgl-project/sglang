@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
+use sglang_processor::dynamo_renderer::RenderedPrompt;
 
 pub use sglang_processor::ChatFormatter;
 use sglang_processor::{TemplateArgs, TemplateError};
@@ -38,6 +39,26 @@ pub(super) fn render_chat(
         continuation,
         ids,
     })
+}
+
+/// [`render_chat`] on a multimodal server, where DeepSeek renders the images
+/// too: their sources in its placeholder order, `None` for other formatters.
+pub(super) fn render_multimodal_chat(
+    formatter: &ChatFormatter,
+    body: Value,
+    request: &CreateChatCompletionRequest,
+    defaults: &ChatTemplateKwargs,
+) -> Result<(RenderedChat, Option<Vec<String>>), TemplateError> {
+    let Some(encoded) = formatter.encode_multimodal_request(body.clone(), defaults) else {
+        return render_chat(formatter, body, request, defaults).map(|chat| (chat, None));
+    };
+    let encoded = encoded?;
+    let chat = RenderedChat {
+        prompt: RenderedPrompt::text(encoded.text),
+        continuation: String::new(),
+        ids: Some(encoded.ids),
+    };
+    Ok((chat, Some(encoded.images)))
 }
 
 #[cfg(test)]

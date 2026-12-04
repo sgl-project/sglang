@@ -36,7 +36,7 @@ use super::super::auth::DeclaredRoute;
 use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
-use super::template::{RenderedChat, render_chat};
+use super::template::{RenderedChat, render_chat, render_multimodal_chat};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_audio_or_file,
@@ -137,7 +137,7 @@ async fn chat_completions(
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
     }
-    let (images, videos) = match chat_media(
+    let (mut images, videos) = match chat_media(
         &request.messages,
         state.server_args.model_config.is_multimodal,
     ) {
@@ -242,7 +242,7 @@ async fn chat_completions(
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string(), false);
         }
     };
-    let (request, rendered) = match prepare_chat_request(&state, raw, request).await {
+    let (request, rendered) = match prepare_chat_request(&state, raw, request, &mut images).await {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -424,11 +424,13 @@ fn chat_media<T: serde::Serialize>(
 }
 
 /// Render the chat template for an OpenAI request, mapping a missing
-/// formatter or a render failure to the standard 400.
+/// formatter or a render failure to the standard 400. On a multimodal
+/// server, DeepSeek reorders `images` (see [`prepare_chat_prompt`]).
 pub(super) async fn prepare_chat_request(
     state: &AppState,
     body: Value,
     mut request: CreateChatCompletionRequest,
+    images: &mut Vec<MmItem>,
 ) -> Result<(CreateChatCompletionRequest, RenderedChat), Response> {
     let Some(formatter) = state.chat_formatter.as_ref() else {
         return Err(openai_error(
@@ -442,6 +444,7 @@ pub(super) async fn prepare_chat_request(
         body,
         &mut request,
         &state.server_args.default_chat_template_kwargs,
+        state.server_args.model_is_multimodal().then_some(images),
     )
     .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     Ok((request, rendered))
@@ -449,20 +452,33 @@ pub(super) async fn prepare_chat_request(
 
 /// Merge the template's stops into `request` and render its prompt from the
 /// raw `body` (whose `chat_template_kwargs` the renderer reads); the
-/// chat-shaped frontends (OpenAI, Anthropic) share this step.
+/// chat-shaped frontends (OpenAI, Anthropic) share this step. `images`, the
+/// chat's images on a multimodal server, become DeepSeek's in its
+/// placeholder order.
 pub(crate) fn prepare_chat_prompt(
     formatter: &ChatFormatter,
     body: Value,
     request: &mut CreateChatCompletionRequest,
     defaults: &super::ChatTemplateKwargs,
+    images: Option<&mut Vec<MmItem>>,
 ) -> Result<RenderedChat, String> {
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
     merge_template_stops(request, formatter);
-    render_chat(formatter, body, request, defaults)
-        .map_err(|error| format!("chat template render failed: {error}"))
+    let rendered = match images {
+        Some(images) => {
+            render_multimodal_chat(formatter, body, request, defaults).map(|(rendered, sources)| {
+                if let Some(sources) = sources {
+                    *images = sources.into_iter().map(MmItem::Source).collect();
+                }
+                rendered
+            })
+        }
+        None => render_chat(formatter, body, request, defaults),
+    };
+    rendered.map_err(|error| format!("chat template render failed: {error}"))
 }
 
 /// Python `_validate_media_content`'s test for a text-only model: a message
@@ -1271,13 +1287,14 @@ mod tests {
 
     use super::super::ChatFormatter;
     use super::super::test_utils::{
-        GEMMA4_MARKED, GEMMA4_STRIPPED, answering_app_state_with, answering_app_state_with_item,
-        body_json, chat_submitted, chunk, gemma4_marker_state, gemma4_tool_reply_state, post_json,
-        with_cached_tokens,
+        DEEPSEEK_V41_IMAGE_TOKEN_ID, GEMMA4_MARKED, GEMMA4_STRIPPED, INKLING_VOCAB, VocabTokenizer,
+        answering_app_state_with, answering_app_state_with_item, body_json, chat_submitted, chunk,
+        core_handle, deepseek_v41, gemma4_marker_state, gemma4_tool_reply_state, inkling,
+        muse_spark, post_json, with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        OutputParsing, RenderedChat, SamplingDefaults, chat_event_stream, chat_logprobs,
+        chat_media, chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
@@ -1690,31 +1707,6 @@ mod tests {
                 "thinking={thinking}"
             );
         }
-    }
-
-    /// The DeepSeek-V4.1 checkpoint the processor's `openai_parity` fixture
-    /// pins, from the HF cache CI fills; `None` skips the test elsewhere.
-    fn deepseek_v41() -> Option<(ChatFormatter, Tokenizer)> {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/openai_parity/deepseek-v4.1-flash.json"
-        )))
-        .unwrap();
-        let path = sglang_processor::resolve_model_file(
-            fixture["model"].as_str().unwrap(),
-            fixture["revision"].as_str(),
-            "tokenizer.json",
-        );
-        let Some(path) = path else {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "CI caches the tokenizer: tests/scripts/cache_deepseek_files.sh"
-            );
-            return None;
-        };
-        let json = std::fs::read_to_string(&path).unwrap();
-        let formatter = ChatFormatter::deepseek_v4(true, Some(&json)).unwrap();
-        Some((formatter, Tokenizer::from_file(&path).unwrap()))
     }
 
     /// The engine's last chunk for `rid`: `text`'s ids, ended by `finish`.
@@ -2237,5 +2229,206 @@ mod tests {
             }
             responder.await.unwrap();
         }
+    }
+
+    /// Post "look", image A, "and", image B to a multimodal server: the MM
+    /// worker must get A then B, and `check` the prompt.
+    async fn image_chat(
+        formatter: ChatFormatter,
+        check: impl FnOnce(&RenderedChat) + Send + 'static,
+    ) {
+        use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::multimodal::MmItem;
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        const A: &str = "data:image/png;base64,QQ==";
+        const B: &str = "data:image/png;base64,Qg==";
+        let mut args = ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        };
+        args.model_config.is_multimodal = true;
+        let args = Arc::new(args);
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let core = CoreHandle::new(
+            intake_tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                peer_endpoints: Vec::new(),
+                metadata: CoreMetadata::from(args.as_ref()),
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let state = Arc::new(super::super::AppState {
+            core,
+            generation_policy: crate::message::request::GenerationPolicy::from(args.as_ref()),
+            server_args: args,
+            chat_formatter: Some(formatter),
+            generate_hook: None,
+            openai_chat: None,
+        });
+        let responder = tokio::spawn(async move {
+            let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+            else {
+                panic!("expected generation intake");
+            };
+            assert!(admission.try_accept());
+            let RequestKind::Generate(generate) = &request.kind else {
+                panic!("expected generation");
+            };
+            let mm = generate.mm.as_ref().expect("the chat's images");
+            assert_eq!(
+                mm.image_data,
+                [MmItem::Source(A.into()), MmItem::Source(B.into())]
+            );
+            check(generate.chat_prompt.as_ref().unwrap());
+            request
+                .sink
+                .try_send(chunk(request.rid.as_str(), "ok", true))
+                .unwrap();
+        });
+        let image = |url: &str| serde_json::json!({"type": "image_url", "image_url": {"url": url}});
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                image(A),
+                {"type": "text", "text": "and"},
+                image(B),
+            ]}],
+        });
+        let app = super::super::routes().with_state(state);
+        let response = post_json(app, "/v1/chat/completions", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        responder.await.unwrap();
+    }
+
+    /// On a multimodal server a DeepSeek-V4.1 image chat renders through
+    /// recipe, as Python's does: one image token per image, which the MM
+    /// worker expands, and the images in recipe's placeholder order.
+    #[tokio::test]
+    async fn deepseek_image_chat_reaches_the_mm_worker_on_a_multimodal_server() {
+        let Some((formatter, tokenizer)) = deepseek_v41() else {
+            return;
+        };
+        image_chat(formatter, move |chat| {
+            let prompt = "<｜begin▁of▁sentence｜><｜User｜>look\n\n<｜deepseek_image｜>\n\nand\n\n\
+                <｜deepseek_image｜><｜Assistant｜></think>";
+            assert_eq!(chat.prompt.as_str(), prompt);
+            let ids = chat.ids.as_ref().unwrap();
+            assert_eq!(*ids, tokenizer.encode(prompt).unwrap().token_ids());
+            let placeholders = ids.iter().filter(|&&id| id == DEEPSEEK_V41_IMAGE_TOKEN_ID);
+            assert_eq!(placeholders.count(), 2);
+        })
+        .await;
+    }
+
+    /// An Inkling image chat encodes to Python's `render_inkling_messages` ids
+    /// less the -101 after each `<|content_image|>`, which the Inkling MM processor adds.
+    #[tokio::test]
+    async fn inkling_image_chat_leaves_placeholders_to_the_mm_processor() {
+        image_chat(inkling(), |chat| {
+            // Dynamo writes the assistant header (200001) that Python leaves to the model.
+            let ids = [
+                200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004,
+                9001, 200010, 200000, 200005, 200010, 200000, 200004, 427, 200010, 200000, 200005,
+                200010, 200001,
+            ];
+            assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
+        })
+        .await;
+    }
+
+    /// A user's literal `<|content_image|>` in a text-only chat to an Inkling
+    /// server encodes to its own id with no -101, which the final id check would refuse.
+    #[tokio::test]
+    async fn inkling_typed_image_marker_gets_no_placeholder() {
+        let mut args = ServerArgs::default();
+        args.model_config.is_multimodal = true;
+        args.model_config.model_type = Some("inkling_mm_model".into());
+        let args = Arc::new(args);
+        let state = super::super::AppState {
+            core: core_handle(),
+            generation_policy: crate::message::request::GenerationPolicy::from(args.as_ref()),
+            server_args: args,
+            chat_formatter: Some(inkling()),
+            generate_hook: None,
+            openai_chat: None,
+        };
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "look<|content_image|>"}],
+        });
+        let request = serde_json::from_value(body.clone()).unwrap();
+        let mut images = Vec::new();
+        let Ok((_, chat)) = super::prepare_chat_request(&state, body, request, &mut images).await
+        else {
+            panic!("the chat must render");
+        };
+        assert!(images.is_empty());
+        assert_eq!(
+            chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(),
+            [
+                200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004,
+                9001, 200005, 200010, 200001,
+            ]
+        );
+    }
+
+    /// Muse Spark's template writes one `<|patch|>` per image, which its MM spec
+    /// expands; the Jinja path hands it every image part, in content order.
+    #[tokio::test]
+    async fn muse_spark_image_chat_keeps_a_patch_per_image() {
+        image_chat(muse_spark(), |chat| {
+            assert_eq!(
+                chat.prompt.as_str(),
+                "<|header_start|>user<|header_end|>look<|patch|>and<|patch|><|eot|>\
+                 <|header_start|>assistant<|header_end|>"
+            );
+        })
+        .await;
+    }
+
+    /// A text-only server keeps DeepSeek's refusal of images.
+    #[test]
+    fn deepseek_images_need_a_multimodal_server() {
+        let Some((formatter, _)) = deepseek_v41() else {
+            return;
+        };
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+            ]}],
+        });
+        let mut request: CreateChatCompletionRequest =
+            serde_json::from_value(body.clone()).unwrap();
+        let defaults = Default::default();
+        let refused =
+            super::prepare_chat_prompt(&formatter, body.clone(), &mut request, &defaults, None);
+        assert_eq!(
+            refused.unwrap_err(),
+            "chat template render failed: invalid chat template: \
+             image input is not supported for this model"
+        );
+        let mut images = Vec::new();
+        super::prepare_chat_prompt(&formatter, body, &mut request, &defaults, Some(&mut images))
+            .unwrap();
+        assert_eq!(
+            images,
+            [crate::message::multimodal::MmItem::Source(
+                "http://x/a.png".into()
+            )]
+        );
     }
 }
