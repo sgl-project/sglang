@@ -231,6 +231,8 @@ _use_hopper_bf16_tiny_gemv = None
 _sm12x_bf16_gemv = None
 _use_sm12x_bf16_gemv = None
 _b12x_bf16_gemv = None
+_sm120_pdl_gemv = None
+_use_sm120_pdl_gemv = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -489,6 +491,7 @@ def initialize_bf16_gemm_config() -> None:
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
+    global _sm120_pdl_gemv, _use_sm120_pdl_gemv
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -600,6 +603,21 @@ def initialize_bf16_gemm_config() -> None:
         _sm12x_bf16_gemv = sm12x_bf16_gemv
         _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
         _b12x_bf16_gemv = b12x_bf16_gemv
+
+    _sm120_pdl_gemv = _use_sm120_pdl_gemv = None
+    if (
+        backend.is_auto()
+        and get_platform().is_sm120
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not envs.SGLANG_DISABLE_SM120_PDL_GEMV.get()
+    ):
+        from sglang.kernels.ops.gemm.sm120_pdl_gemv import (
+            sm120_pdl_gemv,
+            use_sm120_pdl_gemv,
+        )
+
+        _sm120_pdl_gemv = sm120_pdl_gemv
+        _use_sm120_pdl_gemv = use_sm120_pdl_gemv
 
     _BF16_GEMM_BACKEND = backend
 
@@ -719,7 +737,9 @@ def _bf16_gemm_dispatch_impl(
     if output is not None:
         return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
+    if _sm120_pdl_gemv_eligible(x, weight, bias):
+        output = _sm120_pdl_gemv(x, weight)
+    elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
@@ -844,6 +864,18 @@ def _sm12x_bf16_gemv_eligible(
         and not (x.requires_grad or weight.requires_grad)
         and (bias is None or not bias.requires_grad)
         and _use_sm12x_bf16_gemv(x, weight, bias)
+    )
+
+
+def _sm120_pdl_gemv_eligible(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> bool:
+    return (
+        _sm120_pdl_gemv is not None
+        and not torch.compiler.is_compiling()
+        and not is_batch_invariant_mode_enabled()
+        and not (x.requires_grad or weight.requires_grad)
+        and _use_sm120_pdl_gemv(x, weight, bias)
     )
 
 
@@ -1174,6 +1206,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
         # SM12x auto path; hopper_bf16_gemv is the opt-in gemv backend's 1-row kernel.
+        if _sm120_pdl_gemv_eligible(x, layer.weight, bias):
+            return _sm120_pdl_gemv(x, layer.weight)
         if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):
             return _sm12x_bf16_gemv(x, layer.weight, bias)
         if bias is not None:
@@ -1264,7 +1298,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             )
         if _use_aiter and bias is None and a16w16_into(x, layer.weight, output):
             return output
-        if _sm12x_bf16_gemv_eligible(x, layer.weight) and _sm12x_bf16_gemv_writes(
+        if _sm120_pdl_gemv_eligible(x, layer.weight) and _sm12x_bf16_gemv_writes(
+            output, x, layer.weight, torch.bfloat16
+        ):
+            _sm120_pdl_gemv(x, layer.weight, out=output)
+        elif _sm12x_bf16_gemv_eligible(x, layer.weight) and _sm12x_bf16_gemv_writes(
             output, x, layer.weight, torch.bfloat16
         ):
             _sm12x_bf16_gemv(x, layer.weight, out=output)
