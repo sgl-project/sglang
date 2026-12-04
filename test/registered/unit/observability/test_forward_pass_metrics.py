@@ -19,7 +19,8 @@ import torch
 
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -270,22 +271,23 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     next_token_ids=torch.arange(24),
                     accept_lens=torch.tensor([1, 8, 3]),
                     speculative_output_stride=8,
+                    accept_lens_cpu=[1, 8, 3],
                 )
-
-                def settle_grammar(result, batch):
-                    # Mutating request state must not affect the earlier snapshot.
-                    for req in batch.reqs:
-                        req.seqlen += 20
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
-                    advance_grammar_fsm=settle_grammar,
                 )
-                tokens = SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
-                    processor, result, batch, [True, False, False]
+                SchedulerBatchResultProcessor._settle_spec_v2_verify(
+                    processor,
+                    result,
+                    batch,
+                    [True, False, False],
+                    [[0], list(range(8, 16)), [16, 17, 18]],
                 )
-                self.assertEqual([len(ids) for ids in tokens], [1, 8, 3])
+                # Mutating request state must not affect the earlier snapshot.
+                for req in batch.reqs:
+                    req.seqlen += 20
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)
@@ -477,6 +479,45 @@ class TestForwardPassMetrics(unittest.TestCase):
         self.assertAlmostEqual(metric.wall_time, 0.023)
         self.assertEqual(metric.queued_requests.num_prefill_requests, 2)
         self.assertEqual(metric.queued_requests.sum_prefill_tokens, 384)
+
+    def test_decode_batch_viewed_as_extend_is_reported_as_decode(self):
+        """When DP attention runs a decode step as 1-token extends,
+        it must report as that plain decode step, not as prefill requests."""
+        reqs = [
+            FakeReq(
+                origin_input_ids=list(range(num_prompt_tokens)),
+                refresh_fill_ids=lambda: None,
+            )
+            for num_prompt_tokens in (8, 20)
+        ]
+        batch = ScheduleBatch(reqs=reqs, forward_mode=ForwardMode.DECODE)
+        batch.seq_lens_cpu = torch.tensor([11, 25])
+        self._emit_ready(batch)
+        batch.convert_decode_to_extend()
+        # The overlap loop reports a step from its copy.
+        self._emit_ready(batch.copy())
+
+        as_decode, as_extend = (
+            metrics.scheduled_requests
+            for metrics in self.scheduler._fpm_publisher.metrics
+        )
+        self.assertEqual(as_decode.num_decode_requests, 2)
+        self.assertEqual(as_decode.sum_decode_kv_tokens, 36)
+        self.assertEqual(as_extend, as_decode)
+
+    def test_prefill_batch_in_extend_mode_is_reported_as_prefill(self):
+        # The same mode without decoding requests is real prefill work.
+        batch = self._make_batch(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[_FakeReq(10), _FakeReq(14)],
+            decoding_reqs=None,
+            prefix_lens=[2, 3],
+        )
+        self._emit_ready(batch)
+        scheduled = self.scheduler._fpm_publisher.metrics[0].scheduled_requests
+        self.assertEqual(scheduled.num_prefill_requests, 2)
+        self.assertEqual(scheduled.sum_prefill_kv_tokens, 5)
+        self.assertEqual(scheduled.num_decode_requests, 0)
 
     def test_scheduler_state_controls_heartbeat_with_metrics_disabled(self):
         self.reporter.record_scheduler_active(event_ns=0)

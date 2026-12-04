@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     import torch.npu
 
     from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 

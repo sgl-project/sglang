@@ -3,6 +3,7 @@ title: MiniMax-H3
 description: Run native MiniMax-H3 video-and-audio generation with SGLang Diffusion.
 metatags:
     description: "Serve MiniMax-H3 with SGLang Diffusion for text-to-video-and-audio, first/last-frame conditioning, video-to-video, and multimodal reference conditioning."
+modalities: [video, audio]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

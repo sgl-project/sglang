@@ -130,6 +130,12 @@ an explicit task if several alternatives remain (for example `v2v` versus
 `f2v`). Pipelines with one task keep that task as their default. Sending a
 request never changes the server default or subsequent requests.
 
+For image generation, image edits and video creation, the optional boolean
+`allow_dynamic_batching` controls whether the scheduler may group this request
+with compatible requests. It does not change the output count (`n`).
+See [per-request batching](/docs/sglang-diffusion/dynamic_batching#per-request-control)
+for the behavior when the field is omitted.
+
 ### Prompt enhancement
 
 Image generation, image edits and video creation accept `enhance_prompt=true`
@@ -506,8 +512,8 @@ the observation schema, action layout, and sampling defaults.
 | `GET /v1/actions/metadata` | Discover the served policy's observation schema, action shape, defaults, and capabilities. |
 | `WS /v1/actions/realtime` | Send successive action requests using the msgpack WebSocket protocol. |
 
-See the [Action Models cookbook](/cookbook/vla/intro) for Pi0.5, FLUX 3 Action, and
-Praxis-1 recipes, or [Cosmos3 policy and inverse dynamics](/cookbook/diffusion/Cosmos/Cosmos3#action-generation)
+See the cookbook's [action policies](/cookbook/browse/by-modality#action) for Pi0.5, FLUX 3 Action,
+Praxis-1, and Motubrain 2.0 recipes, or [Cosmos3 policy and inverse dynamics](/cookbook/diffusion/Cosmos/Cosmos3#action-generation)
 for world-model action generation. Supported inputs, session behavior, and
 transports depend on the policy; consult its metadata and recipe before use.
 
@@ -689,23 +695,23 @@ Notes:
 
 ### Adjust Output Quality
 
-The server supports adjusting output quality and compression levels for both image and video generation through the `output-quality` and `output-compression` parameters.
+The server supports adjusting output quality and compression levels for both image and video generation through the `output_quality` and `output_compression` request parameters (`--output-quality` and `--output-compression` on the `sglang generate` CLI).
 
 #### Parameters
 
-- **`output-quality`** (string, optional): Preset quality level that automatically sets compression. **Default is `"default"`**. Valid values:
+- **`output_quality`** (string, optional): Preset quality level that automatically sets compression. **Default is `"default"`**. Valid values:
   - `"maximum"`: Highest quality (100)
   - `"high"`: High quality (90)
   - `"medium"`: Medium quality (55)
   - `"low"`: Lower quality (35)
   - `"default"`: Auto-adjust based on media type (50 for video, 75 for image)
 
-- **`output-compression`** (integer, optional): Direct compression level override (0-100). **Default is `None`**. When provided (not `None`), takes precedence over `output-quality`.
+- **`output_compression`** (integer, optional): Direct compression level override (0-100). **Default is `None`**. When provided (not `None`), takes precedence over `output_quality`.
   - `0`: Lowest quality, smallest file size
   - `100`: Highest quality, largest file size
 
 #### Notes
 
-- **Precedence**: When both `output-quality` and `output-compression` are provided, `output-compression` takes precedence
-- **Format Support**: Quality settings apply to JPEG, and video formats. PNG is lossless: by default it is stored without zlib compression, which encodes fastest but keeps files close to the raw pixel size; an `output-compression` other than 75 selects zlib level `round(output-compression / 100 * 9)` instead
+- **Precedence**: When both `output_quality` and `output_compression` are provided, `output_compression` takes precedence
+- **Format Support**: Quality settings apply to JPEG, and video formats. PNG is lossless: by default it is stored without zlib compression, which encodes fastest but keeps files close to the raw pixel size; an `output_compression` other than 75 selects zlib level `round(output_compression / 100 * 9)` instead. Compressed PNGs of 4 MiB or more (about 2048×2048 RGB and larger) are encoded on a thread pool; set `SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG=1` on the server to use Pillow's single-threaded encoder. The pixels are identical either way
 - **File Size vs Quality**: Lower compression values (or "low" quality preset) produce smaller files but may show visible artifacts
