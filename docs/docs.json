@@ -1104,7 +1104,8 @@
                 "group": "Benchmarking",
                 "pages": [
                   "docs/developer_guide/benchmark_and_profiling",
-                  "docs/developer_guide/bench_serving"
+                  "docs/developer_guide/bench_serving",
+                  "docs/developer_guide/prefill_overlap_tuning"
                 ]
               },
               "docs/developer_guide/evaluating_new_models",

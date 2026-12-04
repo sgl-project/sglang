@@ -136,6 +136,8 @@ from sglang.srt.models.qwen2_moe import (
 
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+from sglang.srt.prefill_overlap_plans import QWEN35
+from sglang.srt.prefill_overlap_policy import model_prefill_overlap_request
 from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
@@ -995,6 +997,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        prefill_overlap=None,
+        prefill_ar1=None,
     ):
         """
         Forward pass with three parts:
@@ -1067,6 +1072,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        if prefill_overlap is not None:
+            if not use_strided_prefill_z:
+                raise RuntimeError(
+                    "Recurrent prefill overlap requires the strided Z layout"
+                )
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+
+            backend = get_attn_backend().linear_attn_backend
+            return prefill_overlap.ar1.run(
+                self, backend, mixed_qkv, a, b, z, prefill_overlap
+            )
+        if prefill_ar1 is not None:
+            if not use_strided_prefill_z:
+                raise RuntimeError("GDN AR1 overlap requires native strided prefill Z")
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+
+            backend = get_attn_backend()
+            backend = getattr(backend, "linear_attn_backend", backend)
+            return prefill_ar1.run(self, backend, mixed_qkv, a, b, z)
+
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
@@ -1123,6 +1148,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return output
 
 
+def _finish_qwen3_5_ffn(mlp, boundary, hidden_states, forward_batch):
+    from sglang.srt.models.qwen35_moe_ar2_overlap import current_overlap, run
+
+    overlap = current_overlap()
+    if overlap is not None and overlap.ar2_mode != "off":
+        reduced = run(mlp, hidden_states, overlap)
+        return boundary.complete_now(reduced, forward_batch, already_reduced=True)
+
+    with boundary.exit(forward_batch) as ffn_exit:
+        if isinstance(mlp, Qwen2MoeSparseMoeBlock):
+            hidden_states = mlp(
+                hidden_states,
+                forward_batch,
+                defer_finalize=ffn_exit.defer_moe_finalize,
+            )
+        else:
+            hidden_states = mlp(hidden_states)
+    return ffn_exit.finish(hidden_states)
+
+
 class Qwen3_5LinearDecoderLayer(nn.Module):
     """Qwen3.5 Decoder Layer with Linear Attention (GatedDeltaNet)."""
 
@@ -1145,6 +1190,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         self.linear_attn = Qwen3_5GatedDeltaNet(
             config, layer_id, quant_config, alt_stream, prefix
         )
+        self._prefill_ar1_requested = model_prefill_overlap_request(QWEN35).ar1 != "off"
 
         # NOTE: Determine the MLP type based on the model type
         # Qwen3.5 use all layers for MLP / Qwen3.5-MoE use sparse MoE blocks
@@ -1215,26 +1261,33 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
 
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        ar1 = None
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
-            hidden_states = self.linear_attn(
-                hidden_states,
-                forward_batch,
-            )
+            if self._prefill_ar1_requested:
+                from sglang.srt.models.qwen35_moe_ar2_overlap import current_overlap
+
+                overlap = current_overlap()
+                if overlap is not None:
+                    ar1 = overlap.ar1
+            if ar1 is None:
+                hidden_states = self.linear_attn(hidden_states, forward_batch)
+            else:
+                hidden_states = self.linear_attn(
+                    hidden_states, forward_batch, prefill_ar1=ar1
+                )
 
         # Fully Connected
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if ar1 is None:
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        else:
+            hidden_states = self.attn_boundary.finish_completed_attention_sum(
+                hidden_states, forward_batch, group=ar1.sum_group
+            )
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
-        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
-            if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize,
-                )
-            else:
-                hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        return _finish_qwen3_5_ffn(
+            self.mlp, self.ffn_boundary, hidden_states, forward_batch
+        )
 
 
 def _refreshes_rope_cos_sin(
@@ -1678,16 +1731,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
-            if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize,
-                )
-            else:
-                hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        return _finish_qwen3_5_ffn(
+            self.mlp, self.ffn_boundary, hidden_states, forward_batch
+        )
 
 
 ALL_DECODER_LAYER_TYPES = {

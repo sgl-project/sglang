@@ -32,12 +32,14 @@ from sglang.srt.layers.layer_boundary.contracts import (
     StagePath,
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
-from sglang.srt.layers.layer_boundary.ops import sum_output
+from sglang.srt.layers.layer_boundary.ops import keep_output, sum_output
 from sglang.srt.layers.layer_boundary.prepare import reads_quantized
 from sglang.srt.layers.layer_boundary.residual import bind_update
 from sglang.srt.layers.layer_boundary.residual.access import buffer, from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     PLAIN_ADD,
+    NormQuantReadout,
+    flashinfer_ar_fusion_applies,
 )
 from sglang.srt.layers.layer_boundary.residual.batch import stream_of
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum, ResidualStream
@@ -204,11 +206,24 @@ class StageBoundary:
         )
         return hidden_states
 
-    def finish(self, hidden_states, forward_batch, *, update_context=None):
+    def finish(
+        self,
+        hidden_states,
+        forward_batch,
+        *,
+        update_context=None,
+        already_reduced=False,
+    ):
         """Hand this stage's output to the following stage: an attention's
         actual contribution, or an FFN's or a mixer's output with its sum
         completed or carried on. An FFN whose boundary has fusions (which may
         take a MoE finalize handoff) finishes through exit() instead."""
+        if already_reduced and (
+            self.kind is not StageKind.ATTENTION
+            or not self.plan.finishes_directly
+            or self.declaration.row_transport is not None
+        ):
+            raise ValueError("Pre-reduced attention must have a direct boundary")
         if self.uses_row_transport(forward_batch):
             with self.exit(forward_batch, update_context=update_context) as output:
                 return output.finish(hidden_states)
@@ -219,11 +234,11 @@ class StageBoundary:
                 if produced.sum_impl is not None
                 else None
             )
-            if produced.always_partial:
+            if produced.always_partial and not already_reduced:
                 owed = DeclaredSum(produced.group, completion)
             else:
                 owed = None
-                if completion is not None:
+                if completion is not None and not already_reduced:
                     hidden_states = completion(hidden_states)
             return stream_of(forward_batch).record(
                 hidden_states,
@@ -260,6 +275,154 @@ class StageBoundary:
         if stream.transport is None or stream.transport[0] is not self:
             raise RuntimeError("no prepared compute transport for this stage")
         return stream.transport[1]
+
+    def can_prepare_completed_attention_chunks(self, producer, forward_batch, *, group):
+        """Narrow ordinary FFN input: complete attention chunks, native add+norm.
+
+        Only the native unquantized NormQuantReadout is accepted. Qwen3 EXTEND
+        passes no quant_format or post-add; its nonempty plain-add branch calls
+        the original dual-input norm. This does not consume a stream or run a
+        collective. No transport,
+        fusion, row movement or alternate residual/readout contract is accepted.
+        """
+        from sglang.srt.layers.layer_boundary.facts import facts_of
+        from sglang.srt.layers.layer_boundary.fusions import allreduce as fused_ar
+        from sglang.srt.layers.layer_boundary.prepare import _reduce_update_read
+
+        if (
+            self.kind is not StageKind.FFN
+            or self.plan.variant_for(forward_batch) is not BatchVariant.ORDINARY
+            or self.declaration.previous != facts_of(producer.declaration)
+            or self.declaration.row_transport is not None
+            or self.plan.fusions is not None
+            or type(self.declaration.read) is not NormQuantReadout
+            or self.declaration.read.fp8_input is not None
+            or producer.kind is not StageKind.ATTENTION
+            or not producer.plan.finishes_directly
+            or producer.declaration.row_transport is not None
+            or producer.plan.variant_for(forward_batch) is not BatchVariant.ORDINARY
+        ):
+            return False
+        path = self.plan.path_for(forward_batch)
+        edge = self.plan.edges[BatchVariant.ORDINARY].incoming
+        # Inspect the already-bound ordinary entry, rather than silently
+        # bypassing a fusion which its normal prepare would have selected.
+        bound = getattr(path.entry.prepare, "keywords", {})
+        step = bound.get("step")
+        fusions = getattr(step, "keywords", {}).get("fusions", ())
+        # RMSNorm has this native candidate even when it will return None.
+        # Whitelist that exact no-op binding only; custom fusion is never skipped.
+        fusions_decline = not fusions or (
+            not fused_ar._use_aiter
+            and not flashinfer_ar_fusion_applies(forward_batch.input_ids.shape[0])
+            and all(
+                isinstance(fused, partial)
+                and fused.func is fused_ar.fused_ffn_input
+                and fused.args == (self.plan,)
+                and not fused.keywords
+                for fused in fusions
+            )
+        )
+        return (
+            isinstance(step, partial)
+            and step.func is _reduce_update_read
+            and fusions_decline
+            and not step.keywords.get("read_fusions")
+            and not bound.get("carried_fusions")
+            and not bound.get("carried_read_fusions")
+            and bound.get("read") is self.declaration.read
+            and producer.plan.path_for(forward_batch).output.update is PLAIN_ADD
+            and producer.plan.path_for(forward_batch).output.always_partial
+            and producer.plan.path_for(forward_batch).output.group is group
+            and producer.plan.path_for(forward_batch).output.sum_impl is None
+            and producer.plan.path_for(forward_batch).output.transform is None
+            and producer.plan.path_for(forward_batch).output_move is None
+            and not producer.plan.path_for(forward_batch).returns_over_dp
+            and edge.produced.group is group
+            and edge.produced.always_partial
+            and edge.produced.sum_impl is None
+            and edge.produced.transform is None
+            and not edge.arrives_written
+            and not edge.residual_joins_sum
+            and edge.produced.layout
+            == edge.need.layout
+            == edge.residual
+            == edge.residual_to
+            and not edge.need.layout.sharded
+            and path.entry.declared_sum is group
+            and path.entry.input_move is None
+            and path.entry.attn_input_adapter is None
+            and path.output.group is SumGroup.TP
+            and path.output.update is PLAIN_ADD
+            and path.output.sum_impl is None
+            and path.output.transform is None
+            and path.output_move is keep_output
+            and not path.output_move_completes_sum
+            and not path.output_gathers_attn_tp
+            and not path.returns_over_dp
+            and not path.writes_at_handoff
+        )
+
+    def begin_completed_attention_chunks(
+        self, producer, forward_batch, *, group, chunk_rows, chunk_count=2
+    ):
+        """Borrow this written residual for joined attention-SUM chunks.
+
+        All eligibility precedes the first norm (which may mutate residual
+        in place). Failure after that point is fatal; no native fallback.
+        """
+        if not self.can_prepare_completed_attention_chunks(
+            producer, forward_batch, group=group
+        ):
+            raise ValueError("completed attention chunks do not match this FFN entry")
+        stream = stream_of(forward_batch)
+        residual = stream.residual
+        if (
+            type(chunk_rows) is not int
+            or chunk_rows <= 0
+            or type(chunk_count) is not int
+            or chunk_count not in (2, 4)
+            or type(residual) is not torch.Tensor
+            or residual.ndim != 2
+            or residual.shape[0] != chunk_count * chunk_rows
+            or not residual.is_contiguous()
+            or stream.pending is not None
+            or stream.transport is not None
+            or stream._input_preparation is not None
+        ):
+            raise RuntimeError(
+                "chunk preparation needs its own complete written residual"
+            )
+        preparation = _CompletedAttentionChunks(self, forward_batch, stream, chunk_rows)
+        stream._input_preparation = preparation
+        return preparation
+
+    def can_finish_completed_attention_sum(self, forward_batch, *, group):
+        """Whether an ordinary producer may publish this exact SUM as complete."""
+        path = self.plan.path_for(forward_batch)
+        return (
+            self.kind is StageKind.ATTENTION
+            and self.plan.finishes_directly
+            and self.declaration.row_transport is None
+            and self.plan.variant_for(forward_batch) is BatchVariant.ORDINARY
+            and path.output.always_partial
+            and path.output.group is group
+            and path.output.sum_impl is None
+            and path.output.transform is None
+            and path.output_move is None
+            and not path.returns_over_dp
+        )
+
+    def finish_completed_attention_sum(self, hidden_states, forward_batch, *, group):
+        """Publish a joined attention SUM while preserving its residual update."""
+        if not self.can_finish_completed_attention_sum(forward_batch, group=group):
+            raise ValueError("completed attention SUM does not match this boundary")
+        if not isinstance(hidden_states, torch.Tensor):
+            raise TypeError("a completed attention SUM must be a Tensor")
+        path = self.plan.path_for(forward_batch)
+        return stream_of(forward_batch).record(
+            hidden_states, bind_update(path.output.update, forward_batch, None)
+        )
 
     def exit(self, forward_batch, *, update_context=None):
         """Select and scope one FFN or single-stage mixer's output decision,
@@ -537,3 +700,96 @@ def check_stage_producers(model: torch.nn.Module) -> None:
             f"submodules sum their own output: {', '.join(offenders[:8])}"
             + (f" (and {len(offenders) - 8} more)" if len(offenders) > 8 else "")
         )
+
+
+class _CompletedAttentionChunks:
+    """One boundary-owned, non-interleavable input preparation invocation."""
+
+    def __init__(self, boundary, forward_batch, stream, chunk_rows):
+        self.boundary = boundary
+        self.forward_batch = forward_batch
+        self.stream = stream
+        self.residual = stream.residual
+        self.chunk_rows = chunk_rows
+        self.next_row = 0
+        self.finished = False
+
+    def _abandon(self):
+        # A failed native norm may have changed residual already. Clearing the
+        # invocation releases references; it never restores a usable fallback.
+        self.finished = True
+        self.boundary = self.forward_batch = self.stream = self.residual = None
+
+    def _check_owner(self):
+        if (
+            self.finished
+            or stream_of(self.forward_batch) is not self.stream
+            or self.stream._input_preparation is not self
+            or self.stream.residual is not self.residual
+            or self.stream.pending is not None
+            or self.stream.transport is not None
+        ):
+            raise RuntimeError("chunk input preparation lost its residual ownership")
+
+    def prepare_part(self, start, completed_attention_sum):
+        self._check_owner()
+        end = start + self.chunk_rows
+        value = completed_attention_sum
+        residual = self.residual[start:end]
+        if (
+            start != self.next_row
+            or end > self.residual.shape[0]
+            or type(value) is not torch.Tensor
+            or value.shape != residual.shape
+            or value.dtype != residual.dtype
+            or value.device != residual.device
+            or not value.is_contiguous()
+        ):
+            raise RuntimeError(
+                "attention chunks must cover the residual once in row order"
+            )
+        # The same native dual-input norm as ordinary FFN prepare: no
+        # explicit low-precision add, alternate norm or residual replacement.
+        normalized, written = self.boundary.declaration.read.update_and_read(
+            PLAIN_ADD, value, residual, self.boundary.norm
+        )
+        if (
+            type(normalized) is not torch.Tensor
+            or normalized.shape != value.shape
+            or normalized.dtype != value.dtype
+            or normalized.device != value.device
+            or not normalized.is_contiguous()
+            or type(written) is not torch.Tensor
+            or written.shape != residual.shape
+            or written.dtype != residual.dtype
+            or written.device != residual.device
+            or written.stride() != residual.stride()
+            or written.data_ptr() != residual.data_ptr()
+        ):
+            raise RuntimeError("native norm must preserve its in-place residual slice")
+        self.next_row = end
+        return normalized
+
+    def finish(self, completed_mlp_sum):
+        """Write back the full residual once, then publish the FFN SUM."""
+        self._check_owner()
+        value = completed_mlp_sum
+        if (
+            self.next_row != self.residual.shape[0]
+            or type(value) is not torch.Tensor
+            or value.shape != self.residual.shape
+            or value.dtype != self.residual.dtype
+            or value.device != self.residual.device
+            or not value.is_contiguous()
+        ):
+            raise RuntimeError(
+                "all norm chunks and the joined full MLP SUM are required"
+            )
+        self.stream._input_preparation = None
+        self.stream.write(self.residual)
+        try:
+            return self.boundary.complete_now(
+                value, self.forward_batch, already_reduced=True
+            )
+        finally:
+            self._abandon()

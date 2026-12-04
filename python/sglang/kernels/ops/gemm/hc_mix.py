@@ -34,6 +34,7 @@ def _hc_mix_persistent_kernel(
     w_down_ptr,
     w_up_ptr,
     t_raw_ptr,
+    down_partials_ptr,
     out_ptr,
     counters_ptr,
     K,
@@ -42,6 +43,7 @@ def _hc_mix_persistent_kernel(
     num_rows,
     num_ctas,
     inv_hc,
+    ORDERED_DOWN: tl.constexpr,
     ROWS: tl.constexpr,
     HC: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -53,12 +55,13 @@ def _hc_mix_persistent_kernel(
     offs_m = tl.arange(0, ROWS)
     mask_m = offs_m < num_rows
 
-    zero_span = ROWS * LOWRANK
-    offs_z = tl.arange(0, 256)
-    for z0 in range(pid * 256, zero_span, num_ctas * 256):
-        idx = z0 + offs_z
-        tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
-    _grid_barrier(counters_ptr + 0, num_ctas)
+    if not ORDERED_DOWN:
+        zero_span = ROWS * LOWRANK
+        offs_z = tl.arange(0, 256)
+        for z0 in range(pid * 256, zero_span, num_ctas * 256):
+            idx = z0 + offs_z
+            tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
+        _grid_barrier(counters_ptr + 0, num_ctas)
 
     offs_k = tl.arange(0, BLOCK_K)
     offs_n = tl.arange(0, BLOCK_N)
@@ -81,14 +84,43 @@ def _hc_mix_persistent_kernel(
             other=0.0,
         )
         acc = tl.dot(xt, tl.trans(w))
-        tl.atomic_add(
-            t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
-            acc,
-            mask=mask_n[None, :],
-            sem="relaxed",
-            scope="gpu",
-        )
+        if ORDERED_DOWN:
+            # Each split writes its own FP32 tile. Only live rows have scratch.
+            indices = (kc * num_rows + offs_m[:, None]) * LOWRANK + n[None, :]
+            tl.store(
+                down_partials_ptr + indices, acc, mask_m[:, None] & mask_n[None, :]
+            )
+        else:
+            tl.atomic_add(
+                t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+                acc,
+                mask=mask_n[None, :],
+                sem="relaxed",
+                scope="gpu",
+            )
+    if ORDERED_DOWN:
+        # Make every lane's partial store visible before the CTA arrives.
+        tl.debug_barrier()
+        _grid_barrier(counters_ptr + 0, num_ctas)
+        tl.debug_barrier()
+        for nb in range(pid, n_blocks, num_ctas):
+            n = nb * BLOCK_N + offs_n
+            mask_n = n < LOWRANK
+            live = mask_m[:, None] & mask_n[None, :]
+            acc = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+            for kc in range(k_chunks):
+                indices = (kc * num_rows + offs_m[:, None]) * LOWRANK + n[None, :]
+                acc += tl.load(down_partials_ptr + indices, live, other=0.0)
+            # The fused up projection also reads the zero-filled padded rows.
+            tl.store(
+                t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+                acc,
+                mask=mask_n[None, :],
+            )
+        tl.debug_barrier()
     _grid_barrier(counters_ptr + 1, num_ctas)
+    if ORDERED_DOWN:
+        tl.debug_barrier()
 
     offs_j = tl.arange(0, BLOCK_J)
     offs_r = tl.arange(0, BLOCK_R)
@@ -135,11 +167,12 @@ def _hc_mix_persistent_kernel(
             mask=mask_m[:, None] & mask_j[None, :],
         )
 
-    ticket = tl.atomic_add(counters_ptr + 2, 1, sem="acq_rel", scope="gpu")
-    if ticket == num_ctas - 1:
-        tl.store(counters_ptr + 0, 0)
-        tl.store(counters_ptr + 1, 0)
-        tl.store(counters_ptr + 2, 0)
+    if not ORDERED_DOWN:
+        ticket = tl.atomic_add(counters_ptr + 2, 1, sem="acq_rel", scope="gpu")
+        if ticket == num_ctas - 1:
+            tl.store(counters_ptr + 0, 0)
+            tl.store(counters_ptr + 1, 0)
+            tl.store(counters_ptr + 2, 0)
 
 
 _counters_cache = {}
@@ -191,6 +224,8 @@ def fused_hc_mix(
     w_up: torch.Tensor,
     hc: int,
     hs: int,
+    *,
+    ordered_down: bool = False,
 ) -> torch.Tensor:
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
@@ -201,23 +236,38 @@ def fused_hc_mix(
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:
         return out
+    block_k = 256
+    if ordered_down:
+        down_partials = torch.empty(
+            (triton.cdiv(k, block_k), rows, lowrank),
+            dtype=torch.float32,
+            device=device,
+        )
+        # A captured zero-fill runs before each replay. Independent invocations
+        # do not share barrier state or partials.
+        counters = torch.zeros(2, dtype=torch.int32, device=device)
+    else:
+        down_partials = t_raw  # Unused by the atomic specialization.
+        counters = _get_counters(device)
     _hc_mix_persistent_kernel[(num_ctas,)](
         hyper_input_normed,
         w_down,
         w_up,
         t_raw,
+        down_partials,
         out,
-        _get_counters(device),
+        counters,
         k,
         lowrank,
         hs,
         rows,
         num_ctas,
         1.0 / hc,
+        ORDERED_DOWN=ordered_down,
         ROWS=rows_pad,
         HC=hc,
         BLOCK_N=32,
-        BLOCK_K=256,
+        BLOCK_K=block_k,
         BLOCK_J=32,
         BLOCK_R=64,
         num_warps=8,

@@ -247,7 +247,10 @@ class Schedule(msgspec.Struct):
     ] = 1
     enable_mixed_chunk: A[
         bool,
-        "Enabling mixing prefill and decode in a batch when using chunked prefill.",
+        Arg(
+            help="Enabling mixing prefill and decode in a batch when using chunked prefill.",
+            resolvable=True,
+        ),
     ] = False
 
     # -------------------------------------------------------------------------

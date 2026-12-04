@@ -204,6 +204,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
         self._capture_inputs[shape_key] = capture_inputs
 
+    def discard_shape(self, shape_key: ShapeKey) -> None:
+        """Release one non-deduplicated capture after the caller drains the device."""
+        graph = self._graphs.pop(shape_key, None)
+        if graph is not None:
+            graph.reset()
+        self._capture_inputs.pop(shape_key, None)
+        self._outputs.pop(shape_key, None)
+
     def _output_rows(self, output: Any, cap: int) -> int:
         """Leading-dim row count actually produced by the body, clamped to ``cap``.
 

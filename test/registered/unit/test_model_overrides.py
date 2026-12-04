@@ -210,6 +210,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "prefill_kv_cache_dequant_dtype",
                     "page_size",
                     "max_prefill_tokens",
+                    "enable_mixed_chunk",
                     "moe_runner_backend",
                     "quantization",
                     "dp_size",
@@ -1634,6 +1635,28 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         collect_model_override_declarations(
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
+
+    def test_qwen4_disables_mixed_chunks_for_compressed_qsa(self):
+        qwen4 = ("Qwen4ExpForConditionalGeneration", "qwen4_exp")
+        compressed = {
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+        }
+        with override_platform(is_cuda=True, is_sm100=False):
+            for config_extra, expected in ((compressed, False), ({}, True)):
+                with self.subTest(compressed=bool(config_extra)):
+                    args = self._construct(
+                        *qwen4,
+                        config_extra=config_extra,
+                        enable_mixed_chunk=True,
+                        disable_radix_cache=True,
+                    )
+                    self.assertEqual(
+                        self._resolved(args, "enable_mixed_chunk"), expected
+                    )
 
 
 class TestDeclarationValidation(CustomTestCase):

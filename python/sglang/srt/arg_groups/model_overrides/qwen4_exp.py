@@ -96,4 +96,12 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."
         )
+        if cfg.enable_mixed_chunk:
+            # Extend reads all compression-group members from the current
+            # chunk, but a decode tail may complete a group in the pending ring.
+            logger.warning(
+                "Disabling --enable-mixed-chunk for compressed QSA. "
+                "Prefill and decode will use separate batches."
+            )
+            overrides["enable_mixed_chunk"] = False
     return overrides

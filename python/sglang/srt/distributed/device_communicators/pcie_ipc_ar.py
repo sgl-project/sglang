@@ -70,6 +70,11 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.srt.environ import envs
+from sglang.srt.prefill_overlap_plans import QWEN35
+from sglang.srt.prefill_overlap_policy import (
+    prefill_overlap_graph_config,
+    supports_qwen35_geometry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,15 +183,25 @@ def _tune_cache_path(world_size: int) -> Optional[str]:
         return None
 
 
-def _tune_batches(max_rows: int) -> tuple[int, ...]:
+def _tune_batches(max_rows: int, world_size: int = 2) -> tuple[int, ...]:
     """Row counts to profile, bounded by what the workspace can actually take.
 
     The autotuner measures one tactic per shape, so profiling rows the workspace
     would reject is wasted startup time. Powers of two cover the captured decode
-    batches; ``max_rows`` is appended because it is the widest reduction served
-    and is not always a power of two.
+    batches. Add candidate segment sizes for opted-in Qwen3.5 prefill overlap.
+    ``max_rows`` is appended because it is the widest reduction served.
     """
-    rows = [r for r in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512) if r <= max_rows]
+    candidates = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+    graph = prefill_overlap_graph_config()
+    if world_size == 2 and getattr(graph, "enable_tp_chunk_overlap_prefill", False):
+        from sglang.srt.runtime_context import process_model_config
+
+        config = process_model_config()
+        if QWEN35 in (
+            config.hf_config.architectures or ()
+        ) and supports_qwen35_geometry(config.hf_text_config):
+            candidates += (2048, 4096)
+    rows = [r for r in candidates if r <= max_rows]
     if max_rows >= 1 and max_rows not in rows:
         rows.append(max_rows)
     return tuple(rows)
@@ -280,7 +295,7 @@ class PcieIpcCommunicator:
                 group=self._group,
                 max_numel=max_numel,
                 dtype=torch.bfloat16,
-                tune_batches=_tune_batches(max_numel // hidden),
+                tune_batches=_tune_batches(max_numel // hidden, self._world_size),
                 tune_cache=_tune_cache_path(self._world_size),
             )
         except Exception as e:
@@ -374,14 +389,14 @@ class PcieIpcCommunicator:
                 "FlashInfer PCIe-IPC autotune covered no shapes for hidden=%d "
                 "(requested rows %s); the kernels keep the seed policy.",
                 hidden,
-                _tune_batches(self.max_numel // hidden),
+                _tune_batches(self.max_numel // hidden, self._world_size),
             )
             return
         logger.info(
             "FlashInfer PCIe-IPC all-reduce autotuned %d shape(s) (hidden=%d, rows=%s)",
             len(tuned),
             hidden,
-            _tune_batches(self.max_numel // hidden),
+            _tune_batches(self.max_numel // hidden, self._world_size),
         )
 
     def should_pcie_ipc_ar(self, inp: torch.Tensor) -> bool:

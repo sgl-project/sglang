@@ -56,10 +56,22 @@ class ConfigArgumentMerger:
             if _is_boolean_flag(action)
             for key in _config_keys(action)
         ]
+        self.boolean_optional_actions = {}
+        for action in parser._actions:
+            if isinstance(action, argparse.BooleanOptionalAction):
+                for option in action.option_strings:
+                    if option.startswith("--") and (
+                        f"--no-{option[2:]}" in action.option_strings
+                    ):
+                        self.boolean_optional_actions.setdefault(action.dest, option)
+                        self.boolean_optional_actions[option[2:].replace("-", "_")] = (
+                            option
+                        )
         supported = [
             a for a in parser._actions if _is_boolean_flag(a) or _takes_one_value(a)
         ]
         supported_keys = {key for a in supported for key in _config_keys(a)}
+        supported_keys.update(self.boolean_optional_actions)
         self.unsupported_actions = {
             key: a
             for a in parser._actions
@@ -168,6 +180,12 @@ class ConfigArgumentMerger:
 
         for key, value in config.items():
             key_norm = key.replace("-", "_")
+            if key_norm in self.boolean_optional_actions:
+                option = self.boolean_optional_actions[key_norm]
+                if not isinstance(value, bool):
+                    raise ValueError(f"Config option '{key}' requires a boolean")
+                args.append(option if value else f"--no-{option[2:]}")
+                continue
             if key_norm in self.unsupported_actions:
                 action = self.unsupported_actions[key_norm]
                 if _is_removed_flag(action):

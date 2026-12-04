@@ -1977,6 +1977,22 @@ class Qwen4ExpLayerExtensionMixin:
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        from sglang.srt.model_executor.runner.qwen4_prefill_overlap import (
+            current_overlap,
+        )
+
+        overlap = current_overlap()
+        if overlap is not None:
+            from sglang.srt.layers.moe.qwen4_moe_prefill_overlap import (
+                run_qwen4_moe_overlap,
+            )
+
+            hidden_states = run_qwen4_moe_overlap(self, hidden_states, overlap)
+            if torch.cuda.is_current_stream_capturing():
+                overlap.ar2_captured.add(self.layer_id)
+            return self.ffn_boundary.complete_now(
+                hidden_states, forward_batch, already_reduced=True
+            )
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1
@@ -2065,6 +2081,22 @@ class Qwen4ExpLinearDecoderLayer(
             kwargs.get("ple_batch"),
             kwargs.get("captured_last_layer_outputs"),
         )
+
+        from sglang.srt.model_executor.runner.qwen4_prefill_overlap import (
+            current_overlap,
+        )
+
+        overlap = current_overlap()
+        if overlap is not None:
+            hidden_states = self.linear_attn(
+                hidden_states, forward_batch, prefill_overlap=overlap
+            )
+            if torch.cuda.is_current_stream_capturing():
+                overlap.ar1_captured.add(self.layer_id)
+            hidden_states = self.attn_boundary.finish(
+                hidden_states, forward_batch, already_reduced=True
+            )
+            return self._run_ffn_stage(hidden_states, forward_batch)
 
         if not forward_batch.forward_mode.is_idle():
             if get_forward().sp_active:

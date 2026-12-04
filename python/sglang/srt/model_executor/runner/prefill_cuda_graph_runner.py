@@ -40,7 +40,10 @@ from __future__ import annotations
 import copy
 import dataclasses
 import inspect
+import json
 import logging
+import os
+import subprocess
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
@@ -63,6 +66,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -78,12 +82,31 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_slot_in,
+    get_cuda_graph_max_batch_size,
+    require_attn_tp_gather,
+    require_gathered_buffer,
+    require_mlp_tp_gather,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.layers.qwen3_attention_mlp_pipeline import (
+    TOKENS as QWEN3_PREFILL_TOKENS,
+)
+from sglang.srt.layers.qwen3_attention_mlp_pipeline import (
+    capture_scope as qwen3_prefill_capture_scope,
+)
+from sglang.srt.layers.qwen3_attention_mlp_pipeline import (
+    capture_variant as qwen3_pipeline_capture_variant,
+)
+from sglang.srt.layers.qwen3_attention_mlp_pipeline import (
+    eligible_batch as qwen3_prefill_eligible_batch,
+)
+from sglang.srt.layers.qwen3_attention_mlp_pipeline import (
+    make_capture_overlap as make_qwen3_pipeline,
+)
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
@@ -105,6 +128,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner import qwen4_prefill_overlap
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
@@ -118,37 +142,6 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 )
 from sglang.srt.model_executor.runner_backend.utils import (
     resolve_prefill_backend,
-)
-
-
-def _full_graph_backend_types() -> tuple[type, ...]:
-    from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
-        FullXPUGraphBackend,
-    )
-
-    return (FullCudaGraphBackend, FullXPUGraphBackend)
-
-
-def _is_full_graph_backend(backend: Any) -> bool:
-    return isinstance(backend, _full_graph_backend_types())
-
-
-def _has_chunked_local_attn(model_runner: Any) -> bool:
-    return any(
-        getattr(owner, "attention_chunk_size", None) is not None
-        for owner in (
-            model_runner,
-            getattr(model_runner, "model_config", None),
-            getattr(model_runner, "attn_backend", None),
-        )
-    )
-
-
-from sglang.srt.layers.dp_attention import (
-    get_cuda_graph_max_batch_size,
-    require_attn_tp_gather,
-    require_gathered_buffer,
-    require_mlp_tp_gather,
 )
 from sglang.srt.model_executor.runner_backend_utils import (
     PREFILL_CUDA_GRAPH_CAPTURE_FAILED_MSG,
@@ -173,6 +166,18 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
 from sglang.srt.model_loader.utils import resolve_language_model
+from sglang.srt.models import qwen35_moe_ar2_overlap as qwen35_pipeline
+from sglang.srt.prefill_overlap_plans import (
+    QWEN3,
+    QWEN4,
+    QWEN4_DEFAULT_MODE,
+    QWEN35,
+    load_plan,
+    observe_identity,
+)
+from sglang.srt.prefill_overlap_policy import (
+    resolve_prefill_overlap_request,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
@@ -205,6 +210,29 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 # Prefix attention adds one loop body per chunk to the captured topology, so
 # capture a small geometric set and round each replay up to the nearest one.
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
+
+
+def _full_graph_backend_types() -> tuple[type, ...]:
+    from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
+        FullXPUGraphBackend,
+    )
+
+    return (FullCudaGraphBackend, FullXPUGraphBackend)
+
+
+def _is_full_graph_backend(backend: Any) -> bool:
+    return isinstance(backend, _full_graph_backend_types())
+
+
+def _has_chunked_local_attn(model_runner: Any) -> bool:
+    return any(
+        getattr(owner, "attention_chunk_size", None) is not None
+        for owner in (
+            model_runner,
+            getattr(model_runner, "model_config", None),
+            getattr(model_runner, "attn_backend", None),
+        )
+    )
 
 
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
@@ -850,8 +878,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._rank_barrier_shapes: frozenset[int] = frozenset()
         # Replays need the unscattered scope only when eager extends scatter.
         self._input_scattered_configured = input_scattered_configured()
+        self._qwen4_overlap = None
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
+        self._prefill_tp_overlaps: Dict[ShapeKey, object] = {}
+        self._prefill_tp_variant = None
+        self._prefill_tp_candidates: tuple[str, ...] = ()
+        parallel = get_parallel()
+        if parallel.tp_size in (2, 4):
+            self._select_tp_prefill_overlap()
+        self._loaded_shape_key: Optional[ShapeKey] = None
         self.capture()
 
         self.raw_num_tokens = 0
@@ -1293,6 +1329,26 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
+        if (
+            getattr(self, "_qwen4_overlap", None) is not None
+            and variant is None
+            and num_tokens == qwen4_prefill_overlap.ROWS
+            and qwen4_prefill_overlap.eligible_batch(forward_batch)
+        ):
+            return self._qwen4_overlap_key(self._qwen4_overlap.mode)
+        overlap_variant = getattr(self, "_prefill_tp_variant", None)
+        if overlap_variant is not None and variant is None:
+            qwen35 = qwen35_pipeline.owns_variant(overlap_variant)
+            tokens = qwen35_pipeline.ROWS if qwen35 else QWEN3_PREFILL_TOKENS
+            eligible = (
+                qwen35_pipeline.eligible_batch
+                if qwen35
+                else qwen3_prefill_eligible_batch
+            )
+            if num_tokens == tokens and eligible(forward_batch):
+                key = ShapeKey(size=num_tokens, attention_variant=overlap_variant)
+                if key in self._prefill_tp_overlaps:
+                    return key
         return ShapeKey(size=num_tokens, variant_label=variant)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
@@ -1949,7 +2005,39 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._capture()
             self._prime_rank_barrier_breaks()
 
+    @staticmethod
+    def _qwen4_overlap_key(mode=QWEN4_DEFAULT_MODE):
+        variant = qwen4_prefill_overlap.VARIANT
+        if mode != QWEN4_DEFAULT_MODE:
+            variant = f"{variant}_{mode}"
+        return ShapeKey(size=qwen4_prefill_overlap.ROWS, attention_variant=variant)
+
+    def release_qwen4_overlap(self) -> None:
+        overlap = self._qwen4_overlap
+        if overlap is None:
+            return
+        key = self._qwen4_overlap_key(overlap.mode)
+        self.device_module.synchronize()
+        self.backend.discard_shape(key)
+        self.attn_metadata_buffers.pop(key, None)
+        self._qwen4_overlap = None
+
+    def release_prefill_overlap(self) -> None:
+        self.release_qwen4_overlap()
+        self._prefill_tp_variant = None
+        if not self._prefill_tp_overlaps:
+            return
+
+        self.device_module.synchronize()
+        for key in self._prefill_tp_overlaps:
+            self.backend.discard_shape(key)
+            if self.attn_metadata_buffers is not None:
+                self.attn_metadata_buffers.pop(key, None)
+        # The graphs may reference tensors owned by these capture objects.
+        self._prefill_tp_overlaps.clear()
+
     def _capture(self) -> None:
+        self.release_prefill_overlap()
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
@@ -1999,6 +2087,56 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
             self._capture_shape(num_tokens)
+        self._capture_tp_prefill_overlap()
+        if not getattr(self, "_qwen_bcg_hc_sidechannel", False):
+            return
+        group = get_parallel().tp_group
+        if group.world_size != qwen4_prefill_overlap.SUPPORTED_TP_SIZE:
+            if (
+                get_exec().graph.enable_tp_chunk_overlap_prefill
+                and group.rank_in_group == 0
+            ):
+                logger.warning(
+                    "Qwen4 prefill overlap requires TP2; keeping the ordinary graph at TP%s",
+                    group.world_size,
+                )
+            return
+        request = self._resolve_overlap_plan(QWEN4, get_exec().graph, group)
+        mode = request.mode
+        if mode == "off":
+            return
+        eligible = (
+            qwen4_prefill_overlap.ROWS in self.capture_num_tokens
+            and self.use_captured_attn_metadata
+            and not self.enable_cp_bcg_capture
+            and not self._capture_chunked_prefix
+            and self._capture_req_slots == 1
+            and not get_foundry_adapter().enabled
+        )
+        if not eligible:
+            if group.rank_in_group == 0:
+                logger.warning(
+                    "Qwen4 prefill overlap requires a compatible Graph configuration"
+                )
+            return
+        modes = (mode,)
+        if request.source == "calibrated" and mode != QWEN4_DEFAULT_MODE:
+            modes += (QWEN4_DEFAULT_MODE,)
+        for candidate in modes:
+            if qwen4_prefill_overlap.has_capture_headroom(
+                self.model_runner.device, self.model_runner.gpu_id, group, candidate
+            ) and self.capture_one_shape(
+                qwen4_prefill_overlap.ROWS, overlap_mode=candidate
+            ):
+                if group.rank_in_group == 0:
+                    source = request.source if candidate == mode else "default fallback"
+                    logger.info(
+                        "TP prefill overlap selected %s (%s), chunk rows %d",
+                        candidate,
+                        source,
+                        self._qwen4_overlap.chunk_rows,
+                    )
+                return
 
     def _capture_shape(self, num_tokens: int) -> None:
         """Captures one token shape and its variants, noting whether its graphs
@@ -2081,11 +2219,168 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if prepare is not None:
             prepare(forward_batch)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
-        """Per-shape capture: build dummy ForwardBatch + run_once,
-        delegate to backend. size is the prefill token count.
-        """
-        num_tokens = size
+    def _resolve_overlap_plan(self, architecture, graph, group):
+        cached = getattr(self, "_resolved_overlap_request", None)
+        if cached is not None:
+            return cached
+        default = resolve_prefill_overlap_request(architecture, graph, group.world_size)
+        if (
+            default.source != "default"
+            or type(self.backend).__name__ != "BreakableCudaGraphBackend"
+        ):
+            return default
+
+        def observe():
+            if group.rank_in_group != 0:
+                return None
+            try:
+                identity = observe_identity(
+                    architecture, self.model_runner, group, self.capture_num_tokens
+                )
+                if identity is None:
+                    return None, "deployment identity unavailable"
+                if envs.SGLANG_LOG_PREFILL_GRAPH_ROUTE.get():
+                    logger.info("PREFILL_OVERLAP_IDENTITY %s", json.dumps(identity))
+                mode, reason = load_plan(identity)
+                if reason == "qualification trial" and not os.getenv(
+                    "SGLANG_PREFILL_OVERLAP_PLAN_PATH"
+                ):
+                    return None, "qualification trial is not a deployment result"
+                return mode, reason
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                subprocess.SubprocessError,
+            ) as error:
+                logger.debug("Cannot read prefill overlap calibration: %s", error)
+                return None, "deployment identity unavailable"
+
+        selection = qwen4_prefill_overlap.gather_local_setup(group, observe)[0]
+        mode, reason = selection or (None, "deployment identity unavailable")
+        if mode is None:
+            request = default
+        else:
+            source = "trial" if reason == "qualification trial" else "calibrated"
+            request = resolve_prefill_overlap_request(
+                architecture, graph, group.world_size, plan_mode=mode, source=source
+            )
+        self._resolved_overlap_request = request
+        if group.rank_in_group == 0:
+            logger.info(
+                "TP prefill overlap plan %s (%s): %s",
+                mode if mode is not None else "default",
+                request.source,
+                reason,
+            )
+        return request
+
+    def _capture_tp_prefill_overlap(self):
+        candidates = self._prefill_tp_candidates
+        fallback = getattr(self, "_prefill_tp_fallback_candidates", ())
+        for source_candidates in (candidates, fallback):
+            for overlap_variant in source_candidates:
+                tokens = (
+                    qwen35_pipeline.ROWS
+                    if qwen35_pipeline.owns_variant(overlap_variant)
+                    else QWEN3_PREFILL_TOKENS
+                )
+                if self.capture_one_shape(tokens, attention_variant=overlap_variant):
+                    self._prefill_tp_variant = overlap_variant
+                    if get_parallel().tp_rank == 0:
+                        source = self._prefill_overlap_request.source
+                        if source_candidates is fallback:
+                            source = "default fallback"
+                        overlap = self._prefill_tp_overlaps[
+                            ShapeKey(size=tokens, attention_variant=overlap_variant)
+                        ]
+                        rows = (
+                            (overlap.ar1_rows, overlap.ar2_rows)
+                            if qwen35_pipeline.owns_variant(overlap_variant)
+                            else (overlap.attention_rows, overlap.piece_tokens)
+                        )
+                        logger.info(
+                            "TP prefill overlap selected %s (%s), chunk rows %s",
+                            overlap_variant,
+                            source,
+                            rows,
+                        )
+                    return
+                logger.warning("TP prefill overlap variant %s skipped", overlap_variant)
+
+    def _select_tp_prefill_overlap(self):
+        model_type = type(self.model_runner.model).__name__
+        parallel = get_parallel()
+        graph = get_exec().graph
+        if not getattr(graph, "enable_tp_chunk_overlap_prefill", False):
+            return
+        if model_type == QWEN4:
+            return
+        if model_type not in (QWEN3, QWEN35):
+            if parallel.tp_rank == 0:
+                logger.warning(
+                    "TP prefill overlap has no plan for %s, TP%d",
+                    model_type,
+                    parallel.tp_size,
+                )
+            return
+        if parallel.nnodes != 1:
+            if parallel.tp_rank == 0:
+                logger.warning("TP prefill overlap requires a single node")
+            return
+        request = self._resolve_overlap_plan(model_type, graph, parallel.tp_group)
+        self._prefill_overlap_request = request
+
+        def candidates_for(selected):
+            if model_type == QWEN3:
+                variant = qwen3_pipeline_capture_variant(self, selected)
+                return (variant,) if variant is not None else ()
+            return qwen35_pipeline.capture_variants(self, selected)
+
+        def prepare():
+            candidates = candidates_for(request)
+            if (
+                get_foundry_adapter().enabled
+                or envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get()
+            ):
+                return (), ()
+            fallback = ()
+            if request.source == "calibrated" and (
+                request.mode != "off" or request.ar1 != "off" or request.ar2 != "off"
+            ):
+                default = resolve_prefill_overlap_request(
+                    model_type, graph, parallel.tp_size
+                )
+                if (request.mode, request.ar1_rows, request.ar2_rows) != (
+                    default.mode,
+                    default.ar1_rows,
+                    default.ar2_rows,
+                ):
+                    candidates = candidates[:1]
+                    fallback = tuple(
+                        variant
+                        for variant in candidates_for(default)
+                        if variant not in candidates
+                    )
+            return candidates, fallback
+
+        votes = qwen4_prefill_overlap.gather_local_setup(parallel.tp_group, prepare)
+        if votes[0] is not None and all(vote == votes[0] for vote in votes[1:]):
+            self._prefill_tp_candidates, self._prefill_tp_fallback_candidates = votes[0]
+            if (
+                not any(votes[0])
+                and (request.source == "default" or request.mode != "off")
+                and parallel.tp_rank == 0
+            ):
+                logger.warning(
+                    "TP prefill overlap declined: no compatible Graph variant"
+                )
+        else:
+            logger.warning(
+                "TP prefill overlap variants disagree; original graphs retained"
+            )
+
+    def _prepare_shape_capture_batch(self, num_tokens: int):
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
         self._prepare_model_for_capture_batch(forward_batch)
         if self.enable_cp_bcg_capture:
@@ -2106,6 +2401,34 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "limits; the graph would read stale LoRA metadata at replay."
             )
             lora_manager.prepare_lora_batch(forward_batch)
+        return forward_batch, attn_backend
+
+    def capture_one_shape(
+        self,
+        size: int,
+        *,
+        prefix_num_chunks: int = 0,
+        overlap_mode: Optional[str] = None,
+        attention_variant: Optional[str] = None,
+    ) -> bool:
+        """Per-shape capture: build dummy ForwardBatch + run_once,
+        delegate to backend. size is the prefill token count.
+        """
+        if overlap_mode is not None and attention_variant is not None:
+            raise ValueError("A capture shape can use only one overlap variant")
+        num_tokens = size
+        if overlap_mode is not None or attention_variant is not None:
+            # Finish dummy-batch preparation on every rank before setting up
+            # the split transport or warming up the optional graph.
+            prepared = qwen4_prefill_overlap.validate_local_setup(
+                get_parallel().tp_group,
+                lambda: self._prepare_shape_capture_batch(num_tokens),
+            )
+            if prepared is None:
+                return False
+            forward_batch, attn_backend = prepared
+        else:
+            forward_batch, attn_backend = self._prepare_shape_capture_batch(num_tokens)
         shape_key = ShapeKey(
             size=num_tokens,
             variant_label=(
@@ -2113,7 +2436,51 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if prefix_num_chunks
                 else None
             ),
+            attention_variant=attention_variant,
         )
+        overlap = None
+        qwen35 = attention_variant is not None and qwen35_pipeline.owns_variant(
+            attention_variant
+        )
+        if overlap_mode is not None:
+            self.release_qwen4_overlap()
+            shape_key = self._qwen4_overlap_key(overlap_mode)
+            overlap = qwen4_prefill_overlap.build_overlap(
+                self, forward_batch, overlap_mode
+            )
+            if overlap is None:
+                logger.warning("Qwen4 prefill overlap declined; using the whole graph")
+                return False
+            # Record the owner before capture so any partial attempt can be released.
+            self._qwen4_overlap = overlap
+        elif attention_variant is not None:
+
+            def prepare():
+                nonlocal overlap
+                if qwen35:
+                    overlap = qwen35_pipeline.make_capture_overlap(
+                        self,
+                        forward_batch,
+                        shape_key,
+                        allow_tp4=self._prefill_overlap_request.allow_tp4,
+                    )
+                else:
+                    overlap = make_qwen3_pipeline(self, forward_batch, shape_key)
+                if overlap is None:
+                    return None
+                partition = (
+                    (overlap.ar1_rows, overlap.ar2_rows)
+                    if qwen35
+                    else (overlap.attention_rows, overlap.piece_tokens)
+                )
+                return overlap.communication_backend, partition
+
+            group = get_parallel().tp_group
+            choices = qwen4_prefill_overlap.gather_local_setup(group, prepare)
+            if choices[0] is None or any(
+                choice != choices[0] for choice in choices[1:]
+            ):
+                return False
         if prefix_num_chunks:
             self._prepare_chunked_prefix_capture(
                 forward_batch, shape_key, prefix_num_chunks
@@ -2171,23 +2538,67 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 post_warmup_hook()
         else:
             post_warmup_hook = getattr(attn_backend, "on_after_cuda_graph_warmup", None)
-        self.backend.capture_one(
-            shape_key,
-            run_once,
-            # DP padding can install capture-only tensors on this dummy batch;
-            # BCG retains it so their recorded addresses remain valid.
-            capture_inputs=(
-                forward_batch
-                if forward_batch.global_num_tokens_gpu is not None
-                else None
-            ),
-            post_warmup_hook=post_warmup_hook,
-        )
+        if overlap_mode is not None:
+            scope = qwen4_prefill_overlap.capture_overlap
+        elif qwen35:
+            scope = qwen35_pipeline.capture_scope
+        else:
+            scope = qwen3_prefill_capture_scope
+        with scope(overlap):
+            self.backend.capture_one(
+                shape_key,
+                run_once,
+                # DP padding can install capture-only tensors on this dummy batch;
+                # BCG retains it so their recorded addresses remain valid.
+                capture_inputs=(
+                    forward_batch
+                    if forward_batch.global_num_tokens_gpu is not None
+                    else None
+                ),
+                post_warmup_hook=post_warmup_hook,
+            )
+        if overlap_mode is not None and overlap is not None:
+            captured = (
+                len(overlap.ar1_captured) == 36 and len(overlap.ar2_captured) == 48
+            )
+            if not qwen4_prefill_overlap.agree_capability(
+                get_parallel().tp_group, True if captured else None
+            ):
+                self.release_qwen4_overlap()
+                logger.warning(
+                    "Qwen4 prefill overlap capture was incomplete; using the whole graph"
+                )
+                return False
+            logger.info("Captured Qwen4 prefill overlap variant %s", overlap_mode)
+        elif qwen35 and overlap is not None:
+            overlap.validate_capture()
+            self._prefill_tp_overlaps[shape_key] = overlap
+            logger.info(
+                "Captured Qwen3.5 prefill variant %s with %s BF16 SUM, "
+                "AR1 rows %s, AR2 rows %s",
+                shape_key,
+                overlap.communication_backend,
+                overlap.ar1_rows,
+                overlap.ar2_rows,
+            )
+        elif overlap is not None:
+            if overlap.captured_layers != set(overlap.models):
+                raise RuntimeError(
+                    "Qwen3 prefill variant did not capture every decoder layer"
+                )
+            self._prefill_tp_overlaps[shape_key] = overlap
+            logger.info(
+                "Captured Qwen3 prefill variant %s (%d layers)",
+                shape_key,
+                len(overlap.captured_layers),
+            )
+        return True
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
     ) -> tuple[ForwardBatch, SharedReadEnds]:
         """Pad, fill static buffers, and prepare replay metadata and its read end."""
+        self._loaded_shape_key = None
         num_tokens = len(forward_batch.input_ids)
         static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
         if getattr(self, "enable_cp_bcg_capture", False) and is_cp_active(
@@ -2480,6 +2891,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         shared_read_ends = self._prepare_forward_metadata_for_replay(
             metadata_forward_batch, static_forward_batch, shape_key
         )
+        self._loaded_shape_key = shape_key
 
         return static_forward_batch, shared_read_ends
 
@@ -2736,8 +3148,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
-            shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
+            if getattr(self, "_prefill_tp_variant", None) is None:
+                shape_key = self._shape_key(static_num_tokens, forward_batch)
+            else:
+                shape_key = self._loaded_shape_key
+                if shape_key is None:
+                    raise RuntimeError("prefill replay metadata has no loaded ShapeKey")
+            # Prefix and attention variants are independent parts of the key.
             if shape_key.variant_label is not None:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
@@ -2775,4 +3192,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
+            route = shape_key.attention_variant or shape_key.variant_label or "ordinary"
+            overlap = self._qwen4_overlap
+            if overlap is not None and shape_key == self._qwen4_overlap_key(
+                overlap.mode
+            ):
+                route = f"{qwen4_prefill_overlap.VARIANT}_{overlap.mode}"
+                if not overlap.replayed:
+                    logger.info(
+                        "Replaying Qwen4 prefill overlap variant %s", overlap.mode
+                    )
+                    overlap.replayed = True
+            forward_batch.log_prefill_graph_route(route, static_num_tokens)
             return self._finalize_execute_output(output)

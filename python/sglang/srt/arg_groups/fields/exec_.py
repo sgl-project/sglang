@@ -792,6 +792,17 @@ class ExecGraph(msgspec.Struct):
             aliases=["--context-bucket"],
         ),
     ] = None
+    enable_tp_chunk_overlap_prefill: A[
+        Optional[bool],
+        Arg(
+            help=(
+                "Enable experimental BF16 tensor-parallel prefill overlap on "
+                "supported model and Breakable CUDA Graph configurations. "
+                "Defaults to off. Compatible calibration records select a plan at startup."
+            ),
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = None
     disable_prefill_cuda_graph: A[
         bool,
         "Disable the prefill-phase CUDA graph. Convenience for --cuda-graph-backend-prefill=disabled.",

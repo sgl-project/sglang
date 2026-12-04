@@ -1,0 +1,161 @@
+---
+title: "Qwen prefill tensor-parallel overlap"
+description: "Configure and calibrate BF16 prefill overlap for Qwen3, Qwen3.5 MoE, and Qwen3.8 on SM120 PCIe GPUs."
+---
+
+On single-node Linux with NVIDIA CUDA and SM120 PCIe GPUs, use
+`--enable-tp-chunk-overlap-prefill` to request experimental BF16
+tensor-parallel (TP) reduction overlap. The feature defaults to off.
+In a server YAML file, set `enable_tp_chunk_overlap_prefill` to `true` or
+`false`. An explicit CLI value takes precedence over YAML. Use
+`--no-enable-tp-chunk-overlap-prefill` to disable overlap explicitly.
+
+The server checks that the deployment uses a single node and validates the
+loaded model, TP layout, reduction backend, and Breakable CUDA Graph
+configuration before capturing an optional graph. Multi-node deployments use
+ordinary prefill. The overlap graph covers one sequence with exactly 8192 new
+tokens and zero prefix
+tokens in the current extend step. A longer prompt can use it for an eligible
+first chunk. Short, packed, prefixed, and decode steps use their ordinary
+paths. Qwen3 also uses ordinary prefill while decode is active. The scheduler's
+chunked prefill size and the Graph capture buckets are configured separately.
+
+## Plans and requirements
+
+Set up the checkout's CUDA dependencies, including the matching FlashInfer
+Python and cubin versions pinned by the SGLang CUDA image. Use BF16 activations
+with the checkpoint's original weight format.
+
+| Model | TP | Candidate IDs in record order | Default |
+| --- | --- | --- | --- |
+| Qwen3-8B dynamic channel FP8 | 2 | `parallel`, `parallel2_2_tp2`, `parallel4` | `parallel4` |
+| Qwen3-8B dynamic channel FP8 | 4 | `parallel2_2`, `parallel_tp4`, `parallel4_tp4` | `parallel4_tp4` |
+| Qwen3.5-35B-A3B FP8 | 2 | `ar1-2048`, `ar1-4096`, `ar2-2048`, `default` | `default` |
+| Qwen3.5-35B-A3B FP8 | 4 | `ar1-2048`, `ar2-2048`, `default` | `default` |
+| Qwen3.8 Flash-Next NVFP4 | 2 | `ar1-ar2-2048`, `ar1-ar2` | `ar1-ar2` |
+| Qwen3.8 Flash-Next NVFP4 | 4 | Ordinary prefill | Ordinary prefill |
+
+- **Qwen3** uses FlashInfer prefill attention and native PyNccl. TP4 requires
+  NCCL 2.28.9. The two default plans use 2048-row partitions for attention
+  output and MLP. `parallel` and `parallel_tp4` use 4096 rows for attention
+  output and 2048 for MLP. `parallel2_2_tp2` and `parallel2_2` use 4096 rows
+  for both.
+- **Qwen3.5** uses a prepared FlashInfer PCIe IPC reduction at TP2 or native
+  PyNccl with NCCL 2.30.7 at TP4. AR1 partitions the GDN output projection.
+  It requires a compatible `--fp8-gemm-backend flashinfer_cutlass` projection
+  with native block FP8 weights. AR2 partitions MoE output and requires the
+  Triton expert runner and standard dispatcher. The default captures 4096-row
+  AR2 partitions. For AR1, it chooses a supported partition size for the
+  reduction backend. The AR1 and AR2 alternatives set the named partition
+  size, with admission still checked for the full graph.
+- **Qwen3.8** partitions GDN output and the shared expert using 4096 rows in
+  `ar1-ar2` or 2048 rows in `ar1-ar2-2048`. The routed expert GEMM stays whole.
+  TP4 keeps its ordinary prefill graph when overlap is requested. The decode
+  graph follows its own backend and batch eligibility rules.
+
+With overlap enabled, startup reads the plan from
+`SGLANG_PREFILL_OVERLAP_PLAN_PATH` when set. Otherwise, it looks up an
+identity-keyed JSON file under `$XDG_CACHE_HOME/sglang/prefill_overlap`
+or `~/.cache/sglang/prefill_overlap`. The identity includes the checkpoint,
+ordered GPU placement, software, effective backends (including linear
+attention), capture buckets, and serving settings. A missing, unreadable, or
+incompatible plan leaves the established plan in effect. A compatible `off`
+plan uses ordinary prefill. Plans from earlier policy versions require fresh
+calibration.
+Every rank must admit and prepare the same variant. If admission or preparation
+rejects a calibrated alternative, the server can try the established plan.
+If no candidate passes, the server keeps ordinary prefill. An error during CUDA
+warmup or Graph capture can still stop startup. Startup captures at most one
+extra prefill graph successfully.
+
+## Calibrate a deployment
+
+Use the same checkpoint revision, software, ordered GPUs, TP size, backends,
+and serving configuration for every arm. Use a compatible Hugging Face
+checkpoint ID or local checkpoint directory for `MODEL_PATH`. Set `HF_TOKEN`
+when model access requires authentication. The example uses Qwen3 TP2 with
+`RedHatAI/Qwen3-8B-FP8-dynamic`.
+
+1. Start the server with route logging and save its startup log. This example
+   uses two CUDA devices and the service's default host and port.
+
+   ```bash
+   SGLANG_LOG_PREFILL_GRAPH_ROUTE=1 python -m sglang.launch_server \
+     --model-path "$MODEL_PATH" --tp-size 2 --dtype bfloat16 \
+     --prefill-attention-backend flashinfer \
+     --cuda-graph-backend-prefill breakable --chunked-prefill-size 8192 \
+     --enable-tp-chunk-overlap-prefill 2>&1 | tee startup.log
+   ```
+
+   Extract the observed JSON identity from the startup log in a second
+   terminal once the server is ready.
+
+   ```bash
+   awk '/PREFILL_OVERLAP_IDENTITY / {
+       sub(/^.*PREFILL_OVERLAP_IDENTITY /, "")
+       print
+       exit
+   }' startup.log > runtime.json
+   ```
+
+2. Generate a temporary trial file for each applicable plan and for the
+   `off` baseline. This example uses the Qwen3 TP2 candidate `parallel`.
+   Use that file as `SGLANG_PREFILL_OVERLAP_PLAN_PATH` and keep the master
+   switch enabled for each trial.
+
+   ```bash
+   python -m sglang.benchmark.prefill_overlap_tune \
+     --runtime-identity runtime.json --trial parallel --output trial.json
+   ```
+
+3. Audit the actual Graph and reduction route on every rank. Check exact
+   outputs against the ordinary path and verify the short, packed, cache-hit,
+   and active-decode cases. Use separate clean server boots for timing with
+   route logging disabled. Predeclare limits for ITL p95, peak memory, capture
+   time, and throughput loss. Warm up every boot and keep inputs, concurrency,
+   and output lengths fixed. Interleave the shared ordinary boot and candidate
+   boots with alternating `AB` and `BA` blocks.
+
+4. Create `measurements.json` with `version` set to `3`, `policy_version`
+   set to `3`, `identity` copied from `runtime.json`, and `candidate_modes`
+   in the table order. Set `limits` with `itl_p95_ms`,
+   `peak_memory_bytes`, `capture_s`, and fractional `throughput_regression`.
+
+   For each measured mode, supply at least three pairs under `candidates`.
+   Each pair records `order`, `before_run`, `after_run`, `exact`,
+   `route_verified`, and `before` and `after` measurements. Each
+   measurement contains `ttft_ms`, `e2e_ms`, `tpot_ms`, `itl_p95_ms`,
+   `peak_memory_bytes`, `capture_s`, and `throughput`. Use the same ordinary
+   run IDs and measurements across candidates. Give every candidate run its
+   own ID. If a candidate fails admission or correctness, record a short
+   reason under `rejected` keyed by mode. Each candidate belongs to exactly
+   one of these objects.
+
+5. Select a plan and launch the service with the same configuration.
+
+   ```bash
+   python -m sglang.benchmark.prefill_overlap_tune \
+     --calibration measurements.json --runtime-identity runtime.json \
+     --output plan.json
+
+   SGLANG_PREFILL_OVERLAP_PLAN_PATH="$PWD/plan.json" python -m sglang.launch_server \
+     --model-path "$MODEL_PATH" --tp-size 2 --dtype bfloat16 \
+     --prefill-attention-backend flashinfer \
+     --cuda-graph-backend-prefill breakable --chunked-prefill-size 8192 \
+     --enable-tp-chunk-overlap-prefill
+   ```
+
+The selector checks the measured candidates against the ordinary path and the
+declared limits. It keeps a qualified default unless an alternative shows
+repeatable additional latency benefit. Complete evidence with no qualified
+plan produces an `off` record. Invalid or incomplete measurement records
+leave any existing output file in place. Confirm the chosen plan, captured
+chunk sizes, and per-rank route during a clean verification boot.
+
+## Inspect Graph routes
+
+Set `SGLANG_LOG_PREFILL_GRAPH_ROUTE=1` for per-rank records with the capture
+bucket, active decode count, hashed request IDs, extend lengths, and prefix
+lengths. Use these records to distinguish overlap replay from ordinary
+replay in an audit run. Leave route logging off for serving and timing.
+Graph persistence and deduplication use ordinary prefill.

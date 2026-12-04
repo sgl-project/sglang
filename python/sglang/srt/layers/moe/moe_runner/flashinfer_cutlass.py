@@ -69,6 +69,7 @@ class FlashInferCutlassMoeQuantInfo(MoeQuantInfo):
     swiglu_limit: Optional[torch.Tensor] = None
     apply_routed_scaling_factor: bool = True
     pair_w2_weight: Optional[torch.Tensor] = None
+    output_buffer: Optional[torch.Tensor] = None
 
 
 def materialize_swiglu_params_for_cutlass(
@@ -403,16 +404,29 @@ def fused_experts_none_to_flashinfer_cutlass(
     quant_info: MoeQuantInfo,
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
-    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        StandardCombineInput,
+        StandardDispatchOutput,
+    )
 
     assert isinstance(quant_info, FlashInferCutlassMoeQuantInfo), (
         f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
     )
+    target = quant_info.output_buffer
+    if target is not None and (
+        quant_info.quant_type != "fp4"
+        or quant_info.output_dtype != torch.bfloat16
+        or type(dispatch_output) is not StandardDispatchOutput
+        or dispatch_output.hidden_states_scale is not None
+        or target.shape != dispatch_output.hidden_states.shape
+    ):
+        raise ValueError("Caller-owned output must use the local NVFP4 CUTLASS route")
 
     output = _run_flashinfer_cutlass(
         dispatch_output=dispatch_output,
         quant_info=quant_info,
         runner_config=runner_config,
+        output=target,
     )
     return StandardCombineInput(hidden_states=output)
 

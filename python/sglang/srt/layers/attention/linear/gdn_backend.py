@@ -1385,17 +1385,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
-    def _forward_extend_in_graph(
+    def prepare_prefill_graph_inputs(
         self,
         *,
         layer: RadixLinearAttention,
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-    ) -> torch.Tensor:
-        """forward_extend's plain-extend chain on a captured bucket's static
-        tables, so every launch grid depends only on the bucket. Rows past the
-        batch belong to no sequence; chunk_fwd_o leaves them zero."""
+    ) -> tuple:
+        """Run the native whole-bucket Conv/QKV/gates once and expose its state.
+
+        The ordinary/track caller immediately runs its original whole core;
+        the narrow overlap caller owns the subsequent private recurrence.
+        """
         if not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
             raise RuntimeError("only an external prefill body captures this extend")
         meta = self.prefill_graph_metadata
@@ -1426,6 +1428,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
+        return query, key, value, g, beta, ssm_states, meta
+
+    def _forward_extend_in_graph(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        """forward_extend's plain-extend chain on a captured bucket's static
+        tables, so every launch grid depends only on the bucket. Rows past the
+        batch belong to no sequence; chunk_fwd_o leaves them zero."""
+        query, key, value, g, beta, ssm_states, meta = (
+            self.prepare_prefill_graph_inputs(
+                layer=layer, mixed_qkv=mixed_qkv, a=a, b=b
+            )
+        )
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None

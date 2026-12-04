@@ -48,6 +48,7 @@ def clear(forward_batch):
     """Release invocation state on completion or an exception."""
     stream = forward_batch.residual_stream
     if stream is not None:
+        stream._abandon_input_preparation()
         if stream.transport is not None:
             stream.transport[1].release()
         if stream.pending is not None:

@@ -20,7 +20,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sm120
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
@@ -409,6 +409,15 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_up.weight,
                 self.hc_count,
                 self.hidden_size,
+                # Keep HC reductions in a fixed order on the validated SM120
+                # Flash-Next geometry, including ordinary decode graph replay.
+                ordered_down=(
+                    is_sm120()
+                    and self.hc_count == 4
+                    and self.hidden_size == 2560
+                    and self.config.hc_lowrank == 320
+                    and hyper_input_normed.dtype == torch.bfloat16
+                ),
             ).to(self.params_dtype)
         elif (
             _is_hip

@@ -53,6 +53,8 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
 from sglang.srt.platforms import current_platform
+from sglang.srt.prefill_overlap_plans import QWEN3
+from sglang.srt.prefill_overlap_policy import model_prefill_overlap_request
 from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
@@ -482,6 +484,17 @@ class Qwen3Attention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        attn_output = self.forward_attention(positions, hidden_states, forward_batch)
+        output, _ = self.o_proj(attn_output)
+        return output
+
+    def forward_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Complete full attention/KV; the caller owns the output projection."""
         if get_exec().deterministic.rl_on_policy_target is not None:
             hidden_states = hidden_states.bfloat16()
 
@@ -529,9 +542,7 @@ class Qwen3Attention(nn.Module):
             q = q.to(torch.bfloat16)
             k = k.to(torch.bfloat16)
 
-        attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
 
 
 class Qwen3DecoderLayer(nn.Module):
@@ -546,6 +557,10 @@ class Qwen3DecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
+        self.layer_id = layer_id
+        self._attention_mlp_pipeline_requested = (
+            model_prefill_overlap_request(QWEN3).mode != "off"
+        )
         if (
             hasattr(config, "rope_parameters")
             and config.rope_parameters
@@ -689,6 +704,19 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         ).shape[0]
         if num_tokens != 0:
+            if getattr(self, "_attention_mlp_pipeline_requested", False):
+                from sglang.srt.layers.qwen3_attention_mlp_pipeline import (
+                    current_pipeline,
+                )
+
+                pipeline = current_pipeline()
+                if pipeline is not None:
+                    # Decoder-owned joint path; Attention.forward keeps its
+                    # ordinary projection/output contract. Full KV work runs once.
+                    attn_output = self.self_attn.forward_attention(
+                        positions, hidden_states, forward_batch
+                    )
+                    return pipeline.run(self.self_attn, attn_output, forward_batch)
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,

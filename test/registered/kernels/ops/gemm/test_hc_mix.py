@@ -131,5 +131,41 @@ def test_splitk_dense_silu_serves_a_raised_max_m():
     )
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "lowrank", "dtype"),
+    [
+        (1, LOWRANK, torch.bfloat16),
+        (4, LOWRANK, torch.bfloat16),
+        (_FUSED_MIX_MAX_ROWS, LOWRANK - 1, torch.float16),
+    ],
+)
+def test_ordered_fused_hc_mix_repeats_exactly(num_tokens, lowrank, dtype):
+    x, w_down, w_up = _make_inputs(num_tokens, dtype)
+    w_down = w_down[:lowrank].contiguous()
+    w_up = w_up[:, :lowrank].contiguous()
+    assert fused_hc_mix_supported(x, w_down, w_up)
+
+    def run():
+        return fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE, ordered_down=True)
+
+    expected = run()
+    ref = _reference_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    torch.testing.assert_close(expected.double(), ref, **_TOLERANCES[dtype])
+    for _ in range(8):
+        assert torch.equal(run(), expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for _ in range(8):
+        graph.replay()
+        assert torch.equal(captured, expected)
+
+    x.neg_()
+    expected = run()
+    graph.replay()
+    assert torch.equal(captured, expected)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

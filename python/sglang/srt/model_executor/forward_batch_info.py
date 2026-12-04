@@ -28,6 +28,8 @@ ScheduleBatch -> ForwardBatch
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
@@ -114,6 +116,7 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+logger = logging.getLogger(__name__)
 
 
 def _build_forward_token_modalities(
@@ -626,6 +629,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.
     extend_is_final_cpu: Optional[List[bool]] = None
+    # Scheduler snapshot before prefill dispatch, including decode requests
+    # that are running but not part of this forward.
+    num_running_decode_reqs: int = 0
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1070,6 +1076,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     for req in batch.reqs
                 ]
 
+        prefill_stats = getattr(batch, "prefill_stats", None)
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1132,6 +1139,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             extend_is_final_cpu=extend_is_final_cpu,
+            num_running_decode_reqs=(
+                prefill_stats.num_running_reqs.total if prefill_stats else 0
+            ),
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
@@ -2399,6 +2409,28 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             logits_output.last_hidden_states = logits_output.last_hidden_states[
                 : logits_output.hidden_states.shape[0]
             ]
+
+    def log_prefill_graph_route(self, route: str, bucket: Optional[int] = None):
+        if not envs.SGLANG_LOG_PREFILL_GRAPH_ROUTE.get():
+            return
+        if not self.forward_mode.is_extend_without_speculative() or not self.rids:
+            return
+        logger.info(
+            "PREFILL_GRAPH_ROUTE %s",
+            json.dumps(
+                {
+                    "tp_rank": get_parallel().tp_rank,
+                    "route": route,
+                    "bucket": bucket,
+                    "mode": self.forward_mode.name,
+                    "running_decode": self.num_running_decode_reqs,
+                    "rids": [_stable_hash_str_to_i64(rid) for rid in self.rids],
+                    "extend_lens": self.extend_seq_lens_cpu,
+                    "prefix_lens": self.extend_prefix_lens_cpu,
+                },
+                separators=(",", ":"),
+            ),
+        )
 
     @property
     def can_run_tbo(self):

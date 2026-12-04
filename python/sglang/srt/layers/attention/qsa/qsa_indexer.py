@@ -11,7 +11,10 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
+    qsa_fast_stable_cuda_topk,
     qsa_fast_topk,
+    qsa_uses_fast_stable_cuda_topk,
+    qsa_uses_stable_cuda_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -611,6 +614,10 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
+            and not qsa_uses_stable_cuda_topk(self.block_topk)
+        )
+        use_fast_stable_topk = q.is_cuda and qsa_uses_fast_stable_cuda_topk(
+            self.block_topk, max_model_len
         )
         logits = qsa_mqa_decode(
             q,
@@ -618,7 +625,9 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=(
+                self.block_topk if use_fast_topk or use_fast_stable_topk else 0
+            ),
             rows_per_request=rows_per_request,
             num_query_heads=self.index_n_heads,
         )
@@ -633,6 +642,8 @@ class QSAIndexer(MultiPlatformOp):
                 topk=self.block_topk,
                 row_starts=None,
             )
+        elif use_fast_stable_topk:
+            block_indices = qsa_fast_stable_cuda_topk(logits, compressed_lengths)
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(

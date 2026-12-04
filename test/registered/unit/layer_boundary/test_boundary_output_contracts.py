@@ -14,16 +14,22 @@ from sglang.srt.layers.layer_boundary import (
     declare_ffn,
 )
 from sglang.srt.layers.layer_boundary import exit as exits
+from sglang.srt.layers.layer_boundary import prepare as prepares
 from sglang.srt.layers.layer_boundary import stage as stages
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
     StageKind,
 )
+from sglang.srt.layers.layer_boundary.fusions import allreduce as fused_ar
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch
-from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_QUANT_READOUT,
+    REPLACE_AT_EXIT,
+)
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_forward
 from sglang.test.boundary_fixtures import build_stages
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
@@ -268,6 +274,7 @@ class TestBoundaryIntegrations(unittest.TestCase):
                     self_attn=Module(qkv_proj=linear),
                     mlp=Module(gate_up_proj=linear),
                     _decode_quant_formats=None,
+                    _mlp_prefill_overlap_requested=False,
                 )
                 layer._quant_formats = partial(
                     qwen3.Qwen3DecoderLayer._quant_formats, layer
@@ -334,6 +341,253 @@ class TestBoundaryIntegrations(unittest.TestCase):
                 SimpleNamespace(forward_mode=ForwardMode.DECODE),
                 torch.arange(num_tokens),
             )
+
+    def test_completed_ffn_sum_defers_plain_add_to_next_or_final_norm(self):
+        for terminal, completed in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            summed = Mock(side_effect=lambda value: value * 2)
+            parallel = fixture.parallel_of(
+                attn_dp=1,
+                attn_tp=2,
+                tp_group=SimpleNamespace(name="tp", ranks=[0, 1], all_reduce=summed),
+            )
+            with (
+                self.subTest(terminal=terminal, completed=completed),
+                fixture.planning(parallel),
+                get_forward().scoped(sp_active=False),
+                patch_communicator(
+                    "get_attn_tp_context",
+                    return_value=SimpleNamespace(input_scattered=False),
+                ),
+                patch_communicator("tensor_model_parallel_all_reduce", summed),
+            ):
+                attn, ffn = build_stages(
+                    (declare_attn(), fixture.Norm()),
+                    (declare_ffn(), fixture.Norm()),
+                    previous=declare_ffn(),
+                    terminal=terminal,
+                )
+                residual = torch.full((2, 4), 3.0)
+                fb = SimpleNamespace(
+                    input_ids=torch.zeros(2, dtype=torch.int32),
+                    forward_mode=ForwardMode.EXTEND,
+                    attn_cp_metadata=None,
+                    dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+                    residual_stream=ResidualStream(residual),
+                )
+                partial = torch.full((2, 4), 2.0)
+                if completed:
+                    # The producer already returned the two-rank SUM (4),
+                    # while the native route still owes the SUM of partial (2).
+                    hidden = ffn.complete_now(partial * 2, fb, already_reduced=True)
+                    self.assertIsNone(fb.residual_stream.pending.owed)
+                else:
+                    hidden = ffn.finish(partial, fb)
+                self.assertIs(fb.residual_stream.pending.update, PLAIN_ADD)
+                self.assertIs(fb.residual_stream.residual, residual)
+                torch.testing.assert_close(residual, torch.full((2, 4), 3.0))
+                actual = (
+                    batch.final_norm(hidden, fb, fixture.Norm())
+                    if terminal
+                    else attn.prepare(hidden, fb)
+                )
+                # The original add+norm consumes the same 4 + 3 exactly once.
+                torch.testing.assert_close(actual, torch.full((2, 4), 14.0))
+                self.assertEqual(summed.call_count, 0 if completed else 1)
+                if terminal:
+                    self.assertIsNone(fb.residual_stream)
+                else:
+                    self.assertIsNone(fb.residual_stream.pending)
+                    torch.testing.assert_close(
+                        fb.residual_stream.residual, torch.full((2, 4), 7.0)
+                    )
+
+    def test_chunked_attention_input_keeps_native_norm_and_single_stream_update(self):
+        class InPlaceNorm:
+            def __init__(self):
+                self.rows = []
+
+            def __call__(self, value, residual, post_residual_addition=None):
+                # CPU protocol stand-in with the native dual-input alias contract.
+                self.rows.append(value.shape[0])
+                residual.add_(value)
+                return residual * 2, residual
+
+        for terminal, chunk_count in ((False, 2), (True, 2), (False, 4), (True, 4)):
+            chunk_rows = 4 // chunk_count
+            summed = Mock(side_effect=lambda value, *args, **kwargs: value * 2)
+            with (
+                self.subTest(terminal=terminal, chunk_count=chunk_count),
+                fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2)),
+                get_forward().scoped(sp_active=False),
+                patch_communicator(
+                    "get_attn_tp_context",
+                    return_value=SimpleNamespace(input_scattered=False),
+                ),
+                patch.object(prepares, "attn_tp_all_reduce", summed),
+            ):
+                norm = InPlaceNorm()
+                attn, ffn = build_stages(
+                    (declare_attn(), fixture.Norm()),
+                    (declare_ffn(read=NORM_QUANT_READOUT), norm),
+                    previous=declare_ffn(),
+                    terminal=terminal,
+                )
+
+                def forward_batch():
+                    return SimpleNamespace(
+                        input_ids=torch.zeros(4, dtype=torch.int32),
+                        forward_mode=ForwardMode.EXTEND,
+                        attn_cp_metadata=None,
+                        dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+                        residual_stream=ResidualStream(torch.full((4, 4), 3.0)),
+                    )
+
+                native = forward_batch()
+                native_input = ffn.prepare(
+                    attn.finish(torch.full((4, 4), 2.0), native), native
+                )
+                self.assertEqual(summed.call_count, 1)
+                summed.reset_mock()
+                fb = forward_batch()
+                stream = fb.residual_stream
+                residual = stream.residual
+                preparation = ffn.begin_completed_attention_chunks(
+                    attn,
+                    fb,
+                    group=SumGroup.ATTN_TP,
+                    chunk_rows=chunk_rows,
+                    chunk_count=chunk_count,
+                )
+                with self.assertRaises(RuntimeError):
+                    stream.write(residual)
+                with self.assertRaises(RuntimeError):
+                    preparation.finish(torch.ones(4, 4))
+
+                completed_sum = torch.full((chunk_rows, 4), 4.0)
+                first = preparation.prepare_part(0, completed_sum)
+                with self.assertRaises(RuntimeError):
+                    preparation.prepare_part(0, completed_sum)
+                parts = [first] + [
+                    preparation.prepare_part(start, completed_sum)
+                    for start in range(chunk_rows, 4, chunk_rows)
+                ]
+                torch.testing.assert_close(torch.cat(parts), native_input)
+                self.assertEqual(norm.rows, [4] + [chunk_rows] * chunk_count)
+                write = ResidualStream.write
+                with patch.object(
+                    ResidualStream, "write", autospec=True, side_effect=write
+                ) as writes:
+                    output = preparation.finish(torch.full((4, 4), 5.0))
+                self.assertEqual(writes.call_count, 1)
+                self.assertIs(stream.residual, residual)
+                self.assertIs(stream.pending.update, PLAIN_ADD)
+                self.assertIsNone(stream.pending.owed)
+                self.assertIsNone(stream._input_preparation)
+                with self.assertRaises(RuntimeError):
+                    preparation.finish(output)
+                actual = (
+                    batch.final_norm(output, fb, fixture.Norm())
+                    if terminal
+                    else attn.prepare(output, fb)
+                )
+                torch.testing.assert_close(actual, torch.full((4, 4), 24.0))
+                self.assertEqual(summed.call_count, 0)
+
+    def test_chunk_prepare_only_skips_a_proven_declining_native_fusion(self):
+        with (
+            fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2)),
+            get_forward().scoped(sp_active=False),
+            patch_communicator(
+                "get_attn_tp_context",
+                return_value=SimpleNamespace(input_scattered=False),
+            ),
+            patch.object(fused_ar, "_use_aiter", False),
+            patch.object(
+                stages, "flashinfer_ar_fusion_applies", return_value=False
+            ) as applies,
+        ):
+            attn, ffn = build_stages(
+                (declare_attn(), fixture.Norm()),
+                (declare_ffn(read=NORM_QUANT_READOUT), fixture.Norm()),
+                previous=declare_ffn(),
+            )
+            fb = SimpleNamespace(
+                input_ids=torch.zeros(4, dtype=torch.int32),
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+            )
+            step = ffn.entry(fb).prepare.keywords["step"]
+            # This is the same binding which real RMSNorm adds unconditionally.
+            native = partial(fused_ar.fused_ffn_input, ffn.plan)
+            with patch.dict(step.keywords, {"fusions": (native,)}):
+                self.assertTrue(
+                    ffn.can_prepare_completed_attention_chunks(
+                        attn, fb, group=SumGroup.ATTN_TP
+                    )
+                )
+                applies.assert_called_with(4)
+                applies.return_value = True
+                self.assertFalse(
+                    ffn.can_prepare_completed_attention_chunks(
+                        attn, fb, group=SumGroup.ATTN_TP
+                    )
+                )
+                applies.return_value = False
+            custom = Mock()
+            with patch.dict(step.keywords, {"fusions": (custom,)}):
+                self.assertFalse(
+                    ffn.can_prepare_completed_attention_chunks(
+                        attn, fb, group=SumGroup.ATTN_TP
+                    )
+                )
+                custom.assert_not_called()
+
+    def test_clear_abandons_a_partially_written_chunk_preparation(self):
+        class InPlaceNorm:
+            def __call__(self, value, residual, post_residual_addition=None):
+                residual.add_(value)
+                return residual * 2, residual
+
+        with (
+            fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2)),
+            get_forward().scoped(sp_active=False),
+            patch_communicator(
+                "get_attn_tp_context",
+                return_value=SimpleNamespace(input_scattered=False),
+            ),
+        ):
+            attn, ffn = build_stages(
+                (declare_attn(), fixture.Norm()),
+                (declare_ffn(read=NORM_QUANT_READOUT), InPlaceNorm()),
+                previous=declare_ffn(),
+            )
+            fb = SimpleNamespace(
+                input_ids=torch.zeros(4, dtype=torch.int32),
+                forward_mode=ForwardMode.EXTEND,
+                attn_cp_metadata=None,
+                dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+                residual_stream=ResidualStream(torch.ones(4, 4)),
+            )
+            stream = fb.residual_stream
+            preparation = ffn.begin_completed_attention_chunks(
+                attn, fb, group=SumGroup.ATTN_TP, chunk_rows=2
+            )
+            preparation.prepare_part(0, torch.ones(2, 4))
+            batch.clear(fb)
+            self.assertIsNone(fb.residual_stream)
+            self.assertIsNone(stream._input_preparation)
+            self.assertIsNone(stream.residual)
+            self.assertIsNone(preparation.residual)
+            self.assertIsNone(preparation.forward_batch)
+            self.assertIsNone(preparation.stream)
+            with self.assertRaises(RuntimeError):
+                preparation.prepare_part(2, torch.ones(2, 4))
 
 
 if __name__ == "__main__":

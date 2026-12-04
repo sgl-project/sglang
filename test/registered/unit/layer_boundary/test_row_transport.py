@@ -8,6 +8,7 @@ import test_declared_decoder_boundary as fixture
 import torch
 
 from sglang.srt.layers.layer_boundary import (
+    SumGroup,
     append_stages,
     declare_attn,
     declare_ffn,
@@ -49,18 +50,25 @@ class GatheredOperand(ComputeTransport):
 
 
 class TestRowTransport(unittest.TestCase):
-    def build(self, events, *, in_token_order=False, update=PLAIN_ADD):
-        parallel = fixture.parallel_of(attn_dp=2, attn_tp=1, pp_size=1)
+    def build(
+        self, events, *, attention=False, update=PLAIN_ADD, ordinary_transport=True
+    ):
+        parallel = fixture.parallel_of(
+            attn_dp=2, attn_tp=2 if attention else 1, pp_size=1
+        )
         source = Layout.sharded_over(
             TokenAxis.ATTN_DP, axis_sizes={TokenAxis.ATTN_DP: 2}
         )
         rows = TransportRows(source, Layout(frozenset()), source)
+        rows_by_variant = {
+            variant: rows
+            for variant in BatchVariant
+            if variant is not BatchVariant.SEQUENCE_PARALLEL
+        }
+        if not ordinary_transport:
+            rows_by_variant[BatchVariant.ORDINARY] = None
         transport = RowTransport(
-            {
-                variant: rows
-                for variant in BatchVariant
-                if variant is not BatchVariant.SEQUENCE_PARALLEL
-            },
+            rows_by_variant,
             lambda x, batch, context, rows, overlapped: GatheredOperand(
                 x, events, rows
             ),
@@ -68,8 +76,8 @@ class TestRowTransport(unittest.TestCase):
         with fixture.planning(parallel), layer_stack():
             (stage,) = append_stages(
                 (
-                    declare_attn(row_transport=transport, in_token_order=in_token_order)
-                    if in_token_order
+                    declare_attn(row_transport=transport)
+                    if attention
                     else declare_ffn(row_transport=transport, update=update),
                     fixture.Norm(),
                 )
@@ -102,6 +110,24 @@ class TestRowTransport(unittest.TestCase):
         self.assertIs(batch.residual_stream.pending.update, PLAIN_ADD)
         self.assertIsNone(batch.residual_stream.transport)
         self.assertEqual(events, ["enter", "sum-return", "exit"])
+
+    def test_finish_without_transport_rows_uses_the_ordinary_boundary(self):
+        events = []
+        parallel, stage = self.build(events, attention=True, ordinary_transport=False)
+        batch = self.batch()
+        source = torch.ones(2, 4)
+        residual_batch.start(batch)
+        with fixture.planning(parallel):
+            self.assertFalse(stage.uses_row_transport(batch))
+            operand = stage.prepare(source, batch)
+            hidden = stage.finish(operand * 3, batch)
+        contribution = batch.residual_stream.pending
+        self.assertIs(hidden.contribution, contribution)
+        torch.testing.assert_close(contribution.value, source * 6)
+        self.assertIs(contribution.update, PLAIN_ADD)
+        self.assertIs(contribution.owed.group, SumGroup.ATTN_TP)
+        self.assertIsNone(batch.residual_stream.transport)
+        self.assertEqual(events, [])
 
     def test_successful_scope_requires_finish_and_error_releases_invocation(self):
         for fails in (False, True):

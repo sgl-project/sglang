@@ -395,6 +395,16 @@ class BreakableCUDAGraph:
         finally:
             _current_stream_var.reset(token)
 
+    def reset(self) -> None:
+        """Release owned CUDA graph handles after all replays have completed."""
+        if self._deduped_cuda_graph is not None:
+            raise RuntimeError("Deduplicated graph segments do not have a single owner")
+        for segment in self._segments:
+            segment.reset()
+        self._segments.clear()
+        self._break_fns.clear()
+        self._hicache_wait_nodes.clear()
+
     def _append_segment(self, graph, needs_instantiate: bool) -> None:
         if self._deduped_cuda_graph is not None:
             self._segments.append(self._deduped_cuda_graph.register(graph))

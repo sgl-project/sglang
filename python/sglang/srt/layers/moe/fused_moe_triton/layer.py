@@ -1816,11 +1816,87 @@ class FusedMoE(torch.nn.Module):
                 hidden_states, topk_output, pre_quant_input=pre_quant_input
             )
 
+    def supports_modelopt_fp4_output(self) -> bool:
+        """Check the loaded runner and dispatcher for the local BF16 output path."""
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            fused_experts_none_to_flashinfer_cutlass,
+        )
+        from sglang.srt.layers.moe.utils import (
+            should_use_flashinfer_cutlass_moe_fp4_allgather,
+        )
+
+        method = self.quant_method
+        if (
+            type(self) is not FusedMoE
+            or type(method) is not ModelOptNvFp4FusedMoEMethod
+        ):
+            return False
+        runner = getattr(method, "runner", None)
+        layout = getattr(self, "_nvfp4_layout_slot", None)
+        return (
+            runner is not None
+            and runner.fused_func is fused_experts_none_to_flashinfer_cutlass
+            and not runner.lora_enabled
+            and not method.quant_config.is_w4a16
+            and (layout is None or not layout[0].is_pair)
+            and type(self.dispatcher) is StandardDispatcher
+            and self.moe_ep_size == 1
+            and self.moe_tp_size in (2, 4)
+            and not self.reduce_results
+            and not self._mega_moe_nvfp4
+            and not self._dwdp_bound
+            and not self._use_ascend_fuseep
+            and runner.config.is_gated
+            and not runner.config.inplace
+            and not runner.config.no_combine
+            and not runner.config.apply_router_weight_on_input
+            and get_moe_a2a_backend().is_none()
+            and not should_use_flashinfer_cutlass_moe_fp4_allgather()
+        )
+
+    def forward_modelopt_fp4_into(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: StandardTopKOutput,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Write a TP-local routed contribution to the supplied output view."""
+        if (
+            not self.supports_modelopt_fp4_output()
+            or type(topk_output) is not StandardTopKOutput
+            or hidden_states.ndim != 2
+            or not hidden_states.is_cuda
+            or not hidden_states.is_contiguous()
+            or hidden_states.dtype != torch.bfloat16
+            or output.dtype != torch.bfloat16
+            or output.shape != hidden_states.shape
+            or output.device != hidden_states.device
+            or not output.is_contiguous()
+            or output.data_ptr() % 16 != 0
+            or output.untyped_storage().data_ptr()
+            == hidden_states.untyped_storage().data_ptr()
+        ):
+            raise ValueError("Unsupported caller-owned ModelOpt NVFP4 BF16 output")
+        result = self.forward_impl(hidden_states, topk_output, modelopt_output=output)
+        if (
+            result.shape != output.shape
+            or result.dtype != output.dtype
+            or result.device != output.device
+            or not result.is_contiguous()
+            or result.data_ptr() != output.data_ptr()
+        ):
+            raise RuntimeError(
+                "Standard MoE combine did not preserve the supplied output"
+            )
+        return result
+
     def forward_impl(
         self,
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        *,
+        modelopt_output: Optional[torch.Tensor] = None,
     ):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
@@ -1833,9 +1909,12 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        combine_input = self.run_moe_core(
-            dispatch_output=dispatch_output,
-        )
+        if modelopt_output is None:
+            combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        else:
+            combine_input = self.quant_method.apply(
+                layer=self, dispatch_output=dispatch_output, output=modelopt_output
+            )
 
         if self._dwdp_bound:
             dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)

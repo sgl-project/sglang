@@ -1,14 +1,18 @@
 """CPU coverage for chunked-prefix Full prefill CUDA-graph state."""
 
+import json
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
+import sglang.srt.model_executor.forward_batch_info as forward_batch_module
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
+from sglang.srt.environ import envs
+from sglang.srt.layers import qwen3_attention_mlp_pipeline as q3_pipeline
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler_components.dp_attn import (
@@ -33,7 +37,13 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
+from sglang.srt.models import qwen35_moe_ar2_overlap as q35_ar2
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.prefill_overlap_plans import QWEN3, QWEN4, QWEN35
+from sglang.srt.prefill_overlap_policy import (
+    PrefillOverlapRequest,
+    resolve_prefill_overlap_request,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -846,6 +856,970 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
             counter.complete(0, layer)
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
+
+
+class TestPrefillOverlapRequest(CustomTestCase):
+    def test_master_switch_selects_defaults_or_exact_compatible_plan(self):
+        graph = SimpleNamespace(enable_tp_chunk_overlap_prefill=True)
+        for architecture, tp, expected in (
+            (QWEN3, 2, PrefillOverlapRequest("default", mode="parallel4")),
+            (QWEN3, 4, PrefillOverlapRequest("default", mode="parallel4_tp4")),
+            (
+                QWEN35,
+                4,
+                PrefillOverlapRequest(
+                    "default", ar1="parallel", ar2="parallel", allow_tp4=True
+                ),
+            ),
+            (QWEN4, 2, PrefillOverlapRequest("default", mode="ar1-ar2")),
+            (QWEN4, 4, PrefillOverlapRequest("unsupported")),
+            ("OtherModel", 2, PrefillOverlapRequest("unsupported")),
+        ):
+            with self.subTest(architecture=architecture, tp=tp):
+                self.assertEqual(
+                    resolve_prefill_overlap_request(architecture, graph, tp), expected
+                )
+        self.assertEqual(
+            resolve_prefill_overlap_request(
+                QWEN3, graph, 2, plan_mode="parallel2_2"
+            ).mode,
+            "parallel4",
+        )
+        for architecture, tp, mode, field, value in (
+            (QWEN3, 2, "parallel", "mode", "parallel"),
+            (QWEN3, 4, "parallel2_2", "mode", "parallel2_2"),
+            (QWEN35, 2, "ar1-4096", "ar1_rows", 4096),
+            (QWEN35, 4, "ar2-2048", "ar2_rows", 2048),
+            (QWEN4, 2, "ar1-ar2-2048", "mode", "ar1-ar2-2048"),
+        ):
+            with self.subTest(architecture=architecture, tp=tp):
+                request = resolve_prefill_overlap_request(
+                    architecture, graph, tp, plan_mode=mode
+                )
+                self.assertEqual(request.source, "calibrated")
+                self.assertEqual(getattr(request, field), value)
+                for value in (False, None):
+                    disabled = SimpleNamespace(enable_tp_chunk_overlap_prefill=value)
+                    self.assertEqual(
+                        resolve_prefill_overlap_request(
+                            architecture, disabled, tp, plan_mode=mode
+                        ),
+                        PrefillOverlapRequest(),
+                    )
+        self.assertEqual(
+            resolve_prefill_overlap_request(QWEN4, graph, 2, plan_mode="off"),
+            PrefillOverlapRequest("calibrated"),
+        )
+
+
+class TestQwen3PrefillCaptureEligibility(CustomTestCase):
+    def test_tp_specific_modes_and_off_needs_no_device_query(self):
+        # Exercise the public variant gate with a qualifying CPU-only context;
+        # no model, stream, event, communicator, or CUDA tensor is constructed.
+        class Qwen3ForCausalLM:
+            pass
+
+        class BreakableCudaGraphBackend:
+            pass
+
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(
+                        model_type="qwen3",
+                        hidden_size=4096,
+                        intermediate_size=12288,
+                        num_hidden_layers=36,
+                    )
+                ),
+                model=Qwen3ForCausalLM(),
+                device="cuda",
+                dtype=torch.bfloat16,
+                is_draft_worker=False,
+            ),
+            capture_num_tokens=(8192,),
+            backend=BreakableCudaGraphBackend(),
+            enable_lora=False,
+        )
+        parallel = SimpleNamespace(
+            tp_size=2,
+            attn_tp_size=2,
+            pp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            attn_dcp_size=1,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            enable_cp_tp_group_sharing=False,
+        )
+        execution = SimpleNamespace(
+            comm=SimpleNamespace(
+                enable_symm_mem=False,
+                enable_mscclpp=False,
+                enable_torch_symm_mem=False,
+                enable_quant_communications=False,
+                flashinfer_allreduce_fusion_backend=None,
+            ),
+            graph=SimpleNamespace(debug_cuda_graph=False),
+            features=SimpleNamespace(enable_mis=False),
+            deterministic=SimpleNamespace(rl_on_policy_target=None),
+        )
+        flags = SimpleNamespace(
+            sp=SimpleNamespace(enabled=False),
+            moe=SimpleNamespace(tbo_enabled=False, sbo_enabled=False),
+        )
+        with (
+            patch.object(q3_pipeline, "get_parallel", return_value=parallel),
+            patch.object(q3_pipeline, "get_exec", return_value=execution),
+            patch.object(q3_pipeline, "get_flags", return_value=flags),
+            patch.object(q3_pipeline, "get_fused_op_backend", return_value=None),
+            patch.object(
+                q3_pipeline, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(
+                q3_pipeline,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_algorithm=None),
+            ),
+            patch.object(
+                q3_pipeline,
+                "attention_backends",
+                return_value=("flashinfer",),
+            ) as attention_backends,
+            patch.object(
+                torch.cuda,
+                "get_device_capability",
+                return_value=(12, 0),
+            ) as capability,
+        ):
+            for tp, attn_tp, selected, variant in (
+                (2, 2, "parallel", "qwen3_attn2_mlp4_parallel"),
+                (4, 4, "parallel2_2", "qwen3_attn2_mlp2_parallel"),
+                (4, 4, "parallel", None),
+                (4, 4, "parallel4", None),
+                (4, 2, "parallel2_2", None),
+                (2, 4, "parallel", None),
+                (2, 2, "parallel2_2", None),
+                (8, 8, "parallel2_2", None),
+            ):
+                with self.subTest(tp=tp, attn_tp=attn_tp, mode=selected):
+                    parallel.tp_size, parallel.attn_tp_size = tp, attn_tp
+                    request = PrefillOverlapRequest("calibrated", mode=selected)
+                    self.assertEqual(
+                        q3_pipeline.capture_variant(runner, request), variant
+                    )
+            parallel.tp_size = parallel.attn_tp_size = 4
+            capability.reset_mock()
+            self.assertIsNone(
+                q3_pipeline.capture_variant(runner, PrefillOverlapRequest())
+            )
+            capability.assert_not_called()
+            request = PrefillOverlapRequest("calibrated", mode="parallel2_2")
+            for dtype, expected in (
+                (torch.bfloat16, "qwen3_attn2_mlp2_parallel"),
+                (torch.float32, None),
+            ):
+                with self.subTest(dtype=dtype):
+                    runner.model_runner.dtype = dtype
+                    self.assertEqual(
+                        q3_pipeline.capture_variant(runner, request), expected
+                    )
+
+            request = PrefillOverlapRequest("calibrated", mode="parallel4_tp4")
+            runner.model_runner.dtype = torch.float16
+            self.assertIsNone(q3_pipeline.capture_variant(runner, request))
+            runner.model_runner.dtype = torch.bfloat16
+            self.assertEqual(
+                q3_pipeline.capture_variant(runner, request),
+                "qwen3_attn4_mlp4_tp4_parallel",
+            )
+            attention_backends.return_value = ("triton",)
+            self.assertIsNone(q3_pipeline.capture_variant(runner, request))
+            attention_backends.return_value = ("flashinfer",)
+            parallel.tp_size = parallel.attn_tp_size = 2
+            self.assertIsNone(q3_pipeline.capture_variant(runner, request))
+            request = PrefillOverlapRequest("default", mode="parallel4")
+            runner.model_runner.dtype = torch.float16
+            self.assertIsNone(q3_pipeline.capture_variant(runner, request))
+            runner.model_runner.dtype = torch.bfloat16
+            self.assertEqual(
+                q3_pipeline.capture_variant(runner, request),
+                "qwen3_attn4_mlp4_parallel",
+            )
+
+
+class TestQwen3AttentionMLPPipelineEligibility(CustomTestCase):
+    def test_capture_variants_use_the_expected_partition(self):
+        runner = SimpleNamespace(model_runner=SimpleNamespace(dtype=torch.bfloat16))
+        with (
+            patch.object(
+                q3_pipeline, "_capture_eligible", return_value=True
+            ) as eligible,
+            patch.object(q3_pipeline, "get_fused_op_backend", return_value=None),
+            patch.object(
+                q3_pipeline, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+        ):
+            self.assertIsNone(
+                q3_pipeline.capture_variant(runner, PrefillOverlapRequest())
+            )
+            eligible.assert_not_called()
+            for value, variant, partition in (
+                ("parallel", "qwen3_attn2_mlp4_parallel", (2, 4096, 2048)),
+                ("parallel4", "qwen3_attn4_mlp4_parallel", (2, 2048, 2048)),
+                ("parallel2_2", "qwen3_attn2_mlp2_parallel", (4, 4096, 4096)),
+                ("parallel4_tp4", "qwen3_attn4_mlp4_tp4_parallel", (4, 2048, 2048)),
+            ):
+                request = PrefillOverlapRequest("calibrated", mode=value)
+                self.assertEqual(q3_pipeline.capture_variant(runner, request), variant)
+                self.assertEqual(q3_pipeline._CAPTURE_VARIANTS[variant], partition)
+
+    def test_whole_attention_and_mlp_shapes_all_require_native_nccl(self):
+        whole = torch.empty((8192, 4096), dtype=torch.float16, device="meta")
+        for routes, expected in (
+            ((None, None, None), True),
+            (("ca", None, None), False),
+            ((None, "pcie_ipc", None), False),
+            ((None, None, "ca"), False),
+        ):
+            with self.subTest(routes=routes):
+                resolver = Mock(side_effect=routes)
+                group = SimpleNamespace(
+                    get_available_pynccl_comm=lambda: SimpleNamespace(disabled=False),
+                    _resolve_outplace_all_reduce_method=resolver,
+                )
+                self.assertEqual(
+                    q3_pipeline._native_routes(group, whole, 2, 4096, 2048), expected
+                )
+                if expected:
+                    self.assertEqual(
+                        [call.args[0].shape[0] for call in resolver.call_args_list],
+                        [8192, 4096, 2048],
+                    )
+        group.get_available_pynccl_comm = lambda: SimpleNamespace(disabled=True)
+        resolver.reset_mock()
+        self.assertFalse(q3_pipeline._native_routes(group, whole, 2, 4096, 2048))
+        resolver.assert_not_called()
+
+    def test_tp4_requires_validated_nccl_version_and_both_message_sizes(self):
+        whole = torch.empty((8192, 4096), dtype=torch.float16, device="meta")
+
+        def resolve(tensor):
+            return "ca" if tensor.shape[0] == custom_rows else None
+
+        comm = SimpleNamespace(disabled=False, nccl_version=22809)
+        group = SimpleNamespace(
+            get_available_pynccl_comm=lambda: comm,
+            _resolve_outplace_all_reduce_method=resolve,
+        )
+        for chunk_rows in (4096, 2048):
+            for version, custom_rows, expected in (
+                (22809, None, True),
+                (22809, 8192, False),
+                (22809, chunk_rows, False),
+                (23007, None, False),
+            ):
+                with self.subTest(
+                    chunk_rows=chunk_rows, version=version, custom_rows=custom_rows
+                ):
+                    comm.nccl_version = version
+                    self.assertEqual(
+                        q3_pipeline._native_routes(
+                            group, whole, 4, chunk_rows, chunk_rows
+                        ),
+                        expected,
+                    )
+
+
+class TestQwenPrefillCaptureConsensus(CustomTestCase):
+    def test_multinode_skips_overlap_plan_and_rank_votes(self):
+        for model_type in ("Qwen3ForCausalLM", "Qwen3_5MoeForConditionalGeneration"):
+            group = Mock()
+            runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+            runner.model_runner = SimpleNamespace(model=type(model_type, (), {})())
+            runner._prefill_tp_candidates = ()
+            runner._resolve_overlap_plan = Mock()
+            with (
+                self.subTest(model_type=model_type),
+                patch.object(
+                    runner_module,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_group=group, tp_size=4, tp_rank=0, nnodes=2
+                    ),
+                ),
+                patch.object(
+                    runner_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        graph=SimpleNamespace(enable_tp_chunk_overlap_prefill=True)
+                    ),
+                ),
+            ):
+                runner._select_tp_prefill_overlap()
+                self.assertEqual(runner._prefill_tp_candidates, ())
+                runner._resolve_overlap_plan.assert_not_called()
+                group.all_gather_object.assert_not_called()
+
+    def test_variant_disagreement_rejects_both_ranks(self):
+        variants = [None, "qwen3_attn4_mlp4_parallel"]
+        votes = [(((), ()), None), (((variants[1],), ()), None)]
+        group = SimpleNamespace(
+            world_size=2,
+            all_gather_object=Mock(return_value=votes),
+        )
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(model=type("Qwen3ForCausalLM", (), {})())
+        runner._prefill_tp_candidates = ()
+        runner._resolve_overlap_plan = Mock(
+            return_value=PrefillOverlapRequest("default", mode="parallel4")
+        )
+        with (
+            patch.object(
+                runner_module,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_group=group, tp_size=2, tp_rank=1, nnodes=1
+                ),
+            ),
+            patch.object(
+                runner_module,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    graph=SimpleNamespace(enable_tp_chunk_overlap_prefill=True)
+                ),
+            ),
+            patch.object(
+                runner_module, "qwen3_pipeline_capture_variant", side_effect=variants
+            ),
+        ):
+            for _ in variants:
+                runner._select_tp_prefill_overlap()
+                self.assertEqual(runner._prefill_tp_candidates, ())
+        self.assertEqual(
+            group.all_gather_object.call_args_list, [call(v) for v in votes]
+        )
+
+    def test_graph_persistence_and_dedup_keep_the_ordinary_graph(self):
+        group = Mock()
+        group.all_gather_object.return_value = [(((), ()), None)] * 2
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(model=type("Qwen3ForCausalLM", (), {})())
+        runner._prefill_tp_candidates = ()
+        runner._resolve_overlap_plan = Mock(
+            return_value=PrefillOverlapRequest("default", mode="parallel4")
+        )
+        for persistent, dedup in ((True, False), (False, True)):
+            with (
+                self.subTest(persistent=persistent, dedup=dedup),
+                patch.object(
+                    runner_module,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_group=group, tp_size=2, tp_rank=1, nnodes=1
+                    ),
+                ),
+                patch.object(
+                    runner_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        graph=SimpleNamespace(enable_tp_chunk_overlap_prefill=True)
+                    ),
+                ),
+                patch.object(
+                    runner_module,
+                    "get_foundry_adapter",
+                    return_value=SimpleNamespace(enabled=persistent),
+                ),
+                patch.object(
+                    runner_module,
+                    "qwen3_pipeline_capture_variant",
+                    return_value="qwen3_attn4_mlp4_parallel",
+                ),
+                envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(dedup),
+            ):
+                runner._select_tp_prefill_overlap()
+                self.assertEqual(runner._prefill_tp_candidates, ())
+                group.all_gather_object.assert_called_with((((), ()), None))
+
+    def test_boundary_disagreement_skips_before_extra_forward(self):
+        for peer_routes in ((None, "pcie_ipc"), ("pynccl", "pcie_ipc")):
+            for route in peer_routes:
+                self._assert_capture_disagreement(peer_routes, route)
+
+    def test_partition_disagreement_skips_before_extra_forward(self):
+        for peer_rows in (
+            ((2048, 2048), (4096, 2048)),
+            ((4096, 2048), (4096, 4096)),
+        ):
+            for chunk_rows in peer_rows:
+                self._assert_capture_disagreement(
+                    ("pynccl", "pynccl"),
+                    "pynccl",
+                    peer_rows=peer_rows,
+                    chunk_rows=chunk_rows,
+                )
+
+    def _assert_capture_disagreement(
+        self, peer_routes, route, *, peer_rows=None, chunk_rows=(2048, 2048)
+    ):
+        if peer_rows is None:
+            peer_rows = ((2048, 2048),) * len(peer_routes)
+        local_overlap = (
+            SimpleNamespace(
+                communication_backend=route,
+                attention_rows=chunk_rows[0],
+                piece_tokens=chunk_rows[1],
+            )
+            if route is not None
+            else None
+        )
+        local_choice = (route, chunk_rows) if local_overlap is not None else None
+        route_votes = [
+            ((peer, sizes) if peer is not None else None, None)
+            for peer, sizes in zip(peer_routes, peer_rows, strict=True)
+        ]
+        group = SimpleNamespace(
+            world_size=2,
+            all_gather_object=Mock(side_effect=[[(True, None)] * 2, route_votes]),
+        )
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.capture_prepare = lambda size: (
+            SimpleNamespace(lora_ids=None),
+            SimpleNamespace(),
+        )
+        runner.model_runner = SimpleNamespace(model=SimpleNamespace())
+        runner.enable_cp_bcg_capture = False
+        with (
+            patch.object(
+                runner_module,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=group),
+            ),
+            patch.object(
+                runner_module,
+                "make_qwen3_pipeline",
+                return_value=local_overlap,
+            ),
+        ):
+            self.assertFalse(
+                runner.capture_one_shape(
+                    8192, attention_variant="qwen3_attn4_mlp4_parallel"
+                )
+            )
+        self.assertEqual(
+            group.all_gather_object.call_args_list,
+            [call((True, None)), call((local_choice, None))],
+        )
+
+    def test_optional_setup_failure_is_shared_before_extra_forward(self):
+        local_overlap = SimpleNamespace(
+            communication_backend="pynccl", attention_rows=2048, piece_tokens=2048
+        )
+        for error, expected_vote in (
+            (torch.OutOfMemoryError("no memory"), (None, None)),
+            (RuntimeError("broken route"), (None, "RuntimeError: broken route")),
+        ):
+            for failed_rank in (0, 1):
+                with self.subTest(error=type(error), failed_rank=failed_rank):
+                    group = Mock()
+                    ready_vote = (("pynccl", (2048, 2048)), None)
+                    votes = [ready_vote, ready_vote]
+                    votes[failed_rank] = expected_vote
+                    for rank in (0, 1):
+                        group.all_gather_object.side_effect = [
+                            [(True, None)] * 2,
+                            votes,
+                        ]
+                        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+                        runner.capture_prepare = Mock(
+                            return_value=(SimpleNamespace(lora_ids=None), Mock())
+                        )
+                        runner.model_runner = SimpleNamespace(model=SimpleNamespace())
+                        runner.enable_cp_bcg_capture = False
+                        runner.backend = Mock()
+                        with (
+                            patch.object(
+                                runner_module,
+                                "get_parallel",
+                                return_value=SimpleNamespace(tp_group=group),
+                            ),
+                            patch.object(
+                                runner_module,
+                                "make_qwen3_pipeline",
+                                side_effect=error if rank == failed_rank else None,
+                                return_value=local_overlap,
+                            ),
+                        ):
+                            kwargs = {"attention_variant": "qwen3_attn4_mlp4_parallel"}
+                            if expected_vote[1] is None:
+                                self.assertFalse(
+                                    runner.capture_one_shape(8192, **kwargs)
+                                )
+                            else:
+                                with self.assertRaisesRegex(
+                                    RuntimeError, "broken route"
+                                ):
+                                    runner.capture_one_shape(8192, **kwargs)
+                        runner.backend.capture_one.assert_not_called()
+                        group.all_gather_object.assert_called_with(votes[rank])
+
+    def test_optional_batch_oom_skips_pipeline_construction_on_all_ranks(self):
+        votes = [(True, None), (None, None)]
+        for rank in (0, 1):
+            group = Mock()
+            group.all_gather_object.return_value = votes
+            runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+            runner._prepare_shape_capture_batch = Mock(
+                return_value=(object(), object()),
+                side_effect=torch.OutOfMemoryError("no memory") if rank == 1 else None,
+            )
+            with (
+                patch.object(
+                    runner_module,
+                    "get_parallel",
+                    return_value=SimpleNamespace(tp_group=group),
+                ),
+                patch.object(runner_module, "make_qwen3_pipeline") as build,
+            ):
+                self.assertFalse(
+                    runner.capture_one_shape(
+                        8192, attention_variant="qwen3_attn4_mlp4_parallel"
+                    )
+                )
+            group.all_gather_object.assert_called_once_with(votes[rank])
+            build.assert_not_called()
+
+
+class TestQwen35OverlapGraphEligibility(CustomTestCase):
+    def test_capture_checks_resolved_gdn_and_moe_backends(self):
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        class GDNAttnBackend(SimpleNamespace):
+            pass
+
+        class Qwen3_5MoeForConditionalGeneration:
+            pass
+
+        class BreakableCudaGraphBackend:
+            pass
+
+        linear = GDNAttnBackend(
+            state_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(
+                    temporal=torch.empty(0, device="meta", dtype=torch.float32)
+                )
+            ),
+            kernel_dispatcher=SimpleNamespace(
+                extend_kernel=object.__new__(TritonGDNKernel)
+            ),
+            supports_prefill_graph_extend=lambda: True,
+        )
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model=Qwen3_5MoeForConditionalGeneration(),
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(
+                        model_type="qwen3_5_moe_text",
+                        hidden_size=2048,
+                        num_hidden_layers=40,
+                    ),
+                    context_len=8192,
+                ),
+                attn_backend=SimpleNamespace(linear_attn_backend=linear),
+                device="cuda",
+                dtype=torch.bfloat16,
+                is_draft_worker=False,
+            ),
+            use_captured_attn_metadata=True,
+            backend=BreakableCudaGraphBackend(),
+            enable_lora=False,
+            mamba_track_enabled=False,
+            capture_num_tokens=(8192,),
+        )
+        parallel = SimpleNamespace(
+            tp_size=2,
+            attn_tp_size=2,
+            pp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            attn_dcp_size=1,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            enable_cp_tp_group_sharing=False,
+        )
+        execution = SimpleNamespace(
+            comm=SimpleNamespace(
+                enable_symm_mem=False,
+                enable_mscclpp=False,
+                enable_torch_symm_mem=False,
+                enable_quant_communications=False,
+                flashinfer_allreduce_fusion_backend=None,
+            ),
+            graph=SimpleNamespace(debug_cuda_graph=False),
+            moe=SimpleNamespace(enable_paged_experts=False),
+            features=SimpleNamespace(enable_mis=False),
+        )
+        flags = SimpleNamespace(
+            sp=SimpleNamespace(enabled=False),
+            moe=SimpleNamespace(tbo_enabled=False, sbo_enabled=False),
+        )
+        moe = SimpleNamespace(is_auto=lambda: False, is_triton=Mock(return_value=True))
+        request = PrefillOverlapRequest("default", ar1="parallel", ar2="parallel")
+        with (
+            patch.object(q35_ar2, "get_parallel", return_value=parallel),
+            patch.object(q35_ar2, "get_exec", return_value=execution),
+            patch.object(q35_ar2, "get_flags", return_value=flags),
+            patch.object(
+                q35_ar2,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_algorithm=None),
+            ),
+            patch.object(
+                q35_ar2,
+                "get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_none=lambda: True),
+            ),
+            patch.object(q35_ar2, "get_moe_runner_backend", return_value=moe),
+            patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+        ):
+            self.assertEqual(
+                q35_ar2.capture_variants(runner, request),
+                (
+                    "qwen35_ar1_parallel_ar2_parallel_4096",
+                    "qwen35_ar2_parallel_4096",
+                    "qwen35_ar1_parallel",
+                ),
+            )
+            triton = linear.kernel_dispatcher.extend_kernel
+            linear.kernel_dispatcher.extend_kernel = object()
+            self.assertEqual(q35_ar2.capture_variants(runner, request), ())
+            linear.kernel_dispatcher.extend_kernel = triton
+            moe.is_triton.return_value = False
+            self.assertEqual(q35_ar2.capture_variants(runner, request), ())
+
+    def test_ar1_rejects_default_cutlass_projection(self):
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+        from sglang.srt.models.qwen35_gdn_ar1_overlap import supports_output_projection
+
+        method = object.__new__(Fp8LinearMethod)
+        method.quant_config = object.__new__(Fp8Config)
+        method.quant_config.scale_fmt = None
+        method.weight_block_size = [128, 128]
+        method.use_marlin = method.use_mxfp8 = method.block_fp8_as_mxfp8 = False
+        projection = SimpleNamespace(quant_method=method)
+        backend = Mock()
+        backend.is_flashinfer_cutlass.return_value = True
+        with patch.object(
+            fp8_utils, "get_fp8_gemm_runner_backend", return_value=backend
+        ):
+            method.w8a8_block_fp8_linear = (
+                fp8_utils.cutlass_w8a8_block_fp8_linear_with_fallback
+            )
+            self.assertFalse(supports_output_projection(projection))
+            method.w8a8_block_fp8_linear = (
+                fp8_utils.flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
+            )
+            self.assertTrue(supports_output_projection(projection))
+            backend.is_flashinfer_cutlass.return_value = False
+            self.assertFalse(supports_output_projection(projection))
+
+    def test_off_does_not_access_model_or_device(self):
+        self.assertEqual(q35_ar2.capture_variants(None, PrefillOverlapRequest()), ())
+
+    def test_combined_capture_rejection_retains_ar2(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        combined = "qwen35_ar1_parallel_ar2_parallel_4096"
+        ar2 = "qwen35_ar2_parallel_4096"
+        runner._prefill_tp_variant = None
+        runner._prefill_tp_candidates = (combined, ar2, "qwen35_ar1_parallel")
+        runner.capture_one_shape = Mock(side_effect=(False, True))
+        with patch.object(
+            runner_module, "get_parallel", return_value=SimpleNamespace(tp_rank=1)
+        ):
+            runner._capture_tp_prefill_overlap()
+        self.assertEqual(runner._prefill_tp_variant, ar2)
+        self.assertEqual(
+            runner.capture_one_shape.call_args_list,
+            [call(8192, attention_variant=combined), call(8192, attention_variant=ar2)],
+        )
+
+    def test_ipc_requires_prepared_workspace(self):
+        comm = SimpleNamespace(disabled=False, nccl_version=23007)
+        resolver = Mock(return_value="pcie_ipc")
+        ipc = SimpleNamespace(disabled=False, _workspace=None)
+        group = SimpleNamespace(
+            world_size=2,
+            get_available_pynccl_comm=lambda: comm,
+            pcie_ipc_comm=ipc,
+            _resolve_outplace_all_reduce_method=resolver,
+        )
+        self.assertIsNone(q35_ar2._communication_backend(group, None, allow_tp4=False))
+        resolver.assert_not_called()
+        ipc._workspace = object()
+        self.assertEqual(
+            q35_ar2._communication_backend(group, None, allow_tp4=False), "pcie_ipc"
+        )
+        resolver.return_value = "ca"
+        self.assertIsNone(q35_ar2._communication_backend(group, None, allow_tp4=False))
+
+    def test_tp4_requires_qualified_nccl_and_native_route(self):
+        comm = SimpleNamespace(disabled=False, nccl_version=23007)
+        resolver = Mock(return_value=None)
+        group = SimpleNamespace(
+            world_size=4,
+            get_available_pynccl_comm=lambda: comm,
+            _resolve_outplace_all_reduce_method=resolver,
+        )
+        self.assertIsNone(q35_ar2._communication_backend(group, None, allow_tp4=False))
+        resolver.assert_not_called()
+        self.assertEqual(
+            q35_ar2._communication_backend(group, None, allow_tp4=True), "pynccl"
+        )
+        resolver.return_value = "pcie_ipc"
+        self.assertIsNone(q35_ar2._communication_backend(group, None, allow_tp4=True))
+        resolver.return_value = None
+        comm.nccl_version = 22809
+        self.assertIsNone(q35_ar2._communication_backend(group, None, allow_tp4=True))
+
+    def test_both_ar2_segments_must_use_the_whole_bf16_route(self):
+        whole = torch.empty((8192, 2048), device="meta", dtype=torch.bfloat16)
+        for world, backend, route, other in (
+            (2, "pcie_ipc", "pcie_ipc", "ca"),
+            (4, "pynccl", None, "pcie_ipc"),
+        ):
+            group = SimpleNamespace(world_size=world)
+            for segment_route, reasons in ((route, []), (other, ["segment_route"])):
+                with (
+                    self.subTest(world=world, segment_route=segment_route),
+                    patch.object(
+                        q35_ar2, "post_experts_sum_is_one_all_reduce", return_value=True
+                    ),
+                    patch.object(
+                        q35_ar2, "post_experts_reduction_group", return_value=group
+                    ),
+                    patch.object(
+                        q35_ar2, "_layer_checks", return_value={"ordinary": True}
+                    ),
+                ):
+                    group._resolve_outplace_all_reduce_method = Mock(
+                        side_effect=(route, route, segment_route)
+                    )
+                    self.assertEqual(
+                        q35_ar2.graph_rejection(
+                            [None] * 40, object(), group, whole, backend, (4096, 4096)
+                        ),
+                        reasons,
+                    )
+                    views = [
+                        request.args[0]
+                        for request in group._resolve_outplace_all_reduce_method.call_args_list
+                    ]
+                    self.assertEqual(
+                        [view.shape[0] for view in views], [8192, 4096, 4096]
+                    )
+                    self.assertEqual(
+                        [view.storage_offset() for view in views], [0, 0, 4096 * 2048]
+                    )
+
+    def test_rank_disagreement_skips_extra_capture(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.capture_prepare = lambda size: (
+            SimpleNamespace(lora_ids=None),
+            SimpleNamespace(),
+        )
+        runner.model_runner = SimpleNamespace(model=SimpleNamespace())
+        runner.enable_cp_bcg_capture = False
+        runner._prefill_overlap_request = PrefillOverlapRequest(
+            "default", ar1="parallel", ar2="parallel", allow_tp4=True
+        )
+        overlap = SimpleNamespace(
+            communication_backend="pynccl", ar1_rows=4096, ar2_rows=(4096, 4096)
+        )
+        vote = (("pynccl", (4096, (4096, 4096))), None)
+        group = SimpleNamespace(
+            world_size=4,
+            all_gather_object=Mock(
+                side_effect=[
+                    [(True, None)] * 4,
+                    [vote] * 3 + [(("pynccl", (None, (4096, 4096))), None)],
+                ]
+            ),
+        )
+        with (
+            patch.object(
+                runner_module,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=group),
+            ),
+            patch.object(
+                q35_ar2, "make_capture_overlap", return_value=overlap
+            ) as make_overlap,
+        ):
+            self.assertFalse(
+                runner.capture_one_shape(
+                    8192, attention_variant="qwen35_ar1_parallel_ar2_parallel_4096"
+                )
+            )
+        self.assertEqual(
+            group.all_gather_object.call_args_list, [call((True, None)), call(vote)]
+        )
+        self.assertTrue(make_overlap.call_args.kwargs["allow_tp4"])
+
+
+class TestQwenPrefillGraphRoutes(CustomTestCase):
+    def test_overlap_captures_once_after_ordinary_shapes(self):
+        captures = Mock()
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.capture_num_tokens = [4096, 8192]
+        runner.max_context_size = None
+        runner.model_runner = SimpleNamespace(device="cuda", gpu_id=0)
+        runner._capture_shape = captures.ordinary
+        runner._prefill_tp_candidates = ("qwen3_attn4_mlp4_parallel",)
+        runner.capture_one_shape = captures.overlap
+        captures.overlap.return_value = True
+        with (
+            patch.object(runner_module, "get_available_gpu_memory", return_value=1),
+            patch.object(
+                runner_module, "get_parallel", return_value=SimpleNamespace(tp_rank=1)
+            ),
+        ):
+            runner._capture_one_stream()
+        self.assertEqual(
+            captures.mock_calls,
+            [
+                call.ordinary(8192),
+                call.ordinary(4096),
+                call.overlap(8192, attention_variant="qwen3_attn4_mlp4_parallel"),
+            ],
+        )
+
+    @staticmethod
+    def _batch():
+        return SimpleNamespace(
+            batch_size=1,
+            input_ids=torch.empty(8192, device="meta"),
+            global_num_token_non_padded_cpu=8192,
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[8192],
+            extend_prefix_lens_cpu=[0],
+            req_pool_indices=torch.empty(1, device="meta"),
+            spec_info=None,
+            contains_mm_inputs=lambda: False,
+            replace_embeds=None,
+            input_embeds=None,
+            mamba_track_mask=None,
+            num_running_decode_reqs=0,
+            rids=["test-prompt"],
+            dp_prefill_cuda_graph_max_prefix_len=0,
+        )
+
+    def test_declined_recapture_retires_previous_overlap_graph(self):
+        for variant, captured_metadata in (
+            ("qwen3_attn2_mlp4_parallel", False),
+            ("qwen35_ar2_parallel_4096", True),
+        ):
+            with self.subTest(variant=variant):
+                runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+                calls = Mock()
+                runner.backend = calls.backend
+                runner.device_module = calls.device
+                runner._qwen4_overlap = None
+                runner._capture_chunked_prefix = False
+                runner._prefill_tp_variant = variant
+                runner._prefill_tp_candidates = (variant,)
+                ordinary = ShapeKey(size=8192)
+                overlap = ShapeKey(size=8192, attention_variant=variant)
+                owner = object()
+                runner._prefill_tp_overlaps = {overlap: owner}
+                runner.attn_metadata_buffers = (
+                    {ordinary: 1, overlap: 2} if captured_metadata else None
+                )
+                runner.capture_one_shape = Mock(return_value=False)
+
+                def discard_shape(key):
+                    self.assertIs(runner._prefill_tp_overlaps[key], owner)
+
+                runner.backend.discard_shape.side_effect = discard_shape
+                self.assertEqual(runner._shape_key(8192, self._batch()), overlap)
+                runner.release_prefill_overlap()
+                runner._capture_tp_prefill_overlap()
+                runner.release_prefill_overlap()
+
+                self.assertEqual(
+                    calls.mock_calls,
+                    [call.device.synchronize(), call.backend.discard_shape(overlap)],
+                )
+                runner.capture_one_shape.assert_called_once_with(
+                    8192, attention_variant=variant
+                )
+                self.assertFalse(runner._prefill_tp_overlaps)
+                self.assertEqual(
+                    runner.attn_metadata_buffers,
+                    {ordinary: 1} if captured_metadata else None,
+                )
+                self.assertEqual(runner._shape_key(8192, self._batch()), ordinary)
+
+    def test_shape_key_uses_ordinary_graph_when_qwen3_decode_is_live(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_chunked_prefix = False
+        batch = self._batch()
+        for variant, with_decode in (
+            ("qwen3_attn2_mlp4_parallel", None),
+            ("qwen35_ar2_parallel_4096", "qwen35_ar2_parallel_4096"),
+        ):
+            runner._prefill_tp_variant = variant
+            runner._prefill_tp_overlaps = {
+                ShapeKey(size=8192, attention_variant=variant): object()
+            }
+            for live_decode, wanted in ((0, variant), (4, with_decode)):
+                with self.subTest(variant=variant, live_decode=live_decode):
+                    batch.num_running_decode_reqs = live_decode
+                    self.assertEqual(
+                        runner._shape_key(8192, batch).attention_variant, wanted
+                    )
+            batch.extend_prefix_lens_cpu = [128]
+            self.assertIsNone(runner._shape_key(8192, batch).attention_variant)
+            batch.extend_prefix_lens_cpu = [0]
+            batch.batch_size = 2
+            self.assertIsNone(runner._shape_key(8192, batch).attention_variant)
+            batch.batch_size = 1
+
+    def test_route_logging_is_opt_in_and_correlates_requests(self):
+        batch = self._batch()
+        batch.num_running_decode_reqs = 4
+        flag = forward_batch_module.envs.SGLANG_LOG_PREFILL_GRAPH_ROUTE
+        with (
+            flag.override(False),
+            patch.object(forward_batch_module, "logger") as logger,
+        ):
+            ForwardBatch.log_prefill_graph_route(batch, "ordinary", 8192)
+            logger.info.assert_not_called()
+
+        with (
+            flag.override(True),
+            patch.object(
+                forward_batch_module,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_rank=1),
+            ),
+            self.assertLogs(forward_batch_module.logger, level="INFO") as logs,
+        ):
+            ForwardBatch.log_prefill_graph_route(batch, "ordinary", 8192)
+        payload = json.loads(logs.output[0].split("PREFILL_GRAPH_ROUTE ", 1)[1])
+        self.assertEqual(payload["route"], "ordinary")
+        self.assertEqual(payload["bucket"], 8192)
+        self.assertEqual(payload["running_decode"], 4)
+        self.assertEqual(payload["tp_rank"], 1)
+        self.assertEqual(payload["extend_lens"], [8192])
+        self.assertEqual(
+            payload["rids"],
+            [forward_batch_module._stable_hash_str_to_i64("test-prompt")],
+        )
 
 
 if __name__ == "__main__":

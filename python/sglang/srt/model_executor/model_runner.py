@@ -1386,6 +1386,7 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        self.release_prefill_overlap()
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():
@@ -1988,8 +1989,18 @@ class ModelRunner:
 
         self.init_decode_cuda_graph()
 
+    def release_prefill_overlap(self) -> None:
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            PrefillCudaGraphRunner,
+        )
+
+        runner = getattr(self, "prefill_cuda_graph_runner", None)
+        if isinstance(runner, PrefillCudaGraphRunner):
+            runner.release_prefill_overlap()
+
     @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
+        self.release_prefill_overlap()
         self.prefill_cuda_graph_runner = None
         capture = capture_prefill_graph(
             model_runner=self,
@@ -2379,6 +2390,8 @@ class ModelRunner:
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
                 )
+                if forward_batch.forward_mode.is_extend_without_speculative():
+                    forward_batch.log_prefill_graph_route("eager")
 
             if (
                 forward_batch.global_num_tokens_cpu is not None

@@ -101,12 +101,13 @@ class ResidualStream:
     selection live on the bound stage, not on tensor values.
     """
 
-    __slots__ = ("residual", "pending", "transport")
+    __slots__ = ("residual", "pending", "transport", "_input_preparation")
 
     def __init__(self, residual=None):
         self.residual = residual
         self.pending = None
         self.transport = None
+        self._input_preparation = None
 
     @classmethod
     def from_handoff(cls, hidden, residual, update):
@@ -126,7 +127,15 @@ class ResidualStream:
             return stream.write(hidden), stream
         return stream.record(hidden, update), stream
 
+    def _abandon_input_preparation(self):
+        preparation = self._input_preparation
+        self._input_preparation = None
+        if preparation is not None:
+            preparation._abandon()
+
     def write(self, residual):
+        if self._input_preparation is not None:
+            raise RuntimeError("chunk input preparation owns this residual stream")
         if self.pending is not None:
             # The written residual consumes the pending contribution. Handles
             # to it are now stale and must not keep its tensors alive.
@@ -149,6 +158,8 @@ class ResidualStream:
             The tensor when complete, otherwise an opaque OwedOutput. Replacing an
             unconsumed contribution is an error; retain the returned handle.
         """
+        if self._input_preparation is not None:
+            raise RuntimeError("chunk input preparation owns this residual stream")
         if self.pending is not None:
             raise RuntimeError("cannot replace an unconsumed producer contribution")
         if declared_sum is not None:
@@ -175,6 +186,8 @@ class ResidualStream:
         return OwedOutput(contribution) if contribution.owed is not None else output
 
     def check(self, hidden):
+        if self._input_preparation is not None:
+            raise RuntimeError("chunk input preparation owns this residual stream")
         pending = self.pending
         if pending is None:
             if isinstance(hidden, OwedOutput):

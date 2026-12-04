@@ -158,6 +158,44 @@ _mock_device.start()
 
 
 class TestServerArgsPositionalOrder(CustomTestCase):
+    def test_prefill_overlap_switch_preserves_omitted_and_explicit_off(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for switch, expected in (
+            ((), None),
+            (("--enable-tp-chunk-overlap-prefill",), True),
+            (("--no-enable-tp-chunk-overlap-prefill",), False),
+        ):
+            with self.subTest(switch=switch):
+                parsed = parser.parse_args(["--model-path", "dummy", *switch])
+                args = ServerArgs.from_cli_args(parsed)
+                self.assertIs(args.enable_tp_chunk_overlap_prefill, expected)
+        self.assertNotIn("qwen4_prefill_overlap", POSITIONAL_FIELD_ORDER)
+        self.assertEqual(POSITIONAL_FIELD_ORDER[-1], "enable_tp_chunk_overlap_prefill")
+
+    def test_prefill_overlap_yaml_and_cli_precedence(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        merger = ConfigArgumentMerger(parser)
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "server.yaml"
+            for value, flags, expected in (
+                ("true", (), True),
+                ("false", (), False),
+                ("true", ("--no-enable-tp-chunk-overlap-prefill",), False),
+                ("false", ("--enable-tp-chunk-overlap-prefill",), True),
+            ):
+                with self.subTest(value=value, flags=flags):
+                    config.write_text(f"enable-tp-chunk-overlap-prefill: {value}\n")
+                    argv = merger.merge_config_with_args(
+                        ["--model-path", "dummy", "--config", str(config), *flags]
+                    )
+                    args = ServerArgs.from_cli_args(parser.parse_args(argv))
+                    self.assertIs(args.enable_tp_chunk_overlap_prefill, expected)
+            config.write_text("enable-tp-chunk-overlap-prefill: 'false'\n")
+            with self.assertRaisesRegex(ValueError, "requires a boolean"):
+                merger.merge_config_with_args(["--config", str(config)])
+
     def test_new_parallel_flag_preserves_existing_positional_slots(self):
         """New options must not reinterpret existing positional constructor calls."""
         fields = msgspec.structs.fields(ServerArgs)
@@ -170,15 +208,24 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (526, "paged_experts_num_resident"),
             (527, "enable_nvidia_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
+            (595, "disable_mamba_decode_tracking"),
+            (596, "allowed_local_media_paths"),
+            (597, "disaggregation_decode_radix_cache_prompt_only"),
+            (598, "checkpoint_prepare_on_startup"),
+            (599, "enable_tp_chunk_overlap_prefill"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:525]]
+        positional = [getattr(defaults, field.name) for field in fields[:599]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
         positional[524] = 123.0
+        positional[595] = True
+        positional[596] = ["/media"]
+        positional[597] = True
+        positional[598] = True
 
         args = ServerArgs(*positional)
 
@@ -187,6 +234,11 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.grpc_response_timeout_secs, 123.0)
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
+        self.assertTrue(args.disable_mamba_decode_tracking)
+        self.assertEqual(args.allowed_local_media_paths, ["/media"])
+        self.assertTrue(args.disaggregation_decode_radix_cache_prompt_only)
+        self.assertTrue(args.checkpoint_prepare_on_startup)
+        self.assertIsNone(args.enable_tp_chunk_overlap_prefill)
 
     def test_builtin_fields_have_explicit_positional_slots(self):
         """New namespace fields cannot shift previously appended built-in options."""
