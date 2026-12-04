@@ -5,6 +5,8 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.kernels.jit.utils import arch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -13,6 +15,15 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestJitPdlCapability(CustomTestCase):
+    def test_hip_does_not_query_a_device_name_for_sail(self):
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_name") as get_device_name,
+        ):
+            self.assertFalse(arch.is_sail_runtime.__wrapped__())
+            get_device_name.assert_not_called()
+
     def test_pdl_platform_and_sm_boundary(self):
         # HIP/MUSA report no PDL through their own arch type, so only the SAIL
         # short-circuit and the CUDA SM boundary are exercised here.

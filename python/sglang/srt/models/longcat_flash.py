@@ -251,6 +251,7 @@ class LongcatFlashMoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -331,7 +332,7 @@ class LongcatFlashMoE(nn.Module):
             topk_weights = topk_weights * self.routed_scaling_factor
         if self.zero_expert_type is not None and num_tokens > 0:
             zero_expert_kwargs = (
-                {"identity_mask_value": -1 if get_moe_a2a_backend().is_deepep() else 0}
+                {"identity_mask_value": -1 if self.moe_a2a_backend.is_deepep() else 0}
                 if _is_npu
                 else {}
             )

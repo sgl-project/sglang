@@ -9,6 +9,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
+import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -1044,6 +1045,40 @@ class TestAllocationIntegration(CustomTestCase):
                     scheduler.handle_bootstrap_failure.call_count, int(pp_size == 1)
                 )
 
+    def _room_waiter_queue(self, peer_released):
+        """A bootstrap queue on this test's deferred table and one request for
+        room 1; ``peer_released[group]`` is what that group's other ranks
+        report for the room."""
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.kv_manager = SimpleNamespace(
+            deferred_bootstrap=self.prefill.deferred_bootstrap
+        )
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        queue.room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS, req_of=lambda waiter: waiter[0]
+        )
+        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
+        queue.create_sender = Mock()
+        queue.scheduler = SimpleNamespace(
+            attn_tp_cpu_group="tp", attn_cp_cpu_group="cp"
+        )
+        req = SimpleNamespace(
+            owner_list=None,
+            to_finish=None,
+            finished_reason=None,
+            bootstrap_host="prefill",
+            bootstrap_room=1,
+        )
+
+        def reduce(flags, group, op):
+            pick = min if op == torch.distributed.ReduceOp.MIN else max
+            return [pick(f, p) for f, p in zip(flags, peer_released[group])]
+
+        self.enterContext(
+            patch("sglang.srt.disaggregation.utils.all_reduce_flags", reduce)
+        )
+        return queue, req
+
     def test_recompute_waits_in_bootstrap_queue_until_room_release(self):
         """A retraction recompute that reaches prefill before it released the
         room's previous request would fail to open the room as a duplicate."""
@@ -1053,21 +1088,7 @@ class TestAllocationIntegration(CustomTestCase):
         table.register(1, DECODE)
         table.complete(1, owner)
         table.conclude(1)
-        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
-        queue.kv_manager = SimpleNamespace(deferred_bootstrap=table)
-        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
-        queue.room_waiters = IndexedReqList(
-            ListKind.PD_ROOM_WAITERS, req_of=lambda waiter: waiter[0]
-        )
-        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
-        queue.create_sender = Mock()
-        req = SimpleNamespace(
-            owner_list=None,
-            to_finish=None,
-            finished_reason=None,
-            bootstrap_host="prefill",
-            bootstrap_room=1,
-        )
+        queue, req = self._room_waiter_queue({"tp": [1], "cp": [1]})
         queue.add(req, 8)
         queue.admit_room_waiters()
         queue.create_sender.assert_not_called()
@@ -1076,6 +1097,22 @@ class TestAllocationIntegration(CustomTestCase):
         queue.admit_room_waiters()
         queue.create_sender.assert_called_once_with(req, 8)
         self.assertEqual((list(queue.queue), list(queue.room_waiters)), ([req], []))
+
+    def test_room_waiter_waits_while_another_rank_holds_the_room(self):
+        """Attention TP and CP ranks conclude a room on their own clocks; a
+        waiter stays queued until every rank released the room."""
+        peer_released = {"tp": [0], "cp": [0]}
+        queue, req = self._room_waiter_queue(peer_released)
+        queue.add(req, 8)
+        self.assertEqual(list(queue.queue), [])
+        queue.admit_room_waiters()
+        queue.create_sender.assert_not_called()
+        peer_released["tp"] = [1]
+        queue.admit_room_waiters()
+        queue.create_sender.assert_not_called()
+        peer_released["cp"] = [1]
+        queue.admit_room_waiters()
+        queue.create_sender.assert_called_once_with(req, 8)
 
     def test_success_reaches_decode_before_release_and_resume_waits(self):
         """The transfer worker tells decode at once. A retraction resume that
