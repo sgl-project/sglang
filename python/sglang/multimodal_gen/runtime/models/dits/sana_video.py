@@ -262,18 +262,21 @@ class GLUMBTempConv(nn.Module):
 def _normalize_attention_output(
     context: torch.Tensor, normalizer: torch.Tensor, dtype: torch.dtype
 ) -> torch.Tensor:
+    # The reference rounds only after the FP32 product. A BF16 destination
+    # preserves that rounding and the subsequent transposed projection layout.
     if (
         context.is_cuda
-        and context.is_contiguous()
         and context.dtype == torch.float32
         and normalizer.dtype == dtype == torch.bfloat16
+        and context.is_contiguous()
+        and context.ndim == 4
+        and normalizer.shape == (*context.shape[:2], 1, context.shape[-1])
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
     ):
-        # Match the FP32 product and its following BF16 conversion without
-        # materializing the full FP32 product before the output projection.
-        output = torch.empty_like(context, dtype=dtype)
-        return torch.mul(context, normalizer, out=output)
+        return torch.mul(
+            context, normalizer, out=torch.empty_like(context, dtype=dtype)
+        )
     return context * normalizer
 
 

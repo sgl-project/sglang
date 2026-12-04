@@ -50,3 +50,15 @@ def test_normalizer_multiply_retains_autograd():
     scale = torch.tensor([1.0, -0.5, 1.5], dtype=torch.bfloat16).reshape(1, 1, 1, 3)
     _normalize_attention_output(values, scale, torch.bfloat16).sum().backward()
     torch.testing.assert_close(values.grad, scale.expand_as(values).float())
+
+
+def test_normalizer_uses_reference_for_a_broadcast_expanding_the_context():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    context = torch.randn(1, 2, 3, 5, device=device)
+    scale = torch.randn(4, 2, 1, 5, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        expected = context * scale
+        result = _normalize_attention_output(context, scale, torch.bfloat16)
+    assert result.dtype == torch.float32
+    assert result.stride() == expected.stride()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
