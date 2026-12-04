@@ -65,11 +65,31 @@ def test_sparse_rejection_target_probs_match_dense(
     logits[0, 7] += 30.0
 
     dense = _dense_target_probs(logits, info)
-    sparse = _sparse_rejection_target_probs(logits, info, ROWS_PER_REQUEST, max(top_ks))
+    sparse = _sparse_rejection_target_probs(logits, info, ROWS_PER_REQUEST)
 
     assert torch.equal(dense > 0, sparse > 0)
     total_variation = 0.5 * (dense - sparse).abs().sum(-1)
     assert total_variation.max().item() < 1e-5
+
+
+def test_a_request_gets_the_same_probs_alone_and_in_a_batch():
+    torch.manual_seed(0)
+    vocab_size = 151936
+    logits = (torch.randn(2 * ROWS_PER_REQUEST, vocab_size, device="cuda") * 4).float()
+    # 64 tied maxima in the first request, more than its top_k of 20
+    logits[:ROWS_PER_REQUEST, :64] = 50.0
+    alone_info = _sampling_info([20], [1.0], [1.0])
+    batch_info = _sampling_info([20, 64], [1.0, 1.0], [1.0, 1.0])
+
+    alone = _sparse_rejection_target_probs(
+        logits[:ROWS_PER_REQUEST], alone_info, ROWS_PER_REQUEST
+    )
+    batched = _sparse_rejection_target_probs(logits, batch_info, ROWS_PER_REQUEST)
+
+    assert torch.equal(alone, batched[:ROWS_PER_REQUEST])
+    dense = _dense_target_probs(logits[:ROWS_PER_REQUEST], alone_info)
+    assert torch.equal(dense > 0, alone > 0)
+    assert (alone > 0).sum(-1).eq(64).all()
 
 
 @pytest.mark.parametrize(

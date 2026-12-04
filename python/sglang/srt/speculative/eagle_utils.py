@@ -700,21 +700,22 @@ def _sparse_rejection_target_probs(
     next_token_logits: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     rows_per_request: int,
-    max_top_k: int,
 ) -> torch.Tensor:
     """The dense rejection target probs (softmax, then the joint top-p and top-k
     renorm of _apply_joint_top_k_top_p) built on each row's top-k support, ties
-    kept, without a vocabulary-wide sort. Up to 32 logits tied with the k-th fit
-    in the window; a larger tie group is cut to the window."""
+    kept, without a vocabulary-wide sort. The window holds the top_k limit plus 32
+    more logits; a larger tie group at the k-th value is cut to the window."""
     from sglang.srt.speculative.dflash_utils import _adjust_top_p_for_top_k
+    from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
     rows, vocab_size = next_token_logits.shape
 
     def per_row(x):
         return x.repeat_interleave(rows_per_request, dim=0).view(rows, 1)
 
-    # ties with the k-th logit stay in, as in top_k_renorm_prob
-    width = min(vocab_size, max_top_k + 32)
+    # ties with the k-th logit stay in, as in top_k_renorm_prob; the width is fixed
+    # so that a row's result does not depend on the rest of the batch
+    width = min(vocab_size, _SPARSE_TOP_K_LIMIT + 32)
     logits, token_ids = torch.topk(next_token_logits, width, dim=-1)
     temperatures = per_row(sampling_info.temperatures)
     logits = logits.float() / temperatures
@@ -1153,7 +1154,6 @@ def _tree_accept(
                 next_token_logits,
                 sampling_info,
                 verify_input.draft_token_num,
-                uno_target_max_top_k,
             )  # (bs * num_draft_tokens, vocab_size)
         else:
             target_probs = sampling_softmax(
