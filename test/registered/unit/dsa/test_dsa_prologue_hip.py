@@ -200,6 +200,23 @@ class TestMergedFront(CustomTestCase):
             attn._mono_pre = {}
             self.assertFalse(prologue.front_applies(attn, x, batch(decode=True)))
 
+    def test_front_declines_wrapped_projection(self):
+        attn = _attn()
+        self._merge(attn)
+        x = torch.zeros(3, HIDDEN, dtype=torch.bfloat16)
+        mode = SimpleNamespace(
+            is_decode_or_idle=lambda: True, is_target_verify=lambda: False
+        )
+        batch = SimpleNamespace(forward_mode=mode)
+        with mock.patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=False):
+            self.assertTrue(prologue.front_applies(attn, x, batch))
+            # LoRA swaps in a wrapper (no quant_method) after the merge
+            attn.fused_qkv_a_proj_with_mqa = SimpleNamespace(
+                base_layer=attn.fused_qkv_a_proj_with_mqa,
+                weight=attn.fused_qkv_a_proj_with_mqa.weight,
+            )
+            self.assertFalse(prologue.front_applies(attn, x, batch))
+
 
 class TestKvStoreDeclines(CustomTestCase):
     def test_declines_when_part_off_or_shape_unsupported(self):
