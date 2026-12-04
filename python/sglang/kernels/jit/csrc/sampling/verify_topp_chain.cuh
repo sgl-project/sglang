@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-// Adapted from NVIDIA-internal GB300 GLM-5.3 SGLang work.
-
 /// \file verify_topp_chain.cuh
 /// \brief One target sample per verify row from top-p(softmax(logits / T)), for
 ///        EAGLE topk = 1 chains, in one kernel and the same on every TP rank.

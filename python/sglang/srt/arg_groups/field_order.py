@@ -614,5 +614,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "speculative_pad_verify_graph_rows",
+    "speculative_use_chain_top_p_sampling",
 )
 # fmt: on
