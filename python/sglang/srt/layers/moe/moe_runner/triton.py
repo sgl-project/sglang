@@ -123,7 +123,7 @@ class TritonRunnerCore(MoeRunnerCore):
         if quant_info.use_mxfp8 and is_cuda():
             raise NotImplementedError(
                 "Triton MoE runner does not support NVIDIA MXFP8; use "
-                "--moe-runner-backend deep_gemm (or flashinfer_trtllm/cutlass)."
+                "--moe-runner-backend deep_gemm (or flashinfer_trtllm)."
             )
 
         from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
@@ -225,7 +225,7 @@ def fused_experts_none_to_triton(
         if quant_info.use_mxfp8 and is_cuda():
             raise NotImplementedError(
                 "Triton MoE runner does not support NVIDIA MXFP8; use "
-                "--moe-runner-backend deep_gemm (or flashinfer_trtllm/cutlass)."
+                "--moe-runner-backend deep_gemm (or flashinfer_trtllm)."
             )
         from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
             fused_experts,

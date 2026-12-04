@@ -48,23 +48,14 @@ __global__ void count_expert_routes(
 
 template <bool kTransposeProblemSizes>
 __global__ void compute_expert_offsets(
-    const int32_t* __restrict__ problem_sizes1,
-    int32_t* __restrict__ expert_offsets,
-    int32_t* __restrict__ blockscale_offsets,
-    int32_t num_experts) {
+    const int32_t* __restrict__ problem_sizes1, int32_t* __restrict__ expert_offsets, int32_t num_experts) {
   int32_t offset = 0;
-  int32_t blockscale_offset = 0;
   expert_offsets[0] = 0;
-  if (blockscale_offsets != nullptr) blockscale_offsets[0] = 0;
   for (int32_t expert = 0; expert < num_experts; ++expert) {
     constexpr int kCountColumn = kTransposeProblemSizes ? 1 : 0;
     const int32_t count = problem_sizes1[expert * 3 + kCountColumn];
     offset += count;
     expert_offsets[expert + 1] = offset;
-    if (blockscale_offsets != nullptr) {
-      blockscale_offset += (count + 127) / 128 * 128;
-      blockscale_offsets[expert + 1] = blockscale_offset;
-    }
   }
 }
 
@@ -106,7 +97,6 @@ __global__ void complete_route_maps(
 /// \brief Prepare CUTLASS grouped-GEMM shapes and complete route maps.
 /// \param input_permutation Destination-to-token map, with zero-filled unused capacity.
 /// \param output_permutation Route-to-destination map, with -1 for ids outside [0, num_experts).
-/// \param blockscale_offsets Optional MXFP8 row offsets, rounded up to 128 per expert.
 template <bool kTransposeProblemSizes = false>
 inline void cutlass_prepare_moe_input(
     tvm::ffi::TensorView topk_ids,
@@ -117,8 +107,7 @@ inline void cutlass_prepare_moe_input(
     tvm::ffi::TensorView output_permutation,
     int64_t num_experts,
     int64_t n,
-    int64_t k,
-    tvm::ffi::Optional<tvm::ffi::TensorView> blockscale_offsets) {
+    int64_t k) {
   using namespace host;
   constexpr int64_t max_index = std::numeric_limits<int32_t>::max();
   CHECK_HOST(num_experts > 0 && num_experts <= max_index / 3);
@@ -148,13 +137,6 @@ inline void cutlass_prepare_moe_input(
       .verify(input_permutation)
       .verify(output_permutation);
 
-  int32_t* blockscale_ptr = nullptr;
-  if (blockscale_offsets.has_value()) {
-    TensorMatcher({num_experts + 1}).with_dtype<int32_t>().with_device(device).verify(blockscale_offsets.value());
-    CHECK_HOST(num_routes + 127 * std::min(num_experts, num_routes) <= max_index);
-    blockscale_ptr = static_cast<int32_t*>(blockscale_offsets.value().data_ptr());
-  }
-
   const auto threads = static_cast<uint32_t>(std::min<int64_t>(512, std::max<int64_t>(1, num_routes)));
   const auto experts = static_cast<uint32_t>(num_experts);
   const auto routes = static_cast<int32_t>(num_routes);
@@ -176,7 +158,6 @@ inline void cutlass_prepare_moe_input(
       cutlass_moe::compute_expert_offsets<kTransposeProblemSizes>,
       sizes1,
       offsets,
-      blockscale_ptr,
       static_cast<int32_t>(num_experts));
   if (num_routes != 0) {
     LaunchKernel(dim3(experts), dim3(threads), stream)(

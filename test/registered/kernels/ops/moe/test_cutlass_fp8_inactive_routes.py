@@ -44,11 +44,10 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
         sizes2 = torch.full_like(sizes1, -999)
         a_map = torch.full((ids.numel(),), -999, device="cuda", dtype=torch.int32)
         c_map = torch.full_like(a_map, -999)
-        block_offsets = torch.full_like(offsets, -999)
 
-        def prepare(blocks):
+        def prepare():
             cutlass_prepare_moe_input(
-                ids, offsets, sizes1, sizes2, a_map, c_map, experts, n, k, blocks
+                ids, offsets, sizes1, sizes2, a_map, c_map, experts, n, k
             )
 
         def check():
@@ -102,33 +101,19 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                 self.assertTrue(bool((destinations < offsets[expert + 1]).all()))
             return counts
 
-        for blocks in (None, block_offsets):
-            with self.subTest(blockscale=blocks is not None):
-                prepare(blocks)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    prepare(blocks)
-                for state in (*states, states[0]):
-                    ids.copy_(state)
-                    a_map.fill_(-999)
-                    c_map.fill_(-999)
-                    offsets.fill_(-999)
-                    sizes1.fill_(-999)
-                    sizes2.fill_(-999)
-                    if blocks is not None:
-                        blocks.fill_(-999)
-                    graph.replay()
-                    counts = check()
-                    if blocks is not None:
-                        expected = torch.cat(
-                            (
-                                counts.new_zeros(1),
-                                (((counts + 127) // 128) * 128).cumsum(0),
-                            )
-                        )
-                        torch.testing.assert_close(
-                            blocks, expected.int(), rtol=0, atol=0
-                        )
+        prepare()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            prepare()
+        for state in (*states, states[0]):
+            ids.copy_(state)
+            a_map.fill_(-999)
+            c_map.fill_(-999)
+            offsets.fill_(-999)
+            sizes1.fill_(-999)
+            sizes2.fill_(-999)
+            graph.replay()
+            check()
 
         for shape in ((0, topk), (tokens, 0)):
             with self.subTest(shape=shape):
@@ -144,10 +129,8 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                     experts,
                     n,
                     k,
-                    block_offsets,
                 )
                 self.assertEqual(int(offsets.count_nonzero()), 0)
-                self.assertEqual(int(block_offsets.count_nonzero()), 0)
                 self.assertEqual(int(sizes1[:, 0].count_nonzero()), 0)
                 self.assertEqual(int(sizes2[:, 0].count_nonzero()), 0)
 
@@ -914,13 +897,9 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
     def test_native_fp8_padding_survives_graph_replay(self):
         if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
             self.skipTest("CUTLASS block FP8 requires SM90, SM100 or SM120")
-        for mxfp8 in (False, True):
-            if mxfp8 and torch.cuda.get_device_capability()[0] != 10:
-                continue
-            with self.subTest(mxfp8=mxfp8):
-                self._check_native(mxfp8)
+        self._check_native()
 
-    def _check_native(self, mxfp8):
+    def _check_native(self):
         experts, tokens, hidden, intermediate = 2, 16, 256, 256
         generator = torch.Generator(device="cuda").manual_seed(945)
         inputs = (
@@ -968,26 +947,12 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
             .to(torch.float8_e4m3fn)
             .transpose(1, 2)
         )
-        if mxfp8:
-            scale1 = torch.full(
-                (experts, hidden // 32, 2 * intermediate),
-                127,
-                device="cuda",
-                dtype=torch.uint8,
-            )
-            scale2 = torch.full(
-                (experts, intermediate // 32, hidden),
-                127,
-                device="cuda",
-                dtype=torch.uint8,
-            )
-        else:
-            scale1 = torch.ones(
-                (experts, 2 * intermediate // 128, hidden // 128), device="cuda"
-            ).transpose(1, 2)
-            scale2 = torch.ones(
-                (experts, hidden // 128, intermediate // 128), device="cuda"
-            ).transpose(1, 2)
+        scale1 = torch.ones(
+            (experts, 2 * intermediate // 128, hidden // 128), device="cuda"
+        ).transpose(1, 2)
+        scale2 = torch.ones(
+            (experts, hidden // 128, intermediate // 128), device="cuda"
+        ).transpose(1, 2)
 
         # Per-expert strides in elements, and the pointer / problem-size scratch the
         # grouped GEMMs fill in.
@@ -1026,8 +991,6 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                 expert_offsets,
                 problem_sizes1,
                 problem_sizes2,
-                use_mxfp8=mxfp8,
-                enable_es=(mxfp8, mxfp8),
             )
 
         from sgl_kernel import prepare_moe_input as legacy_prepare_moe_input

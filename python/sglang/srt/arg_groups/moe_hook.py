@@ -166,14 +166,12 @@ def handle_moe_kernel_config(server_args: Any):
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _moe_runner_fusion_disable)
 
-    if resolved_view(server_args).moe_runner_backend == "cutlass" and resolved_view(
-        server_args
-    ).quantization in [
-        "fp8",
-        "mxfp8",
-    ]:
+    if (
+        resolved_view(server_args).moe_runner_backend == "cutlass"
+        and resolved_view(server_args).quantization == "fp8"
+    ):
         assert resolved_view(server_args).ep_size == 1, (
-            "FP8/MXFP8 Cutlass MoE is only supported with ep_size == 1"
+            "FP8 Cutlass MoE is only supported with ep_size == 1"
         )
 
 
