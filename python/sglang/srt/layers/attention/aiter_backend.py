@@ -5834,15 +5834,14 @@ class AiterAttnBackend(AttentionBackend):
         """State for aiter's non-persistent page-64 asm MLA decode on gfx1250.
 
         On exactly when the pool is seg-packed (SGLANG_AITER_MLA_DECODE_BACKEND=asm
-        on gfx1250 without DCP): the paged Gluon and Triton decode kernels read
-        token-major pages, so nothing can fall back once the pool has that layout.
+        on gfx1250): the paged Gluon and Triton decode kernels read token-major
+        pages, so nothing can fall back once the pool has that layout.
         """
         if not getattr(self.token_to_kv_pool, "mla_seg_page_layout", False):
             if (
                 is_gfx1250_supported()
                 and self.use_mla
                 and self.mla_decode_backend == "asm"
-                and self.dcp_world_size <= 1
             ):
                 raise ValueError(
                     "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the "
@@ -5863,20 +5862,22 @@ class AiterAttnBackend(AttentionBackend):
                 "build with "
                 "ROCm/aiter#7133 (seg_page_size in fused_qk_rope_cat_and_cache_mla)."
             )
+        # Under DCP the kernel attends the DCP group's gathered heads.
+        kernel_heads = self.num_head * max(self.dcp_world_size, 1)
         if not (
             is_gfx1250_supported()
             and self.use_mla
-            and self.dcp_world_size <= 1
             and self.page_size == 64
-            and self.num_head in (8, 16, 32, 64, 128)
+            and kernel_heads in (8, 16, 32, 64, 128)
             and get_spec().speculative_algorithm is None
             and model_runner.sliding_window_size is None
         ):
             raise ValueError(
                 "SGLANG_AITER_MLA_DECODE_BACKEND=asm: aiter's gfx1250 asm MLA decode "
-                "needs one CP rank, page size 64, 8/16/32/64/128 heads per rank "
-                f"and no speculative decoding; got num_head={self.num_head} "
-                f"page_size={self.page_size} dcp={self.dcp_world_size}"
+                "needs page size 64, 8/16/32/64/128 heads per rank (gathered "
+                "over the DCP group) and no speculative decoding; got "
+                f"num_head={self.num_head} page_size={self.page_size} "
+                f"dcp={self.dcp_world_size}"
             )
         from sglang.kernels.ops.kvcache.mla_seg_buffer import (
             build_mla_page_table,
@@ -5912,10 +5913,20 @@ class AiterAttnBackend(AttentionBackend):
             s: torch.arange(0, (max_reqs + 1) * s, s, dtype=torch.int32, device=dev)
             for s in range(1, 17)
         }
+        self.asm_mla_dcp_rank = (
+            get_parallel().attn_dcp_rank if self.dcp_world_size > 1 else 0
+        )
+        # Requests whose shard on this rank is still empty (seq_len <= rank).
+        self.asm_mla_dcp_empty = (
+            torch.zeros(max_reqs, dtype=torch.bool, device=dev)
+            if self.dcp_world_size > 1
+            else None
+        )
         logger.info(
-            "aiter MLA decode: gfx1250 non-persistent asm, %d heads, %d CUs",
-            self.num_head,
+            "aiter MLA decode: gfx1250 non-persistent asm, %d heads, %d CUs, dcp %d",
+            kernel_heads,
             self.asm_mla_cu_num,
+            max(self.dcp_world_size, 1),
         )
         return True
 
@@ -5930,7 +5941,13 @@ class AiterAttnBackend(AttentionBackend):
             self.asm_mla_kv_indptr,
             self.asm_mla_kv_indices,
             self.asm_mla_last_page_len,
+            dcp_world_size=max(self.dcp_world_size, 1),
+            dcp_rank=self.asm_mla_dcp_rank,
         )
+        if self.asm_mla_dcp_empty is not None:
+            torch.le(
+                seq_lens[:bs], self.asm_mla_dcp_rank, out=self.asm_mla_dcp_empty[:bs]
+            )
 
     def _asm_mla_num_kv_splits(self, bs: int) -> int:
         if self.asm_mla_fixed_splits > 0:
@@ -5965,6 +5982,8 @@ class AiterAttnBackend(AttentionBackend):
             )
         bs = forward_batch.batch_size
         num_heads = layer.tp_q_head_num
+        # DCP returns (out, lse) for the cross-rank merge, like _forward_decode_dcp.
+        dcp = self.dcp_world_size > 1 and not forward_batch.forward_mode.is_idle()
         if q.dtype == fp8_dtype:
             # Already rotated, cast and padded by the fused rope kernel.
             q_fp8, q_scale = q, self.asm_mla_q_scale
@@ -5982,7 +6001,7 @@ class AiterAttnBackend(AttentionBackend):
         splits = self._asm_mla_num_kv_splits(bs)
         kv_buffer = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
         o = q.new_empty((bs, num_heads, layer.v_head_dim), dtype=self.input_dtype)
-        mla_decode_fwd(
+        o_out, lse = mla_decode_fwd(
             q_fp8,
             kv_buffer.view(-1, self.page_size, 1, layer.qk_head_dim),
             o,
@@ -5998,8 +6017,20 @@ class AiterAttnBackend(AttentionBackend):
             num_kv_splits_indptr=self.asm_mla_split_indptr[splits][: bs + 1],
             q_scale=q_scale,
             kv_scale=kv_scale,
+            return_lse=dcp,
         )
-        return o.view(bs, num_heads * layer.v_head_dim)
+        if not dcp:
+            return o.view(bs, num_heads * layer.v_head_dim)
+        if lse is None:
+            raise RuntimeError("aiter mla_decode_fwd(return_lse=True) returned no LSE")
+        # The kernel writes into ``o``; ``o_out`` may be its split scratch.
+        del o_out
+        lse = lse.view(bs, num_heads)
+        # An empty shard attended one dummy row: drop it from the DCP merge.
+        empty = self.asm_mla_dcp_empty[:bs]
+        o.masked_fill_(empty[:, None, None], 0.0)
+        lse.masked_fill_(empty[:, None], float("-inf"))
+        return o, lse
 
     def forward_decode(
         self,
@@ -6107,6 +6138,8 @@ class AiterAttnBackend(AttentionBackend):
         if self.use_mla:
             if self.gfx1250_mla_asm_decode:
                 o = self._forward_gfx1250_asm_mla_decode(q, layer, forward_batch, sinks)
+                if isinstance(o, tuple):
+                    return o
                 return o.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
             if self.dcp_world_size > 1 and not forward_batch.forward_mode.is_idle():
                 k_buffer = self.kv_layers.read(layer.layer_id).key()

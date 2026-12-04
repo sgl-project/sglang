@@ -4977,12 +4977,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
     def _want_mla_seg_page_layout(self) -> bool:
         """Seg-packed pages for the gfx1250 asm MLA decode (see mla_seg_buffer)."""
-        # with DCP, "asm" stays the DCP asm decode, which reads token-major pages
         if not (
             _is_hip
             and is_gfx1250_supported()
             and envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
-            and not get_parallel().dcp_enabled
         ):
             return False
         ok = (
@@ -5161,7 +5159,15 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         cache_k_rope: torch.Tensor,
     ) -> None:
         if self.mla_seg_page_layout:
-            self._seg_write(dst_buffer, loc, cache_k_nope, cache_k_rope)
+            span = self._write_loc_dcp_span
+            self._seg_write(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=span,
+                dcp_rank=get_parallel().attn_dcp_rank if span > 1 else 0,
+            )
         elif self.write_loc_is_dcp_resolved or self.dcp_replicated:
             set_mla_kv_buffer_triton(dst_buffer, loc, cache_k_nope, cache_k_rope)
         else:
@@ -5221,6 +5227,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         loc: torch.Tensor,
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
+        dcp_world_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         from sglang.kernels.ops.kvcache.mla_seg_buffer import seg_set_mla_kv_buffer
 
@@ -5228,7 +5236,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             cache_k_nope = cache_k_nope.view(dst_buffer.dtype)
             cache_k_rope = cache_k_rope.view(dst_buffer.dtype)
         seg_set_mla_kv_buffer(
-            dst_buffer, loc, cache_k_nope, cache_k_rope, self.page_size
+            dst_buffer,
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            self.page_size,
+            dcp_world_size=dcp_world_size,
+            dcp_rank=dcp_rank,
         )
 
     def _seg_gather_rows(self, kv_buffer: torch.Tensor, loc: torch.Tensor):
