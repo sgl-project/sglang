@@ -10,12 +10,19 @@ def apply_draft_token_penalties(
     candidates: torch.Tensor,
     sampling_info: Any,
 ) -> None:
-    """Apply penalties from earlier draft tokens to later verify rows in place.
+    """Apply penalties from the draft tokens of a verify block to its rows, in place.
 
-    A verify row ``j`` predicts the target token conditioned on draft tokens
-    ``0..j-1``. The precomputed ``acc_*_penalties`` tensors only contain the
-    committed context, so they must be extended per row with the earlier draft
-    tokens. Presence and repetition penalties are set-based; frequency penalties
+    ``candidates[:, 0]`` is the root: the token committed by the previous verify step
+    (its bonus token). ``candidates[:, 1:]`` are the drafts. Verify row ``j`` is the
+    target's distribution at input position ``j``, conditioned on ``candidates[0..j]``.
+
+    The precomputed ``acc_*_penalties`` already cover the committed context, and the
+    root is part of it: every committed token, bonus included, is fed to the
+    penalizers after each verify step. Row ``j`` therefore adds exactly the drafts
+    ``candidates[1..j]``; row 0 adds nothing.
+
+    Presence and repetition penalties are set-based: a draft token is applied once per
+    row, and not at all when the committed state already holds it. Frequency penalties
     count every draft occurrence.
     """
     presence_penalties = getattr(sampling_info, "draft_presence_penalties", None)
@@ -36,23 +43,26 @@ def apply_draft_token_penalties(
     device = logits.device
     positions = torch.arange(draft_token_num, device=device)
 
-    # duplicate[b, d] is true when an earlier draft position already holds the
-    # same token, so presence/repetition penalties are applied once per token.
+    # duplicate[b, d] is true when an earlier DRAFT position (1..d-1) already holds the
+    # same token, so presence/repetition penalties are applied once per token. The root
+    # is not compared: it is in the committed state, which the token_is_present /
+    # token_already_scaled checks below cover.
     same_token = candidates[:, :, None] == candidates[:, None, :]
-    earlier_position = positions[None, :] < positions[:, None]
-    duplicate = (same_token & earlier_position[None, :, :]).any(dim=2)
+    earlier_draft = (positions[None, :] < positions[:, None]) & (positions[None, :] >= 1)
+    duplicate = (same_token & earlier_draft[None, :, :]).any(dim=2)
 
     base_presence = getattr(sampling_info, "draft_cumulated_presence_penalties", None)
     base_repetition = getattr(
         sampling_info, "draft_cumulated_repetition_penalties", None
     )
 
-    for draft_pos in range(draft_token_num - 1):
+    for draft_pos in range(1, draft_token_num):
         tokens = candidates[:, draft_pos]
-        tail_len = draft_token_num - draft_pos - 1
+        # Rows draft_pos .. draft_token_num-1 are conditioned on this draft token.
+        tail_len = draft_token_num - draft_pos
         row_indices = torch.arange(bs, device=device).unsqueeze(1).expand(bs, tail_len)
         position_indices = (
-            torch.arange(draft_pos + 1, draft_token_num, device=device)
+            torch.arange(draft_pos, draft_token_num, device=device)
             .unsqueeze(0)
             .expand(bs, tail_len)
         )
@@ -74,7 +84,7 @@ def apply_draft_token_penalties(
             )
 
         if frequency_penalties is not None:
-            # Frequency counts each prior occurrence, duplicates included.
+            # Frequency counts each draft occurrence, duplicates included.
             tail = tail - frequency_penalties.to(tail.dtype)
 
         if repetition_penalties is not None:
