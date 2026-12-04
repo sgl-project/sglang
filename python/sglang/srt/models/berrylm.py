@@ -43,6 +43,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import declare_attn, declare_ffn, make_stages
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -1033,6 +1034,8 @@ class BerryLMModel(nn.Module):
             prefix=add_prefix("layers", prefix),
         )
         self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # Layers before which the completed residual stream is captured for a draft model.
+        self.layers_to_capture: List[int] = []
 
     def forward(
         self,
@@ -1049,6 +1052,7 @@ class BerryLMModel(nn.Module):
         block = self.attn_res_block_size
         # Residual streams committed at block boundaries (embeddings first).
         completed: List[torch.Tensor] = []
+        aux_hidden_states = AuxHiddenStateList()
         for layer_idx in range(self._start_layer, self._end_layer):
             layer = self.layers[layer_idx]
             with get_global_expert_distribution_recorder().with_current_layer(
@@ -1059,6 +1063,9 @@ class BerryLMModel(nn.Module):
                     # previous layer's output into it, mix, and hand the mixed
                     # stream to the layer as an already-written residual.
                     stream = residual_batch.fold(hidden_states, forward_batch)
+                    if layer_idx in self.layers_to_capture:
+                        # The completed stream after layer layer_idx - 1, before this layer's AttnRes.
+                        aux_hidden_states.capture(stream)
                     if layer_idx % block == 0:
                         completed.append(stream)
                     hidden_states = residual_batch.set_written(
@@ -1069,8 +1076,11 @@ class BerryLMModel(nn.Module):
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
                 )
-        return residual_batch.final_norm(
+        hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True
+        )
+        return (
+            (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
         )
 
 
@@ -1102,6 +1112,7 @@ class BerryLMForCausalLM(nn.Module):
                 prefix=add_prefix("lm_head", prefix),
             )
         self.logits_processor = LogitsProcessor(config)
+        self.capture_aux_hidden_states = False
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
@@ -1115,9 +1126,29 @@ class BerryLMForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+
+    def set_dflash_layers_to_capture(self, layer_ids: List[int]):
+        if layer_ids is None:
+            raise ValueError(
+                "DFLASH requires explicit layer_ids for aux hidden capture."
+            )
+        # The stream is captured where the layer loop folds it, which needs AttnRes.
+        if not self.model.attn_res_block_size:
+            raise NotImplementedError(
+                "BerryLM aux hidden capture needs attn_res_block_size > 0"
+            )
+        # Capture before layer k + 1 gives the completed output of target layer k (HF hidden_states[k + 1]).
+        layers = [val + 1 for val in layer_ids]
+        if not all(1 <= layer < self.config.num_hidden_layers for layer in layers):
+            raise ValueError(f"BerryLM cannot capture after layers {layer_ids}")
+        self.capture_aux_hidden_states = True
+        self.model.layers_to_capture = layers
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
