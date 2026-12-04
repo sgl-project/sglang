@@ -11,7 +11,6 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -51,6 +50,8 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     prefill.backend, and an explicit --cuda-graph-backend-prefill /
     --disable-prefill-cuda-graph still wins. The unified-radix env write follows
     the MiniMax-M3 handler precedent (env is not a resolvable server-arg)."""
+    from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+
     cfg = resolving_view(server_args)
 
     overrides: Dict[str, Any] = {}

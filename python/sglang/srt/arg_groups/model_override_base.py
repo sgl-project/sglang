@@ -7,7 +7,7 @@ creating a dependency back to ``overrides.py``.
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from sglang.srt.platforms import current_platform
+from sglang.srt import platforms
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import is_mps
 
@@ -422,11 +422,11 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
     """
     cfg = resolving_view(server_args)
     # OOT platforms provide their own default attention backend.
-    if current_platform.is_out_of_tree():
-        return current_platform.get_default_attention_backend()
+    if platforms.current_platform.is_out_of_tree():
+        return platforms.current_platform.get_default_attention_backend()
 
     if get_platform().is_mlu:
-        return current_platform.get_default_attention_backend()
+        return platforms.current_platform.get_default_attention_backend()
 
     # Whisper requires flashinfer for cross-attention CUDA graph support.
     if "WhisperForConditionalGeneration" in (

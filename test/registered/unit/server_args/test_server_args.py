@@ -784,10 +784,6 @@ class TestPrepareServerArgs(CustomTestCase):
                 with (
                     self.subTest(device=device),
                     override_platform(**platform_facts),
-                    patch(
-                        "sglang.srt.arg_groups.model_override_base.current_platform",
-                        platform_obj,
-                    ),
                     patch("sglang.srt.platforms.current_platform", platform_obj),
                 ):
                     args = ServerArgs(

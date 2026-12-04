@@ -6,7 +6,6 @@ from __future__ import annotations
 from typing import Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
-from sglang.srt.arg_groups.kv_shard_hook import handle_kv_cache_sharding
 from sglang.srt.arg_groups.memory_hook import finalize_prefill_token_budget
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import (
@@ -320,6 +319,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_context_parallelism, server_args)
     if cfg.enable_prefill_cp:
         run_hook(apply_prefill_cp_cuda_graph_default, server_args)
+
+    from sglang.srt.arg_groups.kv_shard_hook import handle_kv_cache_sharding
 
     # Validate logical-page KV cache sharding after its page size, attention
     # backend, memory budget, and shard topology have all resolved.

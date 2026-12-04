@@ -9,7 +9,7 @@ import torch.library
 from torch.library import Library
 
 from sglang.kernels.kernel_api_logging import _KERNEL_API_LOG_LEVEL, debug_torch_op
-from sglang.srt.platforms import current_platform
+from sglang.srt import platforms
 from sglang.srt.utils.common import is_mlu
 from sglang.srt.utils.device import is_musa, is_npu, is_xpu
 
@@ -453,7 +453,7 @@ def direct_register_custom_op(
 
     try:
         my_lib.define(op_name + schema_str)
-        if is_npu() or current_platform.is_out_of_tree():
+        if is_npu() or platforms.current_platform.is_out_of_tree():
             # https://github.com/sgl-project/sglang/pull/12287/files#r2499583982
             # Out-of-tree devices are torch PrivateUse1 backends too.
             my_lib.impl(op_name, op_func, "PrivateUse1")

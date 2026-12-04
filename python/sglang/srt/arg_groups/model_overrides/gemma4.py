@@ -3,13 +3,13 @@
 import logging
 from typing import Any, Dict
 
+from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     is_attention_backend_not_set,
     model_config_of,
     resolving_view,
 )
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -32,11 +32,11 @@ def gemma4_attention_backends() -> tuple[str, ...]:
     An OOT platform owns the compatibility of its declared default backend.
     Built-in platforms keep Gemma4's model-specific allowlist unchanged.
     """
-    if not current_platform.is_out_of_tree():
+    if not platforms.current_platform.is_out_of_tree():
         return _BUILTIN_ATTENTION_BACKENDS
 
     try:
-        platform_default = current_platform.get_default_attention_backend()
+        platform_default = platforms.current_platform.get_default_attention_backend()
     except NotImplementedError:
         return _BUILTIN_ATTENTION_BACKENDS
     return tuple(dict.fromkeys((*_BUILTIN_ATTENTION_BACKENDS, platform_default)))
@@ -46,8 +46,8 @@ def _gemma4_default_attention_backend(is_diffusion: bool) -> str:
     """Preserve built-in defaults while honoring the active OOT platform."""
     if is_diffusion:
         return "triton"
-    if current_platform.is_out_of_tree():
-        return current_platform.get_default_attention_backend()
+    if platforms.current_platform.is_out_of_tree():
+        return platforms.current_platform.get_default_attention_backend()
     return "trtllm_mha" if get_platform().is_sm100 else "triton"
 
 

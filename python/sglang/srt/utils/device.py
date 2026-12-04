@@ -30,8 +30,8 @@ from typing import Any, Iterator, List, Optional, Tuple
 import psutil
 import torch
 
+from sglang.srt import platforms
 from sglang.srt.environ import envs
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import check_pkg_version_at_least, get_bool_env_var, is_mlu
 
@@ -216,7 +216,7 @@ def is_host_cpu_arm64() -> bool:
 
 @lru_cache(maxsize=1)
 def is_cpu() -> bool:
-    return current_platform.is_cpu()
+    return platforms.current_platform.is_cpu()
 
 
 @lru_cache(maxsize=1)
@@ -405,7 +405,7 @@ def is_flashinfer_available() -> bool:
     """Check whether FlashInfer is enabled, supported, and installed."""
     return (
         get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true")
-        and current_platform.capabilities.supports_flashinfer
+        and platforms.current_platform.capabilities.supports_flashinfer
         and find_spec("flashinfer") is not None
     )
 
@@ -594,14 +594,14 @@ def get_available_gpu_memory(
             )
             free_gpu_memory = min(psutil.virtual_memory().available, metal_headroom)
     else:
-        if not current_platform.is_out_of_tree():
+        if not platforms.current_platform.is_out_of_tree():
             raise ValueError(
                 f"Unsupported device type: {device!r}. "
                 "If this is an OOT platform, ensure it is properly registered "
                 "via the 'sglang.platform_plugins' entry point."
             )
-        total_mem = current_platform.get_device_total_memory(gpu_id)
-        used_mem = current_platform.get_current_memory_usage()
+        total_mem = platforms.current_platform.get_device_total_memory(gpu_id)
+        used_mem = platforms.current_platform.get_current_memory_usage()
         free_gpu_memory = total_mem - used_mem
 
     if distributed:
@@ -619,7 +619,7 @@ def is_pin_memory_available(device=None) -> bool:
     # bounce buffer, so host staging is pageable there.
     if is_confidential_compute():
         return False
-    return current_platform.is_pin_memory_available(device)
+    return platforms.current_platform.is_pin_memory_available(device)
 
 
 def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -724,9 +724,9 @@ def is_device_stream_capturing(device: torch.device) -> bool:
     # Every platform declaring capabilities.graph_capture calls
     # device_module.is_current_stream_capturing() during capture, except CPU,
     # whose graph runner compiles instead of capturing a stream.
-    if device.type != current_platform.device_type or device.type == "cpu":
+    if device.type != platforms.current_platform.device_type or device.type == "cpu":
         return False
-    if not current_platform.capabilities.graph_capture:
+    if not platforms.current_platform.capabilities.graph_capture:
         return False
     return torch.get_device_module(device).is_current_stream_capturing()
 
@@ -1091,8 +1091,8 @@ def get_mtgpu_memory_capacity():
 
 def get_device_memory_capacity(device: str = None):
     # OOT platforms provide their own memory query via the platform class.
-    if current_platform.is_out_of_tree():
-        mem_bytes = current_platform.get_device_total_memory()
+    if platforms.current_platform.is_out_of_tree():
+        mem_bytes = platforms.current_platform.get_device_total_memory()
         if mem_bytes:
             return mem_bytes / (1 << 20)  # bytes -> MiB
         return None
@@ -1234,7 +1234,7 @@ def get_device(device_id: Optional[int] = None) -> str:
         return "mps:{}".format(device_id)
 
     try:
-        return current_platform.get_device(device_id)
+        return platforms.current_platform.get_device(device_id)
     except Exception:
         raise RuntimeError(
             "No accelerator (CUDA, XPU, HPU, NPU, MUSA, MPS, MLU) or platform plugin is available."
@@ -1318,8 +1318,8 @@ def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
 
 def get_compiler_backend(mode=None) -> str:
     # OOT platforms provide their own compile backend.
-    if current_platform.is_out_of_tree():
-        return current_platform.get_compile_backend(mode)
+    if platforms.current_platform.is_out_of_tree():
+        return platforms.current_platform.get_compile_backend(mode)
 
     if hasattr(torch, "mps") and torch.mps.is_available():
         # MPS has no SGLang graph runner.
@@ -1354,7 +1354,7 @@ def get_compiler_backend(mode=None) -> str:
 
 def set_cuda_arch():
     if (
-        current_platform.is_cuda() or current_platform.is_sail()
+        platforms.current_platform.is_cuda() or platforms.current_platform.is_sail()
     ) and is_flashinfer_available():
         capability = torch.cuda.get_device_capability()
         arch = f"{capability[0]}.{capability[1]}"
@@ -1487,7 +1487,7 @@ def maybe_reindex_device_id(gpu_id: int) -> Iterator[int]:
         yield gpu_id
         return
 
-    with current_platform.reindex_device_id(gpu_id) as reindexed_device_id:
+    with platforms.current_platform.reindex_device_id(gpu_id) as reindexed_device_id:
         yield reindexed_device_id
 
 
