@@ -523,7 +523,7 @@ class TestMonokernelFramework(CustomTestCase):
             self.assertFalse(binding.msa_serves(["OtherForCausalLM"]))
 
     def test_the_legacy_spec_module_registers_into_the_same_registry(self):
-        """The MSA plugin pinned in docker/Dockerfile.cu134 imports
+        """The MSA plugin pinned in docker/Dockerfile imports
         sglang.srt.monokernels.spec; its specs must reach the registry the binding reads."""
         from sglang.srt.monokernels import spec as legacy
 
