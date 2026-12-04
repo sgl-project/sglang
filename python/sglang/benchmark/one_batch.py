@@ -323,11 +323,6 @@ class BenchArgs:
 
 def load_model(server_args, port_args, gpu_id, tp_rank):
     cfg = resolving_view(server_args)
-    # Each benchmark rank bypasses the scheduler's plugin loading.
-    if cfg.enable_npu_megakernel and get_device().device == "npu":
-        from sglang.srt.plugins import load_plugins
-
-        load_plugins()
     suppress_other_loggers()
     rank_print = print if tp_rank == 0 else lambda *args, **kwargs: None
 
