@@ -22,7 +22,9 @@ from sglang.srt.layers.moe import mega_moe
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer_module
 from sglang.srt.layers.moe.topk import TopK
-from sglang.srt.layers.moe.utils import draft_model_build_scope
+from sglang.srt.layers.moe.utils import (
+    is_w4a4_mxfp4_megamoe_enabled,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.runtime_context import (
@@ -34,6 +36,14 @@ from sglang.srt.runtime_context import (
 )
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+def _draft_build():
+    """Build as the speculative draft: select the draft role's MoE choices."""
+    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
+    from sglang.srt.runtime_context import get_model
+
+    return get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
 
 
 class TestDeepGemmMegaMoeApi(CustomTestCase):
@@ -96,7 +106,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     batch = SimpleNamespace(
                         moe_num_token_non_padded=lambda: torch.tensor(
                             2, dtype=torch.int32
-                        )
+                        ),
+                        moe_dp_real_rows=lambda: None,
                     )
 
                     def run_experts(_experts, x, topk_ids, weights, **kwargs):
@@ -470,7 +481,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
     def test_draft_layers_keep_their_own_w4a4_choice(self):
         """Draft MegaMoE layers must not follow the target's MMA type once built.
 
-        The draft forward runs outside draft_model_build_scope, so a layer that
+        The draft forward runs outside the draft build, so a layer that
         re-read the global flag would pair draft weights with the wrong kernel.
         """
         for target_flag, draft_flag, expected_target, expected_draft in (
@@ -489,7 +500,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     speculative_enable_w4a4_mxfp4_megamoe=draft_flag,
                 ):
                     target = self._build_fused_moe()
-                    with draft_model_build_scope():
+                    with _draft_build():
                         draft = self._build_fused_moe()
 
                     self.assertEqual(
@@ -508,10 +519,12 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             speculative_enable_w4a4_mxfp4_megamoe=True,
         ):
             with self.assertRaisesRegex(RuntimeError, "draft build failed"):
-                with draft_model_build_scope():
-                    self.assertTrue(get_exec().moe.enable_w4a4_mxfp4_megamoe)
+                with _draft_build():
+                    self.assertTrue(is_w4a4_mxfp4_megamoe_enabled())
                     raise RuntimeError("draft build failed")
 
+            self.assertFalse(is_w4a4_mxfp4_megamoe_enabled())
+            # The operator's value is never rewritten.
             self.assertFalse(get_exec().moe.enable_w4a4_mxfp4_megamoe)
             target = self._build_fused_moe()
             self.assertEqual(mega_moe._mega_moe_mma_type(target), "fp8xfp4")

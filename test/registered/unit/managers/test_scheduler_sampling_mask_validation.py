@@ -13,7 +13,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -39,6 +39,7 @@ def _handle_pd_request(mode, req):
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = SimpleNamespace(
         is_dflash_family=lambda: False,
+        uses_block_verify=lambda: False,
         is_uno=lambda: False,
     )
     scheduler._add_request_to_queue = MagicMock()
@@ -135,6 +136,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 scheduler._record_kv_event_lora_name = MagicMock()
                 scheduler.spec_algorithm = SimpleNamespace(
                     is_dflash_family=lambda: False,
+                    uses_block_verify=lambda: False,
                     is_uno=lambda: False,
                     is_none=lambda: True,
                 )

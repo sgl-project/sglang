@@ -21,7 +21,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 )
 from sglang.srt.disaggregation.utils import poll_and_all_reduce
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -158,9 +158,8 @@ class TestDecodeHiCacheL2(CustomTestCase):
 
     def _insert(self, length):
         key = RadixKey(self.tokens[:length])
-        slots = self.allocator.alloc(length)
-        result = self.cache.insert(InsertParams(key=key, value=slots))
-        self.allocator.free(slots[: result.prefix_len])
+        # The cache frees the duplicate prefix of the inserted value itself.
+        self.cache.insert(InsertParams(key=key, value=self.allocator.alloc(length)))
         return self.cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
 
     def _backup(self, node):

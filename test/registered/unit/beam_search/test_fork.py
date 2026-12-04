@@ -12,7 +12,7 @@ from sglang.srt.beam_search.fork import (
     free_member_rows,
     remap_kv_mapping,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 

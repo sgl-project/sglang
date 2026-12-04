@@ -977,61 +977,135 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
         self.assertTrue(is_tbo_enabled())
         self.assertEqual(get_flags().moe.deepep_config, "")
 
-    def test_speculative_swap_and_restore(self):
+    def _install_entries(self):
+        from sglang.srt.configs.model_execution import (
+            ModelExecutionConfig,
+            ModelRole,
+            build_moe_backends,
+            model_role_scope,
+        )
+        from sglang.srt.runtime_context import install_model_execution_configs
+
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
+        # As the scheduler does: its own work describes the served model.
+        self.enterContext(model_role_scope(ModelRole.TARGET))
+
+    def test_draft_scope_selects_and_restores(self):
+        from sglang.srt.configs.model_execution import draft_model_scope
         from sglang.srt.layers.moe.utils import (
+            current_moe_backends,
             get_moe_a2a_backend,
             get_moe_runner_backend,
-            speculative_moe_a2a_backend_context,
-            speculative_moe_backend_context,
         )
 
         self._init(
             moe_a2a_backend="deepep",
             moe_runner_backend="triton",
+            speculative_algorithm="EAGLE",
             speculative_moe_runner_backend="auto",
             speculative_moe_a2a_backend="none",
         )
-        with speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
+        self._install_entries()
+        with draft_model_scope():
             self.assertEqual(get_moe_runner_backend().name, "AUTO")
             self.assertTrue(get_moe_a2a_backend().is_none())
             # MTP layers are unquantized: fp4 allgather is forced off
-            self.assertTrue(get_flags().moe.disable_fp4_allgather)
-            self.assertTrue(get_flags().moe.speculative_context)
+            self.assertTrue(current_moe_backends().disable_fp4_allgather)
+            self.assertTrue(current_moe_backends().speculative_context)
         self.assertEqual(get_moe_runner_backend().name, "TRITON")
         self.assertTrue(get_moe_a2a_backend().is_deepep())
-        self.assertFalse(get_flags().moe.disable_fp4_allgather)
-        self.assertFalse(get_flags().moe.speculative_context)
+        self.assertFalse(current_moe_backends().disable_fp4_allgather)
+        self.assertFalse(current_moe_backends().speculative_context)
 
-    def test_speculative_swap_carries_backend_explicitness(self):
+    def test_draft_scope_carries_backend_explicitness(self):
         # NVFP4 MoE layers check only a backend the user did not pass, so the
         # draft must see its own answer and the target get its own back.
+        from sglang.srt.configs.model_execution import draft_model_scope
         from sglang.srt.layers.moe.utils import (
             MoeRunnerBackend,
             is_moe_runner_backend_explicit,
-            speculative_moe_backend_context,
         )
 
         self._init(
             moe_runner_backend="flashinfer_cutlass",
             _moe_runner_backend_explicitly_set=True,
+            speculative_algorithm="EAGLE",
             speculative_moe_runner_backend="auto",
             _speculative_moe_runner_backend_explicitly_set=False,
         )
+        self._install_entries()
         cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
         self.assertTrue(is_moe_runner_backend_explicit(backend=cutlass))
-        with speculative_moe_backend_context():
+        with draft_model_scope():
             self.assertFalse(is_moe_runner_backend_explicit(backend=cutlass))
         self.assertTrue(is_moe_runner_backend_explicit(backend=cutlass))
 
-    def test_swap_restores_on_exception(self):
-        from sglang.srt.layers.moe.utils import (
-            get_moe_runner_backend,
-            speculative_moe_backend_context,
+    def test_unscoped_read_raises_once_configs_are_installed(self):
+        from sglang.srt.configs.model_execution import (
+            ModelExecutionConfig,
+            ModelRole,
+            build_moe_backends,
+            draft_model_scope,
+            model_role_scope,
         )
+        from sglang.srt.layers.moe.utils import (
+            current_shared_experts,
+            get_moe_a2a_backend,
+            get_moe_runner_backend,
+        )
+        from sglang.srt.runtime_context import install_model_execution_configs
 
-        self._init(moe_runner_backend="triton", speculative_moe_runner_backend="auto")
+        self._init(
+            moe_a2a_backend="deepep",
+            moe_runner_backend="triton",
+            speculative_algorithm="EAGLE",
+            speculative_moe_runner_backend="auto",
+            speculative_moe_a2a_backend="none",
+        )
+        # A process that resolved no configs keeps its startup values.
+        self.assertEqual(get_moe_runner_backend().name, "TRITON")
+        self.assertFalse(current_shared_experts().fusion_disabled)
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_runner_backend()
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            current_shared_experts()
+        # Nested scopes each restore what they replaced, also on error.
+        with model_role_scope(ModelRole.TARGET):
+            self.assertTrue(get_moe_a2a_backend().is_deepep())
+            with self.assertRaises(KeyError):
+                with draft_model_scope():
+                    self.assertTrue(get_moe_a2a_backend().is_none())
+                    with model_role_scope(ModelRole.TARGET):
+                        self.assertTrue(get_moe_a2a_backend().is_deepep())
+                    self.assertTrue(get_moe_a2a_backend().is_none())
+                    raise KeyError("draft step failed")
+            self.assertTrue(get_moe_a2a_backend().is_deepep())
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_a2a_backend()
+
+    def test_draft_scope_restores_on_exception(self):
+        from sglang.srt.configs.model_execution import draft_model_scope
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        self._init(
+            moe_runner_backend="triton",
+            speculative_algorithm="EAGLE",
+            speculative_moe_runner_backend="auto",
+        )
+        self._install_entries()
         with self.assertRaises(RuntimeError):
-            with speculative_moe_backend_context():
+            with draft_model_scope():
                 raise RuntimeError("boom")
         self.assertEqual(get_moe_runner_backend().name, "TRITON")
 
@@ -1236,6 +1310,20 @@ class TestForwardFlags(_IsolatedServerArgs):
         ):
             self.assertEqual(probe(torch.zeros(())).item(), 24)
         self.assertEqual(probe(torch.zeros(())).item(), 0)
+
+        # The FFN stage (layer_boundary/stage.py) writes this flag on every
+        # layer inside the compiled forward; a ContextVar write breaks the graph.
+        @torch.compile(fullgraph=True, backend="eager", dynamic=False)
+        def write_probe(x):
+            get_forward().set("moe_input_attn_tp_sliced", True)
+            if get_forward().moe_input_attn_tp_sliced:
+                x = x + 32
+            return x
+
+        self.assertIsNone(get_forward().moe_input_attn_tp_sliced)
+        self.assertEqual(write_probe(torch.zeros(())).item(), 32)
+        self.assertTrue(get_forward().moe_input_attn_tp_sliced)
+        get_forward().set("moe_input_attn_tp_sliced", None)
 
     def test_parallel_config_leaves_trace_under_torch_compile(self):
         # Regression: gate helpers such as ``is_dense_ffn_fully_dp()`` read
@@ -2574,11 +2662,11 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
         for path, text in _package_texts():
             if "get_parallel" not in text:
                 continue
-            tree = _ast.parse(text)
+            nodes = list(_ast.walk(_ast.parse(text)))
             relative = path.relative_to(_PACKAGE).as_posix()
             bound = {
                 target.id
-                for node in _ast.walk(tree)
+                for node in nodes
                 if isinstance(node, _ast.Assign)
                 and isinstance(node.value, _ast.Call)
                 and isinstance(node.value.func, _ast.Name)
@@ -2586,7 +2674,7 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
                 for target in node.targets
                 if isinstance(target, _ast.Name)
             }
-            for node in _ast.walk(tree):
+            for node in nodes:
                 if not isinstance(node, _ast.Attribute):
                     continue
                 value = node.value
