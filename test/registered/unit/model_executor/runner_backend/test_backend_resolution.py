@@ -173,7 +173,17 @@ class TestResolveBackendXPU(CustomTestCase):
                     backend_utils.resolve_prefill_backend(runner)
                 cuda_full.assert_not_called()
 
-            # 4. Decode FULL -> FullXPUGraphBackend
+            # 4. Decode BREAKABLE -> BreakableXPUGraphBackend
+            with mock.patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=_make_exec_config(backend=Backend.BREAKABLE),
+            ):
+                decode_bcg = backend_utils.resolve_decode_backend(runner)
+                self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
+                decode_bcg.cleanup()
+
+            # 5. Decode FULL -> FullXPUGraphBackend
             with mock.patch.object(
                 backend_utils,
                 "get_exec",
@@ -183,16 +193,21 @@ class TestResolveBackendXPU(CustomTestCase):
                 self.assertIsInstance(decode_full, FullXPUGraphBackend)
                 decode_full.cleanup()
 
-            # 5. Decode BREAKABLE -> raises ValueError (decode is full-only on XPU)
-            with mock.patch.object(
-                backend_utils,
-                "get_exec",
-                return_value=_make_exec_config(backend=Backend.BREAKABLE),
+            # 6. Decode unsupported backend rejected without touching FullCudaGraphBackend
+            with (
+                mock.patch.object(
+                    backend_utils,
+                    "get_exec",
+                    return_value=_make_exec_config(backend=Backend.TC_PIECEWISE),
+                ),
+                mock.patch.object(backend_utils, "FullCudaGraphBackend") as cuda_full,
             ):
                 with self.assertRaisesRegex(
-                    ValueError, "XPU decode graph only supports 'full'"
+                    ValueError,
+                    "XPU only supports cuda_graph_config decode backends 'full' and 'breakable'",
                 ):
                     backend_utils.resolve_decode_backend(runner)
+                cuda_full.assert_not_called()
 
 
 if __name__ == "__main__":

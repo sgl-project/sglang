@@ -1381,28 +1381,31 @@ class TestXPUGraphMetadata(CustomTestCase):
         finally:
             dynamo_cfg.suppress_errors = saved_suppress
 
-        # 6. Breakable decode is rejected by XPU
+        # 6. Breakable decode routes to BreakableXPUGraphBackend
         from sglang.srt.model_executor.cuda_graph_config import Backend
         from sglang.srt.model_executor.runner_backend import utils as backend_utils
+        from sglang.srt.runtime_context import get_parallel
 
-        with patch.object(
-            backend_utils,
-            "get_exec",
-            return_value=SimpleNamespace(
-                graph=SimpleNamespace(
-                    cuda_graph_config=SimpleNamespace(
-                        decode=SimpleNamespace(backend=Backend.BREAKABLE),
-                        prefill=SimpleNamespace(backend=Backend.BREAKABLE),
+        with (
+            get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)),
+            patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    graph=SimpleNamespace(
+                        cuda_graph_config=SimpleNamespace(
+                            decode=SimpleNamespace(backend=Backend.BREAKABLE),
+                            prefill=SimpleNamespace(backend=Backend.BREAKABLE),
+                        ),
+                        debug_cuda_graph=False,
                     ),
-                    debug_cuda_graph=False,
+                    features=SimpleNamespace(enable_memory_saver=False),
                 ),
-                features=SimpleNamespace(enable_memory_saver=False),
             ),
         ):
-            with self.assertRaisesRegex(
-                ValueError, "XPU decode graph only supports 'full'"
-            ):
-                backend_utils.resolve_decode_backend(runner)
+            decode_bcg = backend_utils.resolve_decode_backend(runner)
+            self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
+            decode_bcg.cleanup()
 
     def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
         import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod
