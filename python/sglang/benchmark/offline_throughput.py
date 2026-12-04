@@ -556,6 +556,11 @@ def cli_main():
 
         return steady_decode(sys.argv[2:])
 
+    if sys.argv[1:2] == ["steady-prefill"]:
+        from sglang.benchmark.steady_prefill import main as steady_prefill
+
+        return steady_prefill(sys.argv[2:])
+
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     BenchArgs.add_cli_args(parser)
