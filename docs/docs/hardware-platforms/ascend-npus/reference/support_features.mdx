@@ -2016,7 +2016,7 @@ If the value is int8, you must also set the environment variable:DEEP_NORMAL_MOD
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-hierarchical-cache`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`False`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Boolean flag. Selected hybrid models support Mamba state caching (see below).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Boolean flag. [Mamba state caching](/docs/advanced_features/hicache_best_practices#storage-and-mamba-state-caching) for selected hybrid models.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
@@ -2058,13 +2058,13 @@ If the value is int8, you must also set the environment variable:DEEP_NORMAL_MOD
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-mem-layout`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`page_first` for DeepSeek-V4<br/>`page_first_kv_split` for other models using the MLA backend<br/>`page_first_direct` for all other models</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`page_first_direct`,<br/> `page_first_kv_split`,<br/> `layer_first_kv_split`,<br/> `page_first`,<br/> `layer_first`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`page_first_direct`,<br/> `page_first_kv_split`,<br/> `layer_first_kv_split`,<br/> `page_first`,<br/> `layer_first`<br/>[Ascend layout resolution](/docs/advanced_features/hicache_best_practices#hicache-on-ascend-npu)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-storage-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`file`, `mooncake`, `npu_memcache`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`file`, `mooncake`, `npu_memcache`<br/>[Ascend L3 setup](/docs/advanced_features/hicache_best_practices#storage-and-mamba-state-caching)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
@@ -2093,20 +2093,6 @@ If the value is int8, you must also set the environment variable:DEEP_NORMAL_MOD
     </tr>
   </tbody>
 </table>
-
-### HiCache defaults on Ascend NPU
-
-The generic CLI defaults for `--hicache-io-backend` and `--hicache-mem-layout` are `kernel` and `page_first`. When you enable HiCache on Ascend NPU, platform initialization selects `kernel_ascend` for I/O. If you omit `--hicache-mem-layout`, it selects the layout shown in the Defaults column above. If you specify a layout, initialization applies these rules.
-
-| Model | How Ascend NPU resolves an explicit `--hicache-mem-layout` |
-| --- | --- |
-| DeepSeek-V4 | Keeps `layer_first`. All other values resolve to `page_first`. |
-| Other models using the MLA backend | `layer_first` and `layer_first_kv_split` resolve to `layer_first_kv_split`. All other values resolve to `page_first_kv_split`. |
-| Other models | All values resolve to `page_first_direct`. |
-
-The layout and storage backend combinations depend on the model and the features enabled. Leave `--hicache-storage-backend` unset for local L2 caching. For L3, see the configuration for the [local file backend](/docs/advanced_features/hicache_best_practices#deployment-with-local-filesystem-backends), [Mooncake Store](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake), or [Ascend MemCache](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/npu_memcache/README.md).
-
-For Mamba state caching, SGLang includes an [NPU L2 test for Kimi-K3](https://github.com/sgl-project/sglang/blob/main/test/manual/hicache/test_npu_kimi_k3_hicache.py) and an [A3 file-backed L3 test for Qwen3.5-0.8B](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/basic_function/HiCache/test_npu_hicache_mamba.py).
 
 ### ModelSlim KV caches in local CPU memory (L2)
 
