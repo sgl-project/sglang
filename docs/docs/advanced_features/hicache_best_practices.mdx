@@ -194,6 +194,7 @@ python3 -m sglang.launch_server \
 or `min_free_space` to enable LRU eviction. For `file`, the extra config takes
 precedence over `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` and
 `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE`.
+Configure these limits for `fast_file` through its extra config.
 
 For a local NVMe or filesystem tier use `fast_file`. It keeps the same on-disk
 page format and adds direct host-buffer I/O for page-first layouts, parallel
