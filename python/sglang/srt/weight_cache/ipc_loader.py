@@ -42,6 +42,7 @@ from .transport import (
     AUTO_BACKEND,
     TORCH_IPC_BACKEND,
     WeightCacheTransportBackend,
+    check_hip_vmm_support,
     check_served_transport,
     get_client_transport_backend,
 )
@@ -655,6 +656,7 @@ class WeightCacheModelLoader(BaseModelLoader):
 
             backend_name = result.get("transport_backend", TORCH_IPC_BACKEND)
             check_served_transport(self.weight_cache_transport, backend_name)
+            check_hip_vmm_support(backend_name, quant_method)
             self._transport_backend = get_client_transport_backend(backend_name)
             result = self._transport_backend.recv_fetch_state_response(sock, result)
             return result

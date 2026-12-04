@@ -82,6 +82,7 @@ from .protocol import (
 from .transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
+    check_hip_vmm_support,
     create_daemon_transport_backend,
     resolve_daemon_transport,
 )
@@ -379,6 +380,7 @@ class WeightCacheDaemon:
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_hip_vmm_support(self.transport_name, quant_method)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.

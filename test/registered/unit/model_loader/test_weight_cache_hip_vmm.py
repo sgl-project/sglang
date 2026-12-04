@@ -1,19 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 import socket
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.utils import hip_vmm_utils as hip
 from sglang.srt.weight_cache import transport, vmm_driver
-from sglang.srt.weight_cache.protocol import recv_msg
+from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError, recv_msg
 from sglang.srt.weight_cache.transport import VmmFdTransportBackend
 from sglang.srt.weight_cache.vmm_driver import HipVmmDriver
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class HipVmmCompatibilityTest(unittest.TestCase):
+    def setUp(self):
+        self.moe = SimpleNamespace(enable_eplb=False)
+        self.enterContext(mock.patch.object(transport, "is_hip", return_value=True))
+        self.enterContext(
+            mock.patch.object(
+                transport, "get_exec", return_value=SimpleNamespace(moe=self.moe)
+            )
+        )
+
+    def test_eplb_cannot_move_read_only_experts(self):
+        self.moe.enable_eplb = True
+        with self.assertRaisesRegex(ValueError, "--enable-eplb"):
+            transport.check_hip_vmm_support("vmm_fd", "")
+        transport.check_hip_vmm_support("torch_ipc", "")
+
+    def test_fp8_normalization_requires_a_matching_post_load_dtype(self):
+        fp8 = SimpleNamespace(is_fp8_fnuz=mock.Mock(return_value=True))
+        with mock.patch.dict(
+            sys.modules, {"sglang.kernels.ops.quantization.fp8_kernel": fp8}
+        ):
+            with self.assertRaisesRegex(
+                UnsupportedQuantForIPCError, "MI300X.*e4m3fnuz"
+            ):
+                transport.check_hip_vmm_support("vmm_fd", "fp8")
+            transport.check_hip_vmm_support("vmm_fd", "")
+            transport.check_hip_vmm_support("torch_ipc", "fp8")
+            with mock.patch.object(transport, "is_hip", return_value=False):
+                transport.check_hip_vmm_support("vmm_fd", "fp8")
+            fp8.is_fp8_fnuz.return_value = False
+            transport.check_hip_vmm_support("vmm_fd", "fp8")
 
 
 class HipDriverTest(unittest.TestCase):

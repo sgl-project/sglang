@@ -14,10 +14,11 @@ from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
 
-from .protocol import send_msg
+from .protocol import UnsupportedQuantForIPCError, send_msg
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
@@ -585,6 +586,30 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
         f"--weight-cache-transport {requested}, or start the engine with "
         f"--weight-cache-transport auto."
     )
+
+
+def check_hip_vmm_support(transport: str, quant_method: str) -> None:
+    if transport != VMM_FD_BACKEND or not is_hip():
+        return
+
+    if get_exec().moe.enable_eplb:
+        raise ValueError(
+            "--enable-eplb moves expert weights in place, but HIP vmm_fd "
+            "maps shared weights read-only. Disable EPLB or the weight cache."
+        )
+
+    if quant_method == "fp8":
+        from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+
+        # The disk loader converts the weights to e4m3fnuz and adjusts the scales.
+        # The IPC loader expects the original e4m3fn dtype.
+        if is_fp8_fnuz():
+            raise UnsupportedQuantForIPCError(
+                "HIP vmm_fd does not support block-wise FP8 weights on gfx94 "
+                "(including MI300X): the loaded e4m3fnuz weights do not match "
+                "the engine's e4m3fn model layout. "
+                "Use --weight-cache-mode off for this configuration."
+            )
 
 
 def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBackend:
