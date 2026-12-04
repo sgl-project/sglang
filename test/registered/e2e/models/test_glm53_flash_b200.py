@@ -1,8 +1,8 @@
-"""B200 per-commit coverage for the GLM-5.3-Flash serving recipes.
+"""B200 per-commit coverage for the GLM-5.3-Flash Low Latency recipe.
 
-Runs the Low Latency and High Throughput TP4 recipes on four B200
-GPUs. All recipes must retain GSM8K accuracy; the Low Latency recipe also
-checks EAGLE speculative acceptance and single-request decode performance.
+Runs the Low Latency TP4 recipe on four B200 GPUs: GSM8K accuracy, EAGLE
+speculative acceptance, and single-request decode performance. The High
+Throughput recipe runs nightly in test_glm53_flash_b200_high_throughput.py.
 """
 
 import unittest
@@ -19,7 +19,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=1068, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-b200")
 
 MODEL_PATH = "zai-org/GLM-5.3-Flash"
 SERVER_LAUNCH_TIMEOUT = 3600
@@ -49,7 +49,7 @@ def _stop_server(process):
         _wait_for_gpu_idle_in_ci(timeout=GPU_IDLE_TIMEOUT)
 
 
-class _GLM53FlashB200Base(CustomTestCase):
+class GLM53FlashB200Base(CustomTestCase):
     server_args: list[str]
 
     @classmethod
@@ -72,7 +72,7 @@ class _GLM53FlashB200Base(CustomTestCase):
 class TestGLM53FlashB200LowLatency(
     SpecDecodingMixin,
     GSM8KMixin,
-    _GLM53FlashB200Base,
+    GLM53FlashB200Base,
 ):
     gsm8k_score_threshold = 0.96
     gsm8k_num_examples = 1319
@@ -94,26 +94,6 @@ class TestGLM53FlashB200LowLatency(
         "1",
         "--speculative-num-draft-tokens",
         "6",
-    ]
-
-
-class TestGLM53FlashB200HighThroughput(
-    GSM8KMixin,
-    _GLM53FlashB200Base,
-):
-    gsm8k_score_threshold = 0.96
-    gsm8k_num_examples = 1319
-    gsm8k_num_threads = 256
-    gsm8k_backend = "sgl_eval"
-    gsm8k_thinking = True
-    gsm8k_max_tokens = 8192
-    gsm8k_temperature = 1.0
-    gsm8k_top_p = 0.95
-    server_args = [
-        *COMMON_SERVER_ARGS,
-        "--attn-dp-size",
-        "4",
-        "--mm-enable-dp-encoder",
     ]
 
 
