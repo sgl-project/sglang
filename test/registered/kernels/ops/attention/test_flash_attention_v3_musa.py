@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 
@@ -133,3 +135,7 @@ def test_musa_fp32_varlen_attention_rejects_paged_attention():
             sinks=None,
             out=None,
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"]))
