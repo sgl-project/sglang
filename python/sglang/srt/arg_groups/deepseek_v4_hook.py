@@ -487,6 +487,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        # LoRA's segments cover every row of the extend; the late layers run its tail.
+        ("LoRA", _lora_requested(cfg)),
         (
             "LoRA without --lora-backend triton_v2",
             lora and cfg.lora_backend != "triton_v2",
