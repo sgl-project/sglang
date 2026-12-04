@@ -611,18 +611,14 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
         )
         attachment = module.StorageAttachment(cache)
         attachment.apply_runtime_config = MagicMock()
-        with patch.object(module, "page_interleave_shard_size", return_value=1):
-            ok, message = attachment.attach("dynamic", "{}")
+        ok, message = attachment.attach("dynamic", "{}")
         self.assertFalse(ok)
         self.assertIn("publishes KV events", message)
         controller.detach_storage_backend.assert_called_once_with()
         attachment.apply_runtime_config.assert_not_called()
         # A failed rollback is reported, not swallowed.
         controller.detach_storage_backend.side_effect = RuntimeError("busy")
-        with (
-            patch.object(module, "page_interleave_shard_size", return_value=1),
-            self.assertLogs(module.logger, "ERROR"),
-        ):
+        with self.assertLogs(module.logger, "ERROR"):
             ok, message = attachment.attach("dynamic", "{}")
         self.assertFalse(ok)
         self.assertIn("still attached", message)
