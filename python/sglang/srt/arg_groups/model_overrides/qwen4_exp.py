@@ -12,7 +12,6 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
@@ -69,16 +68,9 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.ple_offload_embedding is None:
         import torch
 
-        auto_ple_offload = (
+        overrides["ple_offload_embedding"] = (
             platform.is_cuda and model_config_of(server_args).dtype == torch.bfloat16
         )
-        if auto_ple_offload and cfg.ple_offload_backend != "file":
-            if (
-                envs.SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD.get()
-                or _is_small_qwen4_on_large_gpu(text_config, platform)
-            ):
-                auto_ple_offload = False
-        overrides["ple_offload_embedding"] = auto_ple_offload
 
     if platform.is_sm100 and cfg.attention_backend is None:
         sm100_default_attn_backend = "triton"
@@ -118,17 +110,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         logger.info(
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."
-        )
-    if (
-        cfg.qsa_indexer_dtype in ("auto", None)
-        and profile is not None
-        and platform.is_cuda
-        and (platform.is_sm90 or platform.is_sm100)
-        and cfg.kv_cache_dtype in ("auto", None, "fp4_e4m3_block16")
-    ):
-        overrides["qsa_indexer_dtype"] = "fp8_e4m3"
-        logger.info(
-            "Use fp8_e4m3 qsa_indexer_dtype by default for Qwen4-Exp on SM90/SM100"
         )
     if _is_small_qwen4_on_large_gpu(text_config, platform):
         # Avoid speculative_hook's max_running_requests=48 fallback and reserve a

@@ -281,7 +281,6 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "hicache_host_memory_mode",
                     "hicache_size",
                     "max_running_requests",
-                    "qsa_indexer_dtype",
                 }
             ),
         )
@@ -1683,8 +1682,8 @@ class TestQwen4Exp180GBDefaults(CustomTestCase):
         ):
             sa = self._qwen4_args()
             over = _qwen4_exp_overrides(sa, self._qwen4_hf())
-            self.assertEqual(over["ple_offload_embedding"], False)
-            self.assertEqual(over["qsa_indexer_dtype"], "fp8_e4m3")
+            self.assertEqual(over["ple_offload_embedding"], True)
+            self.assertNotIn("qsa_indexer_dtype", over)
             self.assertEqual(over["max_running_requests"], 256)
             self.assertEqual(over["mamba_full_memory_ratio"], 0.4)
             self.assertEqual(over["mamba_radix_cache_strategy"], "extra_buffer_lazy")
@@ -1692,22 +1691,20 @@ class TestQwen4Exp180GBDefaults(CustomTestCase):
             # Every declared key must pass ServerArgs resolvable whitelist validation.
             validate_declarations(sa, [("qwen4_exp", over)])
 
-            # Explicit settings, file backend, non-default kv_cache_dtype, and large H yield.
-            file_over = _qwen4_exp_overrides(
+            # Explicit settings and large hidden_size yield.
+            explicit_over = _qwen4_exp_overrides(
                 self._qwen4_args(
-                    ple_offload_backend="file",
-                    kv_cache_dtype="bfloat16",
                     max_running_requests=128,
                     max_mamba_cache_size=1024,
                     disable_overlap_schedule=True,
                 ),
                 self._qwen4_hf(),
             )
-            self.assertEqual(file_over["ple_offload_embedding"], True)
-            self.assertNotIn("qsa_indexer_dtype", file_over)
-            self.assertNotIn("max_running_requests", file_over)
-            self.assertNotIn("mamba_full_memory_ratio", file_over)
-            self.assertNotIn("mamba_radix_cache_strategy", file_over)
+            self.assertEqual(explicit_over["ple_offload_embedding"], True)
+            self.assertNotIn("qsa_indexer_dtype", explicit_over)
+            self.assertNotIn("max_running_requests", explicit_over)
+            self.assertNotIn("mamba_full_memory_ratio", explicit_over)
+            self.assertNotIn("mamba_radix_cache_strategy", explicit_over)
 
             large_h_over = _qwen4_exp_overrides(
                 self._qwen4_args(), self._qwen4_hf(hidden_size=4096)
@@ -1717,14 +1714,13 @@ class TestQwen4Exp180GBDefaults(CustomTestCase):
             self.assertNotIn("mamba_full_memory_ratio", large_h_over)
             self.assertNotIn("mamba_radix_cache_strategy", large_h_over)
 
-    def test_large_gpu_guard_and_env_kill_switch(self):
+    def test_large_gpu_guard_fallbacks(self):
         import torch
 
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
             _is_small_qwen4_on_large_gpu,
             _qwen4_exp_overrides,
         )
-        from sglang.srt.environ import envs
 
         small_text = SimpleNamespace(hidden_size=2048)
 
@@ -1745,7 +1741,7 @@ class TestQwen4Exp180GBDefaults(CustomTestCase):
                 _is_small_qwen4_on_large_gpu(small_text, SimpleNamespace(is_cuda=True))
             )
 
-        # Below 180 GiB CUDA VRAM keeps auto PLE offload on and skips 180GB defaults.
+        # Below 180 GiB CUDA VRAM skips >=180 GiB defaults.
         with (
             override_platform(is_cuda=True, is_sm90=False, is_sm100=False),
             patch(
@@ -1761,11 +1757,8 @@ class TestQwen4Exp180GBDefaults(CustomTestCase):
             self.assertEqual(under_180["ple_offload_embedding"], True)
             self.assertNotIn("qsa_indexer_dtype", under_180)
             self.assertNotIn("max_running_requests", under_180)
-            with envs.SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD.override(True):
-                disabled_ple = _qwen4_exp_overrides(
-                    self._qwen4_args(), self._qwen4_hf()
-                )
-            self.assertEqual(disabled_ple["ple_offload_embedding"], False)
+            self.assertNotIn("mamba_full_memory_ratio", under_180)
+            self.assertNotIn("mamba_radix_cache_strategy", under_180)
 
 
 if __name__ == "__main__":

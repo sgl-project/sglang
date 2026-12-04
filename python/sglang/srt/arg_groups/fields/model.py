@@ -299,7 +299,6 @@ class Model(msgspec.Struct):
                 "with fp8 GEMMs (CUDA SM90+). The main KV cache is unaffected."
             ),
             choices=["auto", "bfloat16", "fp8_e4m3"],
-            resolvable=True,
         ),
     ] = "auto"
     modelopt_quant: A[
