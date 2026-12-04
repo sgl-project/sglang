@@ -109,6 +109,10 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     mm_feature_fields = frozenset(
         {"pixel_values", "pixel_values_videos", "input_features"}
     )
+    # As sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor for the
+    # same family: a video decode or resize that runs out of GPU memory retries
+    # on CPU instead of failing the request.
+    retry_on_cpu_after_gpu_oom = True
 
     # Adapted from sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor.__init__;
     # token IDs go to mm_token_expansion_params instead of MultimodalSpecialTokens.
@@ -243,7 +247,11 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 processor_kwargs,
                 image_factor=image_factor,
             )
-        frames, metadata = preprocess_video_sync(video, video_config=item_video_config)
+        frames, metadata = preprocess_video_sync(
+            video,
+            video_config=item_video_config,
+            retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+        )
         if metadata is None:
             metadata = video_metadata
         if metadata is not None:
@@ -345,7 +353,10 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     ):
         video_processor = processor.video_processor
         frames, metadata = preprocess_qwen3_vl_video_sync(
-            video, image_factor=image_factor, video_config=item_video_config
+            video,
+            image_factor=image_factor,
+            video_config=item_video_config,
+            retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
         )
         processor_kwargs = {
             key: value

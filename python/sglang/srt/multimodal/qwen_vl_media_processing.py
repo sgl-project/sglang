@@ -150,10 +150,55 @@ def smart_nframes(
     return nframes
 
 
+def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
+    """Decode frames, retrying on CPU after a CUDA failure when enabled.
+
+    RuntimeError is broader than CUDA OOM: the NVDEC failure is a plain
+    RuntimeError from torchcodec's C++ layer.  Only retry when the decoder
+    was configured for CUDA; a non-CUDA failure (corrupted video, decord)
+    re-raises.
+    """
+    try:
+        return vr.get_frames_as_tensor(indices)
+    except RuntimeError as e:
+        if not retry_on_cpu_after_gpu_oom or (
+            getattr(vr, "_tc_kwargs", {}).get("device") != "cuda"
+        ):
+            raise
+        logger.warning(
+            "CUDA video decoding failed, falling back to CPU. error=%s, frames=%d",
+            e,
+            len(indices),
+        )
+    # Outside the except block: the exception's traceback is released,
+    # so the failed attempt's GPU tensors can be freed.
+    torch.cuda.empty_cache()
+    vr = VideoDecoderWrapper(vr._source, device="cpu")
+    return vr.get_frames_as_tensor(indices)
+
+
+def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
+    """Resize frames, retrying on CPU after a GPU OOM when enabled."""
+    try:
+        return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
+    except torch.cuda.OutOfMemoryError:
+        if not retry_on_cpu_after_gpu_oom:
+            raise
+        logger.warning(
+            "GPU video resize ran out of memory (%s -> %s), retrying on CPU",
+            tuple(video.shape),
+            size,
+        )
+    video = video.cpu()
+    torch.cuda.empty_cache()
+    return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
+
+
 def preprocess_video_sync(
     vr,
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
+    retry_on_cpu_after_gpu_oom: bool = False,
 ) -> tuple[torch.Tensor, dict | None]:
     # preprocessed video
     is_video_obj = isinstance(vr, VideoDecoderWrapper)
@@ -169,7 +214,7 @@ def preprocess_video_sync(
     idx = np.linspace(0, total_frames - 1, num=nframes, dtype=np.int64)
     idx = np.unique(idx)
 
-    video = vr.get_frames_as_tensor(idx.tolist())
+    video = _decode_frames(vr, idx.tolist(), retry_on_cpu_after_gpu_oom)
 
     video = video.permute(0, 3, 1, 2)  # NHWC -> TCHW
 
@@ -208,9 +253,10 @@ def preprocess_video_sync(
             max_pixels=max_pixels,
         )
     smart_resize_time = time.perf_counter()
-    video = torchvision.transforms.functional.resize(
+    video = _resize_frames(
         video,
         [resized_height, resized_width],
+        retry_on_cpu_after_gpu_oom,
         interpolation=InterpolationMode.BILINEAR,
     )
     if not is_cpu() and video.device.type == "cpu":
@@ -259,7 +305,10 @@ def qwen3_vl_video_pixel_limits(image_factor: int) -> dict[str, float]:
 # Adapted from qwen-vl-utils 0.0.14 vision_process.fetch_video (Apache-2.0),
 # decoding with the given VideoDecoderWrapper.
 def preprocess_qwen3_vl_video_sync(
-    vr: VideoDecoderWrapper, image_factor: int, video_config: dict
+    vr: VideoDecoderWrapper,
+    image_factor: int,
+    video_config: dict,
+    retry_on_cpu_after_gpu_oom: bool = False,
 ) -> tuple[torch.Tensor, dict]:
     """Sampled, resized TCHW float frames and their metadata for the Qwen3-VL family.
 
@@ -271,7 +320,8 @@ def preprocess_qwen3_vl_video_sync(
         video_config, total_frames=total_frames, video_fps=video_fps
     )
     indices = torch.linspace(0, total_frames - 1, nframes).round().long().tolist()
-    video = vr.get_frames_as_tensor(indices).permute(0, 3, 1, 2)
+
+    video = _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom).permute(0, 3, 1, 2)
 
     nframes, _, height, width = video.shape
     factor_area = image_factor * image_factor
@@ -299,9 +349,10 @@ def preprocess_qwen3_vl_video_sync(
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
-    video = torchvision.transforms.functional.resize(
+    video = _resize_frames(
         video,
         [resized_height, resized_width],
+        retry_on_cpu_after_gpu_oom,
         interpolation=InterpolationMode.BICUBIC,
         antialias=True,
     ).float()

@@ -193,9 +193,13 @@ async def preprocess_video(
     vr,
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
+    retry_on_cpu_after_gpu_oom: bool = False,
 ):
     return preprocess_video_sync(
-        vr, image_factor=image_factor, video_config=video_config
+        vr,
+        image_factor=image_factor,
+        video_config=video_config,
+        retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
     )
 
 
@@ -1035,7 +1039,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         video_metadata = None
         if base_output.videos and not isinstance(base_output.videos[0], dict):
             videos_processed = [
-                await preprocess_video(video, video_config=self.video_config)
+                await preprocess_video(
+                    video,
+                    video_config=self.video_config,
+                    retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+                )
                 for video in base_output.videos
             ]
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
