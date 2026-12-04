@@ -864,7 +864,7 @@ class LogitsProcessor(nn.Module):
             logits_metadata=logits_metadata,
             skip_chunking_for_dp_attn=(
                 self.do_tensor_parallel_all_gather_dp_attn
-                or (self._is_lm_head_vp(lm_head) and get_parallel().attn_dp_size > 1)
+                or (self._is_lm_head_vp(lm_head) and self._vp_spans_dp_replicas())
             ),
         )
 
@@ -878,10 +878,28 @@ class LogitsProcessor(nn.Module):
         return logits_output
 
     def _is_lm_head_vp(self, lm_head: VocabParallelEmbedding) -> bool:
+        if self.lm_head_vp_group is None:
+            return False
+        if isinstance(lm_head, VocabParallelEmbedding):
+            return lm_head.tp_group is self.lm_head_vp_group
+        from sglang.srt.lora.layers import ParallelLMHeadWithLoRA
+
+        if (
+            isinstance(lm_head, ParallelLMHeadWithLoRA)
+            and isinstance(lm_head.base_layer, VocabParallelEmbedding)
+            and lm_head.base_layer.tp_group is self.lm_head_vp_group
+        ):
+            raise ValueError(
+                "SGLANG_LM_HEAD_VP_SIZE > 1 is not supported with LoRA on lm_head."
+            )
+        return False
+
+    def _vp_spans_dp_replicas(self) -> bool:
+        parallel = get_parallel()
         return (
             self.lm_head_vp_group is not None
-            and isinstance(lm_head, VocabParallelEmbedding)
-            and lm_head.tp_group is self.lm_head_vp_group
+            and parallel.attn_dp_size > 1
+            and self.lm_head_vp_group.world_size > parallel.attn_tp_size
         )
 
     def _verify_vocab_shard(
@@ -1244,8 +1262,7 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         vp_group = self.lm_head_vp_group
         local_num_tokens = hidden_states.shape[0]
-        is_dp_attn = get_parallel().attn_dp_size > 1
-        if not is_dp_attn:
+        if not self._vp_spans_dp_replicas():
             if local_num_tokens == 0:
                 full_logits = torch.empty(
                     (0, self.vocab_size),
@@ -1271,10 +1288,24 @@ class LogitsProcessor(nn.Module):
                     )
                 max_num_tokens = local_num_tokens
             else:
-                num_t = torch.tensor(
-                    [local_num_tokens], dtype=torch.int64, device=hidden_states.device
-                )
-                max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
+                counts = logits_metadata.global_num_tokens_for_logprob_cpu
+                parallel = get_parallel()
+                vp_size = vp_group.world_size
+                if (
+                    counts is not None
+                    and len(counts) == parallel.attn_dp_size
+                    and counts[parallel.attn_dp_rank] == local_num_tokens
+                ):
+                    dp_per_vp = vp_size // parallel.attn_tp_size
+                    dp_start = (parallel.attn_dp_rank // dp_per_vp) * dp_per_vp
+                    max_num_tokens = int(max(counts[dp_start : dp_start + dp_per_vp]))
+                else:
+                    num_t = torch.tensor(
+                        [local_num_tokens],
+                        dtype=torch.int64,
+                        device=hidden_states.device,
+                    )
+                    max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
             if max_num_tokens == 0:
                 return torch.empty(
                     (0, self.vocab_size),
@@ -2125,6 +2156,11 @@ def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
         if isinstance(module, LogitsProcessor) and module.logits_gatherer_pending
     ]
     heads = [module for module in model.modules() if isinstance(module, ParallelLMHead)]
+    vp_group = get_lm_head_vp_group()
+    if heads and vp_group is not None:
+        heads = [head for head in heads if head.tp_group is not vp_group]
+        if not heads:
+            return 0
     if not heads:
         # Tied word embeddings project through the input embedding.
         heads = [
