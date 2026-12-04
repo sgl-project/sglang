@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -87,6 +88,7 @@ from sglang.srt.mem_cache.kv.plan import (
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -187,6 +189,10 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
+# A drain is an object gather over the attention groups whatever its size,
+# so residency events coalesce this long instead of gathering every step.
+_STORAGE_KV_EVENT_DRAIN_INTERVAL_S = 0.1
+
 
 class _OngoingWriteThrough(NamedTuple):
     """Tracks an in-flight D→H write-through operation."""
@@ -220,6 +226,7 @@ class _OngoingPrefetch(NamedTuple):
     operation: PrefetchOperation
     anchor_lock_params: DecLockRefParams
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    rotation_base: Optional[int] = None
 
 
 class UnifiedRadixCache(BasePrefixCache):
@@ -231,6 +238,15 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Joins the per-shard residency of a backend that publishes KV events;
+    # set by _init_storage_kv_events for a backend configured at launch.
+    _storage_event_reducer: Optional[StorageEventReducer] = None
+    # Whether the reducer joins this rank's shard; a replica's pages go unread.
+    _storage_kv_event_shard_in_range: bool = False
+    # When this rank last drained; the first pending events are due at once.
+    _storage_events_drained_at: float = float("-inf")
+    # The attention groups the drain gathers over, resolved on first use.
+    _storage_event_groups: Optional[list] = None
 
     def __init__(
         self,
@@ -611,6 +627,7 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_extra_config=storage_extra_config,
             storage_prefetch_threshold=storage_prefetch_threshold,
         )
+        self._init_storage_kv_events()
         # Tag HiCache enablement on the TreeCore.
         if self.cache_controller is not None:
             self.tree_core.set_hicache_enabled()
@@ -793,6 +810,47 @@ class UnifiedRadixCache(BasePrefixCache):
             and controller.storage_backend is not None
             and controller.storage_backend.consumes_kv_hints()
         )
+
+    def _init_storage_kv_events(self) -> None:
+        cc = self.cache_controller
+        backend = cc.storage_backend if cc is not None else None
+        if backend is None or not backend.publishes_kv_events:
+            return
+        if self.pp_size > 1 or self.cache_controller.storage_config.dcp_size > 1:
+            # PP tickets/placeholders carry no event metadata or column,
+            # and the shard math assumes one tree page per published block.
+            raise ValueError(
+                "A HiCache storage backend that publishes KV events requires "
+                "--pp-size 1 and no decode context parallelism."
+            )
+        in_range = backend.kv_event_shard < backend.kv_event_shard_count
+        if self.tree_core.kv_events.enabled and not in_range:
+            # The publisher's own pages are the identities it publishes.
+            raise ValueError(
+                "The rank that publishes KV events must report an in-range "
+                "kv_event_shard."
+            )
+        # Fixed for the worker's lifetime: runtime attach of a publisher is rejected.
+        self._storage_event_reducer = StorageEventReducer(backend.kv_event_shard_count)
+        self._storage_kv_event_shard_in_range = in_range
+        self.tree_core.keep_request_cache_salt()
+
+    @property
+    def storage_kv_events_enabled(self) -> bool:
+        """Whether the launch-time storage backend publishes its own residency."""
+        return (
+            self._storage_event_reducer is not None
+            and self.cache_controller.storage_backend is not None
+        )
+
+    @property
+    def builds_storage_kv_event_metadata(self) -> bool:
+        """Whether this rank's backup and prefetch IO carries page identities."""
+        return self.storage_kv_events_enabled and self._storage_kv_event_shard_in_range
+
+    def storage_kv_event_metadata(self, node_id: NodeId) -> dict:
+        """The node's storage page identities, for a backend that publishes them."""
+        return self.tree_core.storage_event_metadata(node_id)
 
     @rank_consensus(
         same_params=["len(params.key)"],
@@ -1685,9 +1743,35 @@ class UnifiedRadixCache(BasePrefixCache):
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         is_finished = req.finished()
+        previous_prefix_len = req.kv.cache_protected_len
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
+            if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
+                self._touch_prompt_checkpoint(req, previous_prefix_len)
             self._release_request_mamba(req)
+
+    def _touch_prompt_checkpoint(self, req: Req, checkpoint_len: int) -> None:
+        # A follow-up needs the window at the prefill checkpoint, even when
+        # decode finishes before it has another state to insert.
+        prompt = RadixKey(
+            req.origin_input_ids,
+            req.extra_key,
+            is_bigram=self.tree_core.is_eagle,
+            cache_salt=req.cache_salt,
+        )
+        prompt_len = len(prompt)
+        if checkpoint_len < req.kv.cache_protected_len <= prompt_len:
+            # The final insert already refreshed a later checkpoint in the prompt.
+            return
+        if checkpoint_len > prompt_len:
+            # Re-prefill after retraction can include output. Walk back to an
+            # existing boundary so touching the prompt cannot split a node.
+            (path,) = self.tree_core.collect_path_info([req.last_node])
+            checkpoint_len = max(
+                (n.path_end for n in path if n.path_end <= prompt_len), default=0
+            )
+        if checkpoint_len:
+            self.touch_prefix(prompt[:checkpoint_len])
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree
@@ -2675,12 +2759,17 @@ class UnifiedRadixCache(BasePrefixCache):
         aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
+        # Passed only when this shard publishes, keeping every other call shape.
+        event_kwargs = {}
+        if self.builds_storage_kv_event_metadata:
+            event_kwargs["kv_event_metadata"] = self.storage_kv_event_metadata(node_id)
         operation_id = self.cache_controller.write_storage(
             spec.host_value,
             spec.token_ids,
             spec.hash_value,
             spec.prefix_keys,
             extra_pools=aux_xfers or None,
+            **event_kwargs,
         )
         self.ongoing_backup[operation_id] = (
             node_id,
@@ -2729,6 +2818,31 @@ class UnifiedRadixCache(BasePrefixCache):
                 ),
             )
         return metadata
+
+    def _uses_sharded_storage(self) -> bool:
+        config = getattr(self.cache_controller, "storage_config", None)
+        return isinstance(config, HiCacheStorageConfig) and config.kv_sharded_store
+
+    def _prefetch_rotation_base(
+        self, anchor_node_id: NodeId, prefetch_key: RadixKey
+    ) -> Optional[int]:
+        """Logical-page KV sharding: the rotation an L3 prefetch's host bounce is
+        drawn in. A chain keeps its anchor's base; a root anchor adopts a chain
+        that took the prefix since issue, else starts one seeded like a new
+        extend. None when sharding is off."""
+        if not self._uses_sharded_storage():
+            return None
+        tree_core = self.tree_core
+        if tree_core.is_root(anchor_node_id):
+            base = tree_core.rotation_base_below(anchor_node_id, prefetch_key)
+            return (
+                self.token_to_kv_pool_allocator.least_full_class()
+                if base is None
+                else base
+            )
+        base = tree_core.rotation_base_of(anchor_node_id)
+        assert base is not None, "a sharded chain node carries a rotation base"
+        return base
 
     def query_storage_hit_length(
         self,
@@ -2913,6 +3027,19 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
+        # Built after the hit query, from its hit page keys; passed only when
+        # this shard publishes, keeping every other call shape.
+        event_kwargs = {}
+        if self.builds_storage_kv_event_metadata:
+            recorder, page_size = self.tree_core.kv_events, self.page_size
+            event_kwargs["kv_event_metadata_builder"] = lambda keys: (
+                recorder.prefetch_storage_metadata(
+                    prefetch_key[: len(keys) * page_size],
+                    matched_prefix_tokens,
+                    last_hash,
+                    storage_keys=keys,
+                )
+            )
         submission = self.cache_controller.submit_prefetch(
             request,
             prefetch_key,
@@ -2924,6 +3051,7 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_read_metadata=self._storage_read_metadata(
                 kv_hints, prefetch_key, matched_prefix_tokens, last_hash
             ),
+            **event_kwargs,
         )
         operation = submission.operation
         if operation is None:
@@ -3225,6 +3353,7 @@ class UnifiedRadixCache(BasePrefixCache):
             _,
             anchor_lock_params,
             comp_xfers,
+            rotation_base,
         ) = self.ongoing_prefetch[request]
 
         # All PP/TP ranks will get the same `min_completed_tokens`, because `completed_tokens`
@@ -3256,12 +3385,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, completed_tokens, hash_value
             )
 
-        fetched_key = prefetch_key[:completed_tokens]
         insert_result = self.tree_core.insert_host(
             last_host_node_id,
-            fetched_key,
+            prefetch_key[:completed_tokens],
             host_indices[:completed_tokens],
             hash_value[: completed_tokens // self.page_size],
+            rotation_base=rotation_base,
         )
 
         # Apply the host-insert walk's actions before the transfer commit.
@@ -3960,12 +4089,20 @@ class UnifiedRadixCache(BasePrefixCache):
             # shortened recovery boundary may be invalid in storage; only
             # full-only models may truncate the prefix to fit host capacity.
             allow_partial = not info.comp_xfers
+            rotation_base = self._prefetch_rotation_base(
+                info.anchor_node_id, info.prefetch_key
+            )
             host_indices, alloc_len = cc.allocate_storage_hit(
                 operation,
                 hit_tokens,
                 allow_partial=allow_partial,
                 min_tokens=self.prefetch_threshold if allow_partial else hit_tokens,
                 evict_host=self.evict_host,
+                start_owner=(
+                    rotation_base + operation.storage_start // self.page_size
+                    if rotation_base is not None
+                    else None
+                ),
             )
             if host_indices is None:
                 self._finish_storage_prefetch(
@@ -4000,7 +4137,9 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.storage_hit_count = alloc_len
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
-            self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            self.ongoing_prefetch[request] = info._replace(
+                host_indices=host_indices, rotation_base=rotation_base
+            )
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -4400,9 +4539,27 @@ class UnifiedRadixCache(BasePrefixCache):
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
         digest = self._hicache_sync_digest()
+        # Publishing backends add a 0/1 column, 0 when this rank's events are due;
+        # its MIN is 0 iff any rank is due, so all ranks enter the same drain.
+        event_column = ()
+        if self.storage_kv_events_enabled:
+            # Coalesce for an interval, unless the drain needs no collective.
+            due = self.cache_controller.storage_backend.pending_kv_events() and (
+                not self._storage_event_gather_groups()
+                or time.monotonic() - self._storage_events_drained_at
+                >= _STORAGE_KV_EVENT_DRAIN_INTERVAL_S
+            )
+            event_column = (0 if due else 1,)
+        counts_end = 2 + len(storage_queue_sizes)
         exchange = self._shm_count_exchange()
         if exchange is not None:
-            values = [write_acks, load_acks, *storage_queue_sizes, *fold_u64(digest)]
+            values = [
+                write_acks,
+                load_acks,
+                *storage_queue_sizes,
+                *event_column,
+                *fold_u64(digest),
+            ]
             # Storage adds a count per extra host pool; a row wider than the table
             # takes the gloo reduce below.
             if len(values) <= exchange.width:
@@ -4412,12 +4569,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     "prefetches diverged across TP ranks"
                 )
                 mins = [min(col) for col in zip(*rows)]
-                return mins[0], mins[1], tuple(mins[2:-2]), extra_pool_names
+                if event_column and mins[counts_end] == 0:
+                    self._drain_storage_kv_events()
+                return mins[0], mins[1], tuple(mins[2:counts_end]), extra_pool_names
         ready_counts = torch.tensor(
             [
                 write_acks,
                 load_acks,
                 *storage_queue_sizes,
+                *event_column,
                 digest,
                 -digest,
             ],
@@ -4434,10 +4594,12 @@ class UnifiedRadixCache(BasePrefixCache):
             "write_back duplicate-reclaim victims or live storage prefetches "
             "diverged across PP/TP ranks"
         )
+        if event_column and count_values[counts_end] == 0:
+            self._drain_storage_kv_events()
         return (
             count_values[0],
             count_values[1],
-            tuple(count_values[2:-2]),
+            tuple(count_values[2:counts_end]),
             extra_pool_names,
         )
 
@@ -4457,7 +4619,73 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
-        return get_shm_exchange(group, "hicache", multihost=True)
+        # A publishing backend's event column makes a dense storage row 9 wide.
+        width = 8 + int(self.storage_kv_events_enabled)
+        return get_shm_exchange(group, "hicache", multihost=True, width=width)
+
+    def _storage_event_gather_groups(self) -> list:
+        """The attention groups the storage KV event drain gathers over.
+
+        Empty when one shard holds every published page: the publisher keeps
+        its own batch, with no collective.
+        """
+        if self._storage_event_groups is None:
+            groups = [
+                group
+                for group in (self.attn_cp_group, self.attn_tp_group)
+                if group is not None
+                and torch.distributed.get_world_size(group=group) > 1
+            ]
+            if not groups and self.tp_world_size > 1:
+                groups = [self.tp_group]
+            if self._storage_event_reducer.shard_count == 1:
+                groups = []
+            self._storage_event_groups = groups
+        return self._storage_event_groups
+
+    def _drain_storage_kv_events(self) -> None:
+        """Join every attention shard's backend residency into published events.
+
+        Every rank calls it in the same sync step. It gathers this DP
+        replica's attention groups to the rank that publishes KV events (CP
+        first, then TP among CP rank 0); a rank that is not a group's root
+        drops out after sending. Other shards send compact page rows; the
+        publisher keeps its own events, whose identities it publishes.
+        """
+        self._storage_events_drained_at = time.monotonic()
+        backend = self.cache_controller.storage_backend
+        reducer = self._storage_event_reducer
+        events = backend.take_kv_events()
+        publishes = self.tree_core.kv_events.enabled
+        # The publisher, group rank 0 of every gather, reduces its own shard
+        # from its events, and replicas of a shard are out of range: both send
+        # nothing.
+        # One shard has no other to compare identity digests with.
+        digests = reducer.shard_count > 1
+        batches = (
+            {backend.kv_event_shard: page_rows(events, digests=digests)}
+            if not publishes and backend.kv_event_shard < reducer.shard_count
+            else {}
+        )
+        for group in self._storage_event_gather_groups():
+            root = torch.distributed.get_global_rank(group, 0)
+            gathered = (
+                [None] * torch.distributed.get_world_size(group=group)
+                if torch.distributed.get_rank() == root
+                else None
+            )
+            torch.distributed.gather_object(batches, gathered, dst=root, group=group)
+            if gathered is None:
+                return
+            batches = {
+                shard: rows for batch in gathered for shard, rows in batch.items()
+            }
+        if not publishes:
+            return
+        for event in reducer.update(
+            batches, local_shard=backend.kv_event_shard, local_events=events
+        ):
+            self.tree_core.kv_events.enqueue(event)
 
     def _can_fence_write_back_on_streams(self) -> bool:
         # Freed slots must only be rewritten in current/forward/load stream
