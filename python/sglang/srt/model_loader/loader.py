@@ -28,7 +28,6 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
-    Collection,
     Dict,
     Generator,
     Iterable,
@@ -505,7 +504,7 @@ class DefaultModelLoader(BaseModelLoader):
         """The model configuration (for checking architecture, etc)."""
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
-        skip_weight_names: Collection[str] = frozenset()
+        skip_weight_names: frozenset[str] = frozenset()
         """Raw checkpoint keys explicitly supplied by another source for this load."""
 
         def __post_init__(self) -> None:
@@ -517,7 +516,7 @@ class DefaultModelLoader(BaseModelLoader):
             model_config: ModelConfig,
             model,
             *,
-            skip_weight_names: Collection[str] = frozenset(),
+            skip_weight_names: Iterable[str] = frozenset(),
         ):
             return cls(
                 model_config.model_path,
@@ -531,7 +530,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
-                skip_weight_names=skip_weight_names,
+                skip_weight_names=normalize_skip_weight_names(skip_weight_names),
             )
 
     @dataclasses.dataclass(frozen=True)

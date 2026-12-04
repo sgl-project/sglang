@@ -1345,8 +1345,11 @@ def _drop_file_cache_after_load(path: str) -> None:
 
 
 def normalize_skip_weight_names(skip_weight_names: Iterable[str]) -> frozenset[str]:
+    if type(skip_weight_names) is frozenset and not skip_weight_names:
+        return skip_weight_names
+
     error = "skip_weight_names must be an iterable of strings"
-    if isinstance(skip_weight_names, (str, bytes)):
+    if isinstance(skip_weight_names, (str, bytes, bytearray, memoryview)):
         raise TypeError(error)
     try:
         names = (
