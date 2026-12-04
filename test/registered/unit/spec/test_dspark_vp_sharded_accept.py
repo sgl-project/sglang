@@ -48,14 +48,12 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
 
         dev = torch.device("cuda")
         torch.manual_seed(0)
-        bs, slots, vocab, n_shards = 4, 6, 128, 4
-        width = vocab // n_shards
+        bs, slots, vocab = 4, 6, 128
         cands = torch.randint(0, vocab, (bs, slots), device=dev)
         target = torch.randn(bs * slots, vocab, dtype=torch.bfloat16, device=dev)
         draft = torch.randn(bs, slots - 1, vocab, dtype=torch.bfloat16, device=dev)
         temps = torch.tensor([0.7, 1.0, 0.0, 0.9], dtype=torch.float32, device=dev)
-        key = torch.tensor([123, 456], dtype=torch.uint32, device=dev)
-        offset = torch.tensor([0], dtype=torch.int64, device=dev)
+        offset = torch.tensor(0, dtype=torch.int64, device=dev)
 
         def _gather_full(local_stats: torch.Tensor) -> torch.Tensor:
             self.assertEqual(local_stats.shape[1], 8)
@@ -69,7 +67,7 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
             vocab_start=0,
             width=vocab,
             gather_stacked=_gather_full,
-            key=key,
+            key=123,
             offset=offset,
             target_sharded=False,
         )
@@ -81,7 +79,7 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
             vocab_start=0,
             width=vocab,
             gather_stacked=_gather_full,
-            key=key,
+            key=123,
             offset=offset,
             target_sharded=True,
         )
