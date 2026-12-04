@@ -253,7 +253,7 @@ def tensor_from_pointer(
     device_id: int,
 ) -> torch.Tensor:
     """Use non-owning storage; the caller controls the underlying pages' lifetime."""
-    device = torch.device("cuda", device_id)
+    device = current_platform.get_device(device_id)
     storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
     if shape is None:
         shape = (nbytes,)
