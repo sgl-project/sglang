@@ -1835,6 +1835,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # QSA decode, verify and draft attention on SM90 with a bf16 KV pool: FA3 paged
+    # attention over the pool (page size 1) instead of packing the selected rows.
+    SGLANG_ENABLE_QSA_FA3_PAGED_DECODE = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
