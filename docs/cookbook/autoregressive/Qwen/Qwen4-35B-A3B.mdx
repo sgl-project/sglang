@@ -39,7 +39,7 @@ docker pull lmsysorg/sglang:qwen4
 ```
 
 ```bash AMD (MI350X / MI355X)
-docker pull lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-qwen4
+docker pull lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-Qwen4
 ```
 
 For how to launch the image, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with what the command generator below produces.
@@ -141,11 +141,12 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 ### 2.3 AMD MI350X / MI355X
 
-- **AITER stack.** The recipe sets `SGLANG_USE_AITER=1`, `SGLANG_USE_AITER_UNIFIED_ATTN=1`, `AITER_FLYDSL_FORCE=1`, and `AITER_ONLINE_TUNE=0`, plus `--attention-backend aiter` and `--linear-attn-verify-backend aiter`, so both the full-attention and GDN verify paths run on AITER. `SGLANG_MAMBA_SSM_DTYPE=bfloat16` keeps the GDN recurrent state in BF16.
+- **AITER stack.** The recipe sets `SGLANG_USE_AITER=1`, `SGLANG_USE_AITER_UNIFIED_ATTN=1`, `AITER_FLYDSL_FORCE=1`, `AITER_ONLINE_TUNE=0`, and `HSA_COREDUMP_PATTERN=/dev/null`, plus `--attention-backend aiter` and `--linear-attn-verify-backend aiter`, so both the full-attention and GDN verify paths run on AITER. `SGLANG_MAMBA_SSM_DTYPE=bfloat16` keeps the GDN recurrent state in BF16.
 - **Tuned MoE / FlyDSL tables.** If you have a tuned AITER fused-MoE table and a precompiled FlyDSL cache for this checkpoint's BF16 MoE shape, point `AITER_CONFIG_FMOE` and `FLYDSL_RUNTIME_CACHE_DIR` at them. Without them, AITER falls back to its online defaults, which can pick slightly different MoE GEMM kernels.
 - **Serving limits.** The recipe sets `--max-running-requests 32` with a matching CUDA-graph decode batch of 32, disables the radix cache, and caps the context at 262,144 tokens. Drop `--disable-radix-cache` if your workload reuses prefixes.
 - **Working directory.** A working directory that contains an `aiter/` or `sglang/` checkout shadows the installed packages. Start the server from an empty directory such as `/tmp`.
 - **Speculative decoding.** The recipe ships with the **MTP** strategy only, using the in-checkpoint MTP head through `--speculative-algorithm EAGLE` (3 steps / top-k 1 / 4 draft tokens).
+- **Launching the image.** [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker) covers NVIDIA hosts (`--gpus all`). On AMD, copy the **Docker** output of the command generator above instead: it already adds `--device=/dev/kfd --device=/dev/dri --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined`, `--ipc=host`, and the `sglang serve` command.
 
 ### 2.4 Zhenwu PPU (M890 / 810E)
 
