@@ -125,15 +125,16 @@ def _write_dsv41_bf16_rows(buf, loc, cache):
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     """NPU DeepSeek-V4.1 KV pool.
 
-    A3 stores unquantized BF16 rows. A5 rows are fully quantized by
-    ``kv_compress_epilog_v2`` (no bf16 RoPE tail), so
-    the row width and store dtype come from :class:`NPUDSV4KVLayout`.
-    ``V41_SWA_FP8`` is the model-wide window/main pool (FP8 E4M3 group 32, 544 B)
-    and ``V41_CMP_FP4`` one ratio's compressed pool (FP4 E2M1 group 16, 320 B,
-    whose page holds ``page_size // ratio`` rows so its page id lines up with the
-    full page id). The ratio-1 compressed pool keeps the global page size like the
-    window pool but still takes the compressed row format, pre-tagged through
-    ``DSV4NPUTokenToKVPool.compressed_kv_layout()``.
+    A3 stores unquantized BF16 rows. A5 rows are fully quantized with no bf16
+    RoPE tail, so the row width and store dtype come from
+    :class:`NPUDSV4KVLayout`. ``V41_SWA_FP8`` is the model-wide window/main
+    pool (FP8 E4M3 + UE8M0 scales, 528 B, written by
+    ``_write_dsv41_e8m0_kv``) and ``V41_CMP_FP4`` one ratio's compressed pool
+    (FP4 E2M1 + E4M3 scales, 288 B, written by the vendored FlashMLA store;
+    whose page holds ``page_size // ratio`` rows so its page id lines up with
+    the full page id). The ratio-1 compressed pool keeps the global page size
+    like the window pool but still takes the compressed row format, pre-tagged
+    through ``DSV4NPUTokenToKVPool.compressed_kv_layout()``.
     """
 
     def __init__(
@@ -1017,9 +1018,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             if not is_npu_arch35():
                 _write_dsv41_bf16_rows(buf, loc, cache)
                 return
-            # A V4.1 window row is FP8 E4M3 group 32 (544 B), not the V4 584-byte
-            # arch35 row: the ds41 attention op reads ori_kv with all head_dim values
-            # quantized and 16 BF16 scales per 512 (DSL README L184-L189).
+            # A V4.1 window row is FP8 E4M3 + UE8M0 scales (528 B), not the V4
+            # 584-byte arch35 row: the attention kernels read ori_kv with all
+            # head_dim values quantized and one ue8m0 scale byte per 32.
             self._write_dsv41_packed_kv(
                 buf=buf, loc=loc, cache=cache, layout=pool.layout
             )
@@ -1073,11 +1074,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """Quantize ``cache`` (bf16, last dim ``qk_nope + qk_rope``) into a V4.1
         pool row at flat token positions ``loc``.
 
-        ``kv_compress_epilog_v2`` quantizes every head_dim value (no bf16 RoPE
-        tail, unlike the V4 ``_write_arch35_packed_kv``), so RoPE must already be
-        applied by the caller. ``layout`` selects the side: window/``ori_kv`` is
-        ``mxfp8_bf16`` group 32 (544 B), compressed/``cmp_kv`` is ``mxfp4_bf16``
-        group 16 (320 B).
+        Every head_dim value is quantized (no bf16 RoPE tail, unlike the V4
+        ``_write_arch35_packed_kv``), so RoPE must already be applied by the
+        caller. Both A5 sides have native writers: window/``ori_kv`` is
+        ``_write_dsv41_e8m0_kv`` (528 B), compressed/``cmp_kv`` is the vendored
+        FlashMLA store kernel (288 B).
         """
         cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if cache.shape[-1] != cache_dim:
@@ -1099,16 +1100,32 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
             )
             return
-        quant_mode, quant_group_size = layout.quant
-        kv_compress_epilog_v2(
-            buf.view(-1, buf.shape[-1]),
-            cache_2d,
-            slot_mapping,
-            quant_group_size=quant_group_size,
-            quant_mode=quant_mode,
-            round_scale=True,
-            x_scale=1.0,
+        if layout is NPUDSV4KVLayout.V41_CMP_FP4:
+            self._write_dsv41_fp4_kv(
+                buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
+            )
+            return
+        assert layout is NPUDSV4KVLayout.V41_BF16, layout
+
+    def _write_dsv41_fp4_kv(
+        self,
+        *,
+        buf: torch.Tensor,
+        cache_2d: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Quantize bf16 rows into the 288-byte fp4+e4m3 compressed row.
+
+        The vendored DeepInfer store kernel quantizes each group of 16 values
+        with an E4M3 scale (amax/6 semantics), writing the FP4 payload and the
+        32 scale bytes in one kernel; the FlashMLA attention kernels consume
+        these bytes directly. -1 slots are skipped by the kernel.
+        """
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            store_flashmla_kv,
         )
+
+        store_flashmla_kv(cache_2d, buf, slot_mapping)
 
     def _write_dsv41_e8m0_kv(
         self,
