@@ -768,6 +768,20 @@ class Sampler(nn.Module):
             logprob_result.write_output_to(logits_output)
 
 
+def sampling_argmax_jit_prewarm_builders(inputs) -> list:
+    """`jit_prewarm` provider: the fp32 JIT argmax of greedy sampling on CUDA.
+
+    The greedy sampler and the speculative verify paths call ``sampling_argmax``
+    on the logits, which the logits processor gives in float32. The other key part
+    (PDL) comes from the device.
+    """
+    if not is_cuda() or not getattr(inputs.model_config, "is_generation", True):
+        return []
+    from sglang.kernels.ops.sampling.argmax_jit import _jit_argmax_module
+
+    return [partial(_jit_argmax_module, torch.float32)]
+
+
 def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> None:
     """Register a custom sampler factory for a backend string."""
 

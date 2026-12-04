@@ -141,7 +141,7 @@ SGLang supports various environment variables that can be used to configure its 
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_JIT_PREWARM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On CUDA, build the JIT kernel modules whose keys are known before the weight load (HiCache transfer kernels, DSA top-k, DSA metadata copy, activation, EAGLE tree) in a side thread while the weights load, instead of at their first call. A failed build only logs a warning; the kernel then builds on first use. With a warm JIT cache, each build is a cache hit.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On CUDA, build the JIT kernel modules whose keys are known before the weight load (HiCache transfer kernels, DSA top-k, DSA metadata copy, activation, EAGLE tree, sampling argmax) in a side thread while the weights load, instead of at their first call. A failed build only logs a warning; the kernel then builds on first use. With a warm JIT cache, each build is a cache hit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>

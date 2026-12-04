@@ -43,6 +43,7 @@ PROVIDERS = (
     "sglang.srt.layers.attention.dsa.dsa_metadata_manager:dsa_metadata_copy_jit_prewarm_builders",
     "sglang.srt.layers.activation:activation_jit_prewarm_builders",
     "sglang.srt.speculative.eagle_utils:eagle_tree_jit_prewarm_builders",
+    "sglang.srt.layers.sampler:sampling_argmax_jit_prewarm_builders",
 )
 
 Builder = Callable[[], object]
