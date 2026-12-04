@@ -659,7 +659,9 @@ class TestCliGuide(CustomTestCase):
             self.assertIn("Cancelled", stderr)
 
 
-class TestFlagEdits(unittest.TestCase):
+class TestFlagEdits(CustomTestCase):
+    """Equals-form flags saved in the editor must remain editable and removable."""
+
     ARGV = ["--model-path", "Qwen/Qwen3-8B", "--tp", "4", "--enable-metrics"]
 
     def test_set_add_and_remove(self):
