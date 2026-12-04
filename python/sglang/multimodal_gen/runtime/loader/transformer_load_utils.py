@@ -11,6 +11,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from functools import partial
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import torch
@@ -33,9 +34,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     _patch_nunchaku_scales,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+    GGUFRuntimeLayout,
+    build_gguf_runtime_layout,
     names_gguf_checkpoint,
     read_gguf_tensor_meta,
-    remap_gguf_tensor_meta,
 )
 from sglang.multimodal_gen.runtime.loader.utils import _list_safetensors_files
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
@@ -160,6 +162,10 @@ class TransformerQuantLoadSpec:
     post_load_hooks: list[PostLoadHook] = field(default_factory=list)
     # Set instead of ``safetensors_list`` when the transformer comes from GGUF.
     gguf_file: Optional[str] = None
+    gguf_layout: Optional[GGUFRuntimeLayout] = None
+    # Names the checkpoint uses when they are not the model's own (a ComfyUI
+    # spec's), applied to the model class for the duration of the load.
+    gguf_param_names_mapping: Optional[dict] = None
 
     @property
     def runtime_quant_config(self) -> Optional[object]:
@@ -707,6 +713,7 @@ def resolve_transformer_quant_load_spec(
             server_args=server_args,
             model_cls=model_cls,
             component_name=component_name,
+            arch_config=arch_config,
         )
 
     if checkpoint_quant_config is not None:
@@ -794,19 +801,41 @@ def _resolve_gguf_quant_load_spec(
     server_args: ServerArgs,
     model_cls: type[nn.Module],
     component_name: str | None = None,
+    arch_config: DiTArchConfig | None = None,
 ) -> TransformerQuantLoadSpec:
     """Build the load plan for a GGUF transformer checkpoint."""
     from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
+        effective_param_names_mapping,
+        find_gguf_naming_spec,
+    )
 
     _validate_gguf_runtime_support(server_args, component_name)
 
-    tensor_meta = read_gguf_tensor_meta(gguf_file)
-    dequantize_prefixes = vars(model_cls).get("gguf_dequantize_prefixes", ())
-    if dequantize_prefixes:
-        tensor_meta = remap_gguf_tensor_meta(
-            tensor_meta, lambda name: name, dequantize_prefixes=dequantize_prefixes
-        )
-    quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=tensor_meta)
+    # Community GGUFs keep the names of the checkpoint they were converted
+    # from (diffusers, the original repo, or ComfyUI). Quantization lookup
+    # happens on runtime names, so map every tensor before the model is built.
+    config_mapping = (
+        getattr(arch_config, "param_names_mapping", None)
+        or model_cls.param_names_mapping
+    )
+    spec = find_gguf_naming_spec(
+        model_cls.__name__, read_gguf_tensor_meta(gguf_file).keys()
+    )
+    if spec is not None:
+        logger.info("GGUF uses ComfyUI tensor names for %s", model_cls.__name__)
+        mapping = effective_param_names_mapping(spec, config_mapping)
+        convert = spec.gguf_convert_weights
+    else:
+        mapping, convert = config_mapping, None
+    layout = build_gguf_runtime_layout(
+        gguf_file,
+        mapping,
+        convert=convert,
+        convert_context=SimpleNamespace(arch_config=arch_config),
+        dequantize_prefixes=vars(model_cls).get("gguf_dequantize_prefixes", ()),
+    )
+    quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=layout.tensor_meta)
     packed = getattr(model_cls, "packed_modules_mapping", None)
     if packed:
         quant_config.packed_modules_mapping = packed
@@ -822,6 +851,8 @@ def _resolve_gguf_quant_load_spec(
         # whenever a quant_config is present.
         param_dtype=None,
         gguf_file=gguf_file,
+        gguf_layout=layout,
+        gguf_param_names_mapping=mapping if spec is not None else None,
     )
 
 
