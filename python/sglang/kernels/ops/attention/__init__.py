@@ -321,6 +321,19 @@ register_kernel(
         ),
     )
 )
+# Only Qwen4-35B-A3B's QSA prefill on SM90 (16 q / 2 KV heads, d 256, bf16 KV, 2051
+# positions per row); sparse_attn's Triton kernels serve every other configuration
+# (gate: srt qsa/sm90_prefill).
+register_kernel(
+    KernelSpec(
+        op="attention.qsa_tile_union_prefill_sm90",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.attention.qsa_prefill.tile_union_sm90:qsa_tile_union_prefill_sm90",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 register_kernel(
     KernelSpec(
         op="attention.get_block_table",
