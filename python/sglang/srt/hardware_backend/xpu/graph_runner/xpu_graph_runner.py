@@ -47,7 +47,6 @@ def register_fake_ops() -> None:
     global _fake_ops_registered
     if _fake_ops_registered:
         return
-    _fake_ops_registered = True
 
     try:
         import sgl_kernel  # noqa: F401
@@ -137,88 +136,14 @@ def register_fake_ops() -> None:
     else:
         register_fake("fwd", fake_inplace, require_void_return=True)
 
-    # XPU kernels whose C++ schema returns `-> ()` (mutating caller buffers)
-    for op_name in (
-        # MLA & KV cache
-        "flash_mla_decode",
-        "flash_mla_prefill",
-        "flash_mla_sparse_decode",
-        "flash_mla_sparse_prefill",
-        "merge_state",
-        "merge_state_v2",
-        "store_cache",
-        # Norms, activations, RoPE
-        "rmsnorm",
-        "fused_add_rmsnorm",
-        "gemma_rmsnorm",
-        "gemma_fused_add_rmsnorm",
-        "grouped_gemma_rmsnorm",
-        "fused_sigmoid_mul",
-        "silu_and_mul",
-        "silu_and_mul_clamp",
-        "gelu_tanh_and_mul",
-        "gelu_and_mul",
-        "indexed_scale_shift_bf16_",
-        "indexed_gate_bf16_",
-        "apply_rope_pos_ids_cos_sin_cache",
-        "fused_inplace_qknorm_rope",
-        "fused_qk_norm_rope",
-        "fused_qk_rope",
-        "fused_qk_rope_with_cos_sin_cache_inplace",
-        "multimodal_rotary_embedding",
-        # Quantization & low-precision GEMM
-        "sgl_per_token_group_quant_8bit",
-        "sgl_per_token_group_quant_8bit_v2",
-        "sgl_per_token_group_quant_fp4",
-        "sgl_per_tensor_quant_fp8",
-        "sgl_per_token_quant_fp8",
-        "fp8_w8a16_mm_xe20",
-        "cutlass_scaled_fp4_mm",
-        # GDN / Mamba
-        "gdn_attention",
-        "gated_delta_rule",
-        "gated_delta_rule_verify",
-        "causal_conv1d_fwd",
-        "causal_conv1d_update",
-        # MoE routing & grouped GEMM
-        "moe_align_block_size",
-        "moe_sum",
-        "moe_sum_reduce",
-        "topk_softmax",
-        "topk_sigmoid",
-        "biased_topk",
-        "topk_transform",
-        "topk_transform_paged",
-        "topk_transform_ragged",
-        "prepare_moe_input",
-        "prepare_moe_input_small",
-        "scatter_tokens_to_experts",
-        "apply_shuffle_mul_sum",
-        "mxfp4_blockwise_scaled_grouped_mm",
-        "moe_grouped_mm_nt_xe20",
-        "moe_grouped_mm_nt_xe20_w8a16",
-        "moe_grouped_mm_nt_xe20_w4a16",
-        "moe_grouped_mm_nt_xe35",
-        "moe_grouped_mm_nt_xe35_mxfp4_w4a16",
-        # Speculative decoding & sampling
-        "verify_tree_greedy",
-        "build_tree_kernel_efficient",
-        "reconstruct_indices_from_tree_mask",
-        "tree_speculative_sampling_target_only",
-        "top_k_renorm_probs",
-        "top_p_renorm_probs",
-        "top_k_top_p_sampling_from_probs",
-        "min_p_sampling_from_probs",
-        # LoRA
-        "embedding_lora_a_fwd",
-        "sgemm_lora_a_fwd",
-        "sgemm_lora_b_fwd",
-        "qkv_lora_b_fwd",
-        "gate_up_lora_b_fwd",
-        "chunked_sgmv_lora_shrink_fwd",
-        "chunked_sgmv_lora_expand_fwd",
-    ):
-        register_fake(op_name, fake_inplace, require_void_return=True)
+    # Automatically discover and register fake_inplace for all void-return sgl_kernel ops
+    for qual_name in all_op_names:
+        if not qual_name.startswith("sgl_kernel::"):
+            continue
+        base_name = qual_name.split("::", 1)[1].split(".", 1)[0]
+        if base_name in ("fwd", "weak_ref_tensor"):
+            continue
+        register_fake(base_name, fake_inplace, require_void_return=True)
 
     register_fake(
         "weak_ref_tensor",
@@ -226,6 +151,7 @@ def register_fake_ops() -> None:
             tensor.shape, tensor.stride(), dtype=tensor.dtype, device=tensor.device
         ),
     )
+    _fake_ops_registered = True
 
 
 def init_xpu_graph_runtime(owner: Optional[object] = None) -> None:

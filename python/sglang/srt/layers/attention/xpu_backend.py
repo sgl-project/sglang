@@ -25,11 +25,6 @@ from sglang.srt.layers.dcp import cp_lse_ag_out_rs_mha, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
-from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
-    Phase,
-    check_cuda_graph_backend,
-)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -172,13 +167,18 @@ def _decode_layer_shapes(
     model = getattr(model_runner, "model", None)
     if isinstance(model, torch.nn.Module):
         sink_layer_ids = {
-            id(descendant)
+            id(m)
             for parent in model.modules()
-            if any(
-                getattr(parent, attr, None) is not None for attr in _DECODE_SINK_ATTRS
+            for m in (
+                [parent]
+                if isinstance(parent, RadixAttention)
+                else [c for c in parent.children() if isinstance(c, RadixAttention)]
             )
-            for descendant in parent.modules()
-            if isinstance(descendant, RadixAttention)
+            if any(
+                getattr(parent, attr, None) is not None
+                or getattr(m, attr, None) is not None
+                for attr in _DECODE_SINK_ATTRS
+            )
         }
         shapes: set[tuple[int, int] | tuple[int, int, bool]] = set()
         for m in model.modules():
@@ -1829,13 +1829,11 @@ class XPUAttentionBackend(AttentionBackend):
     ) -> Optional[SeqLenBucketGraphVariants]:
         """XPU context-aware decode graph variants aligned with FlashAttention split rules."""
         # MLA decode currently pins num_kv_splits=1 (matching eager),
-        # breakable decode runs attention eagerly outside captured segments,
         # encoder-decoder graphs are disabled, and non-zero num_splits bypasses
         # kernel split heuristics; in all these cases multi-tier graphs are skipped.
         if (
             capture_forward_mode != ForwardMode.DECODE
             or captured_req_width != 1
-            or check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE)
             or getattr(self, "is_encoder_decoder", False)
             or getattr(self, "use_mla", False)
             or getattr(self, "num_splits", 0) != 0
@@ -1883,6 +1881,10 @@ class XPUAttentionBackend(AttentionBackend):
                 0, self.max_kv_len, self.page_size, device=self.device
             ),
         }
+        self._identity_cu_seqlens_q = torch.arange(
+            0, max_bs + 1, dtype=torch.int32, device=self.device
+        )
+        self._cu_seqlens_q_dirty = False
         if self.use_sliding_window_kv_pool:
             self.decode_cuda_graph_metadata["swa_page_table"] = torch.zeros(
                 max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
@@ -2066,6 +2068,7 @@ class XPUAttentionBackend(AttentionBackend):
             metadata.cu_seqlens_q[1 : bs + 1].copy_(
                 torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
             )
+            self._cu_seqlens_q_dirty = True
         elif q_len_per_req > 1:
             metadata.max_seq_len_q = q_len_per_req
             metadata.cu_seqlens_q[: bs + 1].copy_(
@@ -2077,16 +2080,23 @@ class XPUAttentionBackend(AttentionBackend):
                     device=metadata.cu_seqlens_q.device,
                 )
             )
+            self._cu_seqlens_q_dirty = True
         else:
             metadata.max_seq_len_q = 1
-            metadata.cu_seqlens_q[: bs + 1].copy_(
-                torch.arange(
-                    0,
-                    bs + 1,
-                    dtype=torch.int32,
-                    device=metadata.cu_seqlens_q.device,
-                )
-            )
+            if getattr(self, "_cu_seqlens_q_dirty", False):
+                identity_ramp = getattr(self, "_identity_cu_seqlens_q", None)
+                if identity_ramp is not None and identity_ramp.shape[0] >= bs + 1:
+                    metadata.cu_seqlens_q[: bs + 1].copy_(identity_ramp[: bs + 1])
+                else:
+                    metadata.cu_seqlens_q[: bs + 1].copy_(
+                        torch.arange(
+                            0,
+                            bs + 1,
+                            dtype=torch.int32,
+                            device=metadata.cu_seqlens_q.device,
+                        )
+                    )
+                self._cu_seqlens_q_dirty = False
 
         if self.is_encoder_decoder and forward_batch.encoder_lens is not None:
             kv_seqlens = (seq_lens + kv_len_offset).to(torch.int32)

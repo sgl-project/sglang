@@ -1295,7 +1295,6 @@ class TestXPUGraphMetadata(CustomTestCase):
         from sglang.srt.hardware_backend.xpu.graph_runner.breakable_xpu_graph_backend import (
             BreakableXPUGraphBackend,
         )
-        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
         from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
             BreakableCudaGraphBackend,
         )
@@ -1343,58 +1342,16 @@ class TestXPUGraphMetadata(CustomTestCase):
             if torch.xpu.is_available():
                 self.assertTrue(xpu_gr._fake_ops_registered)
 
-            # 3a. DRAFT_EXTEND_V2 style: next_token_logits = [bs, V], hidden_states = [bs * K, H]
-            out_de_bs4 = LogitsProcessorOutput(
-                next_token_logits=shared_logits_buf[:4],
-                hidden_states=torch.ones((12, 8), dtype=torch.float32),
-            )
-            self.assertEqual(bcg_backend._output_rows(out_de_bs4, 4), 4)
-            buf_de = bcg_backend._alloc_full_buffer(out_de_bs4, 4)
-            self.assertIsInstance(buf_de, LogitsProcessorOutput)
-            self.assertEqual(
-                buf_de.next_token_logits.data_ptr(), shared_logits_buf.data_ptr()
-            )
-            self.assertEqual(buf_de.next_token_logits.shape, (4, 16))
-            self.assertEqual(buf_de.hidden_states.shape, (12, 8))
-            out_de_bs2 = LogitsProcessorOutput(
-                next_token_logits=shared_logits_buf[:2],
-                hidden_states=torch.full((6, 8), 5.0, dtype=torch.float32),
-            )
-            out_rows_de = bcg_backend._output_rows(out_de_bs2, 2)
-            bcg_backend._copy_output_to_buffer(out_de_bs2, buf_de, out_rows_de)
-            sliced_de = bcg_backend._slice_output(buf_de, out_rows_de)
-            self.assertEqual(sliced_de.next_token_logits.shape, (2, 16))
-            self.assertEqual(sliced_de.hidden_states.shape, (6, 8))
-            self.assertTrue(torch.all(sliced_de.hidden_states == 5.0).item())
-
-            # 3b. TARGET_VERIFY style: BOTH next_token_logits and hidden_states have [bs * K] rows!
-            out_tv_bs4 = LogitsProcessorOutput(
-                next_token_logits=torch.arange(12 * 16, dtype=torch.float32).view(
-                    12, 16
-                ),
-                hidden_states=torch.ones((12, 8), dtype=torch.float32),
-            )
-            buf_tv = bcg_backend._alloc_full_buffer(out_tv_bs4, 4)
-            self.assertEqual(buf_tv.next_token_logits.shape, (12, 16))
-            self.assertEqual(buf_tv.hidden_states.shape, (12, 8))
-            out_tv_bs2 = LogitsProcessorOutput(
-                next_token_logits=torch.full((6, 16), 7.0, dtype=torch.float32),
-                hidden_states=torch.full((6, 8), 9.0, dtype=torch.float32),
-            )
-            out_rows_tv = bcg_backend._output_rows(out_tv_bs2, 2)
-            bcg_backend._copy_output_to_buffer(out_tv_bs2, buf_tv, out_rows_tv)
-            sliced_tv = bcg_backend._slice_output(buf_tv, out_rows_tv)
-            self.assertEqual(sliced_tv.next_token_logits.shape, (6, 16))
-            self.assertEqual(sliced_tv.hidden_states.shape, (6, 8))
-            self.assertTrue(torch.all(sliced_tv.next_token_logits == 7.0).item())
-            self.assertTrue(torch.all(sliced_tv.hidden_states == 9.0).item())
-
-            # Entering another capture_session preserves _logits_field_row_scales
-            with bcg_backend.capture_session(stream=None):
-                self.assertEqual(
-                    bcg_backend._logits_field_rows("next_token_logits", 2), 6
-                )
-                self.assertEqual(bcg_backend._logits_field_rows("hidden_states", 2), 6)
+            # 3. Prefill BCG tensor buffer allocation, copy, and slicing
+            out_tokens = torch.ones((16, 8), dtype=torch.float32)
+            self.assertEqual(bcg_backend._output_rows(out_tokens, 16), 16)
+            buf = bcg_backend._alloc_full_buffer(out_tokens, 16)
+            self.assertEqual(buf.shape, (16, 8))
+            live_out = torch.full((10, 8), 3.0, dtype=torch.float32)
+            bcg_backend._copy_output_to_buffer(live_out, buf, 10)
+            sliced = bcg_backend._slice_output(buf, 10)
+            self.assertEqual(sliced.shape, (10, 8))
+            self.assertTrue(torch.all(sliced == 3.0).item())
 
             # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
             full_backend.cleanup()
@@ -1424,18 +1381,28 @@ class TestXPUGraphMetadata(CustomTestCase):
         finally:
             dynamo_cfg.suppress_errors = saved_suppress
 
-        # 6. Breakable decode skips redundant short/long graph variants
-        attn_be = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        attn_be.page_size = 64
-        attn_be.max_kv_len = 32768
-        attn_be.use_mla = False
-        attn_be.is_encoder_decoder = False
-        attn_be.num_splits = 0
-        with patch(
-            "sglang.srt.layers.attention.xpu_backend.check_cuda_graph_backend",
-            return_value=True,
+        # 6. Breakable decode is rejected by XPU
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.model_executor.runner_backend import utils as backend_utils
+
+        with patch.object(
+            backend_utils,
+            "get_exec",
+            return_value=SimpleNamespace(
+                graph=SimpleNamespace(
+                    cuda_graph_config=SimpleNamespace(
+                        decode=SimpleNamespace(backend=Backend.BREAKABLE),
+                        prefill=SimpleNamespace(backend=Backend.BREAKABLE),
+                    ),
+                    debug_cuda_graph=False,
+                ),
+                features=SimpleNamespace(enable_memory_saver=False),
+            ),
         ):
-            self.assertIsNone(attn_be.get_decode_graph_variants(ForwardMode.DECODE, 1))
+            with self.assertRaisesRegex(
+                ValueError, "XPU decode graph only supports 'full'"
+            ):
+                backend_utils.resolve_decode_backend(runner)
 
     def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
         import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod
