@@ -9233,49 +9233,6 @@ impl<'de> ::serde::Deserialize<'de> for GenerationAttached {
     }
 }
 
-impl ::serde::Serialize for GenerateStreamItem {
-    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        ::serde::ser::SerializeMap::serialize_entry(&mut map, "sequence", &self.sequence)?;
-        ::serde::ser::SerializeMap::end(map)
-    }
-}
-
-impl<'de> ::serde::Deserialize<'de> for GenerateStreamItem {
-    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> ::serde::de::Visitor<'de> for V {
-            type Value = GenerateStreamItem;
-            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                f.write_str("struct GenerateStreamItem")
-            }
-            fn visit_map<A: ::serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut f_sequence = None;
-                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
-                    match key.as_ref() {
-                        "sequence" => {
-                            if f_sequence.is_some() {
-                                return Err(::serde::de::Error::duplicate_field("sequence"));
-                            }
-                            f_sequence = Some(map.next_value::<u64>()?);
-                        }
-                        _ => {
-                            map.next_value::<::serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(GenerateStreamItem {
-                    sequence: f_sequence.unwrap_or_default(),
-                })
-            }
-        }
-        deserializer.deserialize_map(V)
-    }
-}
-
 impl ::serde::Serialize for MediaRef {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;

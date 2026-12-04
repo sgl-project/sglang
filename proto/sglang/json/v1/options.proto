@@ -41,6 +41,9 @@ enum MessageShape {
   // sole field's value (null when unset). Exists to give proto a presence
   // wrapper for nullable LIST ELEMENTS (OptionalString, OptionalInt64).
   MESSAGE_SHAPE_TRANSPARENT = 3;
+
+  // A transport-only message with no HTTP JSON representation.
+  MESSAGE_SHAPE_GRPC_ONLY = 4;
 }
 
 // Attached to a message: `option (sglang.json.v1.message_json).<name> = ...;`

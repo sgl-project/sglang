@@ -1779,21 +1779,6 @@ class GenerationAttached(msgspec.Struct, kw_only=True, frozen=True):
         return encode_GenerationAttached(self)
 
 
-class GenerateStreamItem(msgspec.Struct, kw_only=True, frozen=True):
-    """sglang.api.v1.GenerateStreamItem: JSON object (unknown keys ignored)."""
-
-    sequence: int = 0
-
-    @classmethod
-    def from_json_value(cls, value: Any) -> "GenerateStreamItem":
-        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
-        return decode_GenerateStreamItem(value)
-
-    def to_json_value(self) -> Dict[str, Any]:
-        """Encode to a JSON-ready value (json.dumps-compatible)."""
-        return encode_GenerateStreamItem(self)
-
-
 class MediaRef(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.MediaRef: JSON object (unknown keys rejected)."""
 
@@ -7710,21 +7695,6 @@ def encode_GenerationAttached(v: GenerationAttached) -> Dict[str, Any]:
     if v.lease is not None:
         d["lease"] = encode_GenerationLease(v.lease)
     d["acknowledged_through"] = v.acknowledged_through
-    return d
-
-
-def decode_GenerateStreamItem(value: Any) -> GenerateStreamItem:
-    m = _expect_map(value, expected="struct GenerateStreamItem")
-    kw: Dict[str, Any] = {}
-    for key, x in m.items():
-        if key == "sequence":
-            kw["sequence"] = _expect_uint(x, expected="u64")
-    return GenerateStreamItem(**kw)
-
-
-def encode_GenerateStreamItem(v: GenerateStreamItem) -> Dict[str, Any]:
-    d: Dict[str, Any] = {}
-    d["sequence"] = v.sequence
     return d
 
 

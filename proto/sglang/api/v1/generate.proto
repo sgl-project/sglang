@@ -286,6 +286,7 @@ message GenerationAttached {
 // (the stream continues — other batch items may still be running). On HTTP
 // the same failure is an in-stream SSE error frame.
 message GenerateStreamItem {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_GRPC_ONLY;
   oneof item {
     GenerateResponse frame = 1;
     GenerateStreamError error = 2;
