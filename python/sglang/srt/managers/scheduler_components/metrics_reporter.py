@@ -309,6 +309,8 @@ class SchedulerMetricsReporter:
         self.spec_total_num_forward_ct = 0
         self.spec_num_block_accept_tokens = 0
         self.spec_num_cap_tokens = 0
+        self._spec_pos_accepted: List[int] = []
+        self._spec_pos_proposed: List[int] = []
 
         # For PD disaggregation
         self.kv_transfer_speed_gb_s: float = 0.0
@@ -565,12 +567,40 @@ class SchedulerMetricsReporter:
         num_accept_tokens: int,
         num_block_accept_tokens: int = 0,
         num_cap_tokens: int = 0,
+        num_correct_drafts_per_req: Optional[List[int]] = None,
+        num_draft_positions: int = 0,
     ):
         self.spec_num_accept_tokens += num_accept_tokens
         self.spec_num_correct_drafts += num_correct_drafts
         self.spec_num_forward_ct += bs
         self.spec_num_block_accept_tokens += num_block_accept_tokens
         self.spec_num_cap_tokens += num_cap_tokens
+        if (
+            self.current_scheduler_metrics_enabled
+            and num_draft_positions > 0
+            and num_correct_drafts_per_req
+        ):
+            self._accumulate_spec_position_counts(
+                num_correct_drafts_per_req=num_correct_drafts_per_req,
+                num_draft_positions=num_draft_positions,
+            )
+
+    def _accumulate_spec_position_counts(
+        self,
+        *,
+        num_correct_drafts_per_req: List[int],
+        num_draft_positions: int,
+    ) -> None:
+        if len(self._spec_pos_accepted) < num_draft_positions:
+            grow = num_draft_positions - len(self._spec_pos_accepted)
+            self._spec_pos_accepted.extend([0] * grow)
+            self._spec_pos_proposed.extend([0] * grow)
+        num_reqs = len(num_correct_drafts_per_req)
+        for pos in range(num_draft_positions):
+            self._spec_pos_proposed[pos] += num_reqs
+        for num_correct in num_correct_drafts_per_req:
+            for pos in range(min(num_correct, num_draft_positions)):
+                self._spec_pos_accepted[pos] += 1
 
     def _init_estimated_perf_constants(self) -> None:
         model_config = self.scheduler.model_config
@@ -733,6 +763,8 @@ class SchedulerMetricsReporter:
         self.spec_total_num_forward_ct = 0
         self.spec_num_block_accept_tokens = 0
         self.spec_num_cap_tokens = 0
+        self._spec_pos_accepted.clear()
+        self._spec_pos_proposed.clear()
 
     def report_prefill_stats(
         self,
@@ -975,6 +1007,7 @@ class SchedulerMetricsReporter:
         if self.scheduler.spec_algorithm.is_none():
             spec_accept_length = 0
             spec_accept_rate = 0
+            spec_accept_rate_per_position = {}
             spec_cap_length = 0
             spec_block_accept_length = 0
         else:
@@ -1004,12 +1037,21 @@ class SchedulerMetricsReporter:
                 and read_ragged_verify_mode() is RaggedVerifyMode.CAP_ACCEPT
                 else 0
             )
+            spec_accept_rate_per_position = {
+                pos + 1: accepted / proposed
+                for pos, (accepted, proposed) in enumerate(
+                    zip(self._spec_pos_accepted, self._spec_pos_proposed)
+                )
+                if proposed > 0
+            }
             self.spec_total_num_accept_tokens += self.spec_num_accept_tokens
             self.spec_total_num_forward_ct += self.spec_num_forward_ct
             self.spec_num_accept_tokens = self.spec_num_correct_drafts = 0
             self.spec_num_forward_ct = 0
             self.spec_num_block_accept_tokens = 0
             self.spec_num_cap_tokens = 0
+            self._spec_pos_accepted.clear()
+            self._spec_pos_proposed.clear()
             msg += f"accept len: {spec_accept_length:.2f}, accept rate: {spec_accept_rate:.2f}, "
             if spec_cap_length > 0:
                 msg += f"cap len: {spec_cap_length:.2f}, "
@@ -1097,6 +1139,7 @@ class SchedulerMetricsReporter:
             # Speculative decoding
             self.stats.spec_accept_length = spec_accept_length
             self.stats.spec_accept_rate = spec_accept_rate
+            self.stats.spec_accept_rate_per_position = spec_accept_rate_per_position
             self.stats.spec_cap_length = spec_cap_length
             self.stats.spec_block_accept_length = spec_block_accept_length
             self.stats.spec_num_steps = spec_num_steps

@@ -112,6 +112,16 @@ def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     return stride
 
 
+def _get_spec_num_draft_positions(result: GenerationBatchResult) -> int:
+    # accept_index has shape [bs, spec_steps + 1] for both chain and tree verify,
+    # giving exact draft depth even when speculative_num_draft_tokens counts tree nodes.
+    if result.accept_index is not None and result.accept_index.ndim >= 2:
+        return max(0, int(result.accept_index.shape[1]) - 1)
+    if result.speculative_num_draft_tokens is not None:
+        return max(0, result.speculative_num_draft_tokens - 1)
+    return 0
+
+
 def materialize_typed_customized_info(
     logits_output: Optional[LogitsProcessorOutput],
 ) -> None:
@@ -1170,6 +1180,8 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,
+                num_correct_drafts_per_req=result.num_correct_drafts_per_req_cpu,
+                num_draft_positions=_get_spec_num_draft_positions(result),
             )
         if get_observability().enable_metrics:
             self.metrics_collector.increment_decode_cuda_graph_pass(
