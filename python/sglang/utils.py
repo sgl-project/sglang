@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property, wraps
 from io import BytesIO
 from json import dumps
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import numpy as np
 import pybase64
@@ -279,13 +279,19 @@ def encode_video_base64(video_path: str, num_frames: int = 16):
     return video_base64
 
 
-def download_and_cache_file(url: str, filename: Optional[str] = None):
-    """Read and cache a file from a url."""
+def download_and_cache_file(
+    url: str,
+    filename: Optional[str] = None,
+    *,
+    cache_validator: Optional[Callable[[str], bool]] = None,
+):
+    """Read and cache a URL, optionally validating an existing cache entry."""
     if filename is None:
         filename = os.path.join("/tmp", url.split("/")[-1])
 
     # Check if the cache file already exists
-    if os.path.exists(filename):
+    is_cache_valid = cache_validator or os.path.exists
+    if is_cache_valid(filename):
         return filename
 
     print(f"Downloading from {url} to {filename}")
