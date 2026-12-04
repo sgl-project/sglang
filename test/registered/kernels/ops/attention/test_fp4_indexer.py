@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -47,6 +48,91 @@ from sglang.test.kernels.deepseek_v4.common import (
 )
 
 register_cuda_ci(est_time=50, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_chunked_decode_releases_logits_before_next_score(sparse):
+    """The row budget covers one logits tile, even for a short final chunk."""
+    from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.layers.attention.dsv4.v41_indexer import (
+        TopKSelector,
+        full_topk,
+        sparse_table,
+    )
+    from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import DeepGEMMDecodeData
+
+    device = torch.device("cuda")
+    rows, width, page_size = 5, 32768, 64
+    chunks = [slice(0, 2), slice(2, 4), slice(4, 5)]
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    pages = torch.arange(width // page_size, dtype=torch.int32, device=device)
+    metadata = SimpleNamespace(
+        compressed_seq_lens=lengths,
+        max_compressed_seq_len=width,
+        compressed_page_size=page_size,
+        page_table=pages.expand(rows, -1).contiguous(),
+        rows_per_request=1,
+        deep_gemm_metadata=[None] * len(chunks),
+        deep_gemm_indices=None,
+        use_topk_v2=True,
+        topk_metadata_chunks=[plan_topk_v2(lengths[c]) for c in chunks],
+        row_chunks=lambda: ((c, None) for c in chunks),
+    )
+    out = torch.full((rows, 512), -1, device=device, dtype=torch.int32)
+    inputs = SimpleNamespace(
+        paged_metadata=metadata,
+        out_page_indices=out,
+        is_verify=True,
+        req_rows=torch.arange(rows, device=device, dtype=torch.int32),
+    )
+    data = DeepGEMMDecodeData(
+        q_fp4=torch.empty((rows, 1, 32, 64), device=device, dtype=torch.int8),
+        q_sf=torch.empty((rows, 1, 32), device=device, dtype=torch.int32),
+        weights=torch.empty((rows, 32), device=device),
+        k_cache=torch.empty(0, device=device),
+    )
+    selector = TopKSelector(backend=DSATopKBackend.SGL_KERNEL)
+    if sparse:
+        module = sparse_table
+        backend = sparse_table.SparseTableBackend(
+            token_to_kv_pool=None,
+            page_size=256,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
+            selector=selector,
+        )
+        run = backend.publish_decode
+    else:
+        module = full_topk
+        indexer = full_topk.FullTopKIndexer(
+            token_to_kv_pool=None,
+            req_to_token=None,
+            use_deep_gemm_prefill=False,
+            use_deep_gemm_decode=True,
+            selector=selector,
+        )
+        run = indexer.topk_decode
+
+    previous = None
+
+    def score(q, *_args, **_kwargs):
+        nonlocal previous
+        if previous is not None:
+            assert previous() is None, "previous logits tile is still live"
+        logits = torch.arange(width, device=device, dtype=torch.float32).repeat(
+            q[0].shape[0], 1
+        )
+        previous = weakref.ref(logits)
+        return logits
+
+    with (
+        patch.object(module, "get_deep_gemm_decode_data", return_value=data),
+        patch.object(module, "deep_gemm_fp4_paged_mqa_logits", score),
+    ):
+        run(inputs)
+    expected = torch.arange(width - 512, width, device=device, dtype=torch.int32)
+    torch.testing.assert_close(out.sort(dim=1).values, expected.expand_as(out))
 
 
 @pytest.mark.skipif(
