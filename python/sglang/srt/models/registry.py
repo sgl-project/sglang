@@ -17,7 +17,9 @@ logger = logging.getLogger(__name__)
 
 # Architectures whose native model file was removed,
 # mapped to the last release that shipped it.
-_PREVIOUSLY_SUPPORTED_MODELS: Dict[str, str] = {}
+_PREVIOUSLY_SUPPORTED_MODELS: Dict[str, str] = {
+    "TeleFLMForCausalLM": "1.0.0",
+}
 
 
 @dataclass
