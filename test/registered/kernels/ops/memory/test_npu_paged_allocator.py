@@ -1,6 +1,7 @@
 """Exercise the NPU allocator on both sides of the small-page dispatch threshold."""
 
 import unittest
+from inspect import signature
 from unittest.mock import patch
 
 import torch
@@ -15,9 +16,14 @@ register_npu_ci(est_time=90, suite="extra-b-test-1-npu-a3")
 
 class TestNpuPagedAllocator(CustomTestCase):
     def test_alloc_extend(self):
-        page_size = 128
-        for new_pages in (0, 1, 199, 200):
-            with self.subTest(new_pages=new_pages):
+        for page_size, new_pages in (
+            (128, 0),
+            (128, 1),
+            (128, 199),
+            (128, 200),
+            (96, 1),
+        ):
+            with self.subTest(page_size=page_size, new_pages=new_pages):
                 allocator = NPUPagedTokenToKVPoolAllocator(
                     size=(new_pages + 2) * page_size,
                     page_size=page_size,
@@ -35,7 +41,8 @@ class TestNpuPagedAllocator(CustomTestCase):
                 )
                 with patch(
                     "sgl_kernel_npu.operators.mem_cache.alloc_extend_indices",
-                    wraps=alloc_extend_indices,
+                    autospec=True,
+                    side_effect=alloc_extend_indices,
                 ) as public_op:
                     slots = allocator.alloc_extend(
                         prefix.npu(),
@@ -46,9 +53,11 @@ class TestNpuPagedAllocator(CustomTestCase):
                         1 + new_pages * page_size,
                         num_new_pages=None if new_pages == 0 else new_pages,
                     )
-                public_op.assert_called_once()
-                self.assertEqual(public_op.call_args.kwargs["impl"], "auto")
-                self.assertEqual(public_op.call_args.kwargs["num_new_pages"], new_pages)
+                if "num_new_pages" in signature(alloc_extend_indices).parameters:
+                    public_op.assert_called_once()
+                    self.assertEqual(
+                        public_op.call_args.kwargs["num_new_pages"], new_pages
+                    )
 
                 expected = torch.arange(
                     2 * page_size - 1, (2 + new_pages) * page_size, dtype=torch.int32

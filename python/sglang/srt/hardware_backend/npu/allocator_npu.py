@@ -1,12 +1,23 @@
+from functools import cache
+from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator import (
+    PagedTokenToKVPoolAllocator,
+    alloc_extend_naive,
+)
 from sglang.srt.mem_cache.utils import get_num_new_pages
+from sglang.srt.utils.triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
+
+
+@cache
+def _accepts_num_new_pages(alloc_extend_indices):
+    return "num_new_pages" in signature(alloc_extend_indices).parameters
 
 
 class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
@@ -58,16 +69,31 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             dtype=torch.int32,
             device=self.device,
         )
-        alloc_extend_indices(
+        args = (
             prefix_lens,
             seq_lens,
             last_loc,
             self.free_pages,
             self.page_size,
             out_indices,
-            extend_num_tokens,
-            num_new_pages=num_new_pages_item,
         )
+        if _accepts_num_new_pages(alloc_extend_indices):
+            alloc_extend_indices(
+                *args, extend_num_tokens, num_new_pages=num_new_pages_item
+            )
+        elif num_new_pages_item < 200 and self.page_size.bit_count() == 1:
+            # Older wheels use the extension bound as a constexpr and require power-of-two pages.
+            alloc_extend_indices(*args, next_power_of_2(extend_num_tokens))
+        else:
+            alloc_extend_naive(
+                prefix_lens,
+                seq_lens,
+                last_loc,
+                self.free_pages,
+                out_indices,
+                self.page_size,
+                self.device,
+            )
 
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
