@@ -224,6 +224,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 if layout in ("page_first_kv_split", "layer_first_kv_split"):
                     self._draft_indexer_page_bytes = ()
                     self._draft_indexer_infos = {}
+                    self._draft_index_layers = 0
                     if draft_buffer_infos:
                         self._prepare_draft_indexer_l2(draft_buffer_infos)
                         self._size_per_token += (
@@ -372,40 +373,44 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         return -(-self.page_bytes // align) * align
 
     def _prepare_draft_indexer_l2(self, draft_buffer_infos):
-        layout = None
+        target = self._native_buffers
+        target_layout = (
+            (
+                target.index_k.shape[2],
+                target.index_width,
+                target.index_k.dtype,
+                target.index_scales.dtype if target.index_scales is not None else None,
+            )
+            if target.index_k is not None
+            else None
+        )
         for pool_id, info in enumerate(draft_buffer_infos, start=1):
             native = info.buffers
             if native.index_k is None or not native.index_layer_indices:
                 continue
             draft_layout = (
-                native.index_layer_indices,
                 native.index_k.shape[2],
                 native.index_width,
                 native.index_k.dtype,
                 native.index_scales.dtype if native.index_scales is not None else None,
             )
-            if layout is None:
-                layout = draft_layout
-            elif draft_layout != layout:
+            if draft_layout != target_layout:
                 raise ValueError(
                     f"Draft indexer pool {pool_id} layout {draft_layout} differs "
-                    f"from the first draft indexer pool layout {layout}"
+                    f"from the target indexer layout {target_layout}"
                 )
             self._draft_indexer_infos[pool_id] = native
-        if layout is not None:
-            layers, index_page_size, width, key_dtype, scale_dtype = layout
-            entries = len(self._draft_indexer_infos) * len(layers) * index_page_size
+            self._draft_index_layers += len(native.index_layer_indices)
+        if self._draft_index_layers:
+            index_page_size, width, key_dtype, scale_dtype = target_layout
+            entries = self._draft_index_layers * index_page_size
             self._draft_indexer_page_bytes = (entries * width * key_dtype.itemsize,)
             if scale_dtype is not None:
                 self._draft_indexer_page_bytes += (entries * scale_dtype.itemsize,)
 
     def get_mapping_lengths(self) -> list[int]:
-        draft_lengths = [
-            self.page_num * size
-            for size in getattr(self, "_draft_indexer_page_bytes", ())
-        ]
         if self.page_stride_bytes != self.page_bytes:
-            return [self.page_num * self.page_stride_bytes, *draft_lengths]
+            return [self.page_num * self.page_stride_bytes]
         if (
             self.layout not in ("page_first_kv_split", "layer_first_kv_split")
             or self._native_buffers is None
@@ -425,7 +430,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             * self.qk_rope_head_dim
             * self._v_dtype.itemsize,
         ]
-        index_layers = len(native.index_layer_indices)
+        index_layers = len(native.index_layer_indices) + self._draft_index_layers
         if native.index_k is not None:
             lengths.append(
                 self.page_num
@@ -442,7 +447,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 * index_layers
                 * native.index_scales.dtype.itemsize
             )
-        lengths.extend(draft_lengths)
         return lengths
 
     def init_kv_buffer(self):
@@ -497,7 +501,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 else self.page_size
             )
             indexer_dims = (
-                len(native.index_layer_indices),
+                len(native.index_layer_indices) + self._draft_index_layers,
                 self.page_num,
                 index_page_size,
                 1,
@@ -520,7 +524,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
             indexer_dims = (
                 self.page_num,
-                len(native.index_layer_indices),
+                len(native.index_layer_indices) + self._draft_index_layers,
                 index_page_size,
                 1,
             )
@@ -636,35 +640,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 pin_memory=self.pin_memory,
                 allocator=self.allocator,
             )
-        # These mirrors share host slot IDs with K/V, but are never exposed to L3.
-        self._draft_index_k_buffer = None
-        self._draft_index_k_scale_buffer = None
-        if self._draft_indexer_infos:
-            draft = next(iter(self._draft_indexer_infos.values()))
-            # Keep the pool axis outermost so each transfer sees a contiguous view.
-            pool_dims = (
-                (len(draft.index_layer_indices), self.page_num)
-                if self.layout == "layer_first_kv_split"
-                else (self.page_num, len(draft.index_layer_indices))
-            )
-            dims = (
-                len(self._draft_indexer_infos),
-                *pool_dims,
-                draft.index_k.shape[2],
-                1,
-            )
-            alloc_args = dict(
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
-            self._draft_index_k_buffer = alloc_func(
-                (*dims, draft.index_width), dtype=draft.index_k.dtype, **alloc_args
-            )
-            if draft.index_scales is not None:
-                self._draft_index_k_scale_buffer = alloc_func(
-                    (*dims, 1), dtype=draft.index_scales.dtype, **alloc_args
-                )
         # Return k_buffer to preserve kv_buffer/data_refs init logic.
         return self.k_buffer
 
@@ -968,17 +943,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     def _init_npu_transfer_bindings(self):
         self._npu_layer_bindings = {}
         self._npu_indexer_layer_bindings = {}
-        self._draft_indexer_host = {
-            pool_id: (
-                self._draft_index_k_buffer[i],
-                (
-                    self._draft_index_k_scale_buffer[i]
-                    if self._draft_index_k_scale_buffer is not None
-                    else None
-                ),
-            )
-            for i, pool_id in enumerate(self._draft_indexer_infos)
-        }
         pools = []
         layer_start = 0
         host_layer_axis = 0 if self.layout == "layer_first_kv_split" else 1
@@ -990,23 +954,41 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 return buffer
             return buffer.narrow(axis, layer, count)
 
+        index_layer_start = 0
         for i, info in enumerate(self._native_infos):
             native = info.native_buffers()
             num_layers = native.k.shape[0]
             layer_end = layer_start + num_layers
             is_target = i == 0
+            index_layer_count = (
+                len(native.index_layer_indices)
+                if is_target or i in self._draft_indexer_infos
+                else 0
+            )
+            index_layer_end = index_layer_start + index_layer_count
             if not is_target:
                 if not self._npu_draft_pool_compatible(native):
                     self._npu_layer_bindings[self._device_layer_num + i - 1] = None
                     layer_start = layer_end
+                    index_layer_start = index_layer_end
                     continue
             host_k = layer_view(self.k_buffer, host_layer_axis, layer_start, num_layers)
             host_v = layer_view(self.v_buffer, host_layer_axis, layer_start, num_layers)
-            host_index_k, host_index_scale = (
-                (self.index_k_buffer, self.index_k_scale_buffer)
-                if is_target
-                else self._draft_indexer_host.get(i, (None, None))
-            )
+            host_index_k = None
+            host_index_scale = None
+            if index_layer_count:
+                host_index_k = layer_view(
+                    self.index_k_buffer,
+                    host_layer_axis,
+                    index_layer_start,
+                    index_layer_count,
+                )
+                host_index_scale = layer_view(
+                    self.index_k_scale_buffer,
+                    host_layer_axis,
+                    index_layer_start,
+                    index_layer_count,
+                )
             index_slots = (
                 {layer: slot for slot, layer in enumerate(native.index_layer_indices)}
                 if host_index_k is not None
@@ -1093,6 +1075,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     )
                 self._npu_layer_bindings[layer_id] = binding
             layer_start = layer_end
+            index_layer_start = index_layer_end
         self._npu_pool_bindings = tuple(pools)
 
     def _npu_draft_pool_compatible(self, native) -> bool:

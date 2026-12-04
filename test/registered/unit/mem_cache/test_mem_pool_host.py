@@ -1436,6 +1436,7 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
         index_page_size=16,
         layout="page_first_kv_split",
         draft_indexer_pools=0,
+        draft_index_page_size=None,
     ):
         layer_num = 3
         info = MLABufferInfo(
@@ -1486,16 +1487,20 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                 native,
                 k=native.k[:1].clone(),
                 v=native.v[:1].clone(),
-                index_k=native.index_k[:1].clone(),
+                index_k=torch.empty(
+                    (1, 5, draft_index_page_size or index_page_size, 1, 128),
+                    dtype=torch.bfloat16,
+                ),
                 index_scales=torch.empty(
-                    (1, 5, index_page_size, 1), dtype=torch.float32
+                    (1, 5, draft_index_page_size or index_page_size, 1),
+                    dtype=torch.float32,
                 ),
                 index_layer_indices=(0,),
             )
             info = msgspec.structs.replace(
                 info, buffers=native, native_buffers=lambda: native
             )
-            drafts = (
+            drafts = tuple(
                 msgspec.structs.replace(
                     info,
                     buffers=draft,
@@ -1547,26 +1552,35 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                     self.addCleanup(pool.destroy)
                     pool._init_npu_transfer_bindings()
                     draft = pool._native_infos[1].buffers
-                    draft_host = pool._draft_indexer_host[1]
-                    storage_buffers = pool.get_hybrid_pool_buffer()
+                    _, _, _, draft_key, draft_scale, _ = pool._npu_pool_bindings[1]
+                    draft_host = (draft_key, draft_scale)
+                    _, _, _, target_key, target_scale, _ = pool._npu_pool_bindings[0]
+                    target_buffers = (target_key, target_scale)
                     self.assertEqual(
                         pool.get_mapping_lengths(),
-                        [buf.nbytes for buf in (*storage_buffers, *draft_host)],
+                        [pool.k_buffer.nbytes, pool.v_buffer.nbytes]
+                        + [
+                            target.nbytes + draft_buffer.nbytes
+                            for target, draft_buffer in zip(target_buffers, draft_host)
+                        ],
                     )
-                    self.assertEqual(pool.index_k_buffer.shape[host_axis], 2)
-                    self.assertEqual(pool.index_k_scale_buffer.shape[host_axis], 2)
+                    self.assertEqual(pool.index_k_buffer.shape[host_axis], 3)
+                    self.assertEqual(pool.index_k_scale_buffer.shape[host_axis], 3)
+                    self.assertEqual(target_key.shape[host_axis], 2)
+                    self.assertEqual(target_scale.shape[host_axis], 2)
                     pointers, sizes = pool.get_page_buffer_meta(indices)
+                    storage_buffers = pool.get_hybrid_pool_buffer()
+                    if host_axis == 1:
+                        storage_pages = [buf[1] for buf in storage_buffers]
+                    else:
+                        storage_pages = [layer[1] for buf in storage_buffers for layer in buf]
                     self.assertEqual(
-                        sum(sizes),
-                        sum(buf.nbytes for buf in storage_buffers) // pool.page_num,
+                        pointers, [page.data_ptr() for page in storage_pages]
                     )
-                    for buf in draft_host:
-                        self.assertTrue(
-                            all(
-                                not buf.data_ptr() <= ptr < buf.data_ptr() + buf.nbytes
-                                for ptr in pointers
-                            )
-                        )
+                    self.assertEqual(sizes, [page.nbytes for page in storage_pages])
+                    self.assertEqual(
+                        sum(sizes), sum(pool.get_mapping_lengths()) // pool.page_num
+                    )
                     with (
                         unittest.mock.patch(
                             f"{module}.{backup_op}", create=True
@@ -1611,22 +1625,27 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
     def test_npu_draft_indexers_share_host_allocations(self):
         for layout in ("page_first_kv_split", "layer_first_kv_split"):
             with self.subTest(layout=layout):
+                with self.assertRaisesRegex(ValueError, "differs from the target"):
+                    self._pool(layout=layout, draft_indexer_pools=1, draft_index_page_size=4)
+
                 pool = self._pool(layout=layout, draft_indexer_pools=2)
                 self.addCleanup(pool.destroy)
                 pool._init_npu_transfer_bindings()
-                first = pool._draft_indexer_host[1]
-                second = pool._draft_indexer_host[2]
+                shared_buffers = (pool.index_k_buffer, pool.index_k_scale_buffer)
+                _, _, _, first_key, first_scale, _ = pool._npu_pool_bindings[1]
+                _, _, _, second_key, second_scale, _ = pool._npu_pool_bindings[2]
                 self.assertEqual(
                     pool.get_mapping_lengths(),
-                    [buf.nbytes for buf in pool.get_hybrid_pool_buffer()]
-                    + [a.nbytes + b.nbytes for a, b in zip(first, second)],
+                    [pool.k_buffer.nbytes, pool.v_buffer.nbytes]
+                    + [buffer.nbytes for buffer in shared_buffers],
                 )
-                for a, b in zip(first, second):
-                    self.assertTrue(a.is_contiguous() and b.is_contiguous())
-                    self.assertEqual(
-                        a.untyped_storage().data_ptr(), b.untyped_storage().data_ptr()
-                    )
-                    self.assertEqual(b.data_ptr() - a.data_ptr(), a.nbytes)
+                for shared, first_draft, second_draft in zip(
+                    shared_buffers, (first_key, first_scale), (second_key, second_scale)
+                ):
+                    storage_ptr = shared.untyped_storage().data_ptr()
+                    self.assertEqual(first_draft.untyped_storage().data_ptr(), storage_ptr)
+                    self.assertEqual(second_draft.untyped_storage().data_ptr(), storage_ptr)
+                    self.assertNotEqual(first_draft.data_ptr(), second_draft.data_ptr())
 
     def test_kv_split_books_each_buffer_as_its_own_mapping(self):
         rows = 5 * 16
