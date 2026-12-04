@@ -1,15 +1,12 @@
 """SchedulerBatchResultProcessor._flush_prefill: a generation prefill's per-request
 KV calls are queued and run in order, before free_group_end and the send. A subclass
 that sends first gets the same KV calls, in the same order and one free group. A PD
-decode admission sends the first token per --disaggregation-decode-first-token-stream;
-an aggregated running request's first token waits for its first decode output only when
-that decode is the step in flight."""
+decode admission sends the first token per --disaggregation-decode-first-token-stream."""
 
 import unittest
 from array import array
 from contextlib import ExitStack, nullcontext
 from dataclasses import MISSING, fields
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -21,6 +18,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskStatus,
 )
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -32,6 +30,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.streaming_session import SessionSlot
@@ -92,12 +91,17 @@ def _batch():
     )
 
 
+def _decode_req(rid, max_new_tokens, to_finish=None):
+    req = _req(rid, max_new_tokens)
+    req.output_ids = [7]
+    req.to_finish = to_finish
+    return req
+
+
 def _processor_kwargs(**kwargs):
     """The processor's required fields, None but for ``kwargs``."""
     fixed = dict.fromkeys(
-        f.name
-        for f in fields(SchedulerBatchResultProcessor)
-        if f.default is MISSING and f.default_factory is MISSING
+        f.name for f in fields(SchedulerBatchResultProcessor) if f.default is MISSING
     )
     fixed.update(
         is_generation=True,
@@ -122,19 +126,15 @@ def _result(batch):
     )
 
 
-def _run(cls, *, hisparse=False, auxiliary=False, inflight=(), then=None):
-    """One prefill result through ``cls`` while the rows ``inflight`` are in the
-    step in flight, then ``then(processor, left)``, where ``left`` holds the rids
-    that left the batch; returns the log of KV calls, free group and sends (with
-    the rows sent)."""
+def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
+    """One prefill result (or a decode step over ``decode_reqs``) through ``cls``;
+    returns the log of KV calls, free group, auxiliary output and send."""
     log = []
     allocator = Mock()
     allocator.free_group_begin.side_effect = lambda: log.append("free_group_begin")
     allocator.free_group_end.side_effect = lambda: log.append("free_group_end")
     streamer = Mock()
-    streamer.stream_output.side_effect = lambda reqs, *args: log.append(
-        ("send", tuple(req.rid for req in reqs))
-    )
+    streamer.stream_output.side_effect = lambda *args: log.append("send")
     hisparse_coordinator = (
         SimpleNamespace(
             release_request=lambda req: log.append(("hisparse_finished", req.rid)),
@@ -153,15 +153,17 @@ def _run(cls, *, hisparse=False, auxiliary=False, inflight=(), then=None):
             tree_cache=Mock(), hisparse_coordinator=hisparse_coordinator
         ),
         output_streamer=streamer,
-        metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
         beam_coordinator=Mock(),
+        metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
     )
-    batch = _batch()
-    left = set()
-    kwargs.update(
-        still_in_batch=lambda req: req.rid not in left,
-        inflight_step_reqs=lambda: [req for req in batch.reqs if req.rid in inflight],
-    )
+    if decode_reqs is None:
+        batch = _batch()
+    else:
+        batch = ScheduleBatch(
+            reqs=decode_reqs,
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
     result = _result(batch)
     if auxiliary:
         result.auxiliary_host_output = Mock()
@@ -182,17 +184,16 @@ def _run(cls, *, hisparse=False, auxiliary=False, inflight=(), then=None):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
+        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
-        processor = cls(**kwargs)
-        processor.process_batch_result_prefill(batch, result)
-        if then is not None:
-            then(processor, left)
+        if decode_reqs is None:
+            cls(**kwargs).process_batch_result_prefill(batch, result)
+        else:
+            cls(**kwargs).process_batch_result_decode(batch, result)
     return log
 
 
-# With no step in flight every row is sent, r1 that decodes on included. The middle
-# chunk r2 is passed on for the streamer to skip.
-SEND = ("send", ("r0", "r1", "r2", "r3"))
+SEND = "send"
 KV_CALLS = [("release", "r0", True), ("checkpoint", "r1"), ("release", "r3", False)]
 
 
@@ -209,6 +210,29 @@ class TestFlushPrefill(CustomTestCase):
                     log.index(("release", "r0", True)), log.index("consume")
                 )
                 self.assertLess(log.index("consume"), log.index(SEND))
+
+    def test_decode_sends_before_the_finished_release(self):
+        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
+        self.assertEqual(
+            _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
+            ["free_group_begin", SEND, ("release", "r0", True), "free_group_end"],
+        )
+
+    def test_decode_keeps_release_first_where_the_send_depends_on_it(self):
+        # An abort leaves finished_len to the send; a consumer defers only released requests.
+        for to_finish, auxiliary in ((FINISH_ABORT(), False), (None, True)):
+            with self.subTest(auxiliary=auxiliary):
+                log = _run(
+                    SchedulerBatchResultProcessor,
+                    decode_reqs=[_decode_req("r0", 2, to_finish)],
+                    auxiliary=auxiliary,
+                )
+                self.assertEqual(
+                    log,
+                    ["free_group_begin", ("release", "r0", True)]
+                    + ["consume"] * auxiliary
+                    + [SEND, "free_group_end"],
+                )
 
 
 class TestPrebuiltFirstToken(CustomTestCase):
@@ -239,81 +263,6 @@ class TestPrebuiltFirstToken(CustomTestCase):
                     processor.process_batch_result_prebuilt(batch)
                 (stream_reqs, _), _ = streamer.stream_output.call_args
                 self.assertEqual([req.rid for req in stream_reqs], sent)
-
-
-def _decode(processor, reqs):
-    """One plain decode result of ``reqs``."""
-    batch = SimpleNamespace(
-        reqs=reqs,
-        return_logprob=False,
-        spec_algorithm=SpeculativeAlgorithm.NONE,
-        batch_size=lambda: len(reqs),
-        forward_iter=1,
-    )
-    result = GenerationBatchResult(
-        logits_output=LogitsProcessorOutput(next_token_logits=None),
-        next_token_ids=torch.tensor([9] * len(reqs)),
-    )
-    with patch.object(
-        SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
-    ):
-        processor.process_batch_result_decode(batch, result)
-
-
-def _mixed(processor, decoding):
-    """One mixed prefill result: a new request beside the decoding rows."""
-    new = _req("r5")
-    batch = ScheduleBatch(
-        reqs=[*decoding, new],
-        spec_algorithm=SpeculativeAlgorithm.NONE,
-        decoding_reqs=decoding,
-    )
-    processor.process_batch_result_prefill(batch, _result(batch))
-
-
-def _sends(log):
-    return [entry for entry in log if entry[0] == "send"]
-
-
-class TestHoldFirstToken(CustomTestCase):
-    def test_token_is_held_only_for_the_decode_in_flight(self):
-        # r1's first decode is in flight: its token goes out with that result.
-        def first_decode(processor, left):
-            r1 = processor.held_first_token_reqs[0]
-            _decode(processor, [r1])
-            self.assertEqual(list(r1.output_ids), [8, 9])
-
-        log = _run(SchedulerBatchResultProcessor, inflight=("r1",), then=first_decode)
-        held = ("send", ("r0", "r2", "r3"))
-        self.assertEqual(_sends(log), [held, ("send", ("r1",))])
-        # A prefill runs next instead (r1 is not one of its rows): sent now.
-        self.assertEqual(
-            _run(SchedulerBatchResultProcessor, inflight=("r0",))[-1], SEND
-        )
-
-    def test_token_of_a_row_that_left_goes_before_the_next_result(self):
-        def retract(processor, left, *, reset=False):
-            r1 = processor.held_first_token_reqs[0]
-            left.add("r1")
-            if reset:
-                # An input_embeds request's retraction clears its outputs.
-                r1.output_ids = array("q")
-            return r1
-
-        def decode(processor, left, **kwargs):
-            _decode(processor, [retract(processor, left, **kwargs)])
-
-        def mixed(processor, left):
-            _mixed(processor, [retract(processor, left)])
-
-        cases = (
-            (decode, [("send", ("r1",)), ("send", ())]),
-            (partial(decode, reset=True), [("send", ())]),
-            (mixed, [("send", ("r1",)), ("send", ("r5",))]),
-        )
-        for then, sends in cases:
-            log = _run(SchedulerBatchResultProcessor, inflight=("r1",), then=then)
-            self.assertEqual(_sends(log)[1:], sends)
 
 
 def _running_req(cache, start):
