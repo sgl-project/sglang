@@ -12,12 +12,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskStatus,
 )
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -28,6 +29,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.streaming_session import SessionSlot
@@ -88,6 +90,13 @@ def _batch():
     )
 
 
+def _decode_req(rid, max_new_tokens, to_finish=None):
+    req = _req(rid, max_new_tokens)
+    req.output_ids = [7]
+    req.to_finish = to_finish
+    return req
+
+
 def _processor_kwargs(**kwargs):
     """The processor's required fields, None but for ``kwargs``."""
     fixed = dict.fromkeys(
@@ -95,7 +104,6 @@ def _processor_kwargs(**kwargs):
     )
     fixed.update(
         is_generation=True,
-        disaggregation_mode=DisaggregationMode.NULL,
         model_config=SimpleNamespace(
             self_opened_think_start_ids=None, think_end_ids=None
         ),
@@ -116,9 +124,9 @@ def _result(batch):
     )
 
 
-def _run(cls, *, hisparse=False, auxiliary=False):
-    """One prefill result through ``cls``; returns the log of KV calls, free group
-    and send."""
+def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
+    """One prefill result (or a decode step over ``decode_reqs``) through ``cls``;
+    returns the log of KV calls, free group, auxiliary output and send."""
     log = []
     allocator = Mock()
     allocator.free_group_begin.side_effect = lambda: log.append("free_group_begin")
@@ -143,8 +151,17 @@ def _run(cls, *, hisparse=False, auxiliary=False):
             tree_cache=Mock(), hisparse_coordinator=hisparse_coordinator
         ),
         output_streamer=streamer,
+        beam_coordinator=Mock(),
+        metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
     )
-    batch = _batch()
+    if decode_reqs is None:
+        batch = _batch()
+    else:
+        batch = ScheduleBatch(
+            reqs=decode_reqs,
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
     result = _result(batch)
     if auxiliary:
         result.auxiliary_host_output = Mock()
@@ -165,8 +182,12 @@ def _run(cls, *, hisparse=False, auxiliary=False):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
+        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
-        cls(**kwargs).process_batch_result_prefill(batch, result)
+        if decode_reqs is None:
+            cls(**kwargs).process_batch_result_prefill(batch, result)
+        else:
+            cls(**kwargs).process_batch_result_decode(batch, result)
     return log
 
 
@@ -188,6 +209,29 @@ class TestFlushPrefill(CustomTestCase):
                 )
                 self.assertLess(log.index("consume"), log.index(SEND))
 
+    def test_decode_sends_before_the_finished_release(self):
+        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
+        self.assertEqual(
+            _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
+            ["free_group_begin", SEND, ("release", "r0", True), "free_group_end"],
+        )
+
+    def test_decode_keeps_release_first_where_the_send_depends_on_it(self):
+        # An abort leaves finished_len to the send; a consumer defers only released requests.
+        for to_finish, auxiliary in ((FINISH_ABORT(), False), (None, True)):
+            with self.subTest(auxiliary=auxiliary):
+                log = _run(
+                    SchedulerBatchResultProcessor,
+                    decode_reqs=[_decode_req("r0", 2, to_finish)],
+                    auxiliary=auxiliary,
+                )
+                self.assertEqual(
+                    log,
+                    ["free_group_begin", ("release", "r0", True)]
+                    + ["consume"] * auxiliary
+                    + [SEND, "free_group_end"],
+                )
+
 
 class TestPrebuiltFirstToken(CustomTestCase):
     def test_running_requests_send_the_prefill_token_only_at_admission(self):
@@ -202,7 +246,6 @@ class TestPrebuiltFirstToken(CustomTestCase):
                 streamer = Mock()
                 processor = SchedulerBatchResultProcessor(
                     **_processor_kwargs(
-                        disaggregation_mode=DisaggregationMode.DECODE,
                         request_retirer=Mock(),
                         output_streamer=streamer,
                     )
@@ -211,6 +254,7 @@ class TestPrebuiltFirstToken(CustomTestCase):
                     reqs=reqs, spec_algorithm=SpeculativeAlgorithm.NONE
                 )
                 with get_context().override_server_args(
+                    disaggregation_mode="decode",
                     disaggregation_decode_enable_radix_cache=False,
                     disaggregation_decode_first_token_stream=mode,
                 ):
