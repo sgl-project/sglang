@@ -928,6 +928,17 @@ class QSAIndexer(MultiPlatformOp):
             hidden_states, positions, forward_batch, indexer_metadata
         )
 
+    def forward_cpu(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        indexer_metadata,
+    ) -> torch.Tensor:
+        return self._forward_impl(
+            hidden_states, positions, forward_batch, indexer_metadata
+        )
+
 
 __all__ = [
     "QSAIndexer",
