@@ -19,6 +19,7 @@ from sglang.kernels.jit.utils import arch
 from sglang.kernels.jit.utils.arch import CompileArch
 from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
+from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -170,12 +171,19 @@ def test_anchor_roots_are_symlink_resolved(tmp_path, monkeypatch):
         "compile_arch",
     ],
 )
-def test_build_key_separates_every_build_input(overrides):
+def test_build_key_separates_every_build_input(overrides, monkeypatch):
     """Two builds differing in any of these must never share a directory.
 
     Sharing one would let a lookup select a leaf produced under different flags,
     which is the failure the whole two-key split exists to prevent.
     """
+    if "compile_arch" in overrides:
+        # 显式 CUDA 架构仅在 CUDA 工具链上生效，固定探针以覆盖该缓存键边界。
+        monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
+        monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+        monkeypatch.setattr(
+            toolchain, "get_compile_arch", lambda: CompileArch(9, 0, "a")
+        )
     assert _build_key(**overrides) != _build_key()
 
 
@@ -455,7 +463,10 @@ def test_generated_ninja_keeps_depfiles_on_disk():
     assert "depfile = $out.d" in text
 
 
-def test_pure_cpp_module_does_not_link_the_gpu_runtime():
+@pytest.mark.parametrize("cudart_name", ["libcudart.so", "libcudart.so.13"])
+def test_pure_cpp_module_does_not_link_the_gpu_runtime(
+    tmp_path, monkeypatch, cudart_name
+):
     """A module with no `.cu` sources must not ask the linker for libcudart.
 
     `ngram_corpus` is five .cpp files and no device code, and it is built on
@@ -463,13 +474,23 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     `cannot find -lcudart`. tvm-ffi keyed the runtime flags off the presence of
     `.cu` sources for exactly this reason.
     """
+    # CUDA pip wheels may ship only the versioned soname, without libcudart.so.
+    (tmp_path / cudart_name).touch()
+    monkeypatch.setattr(toolchain, "cuda_lib_dir", lambda: str(tmp_path))
     cpu_only = _spec(cpp_files=("/tmp/a.cpp",), cpp_wrappers=(), header_only=False)
     ldflags = next(
         line
         for line in ninja.generate(cpu_only).splitlines()
         if line.startswith("ldflags = ")
     )
-    assert "cudart" not in ldflags and "amdhip" not in ldflags
+    gpu_runtime_flags = {
+        "-lcudart",
+        f"-l:{cudart_name}",
+        "-lamdhip64",
+        "-lhggcrt1",
+        "-lhggc",
+    }
+    assert not gpu_runtime_flags.intersection(ldflags.split())
 
     with_device = _spec(cuda_files=("/tmp/a.cu",), cpp_wrappers=(), header_only=False)
     ldflags = next(
@@ -477,7 +498,13 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
         for line in ninja.generate(with_device).splitlines()
         if line.startswith("ldflags = ")
     )
-    assert "cudart" in ldflags or "amdhip" in ldflags
+    if toolchain.is_sail_runtime():
+        assert {"-lhggcrt1", "-lhggc"} <= set(ldflags.split())
+    elif toolchain.is_hip_runtime():
+        assert "-lamdhip64" in ldflags.split()
+    else:
+        expected = "-lcudart" if cudart_name == "libcudart.so" else f"-l:{cudart_name}"
+        assert expected in ldflags.split()
 
 
 def test_generated_ninja_is_deterministic():
@@ -504,7 +531,13 @@ def test_depfile_parsing_handles_continuations_and_escaped_spaces():
 # --------------------------------------------------------------------------
 
 
-def test_a_family_target_compiles_and_caches_as_itself():
+def test_a_family_target_compiles_and_caches_as_itself(monkeypatch):
+    # CUDA family target 与 SAIL/ROCm 的架构命名不同，使用受控 CUDA 探针。
+    monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_musa_runtime", lambda: False)
     family = CompileArch(10, 0, "f")
     assert "-gencode=arch=compute_100f,code=sm_100f" in ninja.generate(
         _spec(compile_arch=family)
@@ -535,6 +568,61 @@ def test_cuda_arch_policy_resolves_the_family_target(monkeypatch, local, cuda, f
     assert arch.resolve_compile_arch("family") == family
     with pytest.raises(ValueError, match="CUDA arch policy"):
         arch.resolve_compile_arch("exact")
+
+
+@pytest.mark.parametrize(
+    "option,operand",
+    [
+        ("-gencode", "arch=compute_89,code=sm_89"),
+        ("--generate-code", "arch=compute_89,code=sm_89"),
+        ("-Xptxas", "--split-compile=0"),
+        ("--ptxas-options", "-v,--register-usage-level=10"),
+    ],
+)
+@pytest.mark.parametrize("joined", [False, True])
+def test_hgcc_removes_nvcc_options_without_leaving_operands(option, operand, joined):
+    """Orphaned arch=... operands and joined ptxas flags break HGCC builds."""
+    flags = ["--ftz=false", "-DSGL_TOPK_MODE=1"]
+    flags += [f"{option}={operand}"] if joined else [option, operand]
+    flags += ["--fmad=false", "-O3", "-Xcompiler", "-fPIC"]
+    original = flags.copy()
+    assert filter_hgcc_flags(flags) == [
+        "--ftz=false",
+        "-DSGL_TOPK_MODE=1",
+        "--fmad=false",
+        "-O3",
+        "-Xcompiler",
+        "-fPIC",
+    ]
+    assert flags == original
+
+
+def test_hgcc_unsupported_warning_option_preserves_math_flags():
+    """TileLang's v2 diagnostic switch is rejected by the HGCC 2.2 driver."""
+    assert filter_hgcc_flags(
+        ["--ftz=false", "-Wno-deprecated-declarations", "--fmad=false"]
+    ) == ["--ftz=false", "--fmad=false"]
+
+
+def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
+    """Dropping CUDA-only tuning must not weaken explicit FTZ/FMA settings."""
+    flags = [
+        "--use_fast_math",
+        "-gencode",
+        "arch=compute_89,code=sm_89",
+        "--ftz=false",
+        "-Xptxas=-v",
+        "--ptxas-options",
+        "--register-usage-level=10",
+        "--fmad=false",
+        "--expt-relaxed-constexpr",
+    ]
+    assert filter_hgcc_flags(flags) == [
+        "--use_fast_math",
+        "--ftz=false",
+        "--fmad=false",
+        "--expt-relaxed-constexpr",
+    ]
 
 
 if __name__ == "__main__":
