@@ -1752,6 +1752,9 @@ class Envs:
     # SM120 auto BF16 GEMM backend: low-M projections use the PDL GEMV that
     # loads its weights before waiting on the previous kernel.
     SGLANG_DISABLE_SM120_PDL_GEMV = EnvBool(False)
+    # QSA decode/verify on SM120 attends straight from the FP4 or BF16 KV pool
+    # instead of gathering the selected rows into a scratch for paged decode.
+    SGLANG_DISABLE_SM120_QSA_SPARSE_DECODE = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch

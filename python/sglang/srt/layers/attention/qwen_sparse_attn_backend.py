@@ -150,6 +150,12 @@ def _resolve_trtllm_sparse_decode():
 
 
 @lru_cache(maxsize=1)
+def _sm120_fp4_sparse_decode():
+    """SM120 reads the selected KV (FP4 or BF16 pool) in place instead of gathering a copy."""
+    return is_sm120() and not envs.SGLANG_DISABLE_SM120_QSA_SPARSE_DECODE.get()
+
+
+@lru_cache(maxsize=1)
 def _native_fp4_sparse_decode():
     return envs.SGLANG_QSA_FP4_KV_NATIVE_DECODE.get()
 
@@ -2436,6 +2442,30 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if _sm120_fp4_sparse_decode() and (
+            kv_scales is not None
+            or (k_buffer.dtype == torch.bfloat16 and k_buffer.shape[-1] == 256)
+        ):
+            from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import (
+                qsa_fp4_sparse_decode,
+            )
+
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
+            output = qsa_fp4_sparse_decode(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                None if kv_scales is None else kv_scales[0],
+                None if kv_scales is None else kv_scales[1],
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(
