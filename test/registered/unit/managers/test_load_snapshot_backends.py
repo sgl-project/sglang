@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.environ import envs
