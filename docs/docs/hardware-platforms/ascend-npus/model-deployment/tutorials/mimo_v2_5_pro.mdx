@@ -171,12 +171,12 @@ python3 -m sglang.launch_server \
     --attention-backend ascend \
     --device npu \
     --tp-size 8 \
-    --chunked-prefill-size 16384 \
-    --max-running-requests 32 \
-    --mem-fraction-static 0.85 \
-    --max-total-tokens 800000 \
+    --chunked-prefill-size 8192 \
+    --max-running-requests 8 \
+    --mem-fraction-static 0.905 \
+    --max-total-tokens 600000 \
     --swa-full-tokens-ratio 0.3 \
-    --cuda-graph-bs-decode 1 2 4 8 12 16 20 24 28 32 \
+    --disable-decode-cuda-graph \
     --moe-a2a-backend deepep \
     --deepep-mode auto
 ```
