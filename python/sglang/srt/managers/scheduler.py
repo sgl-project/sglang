@@ -382,6 +382,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.jit_prewarm import JitPrewarm, JitPrewarmInputs
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -655,6 +656,9 @@ class Scheduler(
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
+        # Build JIT kernels with known keys while the weights load
+        self.init_jit_prewarm()
+
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
 
@@ -663,6 +667,7 @@ class Scheduler(
 
         # Init cache and memory pool
         self.init_kv_event_lora_names()
+        self.jit_prewarm.wait()
         result = kv_cache_builder.build_kv_cache(
             server_args=self.server_args,
             model_config=self.model_config,
@@ -1283,6 +1288,13 @@ class Scheduler(
         # and speculative draft work select their own model inside it.
         self._served_model_scope = ExitStack()
         self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
+
+    def init_jit_prewarm(self):
+        self.jit_prewarm = JitPrewarm.start(
+            JitPrewarmInputs(model_config=self.model_config),
+            gpu_id=get_device().gpu_id,
+            tp_rank=get_parallel().tp_rank,
+        )
 
     def init_model_worker(self):
         # Load model weights.

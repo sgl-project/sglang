@@ -1701,6 +1701,11 @@ class Envs:
     # deployment that expects a pre-seeded cache fails loudly at startup
     # rather than silently eating a cold compile.
     SGLANG_CRASH_ON_JIT_COMPILE = EnvBool(False)
+    # Build the JIT modules whose keys are known before the weight load in a
+    # side thread while the weights load (srt/model_executor/jit_prewarm.py).
+    SGLANG_JIT_PREWARM = EnvBool(True)
+    # Concurrent compiles of that thread, per rank.
+    SGLANG_JIT_PREWARM_MAX_WORKERS = EnvInt(4)
     # Ask the device compiler for per-kernel resource usage (registers, spills,
     # shared memory) and log it at INFO. Changes the build flags, so it compiles
     # into its own cache entry and leaves the normal one alone -- but that entry
