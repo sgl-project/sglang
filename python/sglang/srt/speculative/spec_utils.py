@@ -40,8 +40,12 @@ from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
     get_exec,
+    get_memory,
     get_parallel,
+    get_serving,
     get_spec,
     mamba_track_grid,
     max_speculative_num_draft_tokens,
@@ -1005,6 +1009,38 @@ def _verify_commit_step_indices(
     return last_correct_step_indices, mamba_steps_to_track
 
 
+def _working_mamba_slot_outlives_verify() -> bool:
+    # Standalone unit tests call commit_mamba_states_after_verify without a
+    # published server runtime context.
+    ctx = get_context()
+    if not ctx.is_config_namespace_published("exec"):
+        return False
+    # True when a reader takes the working slot's `temporal` as the committed state.
+    tree_donates_slot = not (
+        get_exec().mamba.enable_mamba_extra_buffer
+        or (
+            ctx.is_config_namespace_published("memory")
+            and get_memory().disable_radix_cache
+        )
+        or get_exec().mamba.decode_state_free_radix
+    )
+    # A PD decode retraction copies the slot out, and a streaming session
+    # hands it to the next turn, with or without a radix tree.
+    retraction_backs_up_slot = (
+        ctx.is_config_namespace_published("disagg")
+        and get_disagg().disaggregation_mode == "decode"
+        and get_disagg().disaggregation_decode_retraction_backup != "none"
+    )
+    return (
+        tree_donates_slot
+        or retraction_backs_up_slot
+        or (
+            ctx.is_config_namespace_published("serving")
+            and get_serving().enable_streaming_session
+        )
+    )
+
+
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
     batch: ScheduleBatch,
@@ -1159,7 +1195,10 @@ def commit_mamba_states_after_verify(
             accept_lens=accept_lens,
             last_correct_step_indices=last_correct_step_indices,
             max_spec_len=draft_token_num,
-            fold_every_commit=spec_state.temporal.dtype != torch.float32,
+            # Those readers have no track row to fold into, so `temporal`
+            # must already be the committed state.
+            fold_every_commit=spec_state.temporal.dtype != torch.float32
+            or _working_mamba_slot_outlives_verify(),
             mamba_track_indices=replay_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
