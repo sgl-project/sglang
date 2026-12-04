@@ -51,8 +51,8 @@ class PendingQueueTree:
         self.tree = _PendingTree()
         self._rid_to_int: Dict[str, int] = {}
         self._next_int = 0
-        # rid -> len(output_ids) at insert (see sync).
-        self._held: Dict[str, int] = {}
+        # rid -> (len(origin_input_ids), len(output_ids)) at insert (see sync).
+        self._held: Dict[str, Tuple[int, int]] = {}
         # Held requests the walk cannot rank (see Scope).
         self._unwalkable: Set[str] = set()
         self._tree_cache: Optional[BasePrefixCache] = None
@@ -61,9 +61,14 @@ class PendingQueueTree:
         self._logged_break: Optional[str] = None
 
     def sync(self, waiting_queue: List[Req]) -> None:
-        # Also keyed by output length: a retracted request can return with more
-        # output before any pass saw it leave (the scheduler skips an empty queue).
-        current = {r.rid: len(r.output_ids) for r in waiting_queue}
+        # Keyed by (rid, prompt length, output length): a retracted request can
+        # return with more output before any pass saw it leave (the scheduler
+        # skips an empty queue), and an abort shrinks a queued request's prompt
+        # in place. A same-length in-place prompt rewrite would go undetected;
+        # no caller makes one.
+        current = {
+            r.rid: (len(r.origin_input_ids), len(r.output_ids)) for r in waiting_queue
+        }
         held = self._held
         if current == held:
             return

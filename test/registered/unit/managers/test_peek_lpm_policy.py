@@ -120,6 +120,17 @@ class TestPendingQueueTree(CustomTestCase):
             self.assertEqual(t.tree.tokens(t._rid_to_int["a"]), [1, 2, 3, 4, 5])
             self.assertEqual(len(t._held), 1)
 
+    def test_shrunk_prompt_is_reinserted(self):
+        """An abort shrinks a queued request's prompt in place; the tree must
+        re-read it rather than keep ranking the old tokens."""
+        t = pending_tree_mod.PendingQueueTree()
+        r = _make_req("a", [1, 2, 3])
+        t.sync([r])
+        r.origin_input_ids = array("q", [0])
+        t.sync([r])
+        self.assertEqual(t.tree.tokens(t._rid_to_int["a"]), [0])
+        self.assertEqual(t.tree.pending_demand([1, 2, 3]), 0)
+
     def test_out_of_scope_cache_keeps_no_tree(self):
         # A non-unified cache is out of scope: no pending tree, plain lpm.
         sp = _policy("peek-lpm", _cache_with([1, 2, 3]))
