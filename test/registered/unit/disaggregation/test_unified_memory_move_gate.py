@@ -17,7 +17,7 @@ from sglang.srt.disaggregation.utils import (
     end_network_transfer,
     record_network_transfer,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
