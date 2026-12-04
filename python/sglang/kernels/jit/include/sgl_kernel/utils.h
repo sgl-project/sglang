@@ -163,18 +163,74 @@ inline auto dtype_bytes(DLDataType dtype) -> std::size_t {
 }
 
 namespace stdr = std::ranges;
+#if !defined(USE_MUSA)
 namespace stdv = stdr::views;
+#else
+template <std::integral T>
+class IotaRange {
+ public:
+  class iterator {
+   public:
+    using difference_type = std::ptrdiff_t;
+    using value_type = T;
+    using pointer = void;
+    using reference = T;
+    using iterator_category = std::input_iterator_tag;
+
+    constexpr explicit iterator(T value) : value_(value) {}
+
+    constexpr T operator*() const {
+      return value_;
+    }
+    constexpr iterator& operator++() {
+      ++value_;
+      return *this;
+    }
+    constexpr iterator operator++(int) {
+      auto previous = *this;
+      ++(*this);
+      return previous;
+    }
+    friend constexpr bool operator==(const iterator& lhs, const iterator& rhs) {
+      return lhs.value_ == rhs.value_;
+    }
+
+   private:
+    T value_;
+  };
+
+  constexpr IotaRange(T first, T last) : first_(first), last_(last) {}
+  constexpr iterator begin() const {
+    return iterator(first_);
+  }
+  constexpr iterator end() const {
+    return iterator(last_);
+  }
+
+ private:
+  T first_;
+  T last_;
+};
+#endif
 
 /// \brief Python-style integer range: `irange(n)` -> `[0, n)`.
 template <std::integral T>
 inline auto irange(T end) {
+#if defined(USE_MUSA)
+  return IotaRange<T>(static_cast<T>(0), end);
+#else
   return stdv::iota(static_cast<T>(0), end);
+#endif
 }
 
 /// \brief Python-style integer range: `irange(start, end)` -> `[start, end)`.
 template <std::integral T>
 inline auto irange(T start, T end) {
+#if defined(USE_MUSA)
+  return IotaRange<T>(start, end);
+#else
   return stdv::iota(start, end);
+#endif
 }
 
 /** \brief Error class for stream-style error logging. */
