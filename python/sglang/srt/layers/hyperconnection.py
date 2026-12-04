@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import msgspec
 import torch
@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_supported,
     flydsl_hc_mix_weights_supported,
@@ -15,6 +16,21 @@ from sglang.srt.layers.hc_mix_flydsl import (
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
+
+
+class _SM120Gate(NamedTuple):
+    """This stage's inject dots [rows, hc_count] fp32, from the fused SM120 mix."""
+
+    dots: torch.Tensor
+
+
+class _PendingCombine(NamedTuple):
+    """A combine deferred into the next stage's fused SM120 mix, which writes
+    the combined streams into the placeholder handed out in its place."""
+
+    block_output: torch.Tensor
+    residual: torch.Tensor
+    gate: _SM120Gate
 
 
 @lru_cache(None)
@@ -156,12 +172,17 @@ class GatedResidual(nn.Module):
                 and config.hc_per_branch_norm
                 and config.params_dtype == torch.bfloat16
             )
+            self._sm120_boundary_ok = (
+                self._sm120_mix_ok
+                and not envs.SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION.get()
+            )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
             self._mix_flydsl_weights = None
             self._mix_flydsl_weight_key = None
 
+        self._use_combine = use_combine
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -245,6 +266,51 @@ class GatedResidual(nn.Module):
             )
         return self._mix_flydsl_ok
 
+    def _sm120_boundary_mix(
+        self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
+    ):
+        """Fused SM120 mix for <= 16 rows, applying a pending combine first;
+        None when the operands do not fit it."""
+        if not (
+            self._sm120_boundary_ok
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= 16
+        ):
+            return None
+        from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_sm120
+        from sglang.kernels.ops.gemm.hc_mix_sm120 import can_use_hc_mix_sm120
+
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        source = hyper_input if pending is None else pending.residual
+        if not can_use_hc_mix_sm120(
+            source, down, up, self.hc_count, self.hidden_size, self.hc_norm.weight
+        ):
+            return None
+        if pending is not None and not (
+            pending.block_output.is_contiguous()
+            and pending.block_output.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+        ):
+            return None
+        mixed, combined, normed, gate = hc_boundary_sm120(
+            source,
+            self.hc_norm.weight,
+            down,
+            up,
+            self.block_inject_weight.weight if self._use_combine else None,
+            self.hc_norm.variance_epsilon,
+            combine=(
+                None if pending is None else (pending.block_output, pending.gate.dots)
+            ),
+            x_out=None if pending is None else hyper_input,
+        )
+        return mixed, (
+            combined,
+            normed,
+            None if gate is None else _SM120Gate(gate),
+        )
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -256,6 +322,24 @@ class GatedResidual(nn.Module):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+
+        if isinstance(normalized_input, _PendingCombine):
+            fused = self._sm120_boundary_mix(hyper_input, normalized_input)
+            if fused is not None:
+                return fused
+            from sglang.kernels.ops.gemm.hc_boundary_sm120 import (
+                hc_boundary_apply_sm120,
+            )
+
+            pending = normalized_input
+            hc_boundary_apply_sm120(
+                pending.block_output, pending.residual, pending.gate.dots, hyper_input
+            )
+            normalized_input = None
+        elif normalized_input is None:
+            fused = self._sm120_boundary_mix(hyper_input, None)
+            if fused is not None:
+                return fused
 
         if self._sm120_mix_ok and hyper_input.ndim == 2 and hyper_input.shape[0] <= 16:
             from sglang.kernels.ops.gemm.hc_mix_sm120 import (
@@ -400,6 +484,13 @@ class GatedResidual(nn.Module):
         Callers must only pass the norm when no PLE or other update intervenes.
         """
         hyper_input, _, partials = residuals
+        if isinstance(partials, _SM120Gate):
+            if next_norm is not None and block_output.shape[0] > 0:
+                # The next stage's mix fills the placeholder before any read of it.
+                return torch.empty_like(hyper_input), _PendingCombine(
+                    block_output, hyper_input, partials
+                )
+            return self.combine(block_output, residuals), None
         if (
             partials is not None
             and next_norm is not None
@@ -429,6 +520,14 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if isinstance(partials, _SM120Gate):
+            from sglang.kernels.ops.gemm.hc_boundary_sm120 import (
+                hc_boundary_apply_sm120,
+            )
+
+            return hc_boundary_apply_sm120(
+                block_output.contiguous(), hyper_input, partials.dots
+            )
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
