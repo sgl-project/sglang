@@ -12,11 +12,77 @@ from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     marlin_moe_fp8_block_scales,
     marlin_moe_mxfp8_scales,
     prepare_moe_fp8_layer_for_lora_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, stage="weekly", runner_config="cpu")
+
+
+def _zero_tiles(weight: torch.Tensor) -> torch.Tensor:
+    """Stands in for the CUDA-only weight repack: [E, n, k] -> [E, k / 16, 4n]."""
+    return torch.zeros(
+        (weight.shape[0], weight.shape[2] // 16, weight.shape[1] * 4), dtype=torch.int32
+    )
+
+
+_REPACK = (
+    "sglang.srt.layers.quantization.marlin_utils_fp8._repack_moe_fp8_weight_for_marlin"
+)
+
+
+class TestMarlinFp8MoeBlockScales(CustomTestCase):
+    @staticmethod
+    def _layer(w13_rows, hidden, inter, w13_scale, w2_scale, experts=2):
+        return SimpleNamespace(
+            w13_weight=torch.nn.Parameter(
+                torch.zeros((experts, w13_rows, hidden), dtype=torch.float8_e4m3fn),
+                requires_grad=False,
+            ),
+            w2_weight=torch.nn.Parameter(
+                torch.zeros((experts, hidden, inter), dtype=torch.float8_e4m3fn),
+                requires_grad=False,
+            ),
+            w13_weight_scale_inv=torch.nn.Parameter(w13_scale, requires_grad=False),
+            w2_weight_scale_inv=torch.nn.Parameter(w2_scale, requires_grad=False),
+        )
+
+    @staticmethod
+    def _logical(marlin_scales, size_n):
+        """Undo Marlin's column permutation and the folded 2 ** 120."""
+        from sglang.srt.layers.quantization.marlin_utils import get_scale_perms
+
+        perm = torch.tensor(get_scale_perms()[0])
+        inverse = torch.empty_like(perm)
+        inverse[perm] = torch.arange(len(perm))
+        flat = marlin_scales.float().reshape(-1, len(perm))[:, inverse]
+        return flat.reshape(marlin_scales.shape[0], -1, size_n) / 2.0**120
+
+    def test_block_scales_cover_their_columns_and_rows(self):
+        experts, hidden, inter = 2, 512, 256
+        w13_scale = (torch.arange(experts * 4 * 4).reshape(experts, 4, 4) + 1) / 64
+        # Below BF16's range until 2 ** 120 is folded in.
+        w13_scale[1, 2, 3] = 2.0**-140
+        w2_scale = (torch.arange(experts * 4 * 2).reshape(experts, 4, 2) + 1) / 32
+        layer = self._layer(2 * inter, hidden, inter, w13_scale, w2_scale)
+        with mock.patch(_REPACK, side_effect=_zero_tiles):
+            prepare_moe_fp8_layer_for_marlin(layer, [128, 128], torch.bfloat16)
+        self.assertFalse(hasattr(layer, "w13_weight_scale_inv"))
+        for name, scale, size_n, size_k in (
+            ("w13", w13_scale, 2 * inter, hidden),
+            ("w2", w2_scale, hidden, inter),
+        ):
+            stored = getattr(layer, f"{name}_weight_scale")
+            self.assertEqual(stored.shape, (experts, size_k // 128, size_n))
+            self.assertIs(stored.dtype, torch.bfloat16)
+            rows = torch.arange(size_n) // 128
+            torch.testing.assert_close(
+                self._logical(stored, size_n),
+                scale.transpose(1, 2)[:, :, rows],
+                rtol=0,
+                atol=0,
+            )
 
 
 class TestMarlinFp8MoeScales(CustomTestCase):
