@@ -65,6 +65,7 @@ class TestHiCacheSpecMooncakeStorage(
         cls.mooncake_metadata_port = find_available_port(
             cls.mooncake_metadata_port_base
         )
+        cls.mooncake_metrics_port = find_available_port(20000)
         cls.mooncake_store_port = find_available_port(cls.mooncake_store_port_base)
         cls.mooncake_store_http_port = find_available_port(
             cls.mooncake_store_http_port_base
