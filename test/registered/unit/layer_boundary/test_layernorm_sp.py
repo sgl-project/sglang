@@ -212,6 +212,34 @@ class TestLayerNormSPValidation(CustomTestCase):
         )  # must not raise
 
 
+class TestPushCommSizing(CustomTestCase):
+    def _rows(self, chunked, max_prefill, buckets):
+        schedule = SimpleNamespace(
+            chunked_prefill_size=chunked, max_prefill_tokens=max_prefill
+        )
+        exec_bag = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=buckets))
+            )
+        )
+        with (
+            patch.object(layernorm_sp, "get_schedule", return_value=schedule),
+            patch.object(layernorm_sp, "get_exec", return_value=exec_bag),
+        ):
+            return layernorm_sp._max_extend_rows()
+
+    def test_chunk_rounds_up_to_its_prefill_bucket(self):
+        self.assertEqual(self._rows(6000, 16384, [4096, 8192, 16384]), 8192)
+        self.assertEqual(self._rows(8192, 16384, [4096, 8192, 16384]), 8192)
+
+    def test_unchunked_uses_max_prefill_tokens(self):
+        for chunked in (None, -1, 0):
+            self.assertEqual(self._rows(chunked, 16384, [4096, 8192]), 16384)
+
+    def test_without_prefill_graphs_uses_the_rows(self):
+        self.assertEqual(self._rows(6000, 16384, None), 6000)
+
+
 class _Norm:
     def __call__(self, x, residual=None, post_residual_addition=None):
         if residual is None:

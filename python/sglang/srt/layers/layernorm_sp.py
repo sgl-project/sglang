@@ -47,6 +47,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_resources,
+    get_schedule,
 )
 from sglang.srt.utils import is_cuda, is_npu
 from sglang.srt.utils.common import ceil_align
@@ -153,6 +154,20 @@ def _minimax_m3_sp_supported() -> bool:
 
 def _max_prefill_bucket() -> int:
     return max(get_exec().graph.cuda_graph_config.prefill.bs or [0])
+
+
+def _max_extend_rows() -> int:
+    schedule = get_schedule()
+    rows = next(
+        (
+            r
+            for r in (schedule.chunked_prefill_size, schedule.max_prefill_tokens)
+            if isinstance(r, int) and r > 0
+        ),
+        0,
+    )
+    buckets = get_exec().graph.cuda_graph_config.prefill.bs or ()
+    return min((b for b in buckets if b >= rows), default=rows)
 
 
 def _muse_spark_hopper_default(architecture: Optional[str]) -> bool:
@@ -532,22 +547,15 @@ def take_partial_sink(like: torch.Tensor) -> Optional[torch.Tensor]:
 
 def _init_push_comm(*, hidden: int) -> None:
     """Allocate the TP2 symmetric-memory comm at startup, before the KV pool is
-    sized, at the largest prefill the server admits; skipped when that is below
-    the SP threshold or the TP2 pair is not in one NVLink domain (NCCL then)."""
+    sized, at the largest prefill extend (padded to its graph bucket); skipped
+    when that is below the SP threshold or the TP2 pair is not in one NVLink
+    domain (NCCL then). Larger extends fall back to NCCL."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
         in_one_nvlink_domain,
     )
-    from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
-        recommended_max_tokens,
-    )
 
     tp_group = get_parallel().tp_group
-    max_tokens = min(
-        ceil_align(
-            recommended_max_tokens(include_prefill=True, floor=_max_prefill_bucket()), 2
-        ),
-        _PUSH_COMM_MAX_TOKENS,
-    )
+    max_tokens = min(ceil_align(_max_extend_rows(), 2), _PUSH_COMM_MAX_TOKENS)
     if max_tokens < MINIMAX_M3_SP_MIN_TOKENS:
         return
     device = torch.device("cuda", torch.cuda.current_device())
