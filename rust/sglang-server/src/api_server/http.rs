@@ -1,6 +1,7 @@
 mod anthropic;
 pub(crate) mod app;
 mod auth;
+pub(crate) use auth::bearer_matches;
 mod connections;
 mod corpus;
 pub(crate) mod generate_hook;

@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::api_server::http::bearer_matches;
 use crate::utils::environ;
 use crate::utils::response::json_error;
 use crate::utils::serialize::{parse_int, parse_int_opt, parse_int_vec};
@@ -23,6 +24,7 @@ use crate::utils::serialize::{parse_int, parse_int_opt, parse_int_vec};
 const ENTRY_CLEANUP_INTERVAL_ENV: &str = "SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL";
 const ENTRY_CLEANUP_INTERVAL_DEFAULT_SECS: u64 = 120;
 const ROOM_SHARD_COUNT: usize = 64;
+const EPOCH: &str = "x-sglang-bootstrap-epoch";
 
 /// Python's (`PrefillRankInfo`).
 #[derive(Clone, Serialize)]
@@ -75,6 +77,7 @@ struct RoomEntry {
 /// Mirror of the Python server's mutable state, split by write pattern.
 #[derive(Default)]
 struct Registry {
+    admin_key: Option<String>,
     /// Copy-on-write topology.
     topology: ArcSwap<Topology>,
     /// Per shard locking map.
@@ -122,6 +125,7 @@ impl RoomShards {
 /// The registration topology.
 #[derive(Clone, Default)]
 struct Topology {
+    bootstrap_epoch: Option<HeaderValue>,
     attn_tp_size: Option<i64>,
     attn_cp_size: Option<i64>,
     dp_size: Option<i64>,
@@ -256,7 +260,11 @@ struct Route {
     state_wire: Option<serde_json::Value>,
 }
 
-async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
+async fn route_put(
+    State(state): State<Arc<Registry>>,
+    headers: HeaderMap,
+    Json(body): Json<Route>,
+) -> Response {
     // `system_dp_size == 1` → attention-dp topology; else system-dp topology.
     let dp_size = if body.system_dp_size == 1 {
         body.attn_dp_size
@@ -275,8 +283,16 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
     let mut state_wire_mismatch = false;
+    let mut stale = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
+        stale = topo
+            .bootstrap_epoch
+            .as_ref()
+            .is_some_and(|epoch| Some(epoch) != headers.get(EPOCH));
+        if stale {
+            return topo;
+        }
         wire_mismatch = topo.registered_count > 0
             && (topo.transfer_backend != body.transfer_backend
                 || topo.header_vers != body.header_vers
@@ -333,10 +349,17 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 rank_port: body.rank_port,
             },
         );
-        topo.registered_count += 1;
+        topo.registered_count = if topo.bootstrap_epoch.is_some() {
+            topo.prefill_ranks.len() as i64
+        } else {
+            topo.registered_count + 1
+        };
         topo
     });
 
+    if stale {
+        return StatusCode::CONFLICT.into_response();
+    }
     if wire_mismatch {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -381,6 +404,14 @@ async fn route_get(
     State(state): State<Arc<Registry>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let topo = state.topology.load();
+    let mut headers = HeaderMap::new();
+    if let Some(epoch) = &topo.bootstrap_epoch {
+        headers.insert(EPOCH, epoch.clone());
+        if query.contains_key("epoch") {
+            return headers.into_response();
+        }
+    }
     // A missing, empty (Python truthiness), or non-integer param → 400.
     let rank = |k: &str| query.get(k).and_then(|v| v.trim().parse::<i64>().ok());
     let (Some(dp), Some(cp), Some(tp), Some(pp)) = (
@@ -395,21 +426,20 @@ async fn route_get(
         );
     };
 
-    let topo = state.topology.load();
     // Python checks readiness in both branches; hoisted, same behavior.
     if !topo.is_ready() {
         let registered_count = topo.registered_count;
-        return json_error(
+        return (headers, json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!(
                 "Prefill server not fully registered yet ({registered_count} workers registered)."
             ),
-        );
+        )).into_response();
     }
 
     if (dp, cp, tp, pp) == (-1, -1, -1, -1) {
         // Aggregate-topology sentinel.
-        return Json(PrefillServerInfo {
+        let info = PrefillServerInfo {
             attn_tp_size: topo.attn_tp_size.unwrap(),
             attn_cp_size: topo.attn_cp_size.unwrap(),
             dp_size: topo.dp_size.unwrap(),
@@ -430,8 +460,8 @@ async fn route_get(
             enable_dsa_cache_layer_split: topo.enable_dsa_cache_layer_split.unwrap_or(false),
             stores_to_linker: topo.stores_to_linker.unwrap_or(false),
             prefill_http_port: topo.prefill_http_port,
-        })
-        .into_response();
+        };
+        return (headers, Json(info)).into_response();
     }
 
     match topo.prefill_ranks.get(&(dp, cp, tp, pp)) {
@@ -489,13 +519,46 @@ async fn query_dp_ranks(
     Json(result).into_response()
 }
 
-/// No `/health` here: the merged api router serves it, answering the decode
-/// heartbeat without a generation probe like the standalone Python bootstrap server.
+async fn retire_prefill(State(state): State<Arc<Registry>>, headers: HeaderMap) -> StatusCode {
+    let Some(key) = &state.admin_key else {
+        return StatusCode::FORBIDDEN;
+    };
+    if !bearer_matches(
+        headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        key,
+    ) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Some(expected) = headers.get(EPOCH) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    state.topology.rcu(|current| {
+        if current.bootstrap_epoch.as_ref() != Some(expected) {
+            return Arc::clone(current);
+        }
+        let mut next = (**current).clone();
+        next.bootstrap_epoch = Some(new_epoch());
+        next.prefill_ranks.clear();
+        next.registered_count = 0;
+        Arc::new(next)
+    });
+    StatusCode::NO_CONTENT
+}
+
+fn new_epoch() -> HeaderValue {
+    uuid::Uuid::new_v4().simple().to_string().parse().unwrap()
+}
+
+/// The merged API router serves the ordinary `/health` heartbeat.
 fn router(state: Arc<Registry>) -> Router {
+    let mut routes = put(route_put).get(route_get);
+    if state.topology.load().bootstrap_epoch.is_some() {
+        routes = routes.delete(retire_prefill);
+    }
     Router::new()
         // Unmatched methods on a routed path get axum's built-in 405, matching
         // Python's explicit method_not_allowed branch.
-        .route("/route", put(route_put).get(route_get))
+        .route("/route", routes)
         .route("/register_dp_rank", post(register_dp_rank))
         .route("/query_dp_ranks", post(query_dp_ranks))
         .with_state(state)
@@ -516,8 +579,18 @@ async fn cleanup_sweeper(state: Arc<Registry>) {
     }
 }
 
-pub(crate) fn router_and_sweeper() -> (Router, impl std::future::Future<Output = ()>) {
-    let state = Arc::new(Registry::default());
+pub(crate) fn router_and_sweeper(
+    role_switch: bool,
+    admin_key: Option<String>,
+) -> (Router, impl std::future::Future<Output = ()>) {
+    let state = Arc::new(Registry {
+        topology: ArcSwap::from_pointee(Topology {
+            bootstrap_epoch: role_switch.then(new_epoch),
+            ..Default::default()
+        }),
+        admin_key,
+        ..Default::default()
+    });
     let sweeper = cleanup_sweeper(state.clone());
     (router(state), sweeper)
 }

@@ -38,9 +38,16 @@ def start_disagg_service():
         kv_bootstrap_server_class = get_kv_class(
             transfer_backend, KVClassType.BOOTSTRAP_SERVER
         )
+        options = {}
+        if get_disagg().enable_pd_role_switch:
+            from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
+
+            if issubclass(kv_bootstrap_server_class, CommonKVBootstrapServer):
+                options["role_switch"] = True
         bootstrap_server = kv_bootstrap_server_class(
             host=get_serving().host,
             port=get_disagg().disaggregation_bootstrap_port,
+            **options,
         )
         maybe_create_ascend_config_store(transfer_backend=transfer_backend)
 
