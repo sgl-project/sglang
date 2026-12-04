@@ -74,8 +74,8 @@ def _queries(gen, rows):
     return q, idx_q
 
 
-def _boundary_ties(idx_q, idx_k_tokens, lens):
-    """Rows whose 15th and 16th best non-local block scores are exactly equal."""
+def _block_scores(idx_q, idx_k_tokens, lens):
+    """Exact non-local block scores per row (-inf for the local block and beyond)."""
     n = idx_k_tokens.shape[0]
     nblk = math.ceil(n / BLOCK)
     s = idx_q.double() @ idx_k_tokens.double().t()
@@ -88,10 +88,30 @@ def _boundary_ties(idx_q, idx_k_tokens, lens):
     s.masked_fill_(
         torch.arange(nblk, device="cuda")[None, :] >= (nb - 1)[:, None], -math.inf
     )
-    top = s.sort(dim=1, descending=True).values
-    if nblk <= TOPK:
+    return s
+
+
+def _boundary_ties(idx_q, idx_k_tokens, lens):
+    """Rows whose 15th and 16th best non-local block scores are exactly equal."""
+    s = _block_scores(idx_q, idx_k_tokens, lens)
+    if s.shape[1] <= TOPK:
         return torch.zeros_like(lens, dtype=torch.bool)
+    nb = (lens + BLOCK - 1) // BLOCK
+    top = s.sort(dim=1, descending=True).values
     return (nb > TOPK) & (top[:, TOPK - 2] == top[:, TOPK - 1])
+
+
+def _assert_top_scores(topk_rows, scores):
+    """Each row (> 16 blocks) selects TOPK - 1 non-local blocks scoring at least as
+    high as every non-local block it left out, whether or not the boundary ties."""
+    for row, (sel, s) in enumerate(zip(topk_rows.tolist(), scores)):
+        finite = s.isfinite()
+        if int(finite.sum()) < TOPK:
+            continue
+        picked = torch.zeros_like(finite)
+        picked[[b for b in sel if 0 <= b < s.numel() and finite[b]]] = True
+        assert int(picked.sum()) == TOPK - 1, f"row {row}"
+        assert s[picked].min() >= s[finite & ~picked].max(), f"row {row}"
 
 
 def _to_fp8(t):
@@ -260,6 +280,49 @@ def test_fp8_select_nan_index_block_ranks_last():
     topk = _select(meta, _scratch(8192, 8192))
     ok = ~tied
     torch.testing.assert_close(topk[0][ok], topk_generic[0][ok], rtol=0, atol=0)
+
+
+@requires_sm90
+def test_fp8_select_keeps_blocks_above_a_boundary_tie():
+    """Blocks 0-14 tie and block 15 scores higher: block 15 is kept, and the
+    remaining slots go to the lowest-index tied blocks."""
+    meta, _ = _prefill_case([64], [2496])
+    r2t, idx_k = meta["req_to_token"], meta["idx_k_cache"]
+    tokens = r2t[1, :2560].long()
+    idx_k[tokens] = 0
+    unit = torch.zeros(D, device="cuda")
+    unit[0] = 1.0
+    for blk, scale in [
+        *((b, 1.0) for b in range(15)),
+        (15, 2.0),
+        (16, 0.5),
+        (17, 0.5),
+        (18, 0.5),
+    ]:
+        idx_k[tokens[blk * BLOCK], 0] = (unit * scale).bfloat16()
+    meta["idx_q"] = (unit * 0.125).expand(64, 1, D).bfloat16().contiguous()
+    meta = _fp8_caches(meta)
+    topk = _select(meta, _scratch(8192, 8192))
+    expected = sorted([*range(14), 15, 19])
+    for row in topk[0].tolist():
+        assert sorted(b for b in row if b >= 0) == expected
+
+
+@requires_sm90
+def test_fp8_select_picks_top_scores_on_tied_rows():
+    """Coarse index values make many boundary ties; tied rows still pick a top-15."""
+    meta, tied = _prefill_case([1500], [2560])
+    meta["idx_q"] = (meta["idx_q"] * 8).round().clamp(-2, 2).bfloat16() * 0.125
+    k = meta["idx_k_cache"]
+    meta["idx_k_cache"] = (k * 4).round().clamp(-1, 1).bfloat16() * 0.25
+    lens = torch.arange(2561, 4061, device="cuda")
+    tokens = meta["req_to_token"][1, :4060].long()
+    scores = _block_scores(meta["idx_q"][:, 0], meta["idx_k_cache"][tokens, 0], lens)
+    meta = _fp8_caches(meta)
+    topk = _select(meta, _scratch(8192, 8192))
+    top = scores.sort(dim=1, descending=True).values
+    assert (top[:, TOPK - 2] == top[:, TOPK - 1]).float().mean() > 0.3
+    _assert_top_scores(topk[0], scores)
 
 
 @pytest.mark.parametrize(

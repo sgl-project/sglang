@@ -349,10 +349,17 @@ def _select_row_hard(
         bit -= 1
     sel_a = ka >= ans
     sel_b = kb >= ans
-    if cnt_ans > K_NONLOCAL:  # ties at the boundary: keep the lowest-index K_NONLOCAL
-        sel_a = sel_a & (tl.cumsum(sel_a.to(tl.int32), axis=0) <= K_NONLOCAL)
-        n_a = tl.sum(sel_a.to(tl.int32), axis=0)
-        sel_b = sel_b & (tl.cumsum(sel_b.to(tl.int32), axis=0) + n_a <= K_NONLOCAL)
+    if cnt_ans > K_NONLOCAL:
+        # Ties at the boundary: keep every key above `ans`, then fill the remaining
+        # slots with the lowest-index keys equal to it.
+        tie_a = ka == ans
+        tie_b = kb == ans
+        free = K_NONLOCAL - _count_ge(ka, kb, ans + 1, NA == NT)
+        keep_a = tie_a & (tl.cumsum(tie_a.to(tl.int32), axis=0) <= free)
+        free -= tl.sum(keep_a.to(tl.int32), axis=0)
+        keep_b = tie_b & (tl.cumsum(tie_b.to(tl.int32), axis=0) <= free)
+        sel_a = (ka > ans) | keep_a
+        sel_b = (kb > ans) | keep_b
     sel_a = sel_a | (offs_a == nb - 1)  # forced local block
     sel_b = sel_b | (offs_b == nb - 1)
     n_a = tl.sum(sel_a.to(tl.int32), axis=0)
