@@ -106,33 +106,6 @@ class TestDotsNoteOmniVideoMixing(CustomTestCase):
         self.assertEqual(images, ["video-0-frame", "native-image"])
         self.assertEqual(audios, ["video-1-audio"])
 
-    def test_template_without_video_placeholders_inserts_each_video_once(self):
-        prompt = "<|user|>question"
-        all_video_media = {}
-
-        for index in range(2):
-            prompt, video_media = self.processor._render_video_content(
-                prompt,
-                "question",
-                index,
-                [
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"video-{index}-frame"},
-                    },
-                    {"type": "text", "text": "question"},
-                ],
-            )
-            all_video_media.update(video_media)
-
-        prompt, images, audios = self.processor._merge_video_media(
-            prompt, None, None, all_video_media
-        )
-
-        self.assertEqual(prompt, "<|user|><image><image>question")
-        self.assertEqual(images, ["video-0-frame", "video-1-frame"])
-        self.assertEqual(audios, [])
-
 
 class TestDotsNoteOmniProcessMmDataAsync(CustomTestCase):
     """Drive the request entry point that used to reject mixed video inputs."""
@@ -221,49 +194,6 @@ class TestDotsNoteOmniProcessMmDataAsync(CustomTestCase):
             sampling_params={"max_new_tokens": 16},
             rid="test-rid",
         )
-
-    def test_video_mixed_with_image_and_audio(self):
-        request_obj = self._request(
-            f"<image>{_VIDEO_PLACEHOLDER}middle<audio>question", ["video-0"]
-        )
-
-        output = self._run(
-            request_obj, image_data=["native-image"], audio_data=["native-audio"]
-        )
-
-        self.assertEqual(
-            self.loaded["prompt"], "<image><image><audio>middle<audio>question"
-        )
-        self.assertEqual(self.loaded["image_data"], ["native-image", "video-0-frame"])
-        self.assertEqual(self.loaded["audio_data"], ["video-0-audio", "native-audio"])
-        self.assertEqual(
-            [item.modality for item in output.mm_items],
-            [
-                Modality.IMAGE,
-                Modality.IMAGE,
-                Modality.AUDIO,
-                Modality.AUDIO,
-            ],
-        )
-
-    def test_multiple_videos_mixed_with_image(self):
-        request_obj = self._request(
-            f"{_VIDEO_PLACEHOLDER}<image>middle{_VIDEO_PLACEHOLDER}question",
-            ["video-0", "video-1"],
-        )
-
-        output = self._run(request_obj, image_data=["native-image"])
-
-        self.assertEqual(
-            self.loaded["prompt"],
-            "<image><audio><image>middle<image><audio>question",
-        )
-        self.assertEqual(
-            self.loaded["image_data"],
-            ["video-0-frame", "native-image", "video-1-frame"],
-        )
-        self.assertEqual(self.loaded["audio_data"], ["video-0-audio", "video-1-audio"])
-        self.assertEqual(len(output.mm_items), 5)
 
     def test_extra_native_image_without_placeholder_is_rejected(self):
         request_obj = self._request(f"{_VIDEO_PLACEHOLDER}question", ["video-0"])

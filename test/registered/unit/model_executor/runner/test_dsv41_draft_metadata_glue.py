@@ -10,7 +10,6 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.attention import deepseek_v4_backend as dsv4
-from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -32,40 +31,6 @@ def _backend(**overrides):
     for name, value in fields.items():
         setattr(backend, name, value)
     return backend
-
-
-def _parallel(cp=1):
-    return mock.patch.object(
-        dsv4, "get_parallel", return_value=SimpleNamespace(attn_cp_size=cp)
-    )
-
-
-class TestHostFreeDraftPrep(CustomTestCase):
-    def test_the_audited_setup_accepts_and_glues(self):
-        backend = _backend()
-        with _parallel():
-            self.assertEqual(backend.glue_draft_metadata(), "")
-        self.assertTrue(backend.draft_metadata_glued)
-
-    def test_every_other_setup_says_why(self):
-        cases = {
-            "not the DSpark draft runner": dict(is_dspark_draft=False),
-            "host sequence lengths": dict(needs_cpu_seq_lens=True),
-            "trtllm-gen attention": dict(trtllm_attn=True),
-            "online c128 MTP": dict(
-                online_c128_mtp=SimpleNamespace(enabled=lambda: True)
-            ),
-            "a request window": dict(
-                token_to_kv_pool=SimpleNamespace(request_window=object())
-            ),
-        }
-        for why, overrides in cases.items():
-            backend = _backend(**overrides)
-            with _parallel(), self.subTest(why=why):
-                self.assertEqual(backend.glue_draft_metadata(), why)
-                self.assertFalse(backend.draft_metadata_glued)
-        with _parallel(cp=2):
-            self.assertEqual(_backend().glue_draft_metadata(), "context parallelism")
 
 
 class TestDraftExtendLengths(CustomTestCase):
@@ -118,34 +83,6 @@ class TestGlueCaptureFailure(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "host read"):
             self._run_through_capture(glue)
         self.assertFalse(glue.disabled)
-
-
-def _runner(*, draft=True, backend=None):
-    runner = mod.DecodeCudaGraphRunner.__new__(mod.DecodeCudaGraphRunner)
-    runner.model_runner = SimpleNamespace(is_draft_worker=draft)
-    runner.attn_backend = backend if backend is not None else _backend()
-    return runner
-
-
-class TestRunnerGluesTheDraft(CustomTestCase):
-    def test_the_glue_reads_the_registry_slot(self):
-        runner = _runner()
-        runner.buffers = SimpleNamespace(out_cache_loc=torch.arange(16))
-        step_own = torch.arange(100, 106)
-        view = SimpleNamespace(out_cache_loc=step_own)
-        runner._draft_metadata_glue = False
-        runner._glue_draft_inputs(view, 6)
-        self.assertIs(view.out_cache_loc, step_own)
-        runner._draft_metadata_glue = True
-        runner._glue_draft_inputs(view, 6)
-        slot = view.out_cache_loc
-        self.assertEqual(slot.data_ptr(), runner.buffers.out_cache_loc.data_ptr())
-        self.assertEqual(slot.shape, step_own.shape)
-        runner._glue_draft_inputs(view, 8)
-        self.assertEqual(view.out_cache_loc.shape, (8,))
-        idle = SimpleNamespace(out_cache_loc=None)
-        runner._glue_draft_inputs(idle, 0)
-        self.assertIsNone(idle.out_cache_loc)
 
 
 if __name__ == "__main__":

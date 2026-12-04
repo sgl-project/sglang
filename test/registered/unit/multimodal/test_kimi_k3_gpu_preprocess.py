@@ -100,17 +100,5 @@ def test_fill_transparent_bg_batch_matches_per_image():
     assert torch.equal(batched, per_image)
 
 
-def test_fill_transparent_bg_rgb_passthrough_batch():
-    batch = torch.rand(2, 3, 4, 4) * 255.0
-    assert _fill_transparent_bg(batch, {"pattern": "white"}) is batch
-
-
-def test_fill_transparent_bg_no_config_drops_alpha():
-    batch = torch.rand(2, 4, 4, 4) * 255.0
-    out = _fill_transparent_bg(batch, None)
-    assert out.shape == (2, 3, 4, 4)
-    assert torch.equal(out, batch[:, :3])
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

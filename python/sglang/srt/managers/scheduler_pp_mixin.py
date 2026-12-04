@@ -24,8 +24,9 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import FlushCacheReqInput
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -811,7 +812,11 @@ class SchedulerPPMixin:
         )
 
     def process_bootstrapped_queue(self: Scheduler):
-        self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
+        # Under PP, only prefill_complete keeps optimistic prefill, which parks requests.
+        if get_disagg().disaggregation_decode_allocation_policy == "prefill_complete":
+            self.move_bootstrapped_and_resolve_parked_pp(self.waiting_queue)
+        else:
+            self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
