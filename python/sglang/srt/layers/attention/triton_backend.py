@@ -554,6 +554,13 @@ class TritonAttnBackend(AttentionBackend):
             return pool.get_v_head_dim(), ()
         # Use start_layer instead of 0 to handle pipeline parallelism.
         # In PP, start_layer may be > 0, so layer 0 isn't in this stage's buffer.
+        if hasattr(pool, "layers_mapping") and pool.start_layer in pool.layers_mapping:
+            _, is_swa_layer = pool.layers_mapping[pool.start_layer]
+            sub_pool = pool.swa_kv_pool if is_swa_layer else pool.full_kv_pool
+            if hasattr(sub_pool, "get_v_head_dim"):
+                return sub_pool.get_v_head_dim(), ()
+        if hasattr(pool, "get_v_head_dim"):
+            return pool.get_v_head_dim(), ()
         return pool.get_value_buffer(pool.start_layer).shape[-1], ()
 
     def _builds_rails_per_window(
