@@ -37,6 +37,7 @@ NUM_ROWS = 4
 
 class _Req:
     owner_list = None
+    pp_linker_verdict_pending = False
 
     def __init__(self, holds_row, rid=None, input_len=0, prefix_len=0):
         self.rid = rid
