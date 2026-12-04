@@ -45,6 +45,7 @@ from sglang.srt.lora.utils import (
     auto_detect_lora_target_modules,
     get_normalized_target_modules,
     get_target_module_name,
+    is_routed_only_fused_moe,
     kv_b_lora_prefix_cache_error,
     replace_submodule,
     warn_if_adapter_targets_embeddings,
@@ -1347,7 +1348,10 @@ class LoRAManager:
             if (
                 module_name.startswith("model.meta_mlp.")
                 and isinstance(module, (FusedMoE, InklingBatchDenseMLP))
-                and all(x in self.target_modules for x in ["gate_up_proj", "down_proj"])
+                and all(
+                    x in self.target_modules
+                    for x in ["gate_up_proj_moe", "down_proj_moe"]
+                )
                 and get_layer_id(module_name) is None
             ):
                 raise ValueError(
@@ -1403,7 +1407,13 @@ class LoRAManager:
                 continue
 
             if isinstance(module, (FusedMoE, InklingBatchDenseMLP)):
-                expert_projections = ("gate_up_proj", "down_proj")
+                # A shared-expert sink or routed experts with fused shared experts
+                # also serve the shared expert's targets.
+                expert_projections = (
+                    ("gate_up_proj_moe", "down_proj_moe")
+                    if is_routed_only_fused_moe(module)
+                    else ("gate_up_proj", "down_proj")
+                )
                 missing = [
                     x for x in expert_projections if x not in self.target_modules
                 ]
@@ -1467,7 +1477,7 @@ class LoRAManager:
             ):
                 raise ValueError(
                     f"--moe-runner-backend {backend.value} requires "
-                    "the LoRA target modules to include gate_up_proj and down_proj; "
+                    "the LoRA target modules to include the routed experts' gate_up_proj and down_proj; "
                     "this adapter leaves the MoE experts without a runner"
                 )
 

@@ -1234,5 +1234,104 @@ class TestHasMoeModuleAfterWrapping(unittest.TestCase):
         self.assertFalse(LoRAMemoryPool._has_moe_module(model))
 
 
+class TestRoutedExpertBufferAllocation(unittest.TestCase):
+    """Per-expert buffers are allocated for routed targets or fused shared experts."""
+
+    HIDDEN, INTER, MOE_INTER, EXPERTS, TP, RANK, SLOTS = 64, 256, 32, 4, 4, 8, 2
+
+    def _model(self, n_moe: int, shared: bool = False):
+        model = torch.nn.Module()
+        model.register_parameter("_dev", torch.nn.Parameter(torch.empty(1)))
+        model.config = types.SimpleNamespace(
+            hidden_size=self.HIDDEN,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            intermediate_size=self.INTER,
+            moe_intermediate_size=self.MOE_INTER,
+            num_experts=self.EXPERTS,
+            n_shared_experts=1 if shared else 0,
+            shared_expert_intermediate_size=0,
+        )
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList()
+        for idx in range(n_moe):
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = _FakeFusedMoE()
+            layer.mlp.experts.layer_id = idx
+            layer.mlp.experts.num_fused_shared_experts = 0
+            if shared:
+                mlp = layer.mlp.shared_experts = torch.nn.Module()
+                col = torch.nn.Module()
+                col.output_partition_sizes = [self.MOE_INTER // self.TP] * 2
+                row = torch.nn.Module()
+                row.input_size_per_partition = self.MOE_INTER // self.TP
+                mlp.gate_up_proj = col
+                mlp.down_proj = row
+            model.model.layers.append(layer)
+        return model
+
+    def _pool(self, model, target_modules) -> LoRAMemoryPool:
+        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool.num_layer = len(model.model.layers)
+        pool.lora_layer_ids = set(range(pool.num_layer))
+        pool.dtype = torch.bfloat16
+        pool.max_lora_rank = self.RANK
+        pool.max_loras_per_batch = self.SLOTS
+        pool.tp_size = self.TP
+        pool.tp_rank = 0
+        pool.attn_tp_size = self.TP
+        pool.moe_ep_size = 1
+        pool.moe_ep_rank = 0
+        pool.moe_tp_size = self.TP
+        pool.moe_tp_rank = 0
+        pool.moe_use_local_expert_ids = False
+        pool.experts_shared_outer_loras = False
+        pool.lora_added_tokens_size = 0
+        pool.has_embed_tokens_lora = False
+        pool.has_lm_head_lora = False
+        pool.base_hf_config = model.config
+        pool.target_modules = target_modules
+        pool.A_buffer, pool.B_buffer = {}, {}
+        with mock.patch.dict(
+            "sys.modules",
+            {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB},
+        ):
+            pool.init_buffers(model)
+        return pool
+
+    def test_shared_expert_targets_get_expert_buffers_only_for_fused_shared_experts(
+        self,
+    ):
+        separate = self._pool(
+            self._model(n_moe=2, shared=True),
+            target_modules={"gate_up_proj", "down_proj"},
+        )
+        self.assertEqual(sorted(separate.A_buffer), ["down_proj", "gate_up_proj"])
+
+        routed = self._pool(
+            self._model(n_moe=2),
+            target_modules={
+                "gate_up_proj",
+                "down_proj",
+                "gate_up_proj_moe",
+                "down_proj_moe",
+            },
+        )
+        self.assertEqual(sorted(routed.A_buffer), ["down_proj_moe", "gate_up_proj_moe"])
+
+        model = self._model(n_moe=2)
+        for layer in model.model.layers:
+            experts = layer.mlp.experts
+            experts.num_fused_shared_experts = 1
+            experts._num_global_routed = self.EXPERTS
+            experts.num_experts = experts.num_local_experts = self.EXPERTS + 1
+        fused = self._pool(model, target_modules={"gate_up_proj", "down_proj"})
+        self.assertEqual(
+            [t.shape[1] for t in fused.A_buffer["gate_up_proj_moe"]],
+            [self.EXPERTS + 1] * 2,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

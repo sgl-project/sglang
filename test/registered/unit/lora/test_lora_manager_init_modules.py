@@ -45,6 +45,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 LANGUAGE_QKV = "language_model.model.layers.0.mixer.qkv_proj"
 VISION_QKV = "vision_model.encoder.layers.0.attn.attn.qkv_proj"
 LANGUAGE_EMBED_TOKENS = "language_model.model.embed_tokens"
+LANGUAGE_EXPERTS = "language_model.model.layers.0.mlp.experts"
 
 
 class _TiedEmbedding(torch.nn.Module):
@@ -139,6 +140,35 @@ class TestShouldApplyLoRAGate(CustomTestCase):
 
         self.assertEqual(list(manager.lora_modules[0]), [LANGUAGE_QKV])
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
+
+    def test_a_moe_layer_is_wrapped_for_the_experts_it_serves(self):
+        """Routed experts need their own target modules; a shared-expert sink or fused
+        shared experts are also wrapped for the shared expert's."""
+        shared = {"gate_up_proj", "down_proj"}
+        routed = shared | {"gate_up_proj_moe", "down_proj_moe"}
+        for serves, target_modules, wrapped in (
+            ("routed", shared, False),
+            ("routed", routed, True),
+            ("routed and fused shared", shared, True),
+            ("shared sink", shared, True),
+        ):
+            moe = FusedMoE.__new__(FusedMoE)
+            moe.num_fused_shared_experts = int(serves == "routed and fused shared")
+            moe.is_shared_fused_moe = serves == "shared sink"
+            manager = self._manager(
+                modules=[(LANGUAGE_EXPERTS, moe)], target_modules=target_modules
+            )
+            manager.experts_shared_outer_loras = False
+            manager.max_lora_rank = 8
+            manager.lora_use_virtual_experts = False
+            with (
+                self.subTest(serves=serves, target_modules=sorted(target_modules)),
+                patch.object(
+                    manager, "set_lora_module", side_effect=lambda *_, **__: Mock()
+                ),
+            ):
+                manager.init_lora_modules()
+                self.assertEqual(LANGUAGE_EXPERTS in manager.lora_modules[0], wrapped)
 
 
 class TestModelLoRAScope(CustomTestCase):
@@ -253,7 +283,10 @@ class TestAutoDetectTargets(CustomTestCase):
 class TestAttentionGateTargets(CustomTestCase):
     def test_attention_gate_is_explicit_and_never_stacked_with_mlp(self):
         """The attention gate used to become gate_up_proj, colliding with MLP LoRA."""
-        self.assertEqual(get_normalized_target_modules(["gate_proj"]), {"gate_up_proj"})
+        self.assertEqual(
+            get_normalized_target_modules(["gate_proj"]),
+            {"gate_up_proj", "gate_up_proj_moe"},
+        )
         self.assertEqual(
             get_normalized_target_modules(
                 ["model.layers.0.self_attn.gate_proj", "mlp.gate_proj"]
@@ -352,6 +385,66 @@ class TestTargetValidation(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "DSA indexer Q/K fusion"):
             manager.init_lora_shapes(max_lora_rank=8, target_modules={"wk"})
+
+    def test_routed_expert_targets_come_only_from_names_that_match_them(self):
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        base_model = SimpleNamespace(
+            get_lora_target_module_name=DeepseekV4ForCausalLM.get_lora_target_module_name
+        )
+        shared = [f"layers.*.ffn.shared_experts.{leaf}" for leaf in ("w1", "w2", "w3")]
+        routed_targets = {"gate_up_proj_moe", "down_proj_moe"}
+        for targets, has_routed_targets in (
+            (shared, False),
+            (["mlp.experts.gate_up_proj", "mlp.experts.down_proj"], True),
+            (["mlp.experts.0.gate_proj", "mlp.experts.0.down_proj"], True),
+            (["gate_proj", "down_proj"], True),
+        ):
+            with self.subTest(targets=targets):
+                normalized = get_normalized_target_modules(
+                    targets, base_model=base_model
+                )
+                self.assertEqual(routed_targets <= normalized, has_routed_targets)
+
+        dense_model = torch.nn.Linear(4, 4)
+        self.assertEqual(
+            get_normalized_target_modules(
+                ["gate_proj", "down_proj"], base_model=dense_model
+            ),
+            {"gate_up_proj", "down_proj"},
+        )
+        self.assertEqual(
+            get_normalized_target_modules(["gate_up_proj_moe", "down_proj_moe"]),
+            {"gate_up_proj", "down_proj", "gate_up_proj_moe", "down_proj_moe"},
+        )
+
+    def test_a_routed_expert_adapter_is_refused_by_a_shared_expert_server(self):
+        manager = self._manager(["mlp.experts.gate_up_proj", "mlp.experts.down_proj"])
+        with self.assertRaisesRegex(ValueError, "gate_up_proj_moe"):
+            manager.init_lora_shapes(
+                max_lora_rank=8,
+                target_modules={
+                    "mlp.shared_expert.gate_proj",
+                    "mlp.shared_expert.down_proj",
+                },
+            )
+
+    def test_uno_backend_rejects_routed_moe_only_when_routed_targets_are_requested(
+        self,
+    ):
+        from sglang.srt.lora.backend.uno_cublas_backend import UnoCublasLoRABackend
+
+        moe = FusedMoE.__new__(FusedMoE)
+        moe.is_shared_fused_moe = False
+        moe.num_fused_shared_experts = 0
+        model = SimpleNamespace(named_modules=lambda: [(LANGUAGE_EXPERTS, moe)])
+        backend = UnoCublasLoRABackend.__new__(UnoCublasLoRABackend)
+        backend.validate_lora_targets(model, {"gate_up_proj", "down_proj"})
+        with self.assertRaisesRegex(ValueError, "FusedMoE"):
+            backend.validate_lora_targets(
+                model,
+                {"gate_up_proj", "down_proj", "gate_up_proj_moe", "down_proj_moe"},
+            )
 
 
 if __name__ == "__main__":
