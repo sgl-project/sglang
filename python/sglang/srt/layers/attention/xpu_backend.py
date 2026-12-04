@@ -25,6 +25,11 @@ from sglang.srt.layers.dcp import cp_lse_ag_out_rs_mha, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -46,6 +51,15 @@ from sgl_kernel import (
     merge_state_v2,
 )
 from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
+try:
+    from sgl_kernel.flash_attn import (
+        get_decode_context_tier_limits as _kernel_get_decode_context_tier_limits,
+    )
+except ImportError:
+    _kernel_get_decode_context_tier_limits = None
+
+_DECODE_SINK_ATTRS = ("sinks", "attention_sink_bias", "softmax_offset")
 
 
 class XPUDCPMetadata(msgspec.Struct):
@@ -146,20 +160,43 @@ def _check_page_size_1_graph_compat(*, use_mla: bool, graphs_disabled: bool) -> 
         )
 
 
-def _decode_layer_shapes(model_runner: ModelRunner) -> tuple[tuple[int, int], ...]:
-    """Return unique (v_head_dim, sliding_window_size) pairs across decoder layers."""
+def _decode_layer_shapes(
+    model_runner: ModelRunner,
+) -> tuple[tuple[int, int] | tuple[int, int, bool], ...]:
+    """Return unique decoder layer shape descriptors across the model.
+
+    Emits ``(v_head_dim, sliding_window_size)`` for standard layers and
+    ``(v_head_dim, sliding_window_size, True)`` when the owning attention module
+    configures attention sinks.
+    """
     model = getattr(model_runner, "model", None)
     if isinstance(model, torch.nn.Module):
-        shapes = {
-            (
-                m.v_head_dim,
-                -1 if m.sliding_window_size is None else m.sliding_window_size,
+        sink_layer_ids = {
+            id(m)
+            for parent in model.modules()
+            for m in (
+                [parent]
+                if isinstance(parent, RadixAttention)
+                else [c for c in parent.children() if isinstance(c, RadixAttention)]
             )
-            for m in model.modules()
-            if isinstance(m, RadixAttention)
-            and not m.is_cross_attention
-            and m.attn_type == AttentionType.DECODER
+            if any(
+                getattr(parent, attr, None) is not None
+                or getattr(m, attr, None) is not None
+                for attr in _DECODE_SINK_ATTRS
+            )
         }
+        shapes: set[tuple[int, int] | tuple[int, int, bool]] = set()
+        for m in model.modules():
+            if (
+                isinstance(m, RadixAttention)
+                and not m.is_cross_attention
+                and m.attn_type == AttentionType.DECODER
+            ):
+                sw_val = -1 if m.sliding_window_size is None else m.sliding_window_size
+                if id(m) in sink_layer_ids:
+                    shapes.add((m.v_head_dim, sw_val, True))
+                else:
+                    shapes.add((m.v_head_dim, sw_val))
         if shapes:
             return tuple(sorted(shapes))
 
@@ -180,31 +217,30 @@ def _decode_layer_shapes(model_runner: ModelRunner) -> tuple[tuple[int, int], ..
 def _decode_context_tier_limits(
     max_context_len: int,
     page_size: int,
-    layer_shapes: tuple[tuple[int, int], ...] = ((0, -1),),
+    layer_shapes: tuple[tuple[int, int] | tuple[int, int, bool], ...] = ((0, -1),),
 ) -> tuple[tuple[str, int], ...]:
     """Return ascending (label, max_seq_len_k) tiers before the 'long' fallback.
 
-    Mirrors the XPU FlashAttention decode split heuristic (flash_attentionXe20.cpp):
-    - effective_blocks <= 32 and head_size_v < 512: single-stage FmhaDecodeRunner
-      (num_splits = 1).
-    - effective_blocks > 32: two-stage FmhaSplitDecodeRunner + ReduceSplitK
-      (num_splits = min(num_splits, parallel_), already saturated past 32 blocks).
-
-    Captures a 'short' tier at 32 * page_size iff at least one decoder layer with
-    v_head_dim < 512 has an effective context bound exceeding 32 * page_size.
-
-    TODO(XPU): Sink per-architecture split heuristics into sgl-kernel-xpu and
-    query tier limits via a kernel API instead of duplicating rules here.
+    Queries ``sgl_kernel.flash_attn.get_decode_context_tier_limits`` so per-arch
+    non-split vs split-KV transition rules (Xe20 vs Xe35) live in ``sgl-kernel-xpu``.
+    Falls back to the Xe20 32-page rule when running against older wheels.
     """
-    min_blocks_to_split = 32
-    always_split_head_size_v = 512
-    split_threshold = min_blocks_to_split * page_size
+    if _kernel_get_decode_context_tier_limits is not None:
+        try:
+            return _kernel_get_decode_context_tier_limits(
+                max_context_len, page_size, layer_shapes
+            )
+        except (AttributeError, RuntimeError):
+            pass
 
+    if page_size <= 0:
+        return ()
+    split_threshold = 32 * page_size
     has_splittable_layer = any(
-        v_head_dim < always_split_head_size_v
-        and (min(max_context_len, sw + 1) if sw >= 0 else max_context_len)
+        shape[0] < 512
+        and (min(max_context_len, shape[1] + 1) if shape[1] >= 0 else max_context_len)
         > split_threshold
-        for v_head_dim, sw in layer_shapes
+        for shape in layer_shapes
     )
     return (("short", split_threshold),) if has_splittable_layer else ()
 
@@ -779,6 +815,7 @@ class XPUAttentionBackend(AttentionBackend):
             )
             if (
                 not hasattr(self, "workspace_decode")
+                or self.workspace_decode is None
                 or self.workspace_decode.numel() < workspace_decode_size
             ):
                 self.workspace_decode = torch.empty(
@@ -790,6 +827,7 @@ class XPUAttentionBackend(AttentionBackend):
             )
             if (
                 not hasattr(self, "workspace_prefill")
+                or self.workspace_prefill is None
                 or self.workspace_prefill.numel() < workspace_prefill_size
             ):
                 self.workspace_prefill = torch.empty(
@@ -1538,10 +1576,21 @@ class XPUAttentionBackend(AttentionBackend):
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
         local_attn_metadata = getattr(metadata, "local_attn_metadata", None)
+        has_irope = hasattr(layer, "use_irope") and layer.use_irope
+        if (
+            has_irope
+            and self.attention_chunk_size is not None
+            and local_attn_metadata is None
+        ):
+            raise ValueError(
+                "XPU decode graph does not support models with "
+                "attention_chunk_size and use_irope (chunked local attention); "
+                "local_attn_metadata is None."
+            )
         use_local_attn = (
             self.attention_chunk_size is not None
             and local_attn_metadata is not None
-            and (hasattr(layer, "use_irope") and layer.use_irope)
+            and has_irope
         )
 
         # When Spec Decode enabled, forward_decode would be called with two mode:
@@ -1784,11 +1833,13 @@ class XPUAttentionBackend(AttentionBackend):
     ) -> Optional[SeqLenBucketGraphVariants]:
         """XPU context-aware decode graph variants aligned with FlashAttention split rules."""
         # MLA decode currently pins num_kv_splits=1 (matching eager),
+        # breakable decode runs attention eagerly outside captured segments,
         # encoder-decoder graphs are disabled, and non-zero num_splits bypasses
         # kernel split heuristics; in all these cases multi-tier graphs are skipped.
         if (
             capture_forward_mode != ForwardMode.DECODE
             or captured_req_width != 1
+            or check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE)
             or getattr(self, "is_encoder_decoder", False)
             or getattr(self, "use_mla", False)
             or getattr(self, "num_splits", 0) != 0
@@ -1805,6 +1856,22 @@ class XPUAttentionBackend(AttentionBackend):
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Pre-allocate fixed-size tensors reused across XPU graph captures."""
+        if getattr(self, "use_mla", False):
+            workspace_decode_size = flash_mla_decode_get_workspace_size(
+                max_seq_len=self.max_kv_len,
+                num_batches=max_bs,
+                num_heads=self.num_local_heads,
+                page_size=self.page_size,
+                num_kv_splits=1,
+            )
+            if (
+                not hasattr(self, "workspace_decode")
+                or self.workspace_decode is None
+                or self.workspace_decode.numel() < workspace_decode_size
+            ):
+                self.workspace_decode = torch.empty(
+                    workspace_decode_size, device=self.device, dtype=torch.uint8
+                )
         self.decode_cuda_graph_metadata = {
             "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),
             "cu_seqlens_q": torch.arange(
@@ -1820,6 +1887,10 @@ class XPUAttentionBackend(AttentionBackend):
                 0, self.max_kv_len, self.page_size, device=self.device
             ),
         }
+        self._identity_cu_seqlens_q = torch.arange(
+            0, max_bs + 1, dtype=torch.int32, device=self.device
+        )
+        self._cu_seqlens_q_dirty = False
         if self.use_sliding_window_kv_pool:
             self.decode_cuda_graph_metadata["swa_page_table"] = torch.zeros(
                 max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
@@ -1914,6 +1985,13 @@ class XPUAttentionBackend(AttentionBackend):
         assert forward_mode.is_decode_or_idle() or is_verify or is_draft_extend, (
             "XPUAttentionBackend XPU graph only supports decode / target-verify / draft-extend modes"
         )
+        topk = getattr(self, "topk", 0) or 0
+        if topk > 1 and (is_verify or is_draft_decode):
+            raise NotImplementedError(
+                f"XPUAttentionBackend graph mode does not yet support tree speculative "
+                f"decoding with topk > 1 (got topk={topk}); use --speculative-eagle-topk 1 "
+                "or disable decode graph."
+            )
 
         q_len_per_req, kv_len_offset = self._spec_query_kv_offsets(
             is_verify, is_draft_extend, is_draft_decode, spec_info
@@ -1965,21 +2043,88 @@ class XPUAttentionBackend(AttentionBackend):
         metadata.max_seq_len_k = max_len + kv_len_offset
 
         # target-verify and draft-extend pack multiple query rows per request;
-        # rebuild cu_seqlens_q as a strided ramp (0, q, 2q, ...). Plain/draft
-        # decode keep the identity ramp already stored in the pre-allocated buffer.
-        if q_len_per_req > 1:
-            metadata.max_seq_len_q = q_len_per_req
-            metadata.cu_seqlens_q[: bs + 1].copy_(
-                torch.arange(
-                    0,
-                    (bs + 1) * q_len_per_req,
+        # draft-extend may carry variable per-request accepted lengths via
+        # spec_info.extend_seq_lens_tensor, whereas target-verify uses a uniform
+        # strided ramp (0, q, 2q, ...). Plain/draft decode restore the identity
+        # ramp so switching modes on the same backend never leaves stale offsets.
+        if is_draft_extend:
+            extend_seq_lens_tensor = getattr(spec_info, "extend_seq_lens_tensor", None)
+            extend_seq_lens_cpu = getattr(spec_info, "extend_seq_lens_cpu", None)
+            dev = metadata.cu_seqlens_q.device
+            if extend_seq_lens_tensor is not None:
+                raw_tensor = extend_seq_lens_tensor.reshape(-1).to(
+                    dtype=torch.int32, device=dev
+                )
+            elif extend_seq_lens_cpu is not None:
+                raw_tensor = torch.as_tensor(
+                    extend_seq_lens_cpu, dtype=torch.int32, device=dev
+                )
+            else:
+                raw_tensor = None
+
+            if raw_tensor is not None:
+                if raw_tensor.numel() < bs:
+                    extend_seq_lens = torch.zeros((bs,), dtype=torch.int32, device=dev)
+                    extend_seq_lens[: raw_tensor.numel()].copy_(raw_tensor)
+                else:
+                    extend_seq_lens = raw_tensor[:bs]
+            else:
+                extend_seq_lens = torch.full(
+                    (bs,),
                     q_len_per_req,
                     dtype=torch.int32,
-                    device=metadata.cu_seqlens_q.device,
+                    device=dev,
                 )
+            metadata.max_seq_len_q = (
+                int(max(extend_seq_lens_cpu[:bs], default=q_len_per_req))
+                if extend_seq_lens_cpu
+                else q_len_per_req
             )
+            metadata.cu_seqlens_q[0] = 0
+            torch.cumsum(
+                extend_seq_lens,
+                dim=0,
+                dtype=torch.int32,
+                out=metadata.cu_seqlens_q[1 : bs + 1],
+            )
+            self._cu_seqlens_q_dirty = True
+        elif q_len_per_req > 1:
+            metadata.max_seq_len_q = q_len_per_req
+            torch.arange(
+                0,
+                (bs + 1) * q_len_per_req,
+                q_len_per_req,
+                dtype=torch.int32,
+                device=metadata.cu_seqlens_q.device,
+                out=metadata.cu_seqlens_q[: bs + 1],
+            )
+            self._cu_seqlens_q_dirty = True
         else:
             metadata.max_seq_len_q = 1
+            if getattr(self, "_cu_seqlens_q_dirty", False):
+                identity_ramp = getattr(self, "_identity_cu_seqlens_q", None)
+                backing = (
+                    self.decode_cuda_graph_metadata.get("cu_seqlens_q")
+                    if isinstance(
+                        getattr(self, "decode_cuda_graph_metadata", None), dict
+                    )
+                    else None
+                )
+                if (
+                    identity_ramp is not None
+                    and backing is not None
+                    and backing.shape == identity_ramp.shape
+                ):
+                    backing.copy_(identity_ramp)
+                else:
+                    torch.arange(
+                        0,
+                        bs + 1,
+                        dtype=torch.int32,
+                        device=metadata.cu_seqlens_q.device,
+                        out=metadata.cu_seqlens_q[: bs + 1],
+                    )
+                self._cu_seqlens_q_dirty = False
 
         if self.is_encoder_decoder and forward_batch.encoder_lens is not None:
             kv_seqlens = (seq_lens + kv_len_offset).to(torch.int32)
@@ -2109,6 +2254,8 @@ class XPUAttentionBackend(AttentionBackend):
           sampling + integer division, matching decode metadata.
         """
         bs = forward_batch.batch_size
+        self.bidirectional_block_ids = None
+        self.bidirectional_sliding_layers_only = False
         if self.attention_chunk_size is not None:
             raise ValueError(
                 "Full prefill graph does not support models with "

@@ -122,5 +122,110 @@ class TestResolvePrefillBackendNPU(CustomTestCase):
             full_backend.assert_not_called()
 
 
+class TestResolveBackendXPU(CustomTestCase):
+    def test_xpu_prefill_and_decode_route_to_xpu_backends_only(self):
+        from sglang.srt.hardware_backend.xpu.graph_runner.breakable_xpu_graph_backend import (
+            BreakableXPUGraphBackend,
+        )
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
+            FullXPUGraphBackend,
+        )
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            set_global_graph_memory_pool,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        saved_pool = get_global_graph_memory_pool()
+        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
+
+        runner = SimpleNamespace(
+            device_module=SimpleNamespace(graph_pool_handle=lambda: (0, 1)),
+            model_runner=SimpleNamespace(
+                device="xpu",
+                token_to_kv_pool=None,
+                attn_backend=SimpleNamespace(
+                    use_captured_forward_metadata_for_breakable_cuda_graph=False
+                ),
+            ),
+        )
+
+        with get_parallel().override(tp_group=SimpleNamespace(barrier=mock.Mock())):
+            # 1. Prefill BREAKABLE -> BreakableXPUGraphBackend
+            with mock.patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=_make_exec_config(prefill_backend=Backend.BREAKABLE),
+            ):
+                prefill_bcg = backend_utils.resolve_prefill_backend(runner)
+                self.assertIsInstance(prefill_bcg, BreakableXPUGraphBackend)
+                self.assertIsInstance(prefill_bcg, BreakableCudaGraphBackend)
+                prefill_bcg.cleanup()
+
+            # 2. Prefill FULL -> FullXPUGraphBackend (with reuse_output_buffer=True)
+            with mock.patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=_make_exec_config(prefill_backend=Backend.FULL),
+            ):
+                prefill_full = backend_utils.resolve_prefill_backend(runner)
+                self.assertIsInstance(prefill_full, FullXPUGraphBackend)
+                self.assertTrue(prefill_full._reuse_output_buffer)
+                prefill_full.cleanup()
+
+            # 3. Prefill unsupported backend rejected without touching FullCudaGraphBackend
+            with (
+                mock.patch.object(
+                    backend_utils,
+                    "get_exec",
+                    return_value=_make_exec_config(
+                        prefill_backend=Backend.TC_PIECEWISE
+                    ),
+                ),
+                mock.patch.object(backend_utils, "FullCudaGraphBackend") as cuda_full,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "XPU prefill graph only supports 'breakable' and 'full'"
+                ):
+                    backend_utils.resolve_prefill_backend(runner)
+                cuda_full.assert_not_called()
+
+            # 4. Decode BREAKABLE -> BreakableXPUGraphBackend
+            with mock.patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=_make_exec_config(backend=Backend.BREAKABLE),
+            ):
+                decode_bcg = backend_utils.resolve_decode_backend(runner)
+                self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
+                decode_bcg.cleanup()
+
+            # 5. Decode FULL -> FullXPUGraphBackend
+            with mock.patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=_make_exec_config(backend=Backend.FULL),
+            ):
+                decode_full = backend_utils.resolve_decode_backend(runner)
+                self.assertIsInstance(decode_full, FullXPUGraphBackend)
+                decode_full.cleanup()
+
+            # 6. Decode unsupported backend rejected without touching FullCudaGraphBackend
+            with (
+                mock.patch.object(
+                    backend_utils,
+                    "get_exec",
+                    return_value=_make_exec_config(backend=Backend.TC_PIECEWISE),
+                ),
+                mock.patch.object(backend_utils, "FullCudaGraphBackend") as cuda_full,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "XPU only supports cuda_graph_config decode backends 'full' and 'breakable'",
+                ):
+                    backend_utils.resolve_decode_backend(runner)
+                cuda_full.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

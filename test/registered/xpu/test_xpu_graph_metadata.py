@@ -27,7 +27,12 @@ from sglang.srt.layers.attention.xpu_backend import (
     _decode_layer_shapes,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    Phase,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
@@ -490,7 +495,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(variants_small_page.capture_labels, ("short", "long"))
         self.assertEqual(variants_small_page.graph_limits, (("short", 2048),))
 
-        # 5. MLA, encoder-decoder, and fixed num_splits (1 or >1) opt out of tiers.
+        # 5. MLA, encoder-decoder, breakable decode, and fixed num_splits (1 or >1) opt out of tiers.
         backend.use_mla = True
         backend.page_size = 128
         backend.max_kv_len = 32768
@@ -501,6 +506,14 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
 
         backend.is_encoder_decoder = False
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend.check_cuda_graph_backend",
+            side_effect=lambda phase, be: (
+                phase == Phase.DECODE and be == Backend.BREAKABLE
+            ),
+        ):
+            self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
         backend.num_splits = 1
         self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
         backend.num_splits = 4
@@ -1099,6 +1112,552 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._graphs), 0)
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
+
+    def test_full_prefill_metadata_clears_bidirectional_block_ids(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.use_sliding_window_kv_pool = False
+        backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+        backend.bidirectional_block_ids = torch.zeros((8,), dtype=torch.int32)
+        backend.bidirectional_sliding_layers_only = True
+
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.tensor([16, 0], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([16, 0], dtype=torch.int64),
+            extend_seq_lens=torch.tensor([16, 0], dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 0], dtype=torch.int64),
+            out_cache_loc=torch.zeros((32,), dtype=torch.int64),
+            positions=torch.zeros((32,), dtype=torch.int64),
+        )
+        backend._init_full_cg_prefill_metadata(forward_batch, in_capture=True)
+        self.assertIsNone(backend.bidirectional_block_ids)
+        self.assertFalse(backend.bidirectional_sliding_layers_only)
+
+    def test_forward_decode_rejects_missing_local_attn_metadata_with_irope(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = 1024
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.forward_metadata = SimpleNamespace(local_attn_metadata=None)
+
+        layer_irope = SimpleNamespace(
+            use_irope=True,
+            is_cross_attention=False,
+            attn_type=None,
+            sliding_window_size=-1,
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            spec_info=None,
+            out_cache_loc=None,
+            encoder_out_cache_loc=None,
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "XPU decode graph does not support models with attention_chunk_size and use_irope",
+        ):
+            backend.forward_decode(
+                q=torch.zeros((1, 1, 16)),
+                k=None,
+                v=None,
+                layer=layer_irope,
+                forward_batch=forward_batch,
+                save_kv_cache=False,
+            )
+
+    def test_decode_metadata_rejects_topk_gt_1_and_handles_variable_draft_extend(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.device = "cpu"
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.use_mla = False
+        backend.use_sliding_window_kv_pool = False
+        backend.is_encoder_decoder = False
+        backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+        backend._set_decode_page_metadata = lambda **kwargs: None
+        backend._get_decode_tier_limits = lambda: ()
+        backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+
+        # 1. topk > 1 must fail fast with NotImplementedError in graph mode
+        backend.topk = 2
+        spec_verify_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            seq_lens=torch.tensor([32, 48], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([32, 48], dtype=torch.int64),
+            spec_info=SimpleNamespace(num_tokens_per_req=4),
+        )
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "does not yet support tree speculative decoding with topk > 1",
+        ):
+            backend._init_full_cg_decode_metadata(spec_verify_batch, in_capture=True)
+
+        # 2. DRAFT_EXTEND_V2 variable extend_seq_lens_tensor updates cu_seqlens_q
+        backend.topk = 1
+        plain_decode_capture_bs1 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens=torch.tensor([23], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode_capture_bs1, in_capture=True)
+        m1 = backend.decode_cuda_graph_metadata[1]
+
+        draft_extend_capture = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([20, 30, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([20, 30, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([4, 4, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=[4, 4, 4],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_capture, in_capture=True)
+        m = backend.decode_cuda_graph_metadata[3]
+        self.assertEqual(m.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 4, 8, 12], dtype=torch.int32))
+        )
+
+        # Replay with variable accepted lengths [2, 3, 4] (req0 accepted 2, req1 accepted 3, req2 padded 4)
+        draft_extend_replay = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([22, 33, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=[2, 3, 4],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_replay, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 9], dtype=torch.int32))
+        )
+
+        # Replay with unpadded extend_seq_lens_tensor (length 2 < bs 3)
+        draft_extend_unpadded = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([22, 33, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3], dtype=torch.int32),
+                extend_seq_lens_cpu=[2, 3],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_unpadded, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 3)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 5], dtype=torch.int32))
+        )
+
+        # Replay with extend_seq_lens_cpu=None (falls back to q_len_per_req without D2H sync)
+        draft_extend_no_cpu = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=None,
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=None,
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_no_cpu, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 4)
+
+        # 3. Switching back to plain DECODE:
+        # First replay bs=1, which must fully restore the underlying identity ramp.
+        plain_decode_bs1 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens=torch.tensor([23], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode_bs1, in_capture=False)
+        self.assertEqual(m1.max_seq_len_q, 1)
+        self.assertTrue(
+            torch.equal(m1.cu_seqlens_q, torch.tensor([0, 1], dtype=torch.int32))
+        )
+
+        # Next replay bs=3: slots [2..3] must not contain stale values [5, 9] from DRAFT_EXTEND!
+        plain_decode = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int64),
+            seq_lens=torch.tensor([23, 34, 15], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23, 34, 15], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 1)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+        )
+
+    def test_breakable_backend_registers_xpu_scratchpad_owner(self):
+        import sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner as xpu_gr
+        from sglang.srt.hardware_backend.xpu.graph_runner.breakable_xpu_graph_backend import (
+            BreakableXPUGraphBackend,
+        )
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            set_global_graph_memory_pool,
+        )
+
+        reset_sgl_kernel_graph_scratchpads()
+        saved_pool = get_global_graph_memory_pool()
+        set_global_graph_memory_pool(None)
+        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
+        shared_logits_buf = torch.zeros((16, 16), dtype=torch.float32)
+        dm = SimpleNamespace(graph_pool_handle=lambda: (0, 1))
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
+            device_module=dm,
+            buffers=SimpleNamespace(next_token_logits_buffer=shared_logits_buf),
+            cuda_graph_output_rows=lambda out: None,
+            cuda_graph_output_capacity_rows=lambda out: None,
+        )
+        tp_patch = SimpleNamespace(tp_group=SimpleNamespace(barrier=lambda: None))
+        with (
+            patch(
+                "sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend.get_parallel",
+                return_value=tp_patch,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend.get_parallel",
+                return_value=tp_patch,
+            ),
+        ):
+            # 1. Generic BreakableCudaGraphBackend stays device-neutral (never touches XPU state)
+            cuda_bcg = BreakableCudaGraphBackend(runner, enable_memory_saver=False)
+            self.assertNotIn(id(cuda_bcg), _ACTIVE_GRAPH_FINALIZERS)
+            cuda_bcg.cleanup()
+
+            # 2. BreakableXPUGraphBackend + FullXPUGraphBackend co-own scratchpads cleanly
+            bcg_backend = BreakableXPUGraphBackend(runner, enable_memory_saver=False)
+            full_backend = FullXPUGraphBackend(runner, enable_memory_saver=False)
+            self.assertIsNone(bcg_backend.build_deduped_cuda_graph())
+            self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            with full_backend.capture_session(stream=None):
+                self.assertIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
+            if torch.xpu.is_available():
+                self.assertTrue(xpu_gr._fake_ops_registered)
+
+            # 3a. Prefill BCG tensor buffer allocation, copy, and slicing
+            out_tokens = torch.ones((16, 8), dtype=torch.float32)
+            self.assertEqual(bcg_backend._output_rows(out_tokens, 16), 16)
+            buf = bcg_backend._alloc_full_buffer(out_tokens, 16)
+            self.assertEqual(buf.shape, (16, 8))
+            live_out = torch.full((10, 8), 3.0, dtype=torch.float32)
+            bcg_backend._copy_output_to_buffer(live_out, buf, 10)
+            sliced = bcg_backend._slice_output(buf, 10)
+            self.assertEqual(sliced.shape, (10, 8))
+            self.assertTrue(torch.all(sliced == 3.0).item())
+
+            # 3b. Decode BCG LogitsProcessorOutput buffer allocation, copy, and slicing
+            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+            out_logits = LogitsProcessorOutput(
+                next_token_logits=shared_logits_buf[:4],
+                hidden_states=torch.ones((12, 8), dtype=torch.float32),
+            )
+            self.assertEqual(bcg_backend._output_rows(out_logits, 4), 4)
+            buf_logits = bcg_backend._alloc_full_buffer(out_logits, 4)
+            self.assertIsInstance(buf_logits, LogitsProcessorOutput)
+            self.assertEqual(
+                buf_logits.next_token_logits.data_ptr(), shared_logits_buf.data_ptr()
+            )
+            self.assertEqual(buf_logits.next_token_logits.shape, (4, 16))
+            self.assertEqual(buf_logits.hidden_states.shape, (12, 8))
+            live_logits = LogitsProcessorOutput(
+                next_token_logits=shared_logits_buf[:2],
+                hidden_states=torch.full((6, 8), 7.0, dtype=torch.float32),
+            )
+            bcg_backend._copy_output_to_buffer(live_logits, buf_logits, 2)
+            sliced_logits = bcg_backend._slice_output(buf_logits, 2)
+            self.assertEqual(sliced_logits.next_token_logits.shape, (2, 16))
+            self.assertEqual(sliced_logits.hidden_states.shape, (6, 8))
+            self.assertTrue(torch.all(sliced_logits.hidden_states == 7.0).item())
+
+            # Fail-fast if tensor presence changes between capture sizes
+            mismatched_logits = LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=torch.ones((6, 8), dtype=torch.float32),
+            )
+            with self.assertRaisesRegex(ValueError, "changed between capture sizes"):
+                bcg_backend._copy_output_to_buffer(mismatched_logits, buf_logits, 2)
+
+            # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
+            full_backend.cleanup()
+            self.assertNotIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
+            self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+
+            seg_reset_called = []
+            bcg_backend._graphs[64] = SimpleNamespace(
+                _segments=[
+                    SimpleNamespace(reset=lambda: seg_reset_called.append(True))
+                ],
+                _break_fns=[lambda: None],
+            )
+            bcg_backend.cleanup()
+            self.assertEqual(seg_reset_called, [True])
+            self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+
+        # 5. On non-XPU hosts (is_xpu() == False), init_xpu_graph_runtime never mutates dynamo.config
+        import torch._dynamo.config as dynamo_cfg
+
+        saved_suppress = dynamo_cfg.suppress_errors
+        dynamo_cfg.suppress_errors = False
+        try:
+            with patch.object(xpu_gr, "is_xpu", return_value=False):
+                xpu_gr.init_xpu_graph_runtime()
+                self.assertFalse(dynamo_cfg.suppress_errors)
+        finally:
+            dynamo_cfg.suppress_errors = saved_suppress
+
+        # 6. Breakable decode routes to BreakableXPUGraphBackend
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.model_executor.runner_backend import utils as backend_utils
+        from sglang.srt.runtime_context import get_parallel
+
+        with (
+            get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)),
+            patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    graph=SimpleNamespace(
+                        cuda_graph_config=SimpleNamespace(
+                            decode=SimpleNamespace(backend=Backend.BREAKABLE),
+                            prefill=SimpleNamespace(backend=Backend.BREAKABLE),
+                        ),
+                        debug_cuda_graph=False,
+                    ),
+                    features=SimpleNamespace(enable_memory_saver=False),
+                ),
+            ),
+        ):
+            decode_bcg = backend_utils.resolve_decode_backend(runner)
+            self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
+            decode_bcg.cleanup()
+
+    def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
+        import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod
+        from sglang.srt.layers.attention.xpu_backend import (
+            _decode_context_tier_limits,
+            _decode_layer_shapes,
+        )
+
+        # 1. _decode_layer_shapes detects attention sink modules as 3-tuples
+        class SinkAttentionBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.sinks = torch.nn.Parameter(torch.zeros(8))
+                self.attn = RadixAttention(
+                    num_heads=8,
+                    head_dim=64,
+                    scaling=1.0,
+                    num_kv_heads=2,
+                    layer_id=0,
+                )
+
+        sink_shapes = _decode_layer_shapes(SimpleNamespace(model=SinkAttentionBlock()))
+        self.assertEqual(sink_shapes, ((64, -1, True),))
+
+        # Direct attribute or nested wrapper around RadixAttention is also detected
+        nested_attn = RadixAttention(
+            num_heads=8, head_dim=64, scaling=1.0, num_kv_heads=2, layer_id=0
+        )
+        nested_attn.sinks = torch.nn.Parameter(torch.zeros(8))
+        self.assertEqual(
+            _decode_layer_shapes(
+                SimpleNamespace(model=torch.nn.Sequential(nested_attn))
+            ),
+            ((64, -1, True),),
+        )
+
+        # 2. Live sgl_kernel query path (architecture-agnostic: matches Xe20 & Xe35)
+        kernel_fn = xpu_backend_mod._kernel_get_decode_context_tier_limits
+        if kernel_fn is not None:
+            for shapes in (((128, -1),), sink_shapes):
+                self.assertEqual(
+                    _decode_context_tier_limits(32768, 64, shapes),
+                    kernel_fn(32768, 64, shapes),
+                )
+
+        with patch.object(
+            xpu_backend_mod, "_kernel_get_decode_context_tier_limits", None
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 4096),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((512, -1),)),
+                (),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (("short", 2048),),
+            )
+
+        # 3. Simulated Xe35 kernel response (1023 for non-sink, () for sink)
+        def fake_xe35_tier_limits(max_ctx, page_size, layer_shapes):
+            has_splittable = any(
+                not (len(s) > 2 and s[2])
+                and (min(max_ctx, s[1] + 1) if s[1] >= 0 else max_ctx) > 1023
+                for s in layer_shapes
+            )
+            return (("short", 1023),) if has_splittable else ()
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=fake_xe35_tier_limits,
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 1023),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (),
+            )
+
+    def test_register_fake_ops_traces_fwd_and_mla_decode(self):
+        if not torch.xpu.is_available():
+            self.skipTest("torch.xpu not available")
+
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            register_fake_ops,
+        )
+
+        register_fake_ops()
+        device = torch.device("xpu:0")
+
+        with FakeTensorMode():
+            q = torch.empty((2, 8, 128), dtype=torch.bfloat16, device=device)
+            k_cache = torch.empty((4, 64, 2, 128), dtype=torch.bfloat16, device=device)
+            v_cache = torch.empty_like(k_cache)
+            cu_q = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+            sk = torch.tensor([32, 48], dtype=torch.int32, device=device)
+            pt = torch.zeros((2, 1), dtype=torch.int32, device=device)
+            out, lse = torch.ops.sgl_kernel.fwd.default(
+                q,
+                k_cache,
+                v_cache,
+                None,
+                cu_q,
+                sk,
+                1,
+                64,
+                pt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.1,
+                None,
+                True,
+                -1,
+                -1,
+                0.0,
+                False,
+                None,
+                0,
+                None,
+                0,
+                None,
+                True,
+            )
+            self.assertEqual(out.shape, (2, 8, 128))
+            self.assertEqual(lse.shape, (8, 2))
+
+            # 4D non-varlen Q: LSE shape should be (batch, num_heads, seqlen_q)
+            q_4d = torch.empty((2, 5, 8, 128), dtype=torch.bfloat16, device=device)
+            out_4d, lse_4d = torch.ops.sgl_kernel.fwd.default(
+                q_4d,
+                k_cache,
+                v_cache,
+                None,
+                cu_q,
+                sk,
+                5,
+                64,
+                pt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.1,
+                None,
+                True,
+                -1,
+                -1,
+                0.0,
+                False,
+                None,
+                0,
+                None,
+                0,
+                None,
+                True,
+            )
+            self.assertEqual(out_4d.shape, (2, 5, 8, 128))
+            self.assertEqual(lse_4d.shape, (2, 8, 5))
+
+            if hasattr(torch.ops.sgl_kernel, "weak_ref_tensor"):
+                wr_in = torch.empty((3, 4), dtype=torch.bfloat16, device=device)
+                wr_out = torch.ops.sgl_kernel.weak_ref_tensor.default(wr_in)
+                self.assertEqual(wr_out.shape, wr_in.shape)
+                self.assertEqual(wr_out.stride(), wr_in.stride())
+                self.assertEqual(wr_out.dtype, wr_in.dtype)
+
+            if hasattr(torch.ops.sgl_kernel, "flash_mla_decode"):
+                mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+                q_nope = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+                q_pe = torch.empty((2, 16, 64), dtype=torch.bfloat16, device=device)
+                kv = torch.empty((4, 64, 576), dtype=torch.bfloat16, device=device)
+                ws = torch.empty((1024,), dtype=torch.uint8, device=device)
+                torch.ops.sgl_kernel.flash_mla_decode.default(
+                    mla_out, None, q_nope, q_pe, kv, sk, pt, ws, 0.1, 1
+                )
 
 
 if __name__ == "__main__":
