@@ -266,6 +266,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_observer import SamplingObserver
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+from sglang.srt.sampling.token_parallel import all_to_all_logits
 from sglang.srt.sampling.watermarking.interface import WatermarkEngine
 from sglang.srt.sampling.watermarking.runtime import make_watermark_engine
 from sglang.srt.server_args import ServerArgs
@@ -771,7 +772,9 @@ class ModelRunner:
 
     def init_sampling_pipeline(self):
         self.sampling_pipeline = SamplingPipeline(
-            sampler=self.sampler, watermark=self.watermark
+            sampler=self.sampler,
+            watermark=self.watermark,
+            enable_token_parallel=get_parallel().enable_token_parallel_sampling,
         )
 
     def init_kv_cache_configurator(
@@ -2142,6 +2145,9 @@ class ModelRunner:
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
+            all_to_all_logits(
+                output.logits_output, forward_batch, self.model_config.vocab_size
+            )
         if (
             not self.is_draft_worker
             and (placement := getattr(self.model, "expert_placement", None)) is not None

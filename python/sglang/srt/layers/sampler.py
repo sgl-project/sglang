@@ -734,6 +734,9 @@ class Sampler(nn.Module):
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
+        if sampling_info.is_token_parallel:
+            # Each TP rank samples disjoint rows and all-gathers them.
+            return
         if SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars:
             # Off by default to save an all-reduce; correct only while the last all-reduce,
             # the lm_head matmul and every sampling kernel agree across ranks (the top-p /

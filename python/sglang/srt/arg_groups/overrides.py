@@ -1802,6 +1802,46 @@ def _dp_lm_head_validation(view: Any) -> dict:
 
 
 @register_post_process
+def _token_parallel_sampling_validation(view: Any) -> dict:
+    """Reject modes whose sampling path is incompatible with token-parallel sampling."""
+    if not view.enable_token_parallel_sampling:
+        return {}
+    if view.tp_size <= 1:
+        raise ValueError("--enable-token-parallel-sampling requires --tp-size > 1.")
+    if attn_dp_enabled_of(view) and not view.enable_dp_lm_head:
+        raise ValueError(
+            "--enable-token-parallel-sampling with attention DP requires "
+            "--enable-dp-lm-head."
+        )
+    if view.enable_dp_lm_head and view.tp_size // view.attn_dp_size <= 1:
+        raise ValueError(
+            "--enable-token-parallel-sampling needs attn_tp_size > 1 under "
+            "--enable-dp-lm-head."
+        )
+    if view.enable_tp_lm_head_all_to_all:
+        raise ValueError(
+            "--enable-token-parallel-sampling is incompatible with "
+            "--enable-tp-lm-head-all-to-all."
+        )
+    if view.speculative_algorithm is not None:
+        raise ValueError(
+            "--enable-token-parallel-sampling is not supported with "
+            f"--speculative-algorithm {view.speculative_algorithm}."
+        )
+    if view.watermark_algorithm is not None:
+        raise ValueError(
+            "--enable-token-parallel-sampling is not supported with "
+            f"--watermark-algorithm {view.watermark_algorithm}."
+        )
+    if view.enable_custom_logit_processor:
+        raise ValueError(
+            "--enable-token-parallel-sampling is not supported with "
+            "--enable-custom-logit-processor."
+        )
+    return {}
+
+
+@register_post_process
 def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     """Resolve MoE runner backends from quantization."""
     moe_runner_backend = view.moe_runner_backend
