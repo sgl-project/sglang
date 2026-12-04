@@ -121,6 +121,7 @@ class MoeRowTransport(ComputeTransport):
         moe_gather=None,
         attn_scatter=None,
     ):
+        self.moe_a2a_backend = get_moe_a2a_backend()
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
         _use_tp_moe_gather = (
             moe_gather
@@ -246,7 +247,7 @@ class MoeRowTransport(ComputeTransport):
         _use_tp_attn_a2a_scatter = self._use_tp_attn_a2a_scatter
         _shared_local = self._shared_local
         _a2a_scatter_chunks = self._a2a_scatter_chunks
-        if _use_cp and get_moe_a2a_backend().is_none():
+        if _use_cp and self.moe_a2a_backend.is_none():
             if self.cp_return_contiguous:
                 parallel = get_parallel()
                 cp_size = parallel.attn_cp_size
@@ -299,7 +300,7 @@ class MoeRowTransport(ComputeTransport):
         row_layout = nullcontext()
         if (
             get_is_extend_in_batch()
-            and get_moe_a2a_backend().is_ascend_ops()
+            and self.moe_a2a_backend.is_ascend_ops()
             and get_moe_ascend_ops_config().prefill == "allgather"
         ):
             row_layout = get_forward().scoped(
