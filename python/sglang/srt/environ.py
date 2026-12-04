@@ -840,10 +840,6 @@ class Envs:
     # stage gains, with an even pp_size and SGLANG_PP_COMM_OVERLAP off: with an odd
     # pp_size it sends before it receives, so the copies wait for that forward anyway.
     SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
-    # PP PD prefill: a KV send whose sender takes host indices copies the DSA indexer
-    # pages to the host asynchronously, like the other state rows, instead of a
-    # synchronous copy that waits for the forward on the scheduler stream.
-    SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H = EnvBool(False)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
