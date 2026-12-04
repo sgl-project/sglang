@@ -27,7 +27,7 @@ import torch
 from sglang.srt.utils import MultiprocessingSerializer, is_npu
 
 from .protocol import MAX_MSG_SIZE, recv_msg, send_msg
-from .schema import SnapshotManifest
+from .schema import SnapshotManifest, StorageMeta
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
 logger = logging.getLogger(__name__)
@@ -147,10 +147,17 @@ class WeightTransport(ABC):
     """
 
     @abstractmethod
-    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+    def publish(
+        self,
+        *,
+        storages: Dict[str, torch.Tensor],
+        metas: Optional[Dict[str, StorageMeta]] = None,
+    ) -> Dict[str, Any]:
         """Owner: make ``storages`` readable; returns the manifest's ``source``.
 
         It may consume ``storages`` (vmm_fd repacks them), so nothing reads them after.
+        ``metas`` is what the manifest says about each storage, its content
+        digest included: a store names its objects by it.
         """
 
     @abstractmethod
@@ -176,6 +183,21 @@ class WeightTransport(ABC):
 
         Such weights must not be written in place.
         """
+
+    @property
+    def owner_shares(self) -> bool:
+        """Owner, after publish: whether a reader reads this owner's own memory,
+        by mapping it or by copying from it at fetch. False when publish copied
+        the bytes out, as a store does: that owner's weights stay its own, and
+        it may write them."""
+        return True
+
+    def drain(self, *, timeout: float) -> bool:
+        """Owner, once its version is retracted: wait up to ``timeout`` seconds
+        for the fetches in flight, and say whether no reader reads this owner's
+        memory any more. A transport whose readers map the memory cannot take
+        it back, and says no."""
+        return not self.owner_shares
 
 
 class WeightCacheTransportBackend(ABC):
@@ -666,17 +688,20 @@ def _place_fetched(
             or (meta.nbytes > 1 and tensor.stride() != (1,))
         ):
             raise RuntimeError(f"storage {name}: not {meta.nbytes} bytes")
+        copied = True
         if name not in host:
             if (
                 meta.sharing == "shared_ro"
                 and meta.device_uuid == here
                 and tensor.device == target
             ):
-                mapped = True
+                mapped, copied = True, False
             else:
                 # This process's own copy, on this rank's device.
                 tensor = tensor.to(target, copy=True)
-        if meta.digest is not None:
+        # A copy is checked here; the owner's own memory, mapped, is what the
+        # validator digests next, and is not digested twice.
+        if copied and meta.digest is not None:
             digested.append((name, tensor, meta.digest))
         out[name] = tensor
     if digested:
@@ -713,7 +738,12 @@ class TorchIpcTransport(WeightTransport):
         self._fetched: Dict[str, torch.Tensor] = {}
         self._mapped = False
 
-    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+    def publish(
+        self,
+        *,
+        storages: Dict[str, torch.Tensor],
+        metas: Optional[Dict[str, StorageMeta]] = None,
+    ) -> Dict[str, Any]:
         if is_npu():
             _check_npu_zero_copy({name: (t, True) for name, t in storages.items()})
         self._storages = dict(storages)
@@ -819,7 +849,12 @@ class VmmFdTransport(WeightTransport):
         self._host: Dict[str, bytes] = {}
         self._mapped = False
 
-    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+    def publish(
+        self,
+        *,
+        storages: Dict[str, torch.Tensor],
+        metas: Optional[Dict[str, StorageMeta]] = None,
+    ) -> Dict[str, Any]:
         if self._backend is None:
             self._backend = VmmFdTransportBackend.for_export(
                 torch.cuda.current_device()

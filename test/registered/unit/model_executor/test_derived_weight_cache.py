@@ -2,7 +2,6 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
@@ -34,16 +33,12 @@ class TestDerivedWeightCache(unittest.TestCase):
             recapture_cuda_graph=lambda: None,
             get_model_runner=lambda: None,
         )
-        with patch(
-            "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
-            return_value=SimpleNamespace(weight_cache_mode="off"),
-        ):
-            self.assertEqual(
-                updater.update_weights_from_tensor(
-                    [("0.weight", torch.zeros_like(original))], load_format="direct"
-                ),
-                (False, "derived scales require restart"),
-            )
+        self.assertEqual(
+            updater.update_weights_from_tensor(
+                [("0.weight", torch.zeros_like(original))], load_format="direct"
+            ),
+            (False, "derived scales require restart"),
+        )
         self.assertTrue(torch.equal(model[0].weight, original))
 
     def test_direct_update_error_only_blocks_the_direct_format(self):

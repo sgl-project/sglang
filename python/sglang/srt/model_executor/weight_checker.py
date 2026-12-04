@@ -17,7 +17,7 @@ from sglang.srt.model_executor.weight_checker_comparator import (
     select_comparable_weight,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +108,14 @@ class _ArenaAllocator:
 
 
 class WeightChecker:
-    def __init__(self, *, get_model: Callable[[], Any]):
+    def __init__(
+        self,
+        *,
+        get_model: Callable[[], Any],
+        get_loader: Callable[[], Any] = lambda: None,
+    ):
         self._get_model = get_model
+        self._get_loader = get_loader
         # Capture the runner placement before its draft scope exits.
         parallel = get_parallel()
         self._placement = dict(
@@ -179,13 +185,11 @@ class WeightChecker:
         }
 
     def _reset_tensors(self, skip_tensor_list: Optional[List[str]] = None):
-        weight_cache_mode = get_model().weight_cache_mode
-        if weight_cache_mode != "off":
-            raise RuntimeError(
-                "[weight_cache] reset_tensors is not supported while the weight "
-                f"cache is active (--weight-cache-mode {weight_cache_mode}): the "
-                "weights are shared with the daemon and every co-attached engine."
-            )
+        from sglang.srt.weight_cache.snapshot_loader import write_rejection
+
+        rejection = write_rejection(self._get_loader(), "reset_tensors", update=False)
+        if rejection is not None:
+            raise RuntimeError(rejection)
         for name, param in self._model_state():
             # reset must skip exactly what compare skips
             if _is_skip_weight_check(name, param, skip_tensor_list):

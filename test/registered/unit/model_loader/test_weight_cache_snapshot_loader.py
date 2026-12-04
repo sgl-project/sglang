@@ -3,6 +3,7 @@
 import ast
 import contextlib
 import inspect
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -90,17 +91,31 @@ class _TinyModel(nn.Module):
         self.post_processed = True
 
 
+_PROJ_DIGEST = "blake3:" + "ab" * 32
+
+
 class _MemoryTransport(WeightTransport):
     """Copies bytes in memory; publish consumes its input, as vmm_fd does."""
 
     zero_copy = False
 
-    def __init__(self, fetch_error=None):
+    def __init__(self, fetch_error=None, *, owner_shares=True, drained=False):
         self.published, self.closed, self.fetch_error = {}, False, fetch_error
         self.fetches = 0
+        self.metas, self.drains = None, []
+        self._owner_shares, self.drained = owner_shares, drained
 
-    def publish(self, *, storages):
+    @property
+    def owner_shares(self):
+        return self._owner_shares
+
+    def drain(self, *, timeout):
+        self.drains.append(timeout)
+        return self.drained
+
+    def publish(self, *, storages, metas=None):
         self.published = {name: t.clone() for name, t in storages.items()}
+        self.metas = metas
         storages.clear()
         return {"kind": "memory"}
 
@@ -253,6 +268,7 @@ class TestSnapshotLoader(CustomTestCase):
                 load_diff,
                 record_construction=lambda m: ("diff", id(m), m.post_processed),
                 export=parts["export"],
+                exported_digests=lambda *, load_diff: {"proj": _PROJ_DIGEST},
                 preflight=lambda **kwargs: None,
             ),
             mock.patch.multiple(
@@ -313,14 +329,130 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(seen["attest"], (["proj"], ("check", id(model), False)))
         self.assertFalse(model.training)
         self.assertEqual(transport.published["proj"].numel(), 16)
+        # The export's digest is in the manifest, and the transport was given it.
         self.assertEqual(
             manifest.storages,
-            {"proj": StorageMeta(nbytes=16, device="cpu", sharing="shared_ro")},
+            {
+                "proj": StorageMeta(
+                    nbytes=16, device="cpu", sharing="shared_ro", digest=_PROJ_DIGEST
+                )
+            },
         )
+        self.assertEqual(transport.metas, manifest.storages)
         self.assertEqual(list(source.staged.values()), [(manifest, transport)])
         self.assertEqual(list(source.commits.values()), [manifest.version])
         # Loaded raw, then shared with readers: read-only from now on.
         self.assertIs(source.origin, snapshot_loader.WeightsOrigin.RAW)
+        self.assertTrue(snapshot_loader.shares_weights(source))
+
+    def test_an_owner_whose_transport_copied_the_bytes_out_keeps_its_weights(self):
+        """A store: no reader reads the owner's memory, so the owner may write
+        its weights, and what it published outlives those writes."""
+        source = _Source(LoadConfig(), owner=True)
+        transport = _MemoryTransport(owner_shares=False)
+        with self._owner_parts():
+            _, manifest = self._publish(source, transport)
+        self.assertEqual(manifest.storages["proj"].sharing, "private")
+        self.assertFalse(snapshot_loader.shares_weights(source))
+        self.assertIsNone(source.published_version)  # nothing to withdraw
+        self.assertIsNone(
+            snapshot_loader.write_rejection(source, "update", update=True)
+        )
+        gathered = []
+        snapshot_loader.withdraw_before_write(source, gather=gathered.append)
+        self.assertEqual(gathered, [])
+        self.assertEqual(list(source.commits.values()), [manifest.version])
+
+    def test_an_owner_withdraws_its_version_before_it_writes(self):
+        """#50943 D2. The version is revoked first; the weights are writable once
+        every rank's fetches drained, and stay read-only if a reader maps them."""
+        source = _Source(LoadConfig(), owner=True)
+        transport = _MemoryTransport()
+        with self._owner_parts():
+            _, manifest = self._publish(source, transport)
+        self.assertEqual(source.published_version, manifest.version)
+        self.assertIsNotNone(
+            snapshot_loader.write_rejection(source, "update", update=True)
+        )
+
+        # A reader still maps this rank's memory: revoked, but not writable.
+        snapshot_loader.withdraw_before_write(source, gather=lambda mine: [mine])
+        self.assertEqual(source.commits, {})  # no new reader finds it
+        self.assertEqual(len(source.staged), 1)
+        self.assertFalse(transport.closed)
+        self.assertTrue(snapshot_loader.shares_weights(source))
+        self.assertEqual(source.published_version, manifest.version)
+
+        # This rank drained, a peer did not: still read-only on every rank, and
+        # this rank keeps its record so that it answers the retry.
+        transport.drained = True
+        snapshot_loader.withdraw_before_write(source, gather=lambda mine: [mine, False])
+        self.assertTrue(transport.closed)
+        self.assertEqual(source.staged, {})
+        self.assertEqual(source.published_version, manifest.version)
+        self.assertIsNotNone(
+            snapshot_loader.write_rejection(source, "update", update=True)
+        )
+        self.assertEqual(transport.drains, [60.0, 60.0])
+
+        # The retry: every rank takes part again, the done one without redoing.
+        gathered = []
+
+        def gather(mine):
+            gathered.append(mine)
+            return [mine, True]
+
+        snapshot_loader.withdraw_before_write(source, gather=gather)
+        self.assertEqual(gathered, [True])
+        self.assertEqual(transport.drains, [60.0, 60.0])  # not drained twice
+        self.assertIsNone(source.published_version)
+        self.assertFalse(snapshot_loader.shares_weights(source))
+        self.assertIsNone(
+            snapshot_loader.write_rejection(source, "update", update=True)
+        )
+
+    def test_a_withdrawn_owner_may_write(self):
+        source = _Source(LoadConfig(), owner=True)
+        transport = _MemoryTransport(drained=True)
+        with self._owner_parts():
+            self._publish(source, transport)
+        snapshot_loader.withdraw_before_write(
+            source, gather=lambda mine: [mine, True], timeout=7.0
+        )
+        self.assertEqual(transport.drains, [7.0])
+        self.assertFalse(snapshot_loader.shares_weights(source))
+        self.assertIsNone(
+            snapshot_loader.write_rejection(source, "update", update=True)
+        )
+        # Nothing is left to withdraw: a later write gathers nothing.
+        gathered = []
+        snapshot_loader.withdraw_before_write(source, gather=gathered.append)
+        self.assertEqual(gathered, [])
+
+    def test_a_reader_has_no_withdrawal_to_settle(self):
+        # It maps an owner's memory and publishes nothing: the pair an owner
+        # withdraws with must leave its weights read-only.
+        self._read(zero_copy=True)
+        self.assertTrue(self.source.withdraw_published(timeout=1.0))
+        self.source.settle_withdrawal([True])
+        self.assertTrue(snapshot_loader.shares_weights(self.source))
+        self.assertIsNotNone(
+            snapshot_loader.write_rejection(self.source, "moving", update=False)
+        )
+
+    def test_a_rank_that_cannot_revoke_still_answers_the_gather(self):
+        source = _Source(LoadConfig(), owner=True)
+        with self._owner_parts():
+            self._publish(source, _MemoryTransport(drained=True))
+        gathered = []
+
+        def gather(mine):
+            gathered.append(mine)
+            return [mine]
+
+        with mock.patch.object(source, "_retract", side_effect=OSError("store down")):
+            snapshot_loader.withdraw_before_write(source, gather=gather)
+        self.assertEqual(gathered, [False])
         self.assertTrue(snapshot_loader.shares_weights(source))
 
     def test_reader_finds_owner_snapshot_under_the_pre_load_spec(self):
@@ -696,8 +828,10 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertFalse(model.post_processed)
         self.assertFalse(model.proj.quant_method.processed)
         self.assertEqual(len(self.vote.calls), 3)  # lookup, preflight, load
+        # The reader owns its copies: their transport is closed, not kept for
+        # the life of the process as one that maps the owner's memory is.
+        self.assertTrue(self.transport.closed)
         self.source.close()
-        self.assertFalse(self.transport.closed)
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
 
     def test_weights_are_shared_while_any_rank_maps_them(self):
@@ -822,21 +956,26 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertTrue(self.transport.closed)
 
     def test_reader_load_failure_votes_and_keeps_bound_storage(self):
-        for failures, error, mapped in (
+        cases = (
             ({"fetch_error": RuntimeError("fetch")}, "fetch", False),
             ({"install_error": RuntimeError("install")}, "install", True),
             ({"validate_error": RuntimeError("validate")}, "validate", True),
             ({"failing_vote": 3}, "vote 3", True),
+        )
+        for (failures, error, fetched), zero_copy in itertools.product(
+            cases, (True, False)
         ):
-            with self.subTest(failures=failures):
+            with self.subTest(failures=failures, zero_copy=zero_copy):
                 with self.assertRaisesRegex(RuntimeError, error):
-                    self._read(**failures)
+                    self._read(zero_copy=zero_copy, **failures)
                 self.assertEqual(len(self.vote.calls), 3)  # lookup, preflight, load
                 if failures.get("failing_vote") is None:
                     self.assertIn(error, self.vote.calls[-1].error)
                 self.source.close()
-                self.assertEqual(self.transport.closed, not mapped)
-                if mapped:
+                # Memory a module is bound to stays mapped for the life of the
+                # process. A copy's transport is closed once the bytes are here.
+                self.assertEqual(self.transport.closed, not (fetched and zero_copy))
+                if fetched:
                     torch.testing.assert_close(
                         self.skeleton.proj.weight, torch.zeros(2, 2)
                     )
@@ -892,8 +1031,8 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(ballots[0].agree, ballots[1].agree)
         self.assertIn("daemon socket refused", ballots[2].error)
         # Rank 1 accepted its own manifest: the same load as rank 0, at version v1.
-        group, version, revision, policy, decision, expert_map = msgspec.msgpack.decode(
-            ballots[3].agree
+        group, version, revision, policy, decision, expert_map, role = (
+            msgspec.msgpack.decode(ballots[3].agree)
         )
         self.assertEqual(
             (revision, policy, decision),
@@ -903,7 +1042,19 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(version, "v1")
         # ... with the expert map its snapshot carries; ranks that miss carry none.
         self.assertEqual(expert_map, b"map A")
-        self.assertEqual(msgspec.msgpack.decode(ballots[0].agree)[-1], b"")
+        self.assertEqual(msgspec.msgpack.decode(ballots[0].agree)[5], b"")
+        # ... and what an owner in an engine would do after a miss.
+        self.assertEqual(role, [False, "auto", ""])
+        # The format is cast by its value, whichever way the config holds it.
+        by_name = _Source(LoadConfig(fallback_load_format="auto"))
+        with (
+            mock.patch.object(
+                snapshot_loader, "vote", lambda *, group, ballot: ballots.append(ballot)
+            ),
+            _topology(0, 2),
+        ):
+            _pre_load(by_name, _model_config())
+        self.assertEqual(ballots[-1].agree, ballots[0].agree)
         self.assertNotEqual(ballots[4].agree, ballots[0].agree)
         # The same version with another expert map: the ranks would dispatch
         # by different maps.

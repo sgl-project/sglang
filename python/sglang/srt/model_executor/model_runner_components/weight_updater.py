@@ -19,7 +19,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -167,19 +167,16 @@ class WeightUpdater:
             return False, message
 
     def _assert_weight_cache_inactive(self: WeightUpdater, op: str) -> None:
-        """Reject weight mutations while the CUDA IPC weight cache is active:
-        param.data is the daemon's master copy shared with every co-attached
-        engine, so an in-place update would silently corrupt them all.
+        """Reject an online weight update of a model loaded from a weight
+        snapshot, and any in-place write of shared weights: other engines map
+        them, so an in-place update would silently corrupt them all.
         """
-        mode = get_model().weight_cache_mode
-        if mode != "off":
-            raise RuntimeError(
-                f"[weight_cache] {op} is not supported while the weight cache is "
-                f"active (--weight-cache-mode {mode}): model weights are shared "
-                f"with the daemon via CUDA IPC, so mutating them in place would "
-                f"corrupt the daemon's master copy and every co-attached engine. "
-                f"Restart with --weight-cache-mode off to use this operation."
-            )
+        from sglang.srt.weight_cache.snapshot_loader import write_rejection
+
+        loader = getattr(self.get_model_runner(), "loader", None)
+        rejection = write_rejection(loader, op, update=True)
+        if rejection is not None:
+            raise RuntimeError(rejection)
 
     def load_rejection(self: WeightUpdater, op: str) -> Optional[str]:
         """Why ``op`` may not write this runner's weights, or None.
@@ -212,17 +209,28 @@ class WeightUpdater:
         )
 
         target_device = torch.device(self.device)
-        self.model_config.model_path = model_path
+        # An engine that started from a snapshot store refits from a checkpoint:
+        # the format its store stands for.
+        if str(getattr(load_format, "value", load_format)) == "snapshot_store":
+            startup = getattr(self.get_model_runner(), "loader", None)
+            load_format = getattr(
+                getattr(startup, "load_config", None), "fallback_load_format", "auto"
+            )
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
             load_format=load_format, load_group=get_pp_stage_load_group()
         )
 
-        # Only support DefaultModelLoader for now
-        loader = get_model_loader(load_config, self.model_config)
+        # Only support DefaultModelLoader for now. Asked before anything of the
+        # live model changes, and answered as a failed update.
+        try:
+            loader = get_model_loader(load_config, self.model_config)
+        except Exception as e:
+            return False, f"Failed to get model loader: {e}."
         if not isinstance(loader, DefaultModelLoader):
             message = f"Failed to get model loader: {loader}."
             return False, message
+        self.model_config.model_path = model_path
 
         def get_weight_iter(config):
             iter = loader._get_weights_iterator(

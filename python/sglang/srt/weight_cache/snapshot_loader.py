@@ -18,7 +18,7 @@ import time
 import uuid
 import weakref
 from abc import abstractmethod
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Union
 
 import msgspec
 import torch
@@ -98,12 +98,23 @@ class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
     kt_cpu_experts: bool = False
     nvfp4_phase_layout: bool = False
     fuse_swiglu_interleaved: bool = False
+    fp8_per_tensor: bool = False
 
 
-def snapshot_settings() -> SnapshotSettings:
-    """The SnapshotSettings of the current launch, from the runtime context."""
+def snapshot_settings(model_config: Optional[ModelConfig] = None) -> SnapshotSettings:
+    """The SnapshotSettings of the current launch, from the runtime context and
+    the model's quantization config."""
+    from .protocol import is_ipc_quant_supported, resolve_cache_quantization
+
     moe = get_exec().moe
+    fp8_per_tensor = False
+    if model_config is not None:
+        quant_method, quant_config = resolve_cache_quantization(model_config)
+        fp8_per_tensor = quant_method == "fp8" and not is_ipc_quant_supported(
+            quant_method, quant_config
+        )
     return SnapshotSettings(
+        fp8_per_tensor=fp8_per_tensor,
         ple_offload_embedding=bool(get_exec().offload.ple_offload_embedding),
         elastic_ep=moe.elastic_ep_backend is not None,
         enable_layernorm_sp=bool(get_parallel().enable_layernorm_sp),
@@ -127,6 +138,12 @@ _RAW_ONLY_SETTINGS = (
         # Whether W13 rows get interleaved also depends on LoRA and the
         # environment, which LoadSpec does not record.
         "the MoE W13 interleave changes the layout under one LoadSpec",
+    ),
+    (
+        "fp8_per_tensor",
+        # Per-tensor FP8 transposes the weight at load; only block-wise FP8
+        # (weight_block_size set) has a parity record.
+        "FP8 is supported block-wise only",
     ),
 )
 
@@ -227,6 +244,81 @@ def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
     return isinstance(loader, SnapshotLoader) and loader.has_shared_weights
 
 
+def write_rejection(
+    loader: Optional[BaseModelLoader], op: str, *, update: bool
+) -> Optional[str]:
+    """Why ``op`` may not write the weights ``loader`` loaded, or None (#50943 D2).
+
+    Shared weights refuse every in-place writer, an EPLB rebalance included. A
+    model loaded from a snapshot also refuses an online weight update
+    (``update``): its LoadSpec names the snapshot's weights, not the updated ones.
+    """
+    if isinstance(loader, SnapshotLoader) and loader.published_version is not None:
+        # Whatever the sharing flag says: a version readers may still fetch from
+        # this memory was not withdrawn on every rank.
+        return (
+            f"[weight_cache] {op} is not supported: this engine publishes snapshot "
+            f"{loader.published_version} from its own memory, and the version "
+            "could not be withdrawn on every rank."
+        )
+    if shares_weights(loader):
+        return (
+            f"[weight_cache] {op} is not supported: this model's weights are shared "
+            "with other processes (zero-copy), so writing them in place would "
+            "rewrite them for every process that maps them."
+        )
+    origin = (
+        getattr(loader, "origin", None) if isinstance(loader, SnapshotLoader) else None
+    )
+    if update and origin in (WeightsOrigin.SNAPSHOT, WeightsOrigin.ZERO_COPY):
+        return (
+            f"[weight_cache] {op} is not supported on a model loaded from a weight "
+            f"snapshot ({origin.value}): its weights must stay the snapshot's."
+        )
+    return None
+
+
+def release_rejection(
+    loader: Optional[BaseModelLoader], op: str, *, cpu_backup: bool
+) -> Optional[str]:
+    """Why the weights ``loader`` loaded may not be released from memory, or
+    None. Weights installed from a snapshot refuse an online update, so a
+    release without a host backup could not be undone."""
+    origin = (
+        getattr(loader, "origin", None) if isinstance(loader, SnapshotLoader) else None
+    )
+    if origin is WeightsOrigin.SNAPSHOT and not cpu_backup:
+        return (
+            f"[weight_cache] {op} of model weights is not supported without "
+            "--enable-weights-cpu-backup: the weights were installed from a "
+            "snapshot, which no weight update can load again."
+        )
+    return None
+
+
+def withdraw_before_write(
+    loader: Optional[BaseModelLoader],
+    *,
+    gather: Callable[[bool], list[bool]],
+    timeout: float = 60.0,
+) -> None:
+    """An owner withdraws its version before it writes (#50943 D2).
+
+    Call it on every rank before write_rejection. ``gather`` returns every
+    rank's value, as a control request gathers it; it runs only on an owner that
+    still publishes from its memory, which is so on every rank of a load or on
+    none. If a reader still maps some rank's memory, the load stays read-only.
+    """
+    if not isinstance(loader, SnapshotLoader) or loader.published_version is None:
+        return
+    try:
+        drained = loader.withdraw_published(timeout=timeout)
+    except Exception:  # every rank reaches the gather
+        logger.exception("Could not withdraw snapshot %s", loader.published_version)
+        drained = False
+    loader.settle_withdrawal(gather(drained))
+
+
 def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
     """The ranks that vote on one load, from ``LoadConfig.load_group``.
 
@@ -325,8 +417,10 @@ def pre_load_check(
             draft_model_idx=loader.load_config.draft_model_idx,
         )
         if settings is None:
-            settings = snapshot_settings()
+            settings = snapshot_settings(model_config)
         raw_only = snapshot_support(spec, settings=settings)
+        if raw_only is None and isinstance(loader, SnapshotLoader):
+            raw_only = loader._source_refusal(spec=spec)
         if raw_only is None:
             if isinstance(loader, SnapshotLoader):
                 manifest = loader.lookup(
@@ -354,6 +448,20 @@ def pre_load_check(
         # rank next to an eligible miss would publish where its peer does not)
         # all stop.
         decision = "eligible" if raw_only is None else "raw_only"
+        # What an owner in an engine does after a miss follows these: ranks that
+        # differ would take different votes after the load.
+        if isinstance(loader, SnapshotLoader):
+            # The format by its value: a config may hold the name or the enum.
+            fallback = loader.load_config.fallback_load_format
+            role = (
+                bool(loader._owner),
+                str(getattr(fallback, "value", fallback)),
+                # How a reader moves the bytes: ranks that differ would take
+                # different steps (an nccl fork's admission vote).
+                str(getattr(loader, "transfer_kind", "")),
+            )
+        else:
+            role = (False, "", "")
         agree = msgspec.msgpack.encode(
             (
                 spec.digest(include_rank=False),
@@ -362,6 +470,7 @@ def pre_load_check(
                 SNAPSHOT_POLICY_DIGEST,
                 decision,
                 expert_map,
+                role,
             )
         )
     except Exception as e:  # every rank must learn it before any rank moves on
@@ -389,6 +498,7 @@ class Exported(msgspec.Struct, frozen=True, kw_only=True):
 
     storages: dict[str, torch.Tensor]
     shared: frozenset[str] = frozenset()  # storages that back an nn.Parameter
+    digests: dict[str, str] = {}  # each storage's content digest ("blake3:<hex>")
     spec: Optional[LoadSpec] = None
     load_diff: bytes = b""
     attestation: bytes = b""
@@ -436,6 +546,12 @@ class SnapshotLoader(BaseModelLoader):
             tuple[weakref.ReferenceType[nn.Module], tuple[Any, Any]]
         ] = None
         self._publish_rejection: Optional[str] = None
+        # Owner: what publish_snapshot committed (tag, group tag, manifest,
+        # transport), until withdraw_published.
+        self._published: Optional[
+            tuple[str, str, SnapshotManifest, WeightTransport]
+        ] = None
+        self._withdrawn = False  # this rank's part of a withdrawal is done
         # Set by load_model; WeightsOrigin of this rank's weights.
         self.origin: Optional[WeightsOrigin] = None
         # Set by load_model (some rank of the load maps an owner's memory) and by
@@ -459,6 +575,12 @@ class SnapshotLoader(BaseModelLoader):
         reader that cannot check it (a versioned handshake, or a namespace per
         policy).
         """
+
+    def _source_refusal(self, *, spec: LoadSpec) -> Optional[str]:
+        """Why this source serves no snapshot for ``spec``, so that every rank
+        loads raw, or None. The same on every rank: it reads ``spec`` without
+        its rank and the launch settings only."""
+        return None
 
     def _check_raw_fallback(
         self, *, spec: LoadSpec, device_config: DeviceConfig
@@ -591,6 +713,7 @@ class SnapshotLoader(BaseModelLoader):
             params = {p.untyped_storage().data_ptr() for p in model.parameters()}
             return Exported(
                 storages=storages,
+                digests=load_diff.exported_digests(load_diff=payload),
                 shared=frozenset(
                     name
                     for name, t in storages.items()
@@ -640,7 +763,8 @@ class SnapshotLoader(BaseModelLoader):
                 payload = msgspec.msgpack.encode(
                     (
                         _BALLOT_REVISION,
-                        bool(exported.shared),  # whether this rank shares a storage
+                        # Whether readers read a storage of this rank's model.
+                        bool(exported.shared) and transport.owner_shares,
                         # What mints the version; the leader's nonce isolates
                         # concurrent publications of identical weights.
                         hashlib.sha256(exported.attestation).digest(),
@@ -657,11 +781,18 @@ class SnapshotLoader(BaseModelLoader):
                             if t.device.type == "cpu"
                             else current_platform.get_device_uuid(t.device.index)
                         ),
-                        sharing="shared_ro" if name in exported.shared else "private",
+                        sharing=(
+                            "shared_ro"
+                            if name in exported.shared and transport.owner_shares
+                            else "private"
+                        ),
+                        digest=exported.digests.get(name),
                     )
                     for name, t in exported.storages.items()
                 }
-                source = transport.publish(storages=exported.storages)
+                source = transport.publish(
+                    storages=exported.storages, metas=storages_meta
+                )
             except Exception as e:
                 error = repr(e)
         manifest = None
@@ -707,6 +838,11 @@ class SnapshotLoader(BaseModelLoader):
             except Exception as e:
                 error = repr(e)
             vote(group=group, ballot=Ballot(error=error))
+            if transport.owner_shares:
+                # Readers read this rank's memory: withdraw before any write.
+                # A publication that copied the bytes out outlives them.
+                self._published = (tag, group_tag, manifest, transport)
+                self._withdrawn = False
         except BaseException:
             self._discard_publication(
                 transport=transport,
@@ -716,6 +852,75 @@ class SnapshotLoader(BaseModelLoader):
             )
             raise
         return manifest
+
+    @property
+    def publishes_raw_load(self) -> bool:
+        """Owner in an engine, after load_model: whether this engine publishes
+        the checkpoint load it just made. Equal on every rank of the load: it
+        follows the launch settings and the decision the ranks voted on."""
+        return (
+            self._owner
+            and self.origin is WeightsOrigin.RAW
+            and self._publish_rejection is None
+        )
+
+    def skip_publication(self) -> None:
+        """Owner in an engine: this load is not published. A source that
+        announced a publication takes that back here."""
+
+    def owner_transport(self, *, model: nn.Module) -> Optional[WeightTransport]:
+        """Owner in an engine: the transport that publishes ``model`` after this
+        engine's checkpoint load, or None for a source that engines do not
+        publish to (the cache daemon publishes its own load). It must not
+        raise: what can fail belongs in the transport's publish, which the
+        ranks vote on."""
+        return None
+
+    @property
+    def published_version(self) -> Optional[str]:
+        """Owner: the version this loader published from its own memory and has
+        not withdrawn."""
+        return None if self._published is None else self._published[2].version
+
+    def withdraw_published(self, *, timeout: float = 60.0) -> bool:
+        """Owner: withdraw the published version, so that this rank's weights may
+        be written (#50943 D2: an owner withdraws its version before it writes).
+
+        Revokes the version, so that no new reader finds it, waits for the
+        fetches in flight, and then removes it. Returns whether no reader reads
+        this rank's memory any more. If one still maps it, the version stays
+        revoked and the weights stay read-only. Every owner rank runs it at the
+        same point, and the caller gathers the answers: the weights are
+        writable only if every rank said yes (settle_withdrawal).
+        """
+        if self._published is None:
+            return True
+        tag, group_tag, manifest, transport = self._published
+        self._retract(tag=group_tag, version=manifest.version)
+        if not self._withdrawn:
+            if not transport.drain(timeout=timeout):
+                return False
+            self._withdraw(tag=tag, manifest=manifest)
+            transport.close()
+            # Kept until every rank says the same (settle_withdrawal): a rank
+            # that is done here still answers a retry.
+            self._withdrawn = True
+        return True
+
+    def settle_withdrawal(self, drained: list[bool]) -> None:
+        """Owner: every rank's withdraw_published answer. Only if every rank
+        withdrew does the load stop publishing, and its weights stop being
+        shared; until then every rank refuses writes and may try again. A load
+        that publishes nothing from its memory (a reader that maps an owner's)
+        has nothing to settle, and stays as it is."""
+        if self._published is not None and all(drained):
+            logger.info(
+                "[weight_cache] Withdrew snapshot %s on every rank: this "
+                "engine's weights are its own again",
+                self._published[2].version[:12],
+            )
+            self._published = None
+            self.has_shared_weights = False
 
     def _discard_publication(
         self,
@@ -770,8 +975,12 @@ class SnapshotLoader(BaseModelLoader):
             raise RuntimeError("A snapshot load requires a fresh pre_load_check")
         skeleton, constructed = prepared
         storages = transport.fetch(manifest=manifest, device=device_config.device)
-        _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
-        self._transport = None  # pinned for the process lifetime from here on
+        self._transport = None
+        if transport.zero_copy:
+            # Mapped memory and what maps it: pinned for the process lifetime.
+            _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
+        else:
+            transport.close()  # this process owns its copies; views keep them
         origin = (
             WeightsOrigin.ZERO_COPY if transport.zero_copy else WeightsOrigin.SNAPSHOT
         )
@@ -815,7 +1024,19 @@ class SnapshotLoader(BaseModelLoader):
         records = {}
 
         def record(model: nn.Module) -> None:
-            records[id(model)] = (weakref.ref(model), self._record_construction(model))
+            # A failure here is the publication's, not the load's: export finds
+            # no record of the model and the ranks agree not to publish.
+            try:
+                records[id(model)] = (
+                    weakref.ref(model),
+                    self._record_construction(model),
+                )
+            except Exception:
+                logger.warning(
+                    "Could not record the model as built; this load will not "
+                    "be published",
+                    exc_info=True,
+                )
 
         with on_model_constructed(record):
             model = loader.load_model(

@@ -477,16 +477,36 @@ class TestWeightUpdateSession(_PublishesTheModelConfig, _WeightUpdaterManagerTes
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
 
-    def test_refuses_while_the_weight_cache_shares_the_weights(self):
-        """Restoring would rewrite the daemon's weights; refuse, do not raise."""
+    def test_a_refused_disk_update_answers_without_touching_a_runner(self):
+        """A refusal is a failed response before any side effect, not a raise."""
+        from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
+
         target = _runner()
+        target.weight_updater.load_rejection.return_value = "[weight_cache] refused"
         manager = self._manager(target, session=False)
-        with get_context().override_server_args(
-            model_path="dummy", weight_cache_mode="client"
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        result = manager.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(model_path="/new")
+        )
         self.assertFalse(result.success)
-        self.assertIn("weight cache", result.message)
+        self.assertEqual(result.message, "[weight_cache] refused")
+        target.weight_updater.update_weights_from_disk.assert_not_called()
+
+    def test_refuses_while_the_weight_cache_shares_the_weights(self):
+        """Restoring would rewrite weights other engines map; refuse, do not raise."""
+        from sglang.srt.weight_cache.snapshot_loader import (
+            SnapshotLoader,
+            WeightsOrigin,
+        )
+
+        target = _runner()
+        target.loader = Mock(spec=SnapshotLoader)
+        target.loader.origin = WeightsOrigin.ZERO_COPY
+        target.loader.has_shared_weights = True
+        target.loader.published_version = None  # a reader publishes nothing
+        manager = self._manager(target, session=False)
+        result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        self.assertFalse(result.success)
+        self.assertIn("shared", result.message)
         self.assertIsNone(manager._session)
         target.weight_updater.begin_weight_update.assert_not_called()
 

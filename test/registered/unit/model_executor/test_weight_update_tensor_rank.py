@@ -44,10 +44,6 @@ class TestTensorUpdateRank(unittest.TestCase):
             values=[MultiprocessingSerializer.serialize(t) for t in per_rank]
         )
         with (
-            patch(
-                "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
-                return_value=SimpleNamespace(weight_cache_mode="off"),
-            ),
             get_parallel().override(tp_rank=1),
         ):
             success, message = updater.update_weights_from_tensor(
@@ -83,13 +79,7 @@ class _GemmaNorm(torch.nn.Module):
 
 class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
     def setUp(self):
-        for patcher in (
-            patch("torch.distributed.barrier"),
-            patch(
-                "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
-                return_value=SimpleNamespace(weight_cache_mode="off"),
-            ),
-        ):
+        for patcher in (patch("torch.distributed.barrier"),):
             patcher.start()
             self.addCleanup(patcher.stop)
 

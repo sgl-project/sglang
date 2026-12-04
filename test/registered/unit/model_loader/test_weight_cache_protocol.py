@@ -916,53 +916,83 @@ class TestDaemonPlacesExpertsLikeTheEngine(CustomTestCase):
         self.assertEqual(placed, [("config", 0)])
 
 
-class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
-    """While the weight cache is active the weights are the daemon's, shared
-    with every co-attached engine: in-place writers refuse, and EPLB keeps its
-    initial layout instead of moving experts."""
+class TestWritesFollowWhereTheWeightsCameFrom(CustomTestCase):
+    """#50943 D2: shared (zero-copy) weights refuse every in-place writer, an EPLB
+    rebalance included; a model loaded from a snapshot refuses online weight
+    updates; a raw load stays writable, with the weight cache on or off."""
 
     @staticmethod
-    def _weight_cache(mode="client"):
-        from sglang.srt.runtime_context import get_context
+    def _loader(origin, shared=False):
+        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
 
-        return get_context().override_server_args(
-            model_path="dummy", weight_cache_mode=mode
-        )
+        loader = mock.Mock(spec=SnapshotLoader)
+        loader.origin, loader.has_shared_weights = origin, shared
+        loader.published_version = None  # publishes nothing from its memory
+        return loader
+
+    def test_the_policy(self):
+        from sglang.srt.weight_cache.snapshot_loader import WeightsOrigin as O
+        from sglang.srt.weight_cache.snapshot_loader import write_rejection
+
+        cases = [  # origin, shared, update, refused
+            (O.RAW, False, True, False),
+            (O.RAW, False, False, False),
+            (O.SNAPSHOT, False, True, True),
+            (O.SNAPSHOT, False, False, False),
+            (O.ZERO_COPY, True, True, True),
+            (O.ZERO_COPY, True, False, True),
+            (O.RAW, True, False, True),  # an owner that published shared storage
+        ]
+        for origin, shared, update, refused in cases:
+            with self.subTest(origin=origin, shared=shared, update=update):
+                loader = self._loader(origin, shared)
+                rejection = write_rejection(loader, "op", update=update)
+                self.assertEqual(rejection is not None, refused)
+        self.assertIsNone(write_rejection(None, "op", update=True))
+        self.assertIsNone(write_rejection(mock.Mock(), "op", update=True))
+        # An owner whose version was not withdrawn on every rank refuses every
+        # writer, whatever its sharing flag says.
+        publishing = self._loader(O.RAW)
+        publishing.published_version = "v1"
+        self.assertIn("v1", write_rejection(publishing, "op", update=False))
 
     def test_moving_experts_refuses(self):
         from sglang.srt.eplb import expert_location_updater as updater
+        from sglang.srt.weight_cache.snapshot_loader import WeightsOrigin
 
-        with (
-            self._weight_cache(),
-            self.assertRaisesRegex(RuntimeError, "moving experts"),
-        ):
-            updater.ExpertLocationUpdater().update({}, None, [], nnodes=1, rank=0)
+        shared = self._loader(WeightsOrigin.ZERO_COPY, shared=True)
+        with self.assertRaisesRegex(RuntimeError, "moving experts"):
+            updater.ExpertLocationUpdater(get_loader=lambda: shared).update(
+                {}, None, [], nnodes=1, rank=0
+            )
 
     def test_the_checker_reset_refuses(self):
         from sglang.srt.model_executor import weight_checker
+        from sglang.srt.weight_cache.snapshot_loader import WeightsOrigin
 
         weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
         checker = weight_checker.WeightChecker.__new__(weight_checker.WeightChecker)
+        shared = self._loader(WeightsOrigin.ZERO_COPY, shared=True)
+        checker._get_loader = lambda: shared
         with (
             mock.patch.object(
                 weight_checker.WeightChecker,
                 "_model_state",
                 lambda self: [("w", weight)],
             ),
-            self._weight_cache(),
             self.assertRaisesRegex(RuntimeError, "reset_tensors"),
         ):
             checker._reset_tensors()
         self.assertTrue(torch.equal(weight, torch.ones(2)))
 
-    def test_a_weight_update_session_refuses(self):
+    def test_a_weight_update_session_refuses_a_snapshot_load(self):
         from sglang.srt.model_executor.model_runner_components import weight_updater
+        from sglang.srt.weight_cache.snapshot_loader import WeightsOrigin
 
         updater = weight_updater.WeightUpdater.__new__(weight_updater.WeightUpdater)
-        with (
-            self._weight_cache(),
-            self.assertRaisesRegex(RuntimeError, "begin_weight_update"),
-        ):
+        runner = SimpleNamespace(loader=self._loader(WeightsOrigin.SNAPSHOT))
+        object.__setattr__(updater, "get_model_runner", lambda: runner)  # frozen
+        with self.assertRaisesRegex(RuntimeError, "begin_weight_update"):
             updater.begin_weight_update()
 
 

@@ -70,7 +70,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -181,6 +181,11 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
+        rejection = self._update_rejection("update_weights_from_disk")
+        if rejection is not None:
+            return UpdateWeightFromDiskReqOutput(
+                success=False, message=rejection, num_paused_requests=0
+            )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
@@ -328,6 +333,9 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
+        rejection = self._update_rejection("update_weights_from_ipc")
+        if rejection is not None:
+            return UpdateWeightsFromIPCReqOutput(success=False, message=rejection)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
@@ -355,21 +363,65 @@ class SchedulerWeightUpdaterManager:
         parameter = self.tp_worker.get_weights_by_name(recv_req)
         return GetWeightsByNameReqOutput(parameter=parameter)
 
-    def _assert_weight_cache_inactive(self, op: str) -> None:
-        """Reject freeing/restoring model weights while the CUDA IPC weight
-        cache is active: the weights are shared with the daemon via CUDA IPC, so
-        freeing them would leave the daemon and every peer pointing at released
-        memory.
-        """
+    def _withdraw_published(self, runners) -> None:
+        """An owner withdraws the version it publishes from its own memory
+        before it writes (#50943 D2). Rank-uniform: see withdraw_before_write."""
+        from sglang.srt.weight_cache.snapshot_loader import (
+            SnapshotLoader,
+            withdraw_before_write,
+        )
+
+        publishing = [
+            loader
+            for _, runner in runners
+            if isinstance(loader := getattr(runner, "loader", None), SnapshotLoader)
+            and loader.published_version is not None
+        ]
+        # Pipeline stages take a control request one after the other: a gather
+        # here would not reach the other stages. Their owners keep publishing,
+        # and write_rejection refuses the write on every stage.
+        if not publishing or get_parallel().pp_size > 1:
+            return
+        for loader in publishing:
+            withdraw_before_write(loader, gather=control_request_all_gather_object)
+
+    def _update_rejection(self, op: str) -> Optional[str]:
+        """Why ``op`` may not update the selected runners' weights, or None.
+
+        Rank-uniform, and asked before any side effect, so that every rank
+        answers the request instead of raising."""
+        self._withdraw_published(self._select_runners())
+        for _, runner in self._select_runners():
+            rejection = runner.weight_updater.load_rejection(op)
+            if rejection is not None:
+                return rejection
+        return None
+
+    def _weights_memory_rejection(self, op: str) -> Optional[str]:
+        """Why the weights' memory may not be released, or None (rank-uniform)."""
+        from sglang.srt.weight_cache.snapshot_loader import (
+            release_rejection,
+            write_rejection,
+        )
+
         mode = get_model().weight_cache_mode
         if mode != "off":
-            raise RuntimeError(
+            # load_model_with_memory_saver drops the weights' CPU backup for the
+            # weight cache before the lookup, whatever the load then takes.
+            return (
                 f"[weight_cache] {op} of model weights is not supported while the "
-                f"weight cache is active (--weight-cache-mode {mode}): the weights "
-                f"are shared with the daemon via CUDA IPC, so freeing them would "
-                f"corrupt the daemon's master copy and every co-attached engine. "
-                f"Restart with --weight-cache-mode off to use this operation."
+                f"weight cache is configured (--weight-cache-mode {mode}): the "
+                "weights have no CPU backup to restore them from."
             )
+        self._withdraw_published(self._select_runners())
+        for _, runner in self._select_runners():
+            loader = getattr(runner, "loader", None)
+            rejection = write_rejection(loader, op, update=False) or release_rejection(
+                loader, op, cpu_backup=get_exec().features.enable_weights_cpu_backup
+            )
+            if rejection is not None:
+                return rejection
+        return None
 
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
@@ -382,23 +434,20 @@ class SchedulerWeightUpdaterManager:
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             _unsupported_derived_weight_cache_error,
         )
+        from sglang.srt.weight_cache.snapshot_loader import write_rejection
 
-        # The weights a weight cache daemon shares with every engine attached
-        # to it: restoring them in place would rewrite them all.
-        mode = get_model().weight_cache_mode
-        if mode != "off":
-            return BeginWeightUpdateReqOutput(
-                success=False,
-                message="[weight_cache] begin_weight_update is not supported while "
-                f"the weight cache is active (--weight-cache-mode {mode}): model "
-                "weights are shared with the daemon and every co-attached engine.",
-            )
         runners = self._select_runners(recv_req.selector)
+        self._withdraw_published(runners)
         # Restoring packed weights already mutates storage. Check every runner
         # before touching any of them, including sessions used by P2P/RDMA
-        # writers which bypass update_weights_from_tensor/distributed.
+        # writers which bypass update_weights_from_tensor/distributed: weights
+        # loaded from a snapshot or shared with other engines, and derived-weight
+        # caches an in-place write would leave stale.
         for _, runner in runners:
-            error = _unsupported_derived_weight_cache_error(
+            loader = getattr(runner, "loader", None)
+            error = write_rejection(
+                loader, "begin_weight_update", update=True
+            ) or _unsupported_derived_weight_cache_error(
                 runner.weight_updater.get_model()
             )
             if error is not None:
@@ -452,6 +501,7 @@ class SchedulerWeightUpdaterManager:
                 message=f"this platform has no weight-update handler {recv_req.handler!r}",
             )
         runners = self._select_runners(recv_req.selector)
+        self._withdraw_published(runners)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
         for _, runner in runners:
@@ -539,6 +589,13 @@ class SchedulerWeightUpdaterManager:
 
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+            # Before any tag moves, so that a refusal leaves every tag in place.
+            rejection = self._weights_memory_rejection("release_memory_occupation")
+            if rejection is not None:
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False, message=rejection
+                )
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
@@ -558,7 +615,6 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            self._assert_weight_cache_inactive("release_memory_occupation")
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )
@@ -590,7 +646,6 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            self._assert_weight_cache_inactive("resume_memory_occupation")
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
             control_request_barrier()
             _import_static_state(

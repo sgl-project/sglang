@@ -220,6 +220,17 @@ def export(
     }, payload
 
 
+def exported_digests(*, load_diff: bytes) -> dict[str, str]:
+    """Owner: the content digest of each storage that export returned with
+    ``load_diff``, by its name, as StorageMeta.digest holds it."""
+    manifest = decode_manifest(load_diff)
+    return {
+        str(sid): f"blake3:{entry.digest.hex()}"
+        for sid, entry in enumerate(manifest.storages)
+        if entry.nbytes
+    }
+
+
 def preflight(*, skeleton: nn.Module, manifest: SnapshotManifest) -> None:
     """Check whether this manifest installs on the skeleton without moving bytes.
 

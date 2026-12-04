@@ -489,6 +489,10 @@ class _Group:
         self.gathered = self.others[: self.rank] + [obj] + self.others[self.rank :]
         return self.gathered
 
+    @property
+    def world_size(self):
+        return len(self.others) + 1
+
 
 @contextlib.contextmanager
 def _after_a_cache_hit(layout, manifest, storages):

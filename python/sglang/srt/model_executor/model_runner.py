@@ -532,7 +532,10 @@ class ModelRunner:
         # CPU offload
         set_offloader(create_offloader())
 
-        self._weight_checker = WeightChecker(get_model=lambda: self.model)
+        self._weight_checker = WeightChecker(
+            get_model=lambda: self.model,
+            get_loader=lambda: getattr(self, "loader", None),
+        )
 
         if envs.SGLANG_DETECT_SLOW_RANK.get():
             slow_rank_detector.execute()
@@ -816,7 +819,9 @@ class ModelRunner:
         self.maybe_init_expert_location_metadata()
         self.maybe_init_lplb_solvers()
         self.maybe_init_eplb_manager()
-        self.expert_location_updater = ExpertLocationUpdater()
+        self.expert_location_updater = ExpertLocationUpdater(
+            get_loader=lambda: getattr(self, "loader", None)
+        )
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()

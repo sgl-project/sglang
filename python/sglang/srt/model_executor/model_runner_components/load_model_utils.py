@@ -470,6 +470,7 @@ def load_model_with_memory_saver(
                 model_config=model_config,
                 device_config=device_config,
             )
+            publish_raw_load(loader, model, load_config.load_group)
         else:
             model = _load_and_vote(
                 loader,
@@ -539,6 +540,48 @@ def _load_and_vote(loader, *, load_config, model_config, device_config):
         error = e
     vote_load_outcome(load_config.load_group, error)
     return model
+
+
+def publish_raw_load(loader, model, load_group) -> None:
+    """An engine that owns a snapshot source (a store's writer) publishes what it
+    loaded from the checkpoint, before its post-load steps and its first forward
+    pass (#50943 B2: owners initialize like engines).
+
+    Whether an engine publishes follows what its ranks agreed on before the
+    load (the owner role and the checkpoint format are in that ballot), and the
+    ranks vote inside publish_snapshot: a publication fails on every rank at
+    the same vote (VoteError) or on none. An engine whose publication failed
+    that way serves the weights it loaded: the source is a cache, not a
+    dependency. Any other failure leaves the ranks at different points, and
+    stops the startup.
+    """
+    from sglang.srt.weight_cache.coordinator import VoteError
+    from sglang.srt.weight_cache.snapshot_loader import resolve_load_group
+
+    if not loader.publishes_raw_load:
+        loader.skip_publication()
+        return
+    transport = loader.owner_transport(model=model)
+    if transport is None:
+        loader.skip_publication()
+        return
+    exported = loader.export_snapshot(model=model)
+    try:
+        manifest = loader.publish_snapshot(
+            exported=exported, transport=transport, group=resolve_load_group(load_group)
+        )
+    except VoteError as e:
+        logger.warning(
+            "[weight_cache] This load was not published, and the engine serves the "
+            "weights it loaded: %s",
+            e,
+        )
+        return
+    logger.info(
+        "[weight_cache] Published version %s of this load (%d storages).",
+        manifest.version,
+        len(manifest.storages),
+    )
 
 
 def run_and_vote(load_group, step) -> None:
