@@ -55,7 +55,7 @@ def _make_cache():
     )
     req_pool = ReqToTokenPool(
         size=4,
-        max_context_len=32,
+        row_width=32,
         device="cpu",
         enable_memory_saver=False,
     )
