@@ -1,7 +1,7 @@
 """ExaoneMoE states its attention window from `layer_types`. A hybrid
-checkpoint gives its sliding layers the tokens before the query
-(`sliding_window - 1`) and the runner the whole window, the query's own key
-among them; a full-attention checkpoint states none, whatever its
+checkpoint states the tokens before the query (`sliding_window - 1`), to its
+sliding layers and to the runner alike, and says that this window leaves the
+query out; a full-attention checkpoint states none, whatever its
 `sliding_window` holds."""
 
 import unittest
@@ -25,15 +25,15 @@ def _runner_window(config):
 
 
 class TestExaoneMoESlidingWindow(CustomTestCase):
-    def test_hybrid_checkpoint_layers_mask_and_runner_reads(self):
+    def test_hybrid_checkpoint_states_the_tokens_before_the_query(self):
         config = SimpleNamespace(
             sliding_window=128,
             layer_types=(["sliding_attention"] * 3 + ["full_attention"]) * 2,
         )
-        # A sliding layer masks to the 127 tokens before the query; a decode
-        # query reads those and its own key.
         self.assertEqual(get_attention_sliding_window_size(config), 127)
-        self.assertEqual(_runner_window(config), 128)
+        self.assertEqual(_runner_window(config), 127)
+        # A decode gather that counts the query inside its window adds a key.
+        self.assertIs(ExaoneMoEForCausalLM.attention_window_excludes_query, True)
 
     def test_full_attention_checkpoint_states_no_window(self):
         for sliding_window in (None, 128):

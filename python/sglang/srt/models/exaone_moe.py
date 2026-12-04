@@ -718,13 +718,12 @@ class ExaoneMoEForCausalLM(nn.Module):
     def end_layer(self):
         return self.model.end_layer
 
+    # The window below is the tokens before the query alone; a decode gather
+    # that counts the query inside its window keeps one key more.
+    attention_window_excludes_query = True
+
     def get_attention_sliding_window_size(self) -> Optional[int]:
-        # The keys the runner reads for a window layer's decode query, its own
-        # among them (the Triton decode gather takes min(seq_len, this)): HF's
-        # sliding_window, one more than the layers' left distance, which still
-        # masks the extend and verify reads.
-        window = get_attention_sliding_window_size(self.config)
-        return None if window is None else window + 1
+        return get_attention_sliding_window_size(self.config)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

@@ -117,6 +117,15 @@ def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv
     )
 
 
+def _decode_window_extra(model_runner) -> int:
+    """Keys a decode rail keeps beyond its window. A rail of ``window`` keys
+    counts the query's own, so it starts one key after the extend mask does; a
+    model that states its window as the tokens before the query alone
+    (``attention_window_excludes_query``) has its decode rails keep that key."""
+    model = getattr(model_runner, "model", None)
+    return int(getattr(model, "attention_window_excludes_query", False) is True)
+
+
 def logit_capping_mod(logit_capping_method, logit_cap):
     # positive logit_cap -> tanh cap
     if logit_capping_method == "tanh":
@@ -209,6 +218,8 @@ class TritonAttnBackend(AttentionBackend):
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
+    # Keys a decode rail keeps beyond its window (`_decode_window_extra`).
+    decode_window_extra: int = 0
 
     def __init__(
         self,
@@ -354,6 +365,7 @@ class TritonAttnBackend(AttentionBackend):
             self.pack_prefix_chunk_kv = None
         # One read rail per window sub-pool the window layers read.
         self.window_lengths = self._window_lengths(model_runner)
+        self.decode_window_extra = _decode_window_extra(model_runner)
         # The decode kernel's "// Lv" stride trick requires attn_logits.shape[-1]
         # to exactly match the layer's v_head_dim, so each value width gets its
         # own scratch; the LSE scratch has no value dimension and serves all.
@@ -707,9 +719,12 @@ class TritonAttnBackend(AttentionBackend):
         with_offsets: bool,
         graph: bool = False,
         aligned: bool = False,
+        decode: bool = False,
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
-        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail.
+        ``decode`` says ``lens`` ends at the query (see ``decode_window_extra``)."""
+        extra = self.decode_window_extra if decode else 0
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -717,7 +732,7 @@ class TritonAttnBackend(AttentionBackend):
                 self.runner_ids,
                 plan,
                 req_pool_indices,
-                window,
+                window + extra,
                 lens,
                 bs,
                 self.device,
@@ -817,7 +832,13 @@ class TritonAttnBackend(AttentionBackend):
             )
             num_kv_splits_lens = seq_lens
         self._window_rails(
-            plan, bs, seq_lens, req_pool_indices, with_offsets=False, graph=True
+            plan,
+            bs,
+            seq_lens,
+            req_pool_indices,
+            with_offsets=False,
+            graph=True,
+            decode=True,
         )
         return kv_indptr, num_kv_splits_lens
 
@@ -1132,6 +1153,7 @@ class TritonAttnBackend(AttentionBackend):
                     forward_batch.seq_lens,
                     forward_batch.req_pool_indices,
                     with_offsets=False,
+                    decode=True,
                 )
             else:
                 kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
@@ -1405,7 +1427,9 @@ class TritonAttnBackend(AttentionBackend):
         self.cuda_graph_window_kv_indices = {
             name: (
                 torch.zeros(
-                    (max_num_tokens * window,), dtype=torch.int64, device=self.device
+                    (max_num_tokens * (window + self.decode_window_extra),),
+                    dtype=torch.int64,
+                    device=self.device,
                 )
                 if kv_indices_buf is None
                 else torch.zeros_like(kv_indices_buf)
@@ -2903,6 +2927,12 @@ class TritonMultiStepDraftBackend:
         self.window_rail = (
             self.sliding_window_size is not None and self.sliding_window_size > 0
         )
+        # The keys a step's rail keeps: every draft step is a decode query.
+        self.window_rail_len = (
+            self.sliding_window_size + _decode_window_extra(model_runner)
+            if self.window_rail
+            else 0
+        )
         self.window_kv_indptr = (
             torch.zeros(
                 (self.speculative_num_steps, max_bs + 1),
@@ -2970,7 +3000,7 @@ class TritonMultiStepDraftBackend:
                 topk=self.topk,
                 num_steps=self.speculative_num_steps,
                 page_size=self.page_size,
-                window=self.sliding_window_size,
+                window=self.window_rail_len,
             )
 
         if call_fn is None:
@@ -2986,7 +3016,7 @@ class TritonMultiStepDraftBackend:
                     i, : bs + 1
                 ]
                 forward_batch.spec_info.window_kv_indices = window_kv_indices_buffer[i][
-                    : bs * self.sliding_window_size
+                    : bs * self.window_rail_len
                 ]
             call_fn(i, forward_batch)
 
@@ -3014,7 +3044,7 @@ class TritonMultiStepDraftBackend:
             window_kv_indices = torch.zeros(
                 (
                     self.speculative_num_steps,
-                    forward_batch.batch_size * self.topk * self.sliding_window_size,
+                    forward_batch.batch_size * self.topk * self.window_rail_len,
                 ),
                 dtype=torch.int64,
                 device=self.device,
@@ -3063,7 +3093,7 @@ class TritonMultiStepDraftBackend:
             self.cuda_graph_window_kv_indices = torch.zeros(
                 (
                     self.speculative_num_steps,
-                    max_bs * self.topk * self.sliding_window_size,
+                    max_bs * self.topk * self.window_rail_len,
                 ),
                 dtype=torch.int64,
                 device=self.device,
