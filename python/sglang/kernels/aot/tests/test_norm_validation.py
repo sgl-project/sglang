@@ -66,7 +66,13 @@ GROUPS += [[case] for case in CASES if case[2] not in SAFE]
     "cases", GROUPS, ids=lambda cases: "/".join(cases[0]) + f"[{len(cases)} cases]"
 )
 def test_norm_validation(cases):
-    result = run_isolated_norm(__file__, "--batch", json.dumps(cases), timeout=120)
+    result = run_isolated_norm(
+        __file__,
+        "--batch",
+        json.dumps(cases),
+        timeout=120,
+        check_fresh_cuda=any(case[2] not in SAFE for case in cases),
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.count("UNRELATED_CUDA_PASS") == len(cases), (
         result.stdout + result.stderr
@@ -164,6 +170,7 @@ def _child(api, dtype_name, case, route):
         for actual, before in zip((x, residual, weight, output), original):
             torch.testing.assert_close(actual, before, rtol=0, atol=0)
     else:
+        assert not invalid, f"Unsafe {case} layout was not rejected by {route} {api}"
         if fused:
             assert result is None
             actual = x

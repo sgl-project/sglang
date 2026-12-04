@@ -69,7 +69,13 @@ GROUPS += [[case] for case in CASES if case[0] != "external_spy" and case[3] in 
     "cases", GROUPS, ids=lambda cases: "/".join(cases[0]) + f"[{len(cases)} cases]"
 )
 def test_native_norm_contract(cases):
-    result = run_isolated_norm(__file__, "--batch", json.dumps(cases), timeout=120)
+    result = run_isolated_norm(
+        __file__,
+        "--batch",
+        json.dumps(cases),
+        timeout=120,
+        check_fresh_cuda=any(case[3] in UNSAFE for case in cases),
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.count("UNRELATED_CUDA_PASS") == len(cases), (
         result.stdout + result.stderr
