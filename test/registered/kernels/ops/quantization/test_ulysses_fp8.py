@@ -6,6 +6,8 @@ records split by head (or token), moved through a simulated all-to-all and read
 back must equal the rows quantized in place and moved by torch.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -141,3 +143,7 @@ def test_rounding_error_is_one_e4m3_step():
     rms = (y.float() - x.float()).pow(2).mean().sqrt() / x.float().pow(2).mean().sqrt()
     assert rms < 0.03, rms
     assert torch.equal(_round_trip((torch.zeros_like(x),))[0], torch.zeros_like(x))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
