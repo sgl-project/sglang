@@ -1828,8 +1828,8 @@ class ModelConfig:
             self.hf_text_config, "full_attention_interval", None
         )
 
-        # for Dbrx and MPT models
-        if self.hf_config.model_type in ["dbrx", "mpt"]:
+        # for MPT models
+        if self.hf_config.model_type in ["mpt"]:
             self.num_key_value_heads = getattr(
                 self.hf_config.attn_config, "kv_n_heads", None
             )
@@ -1962,17 +1962,11 @@ class ModelConfig:
             # Currently, tensor parallelism is not supported in this case.
             return 1
 
-        # For DBRX and MPT
+        # For MPT
         if self.hf_config.model_type in ["mpt"]:
             if "kv_n_heads" in self.hf_config.attn_config:
                 return self.hf_config.attn_config["kv_n_heads"]
             return self.hf_config.num_attention_heads
-        if self.hf_config.model_type in ["dbrx"]:
-            return getattr(
-                self.hf_config.attn_config,
-                "kv_n_heads",
-                self.hf_config.num_attention_heads,
-            )
         if self.hf_config.model_type in ["nemotron-nas"]:
             nkvh = {
                 self.hf_config.num_attention_heads // block.attention.n_heads_in_group

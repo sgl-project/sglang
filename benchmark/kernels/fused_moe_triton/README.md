@@ -174,7 +174,6 @@ Move these files to `sglang/srt/layers/moe/moe_runner/triton_utils/configs/trito
 - **Qwen**: Qwen2-57B, Qwen3-235B, Qwen3VL (MLLM)
 - **DeepSeek**: DeepSeek-V2, DeepSeek-V3, DeepSeek-R1
 - **Llama**: Llama4-Vision (MLLM)
-- **DBRX**: databricks/dbrx-instruct
 - **Jamba**: ai21labs/AI21-Jamba
 - **Grok**: xai-org/grok-1
 - **GLM**: THUDM/glm-4-9b-chat

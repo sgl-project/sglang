@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 # mapped to the last release that shipped it.
 _PREVIOUSLY_SUPPORTED_MODELS: Dict[str, str] = {
     "BaichuanForCausalLM": "1.0.0",
+    "DbrxForCausalLM": "1.0.0",
     "PersimmonForCausalLM": "1.0.0",
     "QWenLMHeadModel": "1.0.0",
     "TeleFLMForCausalLM": "1.0.0",

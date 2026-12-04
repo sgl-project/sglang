@@ -11,7 +11,6 @@ from sglang.srt.configs.cosmos3 import (
     Cosmos3EdgeTextConfig,
     Cosmos3EdgeVisionConfig,
 )
-from sglang.srt.configs.dbrx import DbrxConfig
 from sglang.srt.configs.deepseekvl2 import DeepseekVL2Config
 from sglang.srt.configs.dots3 import Dots3Config
 from sglang.srt.configs.dots_ocr import DotsOCRConfig
@@ -117,7 +116,6 @@ __all__ = [
     "Cosmos3EdgeTextConfig",
     "Cosmos3EdgeVisionConfig",
     "Cosmos3EdgeProjectorConfig",
-    "DbrxConfig",
     "DeepseekVL2Config",
     "LongcatFlashConfig",
     "MultiModalityConfig",

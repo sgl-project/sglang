@@ -78,11 +78,7 @@ def get_model_config(
             config = text_config
 
     hidden_size = config.hidden_size
-    if architecture == "DbrxForCausalLM":
-        E = config.ffn_config.moe_num_experts // ep_size
-        topk = config.ffn_config.moe_top_k
-        intermediate_size = config.ffn_config.ffn_hidden_size
-    elif architecture == "JambaForCausalLM":
+    if architecture == "JambaForCausalLM":
         E = config.num_experts // ep_size
         topk = config.num_experts_per_tok
         intermediate_size = config.intermediate_size
