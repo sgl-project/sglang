@@ -722,7 +722,6 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.forward_ct = 0
         scheduler.processed_tokens_counter = 0
         scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-        scheduler.enable_overlap = True
         scheduler.enable_continuous_input_polling = False
         scheduler.is_generation = True
         scheduler.dllm_config = None
@@ -780,7 +779,6 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._war_barrier_is_coarse = Mock(return_value=True)
         scheduler._apply_war_barrier = Mock()
         scheduler.process_disagg_prefill_transfer_queue = Mock()
-        scheduler.launch_batch_sample_if_needed = Mock()
         scheduler.on_idle = Mock()
         return scheduler
 
