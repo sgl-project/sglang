@@ -105,10 +105,10 @@ class _FakeReq:
         self.output_ids = []
         self.extra_key = None
         self.cache_salt = None
-        self._user_cache_salt = None
         self.last_node = None
         self.swa_branching_seqlen = None
         self.lock = None
+        self._user_cache_salt = None
         self.to_finish = None
         self.finished_reason = None
         self.finished_len = None
