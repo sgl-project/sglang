@@ -10,6 +10,7 @@ import weakref
 import torch
 import torch.nn as nn
 
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
 )
@@ -394,7 +395,9 @@ class DecodingStage(PipelineStage):
         )
         if save_file_path is None:
             return None
-        return EncodeWhileDecoding(save_file_path, batch)
+        return EncodeWhileDecoding(
+            save_file_path, batch, use_nvenc=diffusion_envs.SGLANG_USE_NVENC
+        )
 
     @torch.no_grad()
     def forward(
@@ -432,6 +435,7 @@ class DecodingStage(PipelineStage):
             with use_vae_fast_path(
                 vae,
                 quality_allows(batch.sampling_params.quality, "lossless"),
+                high=batch.sampling_params.quality == "high",
             ):
                 decode_latents = server_args.pipeline_config.prepare_decoding_latents(
                     batch, server_args=server_args, vae=vae
