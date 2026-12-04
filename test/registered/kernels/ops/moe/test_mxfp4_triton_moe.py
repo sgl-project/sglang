@@ -3,7 +3,7 @@
 Against the torch oracle bit for bit on inputs whose GEMM sums are exact, so
 any summation order gives the same bits; on random inputs within a tolerance.
 A token's output must not change with the other tokens in the batch, nor with
-the batch size.
+the batch size (from three tokens up, or at any size with batch_invariant).
 """
 
 import itertools
@@ -58,9 +58,11 @@ class TestMxfp4TritonMoe(CustomTestCase):
             drop = torch.rand(ids.shape, generator=gen, device="cuda") < 0.1
             ids.masked_fill_(drop, -1)
             want = mxfp4_moe_reference(*case[:-1], ids, LIMIT)
-            for packed in (True, False):
-                with self.subTest(inter=inter, tokens=tokens, packed=packed):
-                    got = run(case, packed=packed)
+            for packed, invariant in itertools.product([True, False], [True, False]):
+                with self.subTest(
+                    inter=inter, tokens=tokens, packed=packed, invariant=invariant
+                ):
+                    got = run(case, packed=packed, batch_invariant=invariant)
                     self.assertTrue(torch.equal(bits(got), bits(want)))
 
     def test_close_to_reference(self):
@@ -91,24 +93,32 @@ class TestMxfp4TritonMoe(CustomTestCase):
             pool = random_case(4200, inter, gen)
             x, route, ids = pool[0], pool[5], pool[6]
 
-            def rows(index):
+            def rows(index, **kwargs):
                 case = (x[index], *pool[1:5], route[index], ids[index])
-                return run(case)
+                return run(case, **kwargs)
 
-            sizes = [1, 2, 3, 8, 24, 40, 300, 4096]
-            probes = torch.arange(1, device="cuda")
-            alone = rows(probes)
-            for size in sizes:
-                for _ in range(2):
-                    others = torch.randperm(
-                        4200 - len(probes), generator=gen, device="cuda"
-                    )[: size - len(probes)] + len(probes)
-                    index = torch.cat([probes, others])
-                    order = torch.randperm(size, generator=gen, device="cuda")
-                    out = rows(index[order])
-                    where = torch.argsort(order)[: len(probes)]
-                    with self.subTest(inter=inter, size=size):
-                        self.assertTrue(torch.equal(bits(out[where]), bits(alone)))
+            for invariant, sizes in (
+                (False, [3, 8, 24, 40, 300, 4096]),
+                (True, [1, 2, 3, 24, 300, 4096]),
+            ):
+                probes = torch.arange(min(sizes), device="cuda")
+                alone = rows(probes, batch_invariant=invariant)
+                for size in sizes:
+                    for _ in range(2):
+                        others = torch.randperm(
+                            4200 - len(probes), generator=gen, device="cuda"
+                        )[: size - len(probes)] + len(probes)
+                        index = torch.cat([probes, others])
+                        order = torch.randperm(size, generator=gen, device="cuda")
+                        out = rows(index[order], batch_invariant=invariant)
+                        where = torch.argsort(order)[: len(probes)]
+                        with self.subTest(inter=inter, invariant=invariant, size=size):
+                            self.assertTrue(torch.equal(bits(out[where]), bits(alone)))
+            # Without batch_invariant 1-2 tokens take the GEMV path, which is
+            # batch invariant among those sizes.
+            one = rows(torch.tensor([7], device="cuda"))
+            two = rows(torch.tensor([9, 7], device="cuda"))
+            self.assertTrue(torch.equal(bits(two[1:]), bits(one)))
 
     def test_deterministic(self):
         gen = torch.Generator(device="cuda").manual_seed(5)
