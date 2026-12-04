@@ -46,6 +46,12 @@ Full/SWA/Mamba within existing linker layout limits and requires PP=1.
 All attention TP ranks read into private GPU slots; only complete KV confirmed
 successful by every rank joins the radix tree. Failed reads fall back to recomputation.
 
+With pipeline parallelism, use `layer_wise` in PD prefill mode. PP0 checks every
+stage's objects for a batch of arriving requests with one query and forwards the
+restorable prefix with each request, so every stage admits the same prefix. A
+stage whose read fails reports the request through the pipeline, and every stage
+aborts it. An offload is committed only after every stage has stored its part.
+
 Set `prefetch_policy` in the same JSON:
 
 - `best_effort`: use completed KV at admission; otherwise stop waiting and recompute.
