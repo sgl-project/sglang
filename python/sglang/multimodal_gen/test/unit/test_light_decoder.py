@@ -2,6 +2,7 @@
 """Light decoders: networks, checkpoint loading, configuration and per-request
 selection in the decoding stage."""
 
+import json
 from collections import deque
 from types import SimpleNamespace
 
@@ -353,3 +354,104 @@ def test_custom_decode_stages_opt_out():
     assert DecodingStage(_ExplodingVAE()).supports_light_decoder
     assert not CustomDecode(_ExplodingVAE()).supports_light_decoder
     assert MiniMaxH3DecodingStage(video_vae=None, audio_vae=None).supports_light_decoder
+
+
+@pytest.fixture
+def h3_lightvae_checkpoint(tmp_path):
+    from safetensors.torch import save_file
+
+    from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
+        MiniMaxH3VideoVAEConfig,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
+
+    torch.manual_seed(0)
+    config = MiniMaxH3VideoVAEConfig()
+    config.load_encoder = False
+    config.use_tiling = config.use_parallel_tiling = config.use_parallel_decode = False
+    config.arch_config.latents_mean = [0.2] * 24
+    config.arch_config.latents_std = [0.7] * 24
+    config.arch_config.vit_decoder_kwargs.update(
+        heads=2, dim_head=8, num_layers=2, num_register_tokens=1
+    )
+    full = MiniMaxH3VideoVAE(config).eval()
+    with torch.no_grad():
+        for block in full.decoder.transformer_blocks:
+            block.scale1.fill_(0.2)
+            block.scale2.fill_(0.3)
+    state = {}
+    for name, tensor in full.state_dict().items():
+        if not name.startswith(("decoder.", "post_quant_conv.")):
+            continue
+        if name == "decoder.mask_token" or ".transformer_blocks.0." in name:
+            continue
+        name = name.replace(".transformer_blocks.1.", ".transformer_blocks.0.")
+        if ".attn.to_qkv." in name:
+            q, k, v = tensor.reshape(2, 3, -1, *tensor.shape[1:]).unbind(1)
+            for part, value in zip(("q", "k", "v"), (q, k, v)):
+                state[name.replace(".to_qkv.", f".to_{part}.")] = value.flatten(
+                    0, 1
+                ).clone()
+            continue
+        if ".ff.w1." in name:
+            gate, up = tensor.chunk(2, dim=0)
+            tensor = torch.cat((up, gate), dim=0)
+        name = (
+            name.replace(".attn.to_out.", ".attn.to_out.0.")
+            .replace("decoder.x_embedder.", "decoder.proj_in.")
+            .replace(".ff.w1.", ".ff.net.0.proj.")
+            .replace(".ff.w2.", ".ff.net.2.")
+        )
+        state[name] = tensor.clone()
+    path = tmp_path / "lightvae-lite-h3-decoder.safetensors"
+    metadata = {"architecture": json.dumps({"kept_layers": [1]})}
+    save_file(state, path, metadata=metadata)
+    return config, full, path, state, metadata
+
+
+@pytest.mark.parametrize("latent_frames", [1, 2, 7])
+def test_h3_lightvae_matches_pruned_native_decode(
+    h3_lightvae_checkpoint, latent_frames
+):
+    """Packing or normalization changes must not alter the retained native decoder."""
+    config, full, path, _, _ = h3_lightvae_checkpoint
+    restored = ld.load_light_decoder(
+        str(path),
+        "lightvae",
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        vae_config=config,
+    )
+    assert restored.net.encoder is None and restored.net.quant_conv is None
+    assert len(restored.net.decoder.transformer_blocks) == 1
+    assert len(full.decoder.transformer_blocks) == 2
+    assert config.arch_config.vit_decoder_kwargs["num_layers"] == 2
+
+    latents = torch.randn(1, 24, latent_frames, 1, 2)
+    raw = latents * 0.7 + 0.2
+    with torch.inference_mode():
+        full_shape = full.decode_base(raw).shape
+        full.decoder.transformer_blocks = nn.ModuleList(
+            [full.decoder.transformer_blocks[1]]
+        )
+        expected = full.processor.revert_tensor(full.decode_base(raw))
+        actual = restored.decode(latents)
+    assert actual.shape == full_shape
+    assert actual.min() >= 0 and actual.max() <= 1
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_h3_lightvae_load_is_strict(h3_lightvae_checkpoint):
+    from safetensors.torch import save_file
+
+    config, _, path, state, metadata = h3_lightvae_checkpoint
+    state.pop("decoder.norm_out.weight")
+    save_file(state, path, metadata=metadata)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        ld.load_light_decoder(
+            str(path),
+            "lightvae",
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            vae_config=config,
+        )

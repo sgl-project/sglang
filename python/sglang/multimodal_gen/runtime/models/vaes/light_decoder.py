@@ -42,6 +42,9 @@ VAE_SPACE_ARCHS = {"lighttaew2_1": "taew2_1"}
 
 LIGHT_DECODER_ALIASES = {"taeltx_2": "taeltx2"}
 
+# Architectures with a model-specific loader instead of a TinyAutoEncoder network.
+MODEL_LIGHT_DECODER_ARCHS = ("lightvae",)
+
 # Bounds one activation of a video chunk at the full-resolution stage. On Wan
 # 480p (RTX 5090) one latent frame per chunk decodes as fast as larger chunks
 # and needs a quarter of the memory of 1 GiB chunks.
@@ -71,11 +74,22 @@ def validate_light_decoder_config(pipeline_config) -> None:
             "This model has no default light decoder; set --light-decoder-arch "
             f"to one of {', '.join(LIGHT_DECODER_ARCHS)}"
         )
-    if arch not in LIGHT_DECODER_ARCHS and arch not in VAE_SPACE_ARCHS:
+    if arch not in (*LIGHT_DECODER_ARCHS, *VAE_SPACE_ARCHS, *MODEL_LIGHT_DECODER_ARCHS):
         raise ValueError(
             f"Unknown light decoder architecture {pipeline_config.light_decoder_arch!r}; "
-            f"choose from {', '.join([*LIGHT_DECODER_ARCHS, *VAE_SPACE_ARCHS, *LIGHT_DECODER_ALIASES])}"
+            f"choose from {', '.join([*LIGHT_DECODER_ARCHS, *VAE_SPACE_ARCHS, *MODEL_LIGHT_DECODER_ARCHS, *LIGHT_DECODER_ALIASES])}"
         )
+    if arch == "lightvae":
+        from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
+            MiniMaxH3VideoVAEConfig,
+        )
+
+        config = pipeline_config.vae_config
+        if (
+            not isinstance(config, MiniMaxH3VideoVAEConfig)
+            or config.arch_config.vit_decoder_2d
+        ):
+            raise ValueError("lightvae requires the MiniMax H3 video VAE")
     if arch == "taeltx2":
         variant = getattr(
             pipeline_config.vae_config.arch_config, "video_decoder_variant", None
@@ -173,6 +187,8 @@ def load_light_decoder(
     device: torch.device,
     latents_mean=None,
     latents_std=None,
+    vae_config=None,
+    disable_autocast: bool = False,
 ) -> LightDecoder:
     """``latents_mean``/``latents_std`` are the model's VAE latent statistics,
     needed by the VAE-space architectures."""
@@ -191,6 +207,18 @@ def load_light_decoder(
             "latents_std": torch.tensor(latents_std, dtype=torch.float32),
         }
     local_path = materialize_weight(resolve_weight(path))
+    if arch == "lightvae":
+        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_lightvae import (
+            load_minimax_h3_lightvae_decoder,
+        )
+
+        return load_minimax_h3_lightvae_decoder(
+            local_path,
+            vae_config,
+            dtype=dtype,
+            device=device,
+            disable_autocast=disable_autocast,
+        )
     if local_path.endswith(".safetensors"):
         from safetensors.torch import load_file
 
@@ -241,6 +269,12 @@ def maybe_load_light_decoder(server_args, component_name: str) -> None:
     # fp16 is what the TAESD/TAEHV checkpoints are trained and served in
     dtype = torch.float32 if device.type == "cpu" else torch.float16
     arch = light_decoder_arch(pipeline_config)
+    if arch == "lightvae":
+        from sglang.multimodal_gen.runtime.utils.precision import (
+            resolve_decode_precision,
+        )
+
+        dtype = resolve_decode_precision(server_args, component_name)
     vae_arch = pipeline_config.vae_config.arch_config
     decoder = load_light_decoder(
         pipeline_config.light_decoder_path,
@@ -249,6 +283,8 @@ def maybe_load_light_decoder(server_args, component_name: str) -> None:
         device=device,
         latents_mean=getattr(vae_arch, "latents_mean", None),
         latents_std=getattr(vae_arch, "latents_std", None),
+        vae_config=pipeline_config.vae_config,
+        disable_autocast=server_args.disable_autocast,
     )
     register_light_decoder(component_name, decoder)
     logger.info(

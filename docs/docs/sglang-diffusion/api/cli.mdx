@@ -778,6 +778,18 @@ with `--light-decoder-arch lighttaew2_1` is closer to the VAE than `taew2_1`.
 Its checkpoints read the latents before the model's normalization, so they
 need their own architecture name; loading one under `taew2_1` decodes garbage.
 
+MiniMax-H3 also supports the pruned [LightVAE](https://github.com/ModelTC/LightVAE)
+video decoder:
+
+```bash
+--light-decoder-arch lightvae --light-decoder-path lightx2v/LightVAE/lightvae-lite-h3-decoder.safetensors
+```
+
+Select it with `"vae_decoder": "light"` in the request. The full H3 VAE remains
+available with `"vae_decoder": "full"`. LightVAE uses the model's video VAE
+configuration and decode precision, retains the native temporal/spatial tiling,
+and does not require the LightVAE Python package. Use the non-INT8 decoder file.
+
 Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
 `taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light
 decoder refuses `--light-decoder-path` at startup.
