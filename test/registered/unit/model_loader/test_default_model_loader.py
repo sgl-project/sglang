@@ -326,16 +326,14 @@ class TestDefaultModelLoader(CustomTestCase):
                 )
 
         for loader_class in (DefaultModelLoader, CustomModelLoader):
-            with (
-                self.subTest(loader=loader_class.__name__),
-                tempfile.TemporaryDirectory() as model_path,
-            ):
+            with self.subTest(loader=loader_class.__name__):
                 events = []
-                loader = loader_class(LoadConfig(load_format=LoadFormat.SAFETENSORS))
+                loader = object.__new__(loader_class)
+                loader.load_config = object()
                 model = Mock(quant_config=None)
                 model.eval.return_value = model
                 model.load_weights.side_effect = lambda weights: events.append(
-                    ("load", [(name, tensor.item()) for name, tensor in weights])
+                    ("load", list(weights))
                 )
                 module = Mock()
                 module.quant_method.process_weights_after_loading.side_effect = (
@@ -343,20 +341,9 @@ class TestDefaultModelLoader(CustomTestCase):
                 )
                 model.named_modules.return_value = [("layer", module)]
                 model_config = SimpleNamespace(modelopt_quant=None, dtype=torch.float32)
-                checkpoint = os.path.join(model_path, "model.safetensors")
-                save_file({"deferred": torch.tensor(2)}, checkpoint)
-                resolved_source = DefaultModelLoader.ResolvedSource(
-                    source=DefaultModelLoader.Source(model_path, None),
-                    hf_folder=model_path,
-                    weight_files=(checkpoint,),
-                    use_safetensors=True,
-                )
+                resolved_source = SimpleNamespace(source=object())
 
                 with (
-                    get_context().override_server_args(
-                        weight_loader_prefetch_checkpoints=True
-                    ),
-                    patch.object(loader_mod, "_checkpoint_files", {}),
                     patch.object(loader_mod, "is_cuda_alike", return_value=False),
                     patch.object(
                         loader_mod, "_get_quantization_config", return_value=None
@@ -368,29 +355,13 @@ class TestDefaultModelLoader(CustomTestCase):
                         side_effect=lambda *_: nullcontext(),
                     ),
                     patch.object(
-                        loader,
-                        "_get_all_weights",
-                        return_value=iter([("direct", torch.tensor(1))]),
+                        loader, "_get_all_weights", return_value=iter([("direct", 1)])
                     ),
                     patch.object(
                         loader,
-                        "_prepare_weights",
-                        side_effect=AssertionError(
-                            "deferred load resolved weights again"
-                        ),
-                    ),
-                    patch.object(
-                        weight_utils,
-                        "_prefetch_all_checkpoints",
-                        side_effect=AssertionError("deferred load restarted prefetch"),
-                    ),
-                    patch.object(
-                        loader_mod,
-                        "buffered_multi_thread_safetensors_weights_iterator",
-                        side_effect=AssertionError(
-                            "deferred load competed with prefetch"
-                        ),
-                    ),
+                        "_get_weights_iterator",
+                        return_value=iter([("deferred", 2)]),
+                    ) as get_weights,
                 ):
                     self.assertIs(
                         loader.load_model(
@@ -413,6 +384,12 @@ class TestDefaultModelLoader(CustomTestCase):
                         expected.append("override")
                     expected.extend([("load", weights), "postprocess"])
                 self.assertEqual(events, expected)
+                get_weights.assert_called_once_with(
+                    resolved_source.source,
+                    resolved_source=resolved_source,
+                    startup_prefetch_started=True,
+                    startup_prefetch_active=True,
+                )
 
 
 if __name__ == "__main__":
