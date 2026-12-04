@@ -890,6 +890,14 @@ class TestTokenSequenceMatcher(CustomTestCase):
             states.append(matched)
         self.assertEqual(states, [1, 2, 3, 2, 3, 0, 1, 2, 3])
 
+        periodic = TokenSequenceMatcher([1, 2, 1, 2])
+        states = []
+        matched = 0
+        for token in (1, 2, 1, 2, 1, 2, 1, 1, 2, 1, 2):
+            matched = periodic.advance(matched, token)
+            states.append(matched)
+        self.assertEqual(states, [1, 2, 3, 4, 3, 4, 3, 1, 2, 3, 4])
+
     def test_advance_after_full_match_single_token_pattern(self):
         from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 
