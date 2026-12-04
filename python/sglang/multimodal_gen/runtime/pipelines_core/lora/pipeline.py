@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 
 import torch
 import torch.distributed as dist
+from safetensors import safe_open
 from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor
 
@@ -110,6 +111,16 @@ def _same_tensor_view(
         installed_data.stride() == expected_data.stride()
         and installed_data.data_ptr() == expected_data.data_ptr()
     )
+
+
+def _read_adapter_metadata(path: str) -> dict[str, str]:
+    """Short safetensors metadata entries (e.g. IC-LoRA `reference_downscale_factor`)."""
+    try:
+        with safe_open(path, framework="pt") as f:
+            metadata = f.metadata() or {}
+    except Exception:
+        return {}
+    return {k: v for k, v in metadata.items() if len(v) <= 256}  # drops license text
 
 
 def merge_rounding_loss(lora_layers: dict) -> float | None:
@@ -370,6 +381,9 @@ class LoRAPipeline(ComposedPipelineBase):
     lora_initialized: bool
     # Track merge status per module: {"transformer": True, "transformer_2": False}
     is_lora_merged: dict[str, bool]
+    # nickname -> short safetensors metadata (e.g. IC-LoRA reference_downscale_factor);
+    # replaced, never mutated in place, so the class default stays empty
+    loaded_adapter_metadata: dict[str, dict[str, str]] = {}
     # Valid target values for set_lora (class constant, immutable)
     VALID_TARGETS: list[str] = ["all", "transformer", "transformer_2", "critic"]
     # False for pipelines that switch adapters between their own stages.
@@ -1312,6 +1326,10 @@ class LoRAPipeline(ComposedPipelineBase):
             new_adapter = transformer.prepare_lora_adapter(new_adapter)
         self.lora_adapters[lora_nickname] = new_adapter
 
+        self.loaded_adapter_metadata = {
+            **self.loaded_adapter_metadata,
+            lora_nickname: _read_adapter_metadata(lora_local_path),
+        }
         self.loaded_adapter_paths[lora_nickname] = lora_path
         self.loaded_adapter_files[lora_nickname] = lora_local_path
         self.loaded_adapter_configs[lora_nickname] = adapter_config
@@ -1360,6 +1378,13 @@ class LoRAPipeline(ComposedPipelineBase):
                 target,
                 ", ".join(unmatched[:8]),
             )
+
+    def get_active_adapter_metadata(
+        self, module_name: str = "transformer"
+    ) -> list[dict[str, str]]:
+        """Short safetensors metadata of each adapter active on `module_name`, in order."""
+        nicknames, _ = self.cur_adapter_config.get(module_name, ([], []))
+        return [self.loaded_adapter_metadata.get(n, {}) for n in nicknames]
 
     def _invalidate_lora_conditioning(self):
         # LoRA targets DiTs; unrelated text and VAE weights remain unchanged
