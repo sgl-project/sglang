@@ -740,11 +740,15 @@ def device_uses_allocator(device: Union[str, torch.device]) -> bool:
 _hicache_jit_prewarm: Optional[threading.Thread] = None
 
 
-def start_hicache_jit_prewarm(server_args, device: Optional[int]) -> None:
-    """Build the HiCache JIT kernel in a side thread. Call before weight load.
+def start_hicache_jit_prewarm(
+    server_args, device: Optional[int], model_config=None
+) -> None:
+    """Build the HiCache JIT kernels in a side thread. Call before weight load.
 
-    A failure only logs a warning: the host pools then build or skip the
-    kernel on first use, as without the prewarm.
+    With `model_config`, it builds the kernels the host pools will load; without
+    it, or when they cannot be derived yet, only the TMA kernel. A failure only
+    logs a warning: the host pools then build or skip the kernel on first use,
+    as without the prewarm.
     """
     global _hicache_jit_prewarm
     if (
@@ -756,6 +760,8 @@ def start_hicache_jit_prewarm(server_args, device: Optional[int]) -> None:
     ):
         return
 
+    keys = _hicache_prewarm_keys(model_config)
+
     def run() -> None:
         try:
             tic = time.perf_counter()
@@ -766,10 +772,11 @@ def start_hicache_jit_prewarm(server_args, device: Optional[int]) -> None:
                 prewarm_hicache_jit_kernels,
             )
 
-            prewarm_hicache_jit_kernels()
+            prewarm_hicache_jit_kernels(keys)
             logger.info(
-                "HiCache JIT kernel prewarm done in %.2f s.",
+                "HiCache JIT kernel prewarm done in %.2f s: %s.",
                 time.perf_counter() - tic,
+                keys or "TMA only",
             )
         except Exception:
             logger.warning(
@@ -782,6 +789,59 @@ def start_hicache_jit_prewarm(server_args, device: Optional[int]) -> None:
         target=run, name="hicache-jit-prewarm", daemon=True
     )
     _hicache_jit_prewarm.start()
+
+
+def _hicache_prewarm_keys(model_config) -> Optional[tuple]:
+    """The JIT kernels of the target host pools, or None to build only TMA."""
+    if model_config is None:
+        return None
+    try:
+        from sglang.srt.mem_cache.pool_host.jit_kernels import (
+            hicache_prewarm_jit_kernels,
+            prewarm_kv_dtype,
+        )
+        from sglang.srt.runtime_context import (
+            get_exec,
+            get_memory,
+            get_model,
+            get_parallel,
+            get_schedule,
+        )
+
+        kv_dtype = prewarm_kv_dtype(get_model().kv_cache_dtype, model_config)
+        if kv_dtype is None:
+            return None
+        try:
+            kv_head_num = model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            )
+        except Exception:
+            kv_head_num = None  # parallel groups not built yet: MLA needs none
+        head_group_num = 1
+        if kv_head_num is not None and get_memory().hicache_mem_layout == (
+            "page_unified"
+        ):
+            from sglang.srt.mem_cache.hicache_key_scheme import (
+                resolve_head_group_num,
+            )
+
+            head_group_num = resolve_head_group_num(kv_head_num)
+        return hicache_prewarm_jit_kernels(
+            model_config,
+            kv_dtype=kv_dtype,
+            page_size=get_schedule().page_size,
+            layout=get_memory().hicache_mem_layout,
+            kv_head_num=kv_head_num,
+            head_group_num=head_group_num,
+            use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
+        )
+    except Exception:
+        logger.warning(
+            "HiCache JIT prewarm could not derive the host pool kernels; "
+            "building only the TMA kernel.",
+            exc_info=True,
+        )
+        return None
 
 
 def wait_hicache_jit_prewarm() -> None:

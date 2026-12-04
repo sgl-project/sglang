@@ -656,7 +656,9 @@ class Scheduler(
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
-        start_hicache_jit_prewarm(self.server_args, get_device().gpu_id)
+        start_hicache_jit_prewarm(
+            self.server_args, get_device().gpu_id, self.model_config
+        )
 
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()

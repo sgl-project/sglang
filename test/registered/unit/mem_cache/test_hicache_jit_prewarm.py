@@ -33,7 +33,7 @@ class TestHicacheJitPrewarm(unittest.TestCase):
         seen = {}
         with (
             mock.patch(
-                _PREWARM, lambda: seen.update(t=threading.current_thread().name)
+                _PREWARM, lambda *_: seen.update(t=threading.current_thread().name)
             ),
             mock.patch.object(torch.cuda, "set_device") as set_device,
         ):
@@ -58,7 +58,7 @@ class TestHicacheJitPrewarm(unittest.TestCase):
                 build.assert_not_called()
 
     def test_failed_prewarm_only_warns(self):
-        def boom():
+        def boom(*_):
             raise RuntimeError("nvcc failed")
 
         with (
@@ -72,7 +72,7 @@ class TestHicacheJitPrewarm(unittest.TestCase):
     def test_wait_blocks_until_build_ends(self):
         release, done = threading.Event(), []
 
-        def slow():
+        def slow(*_):
             release.wait(5)
             done.append(True)
 
