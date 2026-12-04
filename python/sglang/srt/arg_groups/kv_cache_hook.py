@@ -455,18 +455,11 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
                 "MXFP4 indexer cache currently requires speculative decoding off."
             )
         if not (
-            (
-                cfg.disable_prefill_cuda_graph
-                or cfg.cuda_graph_backend_prefill == "disabled"
-            )
-            and (
-                cfg.disable_decode_cuda_graph
-                or cfg.cuda_graph_backend_decode == "disabled"
-            )
+            cfg.disable_prefill_cuda_graph or cfg.cuda_graph_backend_prefill == "disabled"
         ):
             raise ValueError(
-                "MXFP4 indexer cache currently requires eager serving. Set "
-                "--cuda-graph-backend-prefill disabled and --cuda-graph-backend-decode disabled."
+                "MXFP4 indexer cache requires eager prefill. "
+                "Set --cuda-graph-backend-prefill disabled."
             )
 
     if getattr(model_config_of(server_args), "index_head_dim", None) is None:

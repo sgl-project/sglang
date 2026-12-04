@@ -42,7 +42,7 @@ experimental MXFP4 indexer with:
 
 ```bash
 --kv-cache-dtype bf16 --indexer-kv-cache-dtype mxfp4 \
-  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled
+  --cuda-graph-backend-prefill disabled
 ```
 
 The indexer stores each 128-element key as 64 bytes of packed E2M1 plus
@@ -52,8 +52,8 @@ index cache. The main attention KV cache retains its configured dtype.
 
 This path requires compatible `torch-npu` and `sgl-kernel-npu` builds with
 the Ascend 950 FP4 dynamic quantization and QLI DSL operators. It requires
-head dimension 128 and a non-FP8 main KV cache. Use colocated eager serving
-with HiCache, KPool, context parallelism and speculative decoding disabled.
+head dimension 128 and a non-FP8 main KV cache. Use colocated serving with eager prefill
+and HiCache, KPool, context parallelism and speculative decoding disabled.
 
 ### INT8 Format (Ascend NPU)
 

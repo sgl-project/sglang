@@ -632,6 +632,7 @@ class DSANPUIndexerMixin:
             pool._wait_for_layer(layer_id)
             layer_id = pool._transfer_full_attention_id(layer_id)
             pool = pool.full_kv_pool
+        use_mxfp4 = getattr(pool, "indexer_kv_store_mxfp4", False)
         use_quant_indexer = pool.index_k_scale_buffer is not None
         if use_quant_indexer and (self.num_init_tokens or self.num_local_tokens):
             raise NotImplementedError(
@@ -639,7 +640,7 @@ class DSANPUIndexerMixin:
                 "Use --kv-cache-dtype bfloat16; INT8 model weights remain supported."
             )
         if use_quant_indexer:
-            if getattr(pool, "indexer_kv_store_mxfp4", False):
+            if use_mxfp4:
                 k, k_scale = _quantize_npu_mxfp4_indexer(k, pool.indexer_hadamard_128)
             else:
                 k, k_scale = _quantize_npu_indexer_activation(
@@ -803,7 +804,7 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
-            if getattr(pool, "indexer_kv_store_mxfp4", False):
+            if use_mxfp4:
                 topk_indices = _score_npu_mxfp4_indexer(
                     query,
                     past_key_states,
