@@ -621,10 +621,7 @@ require_prebuilt_rust_exts() {
     local suffix
     suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
     local missing=()
-    local module
-    for module in server multimodal; do
-        [ -f "python/sglang/srt/rust_extensions/_${module}${suffix}" ] || missing+=("${module}")
-    done
+    [ -f "python/sglang/srt/rust_extensions/_server${suffix}" ] || missing+=("server")
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache${suffix}" ] \
         || missing+=("mem_cache")
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache_inspection${suffix}" ] \
@@ -1020,13 +1017,12 @@ print(f"sglang resolves to {spec.origin}")
 # so a .so that cannot load passes find_spec and only fails inside some suite.
 import importlib
 if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
-    for mod in ("server", "multimodal"):
-        name = f"sglang.srt.rust_extensions._{mod}"
-        try:
-            importlib.import_module(name)
-        except Exception as exc:
-            raise SystemExit(f"{name} is present but does not load: {exc!r}")
-        print(f"{name} loads")
+    name = "sglang.srt.rust_extensions._server"
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        raise SystemExit(f"{name} is present but does not load: {exc!r}")
+    print(f"{name} loads")
 '
 
     mark_step_done "${FUNCNAME[0]}"

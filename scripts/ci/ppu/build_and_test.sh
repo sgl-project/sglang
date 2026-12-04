@@ -93,7 +93,8 @@ PY
     mkdir "$work/source"
     git -C "$repo" archive "$PPU_CI_SOURCE_SHA" | tar -C "$work/source" -xf -
     cp "$work/source/python/pyproject_other.toml" "$work/source/python/pyproject.toml"
-    # This lane validates text inference, not the optional multimodal Rust extension.
+    # setuptools-rust is installed above, so setup.py would run cargo metadata
+    # to discover Rust extensions that pyproject_other.toml does not build.
     export SGLANG_BUILD_RUST_EXTS=none
     python3 -m build --wheel --no-isolation --outdir "$wheel_dir" "$work/source/python"
     cd "$work/source/python/sglang/kernels/aot"

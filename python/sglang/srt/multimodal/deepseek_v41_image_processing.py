@@ -128,7 +128,7 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     return torch.tensor(types, dtype=torch.int64)
 
 
-def prepare_image(image, args):
+def prepare_image_gpu(image, args):
     image = to_rgb(image)
     lh, lw, height, width = plan_image_grid(image.width, image.height, args)
     stretch = (
@@ -150,27 +150,8 @@ def prepare_image(image, args):
         "left": round((width - resize_w) / 2),
         "patch_size": args.vision_patch_size,
     }
-    return np.array(image, dtype=np.uint8), plan, lh, lw
-
-
-def patchify_image_rust(image, args, *, resize_patchify):
-    pixels, plan, lh, lw = prepare_image(image, args)
-    bits = resize_patchify(
-        pixels,
-        (plan["height"], plan["width"]),
-        (plan["resize_h"], plan["resize_w"]),
-        (plan["top"], plan["left"]),
-        plan["patch_size"],
-    )
-    p = plan["patch_size"]
-    h, w = plan["height"] // p, plan["width"] // p
-    patches = torch.from_numpy(bits).view(torch.bfloat16).view(h * w, 3, p, p)
-    return patches, h, w, lh, lw
-
-
-def prepare_image_gpu(image, args):
-    pixels, plan, lh, lw = prepare_image(image, args)
-    return torch.from_numpy(pixels).permute(2, 0, 1).contiguous(), plan, lh, lw
+    pixels = torch.from_numpy(np.array(image, dtype=np.uint8))
+    return pixels.permute(2, 0, 1).contiguous(), plan, lh, lw
 
 
 def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:

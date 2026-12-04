@@ -792,10 +792,8 @@ RUN pip install IPython \
     && pip install python-multipart \
     && pip install pybind11
 
-# Rust toolchain — needed by setuptools-rust to build the sglang-mm extension
-# (sglang.srt.rust_extensions._multimodal) during the sglang pip install below,
-# and by CI jobs that reinstall sglang or build sgl-router from their checkout.
-# Must precede the sglang install.
+# Rust toolchain for the sgl-router build below, and for CI jobs that reinstall
+# sglang or build sgl-router from their checkout.
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y \
     && rustc --version && cargo --version

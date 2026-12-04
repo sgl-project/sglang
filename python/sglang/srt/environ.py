@@ -2058,9 +2058,6 @@ class Envs:
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
     SGLANG_MM_PRECOMPUTE_HASH = EnvBool(False)
-    # Read by the Rust preprocessing extension (rust/sglang-mm), not by Python:
-    # its CPU pool's thread count. None = unset = min(8, CPU cores).
-    SGLANG_MM_RS_THREADS = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     # Use the fully-vectorized ViT position-embedding interpolation (no per-image
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;
@@ -2516,7 +2513,6 @@ class Envs:
     # An empty string falls back to the protocol default (0.9); the effort
     # directive is always emitted.
     SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
-    SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
     # MTP verify attention up to 64 tokens through the split-KV relative-bias
     # decode kernel, all draft tokens of a sequence in one launch; changes the
     # softmax reduction order.
@@ -2959,6 +2955,13 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
+    ),
+    "SGLANG_INKLING_RS_MM_PREPROCESS": _DeprecatedEnv(
+        note="The Rust image preprocessing extension was removed; Inkling "
+        "preprocesses images in Python."
+    ),
+    "SGLANG_MM_RS_THREADS": _DeprecatedEnv(
+        note="The Rust image preprocessing extension was removed."
     ),
 }
 

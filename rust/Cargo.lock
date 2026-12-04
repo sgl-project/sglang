@@ -4092,18 +4092,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "sglang-mm"
+name = "sglang-media-fetch"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "blake3",
- "half",
- "image",
  "ipnet",
  "libc",
- "numpy",
- "pyo3",
- "rayon",
  "serde",
  "serde_json",
  "ureq",
@@ -4168,7 +4162,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sglang-api-types",
- "sglang-mm",
+ "sglang-media-fetch",
  "sglang-processor",
  "sha2",
  "socket2",

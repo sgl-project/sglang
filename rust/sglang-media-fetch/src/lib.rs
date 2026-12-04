@@ -31,32 +31,6 @@ impl Default for MediaPolicy {
     }
 }
 
-#[cfg(feature = "python")]
-pub(crate) fn python_media_policy(py: pyo3::Python<'_>) -> pyo3::PyResult<MediaPolicy> {
-    use pyo3::prelude::*;
-    let config = py
-        .import("sglang.srt.multimodal.media_io")?
-        .call_method0("media_url_security_config")?;
-    let (domains, megabytes, seconds, allow_local, allow_private): (
-        Vec<String>,
-        u64,
-        Option<f64>,
-        bool,
-        bool,
-    ) = config.extract()?;
-    let timeout = seconds
-        .map(Duration::try_from_secs_f64)
-        .transpose()
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid media timeout"))?;
-    Ok(MediaPolicy {
-        domains,
-        allow_private,
-        allow_local,
-        max_file_bytes: megabytes.saturating_mul(1 << 20),
-        timeout,
-    })
-}
-
 #[derive(serde::Deserialize)]
 struct AddressPolicy {
     exceptions: Vec<ipnet::IpNet>,
@@ -67,7 +41,7 @@ struct AddressPolicy {
 fn public_address(ip: IpAddr) -> bool {
     static NETWORKS: std::sync::LazyLock<AddressPolicy> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!(
-            "../../../../python/sglang/srt/multimodal/media_networks.json"
+            "../../../python/sglang/srt/multimodal/media_networks.json"
         ))
         .expect("valid bundled media address policy")
     });
@@ -78,6 +52,13 @@ fn public_address(ip: IpAddr) -> bool {
 
 /// Default byte limit for one remote or local media file.
 pub const MAX_FETCH_BYTES: u64 = 64 << 20;
+
+/// Per-request media byte bound. Every source consumes this aggregate budget;
+/// [`MediaPolicy::max_file_bytes`] additionally caps each file or stream. There
+/// is deliberately no item-count bound: like the Python frontend, a request
+/// may carry any number of items within the byte budget (per-modality counts
+/// are the server's `--limit-mm-data-per-request`).
+pub const MAX_REQUEST_BYTES: u64 = 1280 << 20;
 
 /// A byte allowance shared by every source of one request, charged *as they
 /// stream*, so concurrent fetches stop at their combined size rather than each
@@ -471,6 +452,39 @@ mod tests {
             assert_eq!(fetch_bytes_budgeted(&src, &budget).unwrap().len(), 1024);
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn local_media_policy_switch_and_size_cap() {
+        let path = std::env::temp_dir().join(format!("sglang-policy-{}", std::process::id()));
+        std::fs::write(&path, [b'x'; 1024]).unwrap();
+        let uri = Url::from_file_path(&path).unwrap().to_string();
+        let budget = || ByteBudget::new(MAX_REQUEST_BYTES);
+        let off = MediaPolicy {
+            allow_local: false,
+            ..MediaPolicy::default()
+        };
+        assert_eq!(
+            fetch_with_policy(&uri, &budget(), &off).unwrap_err(),
+            "Local media files are not allowed"
+        );
+        let fits = MediaPolicy {
+            max_file_bytes: 1024,
+            ..MediaPolicy::default()
+        };
+        assert_eq!(
+            fetch_with_policy(&uri, &budget(), &fits).unwrap(),
+            [b'x'; 1024]
+        );
+        let tight = MediaPolicy {
+            max_file_bytes: 1023,
+            ..MediaPolicy::default()
+        };
+        assert_eq!(
+            fetch_with_policy(&uri, &budget(), &tight).unwrap_err(),
+            "Local media exceeds the file size limit"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The per-source cap holds even under a larger shared budget.

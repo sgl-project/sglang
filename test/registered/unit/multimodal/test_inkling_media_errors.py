@@ -20,7 +20,6 @@ from sglang.srt.multimodal.inkling.image_processing import (
     _encode_image_bytes,
     _load_image_bytes,
 )
-from sglang.srt.multimodal.inkling.image_processing_rust import _pil_decode
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.multimodal.processors.inkling import _resolve_media_item
 from sglang.test.test_utils import CustomTestCase
@@ -90,7 +89,7 @@ class TestResolveMediaItemIsClientError(CustomTestCase):
 
 
 class TestEncodeImageBytesIsClientError(CustomTestCase):
-    """_encode_image_bytes() (image_processing.py) -- plain-Python image decode path."""
+    """_encode_image_bytes() (image_processing.py) -- the PIL image decode path."""
 
     def _encode(self, image_bytes: bytes):
         return _encode_image_bytes(
@@ -109,18 +108,8 @@ class TestEncodeImageBytesIsClientError(CustomTestCase):
         self.assertIsInstance(ctx.exception.__cause__, OSError)
 
 
-class TestPilDecodeIsClientError(CustomTestCase):
-    """_pil_decode() (image_processing_rust.py) -- the default image decode path."""
-
-    def test_undecodable_image_bytes_raises_value_error(self):
-        with self.assertRaises(ValueError) as ctx:
-            _pil_decode(b"definitely not an image")
-        self.assertIn("Could not decode image", str(ctx.exception))
-        self.assertIsInstance(ctx.exception.__cause__, OSError)
-
-
 class TestLoadImageBytesIsClientError(CustomTestCase):
-    """_load_image_bytes() (image_processing.py) -- shared by both image decode paths."""
+    """_load_image_bytes() (image_processing.py) -- the image decode path's loader."""
 
     def test_missing_local_path_raises_value_error(self):
         with self.assertRaises(ValueError) as ctx:

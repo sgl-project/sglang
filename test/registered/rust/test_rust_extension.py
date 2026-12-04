@@ -281,13 +281,6 @@ crate-type = ["cdylib"]
                 (),
             ),
             (
-                "sglang.srt.rust_extensions._multimodal",
-                "sglang-mm",
-                "sglang_mm_core",
-                ("python", "parallel"),
-                (),
-            ),
-            (
                 "sglang.srt.mem_cache.rust_tree_core.mem_cache",
                 "sglang-radix-tree",
                 "mem_cache",

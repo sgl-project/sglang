@@ -1,8 +1,6 @@
 """DeepSeek-V4.1 image preprocessing, preserving raw token IDs for Engram."""
 
 import asyncio
-import logging
-from functools import partial
 
 import torch
 
@@ -13,7 +11,6 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
     patchify_image,
-    patchify_image_rust,
     prepare_image_gpu,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -22,9 +19,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.rust_extensions import load_rust_extension
-
-logger = logging.getLogger(__name__)
 
 
 class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
@@ -34,30 +28,12 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
     gpu_image_decode = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
-        self.preprocess_backend = "cpu"
-        self.cpu_patchify = patchify_image
-        backend = get_mm().image_processor_backend
-        if backend == "pil":
-            self.preprocess_backend = "cpu"
-        elif envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get():
-            self.preprocess_backend = "gpu"
-        elif backend == "auto":
-            # Resolved before super().__init__(), which fingerprints the backend;
-            # a load failure falls back to PIL, later image errors do not.
-            try:
-                extension = load_rust_extension(
-                    "sglang.srt.rust_extensions._multimodal"
-                )
-                resize_patchify = extension.dsv41.resize_patchify
-            except (ImportError, OSError, RuntimeError, AttributeError) as error:
-                logger.warning(
-                    "V4.1 Rust image processor unavailable; using PIL: %s", error
-                )
-            else:
-                self.preprocess_backend = "rust"
-                self.cpu_patchify = partial(
-                    patchify_image_rust, resize_patchify=resize_patchify
-                )
+        self.preprocess_backend = (
+            "gpu"
+            if get_mm().image_processor_backend != "pil"
+            and envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
+            else "cpu"
+        )
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
         self.mm_tokens = MultimodalSpecialTokens(
@@ -107,7 +83,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                 w = plan["width"] // plan["patch_size"]
             else:
                 patches, h, w, lh, lw = await asyncio.to_thread(
-                    self.cpu_patchify, image, self.hf_config
+                    patchify_image, image, self.hf_config
                 )
             if self.keep_mm_features_on_device:
                 patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))

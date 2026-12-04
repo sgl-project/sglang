@@ -4,7 +4,7 @@ members = [
     "sglang-api-codegen",
     "sglang-api-types",
     "sglang-bench",
-    "sglang-mm",
+    "sglang-media-fetch",
     "sglang-processor",
     "sglang-server"
 ]

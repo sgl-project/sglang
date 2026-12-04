@@ -250,10 +250,9 @@ else
 
     rm -f "${REPO_ROOT}/python/pyproject.toml" && mv "${REPO_ROOT}/python/pyproject_other.toml" "${REPO_ROOT}/python/pyproject.toml"
 
-    # setuptools-rust builds the sglang-mm extension
-    # (sglang.srt.rust_extensions._multimodal)
-    # declared in pyproject_other.toml, so a Rust toolchain must be present like
-    # on the CUDA/AMD CI paths. Idempotent; installs per-user under $HOME/.cargo.
+    # setup.py runs cargo metadata to discover the Rust extensions, so a Rust
+    # toolchain must be present like on the CUDA/AMD CI paths. Idempotent;
+    # installs per-user under $HOME/.cargo.
     # Export PATH here because the pip install below runs in this same shell
     # (install_rustup.sh's own export/GITHUB_PATH only reach subsequent steps).
     bash "${REPO_ROOT}/scripts/ci/utils/install_rustup.sh"

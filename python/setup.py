@@ -16,7 +16,7 @@ Two filters can narrow the discovered set:
 
 - [tool.sglang] rust-extensions in the active pyproject.toml: a list of
   case-insensitive substrings of the target module. Platform pyprojects use
-  this to build a subset (e.g. pyproject_other.toml builds only "multimodal").
+  this to build a subset (e.g. pyproject_other.toml builds none).
 - SGLANG_BUILD_RUST_EXTS env var, applied at build time on top of the above:
   unset or "all" builds everything, "none" builds nothing, and a
   comma-separated list matches substrings, e.g. "server" matches
@@ -164,7 +164,7 @@ def _discovered_rust_extensions():
 
 
 # Deliberately not a TOML parser (keeps setup.py stdlib-only): the allowlist
-# must be written as a single line, e.g. rust-extensions = ["multimodal"].
+# must be written as a single line, e.g. rust-extensions = ["server"].
 _ALLOWLIST_RE = re.compile(r"^rust-extensions\s*=\s*\[([^\]]*)\]", re.MULTILINE)
 
 

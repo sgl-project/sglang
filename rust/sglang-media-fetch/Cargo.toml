@@ -1,0 +1,17 @@
+[package]
+name = "sglang-media-fetch"
+description = "Media source resolution for the SGLang Rust server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+# rustls, so the extensions never link the system OpenSSL.
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+url = "2"
