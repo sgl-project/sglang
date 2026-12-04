@@ -259,6 +259,24 @@ class GLUMBTempConv(nn.Module):
         )
 
 
+def _normalize_attention_output(
+    context: torch.Tensor, normalizer: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    if (
+        context.is_cuda
+        and context.is_contiguous()
+        and context.dtype == torch.float32
+        and normalizer.dtype == dtype == torch.bfloat16
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        # Match the FP32 product and its following BF16 conversion without
+        # materializing the full FP32 product before the output projection.
+        output = torch.empty_like(context, dtype=dtype)
+        return torch.mul(context, normalizer, out=output)
+    return context * normalizer
+
+
 class SanaVideoLinearAttention(nn.Module):
     """Diffusers-compatible ReLU linear attention with packed QKV."""
 
@@ -319,7 +337,9 @@ class SanaVideoLinearAttention(nn.Module):
         )
         if hidden_states is None:
             scores = value.float() @ key_rotate.float().transpose(-1, -2)
-            hidden_states = (scores @ query_rotate.float()) * normalizer
+            hidden_states = _normalize_attention_output(
+                scores @ query_rotate.float(), normalizer, original_dtype
+            )
         hidden_states = hidden_states.flatten(1, 2).transpose(1, 2)
         hidden_states = hidden_states.to(original_dtype)
         return self.to_out[0](hidden_states)
