@@ -10,11 +10,15 @@ symbol a guarded import names, still raises at import time.
 import os
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
-from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_npu_ci(est_time=120, suite="extra-a-test-npu")
 
 BLOCK_PACKAGE = """
@@ -58,16 +62,18 @@ def _run(code: str, pythonpath: str | None = None) -> subprocess.CompletedProces
     )
 
 
-pytestmark = pytest.mark.skipif(
+requires_npu = pytest.mark.skipif(
     not _has_npu(), reason="the guarded imports only run when torch_npu is active"
 )
 
 
+@requires_npu
 def test_http_server_imports_without_the_package() -> None:
     proc = _run(BLOCK_PACKAGE + "\nimport sglang.srt.entrypoints.http_server\n")
     assert proc.returncode == 0, proc.stderr[-3000:]
 
 
+@requires_npu
 def test_missing_package_raises_at_the_call_site() -> None:
     code = (
         BLOCK_PACKAGE
@@ -87,6 +93,7 @@ else:
     assert proc.returncode == 0, proc.stderr[-3000:]
 
 
+@requires_npu
 def test_missing_package_reports_no_vendor_arch() -> None:
     """Architecture probes fall back to False instead of raising.
 
@@ -115,6 +122,7 @@ assert _is_npu_arch(2201) is False
     assert proc.returncode == 0, proc.stderr[-3000:]
 
 
+@requires_npu
 def test_installed_package_binds_its_operators(tmp_path) -> None:
     package = tmp_path / "sgl_kernel_npu"
     operators = package / "operators"
@@ -136,6 +144,7 @@ def test_installed_package_binds_its_operators(tmp_path) -> None:
     assert proc.returncode == 0, proc.stderr[-3000:]
 
 
+@requires_npu
 def test_installed_package_failing_to_import_still_raises(tmp_path) -> None:
     package = tmp_path / "sgl_kernel_npu"
     package.mkdir()
@@ -145,6 +154,7 @@ def test_installed_package_failing_to_import_still_raises(tmp_path) -> None:
     assert "missing_third_party_dep" in proc.stderr
 
 
+@requires_npu
 def test_installed_package_missing_a_symbol_still_raises(tmp_path) -> None:
     package = tmp_path / "sgl_kernel_npu"
     operators = package / "operators"
@@ -157,6 +167,69 @@ def test_installed_package_missing_a_symbol_still_raises(tmp_path) -> None:
     )
     assert proc.returncode != 0
     assert "cannot import name" in proc.stderr
+
+
+class TestNpuOpBinding(CustomTestCase):
+    def test_partial_wheel_preserves_from_import_error(self):
+        """One absent tuple member must not hide a real op or lose the import error."""
+        with TemporaryDirectory() as tmp:
+            operators = Path(tmp) / "sgl_kernel_npu" / "operators"
+            operators.mkdir(parents=True)
+            (operators.parent / "__init__.py").touch()
+            (operators / "__init__.py").touch()
+            (operators / "sample.py").write_text("def row_argmax(x): return x\n")
+            proc = _run(
+                """
+from functools import partial
+
+from sglang.kernels.npu_ops import optional_npu_ops, required_npu_ops
+from sgl_kernel_npu.operators.sample import row_argmax
+
+try:
+    from sgl_kernel_npu.operators.sample import row_argmax, missing_op
+except ImportError as exc:
+    expected = (str(exc), exc.name, exc.path)
+
+attrs = ("row_argmax", "missing_op")
+for bind in (optional_npu_ops, partial(required_npu_ops, feature="Sampling")):
+    try:
+        bind("sample", attrs)
+    except ImportError as exc:
+        assert (str(exc), exc.name, exc.path) == expected, exc
+    else:
+        raise AssertionError("the partial wheel did not fail a strict tuple import")
+
+assert optional_npu_ops("sample", ("row_argmax",)) == (row_argmax,)
+""",
+                pythonpath=tmp,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+
+    def test_argmax_does_not_retry_missing_package(self):
+        proc = _run(
+            BLOCK_PACKAGE
+            + """
+import torch
+from unittest.mock import patch
+from sglang.kernels.ops.sampling import PlatformInfo, argmax
+
+
+class NpuLogits(torch.Tensor):
+    is_cuda = True
+
+
+logits = torch.zeros(2, 4096)
+logits[0, 29] = logits[1, 73] = 1
+logits = logits.as_subclass(NpuLogits)
+with patch.object(sys.meta_path[0], "find_spec", wraps=sys.meta_path[0].find_spec) as find:
+    with patch.object(PlatformInfo, "detect", return_value=PlatformInfo(device_type="npu")):
+        for _ in range(2):
+            assert argmax(logits).tolist() == [29, 73]
+    attempts = [c for c in find.call_args_list if c.args[0] == "sgl_kernel_npu"]
+    assert len(attempts) == 1, attempts
+"""
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
 
 
 if __name__ == "__main__":
