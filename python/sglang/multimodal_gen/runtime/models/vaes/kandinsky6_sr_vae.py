@@ -224,12 +224,15 @@ class _ResnetBlock3D(nn.Module):
             self.nin_shortcut = _ChunkedConv3d(in_channels, out_channels, kernel_size=1)
 
     def forward(
-        self, x: torch.Tensor, cache: _SegmentCache, zq: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        cache: _SegmentCache,
+        conditioning: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        h = self.norm1(x) if zq is None else self.norm1(x, zq)
+        h = self.norm1(x) if conditioning is None else self.norm1(x, conditioning)
         h = F.silu(h, inplace=True)
         h = self.conv1(h, cache)
-        h = self.norm2(h) if zq is None else self.norm2(h, zq)
+        h = self.norm2(h) if conditioning is None else self.norm2(h, conditioning)
         h = F.silu(h, inplace=True)
         h = self.conv2(h, cache)
         if hasattr(self, "nin_shortcut"):
@@ -268,8 +271,7 @@ def _resize_decoder_condition(
 
 
 class _SpatialNorm3D(nn.Module):
-    """RMS norm modulated by the latent: ``norm(f) * conv_y(zq) + conv_b(zq)`` with ``zq``
-    nearest-resized to ``f``."""
+    """RMS norm modulated by the segment latent at the current decoder resolution."""
 
     def __init__(self, f_channels: int, zq_channels: int) -> None:
         super().__init__()
@@ -469,13 +471,13 @@ class _Decoder3D(nn.Module):
     def forward(self, z: torch.Tensor, cache: _SegmentCache) -> torch.Tensor:
         h = self.conv_in(z, cache)
         conditioning = _resize_decoder_condition(z, h.shape[-3:], cache.first)
-        h = self.mid.block_2(
-            self.mid.block_1(h, cache, conditioning), cache, conditioning
-        )
+        h = self.mid.block_1(h, cache, conditioning)
+        h = self.mid.block_2(h, cache, conditioning)
         for up in reversed(self.up):
             for block in up.block:
                 h = block(h, cache, conditioning)
             if hasattr(up, "upsample"):
+                # Do not retain the previous size while the upsampler allocates its output.
                 del conditioning
                 h = up.upsample(h, cache)
                 conditioning = _resize_decoder_condition(z, h.shape[-3:], cache.first)
