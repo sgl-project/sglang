@@ -8,6 +8,7 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.activation.softcap import cast_to_float32_logits
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -1441,10 +1442,15 @@ def _exchange_vocab_shards(
     logits = torch.empty(
         (own.shape[0], 2 * width), dtype=torch.float32, device=shard.device
     )
-    logits[:, rank * width : (rank + 1) * width] = own
-    logits[:, (1 - rank) * width : (2 - rank) * width] = gathered[1 - rank][
-        : own.shape[0]
-    ]
+    peer_rows = gathered[1 - rank][: own.shape[0]]
+    own_cols = logits[:, rank * width : (rank + 1) * width]
+    peer_cols = logits[:, (1 - rank) * width : (2 - rank) * width]
+    if shard.is_cuda and own.shape[0] > 0:
+        cast_to_float32_logits(own, own_cols)
+        cast_to_float32_logits(peer_rows, peer_cols)
+    else:
+        own_cols.copy_(own)
+        peer_cols.copy_(peer_rows)
     return logits
 
 

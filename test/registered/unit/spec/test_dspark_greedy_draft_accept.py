@@ -116,9 +116,14 @@ class TestAcceptTpSplit(CustomTestCase):
 
     def test_shard_exchange_returns_each_ranks_rows_of_the_full_logits(self):
         # Odd batch: rank 0 pads what it sends, rank 1 reads fewer rows than it gets.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                self._check_shard_exchange(device)
+
+    def _check_shard_exchange(self, device):
         torch.manual_seed(0)
         rows = GAMMA + 1
-        full = torch.randn(BS * rows, VOCAB)
+        full = torch.randn(BS * rows, VOCAB, device=device)
         shards = full.to(torch.bfloat16).view(-1, 2, VOCAB // 2).unbind(1)
         want = full.to(torch.bfloat16).float()
         half_rows = (BS + 1) // 2 * rows
