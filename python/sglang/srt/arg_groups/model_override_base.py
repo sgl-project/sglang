@@ -538,6 +538,52 @@ def _needs_xai_temperature_scaling(model_config) -> bool:
     return isinstance(length, (int, float)) and length > 0
 
 
+def _intel_xpu_page_major_kv_layout(cfg: Any) -> bool:
+    """Whether the KV pool will be page-major, which no XPU kernel reads.
+
+    handle_page_major_kv_layout gates on enable_page_major_kv_layout and derives
+    it from enable_unified_memory, but that hook runs long after this pass, so
+    the implication is applied here too. Its MHA allow-list is triton, fa3, fa4,
+    flashinfer and trtllm_mha; intel_xpu would trip the assert at startup.
+    """
+    return bool(cfg.enable_page_major_kv_layout or cfg.enable_unified_memory)
+
+
+def _intel_xpu_max_gqa_group(cfg: Any, model_config) -> Optional[int]:
+    """The widest GQA group any attention layer gives the decode dispatch.
+
+    Attention shards over the TP group left after attention DP and CP. Full
+    layers take their Q-head count from get_max_num_attention_heads, which
+    covers num_attention_heads_per_layer; a hybrid-SWA checkpoint can give its
+    sliding layers their own K/V and Q head counts, and those layers reach the
+    same dispatch. None means the head metadata was unreadable.
+    """
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    full_q_heads = model_config.get_max_num_attention_heads()
+    # Optional on hf_text_config; same fallback gemma4_causal.py reads it with.
+    # get_swa_num_kv_heads already falls back to the full-attention KV count, so
+    # a model without sliding layers just repeats the full pair.
+    swa_q_heads = (
+        getattr(model_config.hf_text_config, "swa_num_attention_heads", None)
+        or full_q_heads
+    )
+    groups = []
+    for q_heads, kv_heads in (
+        (full_q_heads, model_config.get_num_kv_heads(attn_tp_size)),
+        (swa_q_heads, model_config.get_swa_num_kv_heads(attn_tp_size)),
+    ):
+        if not isinstance(q_heads, int) or not isinstance(kv_heads, int):
+            return None
+        if q_heads < 1 or kv_heads < 1:
+            return None
+        groups.append(max(1, q_heads // attn_tp_size) // kv_heads)
+    return max(groups)
+
+
 def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
 
@@ -558,19 +604,15 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
         return False
     if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
         return False
+    # page_size 1 routes through mha_fwd_nopage, which takes no sink pointer.
+    if model_config.has_attention_sinks and cfg.page_size == 1:
+        return False
     if _needs_xai_temperature_scaling(model_config):
         return False
-    # Attention shards over the TP group left after attention DP and CP, and the
-    # widest layer of a num_attention_heads_per_layer model sets the GQA group
-    # the decode dispatch has to serve.
-    attn_tp_size = derive_attn_tp_size(
-        tp_size=cfg.tp_size,
-        attn_cp_size=cfg.attn_cp_size,
-        attn_dp_size=cfg.attn_dp_size,
-    )
-    kv_heads = model_config.get_num_kv_heads(attn_tp_size)
-    q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
-    if q_heads // kv_heads > _INTEL_XPU_MAX_Q_GROUP_SIZE:
+    if _intel_xpu_page_major_kv_layout(cfg):
+        return False
+    gqa_group = _intel_xpu_max_gqa_group(cfg, model_config)
+    if gqa_group is None or gqa_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
         return False
     # sgl_kernel serves MHA page_size 1 by compacting the page table and reading
     # seqlens.max().item(), neither of which a graph records; page_size None

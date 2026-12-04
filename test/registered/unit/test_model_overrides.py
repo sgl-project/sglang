@@ -1101,6 +1101,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         q_heads=32,
         per_layer_q_heads=None,
         kv_heads=8,
+        swa_q_heads=None,
+        swa_kv_heads=None,
         sinks=False,
         dtype=torch.bfloat16,
         hf_quant_config=None,
@@ -1118,12 +1120,17 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             ("compression_config", compression_config),
             ("text_config", text_config),
             ("attn_temperature_len", attn_temperature_len),
+            ("swa_num_attention_heads", swa_q_heads),
         ):
             if value is not None:
                 hf_config_fields[key] = value
+        hf_config = PretrainedConfig(**hf_config_fields)
         total_q_heads = max(per_layer_q_heads) if per_layer_q_heads else q_heads
         return SimpleNamespace(
-            hf_config=PretrainedConfig(**hf_config_fields),
+            hf_config=hf_config,
+            # Non-multimodal checkpoints share one config object, as ModelConfig
+            # does; the SWA Q-head count is read off this one.
+            hf_text_config=hf_config,
             head_dim=head_dim,
             v_head_dim=v_head_dim,
             swa_head_dim=head_dim,
@@ -1141,6 +1148,11 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             get_num_attention_heads=lambda tp: max(1, q_heads // tp),
             get_max_num_attention_heads=lambda: total_q_heads,
             get_num_kv_heads=lambda tp: max(1, kv_heads // tp),
+            # get_swa_num_kv_heads falls back to the full count when the
+            # checkpoint declares no swa_num_key_value_heads.
+            get_swa_num_kv_heads=lambda tp: max(
+                1, (kv_heads if swa_kv_heads is None else swa_kv_heads) // tp
+            ),
         )
 
     @staticmethod
@@ -1162,6 +1174,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         attn_dp_size=1,
         attn_cp_size=1,
         cuda_graph_config=None,
+        enable_unified_memory=False,
+        enable_page_major_kv_layout=False,
         model_config=None,
         **facts,
     ):
@@ -1175,6 +1189,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             page_size=page_size,
             uses_mamba_radix_cache=uses_mamba_radix_cache,
             mamba_radix_cache_strategy=mamba_radix_cache_strategy,
+            enable_unified_memory=enable_unified_memory,
+            enable_page_major_kv_layout=enable_page_major_kv_layout,
             # XPU keeps both phases off unless asked; handle_xpu_backends has
             # resolved them by the time this pass runs.
             cuda_graph_config=(
@@ -1537,6 +1553,84 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             "intel_xpu",
         )
         self.assertEqual(self._default(), "intel_xpu")
+
+    def test_attention_sinks_with_page_size_1_keep_triton(self):
+        # The sink head-dim clause and the page_size 1 clause each admitted this
+        # config on its own, but page_size 1 routes through mha_fwd_nopage, which
+        # takes no sink pointer: "No-page attention does not support sink logits".
+        self.assertEqual(
+            self._default(page_size=1, model_config=self._model_config(64, sinks=True)),
+            "triton",
+        )
+        # The paged sizes keep the sink-capable paged kernel, and an unset page
+        # size resolves to 128 later rather than to 1.
+        for page_size in (None, 64, 128):
+            with self.subTest(f"page_size {page_size}"):
+                self.assertEqual(
+                    self._default(
+                        page_size=page_size,
+                        model_config=self._model_config(64, sinks=True),
+                    ),
+                    "intel_xpu",
+                )
+        # Without sinks, page_size 1 with graphs off stays eligible.
+        self.assertEqual(self._default(page_size=1), "intel_xpu")
+
+    def test_page_major_kv_layout_keeps_triton(self):
+        # handle_page_major_kv_layout allows only triton/fa3/fa4/flashinfer/
+        # trtllm_mha for MHA and asserts on anything else, and it derives
+        # enable_page_major_kv_layout from enable_unified_memory in a hook that
+        # runs after this pass, so both flags have to be read here.
+        for name, flags in {
+            "unified memory implies page-major": dict(enable_unified_memory=True),
+            "page-major asked for directly": dict(enable_page_major_kv_layout=True),
+            "both": dict(enable_unified_memory=True, enable_page_major_kv_layout=True),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self._default(**flags), "triton")
+        # Neither flag leaves an otherwise eligible model on intel_xpu.
+        self.assertEqual(self._default(), "intel_xpu")
+
+    def test_swa_gqa_group_counts_toward_the_limit(self):
+        # The guard measured only the full-attention ratio, so a hybrid-SWA
+        # checkpoint whose sliding layers have their own head counts could hand
+        # the decode dispatch a group above 16.
+        limit = base_module._INTEL_XPU_MAX_Q_GROUP_SIZE
+        cases = {
+            "full 16, swa 16": (dict(q_heads=limit, kv_heads=1), "intel_xpu"),
+            "full 32, swa 32": (dict(q_heads=limit * 2, kv_heads=1), "triton"),
+            # Sliding layers keep fewer KV heads than the full layers.
+            "full 8, swa 32": (
+                dict(q_heads=limit * 2, kv_heads=4, swa_kv_heads=1),
+                "triton",
+            ),
+            # Sliding layers keep more KV heads, so the full ratio decides.
+            "full 32, swa 8": (
+                dict(q_heads=limit * 2, kv_heads=1, swa_kv_heads=4),
+                "triton",
+            ),
+            # Sliding layers carry their own wider Q-head count.
+            "full 16, swa 32 via swa_num_attention_heads": (
+                dict(q_heads=limit, kv_heads=1, swa_q_heads=limit * 2),
+                "triton",
+            ),
+            "full 16, swa 16 via swa_num_attention_heads": (
+                dict(q_heads=limit, kv_heads=1, swa_q_heads=limit),
+                "intel_xpu",
+            ),
+        }
+        for name, (fields, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(model_config=self._model_config(**fields)), expected
+                )
+
+    def test_unreadable_head_metadata_keeps_triton(self):
+        # A config that reports a non-integer head count cannot be judged, so
+        # the default must refuse rather than divide by it.
+        model_config = self._model_config()
+        model_config.get_swa_num_kv_heads = lambda _tp: None
+        self.assertEqual(self._default(model_config=model_config), "triton")
 
     def test_explicit_backend_is_not_overridden(self):
         # The eligibility guard only picks a default; an explicit intel_xpu
