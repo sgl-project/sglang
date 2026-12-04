@@ -129,22 +129,25 @@ graphs, and recaptures Prefill and Decode in the **same graph pool**, as
 [#44296](https://github.com/sgl-project/sglang/pull/44296) does for segment
 release. A fresh pool generation with device/host cache housekeeping is opt-in
 (`SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL=1`) for PyTorch builds that hit
-[#44284](https://github.com/sgl-project/sglang/issues/44284). Under tensor
-parallelism it leaks: custom all-reduce registers every recapture's new buffer
-addresses as IPC handles, and the other ranks keep the freed ones mapped, so on
-DeepSeek-V4.1-Flash TP2 (MI355X) each recapture of the default prefill shapes
-held about 3.8 GB outside PyTorch's accounting and the fourth cycle ran out of
-memory. With the pool kept, free memory stayed between 49 and 52 GiB per GPU
-over 14 cycles of the same shapes.
+[#44284](https://github.com/sgl-project/sglang/issues/44284). With custom
+all-reduce's registered capture under tensor parallelism it leaked: custom
+all-reduce registered every recapture's new buffer addresses as IPC handles,
+and the other ranks kept the freed ones mapped, so on DeepSeek-V4.1-Flash TP2
+(MI355X) each recapture of the default prefill shapes held about 3.8 GB outside
+PyTorch's accounting and the fourth cycle ran out of memory. With the pool
+kept, free memory stayed between 48.8 and 52.4 GiB per GPU over 16 cycles of
+the same shapes, in a pattern that repeats cycle for cycle across runs.
 
-Recapture has a second limit under custom all-reduce: every capture registers
-each captured all-reduce call site in a fixed-size table that nothing clears
-(aiter's `register_graph_buffers` only advances it). On DeepSeek-V4.1-Flash TP2
-one engine allows about 44 recaptures of the default prefill shapes; the swap
-that overflows it fails with `Rank data buffer is overflowed`, its rollback
-fails the same way, and the engine stops. Decode-only recapture registers far
-fewer call sites per capture but has the same kind of budget. Recreating the
-custom all-reduce before each recapture would clear it; this plugin does not.
+Prefill recapture captures custom all-reduce through its input buffer like any
+recapture (see **Custom all-reduce** above). With the registered capture, one
+DeepSeek-V4.1-Flash TP2 engine allowed about 44 recaptures of the default
+prefill shapes before a swap and its rollback failed with `Rank data buffer is
+overflowed`; with copy-in, an engine ran 54 recaptures of them without an
+overflow. The copy cost nothing measurable: a decode step took 7.6-7.7 ms at
+batch size 1 and 12.0-12.8 ms at batch size 8 with the startup graphs, the
+registered recapture and the copy-in recapture alike, and prefill stayed within
+noise. (Time per verify step, not per token: with DSpark the number of tokens
+accepted per step varies from run to run.)
 
 MI355X is capable of running BREAKABLE graphs, but HIP/ROCm prefill Graphs
 are not enabled by default on all setups. Explicitly select the backend:

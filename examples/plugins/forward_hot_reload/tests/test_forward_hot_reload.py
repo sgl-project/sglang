@@ -301,6 +301,18 @@ class TestForwardHotReload(unittest.TestCase):
             fhr._recapture(runner)
         self.assertEqual(events, ["copy-in", "recapture", "registered again"])
 
+        events.clear()
+        with (
+            patch.object(fhr.custom_allreduce, "copy_in", copy_in),
+            patch.object(
+                fhr,
+                "recapture_prefill_and_decode",
+                lambda runner, expected_backend: events.append(expected_backend),
+            ),
+        ):
+            fhr._recapture(runner, prefill_backend="breakable")
+        self.assertEqual(events, ["copy-in", "breakable", "registered again"])
+
 
 if __name__ == "__main__":
     unittest.main()

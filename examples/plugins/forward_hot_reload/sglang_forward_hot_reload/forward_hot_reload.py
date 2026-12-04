@@ -182,16 +182,16 @@ def _has_prefill_graph(runner) -> bool:
 
 
 def _recapture(runner, *, prefill_backend=None) -> None:
-    if prefill_backend is not None:
-        recapture_prefill_and_decode(runner, expected_backend=prefill_backend)
-        return
-    if _has_prefill_graph(runner):
+    if prefill_backend is None and _has_prefill_graph(runner):
         raise NotImplementedError(
             "cannot recapture prefill graphs without prefill_graphs=True; "
             "launch with --disable-prefill-cuda-graph for decode-only reload"
         )
     with custom_allreduce.copy_in():
-        runner.recapture_decode_cuda_graph()
+        if prefill_backend is not None:
+            recapture_prefill_and_decode(runner, expected_backend=prefill_backend)
+        else:
+            runner.recapture_decode_cuda_graph()
 
 
 def _all_ranks(scheduler, check):
