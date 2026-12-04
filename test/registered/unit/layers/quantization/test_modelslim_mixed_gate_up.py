@@ -155,6 +155,7 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
         with (
             patch.object(mlp.gate_proj, "forward", return_value=(gate, None)) as g,
             patch.object(mlp.up_proj, "forward", return_value=(up, None)) as u,
+            patch.object(mlp.act_fn, "forward", side_effect=mlp.act_fn.forward_native),
             patch.object(
                 mlp.down_proj, "forward", side_effect=lambda y: (y, None)
             ) as d,
