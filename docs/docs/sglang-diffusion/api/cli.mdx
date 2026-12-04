@@ -762,6 +762,11 @@ curl -s http://127.0.0.1:30000/v1/videos -H "Content-Type: application/json" \
   weights are ignored, and missing or unexpected decoder weights fail loading.
 - `--light-decoder-arch` names the architecture; most models default to the
   one that matches their latent space. The decoder runs in fp16 on GPUs.
+- `--light-decoder-spatial-parallel true` optionally distributes MiniMax-H3
+  `taeh3` video decode across the decode group. Each rank decodes a spatial
+  tile with halo context using the existing temporal chunking; only the group
+  root assembles the RGB output. This is disabled by default and affects only
+  requests selecting `vae_decoder="light"`. The original VAE remains available.
 
 | Model | Default `--light-decoder-arch` | Weights |
 | --- | --- | --- |

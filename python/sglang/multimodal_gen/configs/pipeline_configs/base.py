@@ -186,6 +186,7 @@ class PipelineConfig:
     light_decoder_path: str | None = None
     light_decoder_arch: str | None = None
     default_vae_decoder: str = "full"
+    light_decoder_spatial_parallel: bool = False
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
@@ -949,6 +950,14 @@ class PipelineConfig:
             default=None,
             help="Light decoder architecture, e.g. taef1, taew2_1 or taeh3; "
             "defaults to the model's own",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-spatial-parallel",
+            action=StoreBoolean,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_spatial_parallel",
+            default=None,
+            help="Distribute MiniMax H3 taeh3 light decode across decode ranks; "
+            "assemble output on rank 0 (default: false)",
         )
         parser.add_argument(
             f"--{prefix_with_dot}default-vae-decoder",

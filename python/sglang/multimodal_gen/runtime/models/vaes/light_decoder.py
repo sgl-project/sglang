@@ -57,6 +57,13 @@ def light_decoder_arch(pipeline_config) -> str | None:
 def validate_light_decoder_config(pipeline_config) -> None:
     path = pipeline_config.light_decoder_path
     arch = light_decoder_arch(pipeline_config)
+    if getattr(pipeline_config, "light_decoder_spatial_parallel", False) and (
+        not path or arch != "taeh3"
+    ):
+        raise ValueError(
+            "--light-decoder-spatial-parallel requires a taeh3 light decoder "
+            "and --light-decoder-path"
+        )
     if pipeline_config.default_vae_decoder not in VAE_DECODERS:
         raise ValueError(
             f"default_vae_decoder must be one of {VAE_DECODERS}, "
@@ -95,9 +102,11 @@ class LightDecoder(nn.Module):
         *,
         latents_mean: torch.Tensor | None = None,
         latents_std: torch.Tensor | None = None,
+        spatial_parallel: bool = False,
     ):
         super().__init__()
         self.arch = arch
+        self.spatial_parallel = spatial_parallel
         self.net = net
         self.is_video = isinstance(net, TinyVideoDecoder)
         # set for a VAE-space checkpoint, to undo the diffusion normalization
@@ -115,10 +124,24 @@ class LightDecoder(nn.Module):
     @torch.no_grad()
     def decode(
         self, latents: torch.Tensor, *, chunk_bytes: int = _VIDEO_CHUNK_BYTES
-    ) -> torch.Tensor:
-        """Unit-range pixels; ``chunk_bytes`` bounds one activation of a video chunk."""
+    ) -> torch.Tensor | None:
+        """Unit-range pixels; spatial decode peers return None after sending their tile."""
         # in its own dtype, also when called inside the denoising loop's autocast
         with torch.autocast(self.device.type, enabled=False):
+            if self.spatial_parallel:
+                from sglang.multimodal_gen.runtime.distributed import (
+                    model_parallel_is_initialized,
+                )
+                from sglang.multimodal_gen.runtime.models.vaes.taeh3_spatial import (
+                    decode_taeh3_spatial,
+                )
+
+                if self.arch != "taeh3":
+                    raise ValueError("Spatial light decode supports only taeh3")
+                if model_parallel_is_initialized():
+                    return decode_taeh3_spatial(
+                        latents, lambda tile: self._decode(tile, chunk_bytes)
+                    )
             return self._decode(latents, chunk_bytes)
 
     def _decode(self, latents: torch.Tensor, chunk_bytes: int) -> torch.Tensor:
@@ -173,6 +196,7 @@ def load_light_decoder(
     device: torch.device,
     latents_mean=None,
     latents_std=None,
+    spatial_parallel: bool = False,
 ) -> LightDecoder:
     """``latents_mean``/``latents_std`` are the model's VAE latent statistics,
     needed by the VAE-space architectures."""
@@ -208,7 +232,7 @@ def load_light_decoder(
     )
     net = net.eval().requires_grad_(False).to(device=device, dtype=dtype)
     stats = {name: value.to(device) for name, value in stats.items()}
-    return LightDecoder(arch, net, **stats)
+    return LightDecoder(arch, net, spatial_parallel=spatial_parallel, **stats)
 
 
 # component name -> light decoder loaded beside that VAE
@@ -249,6 +273,7 @@ def maybe_load_light_decoder(server_args, component_name: str) -> None:
         device=device,
         latents_mean=getattr(vae_arch, "latents_mean", None),
         latents_std=getattr(vae_arch, "latents_std", None),
+        spatial_parallel=pipeline_config.light_decoder_spatial_parallel,
     )
     register_light_decoder(component_name, decoder)
     logger.info(
