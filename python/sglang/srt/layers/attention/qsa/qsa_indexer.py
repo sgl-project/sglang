@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import Optional, Tuple
 
 import torch
@@ -79,7 +80,9 @@ class QSAIndexer(MultiPlatformOp):
         self.block_topk = self.token_topk // self.compress_ratio
         if rotary_emb is None:
             raise ValueError("QSAIndexer must reuse its Qwen4-Exp attention RoPE")
-        self.rotary_emb = rotary_emb
+        # NPU main attention reuses position_cos/sin across layers. QSA also
+        # rotates compressed keys at group positions and needs its own attributes.
+        self.rotary_emb = copy(rotary_emb) if _is_npu else rotary_emb
         if not 0 < self.rotary_emb.rotary_dim <= self.index_head_dim:
             raise ValueError(
                 "Qwen4-Exp attention RoPE rotary_dim must fit the QSA index head: "
