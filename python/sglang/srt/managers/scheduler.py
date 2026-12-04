@@ -4414,13 +4414,16 @@ class Scheduler(
         for req in reqs:
             self.request_retirer.abort(req, finished_reason=finished_reason)
 
+    def _waiting_queue_has_room(self) -> bool:
+        return (
+            self.max_queued_requests is None
+            or len(self.waiting_queue) < self.max_queued_requests
+        )
+
     def _abort_on_queued_limit(self, recv_req: Req) -> bool:
         """Abort an incoming or existing request if the waiting queue is full.
         Returns True if the incoming request is aborted."""
-        if (
-            self.max_queued_requests is None
-            or len(self.waiting_queue) + 1 <= self.max_queued_requests
-        ):
+        if self._waiting_queue_has_room():
             return False
 
         if self.enable_priority_scheduling:
@@ -5675,6 +5678,25 @@ class Scheduler(
             and req.next_output_finishes_by_length()
         ]
 
+    def _held_chunk_for_decode_retry(self) -> Optional[Req]:
+        chunk = self.chunked_req
+        if (
+            chunk is None
+            or chunk is self._pending_chunked_abort_req
+            or chunk.pp_linker_verdict_pending
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or self.tp_size != 1
+            or get_parallel().pp_size != 1
+            or get_parallel().attn_cp_size != 1
+            or self.dllm_config is not None
+            or not self.spec_algorithm.is_none()
+            or self.uocr_runtime is not None
+            or self._linker_ingress_pending  # flushed before the requeue
+            or not self._waiting_queue_has_room()
+        ):
+            return None
+        return chunk
+
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
         initial_bs = batch.batch_size()
@@ -5710,8 +5732,13 @@ class Scheduler(
                 if mamba_allocator is not None
                 else None
             )
+            held_chunk = (
+                self._held_chunk_for_decode_retry()
+                if initial_bs == 1 and kv_full_retract_flag
+                else None
+            )
             retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(
-                self.request_retirer
+                self.request_retirer, held_chunk=held_chunk
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens

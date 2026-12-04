@@ -78,7 +78,11 @@ from sglang.srt.mem_cache.allocation import (
     retire_window,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
-from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator import (
+    BaseTokenToKVPoolAllocator,
+    PagedTokenToKVPoolAllocator,
+    TokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import evict_from_tree_cache
@@ -1427,7 +1431,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     @capacity_decision
     def retract_decode(
-        self, request_retirer: RequestRetirer
+        self, request_retirer: RequestRetirer, *, held_chunk: Optional[Req] = None
     ) -> Tuple[List[Req], float, List[Req]]:
         """Retract the decoding requests when there is not enough memory."""
         sorted_indices = self._get_decode_retraction_order(self.reqs)
@@ -1492,26 +1496,41 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if len(sorted_indices) <= 1 and not self.check_decode_mem(
             selected_indices=sorted_indices
         ):
-            # Even the last remaining request cannot fit in memory.
-            # Instead of crashing the scheduler, gracefully abort it.
             last_idx = sorted_indices.pop()
             last_req = self.reqs[last_idx]
-            last_req.request_finish(
-                FINISH_ABORT(
-                    "Out of memory even after retracting all other requests "
-                    "in the decode batch. Aborting the last request.",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            retry = self._can_yield_last_decode(last_req, held_chunk)
+            if retry and self.release_req(
+                last_idx, 0, request_retirer, offload_kv=False
+            ):
+                retracted_reqs.append(last_req)
+                logger.info(
+                    "retract_decode: requeueing last request %s after %d output tokens "
+                    "for chunked prefill %s",
+                    last_req.rid,
+                    len(last_req.output_ids),
+                    held_chunk.rid,
                 )
-            )
-            reqs_to_abort.append(last_req)
-            if last_req.beam_group is not None:
-                free_beam_member_rows(
-                    last_req, self.req_to_token_pool, self.token_to_kv_pool_allocator
+            else:
+                last_req.request_finish(
+                    FINISH_ABORT(
+                        "Out of memory even after retracting all other requests "
+                        "in the decode batch. Aborting the last request.",
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
                 )
-            self.release_req(last_idx, 0, request_retirer, offload_kv=False)
-            logger.warning(
-                "retract_decode: aborted last request %s due to OOM", last_req.rid
-            )
+                reqs_to_abort.append(last_req)
+                if last_req.beam_group is not None:
+                    free_beam_member_rows(
+                        last_req,
+                        self.req_to_token_pool,
+                        self.token_to_kv_pool_allocator,
+                    )
+                # A failed retraction has already released the row.
+                if not retry:
+                    self.release_req(last_idx, 0, request_retirer, offload_kv=False)
+                logger.warning(
+                    "retract_decode: aborted last request %s due to OOM", last_req.rid
+                )
 
         self.filter_batch(keep_indices=sorted_indices)
 
@@ -1521,6 +1540,44 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
         return retracted_reqs, new_estimate_ratio, reqs_to_abort
+
+    def _can_yield_last_decode(self, req: Req, held_chunk: Optional[Req]) -> bool:
+        if held_chunk is None or held_chunk is req or len(self.reqs) != 1:
+            return False
+        if any(
+            not r.kv.holds_kv or r.finished() or r.to_finish or r.discard_output_reason
+            for r in (req, held_chunk)
+        ):
+            return False
+        # Rebuild from token IDs once. A streaming session can retain the KV
+        # row on release, so its pages would not be available for the prefill.
+        if (
+            not req.output_ids
+            or not all(r.resumable_by_rebootstrap for r in (req, held_chunk))
+            or any(r.beam_group is not None for r in (req, held_chunk))
+            or req.retraction_count
+            or (req.session is not None and req.session.streaming)
+        ):
+            return False
+        allocator = self.token_to_kv_pool_allocator
+        # Only ordinary, fixed full-KV pools have this page arithmetic. Even
+        # the paged allocator's sharded subclass has per-class constraints.
+        if type(allocator) not in (TokenToKVPoolAllocator, PagedTokenToKVPoolAllocator):
+            return False
+        if allocator.state_slots is not None:
+            return False
+        prefix = held_chunk.prefix_len
+        tail = len(held_chunk.full_untruncated_fill_ids) - prefix
+        if not (0 < prefix <= held_chunk.kv.kv_committed_len and tail > 0):
+            return False
+        # The held slot gets the next prefill pass. Its whole unfinished
+        # prompt, including the allocator's rounding slack, must fit in the
+        # committed private pages released by the decode alone.
+        page = allocator.page_size
+        private = (req.kv.kv_committed_len // page) * page - ceil_align(
+            req.kv.cache_protected_len, page
+        )
+        return private >= ceil_align(tail, page) + page
 
     @staticmethod
     def _get_decode_retraction_order(reqs: List[Req]) -> List[int]:
