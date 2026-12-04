@@ -19,7 +19,7 @@ import re
 from array import array
 from collections import defaultdict
 from copy import copy
-from functools import lru_cache, partial
+from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -30,7 +30,6 @@ from transformers.activations import ACT2FN
 
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.layers.attention.vision import (
     BATCH_BUCKETS,
     FLASHINFER_MAX_SEQLEN_BUCKETS,
@@ -1121,9 +1120,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
 
 
-cached_get_processor = lru_cache(get_processor)
-
-
 class Qwen3LLMModel(Qwen3Model):
     def __init__(
         self,
@@ -1396,6 +1392,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+    # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
+    def get_num_deepstack_embeddings(self) -> int:
+        return self.num_deepstack_embeddings
 
     def separate_deepstack_embeds(self, embedding):
         assert embedding.shape[-1] % (1 + self.num_deepstack_embeddings) == 0, (

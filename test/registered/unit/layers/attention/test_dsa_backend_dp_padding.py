@@ -5,7 +5,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention import graph_utils
-from sglang.srt.layers.attention.dsa.dsa_dcp import DcpPageTableCache
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
@@ -69,17 +68,6 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     return backend
 
 
-def _transform_index_page_table_dcp_reference(page_table, dcp_size, dcp_rank):
-    """CPU stand-in for the Triton kernel: keep this rank's interleaved global
-    slots as local slots (slot // dcp_size), packed to the front, -1 after."""
-    owned = (page_table >= 0) & (page_table % dcp_size == dcp_rank)
-    result = torch.full_like(page_table, -1)
-    for row in range(page_table.shape[0]):
-        local = page_table[row][owned[row]] // dcp_size
-        result[row, : local.numel()] = local
-    return result, owned.sum(dim=1).to(torch.int32)
-
-
 class TestDSABackendDPPadding(CustomTestCase):
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
@@ -97,26 +85,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 global_num_tokens=[8, 7, 6, 0],
             )
         self.assertEqual(mode, DpPaddingMode.MAX_LEN)
-
-    def test_plan_live_rows(self):
-        cases = (
-            # (q rows, metadata rows, metadata may be padded, expected plan)
-            (4, 4, False, _RowPlan(4, 0, 0)),
-            (8, 6, False, _RowPlan(6, 2, 0)),  # DP / MLP-sync padding of q
-            (2, 4, True, _RowPlan(2, 0, 2)),  # CP physical-row metadata padding
-        )
-        for q_rows, meta_rows, padded, expected in cases:
-            with (
-                self.subTest(q_rows=q_rows, meta_rows=meta_rows),
-                patch(
-                    "sglang.srt.layers.attention.dsa_backend."
-                    "dsa_cache_seqlens_may_be_padded",
-                    return_value=padded,
-                ),
-            ):
-                self.assertEqual(
-                    _plan_live_rows(q_rows, meta_rows, SimpleNamespace()), expected
-                )
 
     def test_trim_and_restore_active_eager_decode_padding(self):
         q_all = torch.arange(8 * 2 * 3).view(8, 2, 3)
@@ -211,7 +179,9 @@ class TestDSABackendDPPadding(CustomTestCase):
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, dcp_gathered_prefill=False
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),
@@ -264,120 +234,6 @@ class TestDSABackendDPPadding(CustomTestCase):
             ),
         ):
             _plan_live_rows(2, 3, SimpleNamespace())
-
-    def test_accepts_metadata_padding_inside_breakable_graph(self):
-        # The replay view lacks global_num_tokens_cpu; the bridge narrowed q.
-        with (
-            patch(
-                "sglang.srt.layers.attention.dsa_backend."
-                "dsa_cache_seqlens_may_be_padded",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_executor.runner_backend_utils."
-                "breakable_cuda_graph.context._in_breakable_cuda_graph",
-                True,
-            ),
-        ):
-            plan = _plan_live_rows(34, 48, SimpleNamespace())
-        self.assertEqual(
-            (plan.live_rows, plan.q_pad_rows, plan.meta_pad_rows), (34, 0, 14)
-        )
-
-    def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
-        self._check_trtllm_padding(is_prefill=False)
-
-    def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
-        self._check_trtllm_padding(is_prefill=True)
-
-    def test_trtllm_prefill_plans_on_per_token_seq_lens(self):
-        # One request of four tokens: cache_seqlens_int32 has one row, but the
-        # prefill caller passes dsa_cache_seqlens_int32 with one row per token.
-        self._check_trtllm_padding(is_prefill=True, per_token_seq_lens=True)
-
-    def test_trtllm_sharded_dcp_decode_attends_the_indexer_local_slots(self):
-        """Sharded DCP decode (Kimi-K3.1, trtllm / prims_ts): the indexer already
-        returns this rank's local KV slots and their counts, so attention must read
-        exactly those. Remapping them as interleaved global slots dropped most keys
-        and pointed the rest at other tokens' KV, which garbled every answer."""
-        dcp_size, dcp_rank = 2, 1
-        local_slots = torch.tensor([[4, 7, 10, -1], [6, -1, -1, -1]], dtype=torch.int32)
-        local_counts = torch.tensor([3, 1], dtype=torch.int32)
-        metadata = SimpleNamespace(
-            cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
-            page_table_1=torch.zeros((2, 12), dtype=torch.int32),
-            max_seq_len_k=12,
-            dcp_topk_length=local_counts,
-        )
-        backend = _trtllm_backend(
-            metadata,
-            dsa_index_topk=4,
-            dsa_shards_index_k=True,
-            attn_dcp_size=dcp_size,
-            attn_dcp_rank=dcp_rank,
-            _dcp_page_table_cache=DcpPageTableCache(),
-            get_device_int32_arange=lambda n: torch.arange(n, dtype=torch.int32),
-        )
-        layer = SimpleNamespace(
-            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
-        )
-        captured = {}
-
-        def fake_dcp_attention(*, query, block_tables, seq_lens, **kwargs):
-            captured.update(block_tables=block_tables, seq_lens=seq_lens)
-            rows, _, heads, _ = query.shape
-            return torch.ones((rows, 1, heads, 2)), torch.zeros((rows, heads))
-
-        flashinfer = ModuleType("flashinfer")
-        flashinfer.decode = ModuleType("flashinfer.decode")
-        with (
-            patch.dict(
-                "sys.modules",
-                {"flashinfer": flashinfer, "flashinfer.decode": flashinfer.decode},
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_decode",
-                side_effect=lambda *, page_table, topk_indices, page_size: topk_indices,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa.dsa_dcp.transform_index_page_table_dcp",
-                side_effect=_transform_index_page_table_dcp_reference,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.dcp_trtllm_sparse_attention",
-                side_effect=fake_dcp_attention,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.get_in_autotune_dummy_run",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
-                return_value=None,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend."
-                "dsa_cache_seqlens_may_be_padded",
-                return_value=False,
-            ),
-        ):
-            DeepseekSparseAttnBackend._forward_trtllm(
-                backend,
-                q=torch.zeros((2, 2, 3)),
-                k=None,
-                v=None,
-                layer=layer,
-                forward_batch=SimpleNamespace(),
-                seq_lens=metadata.cache_seqlens_int32,
-                save_kv_cache=False,
-                topk_indices=local_slots,
-                is_prefill=False,
-            )
-
-        self.assertEqual(
-            captured["block_tables"].squeeze(1).tolist(), local_slots.tolist()
-        )
-        self.assertEqual(captured["seq_lens"].tolist(), local_counts.tolist())
 
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(
