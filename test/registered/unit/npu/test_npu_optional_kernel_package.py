@@ -131,14 +131,15 @@ def test_installed_package_binds_its_operators(tmp_path) -> None:
     (operators / "__init__.py").write_text("")
     (operators / "norm.py").write_text(
         "def rms_norm(*args, **kwargs):\n"
-        "    raise AssertionError('the guard bound a stub over a real module')\n"
+        "    raise AssertionError('binding the module must not call rms_norm')\n"
         "\n"
         "def gemma_rmsnorm(*args, **kwargs):\n"
-        "    raise AssertionError('the guard bound a stub over a real module')\n"
+        "    raise AssertionError('binding the module must not call gemma_rmsnorm')\n"
     )
     code = (
+        "from pathlib import Path\n"
         "import sglang.srt.layers.layernorm as m\n"
-        "assert m.npu_norm_ops is not None, m.npu_norm_ops\n"
+        f"assert Path(m.npu_norm_ops.__file__).is_relative_to({str(tmp_path)!r}), m.npu_norm_ops\n"
     )
     proc = _run(code, pythonpath=str(tmp_path))
     assert proc.returncode == 0, proc.stderr[-3000:]
