@@ -2,7 +2,7 @@ import functools
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
@@ -847,6 +847,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        self._num_token_non_padded_cache: Dict[
+            Tuple[torch.device, int], torch.Tensor
+        ] = {}
         self._sharded_greedy_logits = (
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
         )
@@ -984,6 +987,19 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def clear_info_records(self) -> None:
         self._info_dumper.clear()
+
+    def _get_num_token_non_padded(
+        self, device: torch.device | str, count: int
+    ) -> torch.Tensor:
+        dev = torch.device(device)
+        if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return torch.full((), int(count), dtype=torch.int32, device=dev)
+        key = (dev, int(count))
+        buf = self._num_token_non_padded_cache.get(key)
+        if buf is None:
+            buf = torch.full((), int(count), dtype=torch.int32, device=dev)
+            self._num_token_non_padded_cache[key] = buf
+        return buf
 
     @property
     def sparse_verify_ct(self) -> Optional[int]:
@@ -3564,7 +3580,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                self._get_num_token_non_padded(device, bs * block_size)
                 if enable_num_token_non_padded()
                 else None
             ),

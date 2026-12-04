@@ -4,6 +4,49 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
+_is_nvidia_cuda = torch.version.cuda is not None
+
+
+@cache_once
+def _jit_dflash2_selector_module():
+    return load_jit(
+        "dflash2_selector",
+        cuda_files=["speculative/dflash2_selector.cuh"],
+        cuda_wrappers=[
+            ("dflash2_score_edges_bf16", "dflash2_score_edges_bf16"),
+            ("dflash2_walk", "dflash2_walk"),
+        ],
+    )
+
+
+def dflash2_score_edges_cuda(
+    *,
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    batch, slots, top_k = candidate_ids.shape
+    out_scores = torch.empty(
+        (batch, slots, top_k, top_k),
+        dtype=torch.float32,
+        device=candidate_ids.device,
+    )
+    _jit_dflash2_selector_module().dflash2_score_edges_bf16(
+        predecessor_table.contiguous(),
+        successor_table.contiguous(),
+        candidate_ids.contiguous(),
+        unary_logits.contiguous(),
+        hidden.contiguous(),
+        anchor_token_ids.contiguous(),
+        out_scores,
+    )
+    return out_scores
+
 
 @triton.jit
 def _prepare_dflash_mamba_commit_kernel(
@@ -484,6 +527,36 @@ def selector_walk_triton(
     q_rows = torch.empty(
         (batch, slots, top_k), dtype=torch.float32, device=scores.device
     )
+    if (
+        _is_nvidia_cuda
+        and scores.is_cuda
+        and top_k == 16
+        and batch > 0
+        and slots > 0
+        and scores.shape == (batch, slots, 16, 16)
+        and candidate_ids.dtype == torch.int64
+        and scores.dtype == torch.float32
+        and uniforms.dtype == torch.float32
+        and uniforms.shape == (batch, slots)
+        and temperatures.dtype == torch.float32
+        and temperatures.shape == (batch,)
+        and greedy_mask.shape == (batch,)
+    ):
+        greedy_u8 = (
+            greedy_mask.contiguous().view(torch.uint8)
+            if greedy_mask.dtype == torch.bool
+            else greedy_mask.ne(0).contiguous().view(torch.uint8)
+        )
+        _jit_dflash2_selector_module().dflash2_walk(
+            scores.contiguous(),
+            candidate_ids.contiguous(),
+            uniforms.contiguous(),
+            temperatures.contiguous(),
+            greedy_u8,
+            tokens,
+            q_rows,
+        )
+        return tokens, q_rows
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),

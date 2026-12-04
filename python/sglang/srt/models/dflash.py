@@ -15,6 +15,7 @@ from torch import nn
 from sglang.kernels.ops.communication import sp_collective
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
+    dflash2_score_edges_cuda,
     dflash_grouped_conv,
     selector_walk_triton,
 )
@@ -254,6 +255,7 @@ def candidate_topk(
     *,
     with_partition: bool = False,
     merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
+    unpacked_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
@@ -263,6 +265,9 @@ def candidate_topk(
     merged_unary_transform (TP > 1 without the partition, power-of-two TP, gfx950 kernels):
     ``(multiplier, softcap)``; the local top-k packs values and ids for one FP32 all-gather,
     one kernel merges them and returns ``tanh(v * multiplier / softcap) * softcap`` as the values.
+    unpacked_unary_transform (TP > 1 without the partition): ``(multiplier, softcap)``;
+    on NVIDIA CUDA with ``tp * k <= 512``, merges the all-gathered unpacked FP32 values and
+    int64/int32 ids in one Triton kernel and applies the unary-logit transform.
     """
     # The worker screens the head before capture, but the eager fallbacks attach
     # whatever the target has.
@@ -320,7 +325,35 @@ def candidate_topk(
     else:
         gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
         gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+    if (
+        _is_cuda
+        and not with_partition
+        and gathered_vals.is_cuda
+        and gathered_vals.dtype == torch.float32
+        and gathered_vals.shape[0] > 0
+        and gathered_vals.shape[1] <= 512
+    ):
+        from sglang.kernels.ops.speculative.dflash_candidates import (
+            merge_unpacked_candidates,
+        )
+
+        mult, softcap = (
+            unpacked_unary_transform
+            if unpacked_unary_transform is not None
+            else (1.0, None)
+        )
+        ids_out, vals_out = merge_unpacked_candidates(
+            gathered_vals, gathered_ids, k, multiplier=mult, softcap=softcap
+        )
+        return ids_out, vals_out, None
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    if unpacked_unary_transform is not None and not with_partition:
+        mult, softcap = unpacked_unary_transform
+        top_vals = top_vals.float()
+        if mult != 1.0:
+            top_vals = top_vals * mult
+        if softcap is not None:
+            top_vals = torch.tanh(top_vals / softcap) * softcap
     if lse is not None:
         lse = torch.logsumexp(
             lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
@@ -1837,6 +1870,32 @@ class CandidateSelector(nn.Module):
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
         hidden = self.hidden_projection(hidden_states)
+        if (
+            _is_cuda
+            and hidden.is_cuda
+            and self.predecessor_codebook.is_cuda
+            and self.successor_codebook.is_cuda
+            and self.top_k == 16
+            and candidate_ids.shape[-1] == 16
+            and unary_logits.shape[-1] == 16
+            and hidden.shape[-1] == 128
+            and self.predecessor_codebook.shape[-1] == 128
+            and self.successor_codebook.shape[-1] == 128
+            and hidden.dtype == torch.bfloat16
+            and self.predecessor_codebook.dtype == torch.bfloat16
+            and self.successor_codebook.dtype == torch.bfloat16
+            and unary_logits.dtype == torch.float32
+            and candidate_ids.dtype == torch.int64
+            and anchor_token_ids.dtype == torch.int64
+        ):
+            return dflash2_score_edges_cuda(
+                predecessor_table=self.predecessor_codebook,
+                successor_table=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                hidden=hidden,
+                anchor_token_ids=anchor_token_ids,
+            )
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
@@ -1962,15 +2021,36 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
-        fused = self.merge_candidates_fused and _is_pow2_above_one(
-            getattr(self.lm_head, "tp_size", 1)
+        tp_size = (
+            1
+            if isinstance(self.lm_head, nn.Embedding)
+            else getattr(self.lm_head, "tp_size", 1)
         )
+        fused = self.merge_candidates_fused and _is_pow2_above_one(tp_size)
         if fused:
             ids, vals, _ = candidate_topk(
                 hidden,
                 self.lm_head,
                 self.candidate_selector.top_k,
                 merged_unary_transform=(
+                    self.draft_config.output_multiplier,
+                    self.draft_config.final_logit_softcapping,
+                ),
+            )
+            return ids, vals
+        if (
+            _is_cuda
+            and hidden.is_cuda
+            and hidden.shape[0] > 0
+            and tp_size > 1
+            and tp_size * self.candidate_selector.top_k <= 512
+            and getattr(self, "draft_config", None) is not None
+        ):
+            ids, vals, _ = candidate_topk(
+                hidden,
+                self.lm_head,
+                self.candidate_selector.top_k,
+                unpacked_unary_transform=(
                     self.draft_config.output_multiplier,
                     self.draft_config.final_logit_softcapping,
                 ),
