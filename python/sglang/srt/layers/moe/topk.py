@@ -60,7 +60,9 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     RoutingMethodType,
+    current_shared_experts,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
 )
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -68,10 +70,8 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_lora,
-    get_model,
     get_parallel,
     get_server_args,
 )
@@ -749,12 +749,10 @@ class TopK(BaseFusedOp):
             assert num_expert_group is not None and topk_group is not None
 
         self.layer_id = layer_id
-        self.is_draft = (
-            get_flags().moe.in_speculative_scope if is_draft is None else is_draft
-        )
+        self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
 
-        shared_experts = get_model().shared_experts
+        shared_experts = current_shared_experts()
         self.enable_waterfill = shared_experts.use_waterfill
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots

@@ -155,25 +155,7 @@ class AutoRoundConfig(QuantizationConfig):
             if block_names
             else block_names
         )
-        self.extra_config = extra_config
-        self._exact_extra_config: dict[str, dict[str, Any]] = {}
-        self._regex_extra_config: list[tuple[str, str, dict[str, Any]]] = []
-        for key, cfg in (extra_config or {}).items():
-            if not isinstance(key, str):
-                continue
-            if _is_regex_key(key):
-                self._regex_extra_config.append(
-                    (key, _normalize_auto_round_regex(key), cfg)
-                )
-                continue
-            normalized_key = _canonicalize_auto_round_layer_name(key)
-            previous = self._exact_extra_config.get(normalized_key)
-            if previous is not None and previous != cfg:
-                raise ValueError(
-                    "Conflicting AutoRound extra_config entries after module-name "
-                    f"normalization for '{normalized_key}': {previous} vs {cfg}."
-                )
-            self._exact_extra_config[normalized_key] = cfg
+        self.set_extra_config(extra_config)
         self.data_type = data_type
         self.backend = backend
         self.pack_factor = Fraction(32, weight_bits)
@@ -189,6 +171,28 @@ class AutoRoundConfig(QuantizationConfig):
         self._logged_gptq_default_assumptions = False
         self._logged_cpu_amx_activation_hint = False
         self.mx_delegate = mx_delegate
+
+    def set_extra_config(self, extra_config: Optional[dict[str, Any]]) -> None:
+        """Replace per-layer overrides and rebuild their lookup indexes."""
+        exact: dict[str, dict[str, Any]] = {}
+        regex: list[tuple[str, str, dict[str, Any]]] = []
+        for key, cfg in (extra_config or {}).items():
+            if not isinstance(key, str):
+                continue
+            if _is_regex_key(key):
+                regex.append((key, _normalize_auto_round_regex(key), cfg))
+                continue
+            normalized_key = _canonicalize_auto_round_layer_name(key)
+            previous = exact.get(normalized_key)
+            if previous is not None and previous != cfg:
+                raise ValueError(
+                    "Conflicting AutoRound extra_config entries after module-name "
+                    f"normalization for '{normalized_key}': {previous} vs {cfg}."
+                )
+            exact[normalized_key] = cfg
+        self.extra_config = extra_config
+        self._exact_extra_config = exact
+        self._regex_extra_config = regex
 
     def __repr__(self) -> str:
         return (
@@ -524,7 +528,7 @@ class AutoRoundConfig(QuantizationConfig):
 
             if isinstance(layer, FusedMoE):
                 use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size
+                    layer, group_size, auto_only=True
                 )
         else:
             use_marlin = False
@@ -661,7 +665,7 @@ class AutoRoundConfig(QuantizationConfig):
             )
             if isinstance(layer, FusedMoE):
                 use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size
+                    layer, group_size, auto_only=True
                 )
         else:
             use_marlin = False

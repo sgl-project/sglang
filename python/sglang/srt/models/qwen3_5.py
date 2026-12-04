@@ -15,7 +15,6 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
-from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
@@ -48,7 +47,7 @@ from sglang.srt.distributed import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.hf_transformers import get_processor, get_rope_config
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -135,7 +134,6 @@ from sglang.srt.models.utils import (
     maybe_enable_silu_fp4_quant_fusion,
 )
 from sglang.srt.runtime_context import (
-    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -212,8 +210,6 @@ _GDN_FUSED_QKVZBA_RATIOS = (
     if (_is_cuda or _is_hip)
     else (1, 2, 4)
 )
-
-cached_get_processor = lru_cache(get_processor)
 
 
 def _disable_shared_experts_fusion() -> bool:
@@ -1009,7 +1005,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             packed_verify = getattr(backend, "supports_packed_verify", False)
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
-            and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
             and (forward_batch.forward_mode.is_decode() or packed_verify)
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
@@ -3036,8 +3031,8 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
 
     ROCm-only: an MXFP4 checkpoint cannot fuse, and the model still wants the
-    #25885 multi-streaming path. Asked by the loader before any layer is built,
-    so it resolves the text config itself -- the loader hands over whichever
+    #25885 multi-streaming path. Asked once per model role, before the model is
+    built, so it resolves the text config itself -- it is handed whichever
     config the entry class takes.
     """
     if not _is_hip:
