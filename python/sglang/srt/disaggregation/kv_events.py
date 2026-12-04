@@ -416,6 +416,8 @@ class _ReplayState(msgspec.Struct):
 
 
 SNAPSHOT_REQUEST = b"snapshot"
+# Asks only where the stream is: the reply is a lone header with total 0.
+CURSOR_REQUEST = b"cursor"
 # Version of the snapshot reply. Bump on any incompatible change.
 SNAPSHOT_FORMAT = 1
 
@@ -431,6 +433,10 @@ class KVSnapshotHeader(
     stores of its chunks rebuild that state, and the live stream resumes at
     ``cursor + 1`` (-1 before the first batch). It arrives as ``total``
     chunks numbered from 0, and is usable only once all of them are in.
+
+    A ``cursor`` request is answered by this header alone, with ``total``
+    0: a subscriber that has applied every batch up to ``cursor`` is up to
+    date, even when no live batch has reached it for a while.
     """
 
     format: int
@@ -442,6 +448,9 @@ class KVSnapshotHeader(
     # The id this publisher's live batches carry; a snapshot applies to the
     # live stream only when the two match.
     publisher_id: bytes
+    # The topic of the live batches, so a subscriber can apply a snapshot
+    # before any live batch has reached it.
+    topic: str
 
 
 class _SnapshotChunks:
@@ -472,7 +481,7 @@ class _SnapshotChunks:
         pack: msgspec.msgpack.Encoder,
     ) -> None:
         self._pieces = pieces
-        self._fields = fields  # available, cursor, publisher_id
+        self._fields = fields  # available, cursor, publisher_id, topic
         self._ts = ts
         self._rank = rank
         self._pack = pack
@@ -800,7 +809,9 @@ class ZmqEventPublisher(EventPublisher):
         fourth element, ``[ts, events, attn_dp_rank, publisher_id]``: 16
         random bytes fixed for the life of the publisher, also in the
         snapshot header, so a subscriber can tell a restarted publisher from
-        a gap in the stream.
+        a gap in the stream. The header also names the live topic. A DEALER
+        that sends cursor instead gets the header alone, without an
+        export: the sequence number and id of the stream right now.
     buffer_steps:
         Number of past batches to keep for replay.
     hwm:
@@ -1153,6 +1164,9 @@ class ZmqEventPublisher(EventPublisher):
         assert self._snapshot is not None
 
         frames = self._snapshot.recv_multipart()
+        if len(frames) == 3 and frames[2] == CURSOR_REQUEST:
+            self._send_cursor(frames[0])
+            return
         if len(frames) != 3 or frames[2] != SNAPSHOT_REQUEST:
             logger.warning("Invalid snapshot request: %s", frames[1:])
             return
@@ -1172,6 +1186,32 @@ class ZmqEventPublisher(EventPublisher):
             batches=chunks, last_progress=time.monotonic()
         )
 
+    def _send_cursor(self, client_id: bytes) -> None:
+        """Answer a cursor request at once: the header of a snapshot taken
+        now, without its chunks, so no export is made."""
+        assert self._snapshot is not None
+        header = KVSnapshotHeader(
+            format=SNAPSHOT_FORMAT,
+            index=0,
+            total=0,
+            **self._snapshot_fields(self._last_seq, self._shadow is not None),
+        )
+        try:
+            self._snapshot.send_multipart(
+                (client_id, b"", self._pack.encode(header)), flags=zmq.DONTWAIT
+            )
+        except zmq.ZMQError as error:
+            # The subscriber asks again at its next poll.
+            logger.debug("Dropping cursor reply for %r: %s", client_id, error)
+
+    def _snapshot_fields(self, cursor: int, available: bool) -> dict[str, Any]:
+        return {
+            "available": available,
+            "cursor": cursor,
+            "publisher_id": self._publisher_id,
+            "topic": self._topic_bytes.decode("utf-8"),
+        }
+
     def _snapshot_chunks(
         self, cursor: int, shadow: Optional[KVCacheShadow]
     ) -> _SnapshotChunks:
@@ -1189,11 +1229,7 @@ class ZmqEventPublisher(EventPublisher):
             self._exported = (cursor, pieces)
         return _SnapshotChunks(
             pieces,
-            {
-                "available": shadow is not None,
-                "cursor": cursor,
-                "publisher_id": self._publisher_id,
-            },
+            self._snapshot_fields(cursor, shadow is not None),
             self._pack.encode(time.time()),
             self._pack.encode(self._dp_rank),
             self._pack,

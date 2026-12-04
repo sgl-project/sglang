@@ -17,6 +17,7 @@ import msgspec
 import zmq
 
 from sglang.srt.disaggregation.kv_events import (
+    CURSOR_REQUEST,
     SNAPSHOT_FORMAT,
     SNAPSHOT_REQUEST,
     AllBlocksCleared,
@@ -51,9 +52,9 @@ FIXTURE_BATCHES = [
     )
     for pair in ("6566", "6667")
 ]
-# The snapshot header after them, without its last element (the id):
-# [format 1, available, cursor 1, index 0, total 1, ...].
-FIXTURE_HEADER_PREFIX = bytes.fromhex("9601c3010001")
+# The snapshot header after them, without its last two elements (the id
+# and the topic): [format 1, available, cursor 1, index 0, total 1, ...].
+FIXTURE_HEADER_PREFIX = bytes.fromhex("9701c3010001")
 
 
 class Index:
@@ -657,13 +658,92 @@ class TestSnapshotSocket(CustomTestCase):
         dealer.connect(self.snapshot)
         dealer.send_multipart([b"", SNAPSHOT_REQUEST])
         _delimiter, header, _batch = dealer.recv_multipart()
-        self.assertEqual(header, FIXTURE_HEADER_PREFIX + b"\xc4\x10" + publisher_id)
+        # The default topic is empty, a msgpack fixstr of length 0.
+        self.assertEqual(
+            header, FIXTURE_HEADER_PREFIX + b"\xc4\x10" + publisher_id + b"\xa0"
+        )
 
         # Replayed batches are the bytes that went out live.
         self.assertEqual(self._replay(0), with_id)
         _first_seq, live = self._live_fixture(publisher)
         self.assertEqual(live, with_id)
         self.assertEqual(msgspec.msgpack.decode(live[0])[3], publisher_id)
+
+    def _cursor(self):
+        """The lone header a cursor request is answered with."""
+        dealer = self.ctx.socket(zmq.DEALER)
+        self.addCleanup(dealer.close, 0)
+        dealer.setsockopt(zmq.RCVTIMEO, 5000)
+        dealer.connect(self.snapshot)
+        dealer.send_multipart([b"", CURSOR_REQUEST])
+        delimiter, header = dealer.recv_multipart()
+        self.assertEqual(delimiter, b"")
+        return msgspec.msgpack.decode(header, type=KVSnapshotHeader)
+
+    def test_header_carries_the_live_topic(self):
+        # A subscriber can apply a snapshot before any live batch reached it.
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, topic="kv@TestModel"
+        )
+        publisher.publish(decode(FIXTURE_BATCHES[0]))
+        publisher._event_queue.join()
+        dealer = self.ctx.socket(zmq.DEALER)
+        self.addCleanup(dealer.close, 0)
+        dealer.setsockopt(zmq.RCVTIMEO, 5000)
+        dealer.connect(self.snapshot)
+        dealer.send_multipart([b"", SNAPSHOT_REQUEST])
+        _delimiter, header, _batch = dealer.recv_multipart()
+        header = msgspec.msgpack.decode(header, type=KVSnapshotHeader)
+        self.assertEqual(header.topic, "kv@TestModel")
+        sub = self._subscribe()
+        self._first_seq(publisher, sub)
+        publisher.publish(decode(FIXTURE_BATCHES[1]))
+        topic, _seq, _payload = sub.recv_multipart()
+        self.assertEqual(topic.decode(), header.topic)
+
+    def test_cursor_request_reports_the_stream_without_an_export(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, topic="kv@TestModel"
+        )
+        before = self._cursor()
+        self.assertEqual(
+            (before.available, before.cursor, before.index, before.total),
+            (True, -1, 0, 0),
+        )
+        self.assertEqual(before.publisher_id, publisher._publisher_id)
+        self.assertEqual(before.topic, "kv@TestModel")
+        for frame in FIXTURE_BATCHES:
+            publisher.publish(decode(frame))
+        publisher._event_queue.join()
+        exports = []
+        export = publisher._shadow.export
+        publisher._shadow.export = lambda: exports.append(1) or export()
+        after = self._cursor()
+        self.assertEqual((after.cursor, after.total), (len(FIXTURE_BATCHES) - 1, 0))
+        self.assertEqual(exports, [])
+        # A snapshot at the same moment agrees with the cursor reply.
+        cursor, _chunks = self._request()
+        self.assertEqual(cursor, after.cursor)
+        self.assertEqual(exports, [1])
+
+    def test_cursor_reveals_a_batch_lost_while_idle(self):
+        # The last batch before a quiet spell never reaches the subscriber:
+        # nothing on the live stream shows it, the cursor does.
+        publisher = self._publisher(snapshot_endpoint=self.snapshot)
+        sub = self._subscribe()
+        seen = self._first_seq(publisher, sub)
+        sub.close(0)
+        publisher.publish(decode(FIXTURE_BATCHES[0]))
+        publisher._event_queue.join()
+        self.assertEqual(self._cursor().cursor, seen + 1)
+
+    def test_cursor_reports_unavailable_after_the_shadow_failed(self):
+        publisher = self._publisher(snapshot_endpoint=self.snapshot)
+        publisher._shadow = None
+        header = self._cursor()
+        self.assertEqual(
+            (header.available, header.cursor, header.total), (False, -1, 0)
+        )
 
     def test_idle_publisher_sends_nothing(self):
         # Snapshots add no traffic of their own to the live stream.
