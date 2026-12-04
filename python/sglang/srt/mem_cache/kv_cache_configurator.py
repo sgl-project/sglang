@@ -40,9 +40,9 @@ from sglang.srt.configs.model_config import (
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
 )
+from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_verify_backend
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -154,7 +154,9 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
     return (
-        not memory_config.enable_hisparse
+        # HiSparse target shared-topk layers never read index-K. Keep the
+        # speculative path dense until its cache lifecycle is validated too.
+        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
         and not is_draft_worker
         and not memory_config.enable_unified_cache_external_linker
     )
@@ -259,27 +261,6 @@ def mm_runtime_reservation_gb(
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
 MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
-
-
-def _pp_local_per_request_bytes(
-    total_bytes: int,
-    layer_ids: list[int],
-    start_layer: int,
-    end_layer: int,
-) -> int:
-    # BaseLinearStateParams reports global bytes, but PP pools allocate only local
-    # layers; charge this stage its proportional per-request share.
-    if not layer_ids:
-        return 0
-    if total_bytes % len(layer_ids) != 0:
-        raise ValueError(
-            "Linear-state bytes must be uniform per layer: "
-            f"total_bytes={total_bytes}, num_layers={len(layer_ids)}"
-        )
-    local_layer_count = sum(
-        start_layer <= layer_id < end_layer for layer_id in layer_ids
-    )
-    return total_bytes // len(layer_ids) * local_layer_count
 
 
 if TYPE_CHECKING:
@@ -1009,7 +990,8 @@ class KVCacheConfigurator:
                 "--prefill-only-disable-kv-cache expected NoOpMHATokenToKVPool but the "
                 f"runtime pool is {type(token_to_kv_pool).__name__}. This pool "
                 "family is not yet supported by --prefill-only-disable-kv-cache. "
-                "Supported configurations today: plain MHA models on CUDA with the FA "
+                "Supported configurations today: plain MHA models on CUDA (or on an "
+                "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
                 "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
                 "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
@@ -1312,7 +1294,7 @@ class KVCacheConfigurator:
                     if _pd_prefill_skips_mamba_spec_state()
                     else max_speculative_num_draft_tokens()
                 ),
-                disable_overlap_schedule=get_schedule().disable_overlap_schedule,
+                launches_before_result=get_schedule().launches_before_result,
                 decode_pre_alloc_size=decode_pre_alloc_size,
                 mamba_full_memory_ratio=get_schedule().mamba_full_memory_ratio,
             ),
@@ -1597,7 +1579,11 @@ class KVCacheConfigurator:
         unsupported_pool_family = None
         if is_compressed_kv_model:
             unsupported_pool_family = "DeepSeekV4TokenToKVPool"
-        elif current_platform.is_out_of_tree() and not self.mambaish_config:
+        elif (
+            current_platform.is_out_of_tree()
+            and not self.mambaish_config
+            and not current_platform.capabilities.prefill_only_noop_kv_pool
+        ):
             unsupported_pool_family = "out-of-tree platform KV pool"
         elif (
             get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
@@ -1620,9 +1606,11 @@ class KVCacheConfigurator:
             raise RuntimeError(
                 "--prefill-only-disable-kv-cache is not supported for "
                 f"{unsupported_pool_family}. Supported configurations today: plain MHA "
-                "models on CUDA with the FA (fa3/fa4) prefill backend, --is-embedding, "
-                "--chunked-prefill-size=-1, --disable-radix-cache, no context-parallel "
-                "attention, no HiSparse, and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "models on CUDA (or on an out-of-tree platform declaring "
+                "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
+                "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
+                "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
+                "{nvfp4, fp4_mx_block16}."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -2493,8 +2481,8 @@ class KVCacheConfigurator:
             and self.kv_cache_dtype == torch.int8
             and dsa_cp_layer_shard_rank is not None
         ):
-            # The layer-split pool allocates its indexer cache in the main KV
-            # store dtype; the INT8 record keeps a BF16 indexer.
+            # The layer-split pool uses FP32 indexer scales for packed KV;
+            # the INT8 indexer requires FP16 scales.
             raise ValueError(
                 "--kv-cache-dtype int8 is not supported with "
                 "--enable-dsa-cache-layer-split. Disable the layer split or use "
@@ -3462,7 +3450,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3473,13 +3461,13 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if get_schedule().disable_overlap_schedule:
+            if not get_schedule().launches_before_result:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
@@ -3651,7 +3639,8 @@ class KVCacheConfigurator:
         wherever it is supported: a GDN hybrid model verifying a linear draft
         chain with the Triton verify kernel on CUDA or ROCm. Everything else
         (tree verify, KDA, ReplaySSM, unified memory, ragged verify, FlashInfer
-        verify, other platforms) keeps the full-state snapshots.
+        verify, the AMD monokernel, other platforms) keeps the full-state
+        snapshots.
         """
         if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
             return False
@@ -3668,10 +3657,15 @@ class KVCacheConfigurator:
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
             # Only the Triton verify kernel writes the tuples.
-            and resolve_linear_attn_verify_backend().is_triton()
+            and model_execution_config(
+                ModelRole.TARGET
+            ).linear_attn_backends.verify.is_triton()
             and not get_memory().enable_unified_memory
             # The verify reshapes the batch to a fixed draft width.
             and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            # sgl-amd-mono's GDN verify writes per-step snapshots into
+            # intermediate_ssm, which the tuple verify does not allocate.
+            and not get_exec().kernel.enable_amd_monokernel
         )
 
     def _spec_intermediate_bytes(
@@ -3751,7 +3745,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=not schedule.disable_overlap_schedule,
+                overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),
