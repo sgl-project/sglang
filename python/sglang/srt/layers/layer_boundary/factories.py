@@ -56,6 +56,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
 from sglang.srt.layers.layer_boundary.row_transport import RowTransport
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.moe import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.layers.moe.utils import bound_moe_backends
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
@@ -148,7 +149,13 @@ def _resolve_ffn(
             "dense FFN rows support local compute, the attention TP group or the "
             "full TP group"
         )
-    strategy = get_exec().comm.boundary_reduction
+    # The model's own value; the process-wide one when no model is selected.
+    bound = bound_moe_backends()
+    strategy = (
+        get_exec().comm.boundary_reduction
+        if bound is None
+        else bound.boundary_reduction
+    )
     if strategy not in ("ar", "rs", "rsv", "rs+rsv"):
         raise ValueError(
             "boundary_reduction must be resolved before model construction"

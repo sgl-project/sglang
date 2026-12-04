@@ -846,19 +846,6 @@ class MiniCPMBaseModel(nn.Module):
 
         return resampler.to(device=get_device(), dtype=torch.get_default_dtype())
 
-    def get_vision_embedding(
-        self,
-        pixel_values: List[torch.Tensor],
-        patch_attn_mask: Optional[torch.Tensor] = None,
-        tgt_sizes: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        vision_embedding = self.vpm(
-            pixel_values,
-            patch_attention_mask=patch_attn_mask,
-            tgt_sizes=tgt_sizes,
-        )
-        return vision_embedding
-
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
             result = torch.cat([item.feature for item in items])
@@ -1278,19 +1265,6 @@ class MiniCPMV4_6(MiniCPMBaseModel):
                 prefix=prefix,
             )
         return merger.to(device=get_device(), dtype=torch.get_default_dtype())
-
-    def get_vision_embedding(
-        self,
-        pixel_values: List[torch.Tensor],
-        patch_attn_mask: Optional[torch.Tensor] = None,
-        tgt_sizes: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        hidden, _ = self.vpm(
-            pixel_values,
-            patch_attention_mask=patch_attn_mask,
-            target_sizes=tgt_sizes,
-        )
-        return hidden
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:

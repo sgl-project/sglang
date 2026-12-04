@@ -187,6 +187,33 @@ class TestMmRoutingLabels(CustomTestCase):
             [stored] = cache.take_events()
             self.assertEqual(stored.mm_routing_spans, [[(0, 4, label)]])
 
+    def test_page_proof_namespace_registers_its_routing_label(self):
+        events.enable_mm_routing_labels()
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros(1, 2),
+            offsets=[(0, 15)],
+            routing_label=LABEL_U,
+        )
+        item.set_pad_value()
+        request = Req(
+            rid="proof",
+            origin_input_text=None,
+            origin_input_ids=array("q", item.padding_sequence(16)),
+            sampling_params=SamplingParams(),
+            cache_salt="caller",
+        )
+        request.extend_image_inputs(
+            MultimodalInputs(mm_items=[item]), cache_page_size=16
+        )
+        self.assertIsNotNone(request.mm_cache_proof)
+        self.assertNotEqual(request.cache_salt, "caller")
+        self.assertEqual(
+            self.registry.labels_for(request.cache_salt),
+            dict.fromkeys(item.padding_values(), LABEL_U),
+        )
+        self.assertFalse(self.registry.labels_for("caller"))
+
     def test_label_does_not_change_item_identity(self):
         labeled = MultimodalDataItem(
             modality=Modality.IMAGE, hash=0xDEADBEEF, routing_label=LABEL_U
