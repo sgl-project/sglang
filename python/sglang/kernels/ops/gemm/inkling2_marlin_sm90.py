@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import load_jit
 from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
     ROW_LOOP_MIN_ROWS,
@@ -187,7 +188,16 @@ def _block_size(rows_per_expert):
     return 64
 
 
-def gemm(xq, marlin, out_size, routing, top_k):
+def verify_gemm_tokens(top_k, experts, hidden, intermediate, nvfp4):
+    """Batch sizes (tokens) for which gemm(verify_gemm=True) beats the generic tile:
+    speculative-verify batches of Inkling-2-Mini's experts, tuned on H200."""
+    mini = (top_k, experts, hidden, intermediate) == (8, 128, 2304, 1152)
+    if not (mini and current_arch().is_sm(9)):
+        return range(0)
+    return range(64 if nvfp4 else 96, 193)
+
+
+def gemm(xq, marlin, out_size, routing, top_k, verify_gemm=False):
     """BF16-rounded raw accumulator rows: row r of the result is xq[r // top_k] times
     the weights of the expert r is routed to (routed rows only)."""
     weight, scales, global_scale = marlin
@@ -228,6 +238,8 @@ def gemm(xq, marlin, out_size, routing, top_k):
             is_k_full=True,
             use_atomic_add=False,
             use_fp32_reduce=True,
+            expert_ids_are_sorted=verify_gemm,
+            verify_k=width if verify_gemm else 0,
         )
     return out
 
