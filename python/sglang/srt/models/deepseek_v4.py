@@ -3355,7 +3355,7 @@ class MQALayer(MqaAttentionBase):
         if _seen is None:
             _seen = set()
             type(self)._v41f_rt_diag_seen = _seen
-        _mode = "decode" if _is_decode else "prefill"
+        _mode = forward_batch.forward_mode.name.lower()
         if _mode not in _seen:
             _seen.add(_mode)
             _d = {
@@ -3386,7 +3386,14 @@ class MQALayer(MqaAttentionBase):
             or not isinstance(o, torch.Tensor)
             or o.shape[0] == 0
             or o.dtype != torch.bfloat16
-            or not forward_batch.forward_mode.is_decode()
+            or not (
+                _is_decode
+                or (
+                    forward_batch.forward_mode.is_target_verify()
+                    and forward_batch.spec_algorithm is not None
+                    and forward_batch.spec_algorithm.is_dspark()
+                )
+            )
         ):
             return False
         import deep_gemm
