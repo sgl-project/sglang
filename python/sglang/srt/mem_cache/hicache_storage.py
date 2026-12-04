@@ -1164,8 +1164,14 @@ class HiCacheFile(HiCacheStorage):
                     if not entry.name.endswith(".bin"):
                         continue
                     stem = entry.name[:-4]
-                    if stem.endswith(suffixes) and entry.is_file():
-                        self.metadata_cache.add(stem)
+                    if not stem.endswith(suffixes):
+                        continue
+                    try:
+                        if entry.is_file():
+                            self.metadata_cache.add(stem)
+                    except OSError:
+                        # A single unreadable entry should not prevent attach.
+                        continue
         except FileNotFoundError:
             return
 

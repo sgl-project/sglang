@@ -434,6 +434,30 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
         # It should be found in metadata cache on startup
         self.assertTrue(b.metadata_cache.contains(f"k1{suffix}"))
 
+    def test_startup_scan_skips_an_entry_with_an_unreadable_type(self):
+        directory = tempfile.mkdtemp(dir=self.tmpdir)
+        cfg = _make_config(extra_config={"enable_metadata_cache": True})
+        suffix = "_testmodel_0_1"
+        unreadable = mock.Mock()
+        unreadable.name = f"unreadable{suffix}.bin"
+        unreadable.is_file.side_effect = PermissionError("controlled startup stat")
+        healthy_name = f"healthy{suffix}.bin"
+        with open(os.path.join(directory, healthy_name), "wb") as out:
+            out.write(bytes(8))
+        with os.scandir(directory) as real_entries:
+            healthy = next(
+                entry for entry in real_entries if entry.name == healthy_name
+            )
+        entries = mock.MagicMock()
+        entries.__enter__.return_value = iter((unreadable, healthy))
+
+        with mock.patch("os.scandir", return_value=entries):
+            backend = HiCacheFile(cfg, file_path=directory)
+
+        self.assertFalse(backend.metadata_cache.contains(f"unreadable{suffix}"))
+        self.assertTrue(backend.metadata_cache.contains(f"healthy{suffix}"))
+        self.assertEqual(backend.batch_exists_v2(["healthy"]).kv_hit_pages, 1)
+
     def test_write_and_read_populates_cache(self):
         b = self.make_backend(metadata_ttl=5.0, enable_metadata_cache=True)
         suffix = b.config_suffix
