@@ -12,7 +12,7 @@ from sglang import Engine
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=180, suite="full-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=240, suite="full-test-1-npu-a3", nightly=True)
 
 MODEL = "nvidia/Nemotron-3-Embed-1B-BF16"
 REVISION = "c0c9fea93ea424587517f2c59e20db9f1d6bf615"
@@ -44,9 +44,20 @@ def hf_reference():
 
 
 class TestNpuNemotron3Embedding(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.reference = hf_reference()
+
     @patch.dict(os.environ, {"ASCEND_USE_FIA": "0", "ASCEND_USE_FA": "0"})
-    def test_packed_embeddings_match_hf(self):
-        reference = hf_reference()
+    def test_native_embeddings_match_hf(self):
+        self.check_embeddings()
+
+    @patch.dict(os.environ, {"ASCEND_USE_FIA": "1", "ASCEND_USE_FA": "0"})
+    def test_fia_embeddings_match_hf(self):
+        self.check_embeddings()
+
+    def check_embeddings(self):
         engine = Engine(
             model_path=MODEL,
             revision=REVISION,
@@ -69,7 +80,7 @@ class TestNpuNemotron3Embedding(CustomTestCase):
                 torch.testing.assert_close(
                     norms, torch.ones_like(norms), rtol=0, atol=1e-4
                 )
-                cosine = F.cosine_similarity(actual, reference[order], dim=-1)
+                cosine = F.cosine_similarity(actual, self.reference[order], dim=-1)
                 self.assertGreaterEqual(cosine.min().item(), 0.999, cosine.tolist())
 
 

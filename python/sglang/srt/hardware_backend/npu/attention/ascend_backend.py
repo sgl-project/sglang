@@ -69,7 +69,9 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_flags,
+    get_memory,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -367,6 +369,10 @@ class AscendAttnBackend(AttentionBackend):
         self.page_size = model_runner.page_size
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self.full_embedding_direct = (
+            get_memory().disable_radix_cache
+            and get_schedule().chunked_prefill_size == -1
+        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         modelslim_cache_layout = (
             model_runner.kv_cache_configurator.modelslim_cache_layout
@@ -2501,6 +2507,45 @@ class AscendAttnBackend(AttentionBackend):
                 and forward_batch.attn_cp_metadata is not None
                 and self.attn_cp_size > 1
             )
+
+            # Full encoder requests do not reuse paged KV with prefix caching
+            # and chunking disabled. Supply packed K/V directly to the TND kernel.
+            if (
+                getattr(layer, "full_sequence_embedding", False) is True
+                and self.full_embedding_direct
+                and self.use_fia
+                and self._can_use_tnd(layer)
+                and self.kv_cache_dtype == q.dtype == torch.bfloat16
+                and k is not None
+                and v is not None
+                and k.dtype == v.dtype == q.dtype
+                and not self.graph_mode
+                and not is_cp_mode
+                and self.dcp_size == 1
+                and sinks is None
+                and slopes is None
+                and not self._is_swa_layer(layer)
+                and getattr(layer, "scheme", None) is None
+                and forward_batch.extend_prefix_lens_cpu is not None
+                and not any(forward_batch.extend_prefix_lens_cpu)
+                and forward_batch.extend_seq_lens_cpu
+                and q.shape[0] == k.shape[0] == v.shape[0]
+                and q.shape[0] == sum(forward_batch.extend_seq_lens_cpu)
+            ):
+                ends = self.forward_metadata.seq_lens_list_cumsum
+                result, _ = fused_infer_attention_score(
+                    query=q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                    key=k.reshape(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    value=v.reshape(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    input_layout="TND",
+                    actual_seq_lengths=ends,
+                    actual_seq_lengths_kv=ends,
+                    num_key_value_heads=layer.tp_k_head_num,
+                    num_heads=layer.tp_q_head_num,
+                    scale=layer.scaling,
+                    sparse_mode=0,
+                )
+                return result.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
             # In cross attention layer, when there is no vision input,the values of k and v is None
             if save_kv_cache and k is not None and v is not None:

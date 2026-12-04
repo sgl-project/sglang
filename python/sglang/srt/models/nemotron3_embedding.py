@@ -51,6 +51,7 @@ class EmbeddingNemotron3Model(Ministral3ForCausalLM):
         self.pooler = _FP32Pooler(pooling_type=PoolingType.MEAN, normalize=True)
         for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
             layer.self_attn.attn.attn_type = AttentionType.ENCODER_ONLY
+            layer.self_attn.attn.full_sequence_embedding = True
 
     @torch.no_grad()
     def forward(
