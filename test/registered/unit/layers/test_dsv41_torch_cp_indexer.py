@@ -2,11 +2,14 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import prefill_k_slots
+from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
 from sglang.srt.layers.attention.dsv4.v41_indexer.types import PrefillInputs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -59,12 +62,20 @@ class TestTorchCPIndexer(CustomTestCase):
                     out_raw_indices=raw,
                     out_page_indices=pages,
                 )
-                backend = object.__new__(FullTopKIndexer)
-                backend.token_to_kv_pool = SimpleNamespace(
-                    get_low_ratio_index_k_dequant=keys
-                )
-                backend.req_to_token = table
-                backend._torch_prefill(inputs)
+                with patch(
+                    "sglang.srt.layers.attention.dsv4.v41_indexer.full_topk.is_deep_select_supported",
+                    return_value=False,
+                ):
+                    backend = FullTopKIndexer(
+                        token_to_kv_pool=SimpleNamespace(
+                            get_low_ratio_index_k_dequant=keys
+                        ),
+                        req_to_token=table,
+                        use_deep_gemm_prefill=False,
+                        use_deep_gemm_decode=False,
+                        selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+                    )
+                backend.topk_prefill(inputs)
                 for row, req in enumerate((1, 1, 5)):
                     visible = (int(positions[row]) + 1) // ratio
                     chosen = set(raw[row].tolist()) - {-1}

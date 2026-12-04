@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed
-import torch.multiprocessing
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components import shm_tag_exchange
@@ -20,10 +19,11 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     _broadcast_via_exchange,
 )
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import ShmTagExchange
+from sglang.srt.mem_cache.storage_events import StorageEventReducer
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.utils import stale_shm_cleanup
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -110,6 +110,38 @@ def _sync_hicache_ready_counts(rank: int, init_file: str) -> None:
         torch.distributed.destroy_process_group()
 
 
+def _sync_publishing_row_through_shm(rank: int, init_file: str) -> None:
+    # Fresh ranks: the per-process exchange cache keeps the first table's width.
+    torch.distributed.init_process_group(
+        backend="gloo", init_method=Path(init_file).as_uri(), rank=rank, world_size=2
+    )
+    try:
+        with (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(True),
+            _sleep_on_idle(False),
+            _shm_names(),
+        ):
+            cache = _hicache_tp_rank(rank, 0)
+            backend = SimpleNamespace(pending_kv_events=lambda: rank)
+            cache.cache_controller.storage_backend = backend
+            cache._storage_event_reducer = StorageEventReducer(2)
+            drains = []
+            cache._drain_storage_kv_events = lambda: drains.append(rank)
+            # Only rank 1 has residency events; the MIN of the column drains
+            # both. Then neither has any, and neither drains.
+            for pending in (rank, 0):
+                backend.pending_kv_events = lambda pending=pending: pending
+                got = cache._sync_hicache_ready_counts()
+                assert got == (0, 1, (2, 3, 4, 5), ()), got
+            assert drains == [rank], drains
+            exchange = cache._shm_count_exchange()
+            assert exchange.width == 9, exchange.width
+            assert exchange.seq == 2, f"{exchange.seq} rows went through shm, not 2"
+            exchange.close()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _exchange_rounds(rank: int, init_file: str) -> None:
     torch.distributed.init_process_group(
         backend="gloo", init_method=Path(init_file).as_uri(), rank=rank, world_size=2
@@ -151,11 +183,8 @@ class TestShmTagExchange(CustomTestCase):
         of both table halves with one rank late, and the request broadcast hands
         the source's list, empty or not, to every rank."""
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
-                _exchange_rounds,
-                args=(str(Path(directory) / "gloo-init"),),
-                nprocs=2,
-                join=True,
+            fork_ranks(
+                _exchange_rounds, args=(str(Path(directory) / "gloo-init"),), nprocs=2
             )
 
 
@@ -165,11 +194,21 @@ class TestHiCacheReadyCountsThroughShm(CustomTestCase):
         wider than the shm table must still reduce to the minimum over ranks of each
         count, not fail the exchange or overwrite the next rank's row."""
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
+            fork_ranks(
                 _sync_hicache_ready_counts,
                 args=(str(Path(directory) / "gloo-init"),),
                 nprocs=2,
-                join=True,
+            )
+
+    def test_event_column_row_fits_the_table(self):
+        """A publishing backend's event column widens the dense storage row to 9
+        values; the table is sized for it, so the row still skips the gloo reduce
+        and its MIN decides whether every rank drains."""
+        with TemporaryDirectory() as directory:
+            fork_ranks(
+                _sync_publishing_row_through_shm,
+                args=(str(Path(directory) / "gloo-init"),),
+                nprocs=2,
             )
 
 
