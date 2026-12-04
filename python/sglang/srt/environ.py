@@ -904,9 +904,6 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
-    # PD decode with DP attention and a deferred allocation policy: bind each request's
-    # DP rank at prefill readiness (disaggregation/late_dp_placement.py).
-    SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Highest PD control-plane header version to advertise and speak; 0 falls
     # back to every backend's legacy frames. Unset: all the backend supports.

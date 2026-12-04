@@ -248,7 +248,7 @@ class TestAllocationIntegration(CustomTestCase):
 
     def ready_group(self, room, group):
         sender = self.sender(room)
-        home = [self.receiver(room, decode=mgr, replicas=len(group)) for mgr in group]
+        home = [self.receiver(room, decode=mgr, fan_in=len(group)) for mgr in group]
         self.flush()
         sender.signal_decode_readiness()
         self.flush()
@@ -257,7 +257,7 @@ class TestAllocationIntegration(CustomTestCase):
         return sender, home
 
     def test_late_placement_moves_an_attention_tp_group(self):
-        """MID: every attention-TP rank of the home group registered the room. All four
+        """With attention TP 4, every rank of the home group registered the room. All four
         hand it back without an ABORT (one would make prefill cancel the room), all four
         ranks of the placed group skip BOOTSTRAP (a fifth endpoint would be rejected),
         and the transfer's Success reaches the placed group."""
@@ -267,7 +267,7 @@ class TestAllocationIntegration(CustomTestCase):
             self.hand_back(receiver, 1)
         self.assertEqual(list(self.wire), [])
         placed = [
-            self.receiver(1, decode=mgr, replicas=4, skip_bootstrap=True)
+            self.receiver(1, decode=mgr, fan_in=4, skip_bootstrap=True)
             for mgr in placed_group
         ]
         self.assertEqual(list(self.wire), [])
@@ -297,7 +297,7 @@ class TestAllocationIntegration(CustomTestCase):
                 for receiver in home:
                     self.hand_back(receiver, room)
                 placed = [
-                    self.receiver(room, decode=mgr, replicas=4, skip_bootstrap=True)
+                    self.receiver(room, decode=mgr, fan_in=4, skip_bootstrap=True)
                     for mgr in placed_group
                 ]
                 if destinations_landed:

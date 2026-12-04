@@ -1,4 +1,4 @@
-"""Decode DP-rank placement at prefill readiness (``SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT``).
+"""Decode DP-rank placement at prefill readiness (``--disaggregation-decode-late-dp-placement``).
 
 DP-attention decode ranks step in lockstep, so the rank with the most running
 requests sets every rank's step. A rank picked at admission (by the router's
@@ -52,13 +52,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
-
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
-
-
-# Arbitrary; often enough to follow load changes within a screen window.
-_STATS_INTERVAL_S = 60.0
-
 # Share of a rank's KV capacity kept free of placements; arbitrary, it covers running
 # requests' growth and decode's per-request reservation between snapshots.
 _KV_HEADROOM_FRAC = 0.02
@@ -87,49 +80,11 @@ def _kv_free_tokens(load: LoadSnapshot) -> Optional[int]:
     return load.max_total_num_tokens - headroom - committed
 
 
-def _quantile(sorted_values: Sequence[float], q: float) -> float:
-    if not sorted_values:
-        return 0.0
-    return sorted_values[int(q * (len(sorted_values) - 1))]
-
-
 def _room_ttl_s() -> float:
     # Prefill's DeferredBootstrap keeps a room this long; no failure for it comes later.
     return (
         envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
         + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
-    )
-
-
-def late_dp_placement_inactive_reason() -> Optional[str]:
-    """None when the flag is set and the deployment supports it; else why not."""
-    from sglang.srt.arg_groups.choices import DEFERRED_DECODE_ALLOCATION_POLICIES
-
-    disagg = get_disagg()
-    parallel = get_parallel()
-    if disagg.disaggregation_mode != "decode":
-        return "decode role only"
-    if (
-        disagg.disaggregation_decode_allocation_policy
-        not in DEFERRED_DECODE_ALLOCATION_POLICIES
-    ):
-        return "needs --disaggregation-decode-allocation-policy just_in_time or prefill_complete"
-    if disagg.disaggregation_transfer_backend != "mooncake":
-        return "needs --disaggregation-transfer-backend mooncake"
-    if not parallel.attn_dp_enabled or parallel.num_dp_ranks <= 1:
-        return "needs DP attention with more than one DP rank"
-    if parallel.pp_size != 1:
-        return "needs decode pipeline parallel size 1"
-    if parallel.load_balance_method.lower() not in _LOAD_AWARE_METHODS:
-        # The controller reads per-rank loads only for these methods.
-        return "needs --load-balance-method total_requests or total_tokens"
-    return None
-
-
-def late_dp_placement_enabled() -> bool:
-    return (
-        envs.SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT.get()
-        and late_dp_placement_inactive_reason() is None
     )
 
 
@@ -244,9 +199,7 @@ class DecodeLatePlacement:
 
 
 def maybe_create_decode_late_placement(address: str) -> Optional[DecodeLatePlacement]:
-    if not envs.SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT.get():
-        return None
-    if late_dp_placement_inactive_reason() is not None:
+    if not get_disagg().disaggregation_decode_late_dp_placement:
         return None
     parallel = get_parallel()
     return DecodeLatePlacement(
@@ -268,7 +221,6 @@ class _Pending(msgspec.Struct):
     aborted: bool = False
     # Handed back and waiting in the hold queue for a rank below its cap.
     held: bool = False
-    held_since: float = 0.0
     prefill_dp_rank: Optional[int] = None
     # A bootstrap failure that arrived while held: placed at once, then aborted.
     failure_reason: Optional[str] = None
@@ -306,13 +258,6 @@ class LatePlacementBroker:
         # from its latest snapshot minus this broker's placements since.
         self._kv_free: List[Optional[int]] = [None] * num_dp_ranks
         self._snapshot_ts = [0.0] * num_dp_ranks
-        # Hold seconds of the placements since the last stats line.
-        self._hold_s: List[float] = []
-        # Placements since the last stats line that skipped a less-loaded rank
-        # without KV room, and those for which no rank had room.
-        self._kv_skipped = 0
-        self._kv_unfit = 0
-        self._next_stats = time.monotonic() + _STATS_INTERVAL_S
 
     def remember(self, req: TokenizedGenerateReqInput) -> None:
         if req.rid is None or req.decode_late_placed:
@@ -342,12 +287,6 @@ class LatePlacementBroker:
                 - _unready_prealloc_reqs(load),
             )
             self._kv_free[rank] = _kv_free_tokens(load)
-            if self._cap[rank] != load.max_running_requests:
-                logger.info(
-                    "Late DP placement: DP rank %d cap %d (max_running_requests)",
-                    rank,
-                    load.max_running_requests,
-                )
             self._cap[rank] = load.max_running_requests
 
     def choose_rank(self, active_ranks: Sequence[int]) -> int:
@@ -364,15 +303,10 @@ class LatePlacementBroker:
         ]
         if not below_cap:
             return None
-        least_loaded = min(below_cap, key=lambda r: (self._load[r], r))
         fits = [r for r in below_cap if self._kv_fits(r, kv_tokens)]
         if not fits:
-            self._kv_unfit += 1
             return max(below_cap, key=lambda r: (self._kv_free[r], -r))
-        rank = min(fits, key=lambda r: (self._load[r], r))
-        if rank != least_loaded:
-            self._kv_skipped += 1
-        return rank
+        return min(fits, key=lambda r: (self._load[r], r))
 
     def _kv_fits(self, rank: int, kv_tokens: int) -> bool:
         free = self._kv_free[rank]
@@ -419,34 +353,9 @@ class LatePlacementBroker:
             logger.warning("Late DP placement: rid %s handed back twice", msg.rid)
             return []
         pending.held = True
-        pending.held_since = time.monotonic()
         pending.prefill_dp_rank = msg.prefill_dp_rank
         self._held.append(msg.rid)
         return self.drain(active_ranks)
-
-    def maybe_log_stats(self) -> None:
-        # Hold time adds to prefill's measured handshake (ready -> TransferInfo).
-        now = time.monotonic()
-        if now < self._next_stats:
-            return
-        self._next_stats = now + _STATS_INTERVAL_S
-        hold, self._hold_s = sorted(self._hold_s), []
-        kv_skipped, kv_unfit = self._kv_skipped, self._kv_unfit
-        self._kv_skipped = self._kv_unfit = 0
-        if not hold and not self._held:
-            return
-        logger.info(
-            "Late DP placement: %d placed (%d skipped a less-loaded rank without KV "
-            "room, %d found no rank with room), hold s p50 %.3f p90 %.3f max %.3f; "
-            "held now %d",
-            len(hold),
-            kv_skipped,
-            kv_unfit,
-            _quantile(hold, 0.5),
-            _quantile(hold, 0.9),
-            _quantile(hold, 1.0),
-            len(self._held),
-        )
 
     def num_pending(self) -> int:
         return len(self._pending)
@@ -471,8 +380,6 @@ class LatePlacementBroker:
             req.disagg_prefill_dp_rank = pending.prefill_dp_rank
         if req.time_stats is not None and not isinstance(req.time_stats, PickleWrapper):
             req.time_stats = wrap_as_pickle(req.time_stats)
-        if pending.held:
-            self._hold_s.append(time.monotonic() - pending.held_since)
         pending.held = False
         pending.placed_rank = rank
         self._load[rank] += 1

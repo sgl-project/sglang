@@ -1,4 +1,4 @@
-"""Decode late DP placement (SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT): the controller's
+"""Decode late DP placement (--disaggregation-decode-late-dp-placement): the controller's
 placement book, the decode rank's readiness hand-back, and the deployment gate. The
 transport path (no second BOOTSTRAP, Success to the placed rank, late failures) is in
 test_prefill_complete_integration.py; the controller routing in
@@ -12,13 +12,13 @@ from unittest.mock import MagicMock, patch
 import msgspec.structs
 import torch
 
+from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation import late_dp_placement
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.late_dp_placement import (
     DecodeLatePlacement,
     LatePlacementBroker,
-    late_dp_placement_inactive_reason,
     maybe_create_decode_late_placement,
 )
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
@@ -37,6 +37,7 @@ from sglang.srt.managers.load_snapshot import (
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -193,7 +194,7 @@ class TestKvRoom(CustomTestCase):
 
 
 class TestHoldQueue(CustomTestCase):
-    """Late placement against a per-rank cap (MID: a DP group's running slots)."""
+    """Late placement against a per-rank cap (a DP group's running slots)."""
 
     def _full_broker(self):
         broker = LatePlacementBroker(2)
@@ -380,48 +381,42 @@ class TestHandOff(CustomTestCase):
 
 
 class TestDeploymentGate(CustomTestCase):
-    def _reason(self, **overrides):
-        disagg = dict(
+    def _validate(self, **overrides):
+        kwargs = dict(
+            model_path="dummy",
             disaggregation_mode="decode",
             disaggregation_decode_allocation_policy="just_in_time",
             disaggregation_transfer_backend="mooncake",
-        )
-        parallel = dict(
-            attn_dp_enabled=True,
-            num_dp_ranks=8,
-            pp_size=1,
+            disaggregation_decode_late_dp_placement=True,
+            tp_size=8,
+            attn_dp_size=8,
             load_balance_method="total_requests",
         )
-        for key, value in overrides.items():
-            (disagg if key in disagg else parallel)[key] = value
-        with (
-            patch.object(
-                late_dp_placement, "get_disagg", return_value=SimpleNamespace(**disagg)
-            ),
-            patch.object(
-                late_dp_placement,
-                "get_parallel",
-                return_value=SimpleNamespace(**parallel),
-            ),
-        ):
-            return late_dp_placement_inactive_reason()
+        kwargs.update(overrides)
+        handle_pd_disaggregation(ServerArgs(**kwargs))
 
-    def test_engages_only_on_a_supported_decode_deployment(self):
-        self.assertIsNone(self._reason())
+    def test_rejects_an_unsupported_deployment_at_startup(self):
+        self._validate()
         for override in (
-            dict(disaggregation_mode="prefill"),
             dict(disaggregation_decode_allocation_policy="early"),
             dict(disaggregation_transfer_backend="nixl"),
-            dict(attn_dp_enabled=False),
-            dict(num_dp_ranks=1),
-            dict(pp_size=2),
+            dict(attn_dp_size=1),
+            dict(load_balance_method="auto"),
             dict(load_balance_method="round_robin"),
+            dict(elastic_ep_backend="mooncake"),
         ):
             with self.subTest(**override):
-                self.assertIsNotNone(self._reason(**override))
+                with self.assertRaisesRegex(
+                    ValueError, "--disaggregation-decode-late-dp-placement needs"
+                ):
+                    self._validate(**override)
 
     def test_flag_off_builds_nothing(self):
-        with envs.SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT.override(False):
+        with patch.object(
+            late_dp_placement,
+            "get_disagg",
+            return_value=SimpleNamespace(disaggregation_decode_late_dp_placement=False),
+        ):
             self.assertIsNone(maybe_create_decode_late_placement("tcp://127.0.0.1:1"))
 
 

@@ -58,6 +58,9 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 server_args, "handle_pd_disaggregation", optimistic_prefill_attempts=1
             )
 
+    if cfg.disaggregation_decode_late_dp_placement:
+        _validate_decode_late_dp_placement(server_args)
+
     # Resolved in every mode: a server can switch to decode at runtime.
     if cfg.disaggregation_decode_first_token_stream is None:
         declare_resolution(
@@ -285,6 +288,35 @@ def _validate_deferred_allocation(server_args: ServerArgs) -> None:
             "--disaggregation-decode-allocation-policy "
             f"{cfg.disaggregation_decode_allocation_policy} does not yet support "
             + ", ".join(unsupported)
+        )
+
+
+def _validate_decode_late_dp_placement(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    missing = []
+    if cfg.disaggregation_mode != "decode":
+        missing.append("--disaggregation-mode decode")
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        not in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        missing.append(
+            "--disaggregation-decode-allocation-policy just_in_time or prefill_complete"
+        )
+    if cfg.disaggregation_transfer_backend != "mooncake":
+        missing.append("--disaggregation-transfer-backend mooncake")
+    if not attn_dp_enabled_of(cfg) or num_dp_ranks_of(cfg) <= 1:
+        missing.append("DP attention with more than one DP rank")
+    # The DP controller reads per-rank loads only under these methods; "auto"
+    # resolves to round_robin on decode.
+    if cfg.load_balance_method not in ("total_requests", "total_tokens"):
+        missing.append("--load-balance-method total_requests or total_tokens")
+    # The controller's per-rank book covers the launch DP ranks only.
+    if cfg.elastic_ep_backend is not None:
+        missing.append("no --elastic-ep-backend")
+    if missing:
+        raise ValueError(
+            "--disaggregation-decode-late-dp-placement needs " + ", ".join(missing)
         )
 
 

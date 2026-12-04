@@ -850,7 +850,7 @@ class PortArgs:
     instance_id: str = ""
 
     # zmq address for decode DP ranks to hand requests back to the DP controller
-    # (SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT; dp-attention TCP mode only).
+    # (--disaggregation-decode-late-dp-placement; DP attention TCP mode only).
     decode_placement_ipc_name: str = ""
 
     @staticmethod
@@ -971,7 +971,7 @@ class PortArgs:
                     wait_port_available(metrics_port, "metrics_port")
                     if server_args.nnodes > 1:
                         wait_port_available(load_collector_port, "load_collector_port")
-                    if envs.SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT.get():
+                    if cfg.disaggregation_decode_late_dp_placement:
                         wait_port_available(
                             decode_placement_port, "decode_placement_port"
                         )
