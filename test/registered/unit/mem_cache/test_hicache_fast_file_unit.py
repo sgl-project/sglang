@@ -781,6 +781,29 @@ class TestMinFreeSpace(FastFileTestBase):
         self.assertTrue(backend.exists("keep"))
         self.assertEqual(backend._evictor.snapshot()["total_bytes"], 60)
 
+    def test_free_space_eviction_stops_when_probe_fails_mid_pass(self):
+        backend = self.make_backend(min_free="100")
+        for key in ("first", "second", "keep"):
+            self.assertTrue(backend.set(key, _t(80)))
+        for key in ("first", "second"):
+            path = backend._page_path(backend._get_suffixed_key(key))
+            with open(path, "r+b") as page:
+                page.truncate(4)
+
+        evictor = backend._evictor
+        with mock.patch.object(
+            evictor, "_fs_stats", side_effect=[(188, 100), (188, 104), None]
+        ) as probe:
+            self.assertFalse(backend.set("incoming", _t(32)))
+
+        self.assertEqual(probe.call_count, 3)
+        self.assertFalse(backend.exists("first"))
+        self.assertFalse(backend.exists("second"))
+        self.assertTrue(backend.exists("keep"))
+        self.assertFalse(backend.exists("incoming"))
+        self.assertEqual(evictor.snapshot()["total_bytes"], 80)
+        self.assertEqual(evictor.snapshot()["pending_writes"], 0)
+
     def test_missing_filesystem_statistics_fail_closed(self):
         with mock.patch.object(LRUFileEvictor, "_fs_stats", return_value=None):
             with self.assertRaisesRegex(OSError, "cannot enforce min_free_space"):
