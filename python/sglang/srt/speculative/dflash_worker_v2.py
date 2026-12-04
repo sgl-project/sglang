@@ -643,7 +643,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 SpecTpSyncSite.DFLASH_TARGET, SpecTpSyncSite.DFLASH_SELECTOR
             )
             target_model = self.target_worker.model_runner.model
-            with draft_tp_context(self.draft_parallel_layout):
+            with draft_tp_context(self.draft_parallel_layout), draft_model_scope():
                 self.draft_model.prepare_refinement(
                     unwrap_lora_layer(getattr(target_model, "lm_head", None)),
                     tp_group=get_parallel().tp_group,
