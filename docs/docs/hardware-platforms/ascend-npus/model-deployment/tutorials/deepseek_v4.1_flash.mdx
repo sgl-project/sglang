@@ -413,6 +413,29 @@ Before running the script for your hardware, fill in these values:
 - Set `P_IPS` and `D_IPS` to the Prefill and Decode node IPs. Set `P_IFS` and `D_IFS` to the matching HCCL interface names on those nodes.
 - In `memfabric_tent.json`, set `rpc_server_hostname` to the MemFabric RPC service IP. For A5, use the Prefill node IP; the shared environment and Prefill process use this file. Create `memfabric_tent_d.json` with the Decode node IP for `rpc_server_hostname`; the A5 Decode process uses this second file. A3 uses only `memfabric_tent.json`.
 - For A5, set `CANNBOTDSL_CACHE_DIR` to a writable cache directory. Replace the Prefill IP in `ASCEND_MF_STORE_URL` with the same address used in `P_IPS`; change port `31001` only if your MemFabric service uses a different port.
+- Use the following container images for Mooncake PD:
+
+  <table>
+    <thead>
+      <tr>
+        <th>Hardware</th>
+        <th>Image</th>
+        <th>Model weights</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>A3</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B061</td>
+        <td><a href="https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8">DeepSeek-V4.1-Flash-1017-w4a8</a></td>
+      </tr>
+      <tr>
+        <td>A5</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061</td>
+        <td><a href="https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017">DeepSeek-V4.1-Flash-1017</a></td>
+      </tr>
+    </tbody>
+  </table>
 
 <Tabs>
   <Tab title="A3 Series">
@@ -432,9 +455,6 @@ unset RANK_TABLE_FILE 2>/dev/null || true
 # Load runtime environments and set runtime options
 source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-source /usr/local/memfabric_hybrid/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/vendors/dsv41a3_transformer/bin/set_env.bash
-source /usr/local/Ascend/ascend-toolkit/latest/vendors/dsv41a3cmp_transformer/bin/set_env.bash
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32
 export SGLANG_SET_CPU_AFFINITY=1
@@ -558,7 +578,6 @@ for i in "${!D_IPS[@]}"; do
       --dist-init-addr ${D_DIST_INIT} \
       --tp-size 16 \
       --attn-dp-size 8 \
-      --enable-dp-attention \
       --enable-dp-lm-head \
       --load-balance-method round_robin \
       --disaggregation-mode decode \
@@ -805,7 +824,7 @@ Save the following JSON as `$ROOT/memfabric_tent.json` beside the scripts. For A
 
 ### HiCache with Mooncake storage
 
-This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACHE_RATIO` for your workload, replace the Prefill server address and backend tag, and use a Mooncake-compatible SGLang/Ascend environment.
+This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACHE_RATIO` for your workload, replace the IP placeholders and backend tag, and use a Mooncake-compatible SGLang/Ascend environment.
 
 
 ```bash
@@ -815,7 +834,7 @@ This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACH
   --hicache-mem-layout page_first \
   --hicache-write-policy write_through \
   --hicache-storage-backend mooncake \
-  --hicache-storage-backend-extra-config '{"master_server_address":"127.0.0.1:50193","master_metrics_port":19193,"metadata_server":"P2PHANDSHAKE","protocol":"tcp","global_segment_size":"8gb","local_hostname":"127.0.0.1","extra_backend_tag":"dsv41-a5-hicache-l3"}' \
+  --hicache-storage-backend-extra-config '{"master_server_address":"<IP>:50193","master_metrics_port":19193,"metadata_server":"P2PHANDSHAKE","protocol":"tcp","global_segment_size":"8gb","local_hostname":"<IP>","extra_backend_tag":"dsv41-a5-hicache-l3"}' \
   --hicache-storage-prefetch-policy timeout
 ```
 
