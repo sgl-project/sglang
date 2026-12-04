@@ -4,6 +4,7 @@ CPU tests cover dispatch; these HIP tests exercise the actual static quantizer,
 calibrated KV scales, attention sinks, and full/sliding-window prefill kernels.
 """
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -110,3 +111,7 @@ def test_static_prefill_q_reference(hip_device, enabled, window, lengths):
     assert actual.data_ptr() == batch._attn_output.data_ptr()
     assert torch.equal(qkv.view(torch.int16), before.view(torch.int16))
     torch.testing.assert_close(actual.view_as(reference), reference, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

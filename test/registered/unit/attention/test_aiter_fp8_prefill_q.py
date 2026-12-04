@@ -1,5 +1,6 @@
 """CPU dispatch/scale tests for the accuracy-gated static FP8 prefill option."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -256,3 +257,7 @@ def test_muse_fallback_q_is_unchanged(case, monkeypatch, enabled, route, unsuppo
     assert observed["q_descale"] is None
     assert observed["q"].dtype == torch.bfloat16
     assert observed["q"].data_ptr() == q.data_ptr()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
