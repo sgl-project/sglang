@@ -1339,7 +1339,9 @@ def commit_mamba_states_after_verify(
         assert src_indices_raw is None
         commit_mamba2_replayssm_after_verify(
             spec_state=mamba_pool.get_speculative_mamba2_params_all_layers(),
-            A_by_layer=mamba2_A_by_layer(model_runner.model),
+            A_by_layer=mamba2_A_by_layer(
+                model_runner.model, mamba_pool.mamba_layer_ids
+            ),
             state_batch_indices=replay_state_indices,
             last_correct_step_indices=last_correct_step_indices,
             mamba_track_indices=replay_track_indices,

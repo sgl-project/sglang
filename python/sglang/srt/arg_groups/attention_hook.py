@@ -551,6 +551,8 @@ def _is_mamba2_ssd_model(server_args: Any) -> bool:
 
 
 def _validate_mamba2_replayssm_spec(cfg: Any, server_args: Any) -> None:
+    import torch
+
     from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
         MAX_DRAFT_TOKENS as MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS,
     )
@@ -571,6 +573,25 @@ def _validate_mamba2_replayssm_spec(cfg: Any, server_args: Any) -> None:
         )
     if not get_platform().is_cuda:
         raise ValueError("--enable-linear-replayssm-spec for Mamba2 requires CUDA.")
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    model_config = model_config_of(server_args)
+    config = mamba2_config(model_config)
+    conv_dtype = mamba2_state_dtype(config).conv
+    if model_config.dtype != torch.bfloat16 or conv_dtype != torch.bfloat16:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires BF16 activations "
+            f"and conv state, got --dtype {model_config.dtype} and "
+            f"SGLANG_MAMBA_CONV_DTYPE {conv_dtype}."
+        )
+    if getattr(config, "num_nextn_predict_layers", 0) and "mamba" in (
+        config.mtp_layers_block_type or []
+    ):
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support MTP "
+            "draft layers with Mamba mixers yet."
+        )
     if pp_spec_stable_rows_enabled():
         raise ValueError(
             "--enable-linear-replayssm-spec for Mamba2 does not support "

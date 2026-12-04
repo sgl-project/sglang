@@ -1197,11 +1197,6 @@ class KVCacheConfigurator:
             layer_ids = tuple(i for i in cache_params.layers if start <= i < end)
             geometry = StateGeometry.of(cache_params)
             mamba = get_exec().mamba
-            if self._mamba2_replayssm_spec():
-                raise ValueError(
-                    "--enable-linear-replayssm-spec for Mamba2 models does not "
-                    "support --enable-unified-memory yet."
-                )
             replay_spec = mamba.enable_linear_replayssm_spec and (
                 self.hybrid_gdn_config is not None or self.hybrid_kda_config is not None
             )

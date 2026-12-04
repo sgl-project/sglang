@@ -136,11 +136,12 @@ class BaseLinearStateParams(ABC):
         conv_b = self.dtype.conv.itemsize
         fp32_b = 4
         if self.is_mamba2_ssd:
+            bf16_b = torch.bfloat16.itemsize
             per_layer = (
                 record_len
                 * (
-                    hv * v_dim * conv_b
-                    + self.mamba2_local_groups * k_dim * conv_b
+                    hv * v_dim * bf16_b
+                    + self.mamba2_local_groups * k_dim * bf16_b
                     + hv * fp32_b
                 )
                 + fp32_b  # int32 cursor

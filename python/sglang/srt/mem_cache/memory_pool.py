@@ -673,12 +673,12 @@ class MambaPool:
         lead = (num_mamba_layers, num_slots)
         x_ring = torch.zeros(
             lead + (hv, ring_len, v_dim),
-            dtype=cache_params.dtype.conv,
+            dtype=torch.bfloat16,
             device=self.device,
         )
         b_ring = torch.zeros(
             lead + (cache_params.mamba2_local_groups, ring_len, k_dim),
-            dtype=cache_params.dtype.conv,
+            dtype=torch.bfloat16,
             device=self.device,
         )
         dt_ring = torch.zeros(
@@ -833,11 +833,6 @@ class MambaPool:
                     raise ValueError(
                         "--enable-linear-replayssm-spec for Mamba2 requires a "
                         f"linear draft chain, got topk={speculative_eagle_topk}."
-                    )
-                if conv_dtype != torch.bfloat16:
-                    raise ValueError(
-                        "--enable-linear-replayssm-spec for Mamba2 requires BF16 "
-                        f"activations, got {conv_dtype}."
                     )
                 replayssm_rawv, replayssm_rawk, replayssm_g, replayssm_cursor = (
                     self._allocate_mamba2_replay_ring(

@@ -797,10 +797,17 @@ class MambaMixer2(torch.nn.Module):
         return "mamba2"
 
 
-def mamba2_A_by_layer(model: nn.Module) -> List[torch.Tensor]:
-    """Each Mamba2 mixer's ``A``, in mamba pool layer order."""
-    params = model.__dict__.get("_mamba2_A_by_layer")
+def mamba2_A_by_layer(model: nn.Module, layer_ids: List[int]) -> List[torch.Tensor]:
+    """The ``A`` of each layer in ``layer_ids``, read from its Mamba2 mixer."""
+    cache = model.__dict__.setdefault("_mamba2_A_by_layer", {})
+    key = tuple(layer_ids)
+    params = cache.get(key)
     if params is None:
-        params = [m.A for m in model.modules() if isinstance(m, MambaMixer2)]
-        model.__dict__["_mamba2_A_by_layer"] = params
+        by_id = {
+            m.layer_id: m.mixer.A
+            for m in model.modules()
+            if isinstance(getattr(m, "mixer", None), MambaMixer2)
+        }
+        params = [by_id[i] for i in layer_ids]
+        cache[key] = params
     return params
