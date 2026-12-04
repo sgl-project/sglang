@@ -244,6 +244,7 @@ class TestDecodeSessionPlacement(CustomTestCase):
                 controller = DataParallelController.__new__(DataParallelController)
                 controller.workers = [Mock(), Mock()]
                 controller._active_workers = [0, 1]
+                controller._draining_slots = set()
                 controller.dp_budget = DPBudget(2)
                 controller.dp_budget.total_tokens = [220000, 50000]
                 controller.dp_budget.total_requests = [2, 1]
@@ -288,6 +289,7 @@ class TestDecodeSessionPlacement(CustomTestCase):
         controller = DataParallelController.__new__(DataParallelController)
         controller.workers = [Mock(), Mock()]
         controller._active_workers = [0, 1]
+        controller._draining_slots = set()
         controller.dp_budget = DPBudget(2)
         controller.decode_sessions = DecodeSessionPlacement(2)
         req = SimpleNamespace(
@@ -304,7 +306,11 @@ class TestDecodeSessionPlacement(CustomTestCase):
             req.routed_dp_rank = None
             controller.decode_session_tokens_scheduler(req)
             send.assert_called_once_with(controller.workers[1], req)
-        self.assertEqual(controller.dp_budget.total_requests, [0, 2])
+            controller._draining_slots = {1}
+            send.reset_mock()
+            controller.decode_session_tokens_scheduler(req)
+            send.assert_called_once_with(controller.workers[0], req)
+        self.assertEqual(controller.dp_budget.total_requests, [1, 2])
 
 
 if __name__ == "__main__":

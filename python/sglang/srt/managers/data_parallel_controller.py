@@ -1064,6 +1064,9 @@ class DataParallelController:
 
     def decode_session_tokens_scheduler(self, req: Req):
         already_sent = self.maybe_external_dp_rank_routing(req)
+        active = self._routable_workers()
+        if not active:
+            raise DPRoutingUnavailable("No active DP workers are available for routing.")
         input_tokens = len(
             req.input_ids if req.input_ids is not None else req.input_embeds
         )
@@ -1075,7 +1078,7 @@ class DataParallelController:
             key,
             input_tokens,
             output_tokens,
-            self._active_workers,
+            active,
             self.dp_budget.total_tokens,
             self.dp_budget.total_requests,
             self.dp_budget.capacity,
