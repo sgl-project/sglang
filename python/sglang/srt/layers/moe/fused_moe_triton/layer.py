@@ -54,6 +54,8 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
+    is_w4a4_mxfp4_megamoe_enabled,
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
@@ -78,7 +80,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_weight
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_global_dwdp_manager,
     get_parallel,
     get_server_args,
@@ -459,7 +460,7 @@ class FusedMoE(torch.nn.Module):
         self.serves_fused_mxfp4 = serves_fused_mxfp4
         self.layer_name = prefix
         self.layer_id = layer_id
-        self.is_draft = get_flags().moe.in_speculative_scope
+        self.is_draft = is_draft_moe_model()
         self.uses_expert_location = uses_expert_location and not self.is_draft
         self.top_k = top_k
         self.hidden_size = hidden_size
@@ -504,8 +505,8 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_weights_built = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
-        # Read at construction: draft_model_build_scope applies the draft's own value.
-        self._mega_moe_w4a4 = get_exec().moe.enable_w4a4_mxfp4_megamoe
+        # Read at construction: the model's MoE choices carry the draft's own value.
+        self._mega_moe_w4a4 = is_w4a4_mxfp4_megamoe_enabled()
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
         self._pending_fp8_shared_scales: dict[tuple[int, str], torch.Tensor] = {}
 
