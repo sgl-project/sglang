@@ -143,6 +143,74 @@ class TestIndexerTopkNpuSupport(CustomTestCase):
                     device="cuda",
                 )
 
+    def test_cp_gt_1_rejects_indexer_topk_capturer_even_at_attn_tp_1(self):
+        parallel = SimpleNamespace(
+            attn_tp_size=1,
+            attn_dp_enabled=False,
+            attn_dcp_size=1,
+            attn_cp_size=2,
+        )
+        with (
+            mock.patch.object(indexer_topk_mod, "get_parallel", return_value=parallel),
+            mock.patch.object(indexer_topk_mod, "is_hip", return_value=False),
+        ):
+            with self.assertRaisesRegex(AssertionError, "attn_cp_size 1"):
+                indexer_topk_mod.IndexerTopkCapturer(
+                    num_tokens=32,
+                    num_indexer_layers=1,
+                    index_topk=8,
+                    max_running_requests=4,
+                    device="cuda",
+                )
+
+    def test_non_dsa_model_rejects_plain_tp_indexer_topk_capturer(self):
+        config = _model_config("DeepseekV4ForCausalLM")
+        parallel = SimpleNamespace(
+            attn_tp_size=2,
+            attn_dp_enabled=False,
+            attn_dcp_size=1,
+            attn_cp_size=1,
+        )
+        with (
+            mock.patch.object(
+                indexer_topk_mod, "get_exec", return_value=self._enabled_exec()
+            ),
+            mock.patch.object(indexer_topk_mod, "get_parallel", return_value=parallel),
+            mock.patch.object(indexer_topk_mod, "is_hip", return_value=False),
+        ):
+            with self.assertRaisesRegex(AssertionError, "rank-0 top-k broadcast"):
+                indexer_topk_mod.create_indexer_capturer(
+                    model_config=config,
+                    num_tokens=32,
+                    max_running_requests=4,
+                    device="cuda",
+                )
+
+    def test_disabled_chunked_prefill_rejects_indexer_topk_capturer(self):
+        parallel = SimpleNamespace(
+            attn_tp_size=1,
+            attn_dp_enabled=True,
+            attn_dcp_size=1,
+            attn_cp_size=1,
+        )
+        with (
+            mock.patch.object(indexer_topk_mod, "get_parallel", return_value=parallel),
+            mock.patch.object(indexer_topk_mod, "is_hip", return_value=False),
+            mock.patch.object(
+                indexer_topk_mod,
+                "get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=-1),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "chunked_prefill_size > 0"):
+                indexer_topk_mod.IndexerTopkCapturer(
+                    num_tokens=32,
+                    num_indexer_layers=1,
+                    index_topk=8,
+                    max_running_requests=64,
+                    device="cuda",
+                )
+
 
 class TestKimiIndexerSlots(CustomTestCase):
     def test_capture_and_output_store_splits_use_compact_slots(self):

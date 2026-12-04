@@ -9,6 +9,7 @@ from sglang.srt.configs.model_config import (
     ModelConfig,
     get_dsa_index_kpool,
     get_num_indexer_layers,
+    is_deepseek_dsa,
     kimi_indexer_layer_ids,
 )
 from sglang.srt.runtime_context import (
@@ -33,6 +34,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         max_running_requests: int,
         device: str,
         layer_ids: Optional[list[int]] = None,
+        supports_tp_broadcast: bool = True,
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
@@ -44,21 +46,32 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         )
 
         # Plain TP attention runs the replicated indexer over the whole batch on every
-        # rank, so each rank's capture is already complete; attention TP inside DP
-        # attention would need a gather that is not implemented.
+        # rank and broadcasts rank 0's top-k; attention TP inside DP attention and
+        # attention CP (interleaved token rows across ranks) would need gathers that
+        # are not implemented.
         parallel = get_parallel()
-        assert parallel.attn_tp_size == 1 or (
-            device == "cuda"
-            and not is_hip()
-            and not parallel.attn_dp_enabled
-            and parallel.attn_dcp_size == 1
-            and parallel.attn_cp_size == 1
+        assert parallel.attn_cp_size == 1 and (
+            parallel.attn_tp_size == 1
+            or (
+                supports_tp_broadcast
+                and device == "cuda"
+                and not is_hip()
+                and not parallel.attn_dp_enabled
+                and parallel.attn_dcp_size == 1
+            )
         ), (
-            "IndexerTopkCapturer supports DP attention with attn_tp_size 1 or plain CUDA TP attention"
+            "IndexerTopkCapturer supports attn_cp_size 1 with DP attention (attn_tp_size 1) "
+            "or plain CUDA TP attention on DSA models with rank-0 top-k broadcast"
         )
 
         # The output rank stores one local batch. Other ranks still participate in the top-k broadcast.
-        max_batch_size = max(get_schedule().chunked_prefill_size, max_running_requests)
+        chunked_prefill_size = get_schedule().chunked_prefill_size
+        if chunked_prefill_size <= 0:
+            raise ValueError(
+                "IndexerTopkCapturer requires chunked prefill (chunked_prefill_size > 0) "
+                "to bound the device capture buffer."
+            )
+        max_batch_size = max(chunked_prefill_size, max_running_requests)
 
         super().__init__(
             num_tokens=num_tokens,
@@ -82,6 +95,21 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             else self._stream_of_layer[layer_id]
         )
         super().capture(layer_id=stream, topk_indices=topk_indices)
+
+    def mirror_previous_layer(self, layer_id: int, num_tokens: int) -> None:
+        """Mirror the previous stream's captured rows into layer_id's slot (skip_topk reuse)."""
+        if self.device_cache is None or layer_id <= 0 or num_tokens <= 0:
+            return
+        if self._stream_of_layer is None:
+            src_stream, dst_stream = layer_id - 1, layer_id
+        else:
+            dst_stream = self._stream_of_layer[layer_id]
+            if dst_stream <= 0:
+                return
+            src_stream = dst_stream - 1
+        self.device_cache.buffer[:num_tokens, dst_stream, :] = self.device_cache.buffer[
+            :num_tokens, src_stream, :
+        ]
 
 
 def get_global_indexer_capturer() -> Optional[IndexerTopkCapturer]:
@@ -148,6 +176,7 @@ def create_indexer_capturer(
         )
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     layer_ids = kimi_indexer_layer_ids(hf_text_config)
+    supports_tp_broadcast = layer_ids is not None or is_deepseek_dsa(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
     return _create_indexer_capturer_raw(
         enable=enable,
@@ -157,6 +186,7 @@ def create_indexer_capturer(
         max_running_requests=max_running_requests,
         device=device,
         layer_ids=layer_ids,
+        supports_tp_broadcast=supports_tp_broadcast,
     )
 
 
@@ -168,6 +198,7 @@ def _create_indexer_capturer_raw(
     max_running_requests: int,
     device: str,
     layer_ids: Optional[list[int]] = None,
+    supports_tp_broadcast: bool = True,
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
@@ -186,4 +217,5 @@ def _create_indexer_capturer_raw(
         max_running_requests=max_running_requests,
         device=device,
         layer_ids=layer_ids,
+        supports_tp_broadcast=supports_tp_broadcast,
     )

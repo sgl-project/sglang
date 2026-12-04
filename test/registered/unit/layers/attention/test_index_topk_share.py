@@ -260,5 +260,23 @@ def test_mha_runs_indexer_for_rollout_capture_without_mtp_seed():
         assert indexer.call_args.kwargs["return_indices"] is (capturer is not None)
 
 
+def test_mha_skip_topk_layer_mirrors_previous_captured_rows():
+    from sglang.srt.state_capturer.base import BaseDeviceCache
+    from sglang.srt.state_capturer.indexer_topk import IndexerTopkCapturer
+
+    capturer = object.__new__(IndexerTopkCapturer)
+    capturer._stream_of_layer = None
+    capturer.device_cache = BaseDeviceCache(
+        max_batch_size=4, num_layers=3, topk_size=4, device="cpu", name="test"
+    )
+    producer_rows = torch.tensor([[0, 1, -1, -1], [0, 1, 2, -1]], dtype=torch.int32)
+    capturer.capture(layer_id=1, topk_indices=producer_rows)
+    capturer.mirror_previous_layer(layer_id=2, num_tokens=2)
+    torch.testing.assert_close(
+        capturer.device_cache.buffer[:2, 2, :],
+        producer_rows,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
