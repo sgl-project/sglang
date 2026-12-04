@@ -3509,7 +3509,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
-            elif st in (StateType.DRAFT_RING, StateType.REQUEST_ROW):
+            elif st in (
+                StateType.DRAFT_RING,
+                StateType.CORRECTOR_RING,
+                StateType.REQUEST_ROW,
+            ):
                 # PP stages without the draft register empty components.
                 if not src_ptrs or not dst_ptrs:
                     continue
@@ -3528,7 +3532,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         f"prefill={len(src_indices)}, dst={len(dst_indices)}"
                     )
                 if len(src_ptrs) != len(dst_ptrs) or src_lens != dst_lens:
-                    raise RuntimeError(f"{st} draft ring buffer layout mismatch")
+                    raise RuntimeError(f"{st} buffer layout mismatch")
                 if st == StateType.DRAFT_RING:
                     src_indices, dst_indices = draft_kv_ring_row_pairs(
                         src_indices, dst_indices

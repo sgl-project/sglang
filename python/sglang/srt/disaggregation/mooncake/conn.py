@@ -113,6 +113,7 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.QSA_PENDING,
         StateType.QSA_COMPRESSED,
         StateType.DRAFT_RING,
+        StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
     }
 )
@@ -2699,6 +2700,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.QSA_COMPRESSED,
             StateType.SWA_RING,
             StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.BLOCK_SCALE,
@@ -2713,6 +2715,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.QSA_COMPRESSED,
             StateType.SWA_RING,
             StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
@@ -2856,9 +2859,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     or rc
                 )
             elif self._is_generic_kvcache_state_type(st):
-                if st in (StateType.DRAFT_RING, StateType.REQUEST_ROW) and not (
-                    src_keys and dst_keys
-                ):
+                if st in (
+                    StateType.DRAFT_RING,
+                    StateType.CORRECTOR_RING,
+                    StateType.REQUEST_ROW,
+                ) and not (src_keys and dst_keys):
                     # A side without the draft (a PP stage, or a peer whose
                     # draft KV ring resolved off) registered empty slots.
                     continue
