@@ -176,6 +176,7 @@ class PrefillMetadata:
     multi_item_params: Optional[MultiItemScoringParams] = None
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
+    ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -374,6 +375,7 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_backend = "fa2"
 
         self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
@@ -615,10 +617,35 @@ class FlashInferAttnBackend(AttentionBackend):
             )
 
         # Create indices updater
+        self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
+        if (
+            not skip_prefill
+            and fmha_backend == "cutlass"
+            and self.is_dllm_model
+            and not self.use_paged
+            and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+        ):
+            # CUTLASS replanning replaces captured buffers; keep it for eager prefill.
+            self.dllm_graph_ragged_wrappers = [
+                BatchPrefillWithRaggedKVCacheWrapper(
+                    self.workspace_buffer, "NHD", backend="fa2"
+                )
+                for _ in range(self.num_wrappers)
+            ]
+
         if not skip_prefill:
             self.indices_updater_prefill = FlashInferIndicesUpdaterPrefill(
                 model_runner, self
             )  # for verify
+            self.dllm_graph_indices_updater_prefill = self.indices_updater_prefill
+            if self.dllm_graph_ragged_wrappers is not self.prefill_wrappers_ragged:
+                self.dllm_graph_indices_updater_prefill = (
+                    FlashInferIndicesUpdaterPrefill(
+                        model_runner,
+                        self,
+                        ragged_wrappers=self.dllm_graph_ragged_wrappers,
+                    )
+                )
         self.indices_updater_decode = FlashInferIndicesUpdaterDecode(model_runner, self)
 
         # Other metadata
@@ -929,7 +956,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_dllm_extend():
-            self.indices_updater_prefill.update(
+            self.dllm_graph_indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
@@ -1250,7 +1277,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.req_to_token_pool.row_width,),
+                (max_num_tokens * self.max_kv_len,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -1284,7 +1311,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if not self.skip_prefill:
             self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.req_to_token_pool.row_width),
+                (max_num_tokens * self.max_kv_len),
                 dtype=torch.uint8,
                 device="cuda",
             )
@@ -1409,7 +1436,7 @@ class FlashInferAttnBackend(AttentionBackend):
         captured bucket. The request-slot count is fixed at capture (the
         runner pads real batches up to it with zero-length sentinel
         requests); kv indices cover up to num_slots sequences of
-        req_to_token_row_width.
+        max_kv_len.
         """
         device = self.workspace_buffer.device
         self.full_cg_prefill_req_slots = num_slots
@@ -1444,7 +1471,7 @@ class FlashInferAttnBackend(AttentionBackend):
         # indices; size the fixed buffer for the worst case.
         self.full_cg_prefill_kv_indices = [
             torch.zeros(
-                (num_slots * self.req_to_token_pool.row_width + 256,),
+                (num_slots * self.max_kv_len + 256,),
                 dtype=torch.int32,
                 device=device,
             )
@@ -1490,7 +1517,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
                 self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
-                prefill_wrappers, forward_mode.is_dllm_extend(), False
+                prefill_wrappers,
+                forward_mode.is_dllm_extend() and not self.use_paged,
+                False,
+                ragged_wrappers=(
+                    self.dllm_graph_ragged_wrappers
+                    if forward_mode.is_dllm_extend()
+                    else None
+                ),
             )
         elif forward_mode.is_draft_extend_v2():
             # Draft-extend: causal paged prefill over the full sequence (no mask).
@@ -1649,7 +1683,10 @@ class FlashInferAttnBackend(AttentionBackend):
             if not self.is_dllm_model and layer.attn_type == AttentionType.ENCODER_ONLY:
                 save_kv_cache = False
 
-            prefill_wrapper_ragged = self.prefill_wrappers_ragged[wrapper_idx]
+            ragged_wrappers = (
+                self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
+            )
+            prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
             if self.forward_metadata.extend_no_prefix:
                 # NOTE: FlashInfer currently has limitations with head_dim = 32 or other dimensions
                 # The FlashInfer head_dim limitation itself is tracked here:
@@ -2092,7 +2129,13 @@ class FlashInferIndicesUpdaterDecode:
 
 
 class FlashInferIndicesUpdaterPrefill:
-    def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
+    def __init__(
+        self,
+        model_runner: ModelRunner,
+        attn_backend: FlashInferAttnBackend,
+        *,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+    ):
         # Parse Constants
         # Plan with the max per-layer head count: FlashInfer bakes num_qo_heads
         # into the plan, and layers running more heads than planned are
@@ -2115,7 +2158,11 @@ class FlashInferIndicesUpdaterPrefill:
         self.qo_indptr = attn_backend.qo_indptr
         self._swa_kv_pool = attn_backend._swa_kv_pool
         self._swa_space = attn_backend._swa_space
-        self.prefill_wrappers_ragged = attn_backend.prefill_wrappers_ragged
+        self.prefill_wrappers_ragged = (
+            attn_backend.prefill_wrappers_ragged
+            if ragged_wrappers is None
+            else ragged_wrappers
+        )
 
         # Dispatch the update function
         if self.attn_backend.dispatch_reason == WrapperDispatch.SLIDING_WINDOW:
@@ -2730,7 +2777,7 @@ class FlashInferMultiStepDraftBackend:
             )
 
         # Cached variables for generate_draft_decode_kv_indices
-        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.attn_backends[0].max_kv_len
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
@@ -2770,7 +2817,7 @@ class FlashInferMultiStepDraftBackend:
         # Blocks from the length sum (upper bound on the longest live row),
         # capped by the draft window, not from the table width.
         num_token_blocks = spec_kv_index_token_blocks(
-            table_width=self.req_to_token_pool.row_width,
+            table_width=self.max_kv_len,
             kv_lens_sum=seq_lens_sum,
             batch_size=num_seqs,
             base_programs=self.speculative_num_steps * num_seqs * self.topk,
@@ -2895,7 +2942,7 @@ class FlashInferMultiStepDraftBackend:
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         kv_indices_width = draft_kv_indices_buffer_width(
-            forward_batch.batch_size, self.topk, self.req_to_token_pool.row_width
+            forward_batch.batch_size, self.topk, self.max_kv_len
         )
         kv_indices = torch.empty(
             (self.speculative_num_steps, kv_indices_width),
@@ -2941,9 +2988,9 @@ class FlashInferMultiStepDraftBackend:
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         # generate_draft_decode_kv_indices packs topk per-branch sequences per row,
         # so the row needs the topk factor -- same as the eager init_forward_metadata
-        # (batch_size * topk * req_to_token_row_width). Dropping it overflows the buffer.
+        # (batch_size * topk * max_kv_len). Dropping it overflows the buffer.
         kv_indices_width = draft_kv_indices_buffer_width(
-            max_bs, self.topk, self.req_to_token_pool.row_width
+            max_bs, self.topk, self.max_kv_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
             (self.speculative_num_steps, kv_indices_width),

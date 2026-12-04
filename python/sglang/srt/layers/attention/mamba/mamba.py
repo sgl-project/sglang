@@ -574,7 +574,9 @@ class MambaMixer2(torch.nn.Module):
                 and metadata.track_conv_indices is not None
             ):
                 x_to_track = x[:, metadata.track_conv_indices].transpose(0, 1)
-                conv_state[metadata.conv_states_mask_indices] = x_to_track
+                conv_state[metadata.conv_states_mask_indices] = x_to_track.to(
+                    conv_state.dtype
+                )
             ccfn = (
                 causal_conv1d_fn
                 if not use_triton_causal_conv
@@ -770,7 +772,3 @@ class MambaMixer2(torch.nn.Module):
             output[:padded_num_tokens].copy_(mixer_out)
 
         return mixer_out, intermediate_states, track_states
-
-    @property
-    def mamba_type(self) -> str:
-        return "mamba2"

@@ -12,9 +12,10 @@ import torch
 from test_npu_flash_mla import mod
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 SOURCE = Path(__file__).resolve().parents[5] / "python/sglang/srt"
 
@@ -61,6 +62,8 @@ def backend():
     obj.req_to_token_pool = SimpleNamespace(
         req_to_token=obj.req_to_token, row_width=512
     )
+    obj.max_kv_len = 512
+    obj.max_num_pages = 4
     obj.graph_metadata = {"block_tables": torch.zeros(2, 4, dtype=torch.int32)}
     obj.token_to_kv_pool = SimpleNamespace(
         get_key_buffer=Mock(return_value=torch.zeros(8, 128, 32)),
@@ -84,7 +87,9 @@ def batch(lengths=(127, 0)):
         extend_seq_lens=None,
         extend_seq_lens_cpu=[],
         spec_algorithm=SimpleNamespace(
-            is_dflash=lambda: False, is_dflash_family=lambda: True
+            is_dflash=lambda: False,
+            is_dflash_family=lambda: True,
+            uses_block_verify=lambda: True,
         ),
         spec_info=SimpleNamespace(
             draft_token_num=7, spec_input_type=mod.SpecInputType.DFLASH_VERIFY
@@ -293,6 +298,7 @@ def test_draft_preserves_cpu_lengths_unless_backend_opts_out(
         verify_window=window,
         bs=1,
         embed_module=lambda x: torch.zeros(1, 7, 16),
+        sampling_info=SamplingBatchInfo.greedy(1, vocab_size=8, device="cpu"),
     )
     if needs_cpu and mirror is None:
         with pytest.raises(RuntimeError, match="batch.seq_lens_cpu"):
