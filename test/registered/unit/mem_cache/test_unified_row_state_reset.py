@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
@@ -297,7 +297,10 @@ class TestStaticRowStateReset(CustomTestCase):
             speculative_num_draft_tokens=3,
             enable_linear_replayssm_spec=True,
         )
-        allocator = SimpleNamespace(storage=None, state=table.state)
+        pool = SimpleNamespace(reset_request_rows=lambda rows: None)
+        allocator = SimpleNamespace(
+            storage=None, state=table.state, get_kvcache=lambda: pool
+        )
         return table, allocator
 
     def _reuse_dirty_row(self, table, allocator):
