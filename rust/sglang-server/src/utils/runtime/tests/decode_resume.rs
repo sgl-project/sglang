@@ -498,3 +498,93 @@ fn grpc_resume_replay_limit_records_error_and_reclaims_slot() {
         rt.request_shutdown();
     });
 }
+
+#[test]
+fn grpc_resume_terminal_replays_after_disconnect_and_ack_is_idempotent() {
+    run(async {
+        let (rt, address) = decode(Limits {
+            executions: 1,
+            ..Limits::default()
+        });
+        let mut client = connect_grpc(address).await;
+        let mut stream = client
+            .generate(request("terminal-replay"))
+            .await
+            .unwrap()
+            .into_inner();
+        let lease = attached(&mut stream, 0).await;
+        let rid = only_generate(&rt);
+        emit(&rt, &rid, &[], false);
+        assert_eq!(next_frame(&mut stream, 1).await, (vec![], false));
+        confirm(&mut client, &lease, 1).await;
+        emit(&rt, &rid, &[11, 12], true);
+        assert_eq!(next_frame(&mut stream, 2).await, (vec![11, 12], true));
+        drop(stream);
+        drop(client);
+        let mut next = connect_grpc(address).await;
+        let mut stream = next
+            .resume_generate(resume(&lease, 1))
+            .await
+            .unwrap()
+            .into_inner();
+        let lease = attached(&mut stream, 1).await;
+        assert_eq!(next_frame(&mut stream, 2).await, (vec![11, 12], true));
+        drop(next.ack_generation(ack(&lease, 2)).await.unwrap());
+        assert!(stream.message().await.unwrap().is_none());
+        let mut empty = next
+            .resume_generate(resume(&lease, 2))
+            .await
+            .unwrap()
+            .into_inner();
+        let lease = attached(&mut empty, 2).await;
+        assert!(empty.message().await.unwrap().is_none());
+        confirm(&mut next, &lease, 2).await;
+        no_scheduler_messages(&rt);
+        rt.request_shutdown();
+    });
+}
+
+#[test]
+fn grpc_resume_timeout_and_current_lease_abort_are_terminal() {
+    run(async {
+        let (rt, address) = decode(Limits {
+            execution_timeout: Duration::from_millis(700),
+            ..Limits::default()
+        });
+        let mut client = connect_grpc(address).await;
+        let mut stream = client
+            .generate(request("abort-with-lease"))
+            .await
+            .unwrap()
+            .into_inner();
+        let lease = attached(&mut stream, 0).await;
+        let rid = only_generate(&rt);
+        assert!(
+            client
+                .abort(proto::AbortRequest {
+                    lease: Some(lease.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .success
+        );
+        expect_terminal_error(&mut stream, 1, "CANCELLED").await;
+        assert_eq!(next_scheduler_message(&rt), ("AbortReq".into(), rid));
+        confirm(&mut client, &lease, 1).await;
+
+        let mut stream = client
+            .generate(request("producer-timeout"))
+            .await
+            .unwrap()
+            .into_inner();
+        let lease = attached(&mut stream, 0).await;
+        let rid = only_generate(&rt);
+        expect_terminal_error(&mut stream, 1, "DEADLINE_EXCEEDED").await;
+        assert_eq!(next_scheduler_message(&rt), ("AbortReq".into(), rid));
+        confirm(&mut client, &lease, 1).await;
+        no_scheduler_messages(&rt);
+        rt.request_shutdown();
+    });
+}

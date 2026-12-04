@@ -314,6 +314,14 @@ impl RetainedGenerations {
             return Err(status);
         }
         let subscription = self.attach(entry, id)?;
+        tracing::debug!(
+            rank = self.dp_rank,
+            fence = subscription.fence,
+            sequence = subscription.cursor,
+            replay_bytes = state.bytes,
+            slots = state.occupied_slots,
+            "resumed Decode subscription"
+        );
         Ok(subscription.into_stream())
     }
 
@@ -347,6 +355,16 @@ impl RetainedGenerations {
             state.occupied_slots -= 1;
         }
         state.bytes -= released;
+        if tombstone {
+            tracing::debug!(
+                rank = self.dp_rank,
+                fence,
+                sequence = through,
+                replay_bytes = state.bytes,
+                slots = state.occupied_slots,
+                "acknowledged retained Decode terminal"
+            );
+        }
         Ok(through)
     }
 
@@ -670,6 +688,14 @@ impl Drop for Subscription {
             && !entry.finished
         {
             entry.expires_at = Some(Instant::now() + self.store.limits.disconnect_lease);
+            tracing::debug!(
+                rank = self.store.dp_rank,
+                fence = self.fence,
+                sequence = entry.acknowledged,
+                replay_bytes = state.bytes,
+                slots = state.occupied_slots,
+                "detached Decode subscription"
+            );
         }
     }
 }
