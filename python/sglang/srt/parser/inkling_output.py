@@ -31,8 +31,8 @@ _CALL_HEAD = re.compile(
     r'[ \t\n\r]*\{[ \t\n\r]*"name"[ \t\n\r]*:[ \t\n\r]*("(?:[^"\\]|\\.)*")'
     r'[ \t\n\r]*,[ \t\n\r]*"args"[ \t\n\r]*:[ \t\n\r]*(?=\{)'
 )
-# Arbitrary, far above real tool names; a call whose head runs longer arrives whole,
-# which bounds the head match that rescans the payload each step.
+# Arbitrary, far above real tool names. Bounds how long an unmatched head is rescanned;
+# a call whose head is still unmatched past this many characters arrives whole.
 _MAX_CALL_HEAD_CHARS = 1024
 
 
