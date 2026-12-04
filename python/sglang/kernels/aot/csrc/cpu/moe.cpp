@@ -937,7 +937,8 @@ at::Tensor fused_experts_cpu(
       moe_comp_method == CPUQuantMethod::INT4 &&
       moe_int4_use_w4a16(st == at::kBFloat16, K / w1_scale.value().size(2), M * topk, E);
   if (use_w4a16) {
-    // bf16 A tile (the int4 term above counts one byte per element) and the bf16 weight cache
+    // The generic term above reserves BLOCK_M * K bytes per thread for an int8 A tile; the bf16 A tile needs twice
+    // that, so add the other BLOCK_M * K bytes here, plus the bf16 ic0 buffer and the bf16 weight cache.
     buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * BLOCK_M * K +
                           num_threads * moe_int4_w4a16_cache_elems(N, K) * int64_t(sizeof(at::BFloat16));
   } else if (moe_comp_method == CPUQuantMethod::INT4) {

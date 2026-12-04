@@ -515,7 +515,7 @@ class TestFusedExperts:
     @pytest.mark.parametrize("E", [8])
     @pytest.mark.parametrize("topk", [4])
     @pytest.mark.parametrize("activation", ["silu", "gelu"])
-    @pytest.mark.parametrize("group_size", [128, 32])
+    @pytest.mark.parametrize("group_size", [128, 64, 32])
     def test_int4_moe(self, M, N, K, E, topk, activation, group_size):
         a = torch.rand(M, K, dtype=dtype) / math.sqrt(K)
 
