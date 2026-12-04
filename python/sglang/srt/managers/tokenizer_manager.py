@@ -221,7 +221,10 @@ from sglang.srt.sampling.custom_logit_processor import (
     supports_sampling_mask,
 )
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    validate_custom_params,
+)
 from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
 from sglang.srt.server_args import (
     PortArgs,
@@ -656,28 +659,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
-    _engine_state_changed_callback: Optional[Callable[[], None]] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
-
-    def _notify_engine_state_changed(self) -> None:
-        callback = self._engine_state_changed_callback
-        if callback is None:
-            return
-        try:
-            callback()
-        except Exception:
-            logger.exception("Engine-state change callback failed")
 
     def _set_engine_state_field(self, name: str, value: Any) -> None:
         if value == getattr(self, name, None):
             return
         setattr(self, name, value)
-        self._notify_engine_state_changed()
-
-    def set_engine_state_changed_callback(self, callback: Callable[[], None]) -> None:
-        self._engine_state_changed_callback = callback
 
     @property
     def server_status(self):
@@ -2014,6 +2003,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # The forward indexes the prompt's hidden states with these positions;
         # an empty list or an out-of-range position crashes it.
         indices = obj.token_indices_to_pool
+        delimiters = obj.multi_item_delimiter_indices
+        if indices is not None or delimiters is not None:
+            session_params = (
+                obj.session_params if isinstance(obj, GenerateReqInput) else None
+            )
+            session_id = (
+                session_params.get("id")
+                if isinstance(session_params, dict)
+                else (
+                    session_params.id
+                    if isinstance(session_params, SessionParams)
+                    else None
+                )
+            )
+            if session_id is not None:
+                raise ValueError(
+                    "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                    "are not supported with sessions."
+                )
         if indices is None:
             return
         # Only a prompt-only request reads these positions; any other request
@@ -2077,6 +2085,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs["watermark"] = obj.watermark
         if isinstance(obj, GenerateReqInput) and obj.max_thinking_tokens is not None:
             sampling_kwargs = dict(sampling_kwargs)
+            # Checked before the merge: dict() would turn [] into {} and a list of
+            # pairs into an object, so verify() would never see the original value.
+            validate_custom_params(sampling_kwargs.get("custom_params"))
             custom_params = dict(sampling_kwargs.get("custom_params") or {})
             custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
