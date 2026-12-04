@@ -2016,8 +2016,8 @@ If the value is int8, you must also set the environment variable:DEEP_NORMAL_MOD
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-hierarchical-cache`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`False`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>bool flag<br/> (set to enable).<br/> Currently, mamba cache is not supported.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3 Series</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Boolean flag. Selected hybrid models support Mamba state caching (see below).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-host-memory-mode`</td>
@@ -2051,20 +2051,20 @@ If the value is int8, you must also set the environment variable:DEEP_NORMAL_MOD
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-io-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`kernel`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`kernel_ascend` (Ascend NPU)<br/> `kernel` (generic default)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`kernel_ascend`,<br/>                     `direct`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-mem-layout`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`layer_first`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`page_first_direct`,<br/>                  `page_first_kv_split`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Model-dependent (see below)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`page_first_direct`,<br/> `page_first_kv_split`,<br/> `layer_first_kv_split`,<br/> `page_first`,<br/> `layer_first`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-storage-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`file`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`file`, `mooncake`, `npu_memcache`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
@@ -2093,6 +2093,20 @@ If the value is int8, you must also set the environment variable:DEEP_NORMAL_MOD
     </tr>
   </tbody>
 </table>
+
+### HiCache defaults on Ascend NPU
+
+The generic defaults for `--hicache-io-backend` and `--hicache-mem-layout` are `kernel` and `page_first`. When you enable HiCache on Ascend NPU, platform initialization selects `kernel_ascend` and resolves the host-memory layout by model.
+
+| Model | Default layout on Ascend NPU | Effect of specifying a layer-first layout |
+| --- | --- | --- |
+| DeepSeek-V4 | `page_first` | `layer_first` stays `layer_first` |
+| Other models using the MLA backend | `page_first_kv_split` | `layer_first` or `layer_first_kv_split` resolves to `layer_first_kv_split` |
+| Other models | `page_first_direct` | The platform selects `page_first_direct` |
+
+The layout and storage backend combinations depend on the model and the features enabled. Leave `--hicache-storage-backend` unset for local L2 caching. For L3, see the configuration for the [local file backend](/docs/advanced_features/hicache_best_practices#deployment-with-local-filesystem-backends), [Mooncake Store](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake), or [Ascend MemCache](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/npu_memcache/README.md).
+
+For Mamba state caching, SGLang includes an [NPU L2 test for Kimi-K3](https://github.com/sgl-project/sglang/blob/main/test/manual/hicache/test_npu_kimi_k3_hicache.py) and an [A3 file-backed L3 test for Qwen3.5-0.8B](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/basic_function/HiCache/test_npu_hicache_mamba.py).
 
 ### ModelSlim KV caches in local CPU memory (L2)
 
@@ -2803,7 +2817,7 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disaggregation-transfer-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`mooncake`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`ascend` (default `mooncake` not supported on NPU, must be specified manually)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`ascend`, `mooncake` (see configuration below)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
     </tr>
     <tr>
@@ -2874,6 +2888,64 @@ To verify an L2 hit, start the server with `--enable-cache-report`. After a pref
     </tr>
   </tbody>
 </table>
+
+### Mooncake backend with TENT and MemFabric
+
+Use Mooncake with TENT and MemFabric to transfer KV cache between prefill and decode services on Ascend NPU. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) on each node and ensure the service process can load the MemFabric library `libmf_smem.so`.
+
+1. Select the Mooncake transfer backend in both the prefill and decode launch commands.
+
+   ```bash
+   --disaggregation-transfer-backend mooncake
+   ```
+
+2. Set the following environment variables before starting each prefill or decode service. See the [Mooncake environment variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables#mooncake-tent-and-memfabric).
+
+   ```bash
+   # Mooncake + TENT + MemFabric
+   export MC_USE_TENT=1
+   export MC_TENT_CONF="/etc/sglang/memfabric_tent.json"
+   export MF_PROTOCOL=device_sdma
+   export MF_TRANSFER_TIMEOUT=10000
+   export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+
+   # Clear transport overrides inherited from older launch environments.
+   unset MC_FORCE_TCP MF_DATA_OP_TYPE SGLANG_MF_SPLIT_PROTOCOLS
+   ```
+
+3. Create the TENT configuration at the absolute path in `MC_TENT_CONF`. Use a path that the service process can read, including when it runs in a container. This example enables only the MemFabric transport.
+
+   ```json
+   {
+     "metadata_type": "p2p",
+     "rpc_server_hostname": "192.0.2.10",
+     "rpc_server_port": 0,
+     "log_level": "info",
+     "transports": {
+       "memfabric": {"enable": true},
+       "ascend_direct": {"enable": false},
+       "rdma": {"enable": false},
+       "tcp": {"enable": false},
+       "shm": {"enable": false},
+       "gds": {"enable": false},
+       "hp_tcp": {"enable": false},
+       "fabric": {"enable": false},
+       "mnnvl": {"enable": false},
+       "nvlink": {"enable": false}
+     },
+     "policy": [{
+       "name": "default_memory",
+       "segment_type": "memory",
+       "transports": ["memfabric"]
+     }]
+   }
+   ```
+
+   Replace the example address `192.0.2.10` with a local IP of the service that peer services can reach. On multiple nodes, set `rpc_server_hostname` to each service's own node or pod IP. With `rpc_server_port` set to `0`, Mooncake selects an available port.
+
+After startup, check the prefill and decode logs for the loaded TENT configuration and `data_op_type=device_sdma`.
+
+To also use Mooncake Store for HiCache L3, set `--hicache-storage-backend mooncake` and configure the [Store connection](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake).
 
 ## Encode prefill disaggregation
 
