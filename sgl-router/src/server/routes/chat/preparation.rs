@@ -5,7 +5,7 @@
 //! chat completions, completions, the native `/generate` endpoint, embeddings,
 //! classify and rerank.
 
-use super::pd_metadata::PrefillMetadata;
+use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
 pub(super) use crate::proxy::grpc::BootstrapFields;
@@ -395,7 +395,11 @@ impl Preprocessor {
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
-                openai: true,
+                layout: if path == CHAT_PATH && fields.return_meta_info {
+                    Layout::OPENAI_META_INFO
+                } else {
+                    Layout::OPENAI
+                },
                 ..PrefillMetadata::default()
             },
         })
@@ -418,7 +422,7 @@ impl Preprocessor {
             request.prefill_metadata = PrefillMetadata {
                 input_logprobs: input_logprobs && !request.fans_out,
                 routed_experts_start,
-                openai: false,
+                layout: Layout::NATIVE,
             };
         }
         Ok(request)
@@ -848,6 +852,8 @@ pub(super) struct RoutingFields {
     routed_experts_start_len: Option<i64>,
     /// The engine may still coerce a value serde cannot read as an integer.
     routed_experts_start_unusable: bool,
+    /// Chat only: the engine moves the tensor into `choices[].meta_info`.
+    return_meta_info: bool,
 }
 
 impl RoutingFields {
@@ -1003,6 +1009,7 @@ enum RequestKey {
     Messages,
     ReturnRoutedExperts,
     RoutedExpertsStartLen,
+    ReturnMetaInfo,
     Other,
 }
 
@@ -1027,6 +1034,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "messages" => RequestKey::Messages,
                     "return_routed_experts" => RequestKey::ReturnRoutedExperts,
                     "routed_experts_start_len" => RequestKey::RoutedExpertsStartLen,
+                    "return_meta_info" => RequestKey::ReturnMetaInfo,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
                         None => RequestKey::Other,
@@ -1102,6 +1110,9 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     let start = routed_experts_start_len(&map.next_value()?);
                     fields.routed_experts_start_unusable = start.is_none();
                     fields.routed_experts_start_len = start;
+                }
+                RequestKey::ReturnMetaInfo => {
+                    fields.return_meta_info = map.next_value::<Value>()? == true;
                 }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
