@@ -5,7 +5,7 @@ import logging
 import os
 import socket
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
@@ -465,8 +465,15 @@ def load_model_with_memory_saver(
                 is_draft_worker=is_draft_worker,
             )
             model = startup_weight_load.prepare()
-        else:
+        elif isinstance(loader, SnapshotLoader):  # it votes after its own load
             model = loader.load_model(
+                model_config=model_config,
+                device_config=device_config,
+            )
+        else:
+            model = _load_and_vote(
+                loader,
+                load_config=load_config,
                 model_config=model_config,
                 device_config=device_config,
             )
@@ -508,13 +515,74 @@ def _prepare_snapshot_load(loader, load_config, model_config, device_config) -> 
             "Overlapped startup weight loading reads a checkpoint, and a snapshot "
             "load reads none: disable it with the weight cache."
         )
+    # An elastic-EP joiner loads beside ranks that are already serving and
+    # enter no vote: it decides alone, as it does after its load
+    # (vote_load_outcome), and its group is not asked for either.
+    alone = get_exec().moe.is_ep_joiner
     pre_load_check(
         loader=loader,
         model_config=model_config,
         checkpoint_id=path_checkpoint_id(),
         device_config=device_config,
-        group=resolve_load_group(load_config.load_group),
+        group=None if alone else resolve_load_group(load_config.load_group),
     )
+
+
+def _load_and_vote(loader, *, load_config, model_config, device_config):
+    """A raw load, then the vote on its outcome (vote_load_outcome)."""
+    model, error = None, None
+    try:
+        model = loader.load_model(
+            model_config=model_config, device_config=device_config
+        )
+    except Exception as e:
+        error = e
+    vote_load_outcome(load_config.load_group, error)
+    return model
+
+
+def run_and_vote(load_group, step) -> None:
+    """Runs one rank-local step and votes on its outcome (#50943 C1), such as
+    an overlapped startup load's finalize."""
+    error = None
+    try:
+        step()
+    except Exception as e:
+        error = e
+    vote_load_outcome(load_group, error)
+
+
+def _voting_group(load_group):
+    """The ranks that vote on a load's outcome, or None for a rank that decides
+    alone: joiners do not vote (their group is not asked for either), and a rank
+    alone has nobody to tell."""
+    from sglang.srt.weight_cache.coordinator import votes_alone
+    from sglang.srt.weight_cache.snapshot_loader import resolve_load_group
+
+    # An elastic-EP joiner loads while the serving ranks do not.
+    if get_exec().moe.elastic_ep_backend == "mooncake" or get_exec().moe.is_ep_joiner:
+        return None
+    group = resolve_load_group(load_group)
+    return None if votes_alone(group) else group
+
+
+def vote_load_outcome(load_group, error: Optional[BaseException]) -> None:
+    """Every rank of a load votes on its outcome right after it (#50943 C1), before
+    any rank runs a collective that follows: a rank that failed casts its error
+    instead of raising first, so every rank stops with one report naming it."""
+    from sglang.srt.weight_cache.coordinator import Ballot, vote
+
+    group = _voting_group(load_group)
+    if group is not None:
+        ballot = Ballot(error=None if error is None else repr(error))
+        try:
+            vote(group=group, ballot=ballot)
+        except Exception as report:
+            if error is not None:
+                raise report from error
+            raise
+    if error is not None:
+        raise error
 
 
 def dist_barrier_after_load(

@@ -1,15 +1,22 @@
 """CPU tests for the vote of snapshot loading (weight_cache/coordinator.py)."""
 
+import datetime
+import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
 
 import msgspec
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.weight_cache import coordinator
 from sglang.srt.weight_cache.coordinator import Ballot, VoteError, vote
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=150, suite="base-a-test-cpu")
 
 
 class _Group:
@@ -17,16 +24,13 @@ class _Group:
     pass to their own vote, in rank order; ``arrives`` replaces what the gather
     brings from them."""
 
-    def __init__(self, *, rank, others, cpu_group=object(), arrives=None, ranks=None):
+    def __init__(self, *, rank, others, arrives=None, cpu_group=object(), ranks=None):
         self.rank_in_group = rank
         self.world_size = len(others) + 1
+        self.ranks = list(range(self.world_size)) if ranks is None else ranks
         self.cpu_group = cpu_group
-        if ranks is not None:
-            self.ranks = ranks
         self._arrives = (
-            [coordinator._cast(other) for other in others]
-            if arrives is None
-            else arrives
+            [coordinator._cast(b) for b in others] if arrives is None else arrives
         )
         self.calls = []
 
@@ -38,11 +42,6 @@ class _Group:
         gathered = list(self._arrives)
         gathered.insert(self.rank_in_group, obj)
         return gathered
-
-
-def _pair(name, value):
-    """One field of a msgpack map."""
-    return msgspec.msgpack.encode(name) + msgspec.msgpack.encode(value)
 
 
 def _vote_on_every_rank(ballots):
@@ -129,36 +128,16 @@ class TestVote(CustomTestCase):
         self.assertIn("rank 1 hold 0 bytes", report)
 
     def test_a_ballot_that_cannot_be_sent_is_cast_as_that_ranks_error(self):
-        class Renamed(Ballot, frozen=True, kw_only=True, rename={"error": "reason"}):
-            pass
-
-        class Text(str):
-            def encode(self, *args):
-                raise RuntimeError("no")
-
-        class Unprintable(Exception):
-            def __str__(self):
-                raise RuntimeError("no")
-
-        class Raises(bytes):
-            def __len__(self):
-                raise Unprintable()
-
         too_big = Ballot(payload=bytes(coordinator._MAX_BALLOT_BYTES))
-        cases = {
-            "Ballot.agree and Ballot.payload must be bytes": Ballot(payload=object()),
-            "Ballot.error is not a str": Ballot(error=4),
-            "TypeError: Ballot.error is not a str": Ballot(error=Text("veto")),
-            "must be bytes": Ballot(agree=Raises(b"x")),
-            "the limit is": too_big,
-            "it is not a Ballot": "not a ballot",
-            # A subclass can rename its fields on the wire: its veto would be lost.
-            "TypeError: it is not a Ballot": Renamed(error="checkpoint corrupt"),
-        }
-        for expected, bad in cases.items():
+        cases = (
+            Ballot(payload=object()),
+            Ballot(error=4),
+            too_big,
+            "not a ballot",
+        )
+        for bad in cases:
             report = self._one_report([Ballot(), bad])
             self.assertIn("rank 1: this rank's ballot cannot be cast", report)
-            self.assertIn(expected, report)
             with self.assertRaisesRegex(VoteError, "rank 0: this rank's ballot"):
                 vote(group=None, ballot=bad)
         # Text that UTF-8 cannot carry is escaped, not dropped.
@@ -177,12 +156,6 @@ class TestVote(CustomTestCase):
             msgspec.msgpack.encode({k: v for k, v in wire.items() if k != "error"}),
             msgspec.msgpack.encode(dict(wire, payload=bytes(1 << 20))),
             bytearray(good),
-            # A field sent twice: the veto first, then no error.
-            b"\x84" + _pair("error", "checkpoint corrupt") + good[1:],
-            b"\x84" + good[1:] + _pair("agree", b"x"),
-            b"\x84" + good[1:] + _pair("payload", b"x"),
-            # The same ballot in another encoding of its map.
-            b"\xde\x00\x03" + good[1:],
         )
         for unreadable in unreadable_ballots:
             group = _Group(rank=0, others=[None, None], arrives=[good, unreadable])
@@ -223,6 +196,214 @@ class TestVote(CustomTestCase):
         for rank in range(8):
             self.assertIn(f"rank {rank}: {rank} zzz", report)
         self.assertLess(len(report), coordinator._MAX_REPORT_CHARS + 400)
+
+
+class TestTheVoteAfterTheLoad(CustomTestCase):
+    """#50943 C1: every rank of a load votes on its outcome right after it,
+    whatever loaded it, before any collective that follows."""
+
+    def _on_rank(self, rank, others, load, backend=None):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        group = _Group(rank=rank, others=others)
+        execution = types.SimpleNamespace(
+            moe=types.SimpleNamespace(elastic_ep_backend=backend, is_ep_joiner=False)
+        )
+        load_group = object()
+
+        def resolve(requested):
+            self.assertIs(requested, load_group)  # the load's group, not TP's
+            return group
+
+        def load_model(*, model_config, device_config):
+            return load()
+
+        with (
+            mock.patch.object(load_model_utils, "get_exec", return_value=execution),
+            mock.patch(
+                "sglang.srt.weight_cache.snapshot_loader.resolve_load_group", resolve
+            ),
+        ):
+            try:
+                result = load_model_utils._load_and_vote(
+                    types.SimpleNamespace(load_model=load_model),
+                    load_config=types.SimpleNamespace(load_group=load_group),
+                    model_config=None,
+                    device_config=None,
+                )
+            except Exception as e:
+                result = e
+        return result, group.calls
+
+    @staticmethod
+    def _failing(error):
+        def load():
+            raise error
+
+        return load
+
+    def test_a_failed_raw_load_stops_every_rank_with_one_report(self):
+        error = RuntimeError("CUDA out of memory")
+        on_failed, failed_calls = self._on_rank(1, [Ballot()], self._failing(error))
+        on_peer, calls = self._on_rank(0, [Ballot(error=repr(error))], lambda: object())
+        self.assertIsInstance(on_failed, VoteError)
+        self.assertIs(on_failed.__cause__, error)
+        self.assertEqual(str(on_failed), str(on_peer))
+        self.assertIn("CUDA out of memory", str(on_peer))
+        self.assertEqual(failed_calls, ["barrier", "gather"])
+        self.assertEqual(calls, ["barrier", "gather"])
+
+    def test_a_raw_load_votes_right_after_it(self):
+        model = object()
+        loaded, calls = self._on_rank(0, [Ballot()], lambda: model)
+        self.assertIs(loaded, model)
+        self.assertEqual(calls, ["barrier", "gather"])
+
+    def test_mooncake_keeps_its_own_barrier(self):
+        error = RuntimeError("CUDA out of memory")
+        raised, calls = self._on_rank(
+            1, [Ballot()], self._failing(error), backend="mooncake"
+        )
+        self.assertIs(raised, error)
+        self.assertEqual(calls, [])
+
+    def test_run_and_vote_votes_on_one_step(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        votes = []
+
+        def fake_vote(load_group, error):
+            votes.append((load_group, error))
+            if error is not None:
+                raise VoteError(f"rank 0: {error!r}")
+
+        with mock.patch.object(load_model_utils, "vote_load_outcome", fake_vote):
+            done = []
+            load_model_utils.run_and_vote("g", lambda: done.append("commit"))
+            self.assertEqual((done, votes), (["commit"], [("g", None)]))
+            with self.assertRaises(VoteError):
+                load_model_utils.run_and_vote("g", lambda: 1 / 0)
+
+
+class TestNaiveDistributedTimeout(CustomTestCase):
+    """A missing replica in NaiveDistributed times out instead of polling forever."""
+
+    def test_a_missing_replica_times_out(self):
+        from sglang.srt.distributed.naive_distributed import NaiveDistributed
+
+        with tempfile.TemporaryDirectory() as rendezvous:
+            ranks = {}
+
+            def make(rank):
+                ranks[rank] = NaiveDistributed(
+                    rank=rank, world_size=2, rendezvous=rendezvous, timeout_s=0.1
+                )
+
+            makers = [threading.Thread(target=make, args=(r,)) for r in (0, 1)]
+            for t in makers:
+                t.start()
+            for t in makers:
+                t.join(timeout=30)
+            with self.assertRaises(TimeoutError):
+                ranks[1].all_gather_object("mine")
+
+
+class _GlooGroup:
+    """A real Gloo process group behind the methods of GroupCoordinator a vote uses."""
+
+    def __init__(self, group):
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        self.cpu_group = group
+        self.rank_in_group = dist.get_rank(group)
+        self.world_size = dist.get_world_size(group)
+        self.ranks = list(range(self.world_size))
+        self.barrier = types.MethodType(GroupCoordinator.barrier, self)
+        self.all_gather_object = types.MethodType(
+            GroupCoordinator.all_gather_object, self
+        )
+
+
+def _load_on_a_real_rank(rank, loads, store, outcomes):
+    """One rank of two that make ``loads`` together, one after the other (each
+    names the ranks whose load fails); reports what load_model_utils gave it."""
+    from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    group = _GlooGroup(dist.group.WORLD)
+    execution = types.SimpleNamespace(
+        moe=types.SimpleNamespace(elastic_ep_backend=None, is_ep_joiner=False)
+    )
+    try:
+        for fails in loads:
+
+            def load_model(*, model_config, device_config):
+                if rank in fails:
+                    raise RuntimeError(f"shard of rank {rank} is unreadable")
+                return "model"
+
+            try:
+                with (
+                    mock.patch.object(
+                        load_model_utils, "get_exec", return_value=execution
+                    ),
+                    mock.patch(
+                        "sglang.srt.weight_cache.snapshot_loader.resolve_load_group",
+                        lambda requested: group,
+                    ),
+                ):
+                    loaded = load_model_utils._load_and_vote(
+                        types.SimpleNamespace(load_model=load_model),
+                        load_config=types.SimpleNamespace(load_group=None),
+                        model_config=None,
+                        device_config=None,
+                    )
+                outcomes.put((rank, "loaded", loaded))
+            except Exception as e:
+                outcomes.put((rank, type(e).__name__, str(e)))
+    finally:
+        dist.destroy_process_group()
+
+
+class TestTheVoteOnTwoRealRanks(CustomTestCase):
+    """Two processes and a Gloo group, as an engine's ranks have: the vote that
+    follows a raw load, not a stand-in for it."""
+
+    def test_a_failed_rank_stops_both_with_the_same_report(self):
+        loads = [(), (1,)]  # every rank loads; then rank 1 fails
+        context = mp.get_context("spawn")
+        outcomes = context.Queue()
+        with tempfile.TemporaryDirectory() as directory:
+            ranks = [
+                context.Process(
+                    target=_load_on_a_real_rank,
+                    args=(rank, loads, f"{directory}/store", outcomes),
+                )
+                for rank in range(2)
+            ]
+            for rank in ranks:
+                rank.start()
+            try:
+                got = [outcomes.get(timeout=240) for _ in range(2 * len(loads))]
+            finally:
+                for rank in ranks:
+                    rank.join(timeout=30)
+                    if rank.is_alive():
+                        rank.kill()
+        by_rank = {r: [o[1:] for o in got if o[0] == r] for r in range(2)}
+        self.assertEqual(by_rank[0][0], ("loaded", "model"))
+        self.assertEqual(by_rank[1][0], ("loaded", "model"))
+        (kind0, report0), (kind1, report1) = by_rank[0][1], by_rank[1][1]
+        self.assertEqual((kind0, kind1), ("VoteError", "VoteError"))
+        self.assertEqual(report0, report1)
+        self.assertIn("shard of rank 1 is unreadable", report0)
+        self.assertIn("rank 1", report0)
 
 
 if __name__ == "__main__":

@@ -204,6 +204,7 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
+    run_and_vote,
 )
 from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     check_quantized_moe_compatibility,
@@ -1593,12 +1594,11 @@ class ModelRunner:
         values under overlap, so this is the first point at which "weights are
         loaded" is true for this rank. It follows the commit and its validation
         deliberately: a rank that fails to commit must not report readiness. A
-        commit failure is terminal for the process, so peer ranks observe it as
-        a barrier timeout rather than a clean collective abort, which matches
-        the existing startup contract for load failures.
+        rank whose commit fails casts its error at the load's outcome vote
+        first, so every rank stops with one report naming it (#50943 C1).
         """
         assert self.startup_weight_load is not None
-        self.startup_weight_load.finalize()
+        run_and_vote(self.load_config.load_group, self.startup_weight_load.finalize)
         dist_barrier_after_load(
             elastic_ep_backend=get_exec().moe.elastic_ep_backend,
             tp_rank=get_parallel().tp_rank,

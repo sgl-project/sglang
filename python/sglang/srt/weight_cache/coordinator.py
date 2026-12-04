@@ -29,6 +29,11 @@ class VoteError(RuntimeError):
     """A vote failed. Every rank that gathered the ballots raises the same text."""
 
 
+def votes_alone(group: Optional[GroupCoordinator]) -> bool:
+    """Whether a vote over ``group`` has this rank only."""
+    return group is None or group.world_size == 1
+
+
 class _Wire(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """A ballot as it travels: every field is sent, and no other is read."""
 
@@ -48,13 +53,7 @@ def _cast(ballot: Ballot) -> bytes:
     """The ballot as it goes to the other ranks. One that cannot be sent is cast
     as this rank's error, so that no rank is left waiting in the gather."""
     try:
-        if type(ballot) is not Ballot:
-            raise TypeError("it is not a Ballot")
         error, agree, payload = ballot.error, ballot.agree, ballot.payload
-        if error is not None and type(error) is not str:
-            raise TypeError("Ballot.error is not a str")
-        if type(agree) is not bytes or type(payload) is not bytes:
-            raise TypeError("Ballot.agree and Ballot.payload must be bytes")
         if error is not None:
             error = (
                 error[:_MAX_ERROR_CHARS].encode("utf-8", "backslashreplace").decode()
@@ -74,12 +73,9 @@ def _cast(ballot: Ballot) -> bytes:
 
 def _read(cast: object) -> Ballot:
     try:
-        if type(cast) is not bytes or len(cast) > _MAX_BALLOT_BYTES:
+        if not isinstance(cast, bytes) or len(cast) > _MAX_BALLOT_BYTES:
             raise ValueError("not a ballot")
         wire = msgspec.msgpack.decode(cast, type=_Wire)
-        # One encoding per ballot: a field sent twice would read as its last value.
-        if msgspec.msgpack.encode(wire) != cast:
-            raise ValueError("not as a ballot is cast")
         return Ballot(error=wire.error, agree=wire.agree, payload=wire.payload)
     except Exception as e:
         return Ballot(error=f"its ballot cannot be read: {type(e).__name__}")

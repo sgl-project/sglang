@@ -690,16 +690,27 @@ class TestModelRunnerStartupWeightLoadOwnership(CustomTestCase):
             self.assertIs(runner.startup_weight_load, manager)
             trace.append("barrier")
 
+        def vote(load_group, error):
+            self.assertIs(load_group, runner.load_config.load_group)
+            self.assertIsNone(error)
+            trace.append("vote")
+
+        runner.load_config = SimpleNamespace(load_group=object())
         with (
             patch(
                 "sglang.srt.model_executor.model_runner.dist_barrier_after_load",
                 side_effect=barrier,
             ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.load_model_utils.vote_load_outcome",
+                side_effect=vote,
+            ),
             get_context().override_server_args(),
         ):
             runner.finalize_startup_weight_load()
 
-        self.assertEqual(trace, ["finalize", "barrier"])
+        # Every rank votes on the commit before the barrier (#50943 C1).
+        self.assertEqual(trace, ["finalize", "vote", "barrier"])
         self.assertIsNone(runner.startup_weight_load)
 
 

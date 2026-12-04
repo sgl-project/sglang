@@ -10,10 +10,13 @@ from sglang.srt.utils import MultiprocessingSerializer
 
 
 class NaiveDistributed:
-    def __init__(self, rank: int, world_size: int, rendezvous: str):
+    def __init__(
+        self, rank: int, world_size: int, rendezvous: str, *, timeout_s: float = 1800.0
+    ):
         self._rank = rank
         self._world_size = world_size
         self._operation_index = 0
+        self._timeout_s = timeout_s
         self._directory = Path(rendezvous)
         self._directory.mkdir(parents=True, exist_ok=True)
         assert 0 <= rank < world_size
@@ -82,10 +85,16 @@ class NaiveDistributed:
 
         def _read_one(interesting_rank: int):
             p = _get_path(interesting_rank)
+            deadline = time.monotonic() + self._timeout_s
             while True:
                 if p.exists() and (text := p.read_text()).endswith(text_postfix):
                     return pickle.loads(
                         pybase64.b64decode(text[: -len(text_postfix)], validate=True)
+                    )
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out after {self._timeout_s:g}s waiting for rank "
+                        f"{interesting_rank} in NaiveDistributed op {self._operation_index}"
                     )
                 time.sleep(0.001)
 
