@@ -15,6 +15,7 @@ class EmbeddingTask(str, Enum):
     NONE = "none"
     EMBED = "embed"
     CLASSIFY = "classify"
+    TOKEN_CLASSIFY = "token_classify"
 
 
 class PoolingStrategy(str, Enum):
@@ -155,39 +156,6 @@ _CLASSIFICATION_ARCHITECTURES = {
 }
 
 
-def embedding_support_matrix() -> list[dict[str, Any]]:
-    """Return registry-backed rows for docs, tooling, and CI coverage checks.
-
-    Entries describe architecture-level guarantees.  Runtime-only properties,
-    such as the available Matryoshka dimensions and captured BCG sizes, belong
-    to :func:`resolved_embedding_plan`.
-    """
-
-    rows = []
-    for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():
-        spec = _native_embedding_spec(family, execution, pooling)
-        rows.append({"architecture": architecture, **spec.as_dict()})
-    rows.append(
-        {
-            "architecture": "Gemma3TextModel (use_bidirectional_attention=true)",
-            **_embedding_gemma_spec().as_dict(),
-        }
-    )
-    rows.append(
-        {
-            "architecture": "EmbeddingGemma2Model",
-            **_embedding_gemma2_spec().as_dict(),
-        }
-    )
-    rows.append(
-        {
-            "architecture": "Ministral3Model (is_causal=false, pooling=avg)",
-            **_embedding_nemotron3_spec().as_dict(),
-        }
-    )
-    return rows
-
-
 def _embedding_gemma2_spec() -> EmbeddingModelSpec:
     return EmbeddingModelSpec(
         family="embedding_gemma2",
@@ -283,6 +251,28 @@ def _native_embedding_spec(
     )
 
 
+def _classification_spec(
+    *, family: str, task: EmbeddingTask, requires_embedding_flag: bool
+) -> EmbeddingModelSpec:
+    return EmbeddingModelSpec(
+        family=family,
+        task=task,
+        execution=EmbeddingExecution.CLASSIFICATION,
+        attention=AttentionPattern.NONE,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=False,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=requires_embedding_flag,
+        auto_enable_embedding=False,
+        bidirectional_attention=False,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+    )
+
+
 def resolved_embedding_plan(
     spec: EmbeddingModelSpec, *, config: Any, model_config: Any
 ) -> dict[str, Any]:
@@ -349,27 +339,27 @@ def resolve_embedding_model_spec(
         return _embedding_nemotron3_spec()
 
     if architecture_set & _CLASSIFICATION_ARCHITECTURES:
-        return EmbeddingModelSpec(
+        return _classification_spec(
             family="sequence_classification",
             task=EmbeddingTask.CLASSIFY,
-            execution=EmbeddingExecution.CLASSIFICATION,
-            attention=AttentionPattern.NONE,
-            pooling=PoolingStrategy.MODEL_DEFINED,
-            normalize=False,
-            postprocessor="model_defined",
-            tokenizer_special_tokens="model_default",
-            supports_dimensions=False,
-            supports_token_embeddings=False,
-            supports_multimodal=False,
             requires_embedding_flag=False,
-            auto_enable_embedding=False,
-            bidirectional_attention=False,
-            bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
         )
 
     for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():
         if architecture in architecture_set:
             return _native_embedding_spec(family, execution, pooling)
+
+    # mixed declarations keep the non-token task
+    if architecture_set and all(
+        architecture.endswith("ForTokenClassification")
+        for architecture in architecture_set
+    ):
+        return _classification_spec(
+            family="token_classification",
+            task=EmbeddingTask.TOKEN_CLASSIFY,
+            # is_generation_model does not list these, so serving needs --is-embedding.
+            requires_embedding_flag=True,
+        )
 
     if is_embedding_requested:
         return EmbeddingModelSpec(

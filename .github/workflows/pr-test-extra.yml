@@ -7,14 +7,8 @@ name: PR Test Extra
 # `_pr-test-stage.yml` and `_pr-test-check-changes.yml` from pr-test.yml.
 
 on:
-  # No `labeled` trigger: a label event would join the concurrency group and
-  # cancel the run in progress. Adding `run-ci-nv-extra` after a push takes a
-  # rerun (/run-extra-ci nv, or a manual rerun), which the live label
-  # gate in pr-gate.yml then passes.
-  # Workflow file from the base branch, never the PR.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
       force_continue_on_error:
@@ -205,7 +199,9 @@ jobs:
               warmup_deep_gemm_models: 'deepseek-ai/DeepSeek-V3-0324:8 deepseek-ai/DeepSeek-V3.2:8 XiaomiMiMo/MiMo-V2-Flash:4 XiaomiMiMo/MiMo-V2.5:8',
               warmup_timeout: '60',
             }
-          - { stage: extra-b, runner_config: 8-gpu-h20, timeout_per_file: '3600' }
+          # Temporarily off: no runner carries the 8-gpu-h20 label, so this job queues until
+          # GitHub's 24h timeout and holds every run open. Restore when an H20 runner is back.
+          # - { stage: extra-b, runner_config: 8-gpu-h20, timeout_per_file: '3600' }
           - { stage: extra-b, runner_config: 8-gpu-b300, timeout_per_file: '3600' }
           - { stage: extra-b, runner_config: 2-gpu-gb300, timeout_per_file: '1800', arch: aarch64 }
           - { stage: extra-b, runner_config: 4-gpu-gb300, timeout_per_file: '1800', arch: aarch64 }

@@ -6,16 +6,17 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.speculative.spec_utils import fast_sample
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def _sample(probs, seeds, positions, *, draft_step=0):
     return fast_sample(
         probs,
-        sampling_seed=torch.tensor(seeds, device="cuda", dtype=torch.int64),
+        sampling_seeds=torch.tensor(seeds, device="cuda", dtype=torch.int64),
         positions=torch.tensor(positions, device="cuda", dtype=torch.int64),
         draft_step=draft_step,
     )
@@ -42,12 +43,12 @@ class TestDeterministicFastSample(CustomTestCase):
 
         # Warm Triton/PyTorch kernels before capture. Use a nonzero step so
         # graph replay also covers the step-domain column offset.
-        fast_sample(self.probs, sampling_seed=seeds, positions=positions, draft_step=1)
+        fast_sample(self.probs, sampling_seeds=seeds, positions=positions, draft_step=1)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             graph_p, graph_index = fast_sample(
                 self.probs,
-                sampling_seed=seeds,
+                sampling_seeds=seeds,
                 positions=positions,
                 draft_step=1,
             )
@@ -66,7 +67,7 @@ class TestDeterministicFastSample(CustomTestCase):
         updated_index = graph_index.clone()
         expected_p, expected_index = fast_sample(
             self.probs,
-            sampling_seed=seeds,
+            sampling_seeds=seeds,
             positions=positions,
             draft_step=1,
         )
@@ -128,7 +129,7 @@ class TestDeterministicFastSample(CustomTestCase):
 
         _, sampled = fast_sample(
             probs,
-            sampling_seed=seeds,
+            sampling_seeds=seeds,
             positions=positions,
         )
         observed = torch.bincount(sampled.view(-1), minlength=3) / num_samples
