@@ -28,6 +28,8 @@ class NVLinkHiddenAllGather:
 
     @staticmethod
     def _request_lease(group: GroupCoordinator):
+        if not torch.cuda.is_available() or torch.version.hip is not None:
+            return None
         try:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 WorkspaceRequest,

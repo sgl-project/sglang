@@ -864,7 +864,7 @@ class LogitsProcessor(nn.Module):
             logits_metadata=logits_metadata,
             skip_chunking_for_dp_attn=(
                 self.do_tensor_parallel_all_gather_dp_attn
-                or self._is_lm_head_vp(lm_head)
+                or (self._is_lm_head_vp(lm_head) and get_parallel().attn_dp_size > 1)
             ),
         )
 
@@ -1244,40 +1244,67 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         vp_group = self.lm_head_vp_group
         local_num_tokens = hidden_states.shape[0]
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            max_num_tokens = local_num_tokens
+        is_dp_attn = get_parallel().attn_dp_size > 1
+        if not is_dp_attn:
+            if local_num_tokens == 0:
+                full_logits = torch.empty(
+                    (0, self.vocab_size),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+            else:
+                local_logits = self._compute_lm_head(
+                    hidden_states, lm_head, embedding_bias
+                )
+                apply_logit_scale(local_logits, self.logit_scale)
+                full_logits = vp_group.all_gather(local_logits, dim=-1)[
+                    ..., : self.vocab_size
+                ]
         else:
-            num_t = torch.tensor(
-                [local_num_tokens], dtype=torch.int64, device=hidden_states.device
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+
+                if not require_mlp_tp_gather():
+                    raise ValueError(
+                        "SGLANG_LM_HEAD_VP_SIZE > 1 under DP attention requires "
+                        "synchronized DP graph buckets (require_mlp_tp_gather=True)."
+                    )
+                max_num_tokens = local_num_tokens
+            else:
+                num_t = torch.tensor(
+                    [local_num_tokens], dtype=torch.int64, device=hidden_states.device
+                )
+                max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
+            if max_num_tokens == 0:
+                return torch.empty(
+                    (0, self.vocab_size),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+            if local_num_tokens < max_num_tokens:
+                padded = torch.zeros(
+                    (max_num_tokens, hidden_states.shape[1]),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                if local_num_tokens > 0:
+                    padded[:local_num_tokens].copy_(hidden_states)
+            else:
+                padded = hidden_states.contiguous()
+            gathered = vp_hidden_all_gather(vp_group, padded)
+            local_logits = self._compute_lm_head(gathered, lm_head, embedding_bias)
+            apply_logit_scale(local_logits, self.logit_scale)
+            full_logits = vp_all_to_all_logits(
+                vp_group,
+                local_logits,
+                local_num_tokens=local_num_tokens,
+                max_num_tokens=max_num_tokens,
+                vocab_size=self.vocab_size,
             )
-            max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
-        if max_num_tokens == 0:
-            return torch.empty(
-                (0, self.vocab_size), dtype=torch.float32, device=hidden_states.device
-            )
-        if local_num_tokens < max_num_tokens:
-            padded = torch.zeros(
-                (max_num_tokens, hidden_states.shape[1]),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
-            if local_num_tokens > 0:
-                padded[:local_num_tokens].copy_(hidden_states)
-        else:
-            padded = hidden_states.contiguous()
-        gathered = vp_hidden_all_gather(vp_group, padded)
-        local_logits = self._compute_lm_head(gathered, lm_head, embedding_bias)
-        apply_logit_scale(local_logits, self.logit_scale)
-        full_logits = vp_all_to_all_logits(
-            vp_group,
-            local_logits,
-            local_num_tokens=local_num_tokens,
-            max_num_tokens=max_num_tokens,
-            vocab_size=self.vocab_size,
-        )
         softcap = self.final_logit_softcapping
+        has_softcap = bool(softcap)
         fuse_softcap = (
-            softcap is not None
+            has_softcap
             and full_logits.is_cuda
             and full_logits.dtype in (torch.float16, torch.bfloat16)
         )
@@ -1287,7 +1314,7 @@ class LogitsProcessor(nn.Module):
             use_buffer=use_logits_buffer,
             softcap=softcap if fuse_softcap else None,
         )
-        if softcap is not None and not fuse_softcap and logits.numel() > 0:
+        if has_softcap and not fuse_softcap and logits.numel() > 0:
             if not (_is_npu or _is_cpu):
                 fused_softcap(logits, softcap)
             else:

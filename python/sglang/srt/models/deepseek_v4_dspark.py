@@ -1025,6 +1025,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
+        vp_group = get_lm_head_vp_group()
+        if (
+            vp_group is not None
+            and isinstance(self.lm_head, VocabParallelEmbedding)
+            and self.lm_head.tp_group is vp_group
+        ):
+            return vp_group.all_gather(local_logits, dim=-1)[
+                ..., : self.lm_head.org_vocab_size
+            ]
         return gather_and_crop_vocab(local_logits, self.lm_head)
 
     def compute_confidence(
