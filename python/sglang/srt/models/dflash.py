@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
@@ -27,6 +28,7 @@ from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.communication import k3_ar_fusion
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
+from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -1152,6 +1154,144 @@ class DFlashDecoderLayer(nn.Module):
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
 
+def _hc_draft_config(config):
+    centered = config.dflash_config.get("zero_centered_gamma") or {}
+    if centered.get("block_norms", False) != centered.get("hidden_norm", False):
+        raise ValueError(
+            "DFLASH HC drafts need the same zero-centered gamma for block and "
+            f"context norms, got {centered}."
+        )
+    if not config.dflash_config.get("use_final_hc_mixer", False):
+        raise ValueError("DFLASH HC drafts need use_final_hc_mixer.")
+    config = copy.copy(config)
+    config.use_gemma_norm = bool(centered.get("block_norms", False))
+    return config
+
+
+def _dflash_hc_config(config) -> HyperConnectionConfig:
+    dflash_config = config.dflash_config
+    return HyperConnectionConfig(
+        hc_count=int(dflash_config["hc_count"]),
+        hidden_size=int(config.hidden_size),
+        params_dtype=torch.get_default_dtype(),
+        hc_lowrank=int(dflash_config["hc_lowrank"]),
+        rms_norm_eps=float(getattr(config, "rms_norm_eps", 1e-6)),
+        hc_per_branch_norm=bool(dflash_config.get("hc_per_branch_norm", True)),
+    )
+
+
+class DFlashHCAttention(DFlashAttention):
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        super().__init__(config, layer_id, quant_config=quant_config, prefix=prefix)
+        self.output_gate_proj = (
+            ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj" if prefix else "output_gate_proj",
+            )
+            if config.dflash_config.get("use_attn_output_gate", False)
+            else None
+        )
+
+    def apply_attention_output(
+        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if self.output_gate_proj is None:
+            return attn_output
+        gate, _ = self.output_gate_proj(hidden_states)
+        return attn_output * torch.sigmoid(gate)
+
+
+class DFlashHCDecoderLayer(nn.Module):
+    attention_cls = DFlashHCAttention
+
+    def __init__(
+        self,
+        config,
+        layer_id: int,
+        attention_cls: type[nn.Module],
+        attention_conv: Optional[DFlashGroupedConv] = None,
+        mlp_conv: Optional[DFlashGroupedConv] = None,
+        quant_config=None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        hc_config = _dflash_hc_config(config)
+        self.attn_hc = GatedResidual(hc_config)
+        self.mlp_hc = GatedResidual(hc_config)
+        self.self_attn = attention_cls(
+            config=config,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn" if prefix else "",
+        )
+        self.mlp = DFlashMLP(
+            config=config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.mlp" if prefix else "",
+        )
+        self.attention_conv = attention_conv
+        self.mlp_conv = mlp_conv
+        self.clip_attn_output = config.dflash_config.get("clip_attn_output")
+        self.clip_mlp_output = config.dflash_config.get("clip_mlp_output")
+
+    @staticmethod
+    def _run_sublayer(hc, streams, conv, block, clip):
+        mixed, residuals = hc.mix(streams)
+        kernel = None
+        if conv is not None:
+            mixed, kernel = conv.prepare(mixed)
+        output = block(mixed)
+        if kernel is not None:
+            output = conv.finish(output, kernel)
+        if clip:
+            output = output.clamp(-clip, clip)
+        return hc.combine(output, residuals)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
+        input_conv=None,
+        **attn_kwargs,
+    ):
+        if hidden_states.numel() == 0:
+            return hidden_states, None, None
+        hidden_states = self._run_sublayer(
+            self.attn_hc,
+            hidden_states,
+            self.attention_conv,
+            lambda x: self.self_attn(
+                positions=positions,
+                hidden_states=x,
+                forward_batch=forward_batch,
+                **attn_kwargs,
+            ),
+            self.clip_attn_output,
+        )
+        hidden_states = self._run_sublayer(
+            self.mlp_hc, hidden_states, self.mlp_conv, self.mlp, self.clip_mlp_output
+        )
+        return hidden_states, None, None
+
+
+class DMTPT1Residual(nn.Module):
+    def __init__(self, hidden_size: int, rank: int, eps: float) -> None:
+        super().__init__()
+        self.norm = RMSNorm(hidden_size, eps=eps)
+        self.down_proj = nn.Linear(hidden_size, rank, bias=False)
+        self.proj = nn.Linear(rank, hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.proj(self.down_proj(self.norm(hidden_states)))
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -1173,9 +1313,14 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
+    _checkpoint_loaded = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
+        dflash_config = getattr(config, "dflash_config", None) or {}
+        self.use_hc = bool(dflash_config.get("use_hc", False))
+        if self.use_hc:
+            config = _hc_draft_config(config)
         self.config = config
 
         hidden_size = int(config.hidden_size)
@@ -1190,7 +1335,10 @@ class DFlashDraftModel(nn.Module):
         draft_config = self.draft_config = parse_dflash_draft_config(
             draft_hf_config=config
         )
-        attention_cls = self.decoder_layer_cls.attention_cls
+        if self.use_hc and self.decoder_layer_cls is not DFlashDecoderLayer:
+            raise ValueError(f"{type(self).__name__} does not support HC drafts.")
+        layer_cls = DFlashHCDecoderLayer if self.use_hc else self.decoder_layer_cls
+        attention_cls = layer_cls.attention_cls
         if draft_config.is_mla:
             if attention_cls is DFlashAttention:
                 attention_cls = DFlashMLAAttention
@@ -1232,7 +1380,7 @@ class DFlashDraftModel(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                self.decoder_layer_cls(
+                layer_cls(
                     config=config,
                     layer_id=i,
                     attention_cls=attention_cls,
@@ -1248,7 +1396,14 @@ class DFlashDraftModel(nn.Module):
                 for i in range(num_layers)
             ]
         )
-        self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        if self.use_hc:
+            self.hc_count = int(dflash_config["hc_count"])
+            self.hc_mixer = GatedResidual(_dflash_hc_config(config), use_combine=False)
+            self.norm = None
+            self.supports_fused_context_kv = False
+        else:
+            self.hc_mixer = None
+            self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # Project per-token target context features:
         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
@@ -1439,6 +1594,8 @@ class DFlashDraftModel(nn.Module):
                     "embedding)."
                 )
         hidden_states = input_embeds
+        if self.hc_mixer is not None:
+            hidden_states = hidden_states.repeat(1, self.hc_count)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:
@@ -1461,7 +1618,9 @@ class DFlashDraftModel(nn.Module):
             )
 
         if hidden_states.numel() != 0:
-            if residual is None:
+            if self.hc_mixer is not None:
+                hidden_states, _ = self.hc_mixer.mix(hidden_states)
+            elif residual is None:
                 hidden_states = self.norm(hidden_states)
             elif output_conv is not None:
                 conv, coefficients = output_conv
@@ -1589,6 +1748,14 @@ class DFlashDraftModel(nn.Module):
                 weight_loader(param, loaded_weight)
                 loaded_params.add(resolved_name)
 
+        if not self._checkpoint_loaded and (
+            self.use_hc or getattr(self, "mtp_prefix_conditioner", None) is not None
+        ):
+            missing = {
+                name for name in params_dict if not name.startswith("lm_head.")
+            } - loaded_params
+            if missing:
+                raise ValueError(f"DFLASH checkpoint is missing weights: {sorted(missing)}.")
         if self.projector_type == "domino":
             required = {
                 "prefix_gru.weight_ih_l0",
@@ -1606,6 +1773,7 @@ class DFlashDraftModel(nn.Module):
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
+        self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
@@ -1919,6 +2087,22 @@ class DFlash2DraftModel(DFlashDraftModel):
             state_rank=draft_config.selector_rank,
             top_k=draft_config.selector_top_k,
         )
+        self.mtp_prefix_conditioner = None
+        dflash_config = getattr(config, "dflash_config", None) or {}
+        if dflash_config.get("mtp_t1_residual", False):
+            residual_type = dflash_config.get("mtp_t1_residual_type")
+            if residual_type != "frozen_t1_lowrank_rmsnorm" or dflash_config.get(
+                "mtp_t1_residual_norm_zero_centered_gamma", False
+            ):
+                raise ValueError(
+                    f"Unsupported DMTP T1 residual {residual_type!r}; expected "
+                    "frozen_t1_lowrank_rmsnorm with a plain RMSNorm."
+                )
+            self.mtp_prefix_conditioner = DMTPT1Residual(
+                int(config.hidden_size),
+                int(dflash_config["mtp_t1_residual_rank"]),
+                float(dflash_config.get("mtp_t1_residual_eps", 1e-6)),
+            )
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
