@@ -84,10 +84,11 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
         context = get_context()
         cases = [
             dict(ep_size=2),
-            dict(ep_size=4, elastic_ep_initial_size=2),
+            dict(ep_size=4, elastic_ep_initial_size=2, max_ep_size=8),
             dict(
                 ep_size=2,
                 elastic_ep_initial_size=2,
+                max_ep_size=8,
                 ep_join_mode="scale",
                 ep_join_rank_offset=4,
                 tp_size=4,
@@ -206,6 +207,7 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
         layout = dict(
             ep_size=2,
             num_physical_experts=4,
+            physical_capacity=4,
             model_config_for_expert_location=SimpleNamespace(num_groups=1),
         )
         with (
@@ -307,6 +309,9 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
         manager._compute_update_layer_ids_chunks.return_value = [[2], [3]]
         manager._check_rebalance_needed.return_value = True
         manager._get_expert_location_updater.return_value = updater
+        # Run the real chunk path so it reaches update_expert_location_with_recovery.
+        for name in ("_update_chunk", "_placement_committed_hook"):
+            setattr(manager, name, getattr(EPLBManager, name).__get__(manager))
         recorder = Mock()
         recorder.dump_record.return_value = {
             "logical_count": object(),

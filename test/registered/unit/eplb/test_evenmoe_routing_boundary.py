@@ -13,7 +13,9 @@ from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKConfig
 from sglang.srt.layers.moe.utils import (
-    draft_model_build_scope,
+    MoeA2ABackend,
+    MoeBackends,
+    MoeRunnerBackend,
     resolve_shared_experts_config,
 )
 from sglang.srt.runtime_context import get_context, get_model, get_parallel
@@ -21,6 +23,17 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+def _draft_build():
+    """Build as a speculative draft: the draft role's MoE choices are bound."""
+    return get_model().override(
+        moe_backends=MoeBackends(
+            runner_backend=MoeRunnerBackend.AUTO,
+            a2a_backend=MoeA2ABackend.NONE,
+            is_draft=True,
+        )
+    )
 
 
 class _SharedModel:
@@ -34,21 +47,24 @@ class _SharedModel:
 
 
 class TestRoutingBoundary(CustomTestCase):
-    def test_draft_build_excludes_target_placement_and_restores_on_failure(self):
+    def test_draft_build_keeps_native_routing_without_touching_the_flag(self):
+        from sglang.srt.eplb.moe_load_balancer_glue import resolve_moe_load_balancer
         from sglang.srt.runtime_context import get_exec
 
-        with get_context().override_server_args(
-            moe_load_balancer_algorithm="lplb+waterfill", ep_num_redundant_experts=8
+        with (
+            get_context().override_server_args(
+                moe_load_balancer_algorithm="lplb+waterfill",
+                ep_num_redundant_experts=8,
+            ),
+            get_context().resources.override(moe_load_balancer=object()),
         ):
-            with self.assertRaisesRegex(RuntimeError, "draft failed"):
-                with draft_model_build_scope():
-                    self.assertIsNone(get_exec().moe.moe_load_balancer_algorithm)
-                    # The draft keeps the native redundant slots, unused as on main.
-                    self.assertEqual(get_exec().moe.ep_num_redundant_experts, 8)
-                    raise RuntimeError("draft failed")
-            self.assertEqual(
-                get_exec().moe.moe_load_balancer_algorithm, "lplb+waterfill"
-            )
+            with _draft_build():
+                self.assertIsNone(resolve_moe_load_balancer())
+                # The flag stays the target's; the draft keeps native redundant slots.
+                self.assertEqual(
+                    get_exec().moe.moe_load_balancer_algorithm, "lplb+waterfill"
+                )
+                self.assertEqual(get_exec().moe.ep_num_redundant_experts, 8)
 
     def test_empty_target_calls_balancer_but_draft_keeps_native_slots(self):
         pipeline = SimpleNamespace(
@@ -66,7 +82,7 @@ class TestRoutingBoundary(CustomTestCase):
                 ),
                 get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
                 get_context().resources.override(moe_load_balancer=mlb),
-                # Parse the configured algorithm, so the draft scope's override applies.
+                # Parse the configured algorithm; the draft scope must still skip it.
                 patch(
                     "sglang.srt.eplb.moe_load_balancer_glue.get_moe_load_balancer_pipeline",
                     side_effect=lambda algorithm: pipeline if algorithm else None,
@@ -80,7 +96,7 @@ class TestRoutingBoundary(CustomTestCase):
 
                 with get_model().override(shared_experts=shared):
                     target = make_router()
-                with draft_model_build_scope():
+                with _draft_build():
                     draft_config = resolve_shared_experts_config(
                         _SharedModel,
                         SimpleNamespace(disable_reason=None, shared_count=1),
@@ -245,7 +261,7 @@ class TestRoutingBoundary(CustomTestCase):
             ):
                 config = SimpleNamespace(disable_reason=None, shared_count=1)
                 if draft:
-                    with draft_model_build_scope():
+                    with _draft_build():
                         result = resolve_shared_experts_config(
                             _SharedModel, config, None
                         )

@@ -420,6 +420,7 @@ def test_initial_placement_treats_every_rank_as_healthy_before_elastic_state():
     common = dict(
         ep_size=2,
         num_physical_experts=6,
+        physical_capacity=6,
         model_config_for_expert_location=SimpleNamespace(
             num_layers=1, num_logical_experts=4, num_groups=None
         ),

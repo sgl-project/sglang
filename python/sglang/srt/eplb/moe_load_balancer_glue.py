@@ -109,10 +109,15 @@ def get_configured_moe_load_balancer_pipeline():
 def resolve_moe_load_balancer():
     """The MoELoadBalancer a target (Hash)TopK under construction routes through.
 
-    None unless the pipeline routes after TopK. ModelRunner publishes the
+    None for a draft, and unless the pipeline routes after TopK. ModelRunner publishes the
     target's balancer before it builds the model, so it is bound once here
     instead of being attached to every router after loading.
     """
+    from sglang.srt.layers.moe.utils import is_draft_moe_model
+
+    # A speculative draft keeps the native routing path.
+    if is_draft_moe_model():
+        return None
     pipeline = get_configured_moe_load_balancer_pipeline()
     if pipeline is None or not pipeline.capabilities.requires_post_topk_routing:
         return None
