@@ -1887,7 +1887,7 @@ class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
         self._checkpoint(cache, other, 256)
         self._checkpoint(cache, other, 384)
         self.assertIsNone(node_device_value(cache, stale, ComponentType.MAMBA))
-        self.assertIsNotNone(node_device_value(cache, stale, ComponentType.SWA))
+        self.assertIsNone(node_device_value(cache, stale, ComponentType.SWA))
 
         # Only the long reply reaches a new checkpoint after prefill.
         self.assertIsNone(req.kv.mamba_last_track_seqlen)
@@ -1923,6 +1923,120 @@ class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
 
         (path,) = cache.tree_core.collect_path_info([req.last_node])
         self.assertNotIn(len(prompt), [node.path_end for node in path])
+        cache.sanity_check()
+
+    def test_capped_chunk_states_take_their_windows(self):
+        """A chunk window whose state the path cap drops can serve no match;
+        it must leave the window pool instead of competing with live windows."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        first, _ = self._make_inflight_req(
+            cache, allocator, pool, range(192), allocated=True
+        )
+        self._checkpoint(cache, first, 128)
+        self._checkpoint(cache, first, 192)
+        tokens = list(range(1000, 1384))
+        other, _ = self._make_inflight_req(
+            cache, allocator, pool, tokens, allocated=True
+        )
+        chunks = [self._checkpoint(cache, other, end) for end in (128, 256, 384)]
+
+        capped = [
+            node
+            for node in chunks[:-1]
+            if node_device_value(cache, node, ComponentType.MAMBA) is None
+        ]
+        self.assertTrue(capped)
+        for node in capped:
+            self.assertIsNone(node_device_value(cache, node, ComponentType.SWA))
+        hit = match_prefix(cache, tokens + [3000])
+        self.assertEqual(hit.device_prefix_len, len(tokens))
+        cache.sanity_check()
+
+    def test_deleted_leaf_takes_the_window_rows_only_its_state_read(self):
+        """Deleting a leaf drops its state; window rows on the surviving path that
+        only that state read can serve no match and must leave the window pool."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        self._insert(cache, allocator, pool, list(range(192)))
+        leaf = match_prefix(cache, list(range(192)) + [3000]).best_match_node
+        branch = list(range(128)) + list(range(1000, 1256))
+        self._insert(cache, allocator, pool, branch)
+        shared = cache.tree_core.get_parent_node_id(leaf)
+        self.assertIsNotNone(node_device_value(cache, shared, ComponentType.SWA))
+
+        cache.evict(EvictParams(num_tokens=64))
+        self.assertIsNone(node_device_value(cache, shared, ComponentType.SWA))
+        hit = match_prefix(cache, branch + [3000])
+        self.assertEqual(hit.device_prefix_len, len(branch))
+        cache.sanity_check()
+
+    def test_states_leave_with_their_broken_window(self):
+        """Window eviction must not leave a state whose window lost a row:
+        no match can resume from it, yet it pins the Mamba slot."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        prompt = list(range(192))
+        output = list(range(2000, 2256))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        self._checkpoint(cache, req, 128)
+        self._checkpoint(cache, req, len(prompt))
+        req.kv.mamba_last_track_seqlen = len(prompt) + len(output)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+
+        for _ in range(3):
+            cache.evict(EvictParams(window_num_tokens={name: 64}))
+            self.assertEqual(self._states_missing_window_rows(cache), [])
+            cache.sanity_check()
+
+    def _states_missing_window_rows(self, cache):
+        core = cache.tree_core
+        window = self.cfg.sliding_window_size
+        parents = {}
+        stack = [cache.root_node_handle()]
+        while stack:
+            node = stack.pop()
+            for child in core.get_child_node_ids(node):
+                parents[child] = node
+                stack.append(child)
+        missing = []
+        for node, parent in parents.items():
+            if core.get_component_device_value(node, ComponentType.MAMBA) is None:
+                continue
+            covered, x = 0, node
+            while x in parents and covered < window:
+                if (
+                    core.get_component_device_value(x, ComponentType.SWA) is None
+                    and core.get_component_host_value(x, ComponentType.SWA) is None
+                ):
+                    missing.append(node)
+                    break
+                covered += core.get_node_key_length(x)
+                x = parents[x]
+        return missing
+
+
+class TestSWAOnlyChunkWindows(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        components=(ComponentType.FULL, ComponentType.SWA),
+        sliding_window_size=128,
+        kv_size=1024,
+    )
+
+    def test_chunk_windows_still_serve_a_fork(self):
+        """With no states, every chunk window is a match endpoint and must stay."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, range(384), allocated=True
+        )
+        for end in (128, 256, 384):
+            cache.checkpoint(req, up_to=end)
+
+        for end in (128, 256, 384):
+            hit = match_prefix(cache, list(range(end)) + [3000])
+            self.assertEqual(hit.device_prefix_len, end)
         cache.sanity_check()
 
 
