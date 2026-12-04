@@ -597,7 +597,8 @@ def tp_split_topk_rows(
     """An equal-stride ``[world * max(sizes), topk]`` top-k buffer and this rank's
     ``rows`` of its slot, so the TP-split gather is aiter's in-place all-gather instead
     of PyNCCL ``all_gatherv``."""
-    group, _, _, sizes = tp_split
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
     slot = max(sizes)
     buf = torch.empty((group.world_size * slot, topk), device=device, dtype=torch.int32)
     mine = group.rank_in_group * slot
@@ -607,7 +608,8 @@ def tp_split_topk_rows(
 def tp_split_gather_topk(tp_split, buf: torch.Tensor, out: torch.Tensor) -> None:
     """Gather ``tp_split_topk_rows``'s slots and write every rank's rows to ``out``
     in rank order, which is row order, without the slots' padding."""
-    group, _, _, sizes = tp_split
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
     slot = buf.shape[0] // group.world_size
     mine = group.rank_in_group * slot
     # int32 rows travel as float32 bits (the custom all-gather is typed)
