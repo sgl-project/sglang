@@ -227,19 +227,10 @@ fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i
     buffer.to_vec(py)
 }
 
-/// A lookup key read in place from a Python int64 buffer.
-///
-/// `view` aliases the exporter's memory as a `Vec` only because the core's key
-/// type is `Vec<i64>`; it is never mutated, grown, or dropped. `_buffer` keeps
-/// the export alive, which also stops `array.array` from resizing under it.
-/// The caller must not write to the buffer while a match that uses it runs.
-struct BorrowedKey {
-    view: std::mem::ManuallyDrop<Vec<i64>>,
-    _buffer: PyBuffer<i64>,
-}
-
-/// Borrow a Python int64 buffer as a key; `None` for an empty key.
-fn py_array_borrow_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<BorrowedKey>> {
+/// Export a Python int64 buffer to read a lookup key in place; `None` for an
+/// empty key.
+fn py_array_export_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<PyBuffer<i64>>> {
+    // An empty pyarray may report an unaligned address; see py_array_to_vec_i64.
     if key.len().map(|n| n == 0).unwrap_or(false) {
         return Ok(None);
     }
@@ -250,16 +241,7 @@ fn py_array_borrow_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<BorrowedKey>> 
              (e.g. array.array('q'))",
         ));
     }
-    let len = buffer.item_count();
-    let ptr = buffer.buf_ptr() as *mut i64;
-    // SAFETY: extracting PyBuffer<i64> checked the item size and alignment, the
-    // buffer is C-contiguous with `len` items, and `_buffer` outlives `view`.
-    // ManuallyDrop keeps the Vec from freeing memory it does not own.
-    let view = std::mem::ManuallyDrop::new(unsafe { Vec::from_raw_parts(ptr, len, len) });
-    Ok(Some(BorrowedKey {
-        view,
-        _buffer: buffer,
-    }))
+    Ok(Some(buffer))
 }
 
 mod cache_action;
@@ -581,8 +563,10 @@ impl TreeCoreInitParamsBinding {
 pub struct MatchParamsBinding {
     /// The owned key; empty when `borrowed` holds it.
     key: Vec<i64>,
-    /// The key read in place from the caller's buffer (`borrow_key=True`).
-    borrowed: Option<Arc<BorrowedKey>>,
+    /// An export of the caller's buffer, read in place (`borrow_key=True`). It
+    /// stays alive as long as these params, which also stops `array.array`
+    /// from resizing under the lookup.
+    borrowed: Option<Arc<PyBuffer<i64>>>,
     #[pyo3(get, set)]
     pub extra_key: Option<String>,
     #[pyo3(get, set)]
@@ -590,9 +574,17 @@ pub struct MatchParamsBinding {
 }
 
 impl MatchParamsBinding {
-    fn key_ref(&self) -> &Vec<i64> {
+    /// The key's raw token ids, owned or read from the caller's buffer.
+    fn key_slice(&self) -> &[i64] {
         match &self.borrowed {
-            Some(borrowed) => &borrowed.view,
+            // SAFETY: extracting `PyBuffer<i64>` checked the item size, format and
+            // alignment, the constructor checked that the buffer is C-contiguous,
+            // and the export keeps its `item_count` items alive and at a fixed
+            // address for as long as `self`. The caller must not write to the
+            // buffer while a lookup that uses these params runs.
+            Some(buffer) => unsafe {
+                std::slice::from_raw_parts(buffer.buf_ptr() as *const i64, buffer.item_count())
+            },
             None => &self.key,
         }
     }
@@ -610,7 +602,7 @@ impl MatchParamsBinding {
         borrow_key: bool,
     ) -> PyResult<Self> {
         let (key, borrowed) = if borrow_key {
-            (Vec::new(), py_array_borrow_i64(key)?.map(Arc::new))
+            (Vec::new(), py_array_export_i64(key)?.map(Arc::new))
         } else {
             (py_array_to_vec_i64(py, key)?, None)
         };
@@ -624,7 +616,7 @@ impl MatchParamsBinding {
 
     #[getter]
     fn key(&self) -> Vec<i64> {
-        self.key_ref().clone()
+        self.key_slice().to_vec()
     }
 
     #[setter]
@@ -1173,7 +1165,7 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
-                let key = K::key_from(Cow::Borrowed(params.key_ref()));
+                let key = K::atoms_from(params.key_slice());
                 let key = key.as_ref();
                 let params = MatchPrefixParams {
                     key,
@@ -1192,7 +1184,7 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> (usize, NodeId, usize) {
-                let key = K::key_from(Cow::Borrowed(params.key_ref()));
+                let key = K::atoms_from(params.key_slice());
                 let key = key.as_ref();
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
@@ -1206,7 +1198,7 @@ macro_rules! tree_core_methods {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
-                let key = K::key_from(Cow::Borrowed(params.key_ref()));
+                let key = K::atoms_from(params.key_slice());
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 py.detach(|| {
@@ -1224,7 +1216,7 @@ macro_rules! tree_core_methods {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
-                let key = K::key_from(Cow::Borrowed(params.key_ref()));
+                let key = K::atoms_from(params.key_slice());
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 let swa_values = swa_values.0;
@@ -2843,7 +2835,7 @@ macro_rules! tree_core_methods {
                     .collect::<Vec<_>>();
                 let result = py.detach(move || {
                     let params = MatchPrefixParams {
-                        key: &key,
+                        key: key.as_ref(),
                         namespace: KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
                     };
                     self.core().inspect_finalize_component_match_result(

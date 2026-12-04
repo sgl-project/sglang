@@ -182,7 +182,10 @@ def test_borrowed_match_key_reads_the_callers_buffer_in_place(core_class, is_eag
 
     copied = native.MatchParamsBinding(token_ids)
     borrowed = native.MatchParamsBinding(token_ids, borrow_key=True)
-    capped = native.MatchParamsBinding(memoryview(token_ids)[:2], borrow_key=True)
+    # A read-only view is enough: the binding never writes to the key.
+    capped = native.MatchParamsBinding(
+        memoryview(token_ids).toreadonly()[:2], borrow_key=True
+    )
 
     assert borrowed.key == copied.key == [1, 2, 3, 4]
     assert capped.key == [1, 2]

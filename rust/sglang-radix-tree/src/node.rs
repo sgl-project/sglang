@@ -947,6 +947,10 @@ pub trait ChildKeyType:
     /// through, so the unigram key never copies.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self>;
 
+    /// The key's atoms over borrowed raw token ids, for lookups that only read
+    /// the key: the unigram view borrows, bigram atoms materialize.
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [Self::Atom]>;
+
     /// The atom's token ids as non-negative storage-hash words.
     fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u64>;
 
@@ -973,28 +977,12 @@ pub trait ChildKeyType:
 
     /// The single page starting at `start`, zero-copy.
     fn page_at(&self, start: usize, page_size: usize) -> &[Self::Atom] {
-        let end = start + page_size;
-        let atom_len = self.atom_len();
-        assert!(
-            end <= atom_len,
-            "page_at: page [{start}, {end}) reaches beyond the key length {atom_len}"
-        );
-        &self.as_ref()[start..end]
+        atoms_page_at(self.as_ref(), start, page_size)
     }
 
     /// Page-quantized common-prefix length of the tail from `start` with `other`.
     fn match_len(&self, start: usize, other: &Self, page_size: usize) -> usize {
-        let atom_len = self.atom_len();
-        assert!(
-            start <= atom_len,
-            "match_len: start {start} beyond the key length {atom_len}"
-        );
-        let common = self.as_ref()[start..]
-            .iter()
-            .zip(other.as_ref())
-            .take_while(|(a, b)| a == b)
-            .count();
-        common / page_size * page_size
+        atoms_match_len(self.as_ref(), start, other.as_ref(), page_size)
     }
 
     /// The owned suffix from `start`; empty when `start` equals the length.
@@ -1026,6 +1014,37 @@ pub trait ChildKeyType:
     }
 }
 
+/// The single page of `atoms` starting at `start`, zero-copy.
+pub(crate) fn atoms_page_at<A>(atoms: &[A], start: usize, page_size: usize) -> &[A] {
+    let end = start + page_size;
+    let atom_len = atoms.len();
+    assert!(
+        end <= atom_len,
+        "page_at: page [{start}, {end}) reaches beyond the key length {atom_len}"
+    );
+    &atoms[start..end]
+}
+
+/// Page-quantized common-prefix length of the tail of `atoms` from `start` with `other`.
+pub(crate) fn atoms_match_len<A: Eq>(
+    atoms: &[A],
+    start: usize,
+    other: &[A],
+    page_size: usize,
+) -> usize {
+    let atom_len = atoms.len();
+    assert!(
+        start <= atom_len,
+        "match_len: start {start} beyond the key length {atom_len}"
+    );
+    let common = atoms[start..]
+        .iter()
+        .zip(other)
+        .take_while(|(a, b)| a == b)
+        .count();
+    common / page_size * page_size
+}
+
 /// Wide multimodal sentinels use the same non-negative int64 domain as tree keys.
 fn hash_word(token_id: i64) -> u64 {
     u64::try_from(token_id).expect("token id must be a non-negative int64")
@@ -1037,6 +1056,10 @@ impl ChildKeyType for Vec<i64> {
 
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
         token_ids
+    }
+
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [i64]> {
+        Cow::Borrowed(token_ids)
     }
 
     fn hash_words(atom: &i64) -> impl Iterator<Item = u64> {
@@ -1054,6 +1077,10 @@ impl ChildKeyType for Vec<(i64, i64)> {
 
     /// N+1 raw token ids become N overlapping (t_i, t_{i+1}) bigram atoms.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
+        Cow::Owned(token_ids.windows(2).map(|w| (w[0], w[1])).collect())
+    }
+
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [(i64, i64)]> {
         Cow::Owned(token_ids.windows(2).map(|w| (w[0], w[1])).collect())
     }
 

@@ -54,6 +54,10 @@ impl ChildKeyType for CountedKey {
         Cow::Owned(Self::from(token_ids.into_owned()))
     }
 
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [Self::Atom]> {
+        Cow::Borrowed(token_ids)
+    }
+
     fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u64> {
         std::iter::once(*atom as u64)
     }
@@ -61,6 +65,19 @@ impl ChildKeyType for CountedKey {
     fn raw_token_ids(atoms: &[Self::Atom]) -> Cow<'_, [i64]> {
         Cow::Borrowed(atoms)
     }
+}
+
+#[test]
+fn atoms_from_borrows_unigram_tokens_and_pairs_bigram_tokens() {
+    let tokens = [1i64, 2, 3];
+
+    let unigram = <Vec<i64> as ChildKeyType>::atoms_from(&tokens);
+    assert!(matches!(unigram, Cow::Borrowed(atoms) if std::ptr::eq(atoms, &tokens[..])));
+
+    let bigram = <Vec<(i64, i64)> as ChildKeyType>::atoms_from(&tokens);
+    let owned = <Vec<(i64, i64)> as ChildKeyType>::key_from(Cow::Owned(tokens.to_vec()));
+    assert_eq!(bigram.as_ref(), &[(1, 2), (2, 3)]);
+    assert_eq!(bigram.as_ref(), owned.as_slice());
 }
 
 #[test]
