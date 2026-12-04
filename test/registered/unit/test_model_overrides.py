@@ -16,6 +16,7 @@ from typing import Optional
 from unittest.mock import patch
 
 import torch
+from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
@@ -29,6 +30,11 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_server_args,
@@ -1093,15 +1099,31 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         v_head_dim=None,
         *,
         q_heads=32,
+        per_layer_q_heads=None,
         kv_heads=8,
         sinks=False,
         dtype=torch.bfloat16,
         hf_quant_config=None,
+        compression_config=None,
+        text_config=None,
+        attn_temperature_len=None,
         model_path="sglang-test/not-a-real-repo",
     ):
         v_head_dim = head_dim if v_head_dim is None else v_head_dim
+        # resolve_checkpoint_quant_spec reads the HF config itself, and only sees
+        # a key that is actually absent as absent, so unset keys stay off.
+        hf_config_fields = {"architectures": ["LlamaForCausalLM"]}
+        for key, value in (
+            ("quantization_config", hf_quant_config),
+            ("compression_config", compression_config),
+            ("text_config", text_config),
+            ("attn_temperature_len", attn_temperature_len),
+        ):
+            if value is not None:
+                hf_config_fields[key] = value
+        total_q_heads = max(per_layer_q_heads) if per_layer_q_heads else q_heads
         return SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            hf_config=PretrainedConfig(**hf_config_fields),
             head_dim=head_dim,
             v_head_dim=v_head_dim,
             swa_head_dim=head_dim,
@@ -1114,8 +1136,17 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             # is a repo id that is neither a directory nor in the HF cache.
             model_path=model_path,
             revision=None,
-            get_num_attention_heads=lambda _tp: q_heads,
-            get_num_kv_heads=lambda _tp: kv_heads,
+            # Sharding math as ModelConfig does it, so a guard reading the wrong
+            # parallel width lands on a different head count.
+            get_num_attention_heads=lambda tp: max(1, q_heads // tp),
+            get_max_num_attention_heads=lambda: total_q_heads,
+            get_num_kv_heads=lambda tp: max(1, kv_heads // tp),
+        )
+
+    @staticmethod
+    def _graph_config(decode=Backend.DISABLED, prefill=Backend.DISABLED):
+        return CudaGraphConfig(
+            decode=PhaseConfig(backend=decode), prefill=PhaseConfig(backend=prefill)
         )
 
     def _default(
@@ -1127,6 +1158,10 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         page_size=None,
         uses_mamba_radix_cache=False,
         mamba_radix_cache_strategy="auto",
+        tp_size=1,
+        attn_dp_size=1,
+        attn_cp_size=1,
+        cuda_graph_config=None,
         model_config=None,
         **facts,
     ):
@@ -1134,10 +1169,17 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             speculative_algorithm=spec_algorithm,
             speculative_eagle_topk=None,
             kv_cache_dtype=kv_cache_dtype,
-            tp_size=1,
+            tp_size=tp_size,
+            attn_dp_size=attn_dp_size,
+            attn_cp_size=attn_cp_size,
             page_size=page_size,
             uses_mamba_radix_cache=uses_mamba_radix_cache,
             mamba_radix_cache_strategy=mamba_radix_cache_strategy,
+            # XPU keeps both phases off unless asked; handle_xpu_backends has
+            # resolved them by the time this pass runs.
+            cuda_graph_config=(
+                self._graph_config() if cuda_graph_config is None else cuda_graph_config
+            ),
         )
         with override_platform(**{**self.XPU, **facts}):
             return base_module.get_default_attn_backend(
@@ -1353,6 +1395,148 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             ),
             "intel_xpu",
         )
+
+    def test_compressed_tensors_fp8_kv_under_auto_keeps_triton(self):
+        # ModelConfig.hf_quant_config holds only hf_config.quantization_config,
+        # so a checkpoint declaring FP8 KV under compression_config (or a
+        # multimodal text_config) left the guard blind while get_quant_config
+        # still resolved an fp8 pool through resolve_checkpoint_quant_spec and
+        # prefill raised "fp8 KV cache requires k_descale and v_descale".
+        kv_cache_scheme = {
+            "type": "float",
+            "num_bits": 8,
+            "strategy": "tensor",
+            "symmetric": True,
+            "dynamic": False,
+        }
+        refused = {
+            "compression_config": dict(
+                compression_config={
+                    "quant_method": "compressed-tensors",
+                    "format": "naive-quantized",
+                    "kv_cache_scheme": kv_cache_scheme,
+                }
+            ),
+            "text_config.quantization_config": dict(
+                text_config={
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "kv_cache_scheme": kv_cache_scheme,
+                    }
+                }
+            ),
+        }
+        for name, fields in refused.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(model_config=self._model_config(**fields)), "triton"
+                )
+        # Weight-only compressed-tensors declares no kv_cache_scheme, so
+        # configure_kv_cache_dtype leaves the pool in the compute dtype.
+        self.assertEqual(
+            self._default(
+                model_config=self._model_config(
+                    compression_config={
+                        "quant_method": "compressed-tensors",
+                        "format": "naive-quantized",
+                        "config_groups": {
+                            "group_0": {
+                                "weights": {"type": "int", "num_bits": 8},
+                                "targets": ["Linear"],
+                            }
+                        },
+                    }
+                )
+            ),
+            "intel_xpu",
+        )
+
+    def test_explicit_page_size_1_with_graph_capture_keeps_triton(self):
+        # _check_page_size_1_graph_compat raises at startup unless every phase
+        # has graphs off: the MHA page_size 1 path compacts the page table and
+        # reads seqlens.max().item(), neither of which a graph records.
+        capturing = {
+            "decode full": self._graph_config(decode=Backend.FULL),
+            "decode breakable": self._graph_config(decode=Backend.BREAKABLE),
+            "prefill full": self._graph_config(prefill=Backend.FULL),
+        }
+        for name, graph_config in capturing.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(page_size=1, cuda_graph_config=graph_config), "triton"
+                )
+        # Both phases off is the XPU default, where page_size 1 does start.
+        self.assertEqual(self._default(page_size=1), "intel_xpu")
+        # Only page_size 1 takes that path, so a paged size stays eligible with
+        # capture on.
+        for page_size in (None, 128):
+            with self.subTest(f"page_size {page_size} with decode full"):
+                self.assertEqual(
+                    self._default(
+                        page_size=page_size,
+                        cuda_graph_config=self._graph_config(decode=Backend.FULL),
+                    ),
+                    "intel_xpu",
+                )
+
+    def test_max_per_layer_gqa_group_keeps_triton(self):
+        # get_num_attention_heads returns the scalar num_attention_heads, so a
+        # model whose num_attention_heads_per_layer has a wider layer (Laguna:
+        # [16, 32] over 1 KV head) passed a GQA group of 32 to a decode
+        # dispatch built for 16.
+        limit = base_module._INTEL_XPU_MAX_Q_GROUP_SIZE
+        self.assertEqual(
+            self._default(
+                model_config=self._model_config(
+                    per_layer_q_heads=[limit, limit], kv_heads=1
+                )
+            ),
+            "intel_xpu",
+        )
+        self.assertEqual(
+            self._default(
+                model_config=self._model_config(
+                    per_layer_q_heads=[limit, limit * 2], kv_heads=1
+                )
+            ),
+            "triton",
+        )
+
+    def test_gqa_group_uses_attention_tp_size(self):
+        # Attention shards over tp_size // attn_dp_size // attn_cp_size, so
+        # dividing by tp_size understated the per-rank GQA group: tp 2 with
+        # attn_dp 2 leaves attention un-sharded at 32 q heads over 1 KV head.
+        wide = dict(q_heads=32, kv_heads=1)
+        for name, parallel in {
+            "attention DP": dict(tp_size=2, attn_dp_size=2),
+            "attention CP": dict(tp_size=2, attn_cp_size=2),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(model_config=self._model_config(**wide), **parallel),
+                    "triton",
+                )
+        # Plain TP really does shard the heads, so the same model fits.
+        self.assertEqual(
+            self._default(model_config=self._model_config(**wide), tp_size=2),
+            "intel_xpu",
+        )
+
+    def test_grok_xai_temperature_scaling_keeps_triton(self):
+        # grok.py copies attn_temperature_len into
+        # RadixAttention.xai_temperature_len, which the triton kernels apply to
+        # the query; the XPU kernels take no such parameter and would drop the
+        # scaling silently instead of failing.
+        self.assertEqual(
+            self._default(model_config=self._model_config(attn_temperature_len=1024)),
+            "triton",
+        )
+        # The disabled sentinel and an absent key both mean no scaling.
+        self.assertEqual(
+            self._default(model_config=self._model_config(attn_temperature_len=-1)),
+            "intel_xpu",
+        )
+        self.assertEqual(self._default(), "intel_xpu")
 
     def test_explicit_backend_is_not_overridden(self):
         # The eligibility guard only picks a default; an explicit intel_xpu

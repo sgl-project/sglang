@@ -8,7 +8,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.device import is_mps
 
 logger = logging.getLogger(__name__)
@@ -445,6 +445,23 @@ def _standalone_hf_quant_config(model_config) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def _in_config_quant_metadata(model_config) -> dict:
+    """The quant config the weight loader resolves out of the HF config.
+
+    ModelConfig.hf_quant_config carries only hf_config.quantization_config, but
+    get_quant_config goes through resolve_checkpoint_quant_spec, which also reads
+    text_config.quantization_config and compressed-tensors' compression_config.
+    A kv_cache_scheme declared in either of those still reaches
+    configure_kv_cache_dtype, so this pass has to read the same three sources.
+    """
+    from sglang.srt.model_loader.checkpoint_quantization import (
+        resolve_checkpoint_quant_spec,
+    )
+
+    spec = resolve_checkpoint_quant_spec(model_config.hf_config)
+    return {} if spec is None else spec.config
+
+
 def _checkpoint_requests_fp8_kv_cache(model_config) -> bool:
     """Whether the checkpoint makes --kv-cache-dtype auto resolve to an fp8 pool.
 
@@ -456,7 +473,7 @@ def _checkpoint_requests_fp8_kv_cache(model_config) -> bool:
     from sglang.srt.configs.model_config import unwrap_modelopt_quantization_config
 
     for raw in (
-        model_config.hf_quant_config,
+        _in_config_quant_metadata(model_config),
         _standalone_hf_quant_config(model_config),
     ):
         quant_config = unwrap_modelopt_quantization_config(raw or {})
@@ -490,13 +507,45 @@ def _intel_xpu_kv_cache_is_unquantized(cfg: Any, model_config) -> bool:
     )
 
 
+def _intel_xpu_graphs_fully_disabled(cfg: Any) -> bool:
+    """Whether no phase captures graphs, which page_size 1 on intel_xpu requires.
+
+    Mirrors cuda_graph_fully_disabled, which reads the published exec context and
+    so is unavailable at resolution time. handle_cuda_graph_config and
+    handle_xpu_backends both settle the phase backends before this pass.
+    """
+    from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+
+    graph_config = cfg.cuda_graph_config
+    # Before handle_cuda_graph_config the phases are unknown; assume capture.
+    if not isinstance(graph_config, CudaGraphConfig):
+        return False
+    return (
+        graph_config.decode.backend == Backend.DISABLED
+        and graph_config.prefill.backend == Backend.DISABLED
+    )
+
+
+def _needs_xai_temperature_scaling(model_config) -> bool:
+    """Whether attention needs Grok's xai temperature scaling.
+
+    The triton kernels take xai_temperature_len and rescale the query; the XPU
+    kernels have no such parameter, so the scaling would be dropped silently and
+    the logits come out wrong rather than failing.
+    """
+    # Only Grok checkpoints declare this key; read as grok.py reads it.
+    length = getattr(model_config.hf_config, "attn_temperature_len", -1)
+    return isinstance(length, (int, float)) and length > 0
+
+
 def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
 
-    Each clause is a kernel limit that an unguarded default would hit at the
-    first forward (or, for asymmetric K/V, silently corrupt), so the default
-    stays on triton instead. An explicit --attention-backend intel_xpu is not
-    routed through here and still reaches the kernel.
+    Each clause is a kernel limit that an unguarded default would hit at startup
+    or the first forward, or would silently compute the wrong thing (asymmetric
+    K/V, xai temperature scaling), so the default stays on triton instead. An
+    explicit --attention-backend intel_xpu is not routed through here and still
+    reaches the kernel.
     """
     if not _intel_xpu_kv_cache_is_unquantized(cfg, model_config):
         return False
@@ -509,9 +558,24 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
         return False
     if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
         return False
-    kv_heads = model_config.get_num_kv_heads(cfg.tp_size)
-    q_heads = model_config.get_num_attention_heads(cfg.tp_size)
-    if kv_heads and q_heads // kv_heads > _INTEL_XPU_MAX_Q_GROUP_SIZE:
+    if _needs_xai_temperature_scaling(model_config):
+        return False
+    # Attention shards over the TP group left after attention DP and CP, and the
+    # widest layer of a num_attention_heads_per_layer model sets the GQA group
+    # the decode dispatch has to serve.
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    kv_heads = model_config.get_num_kv_heads(attn_tp_size)
+    q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
+    if q_heads // kv_heads > _INTEL_XPU_MAX_Q_GROUP_SIZE:
+        return False
+    # sgl_kernel serves MHA page_size 1 by compacting the page table and reading
+    # seqlens.max().item(), neither of which a graph records; page_size None
+    # resolves to 128 later and pages normally.
+    if cfg.page_size == 1 and not _intel_xpu_graphs_fully_disabled(cfg):
         return False
     # The hybrid-Mamba strategy resolves before this pass; its no_buffer arm
     # makes _intel_xpu_page_constraint force page_size 1, which the XPU graph
