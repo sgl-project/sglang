@@ -81,13 +81,18 @@ class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
                         )
                         for method in methods:
                             npu_ops = MagicMock()
-                            npu_ops.npu_dynamic_mx_quant.return_value = (
+                            npu_ops.dynamic_mx_quant.return_value = (
                                 quantized_x,
                                 dynamic_scale,
                             )
-                            npu_ops.npu_quant_matmul.return_value = matmul_output
+                            npu_ops.quant_matmul.return_value = matmul_output
                             with (
-                                patch.object(torch.ops, "npu", npu_ops, create=True),
+                                patch.multiple(
+                                    linear_method_npu,
+                                    npu_quant_ops=npu_ops,
+                                    npu_matmul_ops=npu_ops,
+                                    create=True,
+                                ),
                                 patch.object(
                                     linear_method_npu,
                                     "_get_float8_e8m0fnu_dtype",
@@ -101,8 +106,8 @@ class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
                             ):
                                 output = method.apply(layer, x, bias)
 
-                            npu_ops.npu_dynamic_mx_quant.assert_called_once()
-                            quant_call = npu_ops.npu_dynamic_mx_quant.call_args
+                            npu_ops.dynamic_mx_quant.assert_called_once()
+                            quant_call = npu_ops.dynamic_mx_quant.call_args
                             self.assertEqual(
                                 quant_call.kwargs, {"dst_type": torch.float8_e4m3fn}
                             )
@@ -110,8 +115,8 @@ class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
                             torch.testing.assert_close(
                                 quant_call.args[0], x.to(output_dtype).reshape(6, 64)
                             )
-                            npu_ops.npu_quant_matmul.assert_called_once()
-                            matmul_call = npu_ops.npu_quant_matmul.call_args
+                            npu_ops.quant_matmul.assert_called_once()
+                            matmul_call = npu_ops.quant_matmul.call_args
                             self.assertEqual(len(matmul_call.args), 3)
                             self.assertIs(matmul_call.args[0], quantized_x)
                             self.assertIs(matmul_call.args[1], weight)
@@ -176,13 +181,18 @@ class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
         for method in (NPUMXFP4W4A8LinearMethod(), NPUMXFP4W4A8OfflineLinearMethod()):
             with self.subTest(method=type(method).__name__):
                 npu_ops = MagicMock()
-                npu_ops.npu_dynamic_mx_quant.return_value = (
+                npu_ops.dynamic_mx_quant.return_value = (
                     torch.empty(6, 64, dtype=torch.float8_e4m3fn),
                     torch.empty(6, 1, 2, dtype=torch.uint8),
                 )
-                npu_ops.npu_quant_matmul.return_value = torch.empty(6, 8, dtype=x.dtype)
+                npu_ops.quant_matmul.return_value = torch.empty(6, 8, dtype=x.dtype)
                 with (
-                    patch.object(torch.ops, "npu", npu_ops, create=True),
+                    patch.multiple(
+                        linear_method_npu,
+                        npu_quant_ops=npu_ops,
+                        npu_matmul_ops=npu_ops,
+                        create=True,
+                    ),
                     patch.object(
                         linear_method_npu,
                         "_get_float4_e2m1fn_x2_dtype",
@@ -191,7 +201,7 @@ class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
                 ):
                     output = method.apply(layer, x)
                 torch.testing.assert_close(
-                    npu_ops.npu_dynamic_mx_quant.call_args.args[0], x.reshape(6, 64)
+                    npu_ops.dynamic_mx_quant.call_args.args[0], x.reshape(6, 64)
                 )
                 self.assertEqual(output.shape, (3, 2, 8))
 

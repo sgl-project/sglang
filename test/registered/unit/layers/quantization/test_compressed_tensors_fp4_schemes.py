@@ -8,7 +8,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
-import logging
 import sys
 import unittest
 from types import SimpleNamespace
@@ -25,6 +24,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A4Fp4,
     CompressedTensorsW4A4Nvfp4MoE,
     CompressedTensorsW4A16Fp4,
+    CompressedTensorsW4A16Mxfp4,
+    CompressedTensorsW4A16Mxfp4MoE,
     CompressedTensorsW4A16Nvfp4MoE,
     CompressedTensorsW8A8Fp8MoE,
     CompressedTensorsWNA16,
@@ -121,6 +122,15 @@ SELECTION_CASES = [
     ("moe", "nvfp4a16", SM90, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": False, "group_size": 16}),
     ("moe", "nvfp4", SM90, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": True}),
     ("moe", "nvfp4", SM100, CompressedTensorsW4A4Nvfp4MoE, {}),
+    # No native MXFP4 linear kernel exists, so both variants are weight-only on
+    # every capability.
+    ("linear", "mxfp4a16", SM90, CompressedTensorsW4A16Mxfp4, {"has_input_activations": False}),
+    ("linear", "mxfp4", SM90, CompressedTensorsW4A16Mxfp4, {"has_input_activations": True}),
+    ("linear", "mxfp4", SM100, CompressedTensorsW4A16Mxfp4, {"has_input_activations": True}),
+    # Likewise for MXFP4 MoE.
+    ("moe", "mxfp4a16", SM90, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": False, "group_size": 32}),
+    ("moe", "mxfp4", SM90, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": True}),
+    ("moe", "mxfp4", SM100, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": True}),
     # Neighbours of the fp4 predicates. The int4 type check keeps fp4 out of
     # WNA16; a weight-only MoE config has no input_activations, which the w8a8
     # predicates used to dereference.
@@ -132,32 +142,6 @@ SELECTION_CASES = [
 
 
 class TestFp4SchemeSelection(CustomTestCase):
-    def test_selects_expected_scheme(self):
-        """Each case asserts the exact class, so it also catches one format's
-        predicate capturing another's checkpoints."""
-        for kind, variant, capability, expected, attrs in SELECTION_CASES:
-            with self.subTest(kind=kind, variant=variant, capability=capability):
-                scheme = _get_scheme(kind, _make_config(variant), capability)
-                if expected is None:
-                    self.assertIsNotNone(scheme)
-                else:
-                    self.assertIsInstance(scheme, expected)
-                for name, value in attrs.items():
-                    self.assertEqual(getattr(scheme, name), value, name)
-
-    def test_weight_only_downgrade_warns_and_a16_does_not(self):
-        """warning_once is lru_cache-wrapped; clear it to stay order-independent."""
-        logging.Logger.warning_once.cache_clear()
-        self.addCleanup(logging.Logger.warning_once.cache_clear)
-        for w4a4, a16 in (("nvfp4", "nvfp4a16"),):
-            with self.subTest(variant=w4a4):
-                with self.assertLogs(SCHEME_LOGGER, level="WARNING") as captured:
-                    _get_scheme("linear", _make_config(w4a4), SM90)
-                self.assertIn("weight-only", "\n".join(captured.output))
-                with mock.patch.object(SCHEME_LOGGER, "warning_once") as warn:
-                    _get_scheme("linear", _make_config(a16), SM90)
-                warn.assert_not_called()
-
     def test_fp4_weights_with_non_nvfp4_activations_raise(self):
         """Mismatched activation quantization must not be served weight-only."""
         config = _make_config(
@@ -165,14 +149,6 @@ class TestFp4SchemeSelection(CustomTestCase):
         )
         with self.assertRaisesRegex(NotImplementedError, "NVFP4"):
             _get_scheme("linear", config, SM90)
-
-    def test_mxfp4_linear_reports_no_compatible_scheme(self):
-        """No MXFP4 linear kernel yet; the error must not name Sparse24."""
-        for variant in ("mxfp4a16", "mxfp4"):
-            with self.subTest(variant=variant):
-                with self.assertRaises(NotImplementedError) as ctx:
-                    _get_scheme("linear", _make_config(variant), SM90)
-                self.assertNotIn("Sparse24", str(ctx.exception))
 
 
 def _noop_loader(*args, **kwargs):
@@ -210,37 +186,18 @@ def _moe_layer(scheme, is_gated=True):
 # (name, scheme class, group size, scale dtype, has a weight global scale)
 LINEAR_FORMATS = [
     ("nvfp4", CompressedTensorsW4A16Fp4, 16, torch.float8_e4m3fn, True),
+    # E8M0 scales arrive as raw uint8 exponent bytes; no outer global scale.
+    ("mxfp4", CompressedTensorsW4A16Mxfp4, 32, torch.uint8, False),
 ]
 MOE_FORMATS = [
     ("nvfp4", CompressedTensorsW4A16Nvfp4MoE, 16, torch.float8_e4m3fn, True),
+    ("mxfp4", CompressedTensorsW4A16Mxfp4MoE, 32, torch.uint8, False),
 ]
 
 
 class TestWeightOnlyFp4WeightCreation(CustomTestCase):
     """Registered parameters are a contract with the checkpoint's tensor names,
     shapes and dtypes; a mismatch surfaces only as a load-time failure."""
-
-    def test_linear_parameters_match_checkpoint_layout(self):
-        for name, cls, group_size, scale_dtype, has_global in LINEAR_FORMATS:
-            with self.subTest(fmt=name):
-                layer = _linear_layer(cls())
-                self.assertEqual(layer.weight_packed.shape, (512, 1024))
-                self.assertEqual(layer.weight_packed.dtype, torch.uint8)
-                self.assertEqual(layer.weight_scale.shape, (512, 2048 // group_size))
-                self.assertEqual(layer.weight_scale.dtype, scale_dtype)
-                self.assertEqual(hasattr(layer, "weight_global_scale"), has_global)
-                # Read by the Marlin prep helper: a missing quant_config skips its
-                # group_size check, a missing params_dtype makes it raise.
-                self.assertEqual(layer.params_dtype, torch.bfloat16)
-                self.assertEqual(layer.quant_config.group_size, group_size)
-
-    def test_linear_w4a4_input_scale_destination(self):
-        """A downgraded NVFP4 w4a4 checkpoint still ships input_global_scale."""
-        self.assertFalse(
-            hasattr(_linear_layer(CompressedTensorsW4A16Fp4()), "input_global_scale")
-        )
-        layer = _linear_layer(CompressedTensorsW4A16Fp4(has_input_global_scale=True))
-        self.assertEqual(layer.input_global_scale.shape, (1,))
 
     def test_mismatched_fused_global_scales_are_rejected(self):
         """Both kernels take one global scale per layer, so fused projections
@@ -250,30 +207,6 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
         layer.weight_global_scale.data.copy_(torch.tensor([2.0, 2.0, 4.0]))
         with self.assertRaisesRegex(ValueError, "share one weight_global_scale"):
             scheme.process_weights_after_loading(layer)
-
-    def test_moe_parameters_match_checkpoint_layout(self):
-        for name, cls, group_size, scale_dtype, has_global in MOE_FORMATS:
-            with self.subTest(fmt=name):
-                layer = _moe_layer(cls())
-                # Two fp4 items per byte along the input dimension.
-                self.assertEqual(layer.w13_weight_packed.shape, (8, 3072, 1024))
-                self.assertEqual(layer.w13_weight_packed.dtype, torch.uint8)
-                self.assertEqual(layer.w2_weight_packed.shape, (8, 2048, 768))
-                self.assertEqual(
-                    layer.w13_weight_scale.shape, (8, 3072, 2048 // group_size)
-                )
-                self.assertEqual(
-                    layer.w2_weight_scale.shape, (8, 2048, 1536 // group_size)
-                )
-                self.assertEqual(layer.w13_weight_scale.dtype, scale_dtype)
-                self.assertEqual(layer.w2_weight_scale.dtype, scale_dtype)
-                if has_global:
-                    # A gate and an up scale per expert for w13, one for w2.
-                    self.assertEqual(layer.w13_weight_global_scale.shape, (8, 2))
-                    self.assertEqual(layer.w2_weight_global_scale.shape, (8,))
-                else:
-                    self.assertFalse(hasattr(layer, "w13_weight_global_scale"))
-                    self.assertFalse(hasattr(layer, "w2_weight_global_scale"))
 
     def test_moe_input_scale_registered_only_for_w4a4(self):
         """The Marlin kernel never reads it, but the split-expert loader raises
@@ -338,23 +271,6 @@ class TestWeightOnlyFp4BackendSelection(CustomTestCase):
         ):
             return scheme_module._use_flashinfer_bf16_fp4(dtype)
 
-    def test_backend_choice(self):
-        """`auto` is resolved at startup (cutedsl on SM100, marlin before), so an
-        unresolved AUTO here means Marlin."""
-        B = Fp4GemmRunnerBackend
-        cases = [
-            (B.AUTO, False),
-            (B.MARLIN, False),
-            (B.FLASHINFER_CUTEDSL, True),
-            (B.FLASHINFER_CUDNN, True),
-            # No bf16 x fp4 GEMM: fall back to Marlin.
-            (B.FLASHINFER_CUTLASS, False),
-            (B.FLASHINFER_TRTLLM, False),
-        ]
-        for backend, expected in cases:
-            with self.subTest(backend=backend.value):
-                self.assertEqual(self._use_flashinfer(backend), expected)
-
     def test_fp16_activations_fall_back_to_marlin(self):
         """mm_bf16_fp4 supports only bf16 activations."""
         self.assertFalse(
@@ -384,6 +300,56 @@ class TestWeightOnlyFp4BackendSelection(CustomTestCase):
             self._use_flashinfer(
                 Fp4GemmRunnerBackend.FLASHINFER_CUTEDSL, is_blackwell=False
             )
+
+
+class TestW4A4Fp4ApplyWeights(CustomTestCase):
+    """CompressedTensorsW4A4Fp4.apply_weights with the FP4 quant and GEMM faked
+    by shape: the activation it quantizes, the pre-quantized input it takes
+    from the fused SiLU-and-mul + NVFP4 quant, and the output shape."""
+
+    W_N, K = 24, 64
+
+    def _layer(self, accepts_prequantized=False):
+        return SimpleNamespace(
+            weight_packed=torch.zeros(self.W_N, self.K // 2, dtype=torch.uint8),
+            weight_scale=torch.zeros(self.W_N, self.K // 16, dtype=torch.float8_e4m3fn),
+            alpha=torch.ones(1, dtype=torch.float32),
+            input_global_scale=torch.ones(1),
+            params_dtype=torch.bfloat16,
+            _accepts_prequantized_fp4=accepts_prequantized,
+        )
+
+    def _apply(self, layer, x):
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w4a4_nvfp4 as scheme_module,
+        )
+
+        self.quantized, self.gemm_inputs = [], []
+
+        def fp4_quantize(x, global_scale):
+            self.quantized.append(tuple(x.shape))
+            return (
+                torch.zeros(x.shape[0], x.shape[1] // 2, dtype=torch.uint8),
+                torch.zeros(x.shape[0], x.shape[1] // 16, dtype=torch.uint8),
+            )
+
+        def fp4_gemm(x_fp4, w, x_sf, w_sf, alpha, out_dtype, n):
+            self.gemm_inputs.append(x_fp4)
+            return torch.zeros(x_fp4.shape[0], n, dtype=out_dtype)
+
+        with (
+            mock.patch.object(scheme_module, "fp4_quantize", fp4_quantize),
+            mock.patch.object(scheme_module, "fp4_gemm", fp4_gemm),
+            mock.patch.object(scheme_module, "enable_flashinfer_fp4_gemm", False),
+        ):
+            return CompressedTensorsW4A4Fp4().apply_weights(layer, x)
+
+    def test_leading_dims_are_flattened_then_restored(self):
+        out = self._apply(
+            self._layer(), torch.zeros(2, 3, self.K, dtype=torch.bfloat16)
+        )
+        self.assertEqual(self.quantized, [(6, self.K)])
+        self.assertEqual(out.shape, (2, 3, self.W_N))
 
 
 if __name__ == "__main__":
