@@ -1649,10 +1649,6 @@ class TestXPUGraphMetadata(CustomTestCase):
                 0,
                 None,
                 True,
-                None,
-                False,
-                None,
-                None,
             )
             self.assertEqual(out.shape, (2, 8, 128))
             self.assertEqual(lse.shape, (8, 2))
@@ -1690,10 +1686,6 @@ class TestXPUGraphMetadata(CustomTestCase):
                 0,
                 None,
                 True,
-                None,
-                False,
-                None,
-                None,
             )
             self.assertEqual(out_4d.shape, (2, 5, 8, 128))
             self.assertEqual(lse_4d.shape, (2, 8, 5))
