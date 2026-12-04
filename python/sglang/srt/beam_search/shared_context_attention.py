@@ -65,6 +65,7 @@ class BeamAttentionMetadata(msgspec.Struct):
     num_rows: int
     qsa_full_context: bool = False
     qsa_keep_indexer_state: bool = True
+    qsa_graph_compatible: bool = False
 
 
 def enabled() -> bool:
@@ -291,6 +292,15 @@ def build_metadata(
         qsa_full_context=qsa,
         qsa_keep_indexer_state=not qsa
         or any(not entry.group.next_step_is_final() for entry in entries),
+        qsa_graph_compatible=qsa
+        and all(
+            qsa_covers_full_context(
+                seq_len=entry.group.prompt_len + entry.group.max_new_tokens - 1,
+                budget=pool.qsa_token_topk,
+                compress_ratio=pool.qsa_compress_ratio,
+            )
+            for entry in entries
+        ),
     )
 
 

@@ -92,11 +92,12 @@ def free_member_rows(group, storage) -> None:
     leader = group.leader
     start = group.prompt_len
     end = leader.kv.kv_allocated_len
-    if group.page_size > 1:
-        if end > start:
-            page_size = group.page_size
-            page_start = start // page_size * page_size
-            table = storage.requests.req_to_token
+    if end > start:
+        page_size = group.page_size
+        page_start = start // page_size * page_size
+        table = storage.requests.req_to_token
+        retained = group.retained_kv_columns
+        if retained is None:
             slots = table[group.all_rows, page_start:end:page_size]
             storage.free_tokens(slots.flatten().unique())
             if group.prompt_tail_slots is not None:
@@ -104,23 +105,16 @@ def free_member_rows(group, storage) -> None:
                     group.prompt_tail_slots
                 )
                 group.prompt_tail_slots = None
-            leader.kv.set_row_len(start)
-    elif end > start:
-        # The rewind below is required: without it the leader's own per-Req
-        # release frees this decode region a second time.
-        retained = group.retained_kv_columns
-        if retained is None:
-            slots = storage.requests.req_to_token[group.all_rows, start:end]
-            storage.free_tokens(slots.flatten().unique())
         else:
             unremapped = start + len(retained)
             assert unremapped <= end
             parts = retained
             if unremapped < end:
-                slots = storage.requests.req_to_token[group.all_rows, unremapped:end]
+                slots = table[group.all_rows, unremapped:end]
                 parts = [*retained, slots.flatten()]
             storage.free_tokens(torch.cat(parts) if len(parts) > 1 else parts[0])
             retained.clear()
+        # The leader's own release must not free the suffix a second time.
         leader.kv.set_row_len(start)
     storage.release_rows(group.member_rows_cpu.tolist())
     group.member_rows = None

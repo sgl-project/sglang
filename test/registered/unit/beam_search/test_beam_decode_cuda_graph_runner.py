@@ -168,6 +168,18 @@ class TestBeamGraphInputs(CustomTestCase):
 
 
 class TestFixedWidthSharedContextInput(CustomTestCase):
+    def test_qsa_graph_captures_the_qsa_path_and_rejects_dense_metadata(self):
+        graph = FixedWidthSharedContextInput(
+            max_rows=8, device="cpu", config=CONFIG, qsa_full_context=True
+        )
+        self.assertTrue(graph.prepare_capture_inputs(4).qsa_full_context)
+        metadata = _metadata(prompt_lens=[1, 2], decode_lens=[1, 2])
+        self.assertFalse(graph.can_replay(metadata, graph_size=4))
+        metadata.qsa_full_context = True
+        self.assertFalse(graph.can_replay(metadata, graph_size=4))
+        metadata.qsa_graph_compatible = True
+        self.assertTrue(graph.can_replay(metadata, graph_size=4))
+
     def test_a_smaller_graph_captures_on_its_own_values(self):
         """A smaller graph reads the shared buffers at other offsets; what a larger
         graph's batch left there must not be captured."""

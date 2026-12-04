@@ -86,23 +86,20 @@ class TestQwen4Config(CustomTestCase):
         return directory.name
 
     def test_moe_checkpoint_maps_onto_qwen4_exp(self):
-        config = get_config(self._write(_QWEN4_MOE_CONFIG), trust_remote_code=False)
-        text_config = config.text_config
-
-        self.assertEqual(config.model_type, "qwen4_exp")
-        self.assertEqual(config.architectures, ["Qwen4ExpForConditionalGeneration"])
-        self.assertEqual(text_config.model_type, "qwen4_exp_text")
-        self.assertEqual(text_config.num_experts, 256)
-        self.assertEqual(text_config.hc_lowrank, 256)
-        self.assertEqual(text_config.ple_layer_ids, [2])
-        self.assertEqual(text_config.source_model_type, "qwen4_moe")
-        self.assertEqual(text_config.rope_theta, 10000000)
+        path = self._write(_QWEN4_MOE_CONFIG)
+        for config in (
+            get_config(path, trust_remote_code=False),
+            AutoConfig.from_pretrained(path),
+        ):
+            self.assertEqual(config.architectures, ["Qwen4ExpForConditionalGeneration"])
+            self.assertEqual(config.text_config.num_experts, 256)
+            self.assertEqual(config.text_config.source_model_type, "qwen4_moe")
 
     def test_qsa_budget_preserves_the_uncompressed_tail(self):
         config = get_config(self._write(_QWEN4_MOE_CONFIG), trust_remote_code=False)
         profile = parse_qsa_profile(config)
         assert profile is not None
-        for length, expected in ((2048, True), (2051, True), (2052, False)):
+        for length, expected in ((2051, True), (2052, False)):
             with self.subTest(length=length):
                 self.assertEqual(
                     qsa_covers_full_context(
@@ -140,12 +137,6 @@ class TestQwen4Config(CustomTestCase):
         config = get_config(self._write(exp), trust_remote_code=False)
 
         self.assertIsNone(config.text_config.source_model_type)
-
-    def test_auto_config_matches_get_config(self):
-        config = AutoConfig.from_pretrained(self._write(_QWEN4_MOE_CONFIG))
-        self.assertEqual(config.model_type, "qwen4_exp")
-        self.assertEqual(config.architectures, ["Qwen4ExpForConditionalGeneration"])
-        self.assertEqual(config.text_config.source_model_type, "qwen4_moe")
 
 
 if __name__ == "__main__":

@@ -240,7 +240,7 @@ class QSAIndexer(MultiPlatformOp):
         self, hidden_states: torch.Tensor, positions: torch.Tensor, metadata
     ) -> None:
         logical_positions = metadata.decode_logical_positions
-        assert logical_positions is not None and not metadata.is_cuda_graph
+        assert logical_positions is not None
         rows = logical_positions.numel()
         hidden_states = hidden_states[:rows]
         positions = positions[..., :rows]

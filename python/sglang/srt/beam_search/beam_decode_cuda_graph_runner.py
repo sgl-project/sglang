@@ -100,8 +100,16 @@ class FixedWidthSharedContextInput:
     four tensors back to back; their offsets depend on the graph's group count.
     """
 
-    def __init__(self, *, max_rows: int, device, config: FixedWidthGraphConfig):
+    def __init__(
+        self,
+        *,
+        max_rows: int,
+        device,
+        config: FixedWidthGraphConfig,
+        qsa_full_context: bool = False,
+    ):
         self.config = config
+        self.qsa_full_context = qsa_full_context
         max_groups = max_rows // config.beam_width
         int32 = {"dtype": torch.int32, "device": device}
         self._packed_buffer = torch.zeros(self._packed_capacity(max_groups), **int32)
@@ -111,7 +119,7 @@ class FixedWidthSharedContextInput:
 
     @classmethod
     def create(
-        cls, model_runner: ModelRunner, *, max_rows: int
+        cls, model_runner: ModelRunner, *, max_rows: int, qsa_full_context: bool = False
     ) -> Optional[FixedWidthSharedContextInput]:
         from sglang.srt.configs.model_config import AttentionArch
 
@@ -145,7 +153,12 @@ class FixedWidthSharedContextInput:
             # The step that generates token n attends the n - 1 earlier tokens.
             max_decode_len=new_token_capacity - 1,
         )
-        return cls(max_rows=max_rows, device=model_runner.device, config=config)
+        return cls(
+            max_rows=max_rows,
+            device=model_runner.device,
+            config=config,
+            qsa_full_context=qsa_full_context,
+        )
 
     @staticmethod
     def _read_beam_width() -> Optional[int]:
@@ -198,7 +211,11 @@ class FixedWidthSharedContextInput:
         graph_bucket.decode_lens.fill_(self.config.max_decode_len)
         graph_bucket.context_slots.zero_()
         graph_bucket.decode_slots.zero_()
-        return BeamAttentionMetadata(buckets=[graph_bucket], num_rows=graph_size)
+        return BeamAttentionMetadata(
+            buckets=[graph_bucket],
+            num_rows=graph_size,
+            qsa_full_context=self.qsa_full_context,
+        )
 
     def can_replay(
         self, metadata: Optional[BeamAttentionMetadata], *, graph_size: int
@@ -211,6 +228,8 @@ class FixedWidthSharedContextInput:
         return (
             batch_bucket.beam_width == self.config.beam_width
             and metadata.num_rows == graph_size
+            and metadata.qsa_full_context == self.qsa_full_context
+            and (not self.qsa_full_context or metadata.qsa_graph_compatible)
             and batch_bucket.packed.numel()
             <= self._packed_capacity(graph_size // self.config.beam_width)
             and decode_width <= self.config.beam_width * self.config.max_decode_len
@@ -288,10 +307,23 @@ class BeamGraphInputs:
 
     @classmethod
     def create(cls, model_runner: ModelRunner) -> Optional[BeamGraphInputs]:
-        state = model_runner.token_to_kv_pool_allocator.state
-        if state is not None and (
-            model_runner.decode_attention_backend_str != "fa4"
-            or state.pool.mamba_cache.temporal.numel() != 0
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+        allocator = model_runner.token_to_kv_pool_allocator
+        state = allocator.state
+        shared_context = shared_context_attention.enabled() and (
+            shared_context_attention.supports_shared_context(model_runner)
+        )
+        qsa_full_context = shared_context and isinstance(
+            allocator.get_kvcache(), QSATokenToKVPool
+        )
+        if (
+            state is not None
+            and not qsa_full_context
+            and (
+                model_runner.decode_attention_backend_str != "fa4"
+                or state.pool.mamba_cache.temporal.numel() != 0
+            )
         ):
             # FA4 refreshes conv-only bindings; packed recurrent inputs are not captured.
             logger.info(
@@ -300,11 +332,9 @@ class BeamGraphInputs:
             return None
         max_rows = model_runner.max_decode_logits_rows()
         shared_context_input = None
-        if shared_context_attention.enabled() and (
-            shared_context_attention.supports_shared_context(model_runner)
-        ):
+        if shared_context:
             shared_context_input = FixedWidthSharedContextInput.create(
-                model_runner, max_rows=max_rows
+                model_runner, max_rows=max_rows, qsa_full_context=qsa_full_context
             )
             if shared_context_input is None:
                 # Every all-beam batch carries shared-context metadata here, so a
@@ -439,6 +469,7 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         if (
             self.model_runner.decode_attention_backend_str == "flashinfer"
             and shared_context_attention.has_shared_context(forward_batch)
+            and shared_context_attention.qsa_shared_context(forward_batch) is None
         ):
             return
         super()._init_replay_attn_metadata(forward_batch, **kwargs)

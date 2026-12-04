@@ -33,6 +33,7 @@ import torch
 from sglang.srt.beam_search.fork import StagedOrphans
 from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.recurrent import (
@@ -164,7 +165,7 @@ class BeamGroup:
         page_size = self.page_size
         if page_size > 1 and end > start:
             page_start = start // page_size * page_size
-            page_end = (end + page_size - 1) // page_size * page_size
+            page_end = ceil_align(end, page_size)
             prompt_tail = page_size if start % page_size else 0
             return (
                 (self.beam_width - 1) * (page_end - page_start)
@@ -183,11 +184,11 @@ class BeamGroup:
         if self.page_size > 1:
             end = self.leader.kv.kv_allocated_len
             return self.paged_decode_budget(
-                self.prompt_len,
-                end,
-                self.max_new_tokens,
-                self.beam_width,
-                self.page_size,
+                prompt_len=self.prompt_len,
+                allocated_len=end,
+                max_new_tokens=self.max_new_tokens,
+                width=self.beam_width,
+                page_size=self.page_size,
             )
         if not self.device_history:
             return None
@@ -197,6 +198,7 @@ class BeamGroup:
 
     @staticmethod
     def paged_decode_budget(
+        *,
         prompt_len: int,
         allocated_len: int,
         max_new_tokens: int,
@@ -206,14 +208,12 @@ class BeamGroup:
         final_len = prompt_len + max_new_tokens - 1
         if max_new_tokens <= 1 or allocated_len >= final_len:
             return 0
-        first_page = (
-            prompt_len // page_size
+        first_page_start = (
+            prompt_len // page_size * page_size
             if allocated_len <= prompt_len
-            else (allocated_len + page_size - 1) // page_size
+            else ceil_align(allocated_len, page_size)
         )
-        return (
-            width * ((final_len + page_size - 1) // page_size - first_page) * page_size
-        )
+        return width * (ceil_align(final_len, page_size) - first_page_start)
 
     def next_step_is_final(self) -> bool:
         """The upcoming selection hits max_new_tokens (decided host-side)."""

@@ -49,8 +49,10 @@ def build_beam_forward_inputs(
     trie_levels = build_trie_row_levels(batch, model_runner)
     attention_metadata = shared_context_attention.build_metadata(batch, model_runner)
     tail = batch.beam_tail
+    has_paged_beams = False
     read_only_rows = replay = None
     if tail is not None and batch.forward_mode.is_decode():
+        has_paged_beams = any(entry.group.page_size > 1 for entry in tail.entries)
         read_only_rows = build_read_only_state_mask(
             tail=tail, num_rows=len(batch.req_pool_indices), device=batch.device
         )
@@ -62,6 +64,9 @@ def build_beam_forward_inputs(
         and attention_metadata is None
         and read_only_rows is None
         and replay is None
+        # QSA beams without shared-context metadata stay eager rather than replaying
+        # an ordinary sparse graph with a different reduction path.
+        and not has_paged_beams
     ):
         return None
     return BeamForwardInputs(trie_levels, attention_metadata, read_only_rows, replay)

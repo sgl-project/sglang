@@ -83,6 +83,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
 )
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -365,10 +366,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         )
         if paged or fixed_length or conv_only or defer_kv_reclaim:
             if paged:
-                required_kv_slots = (
-                    prompt_len + page_size - 1
-                ) // page_size * page_size + BeamGroup.paged_decode_budget(
-                    prompt_len, prompt_len, max_new_tokens, beam_width, page_size
+                required_kv_slots = ceil_align(
+                    prompt_len, page_size
+                ) + BeamGroup.paged_decode_budget(
+                    prompt_len=prompt_len,
+                    allocated_len=prompt_len,
+                    max_new_tokens=max_new_tokens,
+                    width=beam_width,
+                    page_size=page_size,
                 )
             else:
                 required_kv_slots = prompt_len + beam_width * (max_new_tokens - 1)
