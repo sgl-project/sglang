@@ -18,7 +18,10 @@ from safetensors import safe_open
 from torch import nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig
-from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
+from sglang.multimodal_gen.runtime.layers.quantization import (
+    ONLINE_QUANTIZATIONS,
+    QuantizationConfig,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
 )
@@ -830,7 +833,7 @@ def _needs_device_weight_postprocess(
 ) -> bool:
     """Return whether post-load weight processing needs CUDA/NPU tensors."""
     quant_name = _get_quant_config_name(quant_config)
-    if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8"):
+    if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8", "nvfp4"):
         return True
     # convrot_int8 is deliberately absent: both backends quantize each layer
     # through their own CUDA round trip, so an offloaded DiT stays on the host.
@@ -1072,14 +1075,14 @@ def _resolve_quant_config(
                 "such as owner/repo:Q4_K_M)."
             )
 
-        # Online-quant convention: for `fp8`, `mxfp4` and `convrot_int8`, a
-        # no-arg QuantizationConfig() selects the post-load path -- weights
-        # load in source dtype and are quantized in
-        # process_weights_after_loading. Only those three configs take
+        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
+        # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
+        # weights load in source dtype and are quantized in
+        # process_weights_after_loading. Only those configs take
         # --quantization-ignored-layers.
         quant_cls = get_quantization_config(server_args.quantization)
         quant_kwargs = {}
-        if server_args.quantization in {"fp8", "mxfp4", "convrot_int8"}:
+        if server_args.quantization in ONLINE_QUANTIZATIONS:
             quant_kwargs["ignored_layers"] = getattr(
                 server_args, "quantization_ignored_layers", None
             )
