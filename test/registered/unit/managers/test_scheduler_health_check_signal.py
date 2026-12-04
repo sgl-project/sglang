@@ -22,8 +22,9 @@ from sglang.srt.disaggregation.fake.conn import FakeKVSender  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator  # noqa: E402
 from sglang.srt.managers.io_struct import HealthCheckOutput  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     move,

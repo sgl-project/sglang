@@ -13,6 +13,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     Literal,
@@ -20,6 +21,7 @@ from typing import (
     Sequence,
     Tuple,
     Type,
+    Union,
     overload,
 )
 
@@ -30,7 +32,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -50,7 +52,11 @@ if TYPE_CHECKING:
         CommonKVReceiver,
         CommonKVSender,
     )
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.io_struct import (
+        GenerateReqInput,
+        TokenizedGenerateReqInput,
+    )
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -63,12 +69,13 @@ logger = logging.getLogger(__name__)
 
 
 def pp_sync_polls(
-    polls: Optional[List[int]],
+    polls: Optional[list],
     pp_group: GroupCoordinator,
     pp_rank: int,
     pp_size: int,
     send_window: PPSyncSendWindow,
-) -> List[int]:
+    p2p_tag: P2PTag,
+) -> list:
     """Synchronize poll states from PP0 through the PP pipeline.
 
     PP0 provides the data. Each later PP rank receives it from the previous
@@ -85,7 +92,7 @@ def pp_sync_polls(
     if pp_rank > 0:
         data = pp_group.recv_object(
             src=pp_rank - 1,
-            tag=P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+            tag=p2p_tag,
         )
     if pp_rank + 1 < pp_size:
         send_window.add(
@@ -93,7 +100,7 @@ def pp_sync_polls(
                 data,
                 dst=pp_rank + 1,
                 async_send=True,
-                tag=P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+                tag=p2p_tag,
             )
         )
     return data
@@ -117,6 +124,18 @@ def poll_and_all_reduce_pp(
     ]
 
 
+# Failure reasons recorded for a transfer the client or decode asked to stop.
+ABORT_REASON_REQUEST = "Aborted by AbortReq."
+ABORT_REASON_DECODE = "Aborted by decode-side abort notification."
+# Reported by a rank that succeeded locally when the agreed outcome is an abort.
+ABORT_REASON_PEER = "Aborted by a requested abort on another rank."
+_ABORT_FAILURE_REASONS = frozenset({ABORT_REASON_REQUEST, ABORT_REASON_DECODE})
+
+
+def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:
+    return failure_reason in _ABORT_FAILURE_REASONS
+
+
 def poll_and_all_reduce_prefill_pp(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
@@ -125,15 +144,87 @@ def poll_and_all_reduce_prefill_pp(
     pp_rank: int,
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
+    p2p_tag: P2PTag,
 ) -> List[int]:
+    """PP0 polls every stage's status and forwards its polls to the other
+    stages."""
     polls: List[int] = []
     if pp_rank == 0:
-        polls = _poll_with_failure_injection_pp(pollers)
-        polls = _all_reduce_polls(polls, attn_tp_cpu_group)
-        polls = _all_reduce_polls(polls, attn_cp_cpu_group)
+        polls = _poll_prefill_pp0(pollers, attn_cp_cpu_group, attn_tp_cpu_group)
     # Propagate PP0's data to other ranks
-    polls = pp_sync_polls(polls, pp_group, pp_rank, pp_size, pp_poll_send_window)
+    polls = pp_sync_polls(
+        polls, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
+    )
     return polls
+
+
+def poll_and_all_reduce_prefill_pp_sections(
+    sections: List[List[CommonKVSender]],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+    pp_group: GroupCoordinator,
+    pp_rank: int,
+    pp_size: int,
+    pp_poll_send_window: PPSyncSendWindow,
+    p2p_tag: P2PTag,
+) -> List[List[int]]:
+    """PP0's consensus polls, one list per section, in a single PP sync.
+
+    Carrying each section's bootstrap rooms lets a stage whose sections differ
+    from PP0's, in membership or order, fail instead of applying a poll to
+    another request.
+    """
+    rooms = [[poller.bootstrap_room for poller in section] for section in sections]
+    payload = None
+    if pp_rank == 0:
+        flat = iter(
+            _poll_prefill_pp0(
+                [poller for section in sections for poller in section],
+                attn_cp_cpu_group,
+                attn_tp_cpu_group,
+            )
+        )
+        payload = [rooms, [[next(flat) for _ in section] for section in sections]]
+    pp0_rooms, polls = pp_sync_polls(
+        payload, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
+    )
+    assert pp0_rooms == rooms, (
+        f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
+        f"PP{pp_rank} holds {rooms}"
+    )
+    return polls
+
+
+def _poll_prefill_pp0(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    polls = _poll_with_failure_injection_pp(pollers)
+    return _all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+
+
+def poll_and_all_reduce_transfer_release_pp(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+    pp_group: GroupCoordinator,
+    pp_rank: int,
+    pp_size: int,
+    pp_poll_send_window: PPSyncSendWindow,
+    p2p_tag: P2PTag,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """PP0 decides which transfers conclude and which failures are requested
+    aborts; every stage applies that one decision."""
+    decision = None
+    if pp_rank == 0:
+        local_polls = _poll_with_failure_injection_pp(pollers, release=True)
+        decision = _agree_transfer_release(
+            local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+        )
+    return pp_sync_polls(
+        decision, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
+    )
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:
@@ -305,15 +396,16 @@ def _poll_with_failure_injection(pollers) -> List[int]:
     return [int(poller.poll()) for poller in pollers]
 
 
-def _poll_with_failure_injection_pp(pollers) -> List[int]:
+def _poll_with_failure_injection_pp(pollers, release: bool = False) -> List[int]:
+    def poll(poller):
+        return poller.poll_pp_release() if release else poller.poll_pp_consensus()
+
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         return [
-            int(KVPoll.Failed)
-            if random.random() < failure_prob
-            else int(poller.poll_pp_consensus())
+            int(KVPoll.Failed) if random.random() < failure_prob else int(poll(poller))
             for poller in pollers
         ]
-    return [int(poller.poll_pp_consensus()) for poller in pollers]
+    return [int(poll(poller)) for poller in pollers]
 
 
 def decode_offloads_kvcache() -> bool:
@@ -329,6 +421,45 @@ def _is_fake_transfer(req: Req) -> bool:
         req.bootstrap_host is None
         and get_disagg().disaggregation_transfer_backend == "fake"
     )
+
+
+def lacks_decode_peer(
+    req: Union[Req, GenerateReqInput, TokenizedGenerateReqInput],
+    *,
+    disaggregation_mode: DisaggregationMode,
+    transfer_backend: TransferBackend,
+) -> bool:
+    """Whether a request to a prefill server names no bootstrap host, so that
+    no decode can find its KV. The caller passes its own mode and backend."""
+    return (
+        req.bootstrap_host is None
+        and disaggregation_mode == DisaggregationMode.PREFILL
+        and transfer_backend != TransferBackend.FAKE
+    )
+
+
+def answered_by_prefill(
+    req: Req,
+    *,
+    disaggregation_mode: DisaggregationMode,
+    transfer_backend: TransferBackend,
+) -> bool:
+    """Whether the prefill server answers this admitted request by itself: it
+    has no decode peer, and asks for no more than the token prefill samples.
+
+    Distinct from ``Req.is_prefill_only`` (max_new_tokens == 0, no sampling):
+    this is true for a one-token request as well."""
+    if not lacks_decode_peer(
+        req,
+        disaggregation_mode=disaggregation_mode,
+        transfer_backend=transfer_backend,
+    ):
+        return False
+    assert req.sampling_params.max_new_tokens in (0, 1), (
+        f"{req.rid=} has no decode peer but asks for "
+        f"{req.sampling_params.max_new_tokens} tokens"
+    )
+    return True
 
 
 def pre_alloc_fill_len(req: Req) -> int:
@@ -567,6 +698,49 @@ def poll_and_all_reduce_attn_cp_tp_group(
     return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
+def poll_and_all_reduce_transfer_release(
+    pollers,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """Reduced polls, plus the indices of the failed transfers that every attn
+    TP/CP rank saw as a requested abort."""
+    local_polls = _poll_with_failure_injection(pollers)
+    return _agree_transfer_release(
+        local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+    )
+
+
+def _agree_transfer_release(
+    local_polls: List[int],
+    pollers,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> Tuple[List[int], FrozenSet[int]]:
+    polls = _all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    if KVPoll.Failed not in polls:
+        return polls, frozenset()
+    failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
+    # A rank whose own poll did not fail holds no reason and stays neutral;
+    # the MIN reduce lets a transfer error on any rank outrank an abort.
+    aborted = [
+        int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
+        for i in failed
+    ]
+    aborted = _all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
+    return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
+
+
+def _all_reduce_attn_tp_cp(
+    flags: List[int],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """MIN over attn TP, then attn CP, so every rank of one DP shard agrees."""
+    flags = _all_reduce_polls(flags, attn_tp_cpu_group)
+    return _all_reduce_polls(flags, attn_cp_cpu_group)
+
+
 def poll_and_all_reduce_with_staging(
     decode_reqs,
     staging_handler,
@@ -639,6 +813,20 @@ class CustomizedInfoError(ValueError):
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
+
+    @classmethod
+    def hidden_states_buffer_index(
+        cls, customized_info: bool, sampling_mask: bool
+    ) -> int:
+        """Position of ``output_hidden_states`` in ``get_buf_infos``: after the
+        optional customized-info and sampling-mask buffers and the two
+        speculative top-k ones."""
+        return (
+            cls.CUSTOMIZED_INFO_SLOTS.start
+            + 2 * customized_info
+            + 3 * sampling_mask
+            + 2
+        )
 
     def __init__(
         self,
@@ -812,6 +1000,10 @@ class MetadataBuffers:
                 self.output_customized_info,
                 self.output_customized_info_len,
             ]
+        hidden_states_index = self.hidden_states_buffer_index(
+            self.output_customized_info is not None, self.enable_sampling_mask
+        )
+        assert bufs[hidden_states_index] is self.output_hidden_states
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
         item_lens = [buf[0].nbytes for buf in bufs]
@@ -1808,8 +2000,7 @@ def get_kv_transfer_buf_infos(storage: KVStorage | StaticKVStorage):
 
 
 def _wire_state_type(state_type) -> Enum:
-    # A plan names a state type by its wire value; a static pool's
-    # hardware-specific component (Ascend's) arrives as its own enum member.
+    # Plans use wire strings, while static pools supply enum members.
     from sglang.srt.disaggregation.base.conn import StateType
 
     return state_type if isinstance(state_type, Enum) else StateType(state_type)
@@ -1933,6 +2124,32 @@ def setup_state_kv_args(
             if draft_token_to_kv_pool is not None
             else 0
         )
+
+
+def setup_page_row_kv_args(
+    kv_args: KVArgs,
+    *,
+    token_to_kv_pool,
+    transfer_backend: TransferBackend,
+    draft_token_to_kv_pool=None,
+    draft_window_pages: int = 0,
+) -> None:
+    """Flags peers read to admit a prefill with another attention TP size:
+    only the Mooncake sender slices NVFP4 page rows by head, so the other
+    backends keep sending whole rows. ``draft_window_pages`` bounds the draft
+    KV tail a sliding-window-only draft reads (0 sends every draft page)."""
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+
+    kv_args.main_kv_page_row = (
+        isinstance(token_to_kv_pool, MiniMaxM3Nvfp4KVPool)
+        and transfer_backend == TransferBackend.MOONCAKE
+    )
+    if kv_args.main_kv_page_row:
+        kv_args.main_kv_head_dim = token_to_kv_pool.head_dim
+    if isinstance(draft_token_to_kv_pool, MHATokenToKVPool):
+        kv_args.draft_kv_head_num = draft_token_to_kv_pool.head_num
+        kv_args.draft_window_pages = draft_window_pages
 
 
 def _token_kv_view(token_to_kv_pool):

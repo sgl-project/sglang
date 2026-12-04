@@ -577,6 +577,8 @@ def get_quant_config(
 
         if model_config.quantization == "bitsandbytes":
             config["adapter_name_or_path"] = model_name_or_path
+        elif model_config.quantization == "modelslim":
+            config["hf_config"] = model_config.hf_config
         elif model_config.quantization.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
@@ -917,6 +919,13 @@ def download_safetensors_index_file_from_hf(
             logger.debug("No %s found in remote.", index_file)
         except huggingface_hub.utils.LocalEntryNotFoundError:
             logger.debug("No %s found in local cache.", index_file)
+        # Without a token a gated repo answers 401; the index is optional, so use the cache.
+        except huggingface_hub.utils.GatedRepoError:
+            logger.warning(
+                "Cannot access %s for gated repo %s; skipping.",
+                index_file,
+                model_name_or_path,
+            )
 
 
 # For models like Mistral-7B-v0.3, there are both sharded

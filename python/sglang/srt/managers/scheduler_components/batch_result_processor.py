@@ -26,8 +26,9 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -140,7 +141,10 @@ def _record_token_values(
     values.extend(row if num_visible == len(row) else row[:num_visible])
 
 
-def _rows_to_lists(rows: List[torch.Tensor]) -> List[list]:
+def _rows_to_lists(rows: List[Union[torch.Tensor, list]]) -> List[list]:
+    # A PP first stage receives the rows as lists (pp_output_rows_to_lists).
+    if not torch.is_tensor(rows[0]):
+        return rows
     # Without overlap scheduling the rows are still on the device, where every
     # `.tolist()` is a blocking device-to-host copy; read them back together.
     if (
@@ -199,11 +203,14 @@ class SchedulerBatchResultProcessor:
                 req.time_stats.set_quick_finish_time()
                 self.request_retirer.release(req, checkpoint=True)
 
-        # Running requests send the prefill token with their first decode output.
+        # With "first_decode", running requests send the prefill token with their
+        # first decode output instead (--disaggregation-decode-first-token-stream).
         # Note: Logprobs should be handled on the prefill engine.
-        self.output_streamer.stream_output(
-            [req for req in batch.reqs if req.finished()], batch.return_logprob
-        )
+        if get_disagg().disaggregation_decode_first_token_stream == "admission":
+            stream_reqs = batch.reqs
+        else:
+            stream_reqs = [req for req in batch.reqs if req.finished()]
+        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -580,7 +587,7 @@ class SchedulerBatchResultProcessor:
                         self._apply_prefill_grammar(
                             req=req,
                             next_token_id=next_token_id,
-                            already_advanced=result.grammar_advanced,
+                            already_advanced=result.output_ids is not None,
                         )
 
                 else:
@@ -602,13 +609,6 @@ class SchedulerBatchResultProcessor:
                         )
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
-
-            if auxiliary_output is not None:
-                self.consume_auxiliary_output(
-                    batch,
-                    auxiliary_output,
-                    auxiliary_output_starts,
-                )
 
         else:  # embedding or reward model
             if result.copy_done is not None:
@@ -662,6 +662,13 @@ class SchedulerBatchResultProcessor:
 
         # The state slots the queued checkpoints take, taken in one take.
         with self.tree_cache.lease_checkpoint_state_slots(checkpoint_reqs):
+            if self.is_generation and auxiliary_output is not None:
+                # Observers can defer finished responses only after release and before send.
+                commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
+                for op in kv_ops:
+                    op()
+                kv_ops.clear()
+                auxiliary_output.consume(batch, commits)
             self._flush_prefill(
                 batch,
                 self._reqs_still_in_batch(batch, still_in_batch_rows),
@@ -747,7 +754,8 @@ class SchedulerBatchResultProcessor:
             )
             if logits_output.next_token_token_ids_logprobs_val:
                 logits_output.next_token_token_ids_logprobs_val = [
-                    v.tolist() for v in logits_output.next_token_token_ids_logprobs_val
+                    v.tolist() if torch.is_tensor(v) else v
+                    for v in logits_output.next_token_token_ids_logprobs_val
                 ]
 
     def _apply_prefill_logprobs(
@@ -904,9 +912,7 @@ class SchedulerBatchResultProcessor:
     def _apply_prefill_grammar(
         self, *, req: Req, next_token_id: int, already_advanced: bool = False
     ) -> None:
-        # The grammar barrier may have already advanced the FSM over this prefilled
-        # token (spec overlap path); only advance if not, but always sync
-        # grammar.finished.
+        # The sampling barrier may have advanced the FSM over this token already.
         if not already_advanced:
             # FIXME: this try-except block is for handling unexpected xgrammar issue.
             try:
@@ -960,21 +966,16 @@ class SchedulerBatchResultProcessor:
             logprob_pt += num_input_logprobs
         return logprob_pt
 
-    def _resolve_spec_v2_tokens(
+    def _settle_spec_v2_verify(
         self,
         result: GenerationBatchResult,
         batch: ScheduleBatch,
         still_in_batch_rows: List[bool],
-    ) -> List[List[int]]:
-        """Resolve the padded next token ids for spec-v2 (overlap and non-overlap)."""
-        assert result.next_token_ids.is_cpu
-        assert result.accept_lens.is_cpu
-
+        output_ids: List[List[int]],
+    ) -> None:
         self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
 
-        next_token_ids = result.next_token_ids.tolist()
-        accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
+        accept_lens = result.accept_lens_cpu
         num_non_draft = result.num_non_draft_tokens_per_req
         result.num_correct_drafts_per_req_cpu = [
             length - num_non_draft for length in accept_lens
@@ -999,61 +1000,41 @@ class SchedulerBatchResultProcessor:
             result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
         )
 
-        # Advance the grammar FSM over this batch's committed tokens (idempotent):
-        # the EAGLE overlap path already did this inside verify() via the grammar
-        # barrier; otherwise advance now. advance_grammar_fsm self-gates on per-req
-        # grammar (the queued batch.copy() does not carry has_grammar) and consumes
-        # result.grammar_retained_tokens below instead of re-advancing.
-        self.advance_grammar_fsm(result, batch)
-
-        predict_tokens = []
         for i, req in enumerate(batch.reqs):
-            accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
-
             if not still_in_batch_rows[i]:
                 # Nothing to settle: no worker pre-claims the bonus, so
                 # kv_committed_len already holds the committed prefix.
-                pass
-            else:
-                if req.grammar is not None:
-                    # FSM already advanced + truncated by advance_grammar_fsm; reuse
-                    # the retained (grammar-legal) run instead of advancing again.
-                    accept_tokens = result.grammar_retained_tokens[i]
+                continue
 
-                # Commit the full accepted run (drafts + bonus).
-                num_accept_tokens = len(accept_tokens)
-                req.kv.commit_decode(num_accept_tokens)
-                req.spec_verify_ct += 1
+            # Commit the full accepted run (drafts + bonus).
+            req.kv.commit_decode(len(output_ids[i]))
+            req.spec_verify_ct += 1
 
-                num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
-                req.spec_num_correct_drafts += num_correct_drafts
-                req.update_spec_correct_drafts_histogram(num_correct_drafts)
+            num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
+            req.spec_num_correct_drafts += num_correct_drafts
+            req.update_spec_correct_drafts_histogram(num_correct_drafts)
 
-                if block_accept_lens is not None:
-                    req.spec_num_block_accept_tokens += block_accept_lens[i]
-                if cap_lens is not None:
-                    req.spec_num_cap_tokens += cap_lens[i]
-                    req.update_spec_cap_lens_histogram(cap_lens[i])
-
-            predict_tokens.append(accept_tokens)
-
-        return predict_tokens
+            if block_accept_lens is not None:
+                req.spec_num_block_accept_tokens += block_accept_lens[i]
+            if cap_lens is not None:
+                req.spec_num_cap_tokens += cap_lens[i]
+                req.update_spec_cap_lens_histogram(cap_lens[i])
 
     def _accept_grammar_tokens(
         self, req: Req, tokens: Union[int, List[int]]
-    ) -> List[int]:
+    ) -> Tuple[List[int], bool]:
         """Advance the grammar over the accepted token(s), stopping at the token
         that terminates it.
 
-        ``tokens`` is a single sampled token (normal decode) or the whole
-        verified run (spec decode). Returns the retained prefix; for spec the
-        suffix past grammar completion is dropped so it is never committed to KV
-        nor emitted. Advances the grammar FSM only -- ``grammar.finished`` is
+        Returns the retained prefix, never committed past grammar completion or
+        a rejected token, and whether a token was rejected. Advances the grammar
+        FSM only -- ``grammar.finished`` is
         synced by the caller once the finish state is updated.
         """
         if isinstance(tokens, int):
             tokens = [tokens]
         retained = []
+        rejected = False
         try:
             for token_id in tokens:
                 req.grammar.accept_token(token_id)
@@ -1061,6 +1042,7 @@ class SchedulerBatchResultProcessor:
                 if req.grammar.is_terminated():
                     break
         except ValueError as e:
+            rejected = True
             # accept_token raises ValueError if the token is not in the grammar
             # (misconfigured grammar or invalid token); abort the request.
             logger.error(
@@ -1074,67 +1056,55 @@ class SchedulerBatchResultProcessor:
                     "InternalServerError",
                 )
             )
-        return retained
+        return retained, rejected
 
-    def advance_grammar_fsm(
+    def resolve_output_ids(
         self, result: GenerationBatchResult, batch: ScheduleBatch
-    ) -> None:
-        """Advance each req's grammar FSM over the tokens THIS batch committed, and
-        (for decode) memoize the grammar-truncated run on ``result``.
-
-        This is the single place the spec-v2 FSM advances. It is idempotent
-        (``result.grammar_advanced``) so it runs either eagerly — inside ``verify(N)``
-        via the scheduler's grammar barrier, so the advance overlaps the target-verify
-        forward — or lazily from the result processors on the non-overlap / non-EAGLE
-        paths. It handles both decode (the accepted spec run) and extend (the single
-        prefilled token) results, so the barrier can resolve whatever the previous
-        batch was — e.g. the extend->decode boundary.
-
-        It checks the rows still in the batch itself: the grammar barrier calls it
-        during ``run_batch``, before the step is processed.
-        """
-        if result.grammar_advanced or not batch.has_grammar:
-            return
-        is_decode = batch.forward_mode.is_decode()
-        if not (is_decode or batch.forward_mode.is_extend()):
-            return
+    ) -> List[List[int]]:
+        """Per row, the output ids ``result`` adds to req.output_ids, memoized on
+        it. Advances the grammar FSM, cutting a decode run where it terminates."""
+        if result.output_ids is not None:
+            return result.output_ids
         still_in_batch_rows = self._rows_still_in_batch(batch)
         if result.copy_done is not None:
             result.copy_done.synchronize()
-        next_token_ids = result.next_token_ids.tolist()
+        next_token_ids = result.next_token_ids
+        # CUDA workers return a tensor, MLX a host list[int].
+        if torch.is_tensor(next_token_ids):
+            next_token_ids = next_token_ids.tolist()
 
-        if not is_decode:
-            # Extend: advance over the single token each completed-prefill req emitted
-            # (mirrors process_batch_result_prefill's per-req token indexing).
+        output_ids = []
+        grammar_rejected_rows = [False] * len(batch.reqs)
+        if batch.forward_mode.is_decode():
+            if batch.spec_algorithm.is_none():
+                accept_lens = [1] * len(batch.reqs)
+                stride = 1
+            else:
+                accept_lens = result.accept_lens_cpu = result.accept_lens.tolist()
+                stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
+                run = next_token_ids[i * stride : i * stride + accept_lens[i]]
+                # The beam coordinator commits a beam row's tokens.
                 if (
-                    req.grammar is None
-                    or not still_in_batch_rows[i]
-                    or req is batch.chunked_req
+                    req.grammar is not None
+                    and still_in_batch_rows[i]
+                    and req.beam_group is None
                 ):
+                    run, grammar_rejected_rows[i] = self._accept_grammar_tokens(
+                        req, run
+                    )
+                output_ids.append(run)
+        else:
+            for i, req in enumerate(batch.reqs):
+                if req is batch.chunked_req:
+                    output_ids.append([])
                     continue
-                self._accept_grammar_tokens(req, next_token_ids[i])
-            result.grammar_advanced = True
-            return
-
-        # Decode: only the spec-v2 path reaches here (the grammar barrier for
-        # spec-overlap workers and _resolve_spec_v2_tokens). Non-spec grammar decode
-        # advances its FSM in process_batch_result_decode and has no accept_lens, so
-        # bail out defensively.
-        if result.accept_lens is None:
-            return
-        accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
-        retained = [None] * len(batch.reqs)
-        for i, req in enumerate(batch.reqs):
-            if req.grammar is None or not still_in_batch_rows[i]:
-                continue
-            accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
-            # Stop accepting once the grammar terminates so the over-drafted suffix
-            # is never committed to KV nor emitted; this advances the FSM.
-            retained[i] = self._accept_grammar_tokens(req, accept_tokens)
-        result.grammar_retained_tokens = retained
-        result.grammar_advanced = True
+                if req.grammar is not None and still_in_batch_rows[i]:
+                    self._accept_grammar_tokens(req, next_token_ids[i])
+                output_ids.append([next_token_ids[i]])
+        result.output_ids = output_ids
+        result.grammar_rejected_rows = grammar_rejected_rows
+        return output_ids
 
     def process_batch_result_idle(
         self,
@@ -1168,25 +1138,22 @@ class SchedulerBatchResultProcessor:
             record.finalize(tracker=self.kv_weight_version_tracker)
             result.kv_weight_version_record = None
 
-        logits_output, next_token_ids, can_run_cuda_graph = (
+        logits_output, can_run_cuda_graph = (
             result.logits_output,
-            result.next_token_ids,
             result.can_run_cuda_graph,
         )
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
         materialize_typed_customized_info(logits_output)
 
-        next_token_ids, next_token_logprobs = self._normalize_decode_outputs(
+        output_ids, next_token_logprobs = self._normalize_decode_outputs(
             batch=batch,
             result=result,
             still_in_batch_rows=still_in_batch_rows,
             logits_output=logits_output,
-            next_token_ids=next_token_ids,
         )
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        self.metrics_reporter.num_generated_tokens += num_generated_tokens
         if not batch.spec_algorithm.is_none():
             self.metrics_reporter.update_spec_metrics(
                 batch_size,
@@ -1201,10 +1168,13 @@ class SchedulerBatchResultProcessor:
             )
 
         self.token_to_kv_pool_allocator.free_group_begin()
+        # Releases of the requests finishing in this step, run after their send.
+        pending_releases: List[Tuple[Req, bool]] = []
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
         reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
+        num_uncommitted_tokens = 0
         if batch.spec_algorithm.is_none() and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
@@ -1223,9 +1193,7 @@ class SchedulerBatchResultProcessor:
                 )
                 continue
 
-            # next_token_id is a per-req list: 1 token for non-spec, the verified
-            # run for spec (already grammar-truncated in _resolve_spec_v2_tokens).
-            next_token_id = next_token_ids[i]
+            row_output_ids = output_ids[i]
             is_spec = not batch.spec_algorithm.is_none()
 
             req.time_stats.set_last_decode_finish_time()
@@ -1240,17 +1208,34 @@ class SchedulerBatchResultProcessor:
                 req.request_finish(sampling_mask_finish_reason)
                 new_accept_len = 0
             else:
-                req.output_ids.extend(next_token_id)
-                new_accept_len = len(next_token_id)
-                self._maybe_update_reasoning_tokens(req, next_token_id)
+                req.output_ids.extend(row_output_ids)
+                new_accept_len = len(row_output_ids)
+                self._maybe_update_reasoning_tokens(req, row_output_ids)
             req.update_finish_state(new_accept_len)
 
-            if sampling_mask_finish_reason is not None:
-                self._handle_sampling_mask_abort(req)
+            # A grammar-rejected non-spec row commits nothing: its KV is one slot
+            # longer than its tokens under overlap, so no checkpoint.
+            grammar_rejected = not is_spec and result.grammar_rejected_rows[i]
+            if sampling_mask_finish_reason is not None or grammar_rejected:
+                if grammar_rejected:
+                    req.grammar.finished = req.finished()
+                num_uncommitted_tokens += (
+                    result.num_correct_drafts_per_req_cpu[i]
+                    + result.num_non_draft_tokens_per_req
+                    if is_spec
+                    else 1
+                )
+                self._release_uncommitted_abort(req)
                 continue
 
             self._handle_finish_state_updated_req(
-                req, batch, result, i, logits_output, new_accept_len
+                req,
+                batch,
+                result,
+                i,
+                logits_output,
+                new_accept_len,
+                pending_releases=pending_releases,
             )
 
             if req.return_logprob:
@@ -1258,7 +1243,7 @@ class SchedulerBatchResultProcessor:
                     req=req,
                     i=i,
                     batch=batch,
-                    next_token_id=next_token_id,
+                    row_output_ids=row_output_ids,
                     next_token_logprobs=next_token_logprobs,
                     logits_output=logits_output,
                 )
@@ -1272,7 +1257,7 @@ class SchedulerBatchResultProcessor:
                 # hidden_states is [bs * stride, hidden_dim], one row per emitted
                 # token; speculative workers record their padded row width.
                 stride = _get_speculative_output_stride(result) if is_spec else 1
-                accept_len = len(next_token_id)
+                accept_len = len(row_output_ids)
                 start = i * stride
                 self._append_decode_hidden_states(
                     req=req,
@@ -1282,13 +1267,11 @@ class SchedulerBatchResultProcessor:
                 )
 
             if req.grammar is not None:
-                if not is_spec:
-                    # Normal decode advances the grammar for its single token
-                    # here; spec already advanced it in _resolve_spec_v2_tokens.
-                    self._accept_grammar_tokens(req, next_token_id)
                 req.grammar.finished = req.finished()
 
         if auxiliary_output is not None:
+            # A consumer may defer_response a finished request: release first.
+            self._run_pending_releases(pending_releases)
             self.consume_auxiliary_output(
                 batch,
                 auxiliary_output,
@@ -1296,8 +1279,12 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        self._run_pending_releases(pending_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
+        self.metrics_reporter.num_generated_tokens += (
+            num_generated_tokens - num_uncommitted_tokens
+        )
         self.metrics_reporter.forward_ct_decode = (
             self.metrics_reporter.forward_ct_decode + 1
         ) % (1 << 30)
@@ -1314,23 +1301,11 @@ class SchedulerBatchResultProcessor:
         result: GenerationBatchResult,
         still_in_batch_rows: List[bool],
         logits_output: LogitsProcessorOutput,
-        next_token_ids: Union[torch.Tensor, List[int]],
-    ) -> Tuple[Union[List[int], List[List[int]]], Optional[List[float]]]:
+    ) -> Tuple[List[List[int]], Optional[List[float]]]:
         next_token_logprobs = None
-        # Normalize to a uniform per-req list of accepted tokens (List[List[int]]):
-        # spec unpacks the padded verify output; non-spec wraps its single token.
+        output_ids = self.resolve_output_ids(result, batch)
         if not batch.spec_algorithm.is_none():
-            next_token_ids = self._resolve_spec_v2_tokens(
-                result, batch, still_in_batch_rows
-            )
-        else:
-            # CUDA workers return a device tensor, MLX a host list[int]; both -> list.
-            ids = (
-                next_token_ids.tolist()
-                if torch.is_tensor(next_token_ids)
-                else next_token_ids
-            )
-            next_token_ids = [[t] for t in ids]
+            self._settle_spec_v2_verify(result, batch, still_in_batch_rows, output_ids)
 
         if batch.return_logprob:
             next_token_logprobs = logits_output.next_token_logprobs.tolist()
@@ -1346,7 +1321,7 @@ class SchedulerBatchResultProcessor:
                 logits_output.next_token_token_ids_logprobs_val = _rows_to_lists(
                     logits_output.next_token_token_ids_logprobs_val
                 )
-        return next_token_ids, next_token_logprobs
+        return output_ids, next_token_logprobs
 
     def _apply_decode_logprobs(
         self,
@@ -1354,7 +1329,7 @@ class SchedulerBatchResultProcessor:
         req: Req,
         i: int,
         batch: ScheduleBatch,
-        next_token_id: Union[int, List[int]],
+        row_output_ids: List[int],
         next_token_logprobs: list,
         logits_output: LogitsProcessorOutput,
     ) -> None:
@@ -1362,11 +1337,11 @@ class SchedulerBatchResultProcessor:
         # the scalar logprob still needs wrapping.
         if not batch.spec_algorithm.is_none():
             accepted_logprobs = next_token_logprobs[i]
-            accepted_ids = next_token_id
+            accepted_ids = row_output_ids
             max_accept = len(accepted_logprobs)
         else:
             accepted_logprobs = [next_token_logprobs[i]]
-            accepted_ids = next_token_id
+            accepted_ids = row_output_ids
             max_accept = 1
 
         for j, tok_id in enumerate(accepted_ids):
@@ -1555,8 +1530,14 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
-    def _handle_sampling_mask_abort(self, req: Req) -> None:
-        """Release a request whose sampled token must not be committed."""
+    def _run_pending_releases(self, pending_releases: List[Tuple[Req, bool]]) -> None:
+        for req, checkpoint in pending_releases:
+            self._prepare_kv_cache_release(req)
+            self.request_retirer.release(req, checkpoint=checkpoint)
+        pending_releases.clear()
+
+    def _release_uncommitted_abort(self, req: Req) -> None:
+        """Release a request whose step committed no output."""
         if req.multimodal_inputs is not None and req.session is None:
             req.multimodal_inputs.release_features()
         if get_disagg().disaggregation_decode_enable_offload_kvcache:
@@ -1574,6 +1555,8 @@ class SchedulerBatchResultProcessor:
         i: int,
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
+        *,
+        pending_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
@@ -1644,13 +1627,17 @@ class SchedulerBatchResultProcessor:
                 self.decode_offload_manager.offload_kv_cache(req)
                 self.decode_offload_manager.finalize_release_on_finish(req)
             else:
-                self._prepare_kv_cache_release(req)
                 checkpoint = (
                     req.mamba_lazy_checkpoint
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                self.request_retirer.release(req, checkpoint=checkpoint)
+                # The send fills a None finished_len, which the release reads.
+                if pending_releases is not None and req.finished_len is not None:
+                    pending_releases.append((req, checkpoint))
+                else:
+                    self._prepare_kv_cache_release(req)
+                    self.request_retirer.release(req, checkpoint=checkpoint)
 
             req.time_stats.set_completion_time()
 
@@ -1671,15 +1658,14 @@ class SchedulerBatchResultProcessor:
         if req.owned_kv_len() != req.kv.kv_committed_len:
             return False
 
-        retained = result.grammar_retained_tokens
-        if retained is None or retained[i] is None:
+        if req.grammar is None:
             return True
 
         num_verified = (
             result.num_correct_drafts_per_req_cpu[i]
             + result.num_non_draft_tokens_per_req
         )
-        return len(retained[i]) == num_verified
+        return len(result.output_ids[i]) == num_verified
 
     def commit_handoff_token(
         self,
@@ -1736,7 +1722,9 @@ class SchedulerBatchResultProcessor:
                 think_end_ids = request_think_end_ids
             if not think_end_ids:
                 return
-        req.update_reasoning_tokens(next_token_id, think_end_ids)
+        req.update_reasoning_tokens(
+            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+        )
 
     def _mamba_prefix_cache_update(
         self,
@@ -1890,11 +1878,10 @@ class SchedulerBatchResultProcessor:
         elif result.num_correct_drafts_per_req_cpu is not None:
             cur = req.seqlen - 1
             num_non_draft = result.num_non_draft_tokens_per_req
-            retained = result.grammar_retained_tokens
-            if retained is not None and retained[i] is not None:
+            if req.grammar is not None:
                 # NOTE(kpham-sgl): grammar-truncated run, minus non-draft
                 # tokens ahead of the tracked verify window (UNO's root).
-                num_committed = max(len(retained[i]) - (num_non_draft - 1), 0)
+                num_committed = max(len(result.output_ids[i]) - (num_non_draft - 1), 0)
             else:
                 num_committed = result.num_correct_drafts_per_req_cpu[i] + 1
             prev = cur - num_committed
@@ -1917,3 +1904,25 @@ class SchedulerBatchResultProcessor:
                 release_positions=(1 - track_idx,),
             ),
         )
+
+
+class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
+    """Preserve the prompt checkpoint while processing decode results."""
+
+    __slots__ = ()
+
+    def _mamba_prefix_cache_update(
+        self,
+        req: Req,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        i: int,
+        known_boundary: bool = False,
+    ) -> None:
+        pass
+
+
+def get_batch_result_processor_class() -> type[SchedulerBatchResultProcessor]:
+    if get_exec().mamba.disable_mamba_decode_tracking:
+        return NoDecodeTrackingResultProcessor
+    return SchedulerBatchResultProcessor
