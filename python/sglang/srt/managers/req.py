@@ -309,9 +309,6 @@ class Req(ReqDllmMixin):
     request_instance_id: Optional[str] = None
     retraction_aborted: bool = False
     dllm_config: Optional[DllmConfig] = None
-    # Class defaults keep ordinary requests free of feature-only instance writes.
-    request_instance_id: Optional[str] = None
-    retraction_aborted: bool = False
 
     def __init__(
         self,
