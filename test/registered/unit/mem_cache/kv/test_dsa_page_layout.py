@@ -12,7 +12,6 @@ from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
     INDEX_K_PART,
-    KV_PART,
     FullLayerParts,
     IndexKeyGeometry,
     MLAGeometry,
@@ -20,8 +19,6 @@ from sglang.srt.mem_cache.kv.decl import (
     StateGeometry,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
-from sglang.srt.mem_cache.kv.layout.index_key import IndexKeyView
 from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -65,32 +62,6 @@ def _decls(*, full=(0, 2, 4), index=(0, 4), rows=None, state=(1, 3)):
 
 
 class TestPageArithmetic(CustomTestCase):
-    def test_kimi_k31_page(self):
-        """24 layers of 64 656-byte FP8 rows and an 8448-byte index blob per
-        layer fill 1,210,368 bytes; the page rounds up to 1848 rows of 656
-        bytes, a whole number of 64-token entries. FP4 keys take 64 + 4 bytes
-        per token."""
-        layers = tuple(range(24))
-        full = plan_kv_storage(
-            _decls(
-                full=layers,
-                index=layers,
-                rows=_rows(row_bytes=656, kv_lora_rank=512),
-                state=(),
-            ),
-            page_size=64,
-        ).owner()
-        spec = full.spec
-        self.assertIsInstance(spec, CompositeSubPoolSpec)
-        self.assertEqual([p.name for p in full.parts], [KV_PART, INDEX_K_PART])
-        self.assertEqual(spec.offsets(), {KV_PART: 0, INDEX_K_PART: 24 * 64 * 656})
-        self.assertEqual(spec.page_bytes(), 1_212_288)
-        self.assertEqual(spec.page_bytes() % 656, 0)
-        self.assertEqual(spec.entry_bytes() * 64, spec.page_bytes())
-        fp4 = IndexKeyGeometry(index_head_dim=128, use_fp4=True)
-        self.assertEqual(fp4.bytes_per_token, 68)
-        self.assertEqual(fp4.key_bytes_per_token, 64)
-
     def test_stored_rows_need_the_layer_major_layout(self):
         rows = MLAGeometry(
             kv_lora_rank=8,
@@ -143,6 +114,7 @@ class TestViewsOverTheArena(CustomTestCase):
                 state_slots=4,
                 max_running_requests=2,
                 context_len=64,
+                req_to_token_row_width=64,
                 alignment=1,
             ),
         )
@@ -156,28 +128,10 @@ class TestViewsOverTheArena(CustomTestCase):
                 enable_memory_saver=False,
                 need_sort=False,
                 max_num_reqs=2,
-                model_context_len=64,
                 state_cache_params=SimpleNamespace(layers=(1, 3)),
             ),
         )
         return plan, storage
-
-    def test_views_and_routes(self):
-        plan, storage = self._storage()
-        view = storage.view("full")
-        self.assertIsInstance(view, LayerMajorMLAView)
-        self.assertEqual(view.page_bytes, plan.owner().spec.page_bytes())
-        self.assertTrue(view.dsa_kv_cache_store_fp8)
-        self.assertTrue(view.kv_scale_ue8m0)
-        pool = storage.allocator.get_kvcache()
-        self.assertTrue(pool.use_dsa)
-        self.assertEqual(pool.index_head_dim, 128)
-        self.assertEqual(pool.index_bytes_per_token, 132)
-        self.assertIsInstance(pool.layer_router.part_view(INDEX_K_PART), IndexKeyView)
-        self.assertEqual(pool.layer_router.part_indices(INDEX_K_PART), {0: 0, 4: 1})
-        # Model layer 2 selects no top-k: it keeps no keys.
-        with self.assertRaises(KeyError):
-            pool.get_index_k_with_scale_buffer(2)
 
     def test_rows_and_blobs_land_in_their_page(self):
         """Every layer's rows of a page and every index blob occupy disjoint

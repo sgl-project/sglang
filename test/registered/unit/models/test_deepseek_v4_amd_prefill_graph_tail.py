@@ -60,6 +60,7 @@ class TestHipPrefillGraphTail(CustomTestCase):
         backend.is_dspark = False
         backend.enable_decoder_swa_bounded_replay = True
         backend.enable_hip_prefill_graph_tail = True
+        backend.encoder_row_floor = None
         backend.model_runner = SimpleNamespace(
             server_args=SimpleNamespace(max_running_requests=max_running_requests),
             req_to_token_pool=SimpleNamespace(size=8),
@@ -234,6 +235,16 @@ class TestHipPrefillGraphTail(CustomTestCase):
         result, shared, batch = self._can_run(backend, attn_dp_size=2)
         self.assertEqual(result, "shared")
         shared.assert_called_once_with(backend, batch)
+
+    def test_attention_dp_captures_no_prefill_graph(self):
+        backend = self._backend()
+        for attn_dp_size, disabled in ((2, True), (1, False)):
+            with patch.object(
+                self.hip,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_size=attn_dp_size),
+            ):
+                self.assertIs(backend.disables_prefill_cuda_graph, disabled)
 
 
 class _State:

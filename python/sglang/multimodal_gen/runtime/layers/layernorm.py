@@ -61,7 +61,7 @@ if _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators.norm import fused_rmsnorm_without_weight
 
     try:
@@ -265,11 +265,11 @@ class RMSNorm(CustomOp):
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if residual is not None:
-            out, _, residual_out = torch_npu.npu_add_rms_norm(
+            out, _, residual_out = npu_norm_ops.add_rms_norm(
                 residual, x, self.weight.data, self.variance_epsilon
             )
             return out, residual_out
-        return torch_npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
 
     def forward_hip(
         self,
@@ -722,13 +722,13 @@ class _ScaleResidualNormScaleShift(CustomOp):
 
         try:
             from sglang.kernels.ops.diffusion import (
-                FLYDSL_NORM_MIN_ALIGNED_DIM,
                 flydsl_fused_residual_norm_scale_shift,
+                flydsl_norm_supports,
             )
         except ImportError:
             return self.forward_native(residual, x, gate, shift, scale)
 
-        if x.shape[-1] % FLYDSL_NORM_MIN_ALIGNED_DIM != 0:
+        if not flydsl_norm_supports(x.shape[-1]):
             return self.forward_native(residual, x, gate, shift, scale)
 
         return flydsl_fused_residual_norm_scale_shift(
@@ -974,13 +974,13 @@ class _NormScaleShift(CustomOp):
 
         try:
             from sglang.kernels.ops.diffusion import (
-                FLYDSL_NORM_MIN_ALIGNED_DIM,
                 flydsl_norm_scale_shift,
+                flydsl_norm_supports,
             )
         except ImportError:
             return self.forward_native(x, shift, scale)
 
-        if x.shape[-1] % FLYDSL_NORM_MIN_ALIGNED_DIM != 0:
+        if not flydsl_norm_supports(x.shape[-1]):
             return self.forward_native(x, shift, scale)
 
         result = flydsl_norm_scale_shift(

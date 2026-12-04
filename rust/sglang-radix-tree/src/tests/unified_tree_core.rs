@@ -3,7 +3,7 @@ use crate::cache_action::{
 };
 use std::sync::Mutex;
 
-use tch::Tensor;
+use tch::{Device, Tensor};
 
 use super::*;
 use crate::components::{ComponentSet, FULL, Family, MAMBA, SWA, native_family};
@@ -12,6 +12,41 @@ use crate::test_utils::{accumulate_step, action_kinds, expect_action, matched_de
 
 fn core() -> UnifiedTreeCore<Vec<i64>> {
     UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL])
+}
+
+#[test]
+fn child_helpers_inherit_parent_cache_identity_and_request_metadata() {
+    let mut tc = core();
+    let root = tc.arena.root();
+    let namespace = KeyNamespaceRef::new(Some("adapter-a"), Some("engine-a"))
+        .with_request_cache_salt(Some("caller-a"));
+    let parent = tc.add_new_node_in_namespace_(
+        root,
+        vec![1, 2],
+        &Tensor::from_slice(&[1i64, 2]),
+        0,
+        namespace,
+        None,
+    );
+    let child = tc.add_new_node_(parent, vec![3, 4], &Tensor::from_slice(&[3i64, 4]), 0, None);
+    let detached = tc.new_node_(vec![5, 6], parent, 0, 0, None, None);
+    for id in [child, detached] {
+        assert_eq!(tc.arena.node(id).namespace, tc.arena.node(parent).namespace);
+        assert_eq!(
+            tc.arena.node(id).namespace.request_cache_salt().as_deref(),
+            Some("caller-a")
+        );
+        assert!(Arc::ptr_eq(
+            &tc.arena.node(id).namespace.cache_salt_arc().unwrap(),
+            &tc.arena.node(parent).namespace.cache_salt_arc().unwrap(),
+        ));
+    }
+    let matched = tc.match_prefix(&match_params_in_namespace(
+        &vec![1, 2, 3, 4],
+        Some("adapter-a"),
+        Some("engine-a"),
+    ));
+    assert_eq!(matched.device_prefix_len, 4);
 }
 
 fn add_leaf<K: ChildKeyType>(core: &mut UnifiedTreeCore<K>, parent: NodeIdx_, key: K) -> NodeIdx_ {
@@ -2172,6 +2207,57 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
     }
 }
 
+#[test]
+fn rotation_phase_counts_the_pages_above_the_node() {
+    for page_size in [1, 4, 64] {
+        for rotation_base in [0, 2] {
+            let params = CacheInitParams {
+                page_size,
+                ..Default::default()
+            };
+            let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(params, vec![FULL]);
+            let tokens: Vec<i64> = (0..4 * page_size as i64).collect();
+            let mut sibling = tokens[..3 * page_size].to_vec();
+            sibling.extend((1000..).take(page_size));
+            let mut short_branch = tokens[..page_size].to_vec();
+            short_branch.extend((2000..).take(page_size));
+            for key in [&tokens, &sibling, &short_branch] {
+                tc.insert(&InsertParams {
+                    rotation_base: Some(rotation_base),
+                    ..insert_params(key, key)
+                });
+            }
+            for (key, prefix_pages) in [
+                (tokens[..page_size].to_vec(), 0),
+                (tokens[..3 * page_size].to_vec(), 1),
+                (tokens.clone(), 3),
+                (sibling.clone(), 3),
+                (short_branch.clone(), 1),
+            ] {
+                let node = tc.match_prefix(&match_params(&key)).last_device_node_id;
+                assert_eq!(
+                    tc.rotation_phase_of(node).unwrap(),
+                    Some(rotation_base + prefix_pages),
+                    "page_size={page_size} rotation_base={rotation_base}"
+                );
+            }
+            assert_eq!(
+                tc.rotation_phase_of(tc.root_node_handle(None)).unwrap(),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn unsharded_node_has_no_rotation_phase() {
+    let mut tc = core();
+    let key = vec![1, 2, 3];
+    tc.insert(&insert_params(&key, &[10, 11, 12]));
+    let node = tc.match_prefix(&match_params(&key)).last_device_node_id;
+    assert_eq!(tc.rotation_phase_of(node).unwrap(), None);
+}
+
 fn tracked_insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i64>> {
     InsertParams {
         rotation_base: None,
@@ -3355,6 +3441,92 @@ fn events_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
 }
 
 #[test]
+fn store_events_mark_request_namespace_overrides_only_in_dynamo_format() {
+    assert!(std::mem::size_of::<KvCacheEvent<i64>>() <= 104);
+    for dynamo_format in [false, true] {
+        for (cache_salt, request_salt) in [
+            (None, None),
+            (Some("tenant-a"), Some("tenant-a")),
+            (Some("sglang-mm-v1:internal"), None),
+            (Some("sglang-mm-v1:internal"), Some("tenant-a")),
+        ] {
+            let mut tc = events_core(2);
+            tc.dynamo_kv_event_format = dynamo_format;
+            let key = vec![1, 2, 3, 4];
+            let mut params = insert_params_in_namespace(&key, &[10, 11, 12, 13], None, cache_salt);
+            params.namespace = params.namespace.with_request_cache_salt(request_salt);
+            tc.insert(&params);
+            let events = tc.take_events();
+            assert!(!events.is_empty());
+            for event in events {
+                let KvCacheEvent::BlockStored {
+                    namespace,
+                    has_request_cache_salt,
+                    ..
+                } = event
+                else {
+                    panic!("expected store event");
+                };
+                let expected_override = dynamo_format && cache_salt != request_salt;
+                assert_eq!(namespace.cache_salt(), cache_salt);
+                assert_eq!(has_request_cache_salt, expected_override);
+                assert_eq!(
+                    has_request_cache_salt.then(|| namespace.as_ref().request_cache_salt()),
+                    expected_override.then_some(request_salt),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn request_cache_salt_survives_splits_and_late_host_stores() {
+    for user_salt in [None, Some("tenant-a")] {
+        let mut tc = events_core(2);
+        tc.dynamo_kv_event_format = true;
+        let key = vec![1, 2, 3, 4];
+        let branch = vec![1, 2, 5, 6];
+        for tokens in [&key, &branch] {
+            let mut params = insert_params_in_namespace(
+                tokens,
+                &[10, 11, 12, 13],
+                None,
+                Some("sglang-mm-v1:internal"),
+            );
+            params.namespace = params.namespace.with_request_cache_salt(user_salt);
+            tc.insert(&params);
+        }
+        let initial = tc.take_events();
+        let leaf = tc
+            .match_prefix(&match_params_in_namespace(
+                &key,
+                None,
+                Some("sglang-mm-v1:internal"),
+            ))
+            .best_match_node_id;
+        let leaf_idx = tc.arena.resolve(leaf).expect("live test node");
+        tc.record_store_event_(leaf_idx, StorageMedium::Cpu, None);
+        let delayed = tc.take_events();
+        assert!(!initial.is_empty());
+        assert!(!delayed.is_empty());
+        for event in initial.into_iter().chain(delayed) {
+            match event {
+                KvCacheEvent::BlockStored {
+                    namespace,
+                    has_request_cache_salt,
+                    ..
+                } => {
+                    assert_eq!(namespace.cache_salt(), Some("sglang-mm-v1:internal"));
+                    assert_eq!(namespace.as_ref().request_cache_salt(), user_salt);
+                    assert!(has_request_cache_salt);
+                }
+                _ => panic!("expected store event"),
+            }
+        }
+    }
+}
+
+#[test]
 fn take_events_is_empty_when_events_are_disabled() {
     let mut tc = core();
     tc.insert(&insert_params(&vec![1, 2], &[10, 11]));
@@ -3377,9 +3549,9 @@ fn insert_coalesces_parent_linked_block_stores() {
             token_ids: vec![1, 2, 7, 8],
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
     // Events hash lazily even though the storage tier is off.
@@ -3415,9 +3587,9 @@ fn insert_attributes_stored_blocks_to_session_without_changing_hashes() {
             token_ids: key,
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: Some(Arc::from("session-a")),
-            extra_key: None,
         }]
     );
 }
@@ -3492,9 +3664,9 @@ fn extra_key_nodes_publish_token_only_event_hashes() {
             token_ids: key.clone(),
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(Some("lora-a"), None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: Some(Arc::from("lora-a")),
         }]
     );
 
@@ -3578,6 +3750,47 @@ fn salted_event_hash_walk_is_iterative_and_on_demand() {
 }
 
 #[test]
+fn event_coalescing_respects_request_cache_salt() {
+    for (first, second, shared) in [
+        ((false, Some("tenant-a")), (false, Some("tenant-b")), false),
+        ((false, None), (true, None), false),
+        ((true, None), (true, Some("tenant-a")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-b")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-a")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-a")), true),
+        ((false, None), (true, None), true),
+    ] {
+        let mut tc = events_core(2);
+        let namespace =
+            KeyNamespace::new(None, Some("sglang-mm-v1:internal")).with_request_cache_salt(first.1);
+        let store = |index, (has_salt, salt)| KvCacheEvent::BlockStored {
+            block_hashes: vec![index as i64 + 1],
+            parent_block_hash: (index == 1).then_some(1),
+            token_ids: vec![index as i64 * 2, index as i64 * 2 + 1],
+            block_size: 2,
+            medium: StorageMedium::Gpu,
+            namespace: if shared {
+                namespace.clone()
+            } else {
+                namespace.as_ref().with_request_cache_salt(salt).to_owned()
+            },
+            has_request_cache_salt: has_salt,
+            session_id: None,
+        };
+        let same_metadata = first.0 == second.0 && (!first.0 || first.1 == second.1);
+        assert_eq!(store(0, first) == store(0, second), same_metadata);
+        for (index, metadata) in [first, second].into_iter().enumerate() {
+            tc.enqueue_kv_event_(store(index, metadata));
+        }
+        assert_eq!(
+            tc.take_events().len(),
+            if same_metadata { 1 } else { 2 },
+            "caller salts {first:?} and {second:?}, shared namespace: {shared}"
+        );
+    }
+}
+
+#[test]
 fn event_coalescing_respects_store_remove_and_clear_boundaries() {
     let mut tc = events_core(2);
     tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
@@ -3586,9 +3799,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![10, 11],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 1);
     // A different block size must not join the parent-linked store tail.
@@ -3598,9 +3811,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![12],
         block_size: 1,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 2);
     // Matching size and parent are still separated across media.
@@ -3610,9 +3823,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![13],
         block_size: 1,
         medium: StorageMedium::Cpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 3);
     // Matching size and medium are still separated without the parent link.
@@ -3622,9 +3835,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![14],
         block_size: 1,
         medium: StorageMedium::Cpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 4);
     tc.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
@@ -3670,9 +3883,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![10, 11],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: Some(Arc::from("tenant-a")),
+        namespace: KeyNamespace::new(None, Some("tenant-a")),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
         block_hashes: vec![2],
@@ -3680,9 +3893,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![12, 13],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: Some(Arc::from("tenant-b")),
+        namespace: KeyNamespace::new(None, Some("tenant-b")),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 2);
 
@@ -3694,9 +3907,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![10, 11],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
         block_hashes: vec![2],
@@ -3704,9 +3917,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![12, 13],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(Some("lora-a"), None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: Some(Arc::from("lora-a")),
     });
     assert_eq!(tc.kv_event_queue.len(), 2);
     tc.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
@@ -3907,9 +4120,9 @@ fn bigram_insert_events_carry_pair_token_payloads() {
             token_ids: vec![(1, 2), (2, 3)],
             block_size: 1,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -3936,9 +4149,9 @@ fn finish_write_through_emits_cpu_stored_events() {
             token_ids: vec![1],
             block_size: 1,
             medium: StorageMedium::Cpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -3994,9 +4207,9 @@ fn load_back_commit_emits_gpu_stored_events() {
             token_ids: vec![1],
             block_size: 1,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -4015,9 +4228,9 @@ fn unevict_on_insert_emits_a_gpu_stored_event() {
             token_ids: vec![1],
             block_size: 1,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -4107,9 +4320,9 @@ fn split_insert_stores_only_the_new_block_chained_to_the_split_parent() {
             token_ids: vec![5, 6],
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
     // The split divided the page hashes between the two fragments.
@@ -4195,9 +4408,9 @@ fn finish_write_through_after_a_split_publishes_both_fragments() {
             token_ids: vec![1, 2, 3, 4],
             block_size: 2,
             medium: StorageMedium::Cpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
     // The matching ack cleared the pending mark on both fragments.
@@ -4527,9 +4740,9 @@ fn insert_host_publishes_a_host_store_event() {
             token_ids: key,
             block_size: 2,
             medium: StorageMedium::Cpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -5189,6 +5402,7 @@ fn fallible_node_boundaries_reject_stale_handles() {
             vec![1],
             Tensor::from_slice(&[10i64]),
             vec!["hash".to_string()],
+            None,
         ),
         Err(TreeCoreRuntimeError::NodeAccess(NodeAccessError { node_id }))
             if node_id == stale_root

@@ -112,11 +112,19 @@ class TestMaybeCreate(CustomTestCase):
         borrow=False,
         max_rows=2048,
         model=None,
+        attn_dp_size=1,
     ):
         with ExitStack() as stack:
             stack.enter_context(patch.object(replay_tail, "is_cuda", return_value=cuda))
             stack.enter_context(
                 patch.object(replay_tail, "is_hip", return_value=not cuda)
+            )
+            stack.enter_context(
+                patch.object(
+                    replay_tail,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_dp_size=attn_dp_size),
+                )
             )
             graph_backend = stack.enter_context(
                 patch.object(
@@ -155,6 +163,14 @@ class TestMaybeCreate(CustomTestCase):
         self.assertEqual(tail._layer_ids, range(20, 40))
         self.assertEqual(tail.runner.max_rows, 2048)
 
+    def test_hip_start_up_line_names_the_tail_graph_memory(self):
+        with self.assertLogs(replay_tail.logger, level="INFO") as logs:
+            self._create(cuda=False, hip_opt_in=True)
+        (line,) = logs.output
+        self.assertIn("Enabled HIP breakable prefill exact decoder SWA tail", line)
+        self.assertIn("first live break", line)
+        self.assertIn("--mem-fraction-static", line)
+
     def test_cuda_ignores_the_hip_opt_in(self):
         for hip_opt_in in (False, True):
             with self.subTest(hip_opt_in=hip_opt_in):
@@ -163,6 +179,29 @@ class TestMaybeCreate(CustomTestCase):
                 )
                 self.assertIsInstance(tail, DecoderReplayTail)
                 graph_backend.assert_not_called()
+
+    def test_hip_attention_dp_keeps_the_tail_off(self):
+        # Under DP, eager prefill would replay HIP tail graphs through plan()'s
+        # DP branch, which has not run on HIP; CUDA keeps its tail.
+        tail, _ = self._create(cuda=False, hip_opt_in=True, attn_dp_size=2)
+        self.assertIsNone(tail)
+        tail, _ = self._create(cuda=True, attn_dp_size=2)
+        self.assertIsInstance(tail, DecoderReplayTail)
+
+    def test_hip_attention_dp_logs_the_refusal_once(self):
+        with self.assertLogs(replay_tail.logger, level="INFO") as logs:
+            self._create(cuda=False, hip_opt_in=True, attn_dp_size=2)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("off under attention DP", logs.output[0])
+        for kwargs in (
+            dict(cuda=False, hip_opt_in=False),
+            dict(cuda=False, hip_opt_in=True, breakable=False),
+            dict(cuda=False, hip_opt_in=True, model=_model(False)),
+            dict(cuda=True, hip_opt_in=True),
+        ):
+            with self.subTest(**kwargs):
+                with self.assertNoLogs(replay_tail.logger, level="INFO"):
+                    self._create(attn_dp_size=2, **kwargs)
 
     def test_graph_pool_borrow_refuses_the_tail_on_every_platform(self):
         for cuda in (True, False):

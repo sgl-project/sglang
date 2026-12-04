@@ -11,9 +11,10 @@ use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOut
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
 use crate::message::config::MmSpec;
+use crate::message::multimodal::MmItem;
 use crate::message::request::{MmData, Request, RequestKind};
 use crate::message::types::TokenIds;
-use crate::tokenizer_manager::to_scheduler::{Limits, fit_input};
+use crate::tokenizer_manager::to_scheduler::{Limits, input_length_error};
 use crate::tokenizer_manager::wiring::TmEvent;
 use crate::utils::error::Error;
 use crate::utils::fsm::Event;
@@ -196,19 +197,54 @@ pub trait MmProcessor: Send + Sync {
     }
 }
 
-/// The built-in path: SGLang's image pipeline (`sglang_processor::mm`) over the
+/// The built-in path: SGLang's pipeline (`sglang_processor::mm`) over the
 /// request's resolved media bytes.
-struct ImageMmProcessor {
+struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
+    /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
+    /// `skip_tokenizer_init`) refuses video.
+    text: Option<TimestampText>,
 }
 
-impl MmProcessor for ImageMmProcessor {
-    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
-        if !mm.video_data.is_empty() || !mm.audio_data.is_empty() {
-            return Err(MediaError::Client(
-                "unsupported modality: video/audio input".into(),
-            ));
+/// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
+/// `tokenizer.encode(text, add_special_tokens=False)`.
+struct TimestampText(Arc<sglang_processor::DynamoTokenizer>);
+
+impl dynamo::TextEncoder for TimestampText {
+    fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
+        use sglang_processor::TextTokenizer;
+        (self.0.encode(text, false))
+            .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
+    }
+}
+
+impl MmProcessor for BuiltinMmProcessor {
+    fn check_media(&self, mm: &MmData) -> Result<(), String> {
+        if !mm.audio_data.is_empty() {
+            return Err("unsupported modality: audio input".into());
         }
+        for item in &mm.video_data {
+            let MmItem::Ref { hints, .. } = item else {
+                continue;
+            };
+            let ignored = (hints.detail.is_some().then_some("detail"))
+                .or(hints
+                    .max_tokens_per_frame
+                    .is_some()
+                    .then_some("max_tokens_per_frame"))
+                .or(hints.unread.first().copied());
+            if let Some(field) = ignored {
+                return Err(format!("video input does not take the `{field}` hint"));
+            }
+        }
+        if !mm.video_data.is_empty() && self.text.is_none() {
+            return Err("unsupported modality: this server takes no video input".into());
+        }
+        Ok(())
+    }
+
+    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+        self.check_media(&mm).map_err(MediaError::Client)?;
         let media = super::payload::resolve_media_work(input_ids, mm)?;
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
@@ -217,10 +253,24 @@ impl MmProcessor for ImageMmProcessor {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
-        // The pipeline fails on the request's images and prompt layout.
-        let output = (self.pipeline)
-            .process(&input_ids, &images)
-            .map_err(|error| MediaError::Client(error.to_string()))?;
+        let videos: Vec<sglang_processor::MmVideo> = (media.videos.iter())
+            .zip(&media.video_hints)
+            .map(|(bytes, hints)| sglang_processor::MmVideo {
+                bytes,
+                hints: sglang_processor::VideoHints {
+                    fps: hints.fps,
+                    num_frames: hints.num_frames,
+                    min_frames: hints.min_frames,
+                    max_frames: hints.max_frames,
+                },
+            })
+            .collect();
+        // The pipeline fails on the request's media and prompt layout.
+        let output = match &self.text {
+            Some(text) => (self.pipeline).process_media(&input_ids, &images, &videos, text),
+            None => (self.pipeline).process(&input_ids, &images),
+        }
+        .map_err(|error| MediaError::Client(error.to_string()))?;
         encode_output(output).map_err(MediaError::Server)
     }
 }
@@ -233,26 +283,21 @@ fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
     let MmOutput {
         input_ids,
         items,
-        offsets,
         positions,
     } = output;
-    if items.len() != offsets.len() {
-        return Err(format!(
-            "mm: {} items but {} spans",
-            items.len(),
-            offsets.len()
-        ));
-    }
     let items = items
         .into_iter()
-        .zip(offsets)
-        .map(|(item, span)| {
+        .map(|item| {
             Ok(MmEncodedItem {
-                modality: MmModality::Image,
+                modality: match item.modality {
+                    dynamo::Modality::Image => MmModality::Image,
+                    dynamo::Modality::Video => MmModality::Video,
+                    other => return Err(format!("mm: no scheduler modality for {other:?}")),
+                },
                 feature: tensor(item.feature)?,
                 hash: item.hash,
                 identity: None,
-                offsets: vec![span],
+                offsets: item.offsets,
                 model_specific_data: item
                     .aux
                     .into_iter()
@@ -312,17 +357,23 @@ pub struct MmContext {
     /// (`RustMmProcessor._use_feature_shm`) exactly when the scheduler broadcasts
     /// across TP ranks and will unwrap `ShmPointerMMData`.
     pub feature_shm: bool,
-    /// The intake limits, which fit the expanded ids to the context before
-    /// [`MmProcessor::processed`] sees them (`None`: left as processed).
+    /// The intake limits for the expanded ids (`None`: unchecked).
     pub limits: Option<Limits>,
 }
 
 impl MmContext {
-    pub fn new(spec: MmSpec) -> Result<Self, String> {
-        let pipeline =
-            sglang_processor::MmProcessor::from_spec(spec.pipeline).map_err(|e| e.to_string())?;
+    pub fn new(
+        spec: MmSpec,
+        tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
+    ) -> Result<Self, String> {
+        let takes_video = spec.video.is_some();
+        let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
-            processor: Arc::new(ImageMmProcessor { pipeline }),
+            processor: Arc::new(BuiltinMmProcessor {
+                pipeline,
+                text: tokenizer.filter(|_| takes_video).map(TimestampText),
+            }),
             feature_shm: spec.feature_shm,
             limits: None,
         })
@@ -418,21 +469,18 @@ fn published_features(
 }
 
 /// The ring's named buffers for one result: the per-item features (those
-/// `publisher` publishes, see [`published_features`], else see
+/// `processor` publishes, see [`published_features`], else see
 /// [`place_features`]), the M-RoPE positions, and the `mm.meta` sidecar --
 /// always last, so a reader that finds it knows the rest is present.
 fn make_buffers(
     entry: MmEncodedEntry,
     feature_shm: bool,
-    publisher: Option<&dyn MmProcessor>,
+    processor: &dyn MmProcessor,
 ) -> Result<Vec<Buffer>, String> {
     let meta = MmMeta::of(&entry)?.encode()?;
     let MmEncodedEntry { items, mrope, .. } = entry;
-    let published = match publisher {
-        Some(publisher) => publisher.publish_features(&items)?,
-        None => Vec::new(),
-    };
-    if publisher.is_some() && published.len() != items.len() {
+    let published = processor.publish_features(&items)?;
+    if published.len() != items.len() {
         return Err(format!(
             "the processor published {} entries for {} features",
             published.len(),
@@ -464,18 +512,14 @@ fn make_buffers(
 struct Processed {
     input_ids: TokenIds,
     result: MmEncodedEntry,
-    /// Whether intake will take the ids. A prompt it will reject keeps its
-    /// features inline: nothing to publish.
-    fits: bool,
 }
 
 impl Processed {
     /// The final expanded ids and the buffers to ride the ring; an
     /// unplaceable buffer is the server's fault, `Internal` (a 500).
     fn into_buffers(self, ctx: &MmContext) -> Result<(TokenIds, Vec<Buffer>), Error> {
-        let publisher = self.fits.then_some(ctx.processor.as_ref());
-        let buffers =
-            make_buffers(self.result, ctx.feature_shm, publisher).map_err(Error::Internal)?;
+        let buffers = make_buffers(self.result, ctx.feature_shm, ctx.processor.as_ref())
+            .map_err(Error::Internal)?;
         Ok((self.input_ids, buffers))
     }
 }
@@ -483,8 +527,8 @@ impl Processed {
 /// Run the processor for one request, up to its buffers
 /// ([`Processed::into_buffers`]). `Err` rejects the request back to the
 /// client: the processor's [`MediaError`] as `Encode`, which keeps its status
-/// class, and a malformed processor result -- the server's fault -- as
-/// `Internal` (a 500).
+/// class, expanded ids over the context as `Validation` (a 400), and a
+/// malformed processor result -- the server's fault -- as `Internal` (a 500).
 fn process(
     ctx: &MmContext,
     request: MmRequestInfo<'_>,
@@ -515,22 +559,18 @@ fn process(
         .result
         .resolve_identities()
         .map_err(Error::Internal)?;
-    // Intake fits the ids to the context (`check_total_tokens`) before the
-    // scheduler sees them; fit them first, so `processed` sees the same ids. A
-    // prompt intake will reject is not observed.
-    let fits = ctx
-        .limits
-        .as_ref()
-        .is_none_or(|limits| fit_input(&mut output.input_ids, limits).is_ok());
-    if fits {
-        ctx.processor
-            .try_processed(request, &output)
-            .map_err(Error::Encode)?;
+    // Reject before `processed`, so it never sees a prompt intake rejects.
+    if let Some(limits) = &ctx.limits
+        && let Some(error) = input_length_error(output.input_ids.len(), limits, true)
+    {
+        return Err(Error::Validation(error));
     }
+    ctx.processor
+        .try_processed(request, &output)
+        .map_err(Error::Encode)?;
     Ok(Processed {
         input_ids: output.input_ids,
         result: output.result,
-        fits,
     })
 }
 
@@ -568,6 +608,8 @@ pub struct MmWiring {
     pub tm_tx: flume::Sender<TmEvent>,
     /// Intake's limits, for the pool's [`MmContext::with_limits`].
     pub limits: Limits,
+    /// The server's tokenizer, for the built-in pipeline's video timestamps.
+    pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
 }
 
 /// One MM worker, spawned via `Runtime::start_mm_workers` (which owns the
@@ -752,7 +794,8 @@ mod tests {
     /// carries over; 1-D positions leave `mrope` empty.
     #[test]
     fn pipeline_output_maps_directly() {
-        let item = |shape: Vec<usize>, hash| MmOutputItem {
+        let item = |shape: Vec<usize>, hash, offsets| MmOutputItem {
+            modality: dynamo::Modality::Image,
             feature: dynamo_tensor(shape, dynamo::TensorData::F32(vec![0.5; 12])),
             aux: vec![
                 (
@@ -764,12 +807,15 @@ mod tests {
                     dynamo_tensor(vec![], dynamo::TensorData::I64(vec![7])),
                 ),
             ],
+            offsets,
             hash,
         };
         let output = MmOutput {
             input_ids: vec![1, 2, 2, 3],
-            items: vec![item(vec![6, 2], 11), item(vec![2, 6], 22)],
-            offsets: vec![(1, 2), (3, 3)],
+            items: vec![
+                item(vec![6, 2], 11, vec![(1, 2)]),
+                item(vec![2, 6], 22, vec![(3, 3)]),
+            ],
             positions: PositionOutput::MRope {
                 positions: vec![0; 12],
                 delta: -2,
@@ -797,7 +843,6 @@ mod tests {
         let plain = MmOutput {
             input_ids: vec![1],
             items: vec![],
-            offsets: vec![],
             positions: PositionOutput::Rope1D,
         };
         assert!(encode_output(plain).unwrap().result.mrope.is_none());
@@ -805,20 +850,100 @@ mod tests {
         let bad = MmOutput {
             input_ids: vec![1],
             items: vec![MmOutputItem {
+                modality: dynamo::Modality::Image,
                 feature: dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
                 aux: vec![(
                     "scale".into(),
                     dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
                 )],
+                offsets: vec![(0, 0)],
                 hash: 1,
             }],
-            offsets: vec![(0, 0)],
             positions: PositionOutput::Rope1D,
         };
         let Err(err) = encode_output(bad) else {
             panic!("an f32 aux tensor must be rejected");
         };
         assert!(err.contains("no metadata form"), "{err}");
+    }
+
+    /// A video item keeps its modality and one span per temporal patch.
+    #[test]
+    fn video_output_keeps_modality_and_spans() {
+        let output = MmOutput {
+            input_ids: vec![9; 8],
+            items: vec![MmOutputItem {
+                modality: dynamo::Modality::Video,
+                feature: dynamo_tensor(vec![2, 1], dynamo::TensorData::F32(vec![0.0; 2])),
+                aux: vec![(
+                    "video_grid_thw".into(),
+                    dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![2, 1, 1])),
+                )],
+                offsets: vec![(2, 2), (5, 5)],
+                hash: 3,
+            }],
+            positions: PositionOutput::Rope1D,
+        };
+        let item = &encode_output(output).unwrap().result.items[0];
+        assert_eq!(item.modality, MmModality::Video);
+        assert_eq!(item.offsets, [(2, 2), (5, 5)]);
+    }
+
+    /// Video is refused before any fetch when the pipeline cannot honor it: a
+    /// `MediaRef` hint it does not read, or no video on this spec or server.
+    #[test]
+    fn builtin_check_media_refuses_unhonored_video() {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+                image_token_id: 1,
+                patch_size: 2,
+                merge_size: 2,
+                temporal_patch_size: 2,
+                min_pixels: 4,
+                max_pixels: 1 << 20,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                resample: Resampler::AtenU8,
+                video: None,
+            }),
+            video: None,
+        };
+        let ctx = MmContext::new(spec, None).unwrap();
+        let video = |hints| MmData {
+            video_data: vec![MmItem::Ref {
+                url: "v".into(),
+                hints,
+            }],
+            ..Default::default()
+        };
+        let unread = crate::message::multimodal::MediaHints {
+            unread: vec!["max_pixels"],
+            ..Default::default()
+        };
+        let error = ctx.processor.check_media(&video(unread)).unwrap_err();
+        assert!(error.contains("`max_pixels`"), "{error}");
+        let per_frame_cap = crate::message::multimodal::MediaHints {
+            max_tokens_per_frame: Some(64),
+            ..Default::default()
+        };
+        let error = ctx
+            .processor
+            .check_media(&video(per_frame_cap))
+            .unwrap_err();
+        assert!(error.contains("`max_tokens_per_frame`"), "{error}");
+        let error = ctx
+            .processor
+            .check_media(&video(Default::default()))
+            .unwrap_err();
+        assert!(error.contains("takes no video"), "{error}");
+        let images = MmData {
+            image_data: vec![MmItem::Source("i".into())],
+            ..Default::default()
+        };
+        assert!(ctx.processor.check_media(&images).is_ok());
     }
 
     /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
@@ -921,7 +1046,7 @@ mod tests {
     fn published_features_ride_as_external_buffers() {
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let publisher = Publishing::new(|_| true, &dropped);
-        let buffers = make_buffers(qwen_entry(), false, Some(&publisher)).unwrap();
+        let buffers = make_buffers(qwen_entry(), false, &publisher).unwrap();
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
@@ -934,7 +1059,8 @@ mod tests {
                 .iter()
                 .all(|b| matches!(b.store, BufferStore::External(_)))
         );
-        let inline = make_buffers(qwen_entry(), false, None).unwrap();
+        let inline =
+            make_buffers(qwen_entry(), false, &Publishing::new(|_| false, &dropped)).unwrap();
         assert_eq!(decoded_meta(&buffers), decoded_meta(&inline));
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
         drop(buffers);
@@ -949,7 +1075,7 @@ mod tests {
     fn unpublished_features_travel_inline_and_a_miscount_fails() {
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_only = Publishing::new(|i| i == 0, &dropped);
-        let buffers = make_buffers(qwen_entry(), true, Some(&first_only)).unwrap();
+        let buffers = make_buffers(qwen_entry(), true, &first_only).unwrap();
         assert!(matches!(
             find(&buffers, "mm.feature.0").unwrap().store,
             BufferStore::External(_)
@@ -964,17 +1090,18 @@ mod tests {
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         let none = Publishing::new(|_| false, &dropped);
-        let buffers = make_buffers(qwen_entry(), false, Some(&none)).unwrap();
-        assert_eq!(
-            buffers_layout(&buffers),
-            buffers_layout(&make_buffers(qwen_entry(), false, None).unwrap())
+        let buffers = make_buffers(qwen_entry(), false, &none).unwrap();
+        assert!(
+            buffers
+                .iter()
+                .all(|b| matches!(b.store, BufferStore::Inline(_)))
         );
 
         let short = Publishing {
             entries: Some(1),
             ..Publishing::new(|_| true, &dropped)
         };
-        let error = make_buffers(qwen_entry(), false, Some(&short)).unwrap_err();
+        let error = make_buffers(qwen_entry(), false, &short).unwrap_err();
         assert!(
             error.contains("published 1 entries for 2 features"),
             "{error}"
@@ -982,20 +1109,17 @@ mod tests {
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
-    /// Each buffer's name and whether it is inline.
-    fn buffers_layout(buffers: &[Buffer]) -> Vec<(String, bool)> {
-        buffers
-            .iter()
-            .map(|b| (b.name.clone(), matches!(b.store, BufferStore::Inline(_))))
-            .collect()
-    }
-
     /// Inline: one shaped `mm.feature.{i}` per item owning its own tensor, the
     /// M-RoPE positions as `[3, len]`, and the sidecar last, decoding to named
     /// maps with the item metadata in order.
     #[test]
     fn buffers_are_shaped_features_mrope_and_meta_sidecar() {
-        let buffers = make_buffers(qwen_entry(), false, None).unwrap();
+        let buffers = make_buffers(
+            qwen_entry(),
+            false,
+            &Publishing::new(|_| false, &Arc::default()),
+        )
+        .unwrap();
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1629,13 +1753,10 @@ mod tests {
         );
     }
 
-    /// `processed` sees the ids intake forwards, fitted to the context as
-    /// `check_total_tokens` fits them: a 12-token prompt on an 8-token context
-    /// is truncated under `allow_auto_truncate` (a prefill with a smaller
-    /// context than its decode publishes its own 8 ids), and not observed when
-    /// intake will reject it.
+    /// A multimodal prompt over the input limit is rejected, not truncated, even under
+    /// `allow_auto_truncate`.
     #[test]
-    fn processed_sees_the_ids_fitted_to_the_context() {
+    fn mm_prompt_over_the_limit_is_rejected_not_truncated() {
         use std::sync::Mutex;
 
         struct Observing(Mutex<Vec<TokenIds>>);
@@ -1656,22 +1777,28 @@ mod tests {
             }
         }
 
-        for (allow_auto_truncate, forwarded, observed) in [(true, 8, 1), (false, 12, 0)] {
+        for (allow_auto_truncate, max_req_input_len) in [(true, 8), (true, 12)] {
             let processor = Arc::new(Observing(Mutex::new(Vec::new())));
             let ctx = MmContext::with_processor(processor.clone(), false).with_limits(Limits {
                 skip_tokenizer_init: false,
                 vocab_size: 1000,
-                context_len: 8,
+                max_req_len: 18,
+                max_req_input_len,
                 num_reserved_tokens: 0,
                 allow_auto_truncate,
                 return_hidden_states_mode: HiddenStatesMode::Null,
             });
-            let (input_ids, _) =
-                process_to_buffers(&ctx, (0..12).collect(), MmData::default()).unwrap();
-            assert_eq!(input_ids, (0..forwarded).collect::<TokenIds>());
+            let result = process_to_buffers(&ctx, (0..12).collect(), MmData::default());
             let seen = processor.0.lock().unwrap();
-            assert_eq!(seen.len(), observed);
-            assert!(seen.iter().all(|ids| *ids == input_ids));
+            if max_req_input_len < 12 {
+                let err = result.expect_err("over the limit");
+                assert!(matches!(err, Error::Validation(_)), "{err}");
+                assert!(seen.is_empty());
+            } else {
+                let (input_ids, _) = result.unwrap();
+                assert_eq!(input_ids, (0..12).collect::<TokenIds>());
+                assert_eq!(*seen, [input_ids]);
+            }
         }
     }
 
