@@ -269,15 +269,34 @@ class FsStore:
                 yield view[:got]
 
 
-Store = FsStore
+from .store_backends import (  # noqa: E402
+    AzureStore,
+    GcsStore,
+    RedisStore,
+    S3Store,
+    _is_azure,
+)
+
+Store = Union[FsStore, S3Store, AzureStore, RedisStore, GcsStore]
 
 
 def open_store(location: str) -> Store:
-    """The store at ``location`` (a directory)."""
+    """The store at ``location``: s3://bucket/prefix, gs://bucket/prefix,
+    az://account/container/prefix (or the container's https URL),
+    redis://host:port[/db]/prefix, or a directory."""
     location = str(location)
-    if "://" in location:
+    if location.startswith("s3://"):
+        return S3Store(location)
+    if _is_azure(location):
+        return AzureStore(location)
+    if location.startswith(("redis://", "rediss://")):
+        return RedisStore(location)
+    if location.startswith("gs://"):
+        return GcsStore(location)
+    if "://" in location:  # a typo: not a directory on each node
         raise ValueError(
-            f"a snapshot store location is a directory, not "
+            f"a snapshot store location is a directory, s3://, gs://, az://, "
+            f"https:// (Azure Blob), redis:// or rediss://, not "
             f"{urlparse(location).scheme}://"
         )
     return FsStore(location)

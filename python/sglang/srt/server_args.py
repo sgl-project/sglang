@@ -681,6 +681,7 @@ SERVER_ARGS_SECRET_FIELD_NAMES = frozenset(
         "ssl_keyfile_password",
         "hicache_storage_backend_extra_config",
         "unified_cache_external_linker_config",
+        "model_loader_extra_config",
     }
 )
 _REDACTED = "<redacted>"
