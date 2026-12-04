@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import prime_rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
@@ -275,12 +276,16 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.model = DeepseekV4ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
+        vp_group = get_lm_head_vp_group()
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
             quant_config=quant_config,
             prefix=add_prefix("model.shared_head.head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            use_attn_tp_group=(
+                get_parallel().enable_dp_lm_head if vp_group is None else False
+            ),
+            tp_group=vp_group,
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False

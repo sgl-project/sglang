@@ -565,26 +565,15 @@ class LogitsProcessor(nn.Module):
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
         self.lm_head_vp_group = get_lm_head_vp_group()
-        self.use_attn_tp_group = (
-            False
-            if self.lm_head_vp_group is not None
-            else get_parallel().enable_dp_lm_head
-        )
-        self.use_tp_lm_head_all_to_all = (
-            False
-            if self.lm_head_vp_group is not None
-            else get_parallel().enable_tp_lm_head_all_to_all
-        )
+        self.use_attn_tp_group = get_parallel().enable_dp_lm_head
+        self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
             config, "enable_lm_head_fp32", False
         )
         self.use_fp32_lm_head_output = getattr(
             config, "enable_lm_head_output_fp32", False
         )
-        if self.lm_head_vp_group is not None:
-            self.do_tensor_parallel_all_gather = False
-            self.do_tensor_parallel_all_gather_dp_attn = False
-        elif self.use_attn_tp_group:
+        if self.use_attn_tp_group:
             self.attn_tp_size = get_parallel().attn_tp_size
             self.do_tensor_parallel_all_gather = (
                 not skip_all_gather and self.attn_tp_size > 1
@@ -882,7 +871,10 @@ class LogitsProcessor(nn.Module):
             lm_head=lm_head,
             get_logits_fn=self._get_logits,
             logits_metadata=logits_metadata,
-            skip_chunking_for_dp_attn=self.do_tensor_parallel_all_gather_dp_attn,
+            skip_chunking_for_dp_attn=(
+                self.do_tensor_parallel_all_gather_dp_attn
+                or self._is_lm_head_vp(lm_head)
+            ),
         )
 
         logits_output = LogitsProcessorOutput(
@@ -894,6 +886,13 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
+    def _is_lm_head_vp(self, lm_head: VocabParallelEmbedding) -> bool:
+        return (
+            self.lm_head_vp_group is not None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.tp_group is self.lm_head_vp_group
+        )
+
     def _maybe_forward_lm_head_vp_verify(
         self,
         *,
@@ -904,11 +903,9 @@ class LogitsProcessor(nn.Module):
         last_hidden_states_to_store: Optional[torch.Tensor],
     ) -> Optional[LogitsProcessorOutput]:
         if not (
-            self.lm_head_vp_group is not None
+            self._is_lm_head_vp(lm_head)
             and logits_metadata.forward_mode.is_target_verify()
             and self.final_logit_softcapping is None
-            and isinstance(lm_head, VocabParallelEmbedding)
-            and lm_head.tp_group is self.lm_head_vp_group
             and lm_head.shard_indices.num_added_elements_padded == 0
             and (
                 (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
@@ -938,6 +935,8 @@ class LogitsProcessor(nn.Module):
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
     ):
         """The VocabShard a target verify keeps its logits in, or None for the gather."""
+        if self._is_lm_head_vp(lm_head):
+            return None
         if not (
             self.sharded_verify
             and logits_metadata.verify_vocab_shards
@@ -1351,11 +1350,7 @@ class LogitsProcessor(nn.Module):
         use_logits_buffer: bool = True,
     ) -> torch.Tensor:
         """Get logits from hidden_states."""
-        if (
-            self.lm_head_vp_group is not None
-            and isinstance(lm_head, VocabParallelEmbedding)
-            and lm_head.tp_group is self.lm_head_vp_group
-        ):
+        if self._is_lm_head_vp(lm_head):
             return self._get_lm_head_vp_logits(
                 hidden_states,
                 lm_head,
