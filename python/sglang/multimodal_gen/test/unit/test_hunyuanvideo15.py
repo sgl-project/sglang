@@ -2,6 +2,8 @@
 import json
 from types import SimpleNamespace
 
+import numpy as np
+import PIL.Image
 import pytest
 import torch
 
@@ -16,6 +18,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
     hunyuanvideo15_postprocess_text,
 )
 from sglang.multimodal_gen.configs.sample.hunyuan import (
+    HunyuanVideo15DistilledSamplingParams,
     HunyuanVideo15StepDistilledSamplingParams,
     HunyuanVideo15720pSamplingParams,
 )
@@ -23,6 +26,9 @@ from sglang.multimodal_gen.registry import _get_config_info
 from sglang.multimodal_gen.runtime.models.dits.hunyuanvideo import (
     MMDoubleStreamBlock,
     plan_joint_shard,
+)
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
 )
 from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     _dcae_pack,
@@ -173,3 +179,87 @@ def test_local_checkpoint_resolves_by_pipeline_class(tmp_path, class_name, confi
     _get_config_info.cache_clear()
     assert _get_config_info(str(tmp_path)).pipeline_config_cls is config_cls
     _get_config_info.cache_clear()
+
+
+def test_timesteps_follow_the_reference_grid():
+    # the reference shifts linspace(1, 0, n + 1)[:-1] once (shift 5 for 480p)
+    sigmas = HunyuanVideo15PipelineConfig().prepare_sigmas(None, 50)
+    scheduler = FlowMatchEulerDiscreteScheduler(shift=5.0)
+    scheduler.set_timesteps(sigmas=sigmas, device="cpu")
+    grid = np.linspace(1.0, 0.0, 51)[:-1]
+    expected = 1000 * 5 * grid / (1 + 4 * grid)
+    np.testing.assert_allclose(scheduler.timesteps.numpy(), expected, rtol=1e-5)
+
+
+def test_prompts_are_not_batched_together():
+    assert not HunyuanVideo15PipelineConfig().supports_dynamic_batching()
+    assert not HunyuanVideo15I2VPipelineConfig().supports_dynamic_batching()
+
+
+def test_condition_image_crops_at_the_rounded_center():
+    columns = np.tile(np.arange(851, dtype=np.uint8), (480, 1))
+    image = PIL.Image.fromarray(np.stack([columns] * 3, axis=-1))
+    cropped = HunyuanVideo15I2VPipelineConfig().resize_condition_image(image, 480, 848)
+    # the reference crops the float box (1.5, 0, 849.5, 480), which PIL rounds to 2
+    assert np.array_equal(np.asarray(cropped), np.asarray(image.crop((2, 0, 850, 480))))
+
+
+@pytest.mark.parametrize(
+    "dirname,class_name,target_size,meanflow,guidance,config_cls,sampling_cls",
+    [
+        (
+            "HunyuanVideo-1.5-480p_t2v_distilled",
+            "HunyuanVideo15Pipeline",
+            640,
+            False,
+            1.0,
+            HunyuanVideo15PipelineConfig,
+            HunyuanVideo15DistilledSamplingParams,
+        ),
+        (
+            "hunyuanvideo15_720p_i2v",
+            "HunyuanVideo15ImageToVideoPipeline",
+            960,
+            False,
+            6.0,
+            HunyuanVideo15I2VPipelineConfig,
+            HunyuanVideo15720pSamplingParams,
+        ),
+        (
+            "HunyuanVideo-1.5-i2v-step",
+            "HunyuanVideo15ImageToVideoPipeline",
+            640,
+            True,
+            1.0,
+            HunyuanVideo15I2VPipelineConfig,
+            HunyuanVideo15StepDistilledSamplingParams,
+        ),
+    ],
+)
+def test_local_copy_resolves_to_its_variant_despite_the_v1_short_name(
+    tmp_path,
+    dirname,
+    class_name,
+    target_size,
+    meanflow,
+    guidance,
+    config_cls,
+    sampling_cls,
+):
+    root = tmp_path / dirname
+    for component in ("transformer", "vae", "guider"):
+        (root / component).mkdir(parents=True)
+    (root / "model_index.json").write_text(
+        json.dumps({"_class_name": class_name, "_diffusers_version": "0.36.0"})
+    )
+    (root / "transformer" / "config.json").write_text(
+        json.dumps({"target_size": target_size, "use_meanflow": meanflow})
+    )
+    (root / "guider" / "guider_config.json").write_text(
+        json.dumps({"guidance_scale": guidance})
+    )
+    _get_config_info.cache_clear()
+    info = _get_config_info(str(root))
+    _get_config_info.cache_clear()
+    assert info.pipeline_config_cls is config_cls
+    assert info.sampling_param_cls is sampling_cls

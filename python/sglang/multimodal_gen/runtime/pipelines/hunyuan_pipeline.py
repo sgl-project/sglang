@@ -92,7 +92,9 @@ class HunyuanVideo15ConditionImageStage(PipelineStage):
         config = server_args.pipeline_config
         image = batch.condition_image
         if isinstance(image, list):
-            image = image[0]
+            image = image[0] if image else None
+        if image is None:
+            raise ValueError("HunyuanVideo-1.5 image-to-video needs an input image")
         height, width = hunyuanvideo15_bucket_size(
             image.height, image.width, config.dit_config.arch_config.target_size
         )

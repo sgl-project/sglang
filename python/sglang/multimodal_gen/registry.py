@@ -37,6 +37,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
     FLUX3_IMAGE_NAME_PATTERNS,
     is_flux3_image_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
+    hunyuanvideo15_local_variant,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
@@ -490,6 +493,12 @@ def _get_config_info(
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[PRAXIS_HF_PATHS[0]])
     if is_flux3_image_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_IMAGE_HF_PATHS[0]])
+
+    # A local HunyuanVideo-1.5 copy names its variant in its files; its directory
+    # name usually contains HunyuanVideo v1's short name.
+    hunyuanvideo15_repo = hunyuanvideo15_local_variant(model_path)
+    if hunyuanvideo15_repo in _MODEL_HF_PATH_TO_NAME:
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[hunyuanvideo15_repo])
 
     # 1/2/2b. Exact, short-name, or local HuggingFace cache path match
     registered_hf_id = _match_registered_hf_path(model_path)

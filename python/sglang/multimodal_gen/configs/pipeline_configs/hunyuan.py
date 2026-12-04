@@ -1,11 +1,14 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TypedDict
 
+import numpy as np
 import PIL.Image
 import torch
 
@@ -337,6 +340,17 @@ class HunyuanVideo15PipelineConfig(PipelineConfig):
     def tokenize_prompt(self, prompt: list[str], tokenizer, tok_kwargs) -> dict:
         return tokenizer(prompt, **{**tok_kwargs, "padding": "max_length"})
 
+    def supports_dynamic_batching(self):
+        # the DiT takes each prompt's valid text rows, so prompts of different
+        # token counts cannot share a batch
+        return False
+
+    def prepare_sigmas(self, sigmas, num_inference_steps):
+        # the reference shifts n points of a uniform grid from 1 toward 0, once
+        if sigmas is None:
+            sigmas = np.linspace(1.0, 0.0, num_inference_steps + 1)[:-1]
+        return sigmas
+
     def shard_latents_for_sp(self, batch, latents):
         # the DiT splits its joint token sequence across SP ranks itself
         return latents, False
@@ -383,9 +397,40 @@ class HunyuanVideo15I2VPipelineConfig(HunyuanVideo15PipelineConfig):
             (round(image.width * scale), round(image.height * scale)),
             PIL.Image.Resampling.LANCZOS,
         )
-        left = (resized.width - width) // 2
-        top = (resized.height - height) // 2
+        # the reference crops at the float center, which PIL rounds half to even
+        left = round((resized.width - width) / 2)
+        top = round((resized.height - height) / 2)
         return resized.crop((left, top, left + width, top + height))
+
+
+HUNYUANVIDEO15_REPO = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-"
+
+
+def hunyuanvideo15_local_variant(model_path: str) -> str | None:
+    """The released repo a local HunyuanVideo-1.5 checkpoint corresponds to, read
+    from its pipeline class, transformer config and guider; None otherwise."""
+    root = Path(model_path).expanduser()
+    try:
+        index = json.loads((root / "model_index.json").read_text())
+        transformer = json.loads((root / "transformer" / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    task = {
+        "HunyuanVideo15Pipeline": "t2v",
+        "HunyuanVideo15ImageToVideoPipeline": "i2v",
+    }.get(index.get("_class_name"))
+    resolution = {640: "480p", 960: "720p"}.get(transformer.get("target_size"))
+    if task is None or resolution is None:
+        return None
+    if transformer.get("use_meanflow"):
+        suffix = "_step_distilled"
+    else:
+        try:
+            guider = json.loads((root / "guider" / "guider_config.json").read_text())
+        except (OSError, ValueError):
+            guider = {}
+        suffix = "_distilled" if guider.get("guidance_scale") == 1.0 else ""
+    return f"{HUNYUANVIDEO15_REPO}{resolution}_{task}{suffix}"
 
 
 def register():
@@ -400,7 +445,7 @@ def register():
     )
     from sglang.multimodal_gen.registry import register_configs
 
-    repo = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-"
+    repo = HUNYUANVIDEO15_REPO
     for sampling_param_cls, pipeline_config_cls, variant in (
         (HunyuanVideo15SamplingParams, HunyuanVideo15PipelineConfig, "480p_t2v"),
         (
@@ -432,8 +477,8 @@ def register():
             pipeline_config_cls=pipeline_config_cls,
             hf_model_paths=[repo + variant],
         )
-    # Local checkpoints under other names resolve by their pipeline class with
-    # 480p defaults; registered before the HunyuanVideo detector, which also matches.
+    # Repos that are not registered resolve by their pipeline class with 480p
+    # defaults; registered before the HunyuanVideo detector, which also matches.
     register_configs(
         sampling_param_cls=HunyuanVideo15SamplingParams,
         pipeline_config_cls=HunyuanVideo15I2VPipelineConfig,
