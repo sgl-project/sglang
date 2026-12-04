@@ -3805,14 +3805,19 @@ fn internal_swa_pending_protocol_prevents_double_free_and_allows_abandonment() {
 #[test]
 fn internal_swa_write_back_preserves_host_mamba_before_device_cascade() {
     for backup_succeeds in [false, true] {
-        let (mut tc, [a, _, _]) = internal_swa_write_back_fixture(2, 1, true);
+        let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, true);
         tc.evict_device_start(SWA, 1);
         request_internal_swa_backup(&mut tc, a, 1);
         if backup_succeeds {
             commit_internal_swa_backup(&mut tc, a);
         }
         let step = tc.finish_swa_state_eviction(a);
-        assert_eq!(step.tracker, HashMap::from([(SWA, 1), (MAMBA, 1)]));
+        // Without a host copy of a's row, b's two-token window is broken for good.
+        let mamba_evicted = if backup_succeeds { 1 } else { 2 };
+        assert_eq!(
+            step.tracker,
+            HashMap::from([(SWA, 1), (MAMBA, mamba_evicted)])
+        );
         assert!(step.device_frees[&MAMBA][0].equal(&Tensor::from_slice(&[70i64])));
         assert!(!step.device_frees.contains_key(&FULL));
         let node = tc.arena.node(tc.arena.resolve(a).unwrap());
@@ -3821,9 +3826,77 @@ fn internal_swa_write_back_preserves_host_mamba_before_device_cascade() {
             assert!(!node.has_device_value(ct));
             assert_eq!(node.has_host_value(ct), backup_succeeds);
         }
+        let b = tc.arena.resolve(b).unwrap();
+        assert_eq!(tc.arena.has_device_value(b, MAMBA), backup_succeeds);
         tc.evict_device_end(SWA);
         tc.sanity_check(&[], &[]);
     }
+}
+
+#[test]
+fn host_window_eviction_takes_the_states_it_strands() {
+    // A host copy keeps b's window restorable until the host walk drops it.
+    let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, true);
+    tc.evict_device_start(SWA, 1);
+    request_internal_swa_backup(&mut tc, a, 1);
+    commit_internal_swa_backup(&mut tc, a);
+    tc.finish_swa_state_eviction(a);
+    tc.evict_device_end(SWA);
+    let b = tc.arena.resolve(b).unwrap();
+    assert!(tc.arena.has_device_value(b, MAMBA));
+
+    let result = tc.drive_host_eviction(SWA, /* num_tokens = */ 1);
+    let a = tc.arena.resolve(a).unwrap();
+    assert!(!tc.arena.has_host_value(a, SWA));
+    assert!(!tc.arena.has_host_value(a, MAMBA));
+    assert!(!tc.arena.has_device_value(b, MAMBA));
+    // The host walk counts a's host state, not b's stranded device state.
+    assert_eq!(result.tracker.get(&MAMBA), Some(&1));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn stranded_state_takes_its_host_copy() {
+    // b's host state reads the same two-token window as its device state.
+    let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, true);
+    let (full, mut transfers) = tc.build_backup_spec(b).unwrap();
+    transfers.remove(&SWA);
+    for transfer in transfers.values_mut().flatten() {
+        transfer.host_indices = Some(transfer.device_indices.as_ref().unwrap() + 1000);
+    }
+    tc.commit_backup(b, full + 1000, transfers).unwrap();
+    let nodes = tc.mark_write_through_pending(vec![b], b).unwrap();
+    tc.finish_write_through(nodes, b).unwrap();
+    let b = tc.arena.resolve(b).unwrap();
+    assert!(tc.arena.has_host_value(b, MAMBA));
+
+    tc.evict_device_start(SWA, 1);
+    request_internal_swa_backup(&mut tc, a, 1);
+    tc.finish_swa_state_eviction(a);
+    assert!(!tc.arena.has_device_value(b, MAMBA));
+    assert!(!tc.arena.has_host_value(b, MAMBA));
+    tc.evict_device_end(SWA);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn stranded_state_on_a_device_leaf_leaves_with_its_leaf() {
+    // c lives on host only, so b is a device leaf above a host-only child.
+    let (mut tc, [a, b, c]) = internal_swa_write_back_fixture(2, 1, true);
+    tc.commit_backup(c, Tensor::from_slice(&[1002i64]), HashMap::new())
+        .expect("live test node");
+    tc.demote(c).expect("valid demote state");
+    let b = tc.arena.resolve(b).unwrap();
+    assert!(tc.evictable_device_leaves.contains(b));
+
+    tc.evict_device_start(SWA, 1);
+    request_internal_swa_backup(&mut tc, a, 1);
+    let step = tc.finish_swa_state_eviction(a);
+    assert!(!step.device_frees.contains_key(&FULL));
+    assert!(tc.arena.has_device_value(b, FULL));
+    assert!(tc.arena.has_device_value(b, MAMBA));
+    tc.evict_device_end(SWA);
+    tc.sanity_check(&[], &[]);
 }
 
 #[test]

@@ -6209,7 +6209,14 @@ fn tombstone_chain(tc: &mut UnifiedTreeCore<Vec<i64>>) -> NodeIdx_ {
 fn delete_walk(tc: &mut UnifiedTreeCore<Vec<i64>>, from: NodeIdx_) {
     let mut tracker = HashMap::from([(FULL, 0)]);
     let (mut df, mut hf) = (HashMap::new(), HashMap::new());
-    tc.iteratively_delete_tombstone_leaf_(from, &mut tracker, &mut df, &mut hf, &mut Vec::new());
+    tc.iteratively_delete_tombstone_leaf_(
+        from,
+        &mut tracker,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Device,
+    );
 }
 
 #[test]
@@ -6316,7 +6323,14 @@ fn tombstone_walk_sweeps_orphaned_aux_device_data() {
     tc.device_lru_list_mut(SWA).insert_mru(a);
     let mut tracker = HashMap::new();
     let (mut df, mut hf) = (HashMap::new(), HashMap::new());
-    tc.iteratively_delete_tombstone_leaf_(a, &mut tracker, &mut df, &mut hf, &mut Vec::new());
+    tc.iteratively_delete_tombstone_leaf_(
+        a,
+        &mut tracker,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Device,
+    );
     // The orphaned Swa device data is evicted before the node is deleted.
     assert_eq!(tc.arena.len(), 1);
     assert_eq!(
@@ -6344,7 +6358,14 @@ fn tombstone_walk_sweeps_orphaned_aux_host_data() {
     tc.host_lru_list_mut(SWA).insert_mru(a);
     let mut tracker = HashMap::new();
     let (mut df, mut hf) = (HashMap::new(), HashMap::new());
-    tc.iteratively_delete_tombstone_leaf_(a, &mut tracker, &mut df, &mut hf, &mut Vec::new());
+    tc.iteratively_delete_tombstone_leaf_(
+        a,
+        &mut tracker,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Device,
+    );
     // The orphaned Swa host data is evicted before the node is deleted.
     assert_eq!(tc.arena.len(), 1);
     assert_eq!(
