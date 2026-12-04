@@ -26,11 +26,6 @@ def _load():
     return module
 
 
-@cache_once
-def _num_cus(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 def kda_prefill_gfx950(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -73,7 +68,6 @@ def kda_prefill_gfx950(
         else track_chunk_idx,
         scale,
         path_seqs,
-        _num_cus(device),
         output,
     )
     return output

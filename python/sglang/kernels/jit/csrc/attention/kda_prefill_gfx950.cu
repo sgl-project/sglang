@@ -37,6 +37,7 @@
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <hip/hip_runtime.h>
@@ -2878,7 +2879,6 @@ void kda_prefill_gfx950(
     tvm::ffi::TensorView track_chunk_idx,
     double scale,
     int64_t path_seqs,
-    int ncu,
     tvm::ffi::TensorView output) {
   using namespace host;
   auto device = SymbolicDevice{};
@@ -2913,6 +2913,7 @@ void kda_prefill_gfx950(
     TensorMatcher({N}).with_dtype<int64_t>().with_device(device).verify(track_chunk_idx);
   }
 
+  const int ncu = host::runtime::get_sm_count(device.unwrap().device_id);
   const int64_t gbuf_bytes = (T / KC + N) * H * GB_BYTES;
   auto workspace = ffi::alloc_workspace_tensor(gbuf_bytes + 4096 + kda_grp_state_bytes(T, H, N, ncu), q.device());
   const hipStream_t stream = LaunchKernel::resolve_device(q.device());
