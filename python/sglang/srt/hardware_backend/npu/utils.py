@@ -146,6 +146,7 @@ class NPUACLFormat(IntEnum):
 
 
 def _call_once(fn: Callable):
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if getattr(fn, "_has_been_called", False):
