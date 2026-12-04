@@ -130,6 +130,10 @@ jobs:
           read -ra paths <<< "$TESTS"
           python3 -m pytest -v -rfE -s "${paths[@]}"
 
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
+
       - name: Save megakernel comparison evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -141,6 +145,3 @@ jobs:
       - name: Uninstall sgl-nvidia-mega
         if: always()
         run: python3 -m pip uninstall -y sgl-nvidia-mega
-      - name: Clean up per-job venv
-        if: always()
-        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
