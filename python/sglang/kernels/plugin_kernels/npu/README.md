@@ -29,7 +29,9 @@ SGLang compares the prepare results across TP ranks before calling `build`.
 Preparation must complete without TP collectives.
 
 A binding can supply a backend for the existing NPU decode graph runner.
-A backend that declares `uses_capture_batch` receives the runner's capture batch.
+The target runner exposes its capture batch through `capture_head_hooks`.
+The EAGLE draft runner passes its capture batch to backends that declare
+`uses_capture_batch`.
 The provider can capture an independent BlockRT session alongside the native
 fallback graph. Replay uses an existing matching session and takes a TP-wide
 route decision before model execution begins. Execution failures propagate to
