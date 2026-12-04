@@ -44,12 +44,12 @@ pub use message::request::{
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
-    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
+    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, Tensor, TensorData,
+    feature_digest,
 };
 pub use multi_modality::payload::{ResolvedMediaWork, resolve_media_work};
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
-pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
-pub use sglang_mm::pipeline::{Tensor, TensorData};
+pub use sglang_media_fetch::ByteBudget as MediaByteBudget;
 
 use std::sync::Arc;
 

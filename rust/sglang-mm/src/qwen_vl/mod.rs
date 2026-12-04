@@ -509,7 +509,7 @@ mod python {
         let input_ids = input_ids
             .ok_or_else(|| PyValueError::new_err("native parity API requires input_ids"))?;
         let input = crate::driver::MmInput { input_ids, images };
-        let policy = crate::common::fetch::python_media_policy(py)?;
+        let policy = crate::common::python_media_policy(py)?;
         let packed = py
             .detach(move || {
                 let family = crate::registry::pipeline_from_spec(&spec_json)?;

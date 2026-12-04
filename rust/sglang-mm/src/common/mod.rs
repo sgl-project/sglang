@@ -1,8 +1,9 @@
-pub mod fetch;
 pub mod par;
 pub mod resize;
 pub mod token_layout;
 pub mod transforms;
+
+pub use sglang_media_fetch as fetch;
 
 #[cfg(feature = "parallel")]
 use std::sync::OnceLock;
@@ -75,6 +76,32 @@ pub fn decode_rescale(
 }
 
 // --- Python bindings (feature-gated: absent from the pure-Rust rlib) ---
+
+#[cfg(feature = "python")]
+pub(crate) fn python_media_policy(py: pyo3::Python<'_>) -> pyo3::PyResult<fetch::MediaPolicy> {
+    use pyo3::prelude::*;
+    let config = py
+        .import("sglang.srt.multimodal.media_io")?
+        .call_method0("media_url_security_config")?;
+    let (domains, megabytes, seconds, allow_local, allow_private): (
+        Vec<String>,
+        u64,
+        Option<f64>,
+        bool,
+        bool,
+    ) = config.extract()?;
+    let timeout = seconds
+        .map(std::time::Duration::try_from_secs_f64)
+        .transpose()
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid media timeout"))?;
+    Ok(fetch::MediaPolicy {
+        domains,
+        allow_private,
+        allow_local,
+        max_file_bytes: megabytes.saturating_mul(1 << 20),
+        timeout,
+    })
+}
 
 #[cfg(feature = "python")]
 mod python {
@@ -157,7 +184,7 @@ mod python {
 
     #[pyfunction]
     pub fn fetch_bytes<'py>(py: Python<'py>, source: String) -> PyResult<Bound<'py, PyBytes>> {
-        let policy = super::fetch::python_media_policy(py)?;
+        let policy = super::python_media_policy(py)?;
         let data = py
             .detach(move || {
                 super::fetch::fetch_with_policy(
