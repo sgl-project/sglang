@@ -442,6 +442,26 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
             )
 
 
+class TestMsaIndexerDecodeCpBuckets(CustomTestCase):
+    def test_small_and_oversized_buckets_use_the_stock_indexer(self):
+        from sglang.srt.layers.attention.minimax_sparse_ops import (
+            msa_indexer_decode_cp,
+        )
+
+        cp = object.__new__(msa_indexer_decode_cp.MSAV1IndexerDecodeCP)
+        cp.max_pages, cp.max_rows = 64, 64
+        for batch_size, query_length in ((cp.min_batch_size - 1, 1), (16, 8)):
+            self.assertIsNone(
+                cp.new_plan(
+                    batch_size=batch_size,
+                    query_length=query_length,
+                    max_pages=64,
+                    num_valid_pages=None,
+                    full_scores=None,
+                )
+            )
+
+
 class _TilingGather:
     def __init__(self, world_size):
         self.world_size = world_size

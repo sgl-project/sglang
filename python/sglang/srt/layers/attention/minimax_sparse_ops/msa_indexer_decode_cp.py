@@ -65,6 +65,8 @@ def _symmetric_empty(numel: int, *, dtype: torch.dtype, device, group_name: str)
 class MSAV1IndexerDecodeCP:
     """Process state shared by every sparse layer of one attention backend."""
 
+    min_batch_size = 8
+
     def __init__(
         self,
         *,
@@ -117,9 +119,13 @@ class MSAV1IndexerDecodeCP:
         num_valid_pages: torch.Tensor,
         full_scores: torch.Tensor,
     ) -> MSAV1IndexerDecodeCPPlan | None:
-        """None for buckets past the graph-sized buffers (stock path serves them)."""
+        """None for buckets under ``min_batch_size`` requests or past the
+        graph-sized buffers (the stock path serves them)."""
         assert max_pages == self.max_pages, (max_pages, self.max_pages)
-        if batch_size * query_length > self.max_rows:
+        if (
+            batch_size < self.min_batch_size
+            or batch_size * query_length > self.max_rows
+        ):
             return None
         return MSAV1IndexerDecodeCPPlan(
             cp=self,

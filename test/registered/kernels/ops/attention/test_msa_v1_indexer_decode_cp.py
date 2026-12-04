@@ -96,6 +96,7 @@ def _setup(*, group, batch, query_length, max_pages):
         num_local_heads=heads_local,
         device=torch.device("cuda"),
     )
+    cp.min_batch_size = 1
     stock, with_cp = (
         MSAV1DecodeIndexerPlan(
             batch_size=batch,
