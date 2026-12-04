@@ -676,7 +676,9 @@ class TestCapEviction(FastFileTestBase):
         for index in range(12):
             self.assertTrue(b.set(str(index), _t(10)))
 
-        with mock.patch("os.remove", side_effect=PermissionError("controlled")) as unlink:
+        with mock.patch(
+            "os.remove", side_effect=PermissionError("controlled")
+        ) as unlink:
             self.assertFalse(b.set("new", _t(10)))
         self.assertEqual(unlink.call_count, 8)
         self.assertEqual(b._evictor.snapshot()["total_bytes"], 120)
