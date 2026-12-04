@@ -376,6 +376,60 @@ timestep, and output projections. See the
 [MiniMax-H3 cookbook](/cookbook/diffusion/MiniMax/MiniMax-H3#9-feature-contracts-and-advanced-recipes)
 for its distributed serving recipe.
 
+### NVFP4 Online Quantization
+
+`nvfp4` quantizes a BF16/FP16 DiT to NVFP4 W4A4 while it loads, for models
+without a published NVFP4 checkpoint. Each eligible linear stores E2M1 weights
+with one E4M3 scale per 16 inputs and one FP32 scale per layer, and each call
+quantizes its activation the same way before the FlashInfer FP4 GEMM. On
+B200/B300 and GB200/GB300 (SM100/SM103) the activation gets one FP32 scale per
+token, computed with the quantization in one kernel, and weights are rounded
+with the 4-over-6 MSE search, as in SRT's `nvfp4_online`. On RTX PRO 6000
+Blackwell, RTX 50 series and DGX Spark (SM12x), whose FP4 GEMMs take one
+activation scale, each call uses one scale from the activation's absolute
+maximum.
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --quantization nvfp4 \
+  --prompt "A corgi running along a sunny beach" \
+  --save-output
+```
+
+NVFP4 is approximate and is only used when selected. These linears keep their
+checkpoint precision by default. The quality numbers come from one-step paired
+tests on B200: a single denoising step from the same noise and prompt, so the
+difference to BF16 is one forward pass's error rather than a diverged sampling
+trajectory.
+
+| Kept in BF16 | Why |
+| --- | --- |
+| Linears outside the repeated transformer blocks: patch, text and timestep embedders, the final norm and projection | They run on a handful of rows or map between latent and hidden space, so quantizing them saves little memory and no time. Quantizing the one such linear Wan2.1 builds cost 1.0 dB. |
+| AdaLN modulation projections inside the blocks (`img_mod`, `txt_mod`, `norm1.linear`, `adaLN_modulation`) | Their output scales and shifts every token of the block, so their error is not averaged out the way a token-wise GEMM's is. Quantizing them in Qwen-Image-2512 cost 3.0 dB and 0.10 SSIM, the largest loss of any group. They hold 12.7 GiB of BF16 there; `--quantization fp8` is the smaller option when that matters. |
+| The first and last block of each block list | An error in the first block passes through every later block, and the last one feeds the output projection. Keeping them recovered 1.9 dB on Qwen-Image-2512 and 3.0 dB on Wan2.1-T2V-14B for 0.6–1.1 GiB, the most per byte of any group tested; keeping every projection of one kind (all attention outputs, all cross-attention or all MLP layers) recovered at most 2.7 dB while keeping 1.5–6.5 GB more weights in BF16. |
+| Linears whose widths are not a multiple of 32 (SM100/SM103) or whose input width is not a multiple of 16 (SM12x) | Kernel alignment |
+
+`--quantization-ignored-layers` keeps additional layers in BF16; each pattern
+matches a module path, for example `blocks.0` or `attn2`.
+
+Measured on one B200 with the default exclusions. Times are full requests
+without CUDA graphs; peak is the request's PyTorch peak; quality is the
+one-step paired PSNR / SSIM against BF16 (8 image or 4 video prompts).
+
+| Model, workload | BF16 | FP8 | NVFP4 | One-step quality, FP8 / NVFP4 |
+| --- | --- | --- | --- | --- |
+| Wan2.1-T2V-14B, 480x832, 81 frames, 20 steps | 52.0 s, 45.6 GiB | 47.3 s, 24.2 GiB | 45.7 s, 21.2 GiB | 36.7 dB / 32.5 dB (SSIM 0.970 / 0.967) |
+| Qwen-Image-2512, 1024x1024, 30 steps | 4.0 s, 57.1 GiB | 4.4 s, 26.6 GiB | 10.6 s, 28.1 GiB | 26.5 dB / 27.8 dB (0.918 / 0.958) |
+| Z-Image-Turbo, 1024x1024, 9 steps | 0.51 s, 22.1 GiB | 0.68 s, 9.9 GiB | 0.61 s, 8.5 GiB | 22.6 dB / 17.3 dB (0.881 / 0.757) |
+
+NVFP4 adds about 0.1 ms of host work per linear call, for the activation
+quantization and the FlashInfer GEMM dispatch. Long video sequences hide it and
+run faster than BF16 and FP8. At 1024x1024 the per-layer GEMMs are shorter
+than that, so eager Qwen-Image-2512 is host-bound and slower than BF16; use
+NVFP4 there to fit memory, not for speed. Few-step distilled models such as
+Z-Image-Turbo lose more quality than FP8 does.
+
 ### MXFP4 Online Quantization
 
 MXFP4 provides aggressive 4-bit compression with online quantization. **Note: Requires ROCm and MI350+ (gfx95x) GPU.**
