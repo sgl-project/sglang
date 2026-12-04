@@ -23,7 +23,6 @@ class BaseHiddenStatesQuant(ABC):
     def __init__(self, quant_dtype: torch.dtype) -> None:
         self.quant_dtype = quant_dtype
 
-
     @abstractmethod
     def __call__(
         self, hidden_states: torch.Tensor, **kwargs
