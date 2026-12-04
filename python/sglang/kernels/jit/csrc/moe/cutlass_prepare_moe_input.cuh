@@ -155,10 +155,7 @@ inline void cutlass_prepare_moe_input(
       static_cast<int32_t>(n),
       static_cast<int32_t>(k));
   LaunchKernel(dim3(1), dim3(1), stream)(
-      cutlass_moe::compute_expert_offsets<kTransposeProblemSizes>,
-      sizes1,
-      offsets,
-      static_cast<int32_t>(num_experts));
+      cutlass_moe::compute_expert_offsets<kTransposeProblemSizes>, sizes1, offsets, static_cast<int32_t>(num_experts));
   if (num_routes != 0) {
     LaunchKernel(dim3(experts), dim3(threads), stream)(
         cutlass_moe::complete_route_maps,

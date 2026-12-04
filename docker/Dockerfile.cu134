@@ -986,15 +986,13 @@ ENV SGLANG_RUST_BUILD_MODE=never
 COPY --from=router_builder /build/sgl-router-bin /opt/sglang/bin/sgl-router
 
 # sgl-nvidia-mega: the NVIDIA megakernel plugin, inert unless a server passes
-# --enable-nvidia-megakernel. Installed with CUDA >= 12.9 only (its kernels are
+# --enable-nvidia-megakernel (its kernels are
 # SM103, compiled at runtime); disable with --build-arg ENABLE_SGL_NVIDIA_MEGA=0.
 ARG ENABLE_SGL_NVIDIA_MEGA
 RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
     --mount=type=cache,target=/root/.cache/pip \
     if [ "${ENABLE_SGL_NVIDIA_MEGA}" != "1" ]; then \
         echo "[sgl-nvidia-mega] skip (ENABLE_SGL_NVIDIA_MEGA=${ENABLE_SGL_NVIDIA_MEGA})"; \
-    elif ! printf '%s\n' 12.9 "${CUDA_VERSION}" | sort -V -C; then \
-        echo "[sgl-nvidia-mega] skip (CUDA_VERSION=${CUDA_VERSION} < 12.9)"; \
     else \
         mkdir -p /sgl-workspace/sgl-nvidia-mega \
         && cp -a /tmp/mega-src/. /sgl-workspace/sgl-nvidia-mega/ \
