@@ -138,6 +138,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    get_parallel,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
@@ -488,7 +489,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce_attn_groups(data, tp_reduce_op)
         self._pp_sync(data)
 
-    def _pp_sync(self, data: torch.Tensor) -> None:
+    def _pp_sync(
+        self, data: torch.Tensor, tag: P2PTag = P2PTag.HICACHE_PP_SYNC
+    ) -> None:
         """
         Synchronize data across the PP pipeline, where PPn (n>0) will receive PP0's data.
         """
@@ -499,7 +502,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 data,
                 group_src=self.pp_rank - 1,
                 group=self.pp_group,
-                tag=P2PTag.HICACHE_PP_SYNC,
+                tag=tag,
             )
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
@@ -507,7 +510,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 copy_of_data,
                 group_dst=self.pp_rank + 1,
                 group=self.pp_group,
-                tag=P2PTag.HICACHE_PP_SYNC,
+                tag=tag,
             )
             self.work_rounds[-1].append(send_work)
 
@@ -527,7 +530,16 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_timeout_per_page = (
                 self.page_size / 1024 * timeout_per_ki_token
             )
-        self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
+        pp_offload_store = None
+        if self.pp_size > 1:
+            from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+
+            pp_offload_store = PPConsensusStore(
+                self.pp_size, self.pp_rank, get_parallel().pp_group
+            )
+        self.linker = UnifiedCacheLinkerWrapper(
+            self, cache_linker, pp_offload_store=pp_offload_store
+        )
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -4978,7 +4990,11 @@ class UnifiedRadixCache(BasePrefixCache):
         them."""
         if self.linker is None:
             return []
-        failed_rids = set(self.linker.finish_loads())
+        return self.mark_failed_linker_loads(reqs, self.linker.finish_loads())
+
+    @staticmethod
+    def mark_failed_linker_loads(reqs: list[Req], failed_rids) -> list[Req]:
+        failed_rids = set(failed_rids)
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
@@ -5009,20 +5025,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
-            finish_counts = torch.tensor(
-                [self.linker.num_completed_offloads()],
-                dtype=torch.int,
-                device="cpu",
-            )
-            self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
-            offload_count = int(finish_counts.item())
-            local_successes = self.linker.take_completed_offloads(offload_count)
-            if local_successes:
-                successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
-                self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
-                self.linker.commit_completed_offloads(
-                    [bool(success) for success in successes.tolist()]
-                )
+            if self.pp_size > 1:
+                self._commit_pp_linker_offloads()
+            else:
+                self._commit_linker_offloads()
             self.linker.check_prefetch_events()
             return
 
@@ -5068,6 +5074,48 @@ class UnifiedRadixCache(BasePrefixCache):
             if not hasattr(storage_metrics, "prefetch_stats"):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
+
+    def _commit_linker_offloads(self) -> None:
+        finish_counts = torch.tensor(
+            [self.linker.num_completed_offloads()],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
+        offload_count = int(finish_counts.item())
+        local_successes = self.linker.take_completed_offloads(offload_count)
+        if local_successes:
+            successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
+            self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
+            self.linker.commit_completed_offloads(
+                [bool(success) for success in successes.tolist()]
+            )
+
+    def _commit_pp_linker_offloads(self) -> None:
+        # PP0 commits the offloads every rank of every stage acked and sends the
+        # decision down the pipeline, so all stages unlock the same nodes.
+        self._bound_async_work()
+        linker = self.linker
+        linker.publish_completed_offloads()
+        decision = torch.zeros(2, dtype=torch.int64, device="cpu")
+        if self.pp_rank == 0:
+            count, mask = linker.pp_offload_consensus()
+            counts = torch.tensor([count], dtype=torch.int64, device="cpu")
+            self._all_reduce_attn_groups(counts, torch.distributed.ReduceOp.MIN)
+            count = int(counts.item())
+            if count:
+                bits = torch.tensor(
+                    [(mask >> index) & 1 for index in range(count)],
+                    dtype=torch.int64,
+                    device="cpu",
+                )
+                self._all_reduce_attn_groups(bits, torch.distributed.ReduceOp.MIN)
+                mask = sum(bit << index for index, bit in enumerate(bits.tolist()))
+            decision[0] = count
+            decision[1] = mask if count else 0
+        self._pp_sync(decision, tag=P2PTag.LINKER_OFFLOAD_PP_SYNC)
+        count, mask = (int(value) for value in decision.tolist())
+        linker.commit_pp_offloads(count, mask)
 
     def transfers_in_flight(self) -> bool:
         # The buffer-mode pipeline (storage without a host pool) tracks its
