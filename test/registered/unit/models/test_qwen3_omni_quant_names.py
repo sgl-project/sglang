@@ -10,6 +10,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import fnmatch
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -198,6 +199,18 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             with self.subTest(name=orig):
                 self.assertEqual(mapper.apply_list([orig]), [expected])
 
+    def test_partial_vision_qkv_glob_names_each_block(self):
+        """A narrowed glob that names some vision blocks maps to each of them."""
+        mapper = _omni_mapper()
+        self.assertEqual(
+            mapper.apply_list(["*.[01].attn.qkv"]),
+            ["visual.blocks.0.attn.qkv_proj", "visual.blocks.1.attn.qkv_proj"],
+        )
+        self.assertEqual(
+            mapper.apply_list(["*s.1?.attn.qkv"]),
+            [f"visual.blocks.{i}.attn.qkv_proj" for i in range(10, 20)],
+        )
+
     def test_regex_entries_pass_through_unchanged(self):
         """`re:` entries reach the matcher exactly as written, as without a mapper.
 
@@ -296,6 +309,44 @@ class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
         ):
             with self.subTest(name=name):
                 self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_broad_qkv_glob_is_not_kept_as_written(self):
+        """`*attn.qkv*` as written matches the thinker's `self_attn.qkv_proj`,
+        so only its vision form is kept."""
+        excludes = self._excludes(["*attn.qkv*"])
+        self.assertTrue(
+            should_ignore_layer("visual.blocks.0.attn.qkv_proj", ignore=excludes)
+        )
+        for name in (
+            "model.language_model.layers.0.self_attn.qkv_proj",
+            "audio_tower.layers.0.attn.qkv_proj",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_partial_qkv_glob_excludes_each_named_vision_block(self):
+        excludes = self._excludes(["*.[01].attn.qkv"])
+        for name in ("visual.blocks.0.attn.qkv_proj", "visual.blocks.1.attn.qkv_proj"):
+            with self.subTest(name=name):
+                self.assertTrue(should_ignore_layer(name, ignore=excludes))
+        for name in (
+            "visual.blocks.2.attn.qkv_proj",
+            "audio_tower.layers.0.attn.qkv_proj",
+            "audio_tower.layers.1.attn.qkv_proj",
+            "model.language_model.layers.0.self_attn.qkv_proj",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_globs_not_narrowed_keep_their_spelling(self):
+        """A glob the mapper only renames stays next to its renamed form."""
+        excludes = self._excludes(["*mlp.gate"])
+        self.assertTrue(
+            should_ignore_layer(
+                "model.language_model.layers.0.mlp.gate", ignore=excludes
+            )
+        )
+        self.assertIn("re:" + fnmatch.translate("*mlp.gate"), excludes)
 
     def test_regex_excludes_keep_their_spelling(self):
         excludes = self._excludes([r"re:visual\..*"])

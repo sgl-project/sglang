@@ -142,6 +142,14 @@ class WeightsMapper:
             if (out_name := self._map_name(name)) is not None
         ]
 
+    def keeps_unmapped_glob(self, glob: str) -> bool:
+        """Whether an ignore glob, as written, may stay next to its mapped form.
+
+        A mapper that narrows a glob to what it named in the checkpoint says
+        no, since the glob as written would also match other SGLang layers.
+        """
+        return True
+
     def apply_dict(self, values: dict[str, Any]) -> dict[str, Any]:
         return {
             out_name: value

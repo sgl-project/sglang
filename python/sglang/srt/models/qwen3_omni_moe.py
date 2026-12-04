@@ -524,41 +524,67 @@ class _Qwen3OmniQuantNameMapper(WeightsMapper):
     # spelled `attn.qkv` refers to them
     non_vision_qkv_names: List[str] = field(default_factory=list)
 
-    def _map_name(self, key: str) -> Optional[str]:
+    def _renamed(self, key: str) -> Optional[str]:
+        return super()._map_name(_VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1))
+
+    def _narrows(self, key: str) -> bool:
+        """Whether `key` is a glob on `attn.qkv` whose rename reaches text or
+        audio QKV.
+
+        In a glob a wildcard before `attn.qkv` can also cover `self_`, so the
+        renamed `*attn.qkv_proj` would reach the text model's fused QKV, though
+        in the checkpoint the glob named only vision QKV.
+        """
+        if (
+            key.startswith("re:")
+            or not _GLOB_CHARS_RE.search(key)
+            or not _VISION_QKV_NAME_RE.search(key)
+        ):
+            return False
+        renamed = self._renamed(key)
+        return renamed is not None and any(
+            fnmatch.fnmatchcase(name, renamed) for name in self.non_vision_qkv_names
+        )
+
+    def _map_names(self, key: str) -> List[str]:
         # A `re:` entry is matched against SGLang's module names as is, as it
         # was before this mapper existed: rewriting an arbitrary pattern cannot
         # be done safely (lookarounds, named groups, exclusions), and no
         # published Qwen3-Omni checkpoint writes one against `attn.qkv`.
         if key.startswith("re:"):
-            return key
-        renamed = super()._map_name(
-            _VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1)
-        )
-        if (
-            renamed is None
-            or renamed == key
-            or not _GLOB_CHARS_RE.search(key)
-            or not _VISION_QKV_NAME_RE.search(key)
-            or not any(
-                fnmatch.fnmatchcase(name, renamed) for name in self.non_vision_qkv_names
-            )
-        ):
-            return renamed
-        # In a glob a wildcard before `attn.qkv` can also cover `self_`, so the
-        # renamed `*attn.qkv_proj` would reach the text model's fused QKV. In
-        # the checkpoint the glob named only vision QKV: name those blocks.
+            return [key]
+        if not self._narrows(key):
+            renamed = self._renamed(key)
+            return [] if renamed is None else [renamed]
+        # name the vision blocks the glob matched in the checkpoint
         blocks = [
             i
             for i in range(self.vision_depth)
             if fnmatch.fnmatchcase(f"thinker.visual.blocks.{i}.attn.qkv", key)
         ]
         if blocks and len(blocks) == self.vision_depth:
-            return "visual.blocks.*.attn.qkv_proj"
-        if len(blocks) == 1:
-            return f"visual.blocks.{blocks[0]}.attn.qkv_proj"
-        # no single glob names just those blocks: keep the checkpoint spelling,
-        # which reaches no fused layer
-        return super()._map_name(key)
+            return ["visual.blocks.*.attn.qkv_proj"]
+        if blocks:
+            return [f"visual.blocks.{i}.attn.qkv_proj" for i in blocks]
+        # it named no vision block: keep the checkpoint spelling, which reaches
+        # no fused layer
+        mapped = super()._map_name(key)
+        return [] if mapped is None else [mapped]
+
+    def _map_name(self, key: str) -> Optional[str]:
+        names = self._map_names(key)
+        if len(names) == 1:
+            return names[0]
+        # a glob that names several vision blocks has no single-name form (ignore
+        # lists go through apply_list); the checkpoint spelling reaches no fused layer
+        return super()._map_name(key) if names else None
+
+    def apply_list(self, values: List[str]) -> List[str]:
+        return [name for value in values for name in self._map_names(value)]
+
+    def keeps_unmapped_glob(self, glob: str) -> bool:
+        # a narrowed glob as written would reach text or audio QKV
+        return not self._narrows(glob)
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
