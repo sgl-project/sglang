@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import wave
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -255,27 +256,36 @@ def is_in_ci() -> bool:
     return get_bool_env_var("SGLANG_IS_IN_CI")
 
 
-def find_free_ports(count: int, host: str = "127.0.0.1") -> tuple[int, ...]:
-    """Reserve distinct OS-assigned ports for a test server and its workers."""
-    sockets: list[socket.socket] = []
+def get_dynamic_server_port() -> int:
+    cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
+    if not cuda_devices:
+        cuda_devices = "0"
+
+    if is_in_ci():
+        job_identity = ":".join(
+            (
+                os.environ.get("GITHUB_JOB", ""),
+                os.environ.get("RUNNER_NAME", ""),
+                os.environ.get("PYTEST_XDIST_WORKER", ""),
+                cuda_devices,
+            )
+        )
+        slot = zlib.crc32(job_identity.encode()) % 400
+        return 20000 + slot * 100 + 10
+
     try:
-        for _ in range(count):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind((host, 0))
-            sockets.append(sock)
-        return tuple(sock.getsockname()[1] for sock in sockets)
-    finally:
-        for sock in sockets:
-            sock.close()
+        first_device_id = int(cuda_devices.split(",")[0].strip()[0])
+    except (ValueError, IndexError):
+        first_device_id = 0
+
+    return 20000 + first_device_id * 1000 + 1000
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:
     """Bind to port 0 and let the OS assign an available port."""
-    return find_free_ports(1, host)[0]
-
-
-def get_dynamic_server_port() -> int:
-    return find_free_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
 
 
 def wait_for_server_health(

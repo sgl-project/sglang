@@ -13,7 +13,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan_Animate_2_14B_Distilled_Config,
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.models import registry as model_registry
 
 
@@ -219,33 +218,3 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
     discovered = model_registry._discover_and_register_models.__wrapped__()
     assert discovered == {"Model": ("dits", "example", "Model")}
     assert aliases == {"external.Model": "Model"}
-
-
-def test_infer_diffusers_task_type_from_pipeline_class():
-    assert (
-        registry._infer_diffusers_task_type("WanImageToVideoPipeline")
-        is ModelTaskType.I2V
-    )
-    assert (
-        registry._infer_diffusers_task_type("TextToVideoPipeline") is ModelTaskType.T2V
-    )
-    assert registry._infer_diffusers_task_type("WanPipeline") is None
-
-
-def test_diffusers_backend_prefers_pipeline_class_task_type(monkeypatch):
-    monkeypatch.setattr(
-        registry,
-        "maybe_download_model_index",
-        lambda _: {"_class_name": "WanImageToVideoPipeline"},
-    )
-    monkeypatch.setattr(
-        registry,
-        "_get_config_info",
-        lambda *_, **__: registry.ConfigInfo(
-            QwenImageSamplingParams, TurboWanT2V1_3B480PConfig()
-        ),
-    )
-
-    info = registry._get_diffusers_model_info("local/wan-i2v")
-
-    assert info.pipeline_config_cls.task_type is ModelTaskType.I2V

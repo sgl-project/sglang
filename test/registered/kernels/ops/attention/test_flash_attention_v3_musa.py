@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.flash_attention_v3 import (
-    _flash_attn_varlen_func_musa_fp32,
+    flash_attn_varlen_func,
 )
 from sglang.test.ci.ci_register import register_musa_ci
 
@@ -41,7 +41,7 @@ def test_musa_fp32_varlen_attention_matches_reference():
     cu_seqlens_q = torch.tensor([0, 2, 5], dtype=torch.int32)
     cu_seqlens_k = torch.tensor([0, 5, 8], dtype=torch.int32)
 
-    actual = _flash_attn_varlen_func_musa_fp32(
+    actual = flash_attn_varlen_func(
         q,
         k,
         v,
@@ -78,7 +78,7 @@ def test_musa_fp32_batched_attention_matches_reference():
     k = torch.randn(2, 5, 2, 4, dtype=torch.float32)
     v = torch.randn(2, 5, 2, 4, dtype=torch.float32)
 
-    actual = _flash_attn_varlen_func_musa_fp32(
+    actual = flash_attn_varlen_func(
         q,
         k,
         v,
@@ -111,7 +111,7 @@ def test_musa_fp32_batched_attention_matches_reference():
 def test_musa_fp32_varlen_attention_rejects_paged_attention():
     q = torch.randn(2, 2, 4, dtype=torch.float32)
     with pytest.raises(NotImplementedError, match="paged"):
-        _flash_attn_varlen_func_musa_fp32(
+        flash_attn_varlen_func(
             q,
             q,
             q,
