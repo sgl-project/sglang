@@ -93,6 +93,7 @@ def _qsa_graph_row_metadata_kernel(
     extend_len,
     seq_offset,
     MODE: tl.constexpr,
+    COPY_PAGE_TABLE: tl.constexpr = True,
 ):
     row = tl.program_id(0)
     if MODE == 0 or MODE == 1:
@@ -135,16 +136,19 @@ def _qsa_graph_row_metadata_kernel(
             slot = req * RATIO + (member % RATIO).to(tl.int64)
             tl.store(ring_locs_ptr + ring_base + k, slot.to(tl.int32))
 
-    # Page-table entries are the request's FULL-KV page ids, read from the
-    # page-aligned req_to_token row; the scoring kernels turn them into
-    # compressed slots as page_id * (FULL_PAGE // RATIO) + block_in_page.
-    table_row = page_table_ptr + row.to(tl.int64) * max_pages
-    offs = tl.arange(0, PAGE_BLOCK)
-    row_width_pages = req_to_token_row_stride // FULL_PAGE
-    idx = tl.program_id(1) * PAGE_BLOCK + offs
-    valid = idx < tl.minimum(max_pages, row_width_pages)
-    loc = tl.load(req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0)
-    tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
+    if COPY_PAGE_TABLE:
+        # Page-table entries are the request's FULL-KV page ids, read from the
+        # page-aligned req_to_token row; the scoring kernels turn them into
+        # compressed slots as page_id * (FULL_PAGE // RATIO) + block_in_page.
+        table_row = page_table_ptr + row.to(tl.int64) * max_pages
+        offs = tl.arange(0, PAGE_BLOCK)
+        row_width_pages = req_to_token_row_stride // FULL_PAGE
+        idx = tl.program_id(1) * PAGE_BLOCK + offs
+        valid = idx < tl.minimum(max_pages, row_width_pages)
+        loc = tl.load(
+            req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0
+        )
+        tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:
@@ -169,6 +173,7 @@ def launch_graph_metadata(
     req_to_token,
     pool,
     seq_offset=0,
+    copy_page_table: bool = True,
 ) -> None:
 
     indexer = metadata.indexer_metadata
@@ -194,7 +199,8 @@ def launch_graph_metadata(
             num_padding,
             num_warps=1,
         )
-    _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
+    grid_pages = triton.cdiv(max_pages, 128) if copy_page_table else 1
+    _qsa_graph_row_metadata_kernel[(num_rows, grid_pages)](
         row_seq_lens,
         row_req_pool,
         indexer.graph_compressed_lengths,
@@ -217,6 +223,7 @@ def launch_graph_metadata(
         extend_len=extend_len,
         seq_offset=seq_offset,
         MODE=mode,
+        COPY_PAGE_TABLE=copy_page_table,
         num_warps=1,
     )
 
@@ -233,6 +240,7 @@ def _qsa_draft_graph_metadata_kernel(
     MAX_PAGES: tl.constexpr,
     RATIO: tl.constexpr,
     FULL_PAGE: tl.constexpr,
+    COPY_PAGE_TABLE: tl.constexpr = True,
 ):
     for step in tl.static_range(len(buffers)):
         if tl.program_id(2) == step:
@@ -260,6 +268,7 @@ def _qsa_draft_graph_metadata_kernel(
                 extend_len=0,
                 seq_offset=step + 1,
                 MODE=0,
+                COPY_PAGE_TABLE=COPY_PAGE_TABLE,
             )
 
 
@@ -288,11 +297,14 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
     )
 
 
-def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
+def launch_draft_graph_metadata(
+    args, seq_lens, req_pool_indices, bs, num_padding, copy_page_table: bool = True
+):
     buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
     if bs == 0:
         return
-    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
+    grid_pages = triton.cdiv(max_pages, 128) if copy_page_table else 1
+    _qsa_draft_graph_metadata_kernel[(bs, grid_pages, len(buffers))](
         buffers,
         seq_lens,
         req_pool_indices,
@@ -303,5 +315,6 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         max_pages,
         ratio,
         full_page,
+        COPY_PAGE_TABLE=copy_page_table,
         num_warps=1,
     )

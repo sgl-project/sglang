@@ -1214,7 +1214,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 (seq_lens[:bs] - 1).clamp_min(0).to(torch.int32)
             )
         self._update_qsa_cuda_graph_metadata(
-            metadata.indexer_metadata, metadata.row_req_pool_indices
+            metadata.indexer_metadata,
+            metadata.row_req_pool_indices,
+            copy_page_table=not (
+                forward_mode.is_decode() and self._mtp_shared_sparse_indices is not None
+            ),
         )
         self.forward_metadata = metadata
 
@@ -1304,10 +1308,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_to_token=self.req_to_token,
             pool=pool,
             seq_offset=seq_offset,
+            copy_page_table=not (
+                forward_mode.is_decode() and self._mtp_shared_sparse_indices is not None
+            ),
         )
 
     def _update_qsa_cuda_graph_metadata(
-        self, metadata: QSAIndexerMetadata, req_pool_indices: torch.Tensor
+        self,
+        metadata: QSAIndexerMetadata,
+        req_pool_indices: torch.Tensor,
+        copy_page_table: bool = True,
     ) -> None:
         """Replay refresh for pools/devices without the graph_metadata kernels."""
         if self.req_to_token is None:
@@ -1353,6 +1363,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             ).to(torch.int32)
         )
 
+        if not copy_page_table:
+            return
         # Page-table entries are full-KV page ids from the token-slot rows.
         page_table = metadata.graph_compressed_page_table
         max_pages = page_table.shape[1]
@@ -2539,12 +2551,19 @@ class QwenSparseMultiStepDraftBackend:
                     self._draft_graph_metadata_args[bs] = cached
             if cached is not None:
                 metadata, args = cached
+                # Mirrors eager init_forward_metadata: when draft decode reuses
+                # the draft-extend selection, the indexer never runs and
+                # graph_compressed_page_table is unread.
+                copy_page_table = not all(
+                    b._mtp_shared_sparse_indices is not None for b in self.attn_backends
+                )
                 launch_draft_graph_metadata(
                     args,
                     forward_batch.seq_lens,
                     forward_batch.req_pool_indices,
                     bs,
                     num_padding,
+                    copy_page_table=copy_page_table,
                 )
                 for backend, m in zip(self.attn_backends, metadata):
                     backend.forward_metadata = m

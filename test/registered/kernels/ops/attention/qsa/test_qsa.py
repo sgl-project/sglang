@@ -1862,6 +1862,365 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
                     )
 
 
+@pytest.mark.parametrize("bs", [1, 4, 32])
+@pytest.mark.parametrize("padding", [0, 1])
+def test_qsa_draft_metadata_skip_page_table_copy(monkeypatch, bs, padding):
+    """When copy_page_table=False (MTP index sharing active), graph metadata
+    kernels must launch 1 page CTA per row, leave graph_compressed_page_table
+    untouched, and match every other field bit-for-bit."""
+    from sglang.srt.layers.attention.qsa import graph_metadata as gm
+
+    pages, ratio, full_page = 256, 4, 64
+    sentinel = -777
+    pool = SimpleNamespace(qsa_compress_ratio=ratio, qsa_compressed_page_size=16)
+    table = torch.arange(
+        (bs + 2) * pages * full_page, dtype=torch.int32, device="cuda"
+    ).reshape(bs + 2, -1)
+    seq = torch.full((bs,), 4096, dtype=torch.int64, device="cuda")
+    reqs = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
+
+    def make_metadata():
+        indexer = SimpleNamespace(
+            graph_compressed_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
+            graph_write_locs=torch.empty(bs, dtype=torch.int32, device="cuda"),
+            graph_compressed_page_table=torch.full(
+                (bs, pages), sentinel, dtype=torch.int32, device="cuda"
+            ),
+            decode_logical_positions=torch.empty(bs, dtype=torch.int32, device="cuda"),
+            pending_ring_slots=torch.empty(bs, dtype=torch.int64, device="cuda"),
+            graph_ring_group_locs=torch.empty(
+                (bs, ratio), dtype=torch.int32, device="cuda"
+            ),
+            graph_prefix_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
+            compress_ratio=ratio,
+        )
+        return SimpleNamespace(
+            sequence_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
+            row_req_pool_indices=torch.empty(bs, dtype=torch.int32, device="cuda"),
+            indexer_metadata=indexer,
+        )
+
+    recorded_grids = []
+
+    def wrap_kernel(kernel):
+        class _GridSpy:
+            def __getitem__(self, grid):
+                recorded_grids.append(grid)
+                return kernel[grid]
+
+        return _GridSpy()
+
+    monkeypatch.setattr(
+        gm,
+        "_qsa_draft_graph_metadata_kernel",
+        wrap_kernel(gm._qsa_draft_graph_metadata_kernel),
+    )
+
+    outputs_skip = [make_metadata() for _ in range(3)]
+    outputs_full = [make_metadata() for _ in range(3)]
+    args_skip = gm.prepare_draft_graph_metadata(outputs_skip, table, pool)
+    args_full = gm.prepare_draft_graph_metadata(outputs_full, table, pool)
+
+    recorded_grids.clear()
+    gm.launch_draft_graph_metadata(
+        args_skip, seq, reqs, bs, padding, copy_page_table=False
+    )
+    assert recorded_grids == [(bs, 1, 3)]
+
+    recorded_grids.clear()
+    gm.launch_draft_graph_metadata(
+        args_full, seq, reqs, bs, padding, copy_page_table=True
+    )
+    assert recorded_grids == [(bs, 2, 3)]
+
+    # Verify CUDA graph replay also preserves skip behavior.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gm.launch_draft_graph_metadata(
+            args_skip, seq, reqs, bs, padding, copy_page_table=False
+        )
+    seq.add_(2)
+    reqs.copy_(reqs.roll(1))
+    graph.replay()
+    gm.launch_draft_graph_metadata(
+        args_full, seq, reqs, bs, padding, copy_page_table=True
+    )
+
+    for step, (out_skip, out_full) in enumerate(zip(outputs_skip, outputs_full)):
+        assert torch.all(
+            out_skip.indexer_metadata.graph_compressed_page_table == sentinel
+        )
+        assert not torch.all(
+            out_full.indexer_metadata.graph_compressed_page_table == sentinel
+        )
+        torch.testing.assert_close(
+            out_skip.sequence_lengths, out_full.sequence_lengths, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            out_skip.row_req_pool_indices, out_full.row_req_pool_indices, rtol=0, atol=0
+        )
+        for key, value in vars(out_skip.indexer_metadata).items():
+            if isinstance(value, torch.Tensor) and key != "graph_compressed_page_table":
+                torch.testing.assert_close(
+                    value, getattr(out_full.indexer_metadata, key), rtol=0, atol=0
+                )
+
+    # Single-step launch_graph_metadata(mode=0, copy_page_table=False).
+    # Patch _qsa_graph_row_metadata_kernel only after draft-kernel compilation.
+    monkeypatch.setattr(
+        gm,
+        "_qsa_graph_row_metadata_kernel",
+        wrap_kernel(gm._qsa_graph_row_metadata_kernel),
+    )
+    single_skip = make_metadata()
+    single_full = make_metadata()
+    recorded_grids.clear()
+    gm.launch_graph_metadata(
+        mode=0,
+        bs=bs,
+        num_rows=bs,
+        seq_lens=seq,
+        req_pool_indices=reqs,
+        extend_lens=None,
+        extend_len=0,
+        num_padding=padding,
+        metadata=single_skip,
+        req_to_token=table,
+        pool=pool,
+        seq_offset=1,
+        copy_page_table=False,
+    )
+    assert recorded_grids == [(bs, 1)]
+    recorded_grids.clear()
+    gm.launch_graph_metadata(
+        mode=0,
+        bs=bs,
+        num_rows=bs,
+        seq_lens=seq,
+        req_pool_indices=reqs,
+        extend_lens=None,
+        extend_len=0,
+        num_padding=padding,
+        metadata=single_full,
+        req_to_token=table,
+        pool=pool,
+        seq_offset=1,
+        copy_page_table=True,
+    )
+    assert recorded_grids == [(bs, 2)]
+    assert torch.all(
+        single_skip.indexer_metadata.graph_compressed_page_table == sentinel
+    )
+    torch.testing.assert_close(
+        single_skip.sequence_lengths, single_full.sequence_lengths, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        single_skip.row_req_pool_indices,
+        single_full.row_req_pool_indices,
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        single_skip.indexer_metadata.decode_logical_positions,
+        single_full.indexer_metadata.decode_logical_positions,
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_qsa_multi_step_draft_replay_skips_page_table_when_mtp_index_sharing_active(
+    monkeypatch,
+):
+    """QwenSparseMultiStepDraftBackend.init_forward_metadata_out_graph and
+    QwenSparseAttnBackend._replay_cuda_graph_metadata_gpu must skip the
+    compressed page-table copy on DECODE when MTP index sharing is active,
+    while preserving page-table copies when sharing is inactive or on
+    TARGET_VERIFY / DRAFT_EXTEND_V2."""
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QSAMTPSharedSparseIndices,
+    )
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+    class _StubQSAPool(QSATokenToKVPool):
+        def __init__(self, ratio, compressed_page_size, block_topk):
+            self.full_kv_pool = None
+            self.qsa_compress_ratio = ratio
+            self.qsa_compressed_page_size = compressed_page_size
+            self.qsa_block_topk = block_topk
+
+    monkeypatch.setattr(
+        qsa_backend_module,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_num_draft_tokens=4),
+    )
+    monkeypatch.setattr(
+        qsa_backend_module, "maybe_create_verify_mask", lambda **kwargs: None
+    )
+
+    bs, pages, ratio, full_page = 4, 256, 4, 64
+    row_width = pages * full_page
+    sentinel = -999
+    pool = _StubQSAPool(
+        ratio=ratio, compressed_page_size=full_page // ratio, block_topk=512
+    )
+    req_to_token = torch.arange(
+        (bs + 2) * row_width, dtype=torch.int32, device="cuda"
+    ).reshape(bs + 2, row_width)
+    runner = SimpleNamespace(
+        device="cuda",
+        is_draft_worker=True,
+        token_to_kv_pool=pool,
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=req_to_token, row_width=row_width
+        ),
+        model_config=SimpleNamespace(
+            context_len=row_width,
+            hf_config=SimpleNamespace(indexer_compress_ratio=ratio),
+        ),
+    )
+
+    draft = QwenSparseMultiStepDraftBackend(runner, topk=1, speculative_num_steps=3)
+    draft.init_cuda_graph_state(max_bs=bs, max_num_tokens=bs)
+
+    seq_lens = torch.tensor([128, 255, 256, 512], dtype=torch.int32, device="cuda")
+    req_pool_indices = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device="cuda")
+    capture_fb = SimpleNamespace(
+        batch_size=bs,
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.cpu(),
+        req_pool_indices=req_pool_indices,
+        spec_info=SimpleNamespace(topk=1),
+        out_cache_loc=None,
+        num_padding=0,
+    )
+    draft.init_forward_metadata_out_graph(capture_fb, in_capture=True)
+
+    # Case 1: MTP index sharing inactive -> page table MUST be copied.
+    for backend in draft.attn_backends:
+        backend._cuda_graph_metadata[
+            (ForwardMode.DECODE, bs)
+        ].indexer_metadata.graph_compressed_page_table.fill_(sentinel)
+
+    draft.init_forward_metadata_out_graph(capture_fb, in_capture=False)
+    for step, backend in enumerate(draft.attn_backends):
+        meta = backend.forward_metadata
+        assert not torch.all(
+            meta.indexer_metadata.graph_compressed_page_table == sentinel
+        )
+        expected_table = (
+            req_to_token[req_pool_indices.long(), ::full_page] // full_page
+        ).to(torch.int32)
+        torch.testing.assert_close(
+            meta.indexer_metadata.graph_compressed_page_table,
+            expected_table,
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            meta.sequence_lengths, seq_lens + (step + 1), rtol=0, atol=0
+        )
+
+    # Case 2: MTP index sharing active -> page table copy MUST be skipped while
+    # decode_logical_positions / sequence_lengths / row_req_pool_indices refresh.
+    shared = QSAMTPSharedSparseIndices(
+        layer_ids=[0],
+        num_requests=bs + 2,
+        token_topk=16,
+        tail_width=4,
+        device="cuda",
+    )
+    draft.set_mtp_shared_sparse_indices(shared)
+    for backend in draft.attn_backends:
+        backend._cuda_graph_metadata[
+            (ForwardMode.DECODE, bs)
+        ].indexer_metadata.graph_compressed_page_table.fill_(sentinel)
+
+    new_seq_lens = torch.tensor([300, 400, 500, 600], dtype=torch.int32, device="cuda")
+    new_reqs = torch.tensor([4, 3, 2, 1], dtype=torch.int32, device="cuda")
+    replay_fb = SimpleNamespace(
+        batch_size=bs,
+        seq_lens=new_seq_lens,
+        seq_lens_cpu=None,
+        req_pool_indices=new_reqs,
+        spec_info=SimpleNamespace(topk=1),
+        out_cache_loc=None,
+        num_padding=0,
+    )
+    draft.init_forward_metadata_out_graph(replay_fb, in_capture=False)
+    for step, backend in enumerate(draft.attn_backends):
+        meta = backend.forward_metadata
+        assert torch.all(meta.indexer_metadata.graph_compressed_page_table == sentinel)
+        torch.testing.assert_close(
+            meta.sequence_lengths, new_seq_lens + (step + 1), rtol=0, atol=0
+        )
+        torch.testing.assert_close(meta.row_req_pool_indices, new_reqs, rtol=0, atol=0)
+        torch.testing.assert_close(
+            meta.indexer_metadata.decode_logical_positions,
+            new_seq_lens + step,
+            rtol=0,
+            atol=0,
+        )
+        step_fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, req_pool_indices=new_reqs
+        )
+        assert backend.should_reuse_mtp_sparse_indices(step_fb)
+        looked_up = backend.lookup_mtp_sparse_indices(step_fb, layer_id=0)
+        assert looked_up.shape == (bs, 20)
+
+    # Case 3: Single-backend _replay_cuda_graph_metadata_gpu with MTP sharing set:
+    # DECODE skips page-table copy, while DRAFT_EXTEND_V2 and TARGET_VERIFY still copy.
+    single = QwenSparseAttnBackend(runner)
+    single.init_cuda_graph_state(max_bs=bs, max_num_tokens=bs * 4)
+    single.set_mtp_shared_sparse_indices(shared)
+
+    for mode, num_tokens, spec_info in (
+        (ForwardMode.DECODE, bs, SimpleNamespace(topk=1)),
+        (
+            ForwardMode.TARGET_VERIFY,
+            bs * 4,
+            SimpleNamespace(topk=1, draft_token_num=4),
+        ),
+        (
+            ForwardMode.DRAFT_EXTEND_V2,
+            bs * 4,
+            SimpleNamespace(
+                topk=1,
+                extend_seq_lens_tensor=torch.full(
+                    (bs,), 2, dtype=torch.int32, device="cuda"
+                ),
+            ),
+        ),
+    ):
+        single._capture_cuda_graph_metadata(
+            bs=bs,
+            num_tokens=num_tokens,
+            req_pool_indices=new_reqs,
+            seq_lens=new_seq_lens,
+            forward_mode=mode,
+            spec_info=spec_info,
+        )
+        meta = single._cuda_graph_metadata[(mode, bs)]
+        meta.indexer_metadata.graph_compressed_page_table.fill_(sentinel)
+        single._replay_cuda_graph_metadata_gpu(
+            meta,
+            bs=bs,
+            req_pool_indices=new_reqs,
+            seq_lens=new_seq_lens,
+            forward_mode=mode,
+            spec_info=spec_info,
+            seq_lens_cpu=None,
+            num_padding=0,
+        )
+        if mode.is_decode():
+            assert torch.all(
+                meta.indexer_metadata.graph_compressed_page_table == sentinel
+            )
+        else:
+            assert not torch.all(
+                meta.indexer_metadata.graph_compressed_page_table == sentinel
+            )
+
+
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize(
     "dtype,output_dtype",
