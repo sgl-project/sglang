@@ -750,9 +750,15 @@ class TestPrefillSessionTokens(CustomTestCase):
         ctl.status[1] = False
         ctl._refresh_active_workers()
         self.assertEqual(ctl.prefill_sessions.retained, [0, 0])
-        with self.assertRaisesRegex(ValueError, "not active"):
+        with self.assertRaisesRegex(DPRoutingUnavailable, "not active"):
             self.dispatch(ctl, "a", 26, force=1)
         self.assertEqual(self.dispatch(ctl, "a", 26), 0)
+
+    def test_draining_rank_is_excluded_from_session_placement(self):
+        ctl = self.make_controller()
+        self.assertEqual(self.dispatch(ctl, "a", 20, force=1), 1)
+        ctl._draining_slots = {1}
+        self.assertEqual(self.dispatch(ctl, "a", 21), 0)
 
     def test_lru_and_expiry_release_charges_and_slots(self):
         ctl = self.make_controller(max_sessions=2, idle_seconds=30)
