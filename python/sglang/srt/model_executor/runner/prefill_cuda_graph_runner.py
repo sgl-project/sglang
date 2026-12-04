@@ -406,6 +406,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _xpu_bidirectional_mm_prefill = False
     _full_cg_raw_num_tokens_gpu: Optional[torch.Tensor] = None
     _full_cg_row_indices_gpu: Optional[torch.Tensor] = None
+    _full_cg_pad_mask_gpu: Optional[torch.Tensor] = None
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
@@ -697,6 +698,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         self._full_cg_row_indices_gpu = (
             torch.arange(self.max_num_tokens, dtype=torch.int32, device=self.device)
+            if self._is_full_backend
+            else None
+        )
+        self._full_cg_pad_mask_gpu = (
+            torch.zeros(self.max_num_tokens, dtype=torch.bool, device=self.device)
             if self._is_full_backend
             else None
         )
@@ -1015,6 +1021,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 zero_padded_tail=self._zero_padded_tail(),
                 raw_num_tokens_gpu=self._full_cg_raw_num_tokens_gpu,
                 row_indices_gpu=self._full_cg_row_indices_gpu,
+                pad_mask_gpu=self._full_cg_pad_mask_gpu,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -1167,6 +1174,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 zero_padded_tail=self._zero_padded_tail(),
                 raw_num_tokens_gpu=self._full_cg_raw_num_tokens_gpu,
                 row_indices_gpu=self._full_cg_row_indices_gpu,
+                pad_mask_gpu=self._full_cg_pad_mask_gpu,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -2241,6 +2249,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 sharded=sharded,
             )
             self._full_cg_raw_num_tokens_gpu.fill_(actual_num_tokens)
+            if (
+                self._full_cg_pad_mask_gpu is not None
+                and self._full_cg_row_indices_gpu is not None
+            ):
+                torch.ge(
+                    self._full_cg_row_indices_gpu[:static_num_tokens],
+                    actual_num_tokens,
+                    out=self._full_cg_pad_mask_gpu[:static_num_tokens],
+                )
 
         if self.max_context_size is not None:
             batch_max_context_len = self._batch_max_context_len(forward_batch)

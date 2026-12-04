@@ -226,9 +226,12 @@ def _decode_context_tier_limits(
     Falls back to the Xe20 32-page rule when running against older wheels.
     """
     if _kernel_get_decode_context_tier_limits is not None:
-        return _kernel_get_decode_context_tier_limits(
-            max_context_len, page_size, layer_shapes
-        )
+        try:
+            return _kernel_get_decode_context_tier_limits(
+                max_context_len, page_size, layer_shapes
+            )
+        except (AttributeError, RuntimeError):
+            pass
 
     if page_size <= 0:
         return ()
@@ -2051,43 +2054,30 @@ class XPUAttentionBackend(AttentionBackend):
         if is_draft_extend:
             extend_seq_lens_tensor = getattr(spec_info, "extend_seq_lens_tensor", None)
             extend_seq_lens_cpu = getattr(spec_info, "extend_seq_lens_cpu", None)
+            dev = metadata.cu_seqlens_q.device
             if extend_seq_lens_tensor is not None:
-                raw_tensor = extend_seq_lens_tensor.to(torch.int32)
+                raw_tensor = extend_seq_lens_tensor.reshape(-1).to(
+                    dtype=torch.int32, device=dev
+                )
+            elif extend_seq_lens_cpu is not None:
+                raw_tensor = torch.as_tensor(
+                    extend_seq_lens_cpu, dtype=torch.int32, device=dev
+                )
+            else:
+                raw_tensor = None
+
+            if raw_tensor is not None:
                 if raw_tensor.numel() < bs:
-                    extend_seq_lens = torch.zeros(
-                        (bs,),
-                        dtype=torch.int32,
-                        device=metadata.cu_seqlens_q.device,
-                    )
+                    extend_seq_lens = torch.zeros((bs,), dtype=torch.int32, device=dev)
                     extend_seq_lens[: raw_tensor.numel()].copy_(raw_tensor)
                 else:
                     extend_seq_lens = raw_tensor[:bs]
-            elif extend_seq_lens_cpu is not None:
-                if len(extend_seq_lens_cpu) < bs:
-                    extend_seq_lens = torch.zeros(
-                        (bs,),
-                        dtype=torch.int32,
-                        device=metadata.cu_seqlens_q.device,
-                    )
-                    extend_seq_lens[: len(extend_seq_lens_cpu)].copy_(
-                        torch.as_tensor(
-                            extend_seq_lens_cpu,
-                            dtype=torch.int32,
-                            device=metadata.cu_seqlens_q.device,
-                        )
-                    )
-                else:
-                    extend_seq_lens = torch.as_tensor(
-                        extend_seq_lens_cpu[:bs],
-                        dtype=torch.int32,
-                        device=metadata.cu_seqlens_q.device,
-                    )
             else:
                 extend_seq_lens = torch.full(
                     (bs,),
                     q_len_per_req,
                     dtype=torch.int32,
-                    device=metadata.cu_seqlens_q.device,
+                    device=dev,
                 )
             metadata.max_seq_len_q = (
                 int(max(extend_seq_lens_cpu[:bs], default=q_len_per_req))
@@ -2095,20 +2085,22 @@ class XPUAttentionBackend(AttentionBackend):
                 else q_len_per_req
             )
             metadata.cu_seqlens_q[0] = 0
-            metadata.cu_seqlens_q[1 : bs + 1].copy_(
-                torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+            torch.cumsum(
+                extend_seq_lens,
+                dim=0,
+                dtype=torch.int32,
+                out=metadata.cu_seqlens_q[1 : bs + 1],
             )
             self._cu_seqlens_q_dirty = True
         elif q_len_per_req > 1:
             metadata.max_seq_len_q = q_len_per_req
-            metadata.cu_seqlens_q[: bs + 1].copy_(
-                torch.arange(
-                    0,
-                    (bs + 1) * q_len_per_req,
-                    q_len_per_req,
-                    dtype=torch.int32,
-                    device=metadata.cu_seqlens_q.device,
-                )
+            torch.arange(
+                0,
+                (bs + 1) * q_len_per_req,
+                q_len_per_req,
+                dtype=torch.int32,
+                device=metadata.cu_seqlens_q.device,
+                out=metadata.cu_seqlens_q[: bs + 1],
             )
             self._cu_seqlens_q_dirty = True
         else:
@@ -2129,13 +2121,12 @@ class XPUAttentionBackend(AttentionBackend):
                 ):
                     backing.copy_(identity_ramp)
                 else:
-                    metadata.cu_seqlens_q[: bs + 1].copy_(
-                        torch.arange(
-                            0,
-                            bs + 1,
-                            dtype=torch.int32,
-                            device=metadata.cu_seqlens_q.device,
-                        )
+                    torch.arange(
+                        0,
+                        bs + 1,
+                        dtype=torch.int32,
+                        device=metadata.cu_seqlens_q.device,
+                        out=metadata.cu_seqlens_q[: bs + 1],
                     )
                 self._cu_seqlens_q_dirty = False
 

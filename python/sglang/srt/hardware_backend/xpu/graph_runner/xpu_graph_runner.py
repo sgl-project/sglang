@@ -84,7 +84,10 @@ def register_fake_ops() -> None:
     # - tuple-return schema: (..., out, return_softmax_lse, ...) -> (Tensor(a!), Tensor?)
     # - void-return schema:  (..., out, softmax_lse) -> ()
     fwd_op = getattr(getattr(torch.ops, "sgl_kernel", None), "fwd", None)
-    fwd_schema = str(fwd_op.default._schema) if fwd_op is not None else ""
+    fwd_default = getattr(fwd_op, "default", None)
+    fwd_schema = (
+        str(getattr(fwd_default, "_schema", "")) if fwd_default is not None else ""
+    )
     if "-> (Tensor" in fwd_schema:
 
         def fake_fwd(
@@ -142,12 +145,12 @@ def register_fake_ops() -> None:
         register_fake("fwd", fake_inplace, require_void_return=True)
 
     # Automatically discover and register fake_inplace for all void-return sgl_kernel ops
-    for qual_name in all_op_names:
-        if not qual_name.startswith("sgl_kernel::"):
-            continue
-        base_name = qual_name.split("::", 1)[1].split(".", 1)[0]
-        if base_name in ("fwd", "weak_ref_tensor"):
-            continue
+    sgl_op_names = {
+        qual_name.split("::", 1)[1].split(".", 1)[0]
+        for qual_name in all_op_names
+        if qual_name.startswith("sgl_kernel::")
+    } - {"fwd", "weak_ref_tensor"}
+    for base_name in sorted(sgl_op_names):
         register_fake(base_name, fake_inplace, require_void_return=True)
 
     register_fake(
