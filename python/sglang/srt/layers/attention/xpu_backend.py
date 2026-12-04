@@ -455,19 +455,8 @@ class XPUAttentionBackend(AttentionBackend):
         self.forward_metadata = metadata
         self.dcp_metadata = dcp_metadata
 
-    def _ensure_mla_workspaces(self, batch_size: int) -> None:
-        """Lazily (re)allocate flash_mla's decode/prefill scratch workspaces.
-
-        Needed on every per-batch metadata prep, not just the eager
-        ``init_forward_metadata`` body: CUDA-graph capture/replay call
-        ``init_forward_metadata_out_graph`` directly and skip that body, so
-        without this the first graph-captured MLA forward reads
-        ``workspace_decode``/``workspace_prefill`` before they ever exist.
-        """
-        if not self.use_mla:
-            return
-
-        workspace_kwargs = dict(
+    def _mla_workspace_kwargs(self, batch_size: int) -> dict:
+        return dict(
             max_seq_len=self.max_kv_len,
             num_batches=batch_size,
             num_heads=self.num_local_heads,
@@ -475,24 +464,51 @@ class XPUAttentionBackend(AttentionBackend):
             num_kv_splits=-1,
         )
 
-        workspace_decode_size = flash_mla_decode_get_workspace_size(**workspace_kwargs)
+    def _ensure_mla_decode_workspace(self, batch_size: int) -> None:
+        """Lazily (re)allocate flash_mla's decode scratch workspace.
+
+        Decode CUDA-graph capture/replay bakes this tensor's raw pointer into
+        the graph, so growing/reassigning it AFTER the first decode capture
+        would use-after-free on every later replay of that graph (the old
+        tensor is freed once ``self.workspace_decode`` is reassigned).
+        ``init_cuda_graph_state`` calls this once with the true, final
+        decode-batch-size ceiling (``max_bs``) before any decode capture
+        happens, so in the graph path this never needs to grow again --
+        every later call here (including this same one from the eager
+        ``init_forward_metadata`` path, which has no capture/pointer-baking
+        risk at all) requests a batch_size <= that ceiling and is a no-op.
+        """
+        if not self.use_mla:
+            return
+        size = flash_mla_decode_get_workspace_size(
+            **self._mla_workspace_kwargs(batch_size)
+        )
         if (
             not hasattr(self, "workspace_decode")
-            or self.workspace_decode.numel() < workspace_decode_size
+            or self.workspace_decode.numel() < size
         ):
             self.workspace_decode = torch.empty(
-                workspace_decode_size, device=self.device, dtype=torch.uint8
+                size, device=self.device, dtype=torch.uint8
             )
 
-        workspace_prefill_size = flash_mla_prefill_get_workspace_size(
-            **workspace_kwargs
+    def _ensure_mla_prefill_workspace(self, batch_size: int) -> None:
+        """Lazily (re)allocate flash_mla's prefill scratch workspace.
+
+        Same use-after-free contract as ``_ensure_mla_decode_workspace``, for
+        the prefill full graph's own ceiling: ``init_prefill_cuda_graph_state``
+        calls this once with ``max_req_slots`` before any prefill capture.
+        """
+        if not self.use_mla:
+            return
+        size = flash_mla_prefill_get_workspace_size(
+            **self._mla_workspace_kwargs(batch_size)
         )
         if (
             not hasattr(self, "workspace_prefill")
-            or self.workspace_prefill.numel() < workspace_prefill_size
+            or self.workspace_prefill.numel() < size
         ):
             self.workspace_prefill = torch.empty(
-                workspace_prefill_size, device=self.device, dtype=torch.uint8
+                size, device=self.device, dtype=torch.uint8
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -805,7 +821,8 @@ class XPUAttentionBackend(AttentionBackend):
                     IdSpaceKind.SLIDING_WINDOW, forward_batch.out_cache_loc
                 )
 
-        self._ensure_mla_workspaces(batch_size)
+        self._ensure_mla_decode_workspace(batch_size)
+        self._ensure_mla_prefill_workspace(batch_size)
 
         # Convert the page table to a strided format which is needed by FA3 API.
         # Encoder-decoder page_table holds token-slot indices for the varlen
@@ -1860,6 +1877,23 @@ class XPUAttentionBackend(AttentionBackend):
         else:
             self.encoder_metadata = {}
 
+        # Must run before ANY decode capture (see
+        # _ensure_mla_decode_workspace's docstring) -- this is the true,
+        # final decode-batch-size ceiling, so after this call no later
+        # decode-path call ever needs to grow/reassign workspace_decode.
+        self._ensure_mla_decode_workspace(max_bs)
+
+    def init_prefill_cuda_graph_state(
+        self, *, max_num_tokens: int, max_req_slots: int
+    ) -> None:
+        """Pre-allocate flash_mla's prefill workspace before prefill capture.
+
+        Called by PrefillCudaGraphRunner before its own capture (prefill
+        graphs are captured BEFORE decode graphs -- this must not rely on
+        init_cuda_graph_state having already run).
+        """
+        self._ensure_mla_prefill_workspace(max_req_slots)
+
     def _spec_query_kv_offsets(
         self,
         is_verify: bool,
@@ -1892,9 +1926,14 @@ class XPUAttentionBackend(AttentionBackend):
         """Unified graph capture/replay entry point for XPU full graph.
 
         Dispatches plain EXTEND (prefill full graph) vs decode / speculative modes.
-        """
-        self._ensure_mla_workspaces(forward_batch.batch_size)
 
+        Does NOT (re)allocate the MLA workspaces here -- by the time this
+        runs (capture or replay, prefill or decode), init_prefill_cuda_graph_state
+        / init_cuda_graph_state has already sized workspace_prefill /
+        workspace_decode for the true ceiling; see those methods and
+        _ensure_mla_decode_workspace's docstring for why doing it here
+        instead would risk a use-after-free on graph replay.
+        """
         forward_mode = forward_batch.forward_mode
         if forward_mode.is_extend() and not (
             forward_mode.is_target_verify()
@@ -2415,6 +2454,14 @@ class XPUMultiStepDraftBackend:
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         for attn_backend in self.attn_backends:
             attn_backend.init_cuda_graph_state(max_bs, max_num_tokens)
+
+    def init_prefill_cuda_graph_state(
+        self, *, max_num_tokens: int, max_req_slots: int
+    ) -> None:
+        for attn_backend in self.attn_backends:
+            attn_backend.init_prefill_cuda_graph_state(
+                max_num_tokens=max_num_tokens, max_req_slots=max_req_slots
+            )
 
     def init_forward_metadata_out_graph(
         self,
