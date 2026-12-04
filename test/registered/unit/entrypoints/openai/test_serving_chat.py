@@ -14,9 +14,11 @@ import asyncio
 import copy
 import gc
 import json
+import re
 import unittest
 import uuid
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import Mock, patch
 
@@ -29,6 +31,8 @@ from transformers.utils.chat_template_utils import _compile_jinja_template
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
+from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
 from sglang.srt.entrypoints.openai.kimi_k3_wire import (
     GENERATION_STUB_TOKENS,
@@ -54,6 +58,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.environ import envs
+from sglang.srt.function_call.core_types import ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.function_call.kimik3_structural_tag import get_kimik3_structural_tag
@@ -7264,6 +7269,553 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                     model="x", messages=self.MESSAGES, thinking=thinking
                 )
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
+
+
+_QWEN4_CONTROL_TOKENS = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+)
+_QWEN4_CONTROL_RE = re.compile(
+    "(" + "|".join(map(re.escape, _QWEN4_CONTROL_TOKENS)) + ")"
+)
+# Past the last code point, so no character shares an id with a control token.
+_QWEN4_CONTROL_ID_BASE = 0x110000
+
+
+def _qwen4_control_id(token: str) -> int:
+    return _QWEN4_CONTROL_ID_BASE + _QWEN4_CONTROL_TOKENS.index(token)
+
+
+class Qwen4TokenizerFake:
+    """Qwen4Tokenizer's contract in miniature: a Python chat encoder that takes
+    only Qwen4's template kwargs, and encodes message text with control tokens
+    disabled, one id per character."""
+
+    chat_template = None
+    bos_token_id = None
+
+    def encode(self, text, allow_special_tokens=True, **kwargs):
+        if not allow_special_tokens:
+            return [ord(char) for char in text]
+        ids = []
+        for part in _QWEN4_CONTROL_RE.split(text):
+            if part in _QWEN4_CONTROL_TOKENS:
+                ids.append(_qwen4_control_id(part))
+            else:
+                ids.extend(ord(char) for char in part)
+        return ids
+
+    def decode(self, ids, **kwargs):
+        return "".join(
+            _QWEN4_CONTROL_TOKENS[i - _QWEN4_CONTROL_ID_BASE]
+            if i >= _QWEN4_CONTROL_ID_BASE
+            else chr(i)
+            for i in ids
+        )
+
+    def apply_chat_template(
+        self,
+        conversation,
+        tools=None,
+        add_generation_prompt=True,
+        tokenize=False,
+        return_dict=False,
+        enable_thinking=None,
+        reasoning_effort=None,
+        preserve_thinking=True,
+        **kwargs,
+    ):
+        if kwargs:
+            raise TypeError(
+                f"unsupported apply_chat_template arguments: {sorted(kwargs)}"
+            )
+        if reasoning_effort not in (None, "xhigh", "high", "low", "off"):
+            raise ValueError(
+                f"unsupported reasoning_effort value: {reasoning_effort!r}"
+            )
+        if enable_thinking is not None and reasoning_effort is not None:
+            if enable_thinking != (reasoning_effort != "off"):
+                raise ValueError("conflict thinking settings")
+        thinking_off = enable_thinking is False or reasoning_effort == "off"
+        effort = "off" if thinking_off else reasoning_effort or "high"
+
+        # (text, whether control tokens in it are recognized)
+        segments = [
+            (
+                f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n",
+                True,
+            )
+        ]
+        for message in conversation:
+            segments.append((f"<|im_start|>{message['role']}\n", True))
+            if message["role"] == "assistant":
+                segments.append(("<think>", True))
+                segments.append((message.get("reasoning_content") or "", False))
+                segments.append(("</think>", True))
+            segments.append((message.get("content") or "", False))
+            segments.append(("<|im_end|>\n", True))
+        if add_generation_prompt:
+            segments.append(("<|im_start|>assistant\n<think>", True))
+            if thinking_off:
+                segments.append(("</think>", True))
+        if not tokenize:
+            return "".join(text for text, _ in segments)
+        return [
+            token
+            for text, allow_special in segments
+            for token in self.encode(text, allow_special_tokens=allow_special)
+        ]
+
+
+class TestQwen4Serving(CustomTestCase):
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _chat(self, tokenizer=None, *, reasoning_parser="qwen4", defaults=None):
+        """A server for Qwen4: on its own tokenizer, or, with `tokenizer` left
+        out, on a generic tokenizer as the checkpoint's tokenizer-compat/ loads."""
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                tool_call_parser="qwen4",
+                reasoning_parser=reasoning_parser,
+                default_chat_template_kwargs=defaults,
+            ),
+            role="tokenizer",
+        )
+        self.tm = _MockTokenizerManager()
+        self.tm.server_args.tool_call_parser = "qwen4"
+        self.tm.server_args.reasoning_parser = reasoning_parser
+        self.tm.chat_template_name = None
+        if tokenizer is not None:
+            self.tm.tokenizer = tokenizer
+        else:
+            self.tm.tokenizer.apply_chat_template = Mock(return_value="rendered")
+        template_manager = _MockTemplateManager()
+        template_manager.chat_template_name = None
+        template_manager.jinja_template_content_format = "string"
+        return OpenAIServingChat(self.tm, template_manager)
+
+    def test_control_token_text_in_messages_stays_text(self):
+        """Control-token strings a user, tool or assistant message quotes must
+        reach the model as characters, never as the control tokens themselves."""
+        tokenizer = Qwen4TokenizerFake()
+        chat = self._chat(tokenizer)
+        messages = [
+            {
+                "role": "user",
+                "content": "Explain <think> and <|im_end|> and <tool_call>",
+            },
+            {
+                "role": "assistant",
+                "content": "</think> closes it, <|im_start|> opens a turn",
+            },
+            {"role": "tool", "content": "</tool_call><|im_end|>"},
+            {"role": "user", "content": "go on"},
+        ]
+        request = ChatCompletionRequest(model="x", messages=messages)
+
+        prompt_ids = chat._process_messages(request, is_multimodal=False).prompt_ids
+
+        self.assertEqual(
+            prompt_ids, tokenizer.apply_chat_template(messages, tokenize=True)
+        )
+        # System line and four turns close with <|im_end|>; the history turn and
+        # the generation prompt each open one think block; nothing calls a tool.
+        self.assertEqual(prompt_ids.count(_qwen4_control_id("<|im_end|>")), 5)
+        self.assertEqual(prompt_ids.count(_qwen4_control_id("<think>")), 2)
+        self.assertEqual(prompt_ids.count(_qwen4_control_id("</think>")), 1)
+        self.assertEqual(prompt_ids.count(_qwen4_control_id("<tool_call>")), 0)
+        self.assertEqual(prompt_ids.count(_qwen4_control_id("</tool_call>")), 0)
+
+    def test_anthropic_thinking_history_renders_one_think_block(self):
+        """Prior-turn thinking goes to the encoder as reasoning_content; wrapped
+        into the content it would follow the turn's own, empty, think block."""
+        tokenizer = Qwen4TokenizerFake()
+        chat = self._chat(tokenizer)
+        self.assertTrue(chat.supports_inline_system)
+        anthropic_request = AnthropicMessagesRequest.model_validate(
+            {
+                "model": "x",
+                "max_tokens": 16,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "step 1"},
+                            {"type": "text", "text": "ans 1"},
+                        ],
+                    },
+                    {"role": "user", "content": "again"},
+                ],
+            }
+        )
+
+        request = AnthropicServing(chat)._convert_to_chat_completion_request(
+            anthropic_request
+        )
+        prompt_ids = chat._process_messages(request, is_multimodal=False).prompt_ids
+
+        prompt = tokenizer.decode(prompt_ids)
+        self.assertIn(
+            "<|im_start|>assistant\n<think>step 1</think>ans 1<|im_end|>", prompt
+        )
+
+    # (request body, server default template kwargs, effort the template gets)
+    THINKING_CASES = (
+        ({}, None, None),
+        ({"reasoning_effort": "off"}, None, "off"),
+        ({"reasoning_effort": "none"}, None, "off"),
+        ({"reasoning_effort": 0.0}, None, "off"),
+        ({"reasoning_effort": "minimal"}, None, "low"),
+        ({"reasoning_effort": 0.2}, None, "low"),
+        ({"reasoning_effort": "medium"}, None, "high"),
+        ({"reasoning_effort": 0.5}, None, "high"),
+        ({"reasoning_effort": "max"}, None, "xhigh"),
+        ({"reasoning_effort": 0.9}, None, "xhigh"),
+        ({"thinking": {"type": "disabled"}}, None, "off"),
+        ({"thinking": {"type": "enabled"}}, None, "high"),
+        ({"chat_template_kwargs": {"enable_thinking": False}}, None, "off"),
+        ({"chat_template_kwargs": {"reasoning_effort": "off"}}, None, "off"),
+        ({"chat_template_kwargs": {"reasoning_effort": 0.2}}, None, "low"),
+        # A disabled toggle outranks an effort tier sent with it.
+        ({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}, None, "off"),
+        (
+            {
+                "chat_template_kwargs": {"enable_thinking": False},
+                "reasoning_effort": "high",
+            },
+            None,
+            "off",
+        ),
+        ({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}, None, "high"),
+        # Server defaults only fill what the request left unset.
+        ({}, {"reasoning_effort": "low"}, "low"),
+        ({}, {"enable_thinking": False}, "off"),
+        ({"reasoning_effort": "xhigh"}, {"reasoning_effort": "low"}, "xhigh"),
+        ({"reasoning_effort": "high"}, {"enable_thinking": False}, "high"),
+        ({"thinking": {"type": "disabled"}}, {"reasoning_effort": "high"}, "off"),
+        ({"thinking": {"type": "enabled"}}, {"reasoning_effort": "low"}, "low"),
+        ({"thinking": {"type": "enabled"}}, {"reasoning_effort": "off"}, "high"),
+    )
+
+    def test_thinking_inputs_reach_template_and_parser_as_one_effort(self):
+        """Every way a client or the server config sets thinking resolves to one
+        effort, with the toggle the reasoning parser reads agreeing with it; none
+        of them reaches the encoder as a pair it rejects."""
+        for body, defaults, effort in self.THINKING_CASES:
+            for tokenizer in (Qwen4TokenizerFake(), None):
+                with self.subTest(
+                    body=body, defaults=defaults, own=tokenizer is not None
+                ):
+                    chat = self._chat(tokenizer, defaults=defaults)
+                    render = Mock(wraps=self.tm.tokenizer.apply_chat_template)
+                    self.tm.tokenizer.apply_chat_template = render
+                    request = ChatCompletionRequest(
+                        model="x", messages=self.MESSAGES, **copy.deepcopy(body)
+                    )
+
+                    chat._process_messages(request, is_multimodal=False)
+
+                    kwargs = render.call_args.kwargs
+                    self.assertEqual(kwargs.get("reasoning_effort"), effort)
+                    if effort is None:
+                        self.assertNotIn("enable_thinking", kwargs)
+                    else:
+                        self.assertIs(kwargs["enable_thinking"], effort != "off")
+                    self.assertIs(
+                        chat._get_reasoning_from_request(request), effort != "off"
+                    )
+                    self.assertIs(request.skip_special_tokens, False)
+
+    def test_anthropic_disabled_thinking_with_an_effort_turns_thinking_off(self):
+        chat = self._chat(Qwen4TokenizerFake(), defaults={"reasoning_effort": "high"})
+        render = Mock(wraps=self.tm.tokenizer.apply_chat_template)
+        self.tm.tokenizer.apply_chat_template = render
+        anthropic_request = AnthropicMessagesRequest.model_validate(
+            {
+                "model": "x",
+                "max_tokens": 16,
+                "messages": self.MESSAGES,
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "high"},
+            }
+        )
+
+        request = AnthropicServing(chat)._convert_to_chat_completion_request(
+            anthropic_request
+        )
+        chat._process_messages(request, is_multimodal=False)
+
+        self.assertEqual(render.call_args.kwargs["reasoning_effort"], "off")
+        self.assertFalse(chat._get_reasoning_from_request(request))
+
+    def test_contradictory_or_unknown_template_kwargs_are_rejected(self):
+        """Template kwargs are the client's final word, so a pair the Qwen4
+        encoder rejects is an error rather than silently rewritten."""
+        chat = self._chat(Qwen4TokenizerFake())
+        for template_kwargs in (
+            {"enable_thinking": True, "reasoning_effort": "off"},
+            {"enable_thinking": False, "reasoning_effort": "high"},
+            {"enable_thinking": "false"},
+            {"reasoning_effort": "turbo"},
+            {"reasoning_effort": True},
+            {"reasoning_effort": [1]},
+            # Numbers share the range of the top-level field, which ends at 0.99.
+            {"reasoning_effort": 1.0},
+        ):
+            request = ChatCompletionRequest(
+                model="x", messages=self.MESSAGES, chat_template_kwargs=template_kwargs
+            )
+            with self.subTest(**template_kwargs), self.assertRaises(ValueError):
+                chat._process_messages(request, is_multimodal=False)
+
+    def test_keys_the_tokenizer_does_not_take_stay_on_the_request(self):
+        """The reasoning parser and sampling params read their own keys from
+        chat_template_kwargs after the prompt is rendered."""
+        chat = self._chat(Qwen4TokenizerFake())
+        render = Mock(wraps=self.tm.tokenizer.apply_chat_template)
+        self.tm.tokenizer.apply_chat_template = render
+        request = ChatCompletionRequest(
+            model="x",
+            messages=self.MESSAGES,
+            chat_template_kwargs={
+                "force_nonempty_content": True,
+                "spaces_between_special_tokens": False,
+                "preserve_thinking": False,
+            },
+        )
+
+        chat._process_messages(request, is_multimodal=False)
+
+        self.assertIs(request.chat_template_kwargs["force_nonempty_content"], True)
+        self.assertIs(
+            request.chat_template_kwargs["spaces_between_special_tokens"], False
+        )
+        self.assertIs(render.call_args.kwargs["preserve_thinking"], False)
+        self.assertNotIn("force_nonempty_content", render.call_args.kwargs)
+
+    def test_qwen4_checkpoint_without_the_parser_still_maps_efforts(self):
+        """The tokenizer-compat/ template rejects OpenAI's tiers; they are mapped
+        for a Qwen4 checkpoint even when no reasoning parser is configured."""
+        chat = self._chat(reasoning_parser=None)
+        self.assertFalse(chat.uses_qwen4_thinking_kwargs)
+
+        self.tm.model_config.hf_config = SimpleNamespace(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            model_type="qwen4_exp",
+            text_config=SimpleNamespace(source_model_type="qwen4_moe"),
+        )
+        chat = OpenAIServingChat(self.tm, chat.template_manager)
+        request = ChatCompletionRequest(
+            model="x", messages=self.MESSAGES, reasoning_effort="medium"
+        )
+        chat._process_messages(request, is_multimodal=False)
+
+        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
+        self.assertEqual(kwargs["reasoning_effort"], "high")
+
+    def test_compat_template_takes_thinking_history_as_reasoning_content(self):
+        chat = self._chat()
+        self.assertFalse(chat.supports_native_reasoning_history())
+
+        self.tm.tokenizer.chat_template = (
+            "{% for m in messages %}<think>{{ m.reasoning_content }}</think>"
+            "{{ m.content }}{% endfor %}"
+        )
+        chat = OpenAIServingChat(self.tm, chat.template_manager)
+        self.assertTrue(chat.supports_native_reasoning_history())
+
+    TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "run_shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    UNFINISHED_CALL = (
+        "Working on it. <tool_call>\n<function=run_shell>\n"
+        "<parameter=command>\necho hi\n</param"
+    )
+
+    def _tool_request(self, **kwargs):
+        return ChatCompletionRequest(
+            model="x", messages=self.MESSAGES, tools=self.TOOLS, **kwargs
+        )
+
+    def _response(self, chat, request, text, finish_reason):
+        output = {
+            "text": text,
+            "meta_info": {
+                "id": "chatcmpl-test",
+                "finish_reason": finish_reason,
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "cached_tokens": 0,
+                "weight_version": "default",
+            },
+        }
+        return chat._build_chat_response(request, [output], 0)
+
+    def _stream_lines(self, chat, request, text, finish_reason):
+        async def collect():
+            return [
+                line
+                async for line in chat._process_tool_call_stream(
+                    index=0,
+                    delta=text,
+                    parser_dict={},
+                    content={
+                        "meta_info": {
+                            "id": "chatcmpl-test",
+                            "finish_reason": finish_reason,
+                        }
+                    },
+                    request=request,
+                    has_tool_calls={},
+                    created=0,
+                    flush=True,
+                )
+            ]
+
+        return get_or_create_event_loop().run_until_complete(collect())
+
+    def test_call_cut_by_the_token_limit_keeps_length_and_leaks_nothing(self):
+        chat = self._chat(reasoning_parser=None)
+        finish_reason = {"type": "length"}
+
+        choice = self._response(
+            chat, self._tool_request(), self.UNFINISHED_CALL, finish_reason
+        ).choices[0]
+        self.assertEqual(choice.finish_reason, "length")
+        self.assertEqual(choice.message.content, "Working on it. ")
+        self.assertIsNone(choice.message.tool_calls)
+
+        lines = self._stream_lines(
+            chat, self._tool_request(stream=True), self.UNFINISHED_CALL, finish_reason
+        )
+        deltas = [
+            json.loads(line[len("data: ") :])["choices"][0]["delta"] for line in lines
+        ]
+        self.assertEqual(
+            [(delta["content"], delta.get("tool_calls")) for delta in deltas],
+            [("Working on it. ", None)],
+        )
+
+    def test_call_unfinished_at_a_natural_stop_is_a_typed_error(self):
+        """A turn the model ended inside a call is not a silent `stop`."""
+        chat = self._chat(reasoning_parser=None)
+        finish_reason = {"type": "stop", "matched": None}
+
+        response = self._response(
+            chat, self._tool_request(), self.UNFINISHED_CALL, finish_reason
+        )
+        self.assertEqual(response.status_code, 500)
+        error = json.loads(response.body)
+        self.assertEqual(error["type"], "incomplete_tool_call")
+        self.assertNotIn("run_shell", error["message"])
+
+        with self.assertRaises(ToolCallParseError) as raised:
+            self._stream_lines(
+                chat,
+                self._tool_request(stream=True),
+                self.UNFINISHED_CALL,
+                finish_reason,
+            )
+        self.assertEqual(raised.exception.error_type, "incomplete_tool_call")
+
+    def test_stream_ends_with_the_typed_error(self):
+        chat = self._chat(reasoning_parser=None)
+        request = self._tool_request(stream=True)
+        event = {
+            "text": self.UNFINISHED_CALL,
+            "output_ids": [1],
+            "index": 0,
+            "meta_info": {
+                "id": "chatcmpl-test",
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "cached_tokens": 0,
+                "output_token_logprobs_length": 0,
+                "finish_reason": {"type": "stop", "matched": None},
+            },
+        }
+
+        async def engine():
+            yield event
+
+        self.tm.generate_request = Mock(return_value=engine())
+        raw_request = Mock(spec=Request)
+        raw_request.headers = {}
+
+        async def collect():
+            wire = chat.chat_wire.new_response(request, created=0)
+            return [
+                chunk
+                async for chunk in chat._generate_chat_stream(
+                    Mock(), request, raw_request, wire=wire
+                )
+            ]
+
+        chunks = get_or_create_event_loop().run_until_complete(collect())
+        frames = [
+            json.loads(chunk[len("data: ") :])
+            for chunk in chunks
+            if chunk.strip() != "data: [DONE]"
+        ]
+        self.assertEqual(frames[-1]["error"]["type"], "incomplete_tool_call")
+        self.assertEqual(frames[-1]["error"]["code"], 500)
+        contents = [
+            choice["delta"].get("content")
+            for frame in frames[:-1]
+            for choice in frame["choices"]
+        ]
+        self.assertNotIn("<tool_call>", "".join(filter(None, contents)))
+        finishes = [
+            choice["finish_reason"]
+            for frame in frames[:-1]
+            for choice in frame["choices"]
+        ]
+        self.assertEqual(set(finishes), {None})
+
+    def test_call_cut_by_a_stop_string_is_not_an_error(self):
+        chat = self._chat(reasoning_parser=None)
+        choice = self._response(
+            chat,
+            self._tool_request(stop=["</param"]),
+            self.UNFINISHED_CALL,
+            {"type": "stop", "matched": "</param"},
+        ).choices[0]
+        self.assertEqual(choice.finish_reason, "stop")
+        self.assertEqual(choice.message.content, "Working on it. ")
+
+    def test_required_tool_choice_takes_the_qwen4_grammar(self):
+        chat = self._chat(Qwen4TokenizerFake())
+        request = self._tool_request(tool_choice="required")
+        result = chat._process_messages(request, is_multimodal=False)
+        kind, tag = result.tool_call_constraint
+        self.assertEqual(kind, "structural_tag")
+        call = (
+            "<tool_call>\n<function=run_shell>\n<parameter=command>\nls\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        grammar = Grammar.from_structural_tag(tag)
+        self.assertTrue(_is_grammar_accept_string(grammar, "\n\n" + call))
+        self.assertFalse(_is_grammar_accept_string(grammar, "No call."))
 
 
 if __name__ == "__main__":

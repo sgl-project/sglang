@@ -91,9 +91,11 @@ class TestRenderAndEncode(unittest.TestCase):
 
 
 class TestEnginePrompt(unittest.TestCase):
-    def _server(self, lossy):
+    def _server(self, lossy, is_qwen4_tokenizer=False):
         return SimpleNamespace(
-            _prompt_text_round_trip_is_lossy=lossy, chat_encoding_spec=None
+            _prompt_text_round_trip_is_lossy=lossy,
+            chat_encoding_spec=None,
+            is_qwen4_tokenizer=is_qwen4_tokenizer,
         )
 
     def test_lossy_text_only_sends_ids(self):
@@ -111,6 +113,18 @@ class TestEnginePrompt(unittest.TestCase):
             is_multimodal=True,
         )
         self.assertEqual(key, "text")
+
+    def test_qwen4_with_media_sends_ids(self):
+        """Qwen4's processors expand placeholder ids; the decoded text would
+        re-encode control-token text in the messages as control ids."""
+        for media in ("image_data", "video_data", "audio_data"):
+            with self.subTest(media=media):
+                key, value = engine_prompt(
+                    self._server(True, is_qwen4_tokenizer=True),
+                    _messages([1, 3, 4], **{media: ["item"]}),
+                    is_multimodal=True,
+                )
+                self.assertEqual((key, value), ("input_ids", [1, 3, 4]))
 
     def test_non_lossy_multimodal_is_unchanged(self):
         key, value = engine_prompt(

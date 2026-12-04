@@ -600,6 +600,56 @@ class TestQwenTokenizedMedia(CustomTestCase):
             ],
         )
 
+    def test_legacy_processor_gives_the_qwen4_processor_the_request_ids(self):
+        """Qwen4VLProcessor expands placeholders in the ids it is given. Given only
+        the decoded prompt it re-encodes it, and control-token text quoted in a
+        message becomes control ids."""
+        received = []
+
+        class Qwen4VLProcessor(Qwen3VLProcessor):
+            # Named as the checkpoint's processor class; ids win over text there.
+            def __call__(self, *args, input_ids=None, **kwargs):
+                received.append(input_ids)
+                return super().__call__(*args, **kwargs)
+
+        qwen3_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        hf_processor = Qwen4VLProcessor(
+            tokenizer=qwen3_processor.tokenizer,
+            image_processor=qwen3_processor.image_processor,
+            video_processor=qwen3_processor.video_processor,
+        )
+        config = _qwen3_vl_config()
+        config.model_type = "qwen4_exp"
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        legacy_processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy_processor.shutdown)
+        images = [Image.new("RGB", (64, 64), (9, 99, 199))]
+        input_ids = hf_processor.tokenizer.encode(
+            "Describe <|vision_start|><|image_pad|><|vision_end|>",
+            add_special_tokens=False,
+        )
+
+        asyncio.run(
+            legacy_processor.process_mm_data_async(
+                image_data=images,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(input_ids=input_ids, image_data=images),
+            )
+        )
+
+        self.assertEqual(received, [input_ids])
+
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))
         actual_items, expected_items = actual.pop("mm_items"), expected.pop("mm_items")

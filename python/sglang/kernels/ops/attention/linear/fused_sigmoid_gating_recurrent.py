@@ -639,6 +639,7 @@ def fused_sigmoid_gating_delta_rule_update(
     match_cutedsl_decode: bool = False,
     # Match the input-dtype sigmoid materialized by packed GDN decode.
     round_beta_to_input_dtype: bool = False,
+    round_state_to_bf16: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -760,9 +761,10 @@ def fused_sigmoid_gating_delta_rule_update(
     # writes BF16 after every token and reloads FP32 for the next recurrence;
     # its FP32 path has no such rounding boundary. Keep CuTe math parity and
     # state-persistence precision as separate compile-time choices.
-    round_state_to_bf16 = match_cutedsl_decode and (
-        initial_state_source is None or initial_state_source.dtype == torch.bfloat16
-    )
+    if match_cutedsl_decode:
+        round_state_to_bf16 = (
+            initial_state_source is None or initial_state_source.dtype == torch.bfloat16
+        )
 
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,

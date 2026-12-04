@@ -3140,7 +3140,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         moe_runner_backend = get_moe_runner_backend()
 
         if moe_runner_backend.is_auto():
-            if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
+            # FlashInfer's TRT-LLM FP4 MoE kernels target SM10x only; SM12x
+            # (RTX PRO 6000, RTX 5090, GB10) fails at load, so it also gets Marlin.
+            if is_cuda() and (
+                (8, 0) <= get_device_capability() < (10, 0)
+                or get_device_capability()[0] == 12
+            ):
                 moe_runner_backend = MoeRunnerBackend.MARLIN
             else:
                 # TRTLLM is currently the most performant and tested FP4 MoE

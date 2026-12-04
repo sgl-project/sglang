@@ -241,7 +241,10 @@ class Model(msgspec.Struct):
                 'by the FA4 backend. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
-                "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
+                'recipe; "fp4_e4m3_block16" selects the DeepSeek-V4.1 block-size-16 '
+                "FP4 E2M1 recipe with E4M3 scales and no global scale (Qwen4-Exp QSA "
+                'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
+                "All require CUDA 12.8+ and PyTorch 2.8.0+. "
                 '"int8" stores the DSA MLA KV as a packed INT8 record and is '
                 "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
                 "platform plugins can register further values for KV cache formats "

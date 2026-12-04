@@ -125,6 +125,44 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
 
 
 class TestNvfp4MoeScaleLoading(CustomTestCase):
+    def test_auto_runner_backend_avoids_trtllm_on_sm12x(self):
+        """Auto must not pick the TRT-LLM FP4 MoE kernels outside SM10x.
+
+        They only support SM10x; on SM12x (RTX PRO 6000, RTX 5090, GB10)
+        an auto launch failed while loading weights, so SM12x gets Marlin.
+        """
+        expected = {
+            (8, 9): MoeRunnerBackend.MARLIN,
+            (9, 0): MoeRunnerBackend.MARLIN,
+            (10, 0): MoeRunnerBackend.FLASHINFER_TRTLLM,
+            (10, 3): MoeRunnerBackend.FLASHINFER_TRTLLM,
+            (12, 0): MoeRunnerBackend.MARLIN,
+            (12, 1): MoeRunnerBackend.MARLIN,
+        }
+        with mock.patch.object(
+            modelopt_quant,
+            "get_platform",
+            return_value=SimpleNamespace(is_blackwell=True),
+        ):
+            method = ModelOptNvFp4FusedMoEMethod(
+                SimpleNamespace(use_per_token_activation=False)
+            )
+        for capability, backend in expected.items():
+            with (
+                self.subTest(capability=capability),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.AUTO, a2a_backend=MoeA2ABackend.NONE
+                ),
+                mock.patch.object(modelopt_quant, "is_cuda", return_value=True),
+                mock.patch.object(
+                    modelopt_quant, "get_device_capability", return_value=capability
+                ),
+                mock.patch.object(modelopt_quant, "MoeRunner") as runner,
+            ):
+                method.create_moe_runner(SimpleNamespace(), MoeRunnerConfig())
+                self.assertEqual(method.get_moe_runner_backend(None), backend)
+                runner.assert_called_once_with(backend, method.moe_runner_config)
+
     def test_cutedsl_swap_ab_uses_the_weight_device_and_exact_sm(self):
         self.addCleanup(_use_cutedsl_moe_swap_ab.cache_clear)
         device = torch.device("cuda:2")

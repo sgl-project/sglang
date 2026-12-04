@@ -417,6 +417,50 @@ class TestFP4MXBlock16KVCacheMethod(CustomTestCase):
         self.assertEqual(v_out.dtype, torch.bfloat16)
 
 
+class TestFP4E4M3Block16KVCacheMethod(CustomTestCase):
+    def test_properties_and_buffers(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4E4M3Block16KVCacheMethod,
+            get_kv_cache_quant_method,
+            resolve_kv_cache_quant,
+        )
+
+        self.assertEqual(resolve_kv_cache_quant("fp4_e4m3_block16"), "fp4_e4m3_block16")
+        m = get_kv_cache_quant_method("fp4_e4m3_block16")
+        self.assertIsInstance(m, FP4E4M3Block16KVCacheMethod)
+        self.assertFalse(m.needs_dequant_workspace())
+        self.assertTrue(m.needs_plain_kv_dequant_read())
+        self.assertEqual(m.plain_attention_kv_dtype(), torch.bfloat16)
+        self.assertFalse(m.needs_native_fp4_scales())
+        self.assertFalse(m.needs_global_scale())
+
+        size, heads, dim, layers = 64, 2, 256, 3
+        bufs = m.create_buffers(size, heads, dim, layers, "cpu")
+        self.assertEqual(len(bufs["k_buffer"]), layers)
+        self.assertEqual(bufs["k_buffer"][0].shape, (size, heads, dim // 2))
+        self.assertEqual(bufs["v_scale_buffer"][0].shape, (size, heads, dim // 16))
+        self.assertEqual(bufs["k_buffer"][0].dtype, torch.uint8)
+        self.assertIsNone(bufs["dq_k_buffer"])
+        self.assertEqual(
+            m.compute_cell_size(heads, dim, layers, 1),
+            heads * (dim // 2 + dim // 16) * layers * 2,
+        )
+
+    def test_dequantize_nibble_order_and_scale(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4E4M3Block16KVCacheMethod,
+        )
+
+        codes = torch.full((1, 1, 8), 0x71, dtype=torch.uint8)
+        codes[0, 0, 1] = 0xA3
+        scales = torch.full((1, 1, 1), 2.0).to(torch.float8_e4m3fn).view(torch.uint8)
+        out = FP4E4M3Block16KVCacheMethod().dequantize_kv_tensor(
+            codes, scales, 0, torch.float32
+        )
+        expected = torch.tensor([1.0, 12.0, 3.0, -2.0] + [1.0, 12.0] * 6)
+        self.assertTrue(torch.equal(out.flatten(), expected))
+
+
 class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
     """Test the existing block-16 FP4 FP4MXBlock16KVQuantizeUtil roundtrip."""
 
