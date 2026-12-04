@@ -10,8 +10,6 @@ pub mod config;
 pub mod discovery;
 pub mod health;
 pub(crate) mod off_worker;
-#[cfg(feature = "offline")]
-pub mod offline;
 pub mod policies;
 pub mod policies_reorg;
 pub(crate) mod protocol;

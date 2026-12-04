@@ -32,6 +32,21 @@ from sglang.srt.server_args import ServerArgs  # noqa: E402
 logger = get_logger("sglang_simulator")
 
 
+async def _gather_with_cleanup(*awaitables):
+    """Cancel and drain sibling tasks before propagating a failure or cancellation."""
+    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done() and (
+                not isinstance(task, asyncio.Task) or not task.cancelling()
+            ):
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 class SGLangBenchmarkRunner(BaseBenchmarkRunner):
     """Run a simulator workload directly through SGLang's in-process Engine."""
 
@@ -129,7 +144,7 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
             )
             tasks.append(task)
 
-        _ = await asyncio.gather(*tasks)
+        await _gather_with_cleanup(*tasks)
 
         # Trigger the simulator's profile handler to flush final metrics.
         await self.engine.tokenizer_manager.start_profile()

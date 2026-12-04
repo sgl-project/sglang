@@ -14,19 +14,13 @@ from pathlib import Path
 import pytest
 
 # A missing binding must fail in CI rather than skip the whole module.
-from sgl_router_policy import PyRouter
+from sgl_router_policy import PyPolicy
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
 
-PyRouter()
+PyPolicy()
 
 ASSETS = Path(__file__).parent / "assets"
-EXAMPLE_PROFILES = (
-    Path(__file__).parents[1]
-    / "examples"
-    / "network_profiles"
-    / "example_profiles.json"
-)
 SGLANG_ROOT = Path(__file__).parents[3]
 if str(SGLANG_ROOT) not in sys.path:
     sys.path.insert(0, str(SGLANG_ROOT))
@@ -73,7 +67,9 @@ def sim_config(tmp_path_factory):
         },
         "kv_transfer_config": {
             "network": "EXAMPLE_RDMA",
-            "network_profiles": str(EXAMPLE_PROFILES),
+            "network_profiles": {
+                "EXAMPLE_RDMA": {"alpha_us": 100.0, "bandwidth_gbps": 10.0}
+            },
             "seed": 0,
             # Release every chunk immediately so the wave split is deterministic.
             "bootstrap_alpha_s": 0.0,
@@ -121,31 +117,51 @@ def _dataset(count: int, output_length: int) -> SimpleDataset:
 
 
 @pytest.mark.parametrize(
-    ("num_prefill", "num_decode", "output_length", "expected_waves"),
+    ("num_prefill", "num_decode", "output_length", "expected_waves", "recorded"),
     [
         # The second request hits the first one's prefix.
-        (1, 1, 1, [COLD, WARM]),
+        (1, 1, 1, [COLD, WARM], False),
         # Round robin sends requests 0 and 2 to prefill 0 and 1 and 3 to
         # prefill 1, so only the later request on each instance hits a prefix.
         # Prefill 1 first sees a request at 0.1 s, not at 0.
-        (2, 2, 2, [COLD, COLD, WARM, WARM]),
+        (2, 2, 2, [COLD, COLD, WARM, WARM], False),
+        (2, 1, 2, [COLD, COLD, WARM, WARM], True),
+        (1, 2, 2, [COLD, WARM, WARM, WARM], True),
+        (1, 3, 2, [COLD, WARM, WARM, WARM, WARM, WARM], True),
     ],
 )
 def test_pd_disagg_runs_every_instance(
-    sim_config, tmp_path, num_prefill, num_decode, output_length, expected_waves
+    sim_config,
+    tmp_path,
+    num_prefill,
+    num_decode,
+    output_length,
+    expected_waves,
+    recorded,
 ):
-    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner, PDRouter
+    from benchmark.simulator.pd_bench_runner import (
+        PDDisaggBenchmarkRunner,
+        PDRouter,
+        RecordedPDRouter,
+    )
 
     count = len(expected_waves)
+    router = (
+        RecordedPDRouter(
+            {f"pd-{i}": (i % num_prefill, i % num_decode) for i in range(count)}
+        )
+        if recorded
+        else PDRouter(
+            decode_policy="legacy_host_affinity",
+            prefill_urls=[f"http://node-{i}:30000" for i in range(num_prefill)],
+            decode_urls=[f"http://node-{i}:30001" for i in range(num_decode)],
+        )
+    )
     runner = PDDisaggBenchmarkRunner(
         [_server_args("prefill", i) for i in range(num_prefill)],
         [_server_args("decode", i) for i in range(num_decode)],
         output_dir=str(tmp_path / "out"),
-        router=PDRouter(
-            decode_policy="legacy_host_affinity",
-            prefill_urls=[f"http://node-{i}:30000" for i in range(num_prefill)],
-            decode_urls=[f"http://node-{i}:30001" for i in range(num_decode)],
-        ),
+        router=router,
     )
     try:
         dataset = _dataset(count, output_length)
@@ -155,8 +171,13 @@ def test_pd_disagg_runs_every_instance(
             BenchmarkConfig(ignore_request_timestamp=False), dataset
         )
 
-        assert metrics["paired_requests"] == count
+        assert metrics["prefill_rebased"] == metrics["paired_requests"] == count
         assert metrics["completed"] == count
+        assert (
+            metrics["missing_prefill_request_ids"]
+            == metrics["missing_decode_request_ids"]
+            == []
+        )
         assert len(metrics["prefill"]) == num_prefill
         assert len(metrics["decode"]) == num_decode
         prefill = {stat["rid"]: stat for stat in runner.get_prefill_request_stats()}
@@ -165,10 +186,13 @@ def test_pd_disagg_runs_every_instance(
         assert len(prefill) == len(decode) == len(combined) == count
 
         assert [
-            combined[req.extra_args["rid"]]["kv_xfer_wave_tokens"] for req in dataset
+            combined[f"pd-{i}"]["kv_xfer_wave_tokens"] for i in range(count)
         ] == expected_waves
         for index, (req, arrival) in enumerate(zip(dataset, arrivals)):
-            rid = req.extra_args["rid"]
+            assert req.extra_args == {} and req.custom_params == {
+                "created_time": arrival
+            }
+            rid = f"pd-{index}"
             assert len(combined[rid]["gen_token_latencies"]) == output_length
             assert (
                 combined[rid]["prefill_instance"],

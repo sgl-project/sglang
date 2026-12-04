@@ -84,18 +84,18 @@ jobs:
       - name: Cache router policy build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: sgl-router
-          shared-key: "sglang-router-policy-cpu"
+          workspaces: tools/sglang-simulator/bindings/python
+          shared-key: "sglang-simulator-policy-cpu"
 
-      - name: Build and test offline router policies
+      - name: Build and test simulator policy binding
         timeout-minutes: 40
         env:
           UV_SYSTEM_PYTHON: "1"
           CARGO_BUILD_JOBS: "2"
         run: |
-          cargo test --locked --release --manifest-path sgl-router/Cargo.toml -p sgl-router --features offline --lib offline::tests
-          uv pip install ./sgl-router/bindings/python
-          python3 -c 'from sgl_router_policy import PyRouter; PyRouter()'
+          cargo test --locked --release --manifest-path tools/sglang-simulator/bindings/python/Cargo.toml --lib
+          uv pip install ./tools/sglang-simulator/bindings/python
+          python3 -c 'from sgl_router_policy import PyPolicy; PyPolicy()'
 
       - name: Prebuild HiCache native hash extension
         timeout-minutes: 5
@@ -123,9 +123,6 @@ jobs:
           python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
           python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
           python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_kv_waves.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_simulation_pd_transport.py
-          python3 -m pytest -q tools/sglang-simulator/test/test_pd_router.py
           python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 
       - name: Run PD CPU end-to-end tests
@@ -142,6 +139,6 @@ jobs:
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("pd-e2e.xml").findall(".//testcase")
-          assert len(cases) == 2, f"Expected two PD E2E cases, got {len(cases)}"
+          assert len(cases) == 5, f"Expected five xPyD E2E cases, got {len(cases)}"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases), "PD E2E must execute without skips or failures"
           PY

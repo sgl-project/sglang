@@ -134,9 +134,6 @@ jobs:
               - ".github/workflows/_pr-test-simulator-gpu.yml"
               - "benchmark/simulator/**/!(*.md)"
               - "tools/sglang-simulator/**/!(*.md)"
-              - "sgl-router/bindings/python/**"
-              - "sgl-router/src/offline.rs"
-              - "sgl-router/Cargo.{toml,lock}"
             multimodal_gen:
               - ".github/actions/**"
               - ".github/workflows/pr-test.yml"

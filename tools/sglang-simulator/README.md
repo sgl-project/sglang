@@ -118,7 +118,7 @@ The maintained tests define the supported first-version scope:
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
   real-SDK prefill/decode prediction and prefix reuse in SOL and SILICON modes.
 - [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
-  1P1D and 2P2D runs through the repository-level
+  1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 
 From `tools/sglang-simulator`:
@@ -325,22 +325,22 @@ finally:
 ```
 
 For several instances, pass a list of `ServerArgs` per role and optionally a
-`PDRouter`. Routing reuses the Rust policies and P/D selection chain of
-`sgl-router` directly, without starting a proxy. Install the optional binding
-from the same checkout first (this needs a Rust toolchain):
+`PDRouter`. The simulator-side `PyPolicy` binding calls public Rust policy APIs
+from the same checkout, without modifying `sgl-router`, joining its workspace,
+or starting a proxy. Install it first (Rust and protoc are required):
 
 ```bash
-uv pip install ./sgl-router/bindings/python
+uv pip install ./tools/sglang-simulator/bindings/python
 ```
 
-Prefill defaults to `round_robin` and also supports `random`, `power_of_two`,
-`load_based`, `session_aware`, `cache_aware`, `sticky`, `fused_score` and
-`score_policy`. Decode is configured separately, defaults to `power_of_two` and
-also supports `legacy_host_affinity`. Keyword arguments are the router's CLI
-flags in snake_case and go through its configuration checks. Removed gateway
-policies (`manual`, `bucket`, `consistent_hashing`, `prefix_hash`) and flags
-such as `cache_threshold` raise an error instead of silently falling back to
-another policy.
+Prefill defaults to `round_robin`; it also supports `random`, `power_of_two`
+and `load_based`. Decode defaults to its native `power_of_two` proposal and
+also supports `legacy_host_affinity`. For historical placement experiments,
+Decode may explicitly use the basic `round_robin`, `random` or `load_based`
+policy; these are simulator placement choices, not native Decode configurations.
+Unsupported policies and policy arguments raise instead of silently falling back.
+The binding reuses selection algorithms, not the complete online Router's
+capacity admission, cache-event stream, session expiry or service discovery.
 
 ```python
 from benchmark.simulator.pd_bench_runner import PDRouter
@@ -359,24 +359,30 @@ runner = PDDisaggBenchmarkRunner(
 role's load separately. Without completion times, the runner simulates the
 workload twice by default (`routing_rounds=2`) and estimates in-flight requests
 from the previous round; this is an offline iterative estimate, not live routing
-feedback. `sticky` and `session_aware` read their key from
-`custom_params["headers"]`, and sessions expire on the workload's
-`created_time`, not on the host's wall clock. HTTP and gRPC share the same
-selection semantics; token IDs come from the dataset.
+feedback. Policies use Router-local in-flight counts released by those completion
+events, not engine-reported token pressure. `routing_prefix` and
+`routing_engine_loads` are explicitly rejected rather than ignored. The native
+Random and Power-of-Two policies own their RNG. The runner's `seed` controls
+bootstrap IDs; `kv_transfer_config.seed` independently controls KV excursions.
+Neither controls the native policies' draws. Use recorded placement
+for deterministic, measurement-matched comparisons.
 
-Cache-aware routing requires an explicit snapshot in each request's
-`custom_params["routing_prefix"]`:
-`{"query_blocks": N, "matches": {prefill_url: matched_prefix_blocks}}`.
-Empty `matches` means a known cold cache; a missing snapshot raises, so the
-simulation never assumes hits. `custom_params["routing_engine_loads"]` may
-provide a full per-worker scheduler snapshot keyed by worker URL, with the
-fields of `offline.rs::EngineLoad`. Without it, policies use the router-local
-load fallback, as upstream does; a snapshot missing a worker or a required field
-raises. `fused_score` and `score_policy` need an explicit configuration such as
-`fuse="load_based=1.0"`; the `prefix_cache` score term needs the full KV event
-tree, which the snapshot interface does not provide, so it is rejected. Service
-discovery, health checks, static buckets, DP ranks and the network proxy are not
-simulated.
+`RecordedPDRouter` replays a mapping from request ID to `(prefill_index,
+decode_index)` in one pass. Every input ID must have exactly one valid assignment;
+missing IDs, duplicate requests and out-of-pool indices raise. It does not require
+the binding and does not claim that recorded routes match current native policies:
+
+```python
+from benchmark.simulator.pd_bench_runner import RecordedPDRouter
+
+router = RecordedPDRouter({"pd-0": (0, 0), "pd-1": (1, 2)})
+runner = PDDisaggBenchmarkRunner(prefill_args, decode_args, router=router)
+```
+
+The benchmark supplies position-based IDs (`pd-0`, `pd-1`, ...) when request IDs
+are absent, avoiding collisions with explicit IDs. It does not modify the input
+dataset. Supply unique, stable IDs in `extra_args["rid"]` when replaying externally
+recorded placement.
 
 The run has two passes with a transfer step between them:
 
@@ -408,6 +414,12 @@ the waves were built from. Each request statistic also carries
 `kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`, and
 `kv_xfer_wave_tokens`. Exported request times stay on the workload's timeline;
 aggregate duration and throughput are measured from the first arrival.
+`prefill_rebased` counts requests passed to Decode with a Prefill end time;
+`paired_requests` requires records from both stages. The result reports
+`missing_prefill_request_ids` and `missing_decode_request_ids` separately.
+Requests without a Prefill end time are not sent to Decode. A failed or cancelled
+pass cancels and drains sibling instance and request tasks before returning the
+original exception, so they cannot continue into a later benchmark.
 
 Requirements:
 
@@ -431,8 +443,8 @@ configuration:
 
 ```json
 "kv_transfer_config": {
-  "network": "EXAMPLE_RDMA",
-  "network_profiles": "../network_profiles/example_profiles.json",
+  "network": "EXAMPLE",
+  "network_profiles": {"EXAMPLE": {"alpha_us": 100, "bandwidth_gbps": 10}},
   "seed": 0
 }
 ```
@@ -456,13 +468,10 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 Without `kv_transfer_config`, decode starts as soon as prefill finishes. An
 unknown network or an invalid value raises an error.
 
-No profiles are bundled, because fitted values describe the hardware, model
-and parallelism they were measured on.
-[`examples/network_profiles/example_profiles.json`](examples/network_profiles/example_profiles.json)
-shows the format with made-up values, and
-[`examples/sim_configs/pd_ml.json`](examples/sim_configs/pd_ml.json) uses it;
-replace its predictor paths with bundles trained for your deployment. A profile
-file maps each network name to:
+No fitted profiles are bundled, because they describe the hardware, model
+and parallelism they were measured on. The values above are made up, not an
+accuracy calibration. Supply your own profile mapping or JSON file and predictor
+bundles trained for your deployment. A profile file maps each network name to:
 
 | Key | Meaning |
 |---|---|
@@ -525,7 +534,18 @@ python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
 ```
 
 Run each file as a separate pytest command because the runner test installs
-process-global simulator hooks and state.
+process-global simulator hooks and state. PD unit contracts are grouped in one
+module, with actual scheduler handoff checked separately by all five E2E cases:
+
+```bash
+uv pip install ./tools/sglang-simulator/bindings/python
+python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
+```
+
+Keep the existing offline/blocking compatibility suite enabled as well. These
+software-contract tests do not establish timing accuracy for other deployments
+or equivalence to the complete production Router.
 
 Run repository checks before submitting:
 

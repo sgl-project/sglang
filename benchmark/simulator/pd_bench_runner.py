@@ -1,16 +1,15 @@
 """In-process benchmark runner for prefill/decode disaggregation."""
 
-import asyncio
 import heapq
-import json
 import math
 import random
 from dataclasses import asdict, replace
+from itertools import count
 from typing import Optional, Sequence, Union
 
 import numpy as np
 from sglang_simulator.compat import validate_pd_simulation_mode
-from sglang_simulator.dataset import BaseDataset, SimpleDataset
+from sglang_simulator.dataset import BaseDataset, GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
@@ -21,6 +20,7 @@ from sglang_simulator.utils.logger import get_logger
 from benchmark.simulator.bench_runner import (
     SGLANG_SIMULATOR_OUTPUT_DIR,
     SGLangBenchmarkRunner,
+    _gather_with_cleanup,
 )
 from sglang.srt.server_args import ServerArgs
 
@@ -40,7 +40,7 @@ def _router_bindings():
     except ImportError as error:
         raise ImportError(
             "PD routing requires sgl-router-policy built from "
-            "this checkout's sgl-router/bindings/python."
+            "this checkout's tools/sglang-simulator/bindings/python."
         ) from error
     return sgl_router_policy
 
@@ -68,29 +68,14 @@ class _InstancePool:
 
 
 class PDRouter:
-    """Pick a prefill and a decode instance per request with sgl-router policies.
+    """Choose P/D workers with public Rust policies and offline completion loads.
 
-    Policy arguments are the router's CLI flags in snake_case; removed gateway
-    flags are rejected. Decode defaults to ``power_of_two`` and also supports
-    ``legacy_host_affinity``. HTTP and gRPC share the same selection semantics;
-    instances are identified by HTTP URLs and token IDs come from the dataset.
-    ``end_times`` maps rid to a completion time, or to per-role
-    ``{"prefill": ..., "decode": ...}`` times. Without them, the benchmark
-    estimates in-flight load from the completion events of the previous round.
+    Online capacity admission, cache events and session expiry are not replayed.
+    Decode round_robin/random/load_based are explicit simulator placement choices.
     """
 
-    POLICIES = (
-        "round_robin",
-        "random",
-        "power_of_two",
-        "load_based",
-        "session_aware",
-        "cache_aware",
-        "sticky",
-        "fused_score",
-        "score_policy",
-    )
-    DECODE_POLICIES = ("power_of_two", "legacy_host_affinity")
+    POLICIES = ("round_robin", "random", "power_of_two", "load_based")
+    DECODE_POLICIES = POLICIES + ("legacy_host_affinity",)
 
     def __init__(
         self,
@@ -107,11 +92,11 @@ class PDRouter:
             raise ValueError(f"Unknown connection {connection!r}: http or grpc")
         if prefill_policy not in self.POLICIES:
             raise ValueError(
-                f"Unsupported sgl-router prefill policy: {prefill_policy}; old gateway policies must be migrated"
+                f"Unsupported thin prefill policy: {prefill_policy}; expected {self.POLICIES}"
             )
         if decode_policy not in self.DECODE_POLICIES:
             raise ValueError(
-                f"Unsupported sgl-router decode policy: {decode_policy}; expected {self.DECODE_POLICIES}"
+                f"Unsupported thin decode policy: {decode_policy}; expected {self.DECODE_POLICIES}"
             )
         self.prefill_policy = prefill_policy
         self.decode_policy = decode_policy
@@ -119,24 +104,17 @@ class PDRouter:
         self.end_times = end_times
         self.prefill_urls = list(prefill_urls) if prefill_urls is not None else None
         self.decode_urls = list(decode_urls) if decode_urls is not None else None
-        self.policy_args = policy_args
-        self._args = []
-        for name, value in policy_args.items():
-            flag = "--" + name.replace("_", "-")
-            if isinstance(value, bool):
-                if value:
-                    self._args.append(flag)
-                else:
-                    raise ValueError(f"Omit {name} instead of passing False")
-            elif isinstance(value, (list, tuple)):
-                self._args.extend((flag, ",".join(map(str, value))))
-            else:
-                self._args.extend((flag, str(value)))
+        if policy_args:
+            raise ValueError(
+                f"Thin policy binding does not accept policy arguments: {sorted(policy_args)}"
+            )
         self._new_router()
 
     def _new_router(self):
-        return _router_bindings().PyRouter(
-            self.prefill_policy, self.decode_policy, self._args
+        bindings = _router_bindings()
+        return (
+            bindings.PyPolicy(self.prefill_policy, "prefill"),
+            bindings.PyPolicy(self.decode_policy, "decode"),
         )
 
     @staticmethod
@@ -156,36 +134,76 @@ class PDRouter:
         num_decode: int,
         end_times: Optional[dict] = None,
     ) -> list[tuple[int, int]]:
-        """Route in arrival order from fresh policy state; load and sessions carry across requests."""
-        router = self._new_router()
+        """Use fresh policies per round and per-role in-flight loads in arrival order."""
+        p_policy, d_policy = self._new_router()
         prefill = self._pool(self.prefill_urls, num_prefill, "prefill")
         decode = self._pool(self.decode_urls, num_decode, "decode")
         end_times = self.end_times if end_times is None else end_times
         end_times = end_times or {}
+        urls = prefill.urls + decode.urls
+        if len(set(urls)) != len(urls):
+            raise ValueError("Duplicate worker URL across PD pools")
         pairs = []
+        previous_arrival = 0.0
         for req in requests:
             arrival = float(req.custom_params.get("created_time", 0))
+            if not math.isfinite(arrival) or arrival < previous_arrival:
+                raise ValueError(
+                    "created_time must be finite, non-negative and non-decreasing"
+                )
+            previous_arrival = arrival
+            if any(
+                req.custom_params.get(key) is not None
+                for key in ("routing_prefix", "routing_engine_loads")
+            ):
+                raise ValueError(
+                    "Thin policies do not replay routing_prefix or routing_engine_loads"
+                )
             end = end_times.get(req.extra_args.get("rid"))
-            request = {
-                "created_time": arrival,
-                "input_length": req.input_length,
-                "output_length": req.output_length,
-                "tokens": list(req.token_ids) if req.token_ids is not None else None,
-                "headers": req.custom_params.get("headers") or {},
-                "prefix": req.custom_params.get("routing_prefix"),
-                "engine_loads": req.custom_params.get("routing_engine_loads"),
-            }
-            p, d = router.route(
-                prefill.snapshot(arrival),
-                decode.snapshot(arrival),
-                json.dumps(request, allow_nan=False),
-            )
+            p = p_policy.select_worker(prefill.snapshot(arrival))
+            d = d_policy.select_worker(decode.snapshot(arrival), prefill.urls[p])
             prefill.dispatched(
                 p, arrival, end.get("prefill") if isinstance(end, dict) else end
             )
             decode.dispatched(
                 d, arrival, end.get("decode") if isinstance(end, dict) else end
             )
+            pairs.append((p, d))
+        return pairs
+
+
+class RecordedPDRouter:
+    """Replay explicit P/D placement by rid without claiming native Router behavior."""
+
+    end_times = {}
+
+    def __init__(self, routes: dict[str, tuple[int, int]]):
+        self.routes = dict(routes)
+
+    def assign(self, requests, num_prefill, num_decode, end_times=None):
+        if num_prefill < 1 or num_decode < 1:
+            raise ValueError("PD pools must be non-empty")
+        pairs = []
+        seen = set()
+        for req in requests:
+            rid = req.extra_args.get("rid")
+            if rid is None or rid in seen or rid not in self.routes:
+                raise ValueError(
+                    f"Missing, duplicate or unrecorded request id: {rid!r}"
+                )
+            seen.add(rid)
+            pair = self.routes[rid]
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"Invalid P/D assignment for {rid}: {pair!r}")
+            p, d = pair
+            if (
+                type(p) is not int
+                or type(d) is not int
+                or not (0 <= p < num_prefill and 0 <= d < num_decode)
+            ):
+                raise ValueError(
+                    f"P/D assignment outside the instance pools for {rid}: {pair!r}"
+                )
             pairs.append((p, d))
         return pairs
 
@@ -218,17 +236,33 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         validate_pd_simulation_mode()
         if routing_rounds < 1:
             raise ValueError("routing_rounds must be >= 1")
-        self.router = router or PDRouter()
+        prefill_args = _as_list(prefill_server_args)
+        decode_args = _as_list(decode_server_args)
+        self.router = router if router is not None else PDRouter()
         base_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
+        self.prefill_runners = []
+        self.decode_runners = []
+        self._shutdown = False
         # Separate directories: every instance writes its own request.jsonl.
-        self.prefill_runners = [
-            SGLangBenchmarkRunner(args, output_dir=f"{base_dir}/prefill_{index}")
-            for index, args in enumerate(_as_list(prefill_server_args))
-        ]
-        self.decode_runners = [
-            SGLangBenchmarkRunner(args, output_dir=f"{base_dir}/decode_{index}")
-            for index, args in enumerate(_as_list(decode_server_args))
-        ]
+        try:
+            for role, args_list, runners in (
+                ("prefill", prefill_args, self.prefill_runners),
+                ("decode", decode_args, self.decode_runners),
+            ):
+                for index, args in enumerate(args_list):
+                    runners.append(
+                        SGLangBenchmarkRunner(
+                            args, output_dir=f"{base_dir}/{role}_{index}"
+                        )
+                    )
+        except BaseException:
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception(
+                    "Failed to shut down PD instances after a startup error"
+                )
+            raise
         self.routing_rounds = routing_rounds
         self._rng = random.Random(seed)
         self.routes = {}
@@ -236,7 +270,6 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         self.prefill_stats = {}
         self.decode_stats = {}
         self.request_stats = []
-        self._shutdown = False
 
     def assign_bootstrap_endpoints(self, dataset: BaseDataset) -> None:
         """Give every request one bootstrap room for both passes, as PD needs."""
@@ -346,21 +379,20 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         )
         return len(self.transfers)
 
-    def carry_prefill_end_to_decode(self, dataset: BaseDataset) -> int:
-        """Move each request's clock to the end of its own prefill.
-
-        Returns the number of requests that were re-based, so a caller can tell
-        a silent pairing failure from a genuinely empty run.
-        """
-        rebased = 0
+    def carry_prefill_end_to_decode(
+        self, dataset: BaseDataset
+    ) -> tuple[list[GenericRequest], list[str]]:
+        """Rebase Decode inputs and report the IDs without a Prefill end time."""
+        ready, missing = [], []
         for req in dataset:
-            stat = self.prefill_stats.get(req.extra_args.get("rid"))
+            rid = req.extra_args["rid"]
+            stat = self.prefill_stats.get(rid)
             if stat is None or "last_event_time" not in stat:
+                missing.append(rid)
                 continue
-            # Decode holds the request for the unhidden transfer on top of this.
             req.custom_params["created_time"] = float(stat["last_event_time"])
-            rebased += 1
-        return rebased
+            ready.append(req)
+        return ready, missing
 
     def _run_pass(
         self,
@@ -382,7 +414,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             return [None] * len(runners), {}
 
         async def run_all():
-            return await asyncio.gather(
+            return await _gather_with_cleanup(
                 *(
                     runners[index].async_benchmark(config, SimpleDataset(reqs=reqs))
                     for index, reqs in jobs
@@ -412,17 +444,41 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         return metrics, stats
 
     def benchmark(self, benchmark_config: BenchmarkConfig, dataset: BaseDataset):
-        self.assign_bootstrap_endpoints(dataset)
-        for index, req in enumerate(dataset):
-            # Pairs the passes: request.jsonl is in completion order, not ours.
-            req.extra_args.setdefault("rid", f"pd-{index}")
-        # The passes move each request's clock; give the caller its dataset back.
-        original = [dict(req.custom_params) for req in dataset]
-        try:
-            return self._benchmark_rounds(benchmark_config, dataset)
-        finally:
-            for req, params in zip(dataset, original):
-                req.custom_params = params
+        # A dataset may return the same record twice. Each occurrence owns its
+        # request ID, bootstrap metadata and simulated timestamps for both passes.
+        requests = [
+            replace(
+                req,
+                token_ids=None if req.token_ids is None else list(req.token_ids),
+                extra_args=dict(req.extra_args),
+                custom_params=dict(req.custom_params),
+            )
+            for req in dataset
+        ]
+        reserved = set()
+        for req in requests:
+            rid = req.extra_args.get("rid")
+            if rid is None:
+                continue
+            if not isinstance(rid, str) or not rid:
+                raise ValueError(f"PD request id must be a non-empty string: {rid!r}")
+            if rid in reserved:
+                raise ValueError(f"Duplicate PD request id: {rid!r}")
+            reserved.add(rid)
+
+        # Reserve the usual position-based IDs and use a separate range only
+        # when an explicit caller ID collides with one of them.
+        spare = count(len(requests))
+        for index, req in enumerate(requests):
+            if req.extra_args.get("rid") is None:
+                rid = f"pd-{index}"
+                while rid in reserved:
+                    rid = f"pd-{next(spare)}"
+                req.extra_args["rid"] = rid
+
+        workload = SimpleDataset(reqs=requests)
+        self.assign_bootstrap_endpoints(workload)
+        return self._benchmark_rounds(benchmark_config, workload)
 
     def _benchmark_rounds(
         self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
@@ -491,20 +547,24 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 len(dataset),
             )
 
-        rebased = self.carry_prefill_end_to_decode(dataset)
-        if rebased != len(dataset):
-            logger.warning(
-                "PD pairing incomplete: %d of %d requests carried a prefill end "
-                "time into the decode pass.",
-                rebased,
-                len(dataset),
-            )
-
+        decode_requests, missing_prefill = self.carry_prefill_end_to_decode(dataset)
+        decode_dataset = SimpleDataset(reqs=decode_requests)
         logger.info("PD pass 2/2: %d decode instance(s)", len(self.decode_runners))
         decode_metrics, self.decode_stats = self._run_pass(
-            self.decode_runners, 1, config, dataset
+            self.decode_runners, 1, config, decode_dataset
         )
-        self.request_stats = self.build_combined_request_stats(dataset)
+        missing_decode = [
+            req.extra_args["rid"]
+            for req in decode_dataset
+            if req.extra_args["rid"] not in self.decode_stats
+        ]
+        if missing_prefill or missing_decode:
+            logger.warning(
+                "PD pairing incomplete: %d missing Prefill, %d missing Decode.",
+                len(missing_prefill),
+                len(missing_decode),
+            )
+        self.request_stats = self.build_combined_request_stats(decode_dataset)
         # Aggregate metrics start at the first arrival; the stats themselves keep
         # the workload timeline that routing feedback reads.
         origin = min((stat.created_time for stat in self.request_stats), default=0.0)
@@ -520,7 +580,10 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             **combined_metrics,
             "prefill": prefill_metrics,
             "decode": decode_metrics,
-            "paired_requests": rebased,
+            "prefill_rebased": len(decode_requests),
+            "paired_requests": len(self.request_stats),
+            "missing_prefill_request_ids": missing_prefill,
+            "missing_decode_request_ids": missing_decode,
         }
 
     def get_request_stats(self) -> list[dict]:
@@ -542,7 +605,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             return
         self._shutdown = True
         errors = []
-        for runner in self.prefill_runners + self.decode_runners:
+        for runner in reversed(self.prefill_runners + self.decode_runners):
             try:
                 runner.shutdown()
             except Exception as error:

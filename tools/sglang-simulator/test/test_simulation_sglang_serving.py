@@ -155,33 +155,6 @@ def test_benchmark(config_name, tmp_path):
     assert_decode_metrics(metrics)
 
 
-def test_launcher_import_defers_runtime_platform_resolution():
-    # An explicit platform name need not be registered just to probe defaults.
-    # Actually starting the runtime will still validate that platform.
-    env = os.environ.copy()
-    env.pop("SGLANG_USE_CPU_ENGINE", None)
-    env.update(CUDA_VISIBLE_DEVICES="", SGLANG_PLATFORM="custom")
-    sim_src = Path(__file__).parent.parent / "src"
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(sim_src), str(SGLANG_ROOT / "python"), env.get("PYTHONPATH", "")]
-    )
-    script = (
-        "import sys\n"
-        "from sglang_simulator.simulation.sglang import launch_server, disaggregation\n"
-        "assert 'sglang.srt.disaggregation.utils' not in sys.modules\n"
-        "assert not disaggregation._TRANSPORT_HOOKS_INSTALLED\n"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
 def test_timestamp_trace(tmp_path):
     runner = SGLangServingRunner(SIM_CONFIGS["replay"], tmp_path)
     try:

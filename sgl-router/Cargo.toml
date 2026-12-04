@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "sgl-kv-indexer", "bindings/python"]
+members = [".", "sgl-kv-indexer"]
 
 [package]
 name = "sgl-router"
@@ -111,7 +111,6 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 
 [features]
 default = []
-offline = []
 fips = ["dep:aws-lc-rs", "dep:rustls"]
 
 [dev-dependencies]

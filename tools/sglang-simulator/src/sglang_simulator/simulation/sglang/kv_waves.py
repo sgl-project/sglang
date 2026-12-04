@@ -40,12 +40,15 @@ def resolve_wave_options(
     bytes_per_token: float,
 ) -> WaveOptions:
     serving_chunks = chunked_prefill_size is not None and chunked_prefill_size > 0
+    bootstrap_alpha_s = float(kv_transfer_config.get("bootstrap_alpha_s", 0.0))
+    if not math.isfinite(bootstrap_alpha_s) or bootstrap_alpha_s < 0:
+        raise ValueError("bootstrap_alpha_s must be finite and non-negative")
     return WaveOptions(
         enabled=serving_chunks
         and bool(kv_transfer_config.get("chunked_prefill", True)),
         page_size=max(int(page_size), 1),
         bytes_per_token=float(bytes_per_token),
-        bootstrap_alpha_s=float(kv_transfer_config.get("bootstrap_alpha_s", 0.0)),
+        bootstrap_alpha_s=bootstrap_alpha_s,
     )
 
 
@@ -218,6 +221,13 @@ def schedule_transfers(
                 excursion = estimator.est_excursion(
                     wave.nbytes, req_id=req_id, wave_index=wave.wave_index
                 )
+                work = service - alpha + excursion
+                if not math.isfinite(now + alpha) or not math.isfinite(
+                    now + alpha + work
+                ):
+                    raise ValueError(
+                        f"Non-finite KV transfer time for request {req_id!r}; check the network profile"
+                    )
                 in_flight.append(
                     _InFlight(
                         queue=queue,
@@ -227,7 +237,7 @@ def schedule_transfers(
                         data_start=now + alpha,
                         service=service,
                         excursion=excursion,
-                        work=service - alpha + excursion,
+                        work=work,
                     )
                 )
                 free[queue] -= 1
@@ -315,7 +325,11 @@ def plan_kv_transfers(
             continue
         if p_index not in options:
             layout = kv_layouts[p_index]
-            if not layout or layout["bytes_per_token"] <= 0:
+            if (
+                not layout
+                or not math.isfinite(layout["bytes_per_token"])
+                or layout["bytes_per_token"] <= 0
+            ):
                 raise RuntimeError(
                     f"Prefill instance {p_index} reported no KV cache layout, "
                     f"so KV transfers cannot be sized: {layout!r}"

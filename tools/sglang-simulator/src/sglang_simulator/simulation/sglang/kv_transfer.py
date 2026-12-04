@@ -6,6 +6,7 @@ profile in the ``network_profiles`` JSON file; explicit keys override a profile.
 
 import hashlib
 import json
+import math
 import random
 from typing import Optional
 
@@ -46,8 +47,16 @@ def _cumulative(pmf: dict) -> list:
     """Turn {value: probability} into a sorted, normalised CDF."""
     items = sorted((float(value), float(prob)) for value, prob in pmf.items())
     total = sum(prob for _, prob in items)
-    if not items or total <= 0 or any(value < 0 or prob < 0 for value, prob in items):
-        raise ValueError(f"Distribution must contain non-negative values: {pmf}")
+    if (
+        not math.isfinite(total)
+        or total <= 0
+        or any(
+            not math.isfinite(value) or value < 0 or prob < 0 for value, prob in items
+        )
+    ):
+        raise ValueError(
+            "excursion magnitude_s must have finite non-negative values and weights with a positive finite sum"
+        )
     cdf, running = [], 0.0
     for value, prob in items:
         running += prob / total
@@ -63,7 +72,7 @@ class _ExcursionBand:
                 "and a `magnitude_s` distribution."
             )
         self.max_bytes = float(config.get("max_bytes", float("inf")))
-        if self.max_bytes <= 0:
+        if math.isnan(self.max_bytes) or self.max_bytes <= 0:
             raise ValueError("Excursion max_bytes must be positive")
         self.probability = float(config["probability"])
         if not 0.0 <= self.probability <= 1.0:
@@ -92,8 +101,16 @@ class _ExcursionModel:
         # Fitted distributions are dominated by first waves; this scales later
         # waves to their measured mean.
         self.later_wave_exc_scale = float(config.get("later_wave_exc_scale", 1.0))
-        if self.later_wave_exc_scale < 0:
-            raise ValueError("later_wave_exc_scale must be non-negative")
+        if (
+            not math.isfinite(self.later_wave_exc_scale)
+            or self.later_wave_exc_scale < 0
+        ):
+            raise ValueError("later_wave_exc_scale must be finite and non-negative")
+        if any(
+            not math.isfinite(band.cdf[-1][0] * self.later_wave_exc_scale)
+            for band in self.bands
+        ):
+            raise ValueError("later_wave_exc_scale overflows the excursion magnitude_s")
 
     def sample(self, nbytes: int, req_id: str, wave_index: int) -> float:
         rng = self._req_rngs.get(req_id)
@@ -122,8 +139,8 @@ class KVTransferEstimator:
         config = _resolve(config)
         self.network = config.get("network")
         self.alpha = float(config.get("alpha_us", 0.0)) * 1e-6
-        if self.alpha < 0:
-            raise ValueError("alpha_us must be non-negative")
+        if not math.isfinite(self.alpha) or self.alpha < 0:
+            raise ValueError("alpha_us must be finite and non-negative")
         if config.get("bandwidth_gbps") is not None:
             self.bandwidth = float(config["bandwidth_gbps"]) * 1e9
             self.bandwidth_source = "config"
@@ -136,8 +153,8 @@ class KVTransferEstimator:
                 "KV transfer bandwidth is not configured: set "
                 "kv_transfer_config.bandwidth_gbps or name a `network`."
             )
-        if self.bandwidth <= 0:
-            raise ValueError("KV transfer bandwidth must be positive")
+        if not math.isfinite(self.bandwidth) or self.bandwidth <= 0:
+            raise ValueError("KV transfer bandwidth must be finite and positive")
         excursion = config.get("excursion")
         self.excursion = (
             _ExcursionModel(excursion, seed=int(config.get("seed", 0)))

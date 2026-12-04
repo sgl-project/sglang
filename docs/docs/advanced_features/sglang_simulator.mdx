@@ -17,8 +17,7 @@ The simulator supports:
 - synthetic request rates, ShareGPT workloads, and timestamped Autobench traces;
 - OFFLINE logical-time simulation and BLOCKING wall-clock replay;
 - AISimulate, ML, and replay latency predictors;
-- SGLang prefix caching and [HiCache](/docs/advanced_features/hicache);
-- prefill-decode disaggregation across one or more prefill and decode instances with modelled KV transfer time, through the Python runner API; and
+- SGLang prefix caching and [HiCache](/docs/advanced_features/hicache); and
 - serving-compatible TTFT, TPOT, ITL, throughput, and cache-hit metrics.
 
 ## Install from the SGLang repository
@@ -90,10 +89,4 @@ The output directory contains:
 - `request.jsonl`: per-request timing and cache information; and
 - `iteration.jsonl`: scheduler batch composition and predicted iteration latency.
 
-Use a unique output directory for each run so metrics from separate experiments are not mixed.
-
-## Simulate prefill-decode disaggregation
-
-`benchmark/simulator/pd_bench_runner.py` routes each request of a workload to a prefill and a decode instance, runs it on the prefill instances and then on the decode instances, models each request's KV transfer between the two passes, and reports client-visible TTFT and TPOT. No KV cache moves between the instances. PD simulation supports only the default `OFFLINE` mode and rejects `BLOCKING`; non-PD simulation still supports both. CPU simulation swaps in no-network transfer hooks and never initializes a Mooncake engine, so it needs neither Mooncake, GPU drivers nor RDMA devices. Routing reuses the current `sgl-router` policies through the optional `sgl-router-policy` binding; install it from the same checkout with `uv pip install ./sgl-router/bindings/python`. The source README documents the runner, the `kv_transfer_config` fields, and the network profile file format.
-
-See the [SGLang Simulator source README](https://github.com/sgl-project/sglang/tree/main/tools/sglang-simulator) for simulator configuration fields, predictor examples, and maintained tests.
+Use a unique output directory for each run so metrics from separate experiments are not mixed. See the [SGLang Simulator source README](https://github.com/sgl-project/sglang/tree/main/tools/sglang-simulator) for simulator configuration fields, predictor examples, and maintained tests.
