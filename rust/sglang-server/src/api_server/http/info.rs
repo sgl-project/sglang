@@ -634,7 +634,20 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         Ok(info) => info,
         Err(resp) => return resp,
     };
-    match info.to_json().and_then(|body| serde_json::to_vec(&body)) {
+    // Python reports its chat layer's `supports_inline_system`; sgl-router's
+    // /v1/messages and /v1/responses read it to place inline system turns.
+    let supports_inline_system = state
+        .chat_formatter
+        .as_ref()
+        .is_some_and(|formatter| formatter.supports_inline_system());
+    match info
+        .to_json()
+        .map(|mut body| {
+            body["supports_inline_system"] = supports_inline_system.into();
+            body
+        })
+        .and_then(|body| serde_json::to_vec(&body))
+    {
         Ok(json) => (StatusCode::OK, [("content-type", "application/json")], json).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "server_info: shaping failed");
@@ -1446,6 +1459,8 @@ mod tests {
             Some(uuid::Version::Random)
         );
         assert_eq!(body["frontend"], "rust");
+        // No chat template in this state: nothing renders an inline system turn.
+        assert_eq!(body["supports_inline_system"], false);
         assert_eq!(
             body["internal_states"][0]["rust_mm_transport"]["inline_features"],
             3

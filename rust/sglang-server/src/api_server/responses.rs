@@ -699,12 +699,15 @@ fn merge_consecutive_assistant(messages: Vec<Value>) -> Vec<Value> {
     merged
 }
 
-/// Python's `_construct_input_messages`, with every system message merged
-/// into one leading system message (the chat encoders without inline
-/// system support), as Python does for them.
+/// Python's `_construct_input_messages`. For a template without inline
+/// system support (`inline_system` false) every system message is merged into
+/// one leading system message; otherwise they stay in place, which keeps the
+/// history prefix when a later instruction is appended. `inline_system` is
+/// asked only when merging would change the messages.
 fn chat_messages(
     input: Option<&str>,
     instructions: Option<&str>,
+    inline_system: impl FnOnce() -> bool,
 ) -> Result<Vec<Value>, ResponsesFailure> {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(instructions) = instructions.filter(|i| !i.is_empty()) {
@@ -733,6 +736,15 @@ fn chat_messages(
         }
     }
     let messages = merge_consecutive_assistant(messages);
+    let is_system = |message: &Value| message["role"] == "system";
+    let merge_changes = messages.iter().filter(|m| is_system(m)).count() > 1
+        || messages.iter().skip(1).any(is_system)
+        || messages
+            .first()
+            .is_some_and(|m| is_system(m) && !m["content"].is_string());
+    if !merge_changes || inline_system() {
+        return Ok(messages);
+    }
     let mut system: Vec<String> = Vec::new();
     let mut rest: Vec<Value> = Vec::new();
     for message in messages {
@@ -914,7 +926,14 @@ impl Responses<'_> {
             .iter()
             .any(|include| include == "reasoning.encrypted_content");
 
-        let messages = chat_messages(request.input.as_deref(), request.instructions.as_deref())?;
+        let messages = chat_messages(
+            request.input.as_deref(),
+            request.instructions.as_deref(),
+            || {
+                self.chat_formatter
+                    .is_some_and(ChatFormatter::supports_inline_system)
+            },
+        )?;
         let (text_echo, json_schema) = json_schema_from_text(request.text.as_deref())?;
         // Python passes `reasoning.effort` only when `reasoning` was sent;
         // its default is then "medium".
@@ -2010,6 +2029,41 @@ fn phase_buffered(
 mod tests {
     use super::*;
 
+    /// For a template with inline-system support, `instructions` and later
+    /// system or developer items stay in place, as Python keeps them; the
+    /// support check runs only when merging would change the messages.
+    #[test]
+    fn inline_system_turns_stay_in_place_when_the_template_renders_them() {
+        let input = serde_json::json!([
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+            {"role": "developer", "content": "now in French"},
+            {"role": "user", "content": "how are you?"},
+        ])
+        .to_string();
+        let roles = |messages: &[Value]| -> Vec<String> {
+            messages
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let kept = chat_messages(Some(&input), Some("answer well"), || true).unwrap();
+        assert_eq!(roles(&kept), ["system", "system", "user", "system", "user"]);
+        assert_eq!(kept[0]["content"], "answer well");
+        let merged = chat_messages(Some(&input), Some("answer well"), || false).unwrap();
+        assert_eq!(roles(&merged), ["system", "user", "user"]);
+        assert_eq!(
+            merged[0]["content"],
+            "answer well\n\nbe brief\n\nDeveloper instructions:\nnow in French"
+        );
+        // One leading string system message: nothing to merge, nothing asked.
+        let plain = chat_messages(Some(r#""hi""#), Some("be brief"), || {
+            panic!("inline-system support asked without anything to merge")
+        })
+        .unwrap();
+        assert_eq!(roles(&plain), ["system", "user"]);
+    }
+
     /// Python's input-item rules: a string is one user turn; `instructions`
     /// lead as system; developer turns are labeled; function calls and
     /// their outputs become assistant tool calls and tool turns; a reasoning
@@ -2017,7 +2071,7 @@ mod tests {
     /// item type is refused with Python's message.
     #[test]
     fn input_items_convert_like_python() {
-        let messages = chat_messages(Some(r#""hi""#), Some("be brief")).unwrap();
+        let messages = chat_messages(Some(r#""hi""#), Some("be brief"), || false).unwrap();
         assert_eq!(
             messages,
             vec![
@@ -2034,7 +2088,7 @@ mod tests {
             {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{\"x\": 1}"},
             {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "42"}]}
         ]);
-        let messages = chat_messages(Some(&input.to_string()), None).unwrap();
+        let messages = chat_messages(Some(&input.to_string()), None, || false).unwrap();
         assert_eq!(
             messages[0],
             json!({"role": "system", "content": "Developer instructions:\ndev rules"})
@@ -2059,7 +2113,8 @@ mod tests {
             messages[3],
             json!({"role": "tool", "tool_call_id": "call_1", "content": "42"})
         );
-        let error = chat_messages(Some(r#"[{"type": "web_search_call"}]"#), None).unwrap_err();
+        let error =
+            chat_messages(Some(r#"[{"type": "web_search_call"}]"#), None, || false).unwrap_err();
         assert_eq!(
             error.message,
             "Unsupported Responses API input item type: \"web_search_call\" None"

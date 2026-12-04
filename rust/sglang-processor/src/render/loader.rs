@@ -406,6 +406,29 @@ mod tests {
         );
     }
 
+    /// Python's `detect_inline_system_support`: a template that renders a
+    /// later system turn supports it; one that drops or raises on it does not.
+    #[test]
+    fn inline_system_support_follows_the_template() {
+        let formatter = |chat_template: &str| {
+            ChatFormatter::from_tokenizer_config(&serde_json::json!({
+                "chat_template": chat_template
+            }))
+            .unwrap()
+        };
+        let every_turn = "{% for m in messages %}<|im_start|>{{ m.role }}\n\
+                          {{ m.content }}<|im_end|>\n{% endfor %}";
+        let leading_only = "{% for m in messages %}{% if m.role != 'system' or loop.first %}\
+                            <|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
+                            {% endif %}{% endfor %}";
+        let raises = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}\
+                      {{ raise_exception('System message must be first.') }}{% endif %}\
+                      <|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}";
+        assert!(formatter(every_turn).supports_inline_system());
+        assert!(!formatter(leading_only).supports_inline_system());
+        assert!(!formatter(raises).supports_inline_system());
+    }
+
     /// A template that raises on a developer turn keeps raising, as in Python,
     /// rather than rendering it as the system turn Dynamo would fold it into.
     #[test]
