@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
+import re
+import subprocess
+import threading
 from typing import Any, Callable, Dict, List, Sequence, TypeVar
 
 import torch
 
 F = TypeVar("F", bound=Callable[..., Any])
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 
 def should_run_full_tests() -> bool:
@@ -51,6 +57,51 @@ def cache_once(fn: F) -> F:
         return result_map[key]
 
     return wrapper  # type: ignore
+
+
+# parallel_compile can reach architecture detection from several worker threads.
+_ROCM_GCN_ARCH: str | None = None
+_ROCM_GCN_ARCH_LOCK = threading.Lock()
+
+
+def rocm_gcn_arch_name() -> str:
+    global _ROCM_GCN_ARCH
+    if _ROCM_GCN_ARCH is not None:
+        return _ROCM_GCN_ARCH
+    with _ROCM_GCN_ARCH_LOCK:
+        if _ROCM_GCN_ARCH is None:
+            _ROCM_GCN_ARCH = _detect_rocm_gcn_arch_name()
+        return _ROCM_GCN_ARCH
+
+
+def _detect_rocm_gcn_arch_name() -> str:
+    try:
+        device = torch.cuda.current_device()
+        return str(torch.cuda.get_device_properties(device).gcnArchName)
+    except Exception as error:
+        device_error = error
+        try:
+            output = subprocess.check_output(
+                ["rocminfo"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as rocminfo_error:
+            raise RuntimeError(
+                "Cannot detect the ROCm architecture with PyTorch "
+                f"({device_error}) or rocminfo ({rocminfo_error})"
+            ) from rocminfo_error
+
+    match = re.search(r"^\s*Name:\s+(gfx[0-9a-zA-Z]+)\s*$", output, re.MULTILINE)
+    if match is None:
+        raise RuntimeError("rocminfo reported no gfx architecture")
+    logger.warning(
+        "PyTorch ROCm device query failed (%s); using %s from rocminfo.",
+        device_error,
+        match.group(1),
+    )
+    return match.group(1)
 
 
 @functools.lru_cache(maxsize=None)

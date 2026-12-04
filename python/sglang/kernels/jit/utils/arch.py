@@ -21,6 +21,7 @@ from sglang.kernels.jit.utils.common import (
     is_hip_runtime,
     is_musa_runtime,
     is_sail_runtime,
+    rocm_gcn_arch_name,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
@@ -180,8 +181,7 @@ def get_default_target_flags(arch: CompileArch | None = None) -> List[str]:
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
         # Detect FP8 type based on GPU architecture
         try:
-            device = torch.cuda.current_device()
-            gcn_arch = torch.cuda.get_device_properties(device).gcnArchName
+            gcn_arch = rocm_gcn_arch_name()
             if "gfx942" in gcn_arch:
                 flags.append("-DHIP_FP8_TYPE_FNUZ=1")
             else:

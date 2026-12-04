@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.jit.utils import arch
+from sglang.kernels.jit.utils.compile import toolchain
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -83,6 +84,28 @@ class TestJitTargetFlags(CustomTestCase):
                 else:
                     self.assertIn("-DUSE_ROCM", flags)
                     self.assertNotIn("-DUSE_SAIL=1", flags)
+
+    def test_hip_device_query_failure_uses_rocminfo_for_compile_target(self):
+        """A HIP context failure must not produce an unknown target or wrong FP8 type."""
+        rocminfo_output = """
+          Name:                    AMD EPYC 9575F 64-Core Processor
+          Name:                    gfx942
+            Name:                    amdgcn-amd-amdhsa--gfx942:sramecc+:xnack-
+        """
+        with (
+            patch.object(toolchain, "is_hip_runtime", return_value=True),
+            patch.object(toolchain, "is_sail_runtime", return_value=False),
+            patch.object(arch, "is_hip_runtime", return_value=True),
+            patch.object(
+                torch.cuda,
+                "current_device",
+                side_effect=RuntimeError("HIP context is unavailable"),
+            ),
+            patch("subprocess.check_output", return_value=rocminfo_output),
+        ):
+            self.assertEqual(toolchain.gpu_arch_name.__wrapped__(), "gfx942")
+            self.assertEqual(toolchain.target_flags(), ["--offload-arch=gfx942"])
+            self.assertIn("-DHIP_FP8_TYPE_FNUZ=1", arch.get_default_target_flags())
 
 
 if __name__ == "__main__":
