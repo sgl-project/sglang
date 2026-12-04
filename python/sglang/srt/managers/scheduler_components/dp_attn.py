@@ -177,6 +177,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # Any rank's first real local forward needs a CPU fence before NIXL receives.
+    elastic_kernel_warmup: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -208,6 +210,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                int(self.elastic_kernel_warmup),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -231,6 +234,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # elastic_kernel_warmup
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -338,6 +342,7 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
+        self.elastic_kernel_warmup = bool(tp0_info_cpu[:, 13].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -386,6 +391,13 @@ def _update_gather_batch(
         batch.is_extend_in_batch = mlp_sync_info.is_extend_in_batch
         batch.tbo_split_seq_index = mlp_sync_info.tbo_split_seq_index
         batch.global_forward_mode = mlp_sync_info.global_forward_mode
+
+    batch.elastic_kernel_warmup = mlp_sync_info.elastic_kernel_warmup
+    if batch.elastic_kernel_warmup:
+        # Store rendezvous runs in Python, so every peer must execute eagerly.
+        mlp_sync_info.can_run_decode_cuda_graph = False
+        mlp_sync_info.can_run_draft_cuda_graph = False
+        mlp_sync_info.can_run_prefill_cuda_graph = False
 
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
@@ -725,6 +737,15 @@ def prepare_mlp_sync_batch_raw(
         device = "cpu"
 
     local_can_run_tbo, local_forward_mode = tbo_preparer.prepare_all_gather(local_batch)
+    warmed_modes = getattr(model_runner, "_elastic_warmed_forward_modes", None)
+    elastic_kernel_warmup = (
+        num_tokens > 0
+        and warmed_modes is not None
+        and local_forward_mode not in warmed_modes
+    )
+    if elastic_kernel_warmup:
+        # All peers must visit the same exchanges, without overlapped TBO streams.
+        local_can_run_tbo = False
     if use_world_group:
         num_dp_ranks = _resolve_elastic_world_num_dp_ranks(
             num_dp_ranks,
@@ -753,6 +774,7 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        elastic_kernel_warmup=elastic_kernel_warmup,
     )
 
     if num_dp_ranks == 1:

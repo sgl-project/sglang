@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -258,6 +259,7 @@ from sglang.srt.utils.weight_versions import (
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
+_ELASTIC_EP_SCHEDULER_RESPONSE_TIMEOUT_SECS = 30
 
 logger = logging.getLogger(__name__)
 
@@ -714,15 +716,40 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         parallel = get_parallel()
         self.elastic_worker_count = parallel.num_dp_ranks
         self.attn_replica_size = attn_replica_size()
+        self.elastic_instance_id = (
+            get_parallel().elastic_ep_runtime_instance_id or uuid.uuid4().hex
+        )
+        self.elastic_initial_ep_size = (
+            get_parallel().elastic_ep_initial_size or self.elastic_effective_ep_size
+        )
+        self.elastic_allocation_width = get_parallel().elastic_ep_allocation_width
+        self.elastic_max_committed_ep_size = self.elastic_effective_ep_size
+        self.elastic_operation_id = None
+        self.elastic_operation_target = None
+        self.elastic_operation_base_token = None
+        self.elastic_topology_revision = 0
+        self.elastic_operation_succeeded = None
+        self.elastic_expected_joining_allocation_ids = []
         self.elastic_pending_ep_size = None
         self.elastic_scale_phase = "idle"
         self.elastic_last_error = None
-        # Orchestrator view: id of the in-flight scale and the slots it freed.
-        self.elastic_operation_id = None
         self.elastic_retired_ranks: List[int] = []
         # Staged grow: targets still owed, caller's start width (stage 2 can shrink).
         self.elastic_pending_stages: List[int] = []
         self.elastic_staged_from: Optional[int] = None
+        self.elastic_stage_target: Optional[int] = None
+        self.elastic_stage_operation_id: Optional[str] = None
+        self.elastic_runtime_health = "healthy"
+        self.elastic_runtime_error = None
+        self.elastic_scheduler_response_timeout = min(
+            _ELASTIC_EP_SCHEDULER_RESPONSE_TIMEOUT_SECS,
+            get_exec().moe.elastic_ep_scale_timeout,
+        )
+        self.elastic_joining_rank_offset = None
+        self.elastic_joining_rank_count = 0
+        self.elastic_ready_rank_count = 0
+        self.elastic_joining_allocation_ids = []
+        self._elastic_scale_lock = asyncio.Lock()
         self.enable_metrics = get_observability().enable_metrics
         self.incremental_streaming_output = get_serving().incremental_streaming_output
         self.enable_lora = get_lora().enable_lora
@@ -4572,11 +4599,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         self._dispatch_to_scheduler(ranks)
 
+    @property
+    def elastic_effective_ep_size(self) -> int:
+        return self.elastic_worker_count * self.attn_replica_size
+
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
+        if not msg.operation_update:
+            if msg.runtime_health is not None:
+                self.elastic_runtime_health = msg.runtime_health
+                self.elastic_runtime_error = msg.runtime_error
+            return
+
+        if msg.operation_id is not None and msg.operation_id != (
+            self.elastic_stage_operation_id or self.elastic_operation_id
+        ):
+            logger.warning(
+                "Ignoring stale Elastic EP update for operation %s; current=%s",
+                msg.operation_id,
+                self.elastic_operation_id,
+            )
+            return
+
+        if msg.runtime_health is not None:
+            self.elastic_runtime_health = msg.runtime_health
+            self.elastic_runtime_error = msg.runtime_error
+        if self.elastic_operation_succeeded is not None:
+            return
+        self.elastic_scale_phase = msg.scale_phase
+        self.elastic_joining_rank_offset = msg.joining_rank_offset
+        self.elastic_joining_rank_count = msg.joining_rank_count
+        self.elastic_ready_rank_count = msg.ready_rank_count
+        self.elastic_joining_allocation_ids = list(msg.joining_allocation_ids)
+        if not msg.terminal:
+            return
+
         if not msg.success:
             self.elastic_pending_ep_size = None
             self._clear_staged_scale()
             self.elastic_scale_phase = "failed"
+            self.elastic_operation_succeeded = False
             self.elastic_last_error = msg.error
             self.elastic_retired_ranks = []
             old_worker_count = self.elastic_worker_count
@@ -4610,35 +4671,75 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
-        self._dispatch_to_scheduler(msg)
+        self._record_elastic_topology_commit(msg.effective_ep_size, update=msg)
+        self.elastic_last_error = None
+
+    def _record_elastic_topology_commit(
+        self,
+        ep_size: int,
+        *,
+        update: Optional[ElasticScaleUpdateReq] = None,
+    ) -> None:
+        if self.elastic_operation_succeeded is not None:
+            return
+        old_ep_size = self.elastic_effective_ep_size
+        if ep_size != old_ep_size:
+            old_workers = self.elastic_worker_count
+            new_workers = physical_ep_size_to_dp_size(ep_size, self.attn_replica_size)
+            self._dispatch_to_scheduler(
+                update
+                if update is not None
+                else ElasticScaleUpdateReq(
+                    success=True,
+                    effective_ep_size=ep_size,
+                    operation_id=self.elastic_stage_operation_id
+                    or self.elastic_operation_id,
+                    scale_phase="serving_shrunk"
+                    if ep_size < old_ep_size
+                    else "serving_expanded",
+                    slot_offset=min(old_workers, new_workers),
+                    slot_count=abs(old_workers - new_workers),
+                    direction="shrink" if ep_size < old_ep_size else "grow",
+                )
+            )
         self.elastic_worker_count = physical_ep_size_to_dp_size(
-            msg.effective_ep_size, self.attn_replica_size
+            ep_size, self.attn_replica_size
+        )
+        self.elastic_max_committed_ep_size = max(
+            self.elastic_max_committed_ep_size,
+            ep_size,
         )
         if self.elastic_pending_stages:
             # Intermediate stage: keep pending_ep_size and the shrink gate as they are.
             self.update_control_communicator_fan_out(self.elastic_worker_count)
             self.elastic_scale_phase = "staged_grow"
+            next_target = self.elastic_pending_stages.pop(0)
+            self.elastic_stage_target = next_target
+            self.elastic_stage_operation_id = self._elastic_stage_id(next_target)
             task = asyncio.create_task(
-                self._drive_next_elastic_stage(self.elastic_pending_stages.pop(0))
+                self._drive_next_elastic_stage(
+                    next_target, operation_id=self.elastic_stage_operation_id
+                )
             )
             self._elastic_stage_tasks.add(task)
             task.add_done_callback(self._elastic_stage_tasks.discard)
             return
+        if self.elastic_operation_succeeded is not True:
+            self.elastic_topology_revision += 1
         self.elastic_pending_ep_size = None
         # Direction from the caller's request: a partial regrow's last stage shrinks.
         shrank = (
-            msg.effective_ep_size < self.elastic_staged_from
+            ep_size < self.elastic_staged_from
             if self.elastic_staged_from is not None
-            else msg.direction == "shrink"
+            else ep_size < old_ep_size
         )
         self._clear_staged_scale()
         self.elastic_scale_phase = "serving_shrunk" if shrank else "serving_expanded"
+        self.elastic_operation_succeeded = True
         self.elastic_last_error = None
         # Published only post-commit: until then these ranks are load-bearing.
         self.elastic_retired_ranks = (
-            list(range(msg.slot_offset, msg.slot_offset + msg.slot_count))
-            if msg.direction == "shrink"
-            else []
+            list(range(ep_size, old_ep_size)) if ep_size < old_ep_size else []
         )
         self.update_control_communicator_fan_out(self.elastic_worker_count)
         self._open_elastic_shrink_gate()
@@ -4655,8 +4756,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and self.elastic_scale_phase != "warming_up"
         )
         return {
+            "instance_id": self.elastic_instance_id,
+            "topology_token": self.elastic_topology_token,
+            "target_ep_size": self.elastic_operation_target,
+            "operation_succeeded": self.elastic_operation_succeeded,
             "is_scaling_elastic_ep": not settled,
             "effective_ep_size": self._elastic_ep_size,
+            "initial_ep_size": self.elastic_initial_ep_size,
+            "allocation_width": self.elastic_allocation_width,
+            "max_committed_ep_size": self.elastic_max_committed_ep_size,
             "pending_ep_size": self.elastic_pending_ep_size,
             "scale_phase": self.elastic_scale_phase,
             "last_error": self.elastic_last_error,
@@ -4668,21 +4776,81 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if settled and self.elastic_scale_phase == "serving_shrunk"
                 else []
             ),
+            "runtime_health": self.elastic_runtime_health,
+            "runtime_error": self.elastic_runtime_error,
+            "joining_rank_offset": self.elastic_joining_rank_offset,
+            "joining_rank_count": self.elastic_joining_rank_count,
+            "ready_rank_count": self.elastic_ready_rank_count,
+            "joining_allocation_ids": list(self.elastic_joining_allocation_ids),
         }
 
     def _elastic_launch_ep(self) -> int:
-        return get_parallel().elastic_ep_initial_size or get_parallel().tp_size
+        return self.elastic_initial_ep_size
 
     def _stage_through(self, obj: ScaleElasticEPReqInput, width: int):
         """Redirect this request through ``width``, leaving the target for stage two."""
-        self.elastic_staged_from = self._elastic_ep_size
+        if self.elastic_staged_from is None:
+            self.elastic_staged_from = self._elastic_ep_size
         self.elastic_pending_stages = [self.elastic_pending_ep_size]
-        return ScaleElasticEPReqInput(new_ep_size=width, operation_id=obj.operation_id)
+        staged = copy.copy(obj)
+        staged.new_ep_size = width
+        staged.operation_id = self._elastic_stage_id(width)
+        staged.expected_joining_allocation_ids = (
+            self.elastic_expected_joining_allocation_ids
+            if width > self._elastic_launch_ep()
+            else None
+        )
+        self.elastic_stage_target = width
+        self.elastic_stage_operation_id = staged.operation_id
+        return staged
+
+    def _elastic_stage_id(self, target: int) -> str:
+        return uuid.uuid5(
+            uuid.NAMESPACE_OID,
+            json.dumps(
+                [
+                    self.elastic_instance_id,
+                    self.elastic_operation_id,
+                    target,
+                ]
+            ),
+        ).hex
+
+    async def _send_elastic_scale_request(self, obj: ScaleElasticEPReqInput):
+        deadline = time.monotonic() + _JOINER_ANNOUNCE_WAIT_S
+        while True:
+            obj.submission_id = uuid.uuid4().hex
+            responses = await asyncio.wait_for(
+                self.scale_elastic_ep_communicator(obj),
+                timeout=self.elastic_scheduler_response_timeout,
+            )
+            rejects = [response for response in responses if not response.success]
+            if not rejects:
+                return obj, responses
+            if all(response.retry_when_joiner_announces for response in rejects):
+                if time.monotonic() < deadline:
+                    await asyncio.sleep(_JOINER_ANNOUNCE_POLL_S)
+                    continue
+            required = max(
+                (response.required_ep_size or 0 for response in rejects), default=0
+            )
+            if required > obj.new_ep_size:
+                obj = self._stage_through(obj, required)
+                continue
+            return obj, responses
 
     def _clear_staged_scale(self) -> None:
         """Drop staging state as one unit -- a stale origin width mislabels a phase."""
         self.elastic_pending_stages = []
         self.elastic_staged_from = None
+
+    @property
+    def elastic_topology_token(self) -> str:
+        # Advance on new acceptance and first commit, never on identical replay.
+        return uuid.uuid5(
+            uuid.NAMESPACE_OID,
+            json.dumps([self.elastic_instance_id, self.elastic_topology_revision]),
+        ).hex
 
     async def scale_elastic_ep(
         self, obj: ScaleElasticEPReqInput
@@ -4691,14 +4859,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         async with self._elastic_scale_lock:
             return await self._scale_elastic_ep_locked(obj)
 
-    async def _drive_next_elastic_stage(self, target: int) -> None:
+    async def _drive_next_elastic_stage(
+        self, target: int, *, operation_id: Optional[str] = None
+    ) -> None:
         """Send the next stage of a staged grow, retrying while schedulers warm up.
 
         Failure must clear the pending size, or the duplicate guard blocks later scales.
         """
+        if operation_id is not None and (
+            operation_id != self.elastic_stage_operation_id
+            or self.elastic_operation_succeeded is not None
+        ):
+            return
+        parent_operation_id = self.elastic_operation_id
         obj = ScaleElasticEPReqInput(
-            new_ep_size=target, operation_id=self.elastic_operation_id
+            new_ep_size=target,
+            operation_id=operation_id or self._elastic_stage_id(target),
+            runtime_instance_id=self.elastic_instance_id,
+            expected_joining_allocation_ids=(
+                self.elastic_expected_joining_allocation_ids
+                if target > self._elastic_launch_ep()
+                else None
+            ),
         )
+        self.elastic_stage_target = target
+        self.elastic_stage_operation_id = obj.operation_id
         deadline = time.monotonic() + get_exec().moe.elastic_ep_scale_timeout
         # By target, not intent: a partial regrow's stage 2 shrinks and needs the gate.
         is_shrink = target < self._elastic_ep_size
@@ -4712,8 +4897,34 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # land mid-send. Equality, not >=: stage 2 can sit below stage 1.
                 if self._elastic_ep_size == target:
                     return
-                responses = await self.scale_elastic_ep_communicator(obj)
+                try:
+                    wire_request, responses = await self._send_elastic_scale_request(
+                        obj
+                    )
+                    if not responses:
+                        raise RuntimeError(
+                            "Scale submission returned no scheduler responses."
+                        )
+                except BaseException as exc:
+                    if (
+                        self.elastic_operation_id == parent_operation_id
+                        and self.elastic_operation_succeeded is None
+                    ):
+                        self.elastic_scale_phase = "submission_unknown"
+                        self.elastic_last_error = (
+                            f"Elastic EP stage submission result is unknown: {exc}"
+                        )
+                    if not isinstance(exc, Exception):
+                        raise
+                    return
+                if (
+                    wire_request.operation_id != self.elastic_stage_operation_id
+                    or self.elastic_operation_succeeded is not None
+                ):
+                    return
                 if all(r.success for r in responses):
+                    if all(r.terminal for r in responses):
+                        self._record_elastic_topology_commit(wire_request.new_ep_size)
                     return  # under way; the completion message reports the outcome
                 stale = next(r for r in responses if not r.success)
                 if stale.old_ep_size == target:
@@ -4724,9 +4935,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     raise RuntimeError(stale.message)
                 await asyncio.sleep(_ELASTIC_STAGE_RETRY_S)
         except BaseException as exc:
+            if (
+                self.elastic_operation_id != parent_operation_id
+                or self.elastic_operation_succeeded is not None
+            ):
+                if not isinstance(exc, Exception):
+                    raise
+                return
+            if isinstance(exc, asyncio.CancelledError):
+                self.elastic_scale_phase = "submission_unknown"
+                self.elastic_last_error = "Elastic EP stage submission was cancelled."
+                raise
             self._clear_staged_scale()
             self.elastic_pending_ep_size = None
             self.elastic_scale_phase = "failed"
+            self.elastic_operation_succeeded = False
             self.elastic_last_error = (
                 f"staged grow to {target} did not start: {type(exc).__name__}: {exc}"
             )
@@ -4737,113 +4960,243 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if not isinstance(exc, Exception):
                 raise
 
+    def _current_elastic_scale_output(
+        self, operation_id: str, new_ep_size: int
+    ) -> ScaleElasticEPReqOutput:
+        success = self.elastic_operation_succeeded is not False
+        return ScaleElasticEPReqOutput(
+            success=success,
+            message=(
+                self.elastic_last_error
+                if not success
+                else f"Returning existing Elastic EP operation {operation_id}."
+            ),
+            operation_id=operation_id,
+            instance_id=self.elastic_instance_id,
+            old_ep_size=self.elastic_effective_ep_size,
+            new_ep_size=new_ep_size,
+            pending_ep_size=self.elastic_pending_ep_size,
+            scale_phase=self.elastic_scale_phase,
+            terminal=self.elastic_operation_succeeded is not None,
+            effective_ep_size=self.elastic_effective_ep_size,
+        )
+
     async def _scale_elastic_ep_locked(
         self, obj: ScaleElasticEPReqInput
     ) -> ScaleElasticEPReqOutput:
-        if self.elastic_pending_ep_size is not None:
+        operation_id = obj.operation_id or uuid.uuid4().hex
+        retry_unknown_submission = operation_id == self.elastic_operation_id
+        if (
+            obj.expected_instance_id is not None
+            and obj.expected_instance_id != self.elastic_instance_id
+        ):
             return ScaleElasticEPReqOutput(
                 success=False,
+                conflict=True,
                 message=(
-                    "A previous scale operation has not completed yet. Wait until "
-                    "all pending ranks have joined before issuing another scale."
+                    f"Runtime instance changed: expected {obj.expected_instance_id}, "
+                    f"current {self.elastic_instance_id}."
                 ),
-                old_ep_size=self._elastic_ep_size,
+                operation_id=operation_id,
+                instance_id=self.elastic_instance_id,
+                old_ep_size=self.elastic_effective_ep_size,
                 new_ep_size=obj.new_ep_size,
                 pending_ep_size=self.elastic_pending_ep_size,
                 scale_phase=self.elastic_scale_phase,
             )
-        self.auto_create_handle_loop()
 
-        # Close the shrink gate and publish pending; reopened on completion/failure.
-        target = obj.new_ep_size
-        is_shrink = target < self._elastic_ep_size
-        # A refusal restores all three: safe_to_terminate_ranks is read off them.
-        prev_operation_id = self.elastic_operation_id
-        prev_retired_ranks = list(self.elastic_retired_ranks)
-        prev_scale_phase = self.elastic_scale_phase
-
-        def restore_previous(phase: str, pending_ep_size: Optional[int]) -> None:
-            self.elastic_scale_phase = phase
-            self.elastic_pending_ep_size = pending_ep_size
-            self._clear_staged_scale()
-            self.elastic_operation_id = prev_operation_id
-            self.elastic_retired_ranks = prev_retired_ranks
-            if is_shrink:
-                self._open_elastic_shrink_gate()
-                self._clear_elastic_draining()
-
-        self.elastic_pending_ep_size = target
-        self.elastic_scale_phase = "waiting_for_cohort"
-        self.elastic_operation_id = obj.operation_id
-        self.elastic_retired_ranks = []
-        if is_shrink:
-            self._close_elastic_shrink_gate(
-                range(target // self.attn_replica_size, self.elastic_worker_count)
-            )
-
-        # pending_ep_size stays on the caller's target; only the wire request narrows.
-        stages = elastic_stage_plan(
-            self._elastic_ep_size, self._elastic_launch_ep(), target
-        )
-        if len(stages) > 1:
-            obj = self._stage_through(obj, stages[0])
-
-        try:
-            responses = await self.scale_elastic_ep_communicator(obj)
-            # Wait here, not in scheduler loops, for the joiner to announce its width;
-            # resends are clean because schedulers validate first.
-            deadline = time.monotonic() + _JOINER_ANNOUNCE_WAIT_S
-            requested = obj.new_ep_size
-            while (rejects := [r for r in responses if not r.success]) and all(
-                r.retry_when_joiner_announces for r in rejects
+        if retry_unknown_submission:
+            if (
+                obj.new_ep_size != self.elastic_operation_target
+                or obj.expected_topology_token != self.elastic_operation_base_token
             ):
-                if time.monotonic() >= deadline:
-                    # Nothing announced in time; the rejects below carry the reason.
-                    break
-                await asyncio.sleep(_JOINER_ANNOUNCE_POLL_S)
-                responses = await self.scale_elastic_ep_communicator(obj)
-            else:
-                # A wider joiner needs the grow to land at its width first.
-                required = max((r.required_ep_size or 0 for r in rejects), default=0)
-                if required > obj.new_ep_size:
-                    obj = self._stage_through(obj, required)
-            if obj.new_ep_size != requested:
-                logger.info(
-                    "[Elastic EP][scale] grow to %d staged through %d to serve the "
-                    "joiner waiting below the launch width",
-                    requested,
+                return ScaleElasticEPReqOutput(
+                    success=False,
+                    conflict=True,
+                    message=(
+                        f"Operation {operation_id} already targets EP size "
+                        f"{self.elastic_operation_target} from its original topology token."
+                    ),
+                    operation_id=operation_id,
+                    instance_id=self.elastic_instance_id,
+                    old_ep_size=self.elastic_effective_ep_size,
+                    new_ep_size=obj.new_ep_size,
+                    pending_ep_size=self.elastic_pending_ep_size,
+                    scale_phase=self.elastic_scale_phase,
+                )
+            requested_allocations = list(obj.expected_joining_allocation_ids or [])
+            if requested_allocations != self.elastic_expected_joining_allocation_ids:
+                return ScaleElasticEPReqOutput(
+                    success=False,
+                    conflict=True,
+                    message=(
+                        f"Operation {operation_id} already has joining allocations "
+                        f"{self.elastic_expected_joining_allocation_ids}, not "
+                        f"{requested_allocations}."
+                    ),
+                    operation_id=operation_id,
+                    instance_id=self.elastic_instance_id,
+                    old_ep_size=self.elastic_effective_ep_size,
+                    new_ep_size=obj.new_ep_size,
+                    pending_ep_size=self.elastic_pending_ep_size,
+                    scale_phase=self.elastic_scale_phase,
+                )
+            if self.elastic_scale_phase != "submission_unknown":
+                return self._current_elastic_scale_output(
+                    operation_id,
                     obj.new_ep_size,
                 )
-                responses = await self.scale_elastic_ep_communicator(obj)
-        # BaseException: a client disconnect cancels us, and the gate must still reopen.
-        except BaseException:
-            restore_previous("failed", None)
-            raise
+            self.elastic_scale_phase = "reconciling_submission"
+            self.elastic_last_error = None
+        else:
+            if (
+                obj.expected_topology_token is not None
+                and obj.expected_topology_token != self.elastic_topology_token
+            ):
+                return ScaleElasticEPReqOutput(
+                    success=False,
+                    conflict=True,
+                    message="Resize base topology token is stale.",
+                    operation_id=operation_id,
+                    instance_id=self.elastic_instance_id,
+                    old_ep_size=self.elastic_effective_ep_size,
+                    new_ep_size=obj.new_ep_size,
+                    pending_ep_size=self.elastic_pending_ep_size,
+                    scale_phase=self.elastic_scale_phase,
+                )
+            if self.elastic_pending_ep_size is not None:
+                return ScaleElasticEPReqOutput(
+                    success=False,
+                    conflict=True,
+                    message=(
+                        "A previous scale operation has not completed yet. Wait until "
+                        "all pending ranks have joined before issuing another scale."
+                    ),
+                    operation_id=operation_id,
+                    instance_id=self.elastic_instance_id,
+                    old_ep_size=self.elastic_effective_ep_size,
+                    new_ep_size=obj.new_ep_size,
+                    pending_ep_size=self.elastic_pending_ep_size,
+                    scale_phase=self.elastic_scale_phase,
+                    effective_ep_size=self.elastic_effective_ep_size,
+                )
 
+            self.elastic_operation_id = operation_id
+            self.elastic_operation_target = obj.new_ep_size
+            self.elastic_operation_base_token = obj.expected_topology_token
+            self.elastic_topology_revision += 1
+            self.elastic_operation_succeeded = None
+            self._clear_staged_scale()
+            self.elastic_stage_target = obj.new_ep_size
+            self.elastic_stage_operation_id = operation_id
+            self.elastic_expected_joining_allocation_ids = list(
+                obj.expected_joining_allocation_ids or []
+            )
+            self.elastic_pending_ep_size = obj.new_ep_size
+            self.elastic_scale_phase = "submitting"
+            self.elastic_last_error = None
+            self.elastic_joining_rank_offset = self.elastic_effective_ep_size
+            self.elastic_joining_rank_count = max(
+                0, obj.new_ep_size - self.elastic_effective_ep_size
+            )
+            self.elastic_ready_rank_count = 0
+            self.elastic_joining_allocation_ids = list(
+                obj.expected_joining_allocation_ids or []
+            )
+        scheduler_obj = ScaleElasticEPReqInput(
+            new_ep_size=self.elastic_stage_target,
+            operation_id=self.elastic_stage_operation_id,
+            expected_instance_id=obj.expected_instance_id,
+            expected_joining_allocation_ids=(
+                None
+                if self.elastic_stage_operation_id != operation_id
+                and self.elastic_stage_target <= self._elastic_launch_ep()
+                else obj.expected_joining_allocation_ids
+            ),
+            runtime_instance_id=self.elastic_instance_id,
+            submission_id=uuid.uuid4().hex,
+        )
+        if not retry_unknown_submission:
+            stages = elastic_stage_plan(
+                self._elastic_ep_size, self._elastic_launch_ep(), obj.new_ep_size
+            )
+            if len(stages) > 1:
+                scheduler_obj = self._stage_through(scheduler_obj, stages[0])
+        self.auto_create_handle_loop()
+        self.elastic_retired_ranks = []
+        is_shrink = scheduler_obj.new_ep_size < self._elastic_ep_size
+        if is_shrink:
+            self._close_elastic_shrink_gate(
+                range(
+                    scheduler_obj.new_ep_size // self.attn_replica_size,
+                    self.elastic_worker_count,
+                )
+            )
+        try:
+            wire_request, responses = await self._send_elastic_scale_request(
+                scheduler_obj
+            )
+        except asyncio.TimeoutError:
+            if self.elastic_operation_succeeded is not None:
+                return self._current_elastic_scale_output(
+                    operation_id,
+                    obj.new_ep_size,
+                )
+            self.elastic_scale_phase = "submission_unknown"
+            self.elastic_last_error = (
+                "Timed out waiting for Elastic EP scheduler responses."
+            )
+            raise
+        except BaseException as exc:
+            if self.elastic_operation_succeeded is None:
+                self.elastic_scale_phase = "submission_unknown"
+                self.elastic_last_error = f"Scale submission result is unknown: {exc}"
+            raise
+        if self.elastic_operation_succeeded is not None:
+            return self._current_elastic_scale_output(
+                operation_id,
+                obj.new_ep_size,
+            )
+        if wire_request.operation_id != self.elastic_stage_operation_id:
+            return self._current_elastic_scale_output(operation_id, obj.new_ep_size)
+        if not responses:
+            error = "Scale submission returned no scheduler responses."
+            self.elastic_scale_phase = "submission_unknown"
+            self.elastic_last_error = error
+            raise RuntimeError(error)
         for res in responses:
             if not res.success:
-                restore_previous(prev_scale_phase, res.pending_ep_size)
+                self.elastic_scale_phase = (
+                    res.scale_phase if res.pending_ep_size is not None else "failed"
+                )
+                self.elastic_pending_ep_size = res.pending_ep_size
+                self.elastic_operation_succeeded = False
+                if is_shrink:
+                    self._open_elastic_shrink_gate()
+                    self._clear_elastic_draining()
                 self.elastic_last_error = res.message
+                res.operation_id = operation_id
+                res.instance_id = self.elastic_instance_id
                 return res
-        self.elastic_scale_phase = responses[0].scale_phase
-        self.elastic_last_error = None
-        if not self.elastic_pending_stages:
-            self.elastic_pending_ep_size = responses[0].pending_ep_size
-            return responses[0]
-        # Keep pending_ep_size at the caller's target: a stage width would read as done.
-        final = self.elastic_pending_ep_size
-        return ScaleElasticEPReqOutput(
-            success=True,
-            message=(
-                f"Scaling initiated from {responses[0].old_ep_size} to {final} via "
-                f"{[responses[0].new_ep_size] + self.elastic_pending_stages}; "
-                "poll /is_scaling_elastic_ep for completion"
-            ),
-            old_ep_size=responses[0].old_ep_size,
-            new_ep_size=final,
-            pending_ep_size=final,
-            scale_phase=responses[0].scale_phase,
+
+        pending_response = next(
+            (response for response in responses if not response.terminal),
+            None,
         )
+        if pending_response is None:
+            self._record_elastic_topology_commit(wire_request.new_ep_size)
+        else:
+            self.elastic_pending_ep_size = obj.new_ep_size
+            self.elastic_scale_phase = pending_response.scale_phase
+        self.elastic_last_error = None
+        responses[0].operation_id = operation_id
+        responses[0].instance_id = self.elastic_instance_id
+        responses[0].pending_ep_size = self.elastic_pending_ep_size
+        responses[0].scale_phase = self.elastic_scale_phase
+        responses[0].new_ep_size = obj.new_ep_size
+        responses[0].terminal = self.elastic_operation_succeeded is not None
+        responses[0].effective_ep_size = self.elastic_effective_ep_size
+        return responses[0]
 
     def _handle_open_session_req_output(self, recv_obj):
         future = self.session_futures.get(recv_obj.session_id)

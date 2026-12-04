@@ -129,6 +129,8 @@ def finalize_scale_down(
         scale_update = ElasticScaleUpdateReq(
             success=True,
             effective_ep_size=target_size,
+            operation_id=ElasticEPStateManager.get_operation_id(),
+            scale_phase="serving_shrunk",
             slot_offset=target_size,
             slot_count=effective_size - target_size,
             direction="shrink",

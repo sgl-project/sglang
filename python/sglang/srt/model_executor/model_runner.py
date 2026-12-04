@@ -483,6 +483,15 @@ class ModelRunner:
         self.use_mla_backend = self.model_config.attention_arch == AttentionArch.MLA
         self.attention_chunk_size = model_config.attention_chunk_size
         self.enable_elastic_ep = get_exec().moe.elastic_ep_backend is not None
+        # Idle MoE participation does not compile the local attention/routing path.
+        # Track real local modes so a new rank's first request can compile safely.
+        self._elastic_warmed_forward_modes = (
+            set()
+            if self.enable_elastic_ep
+            and get_exec().moe.moe_a2a_backend == "nixl"
+            and not self.is_draft_worker
+            else None
+        )
         self.forward_pass_id = 0
         self._pending_elastic_scale_update = None
         self._elastic_pending_graph_recapture = False
@@ -639,7 +648,22 @@ class ModelRunner:
         if is_scale:
             dist.barrier(group=parallel.tp_group.cpu_group)
             if parallel.tp_rank == 0:
-                register_scale_cohort(offset, width, self._elastic_cuda_graph_enabled())
+                cohort = register_scale_cohort(
+                    parallel.ep_join_rank_offset,
+                    width,
+                    get_exec().moe.elastic_ep_scale_timeout,
+                    get_parallel().elastic_ep_allocation_id,
+                    cuda_graph_enabled=self._elastic_cuda_graph_enabled(),
+                )
+                logger.info(
+                    "[Elastic EP][joiner] Assigned runtime=%s operation=%s "
+                    "rank_offset=%d target_ep_size=%d",
+                    cohort.runtime_instance_id,
+                    cohort.operation_id,
+                    cohort.rank_offset,
+                    cohort.target_ep_size,
+                )
+            dist.barrier(group=parallel.tp_group.cpu_group)
             join_scale_process_group()
             get_context().override("elastic_ep.scale_join", ep_size=width)
         else:
@@ -2139,6 +2163,12 @@ class ModelRunner:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
                 )
+        if (
+            self._elastic_warmed_forward_modes is not None
+            and forward_batch.input_ids.numel() > 0
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            self._elastic_warmed_forward_modes.add(forward_batch.forward_mode.value)
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
@@ -2530,7 +2560,23 @@ class ModelRunner:
         self._pending_elastic_scale_update = ElasticScaleUpdateReq(
             success=False,
             effective_ep_size=effective_size,
+            operation_id=ElasticEPStateManager.get_operation_id(),
+            scale_phase="failed",
             error=error,
+        )
+
+    def _report_elastic_runtime_health(self, error: str, effective_size: int) -> None:
+        if get_parallel().tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
+            return
+        from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+
+        self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+            success=False,
+            terminal=False,
+            effective_ep_size=effective_size,
+            operation_update=False,
+            runtime_health=ElasticEPStateManager.get_runtime_health(),
+            runtime_error=error,
         )
 
     def _elastic_scale_ready_barrier(self, target_size: int, log_tag: str) -> None:
@@ -2614,10 +2660,30 @@ class ModelRunner:
         if self._elastic_global_rank() == 0:
             from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
-            # Mixed grows are rejected, so a recover batch is the contiguous tail too.
+            runtime_instance_id = ElasticEPStateManager.get_runtime_instance_id()
+            operation_id = ElasticEPStateManager.get_operation_id()
+            cohort = (
+                get_scale_cohort(
+                    effective_size,
+                    runtime_instance_id,
+                    operation_id,
+                )
+                if runtime_instance_id is not None and operation_id is not None
+                else None
+            )
             self._pending_elastic_scale_update = ElasticScaleUpdateReq(
                 success=True,
                 effective_ep_size=target_size,
+                operation_id=operation_id,
+                scale_phase="serving_expanded",
+                joining_rank_offset=effective_size,
+                joining_rank_count=target_size - effective_size,
+                ready_rank_count=target_size - effective_size,
+                joining_allocation_ids=(
+                    [cohort.allocation_id]
+                    if cohort is not None and cohort.allocation_id is not None
+                    else []
+                ),
                 slot_offset=effective_dp_size,
                 slot_count=target_dp_size - effective_dp_size,
                 direction="grow",
@@ -2745,7 +2811,20 @@ class ModelRunner:
 
         if pending_size is None:
             if state is not None and state.has_scaled:
-                # Silent: marking the state failed would block every future scale.
+                # Healthy post-grow warmup also keeps is_scaling() true.
+                if not ElasticEPStateManager.get_inactive_ranks():
+                    return
+                error = (
+                    "Elastic EP rank recovery is unsupported after runtime scale-up. "
+                    "Restart the expanded deployment."
+                )
+                ElasticEPStateManager.fail_recovery(error)
+                self._report_elastic_runtime_health(error, effective_size)
+                if (
+                    get_parallel().tp_rank == 0
+                    and not get_exec().moe.is_ep_scale_joiner
+                ):
+                    logger.error("[Elastic EP] %s", error)
                 return
             # Fault recovery is Mooncake's peer-state path; nixl only reports the fault.
             if get_exec().moe.elastic_ep_backend != "mooncake":
@@ -2781,7 +2860,9 @@ class ModelRunner:
             # Only survivors vote: the tally is sized by the voter's own width, so a
             # rank already at the target counts in a namespace nobody reads.
             if not pending_recover:
-                cohort = get_scale_cohort(effective_size)
+                cohort = get_scale_cohort(
+                    effective_size, state.runtime_instance_id, state.operation_id
+                )
                 # Survivors read the cohort key microseconds apart, so one can
                 # branch into the scale path while peers post another mlp_sync.
                 # Branch together or not at all, under a sub-watchdog budget.
@@ -2802,7 +2883,11 @@ class ModelRunner:
                 if not unanimous:
                     return
                 try:
-                    if cohort.target_ep_size != pending_size:
+                    if (
+                        cohort.target_ep_size != pending_size
+                        or cohort.operation_id != state.operation_id
+                        or cohort.runtime_instance_id != state.runtime_instance_id
+                    ):
                         raise ValueError(
                             f"Requested target EP size {pending_size} does not match "
                             f"joining cohort target {cohort.target_ep_size}"
@@ -2817,6 +2902,24 @@ class ModelRunner:
                 except ValueError as exc:
                     self._fail_scale(str(exc), effective_size)
                     return
+                if self._elastic_global_rank() == 0:
+                    from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+
+                    self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+                        success=True,
+                        terminal=False,
+                        effective_ep_size=effective_size,
+                        operation_id=state.operation_id,
+                        scale_phase="cohort_ready",
+                        joining_rank_offset=cohort.rank_offset,
+                        joining_rank_count=pending_size - effective_size,
+                        ready_rank_count=cohort.ready_rank_count,
+                        joining_allocation_ids=(
+                            [cohort.allocation_id]
+                            if cohort.allocation_id is not None
+                            else []
+                        ),
+                    )
             if not ElasticEPStateManager.begin_scale():
                 return
 

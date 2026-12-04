@@ -47,6 +47,8 @@ class TestDPBalanceStats(CustomTestCase):
         wait_seconds=None,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
+        warmed_modes=None,
+        peer_kernel_warmup=False,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -71,6 +73,7 @@ class TestDPBalanceStats(CustomTestCase):
             peer = local.clone()
             peer[0] = peer[1] = peer_tokens  # num_tokens, num_tokens_for_logprob
             peer[9] = int(peer_health_check)
+            peer[13] = int(peer_kernel_warmup)
             # attention_pairs; one-token rows unless the test says otherwise.
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
@@ -125,6 +128,7 @@ class TestDPBalanceStats(CustomTestCase):
                     prefill_cuda_graph_runner=None,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
                     model_config=object(),
+                    _elastic_warmed_forward_modes=warmed_modes,
                 ),
                 get_idle_batch=get_idle_batch
                 or Mock(side_effect=AssertionError("local batch must not be replaced")),
@@ -133,6 +137,33 @@ class TestDPBalanceStats(CustomTestCase):
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
             )
+
+    def test_first_local_mode_requests_warmup_but_hot_mode_does_not(self):
+        for warmed_modes, expected in (
+            (set(), True),
+            ({ForwardMode.DECODE.value}, False),
+        ):
+            with self.subTest(warmed_modes=warmed_modes):
+                batch = self._prepare_dp2_batch(
+                    ForwardMode.DECODE, 1, 0, warmed_modes=warmed_modes
+                )
+                self.assertEqual(batch.elastic_kernel_warmup, expected)
+                if expected:
+                    self.assertFalse(batch.can_run_decode_cuda_graph)
+
+    def test_idle_rank_follows_peers_warmup_vote(self):
+        idle = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+        batch = self._prepare_dp2_batch(
+            None,
+            0,
+            1,
+            warmed_modes=set(),
+            peer_kernel_warmup=True,
+            get_idle_batch=lambda: idle,
+        )
+        self.assertIs(batch, idle)
+        self.assertTrue(batch.elastic_kernel_warmup)
+        self.assertFalse(batch.can_run_decode_cuda_graph)
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(

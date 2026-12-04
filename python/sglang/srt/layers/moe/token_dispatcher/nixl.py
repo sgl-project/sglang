@@ -12,6 +12,8 @@ from sglang.srt.distributed.utils import get_global_tcp_store
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
     beat_heartbeat,
+    cohort_vote_via_store,
+    live_cohort_size,
     nixl_wired_barrier_via_store,
     read_heartbeats,
 )
@@ -32,6 +34,7 @@ from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import DeepEPMode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_resources,
 )
@@ -98,6 +101,24 @@ class NixlEPBuffer:
             )
             buffers["nixl_ep_state"] = state
         return state
+
+    @classmethod
+    def fence_kernel_warmup(cls) -> None:
+        batch = get_forward().forward_batch
+        if batch is None or not batch.elastic_kernel_warmup:
+            return
+        # A new rank may spend longer than the GPU receive timeout compiling
+        # local kernels. Wait on the CPU before each exchange in this first-use
+        # forward, including combine after expert-kernel compilation. The next
+        # hot forward adds no store rendezvous. The flag is scoped to the forward,
+        # so it cannot leak into later graph capture or rank-retirement work.
+        if not cohort_vote_via_store(
+            True,
+            live_cohort_size(),
+            tag="nixl_kernel_warmup",
+            timeout_s=get_exec().moe.elastic_ep_scale_timeout,
+        ):
+            raise RuntimeError("[Elastic EP] NIXL kernel warmup rendezvous failed")
 
     @classmethod
     def poll_rank_faults(cls) -> None:
@@ -563,6 +584,7 @@ class _NixlEPDispatcherImpl(_NixlEPDispatcherImplBase):
         num_local_experts = state.num_local_experts
         assert dispatch_ep_size is not None and num_local_experts is not None
         nixl_num_experts = num_local_experts * dispatch_ep_size
+        NixlEPBuffer.fence_kernel_warmup()
         packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
             buffer.dispatch(
                 hidden_states,
@@ -605,6 +627,7 @@ class _NixlEPDispatcherImpl(_NixlEPDispatcherImplBase):
     ):
         buffer = self._get_buffer()
 
+        NixlEPBuffer.fence_kernel_warmup()
         combined_hidden_states, event, hook = buffer.combine(
             x=hidden_states,
             topk_idx=topk_ids,
