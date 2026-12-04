@@ -105,6 +105,10 @@ class AttentionBackend(ABC):
     those must migrate to ``init_forward_metadata_out_graph(fb, in_capture)``.
     """
 
+    # Whether extend metadata covers the rows MLP sync pads the batch to, so
+    # attention takes the padded queries rather than only the real rows.
+    plans_padded_extend_rows: bool = False
+
     # Resolved per-mode backend names, stamped by ModelRunner.init_attention_backend
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
@@ -479,9 +483,15 @@ class AttentionBackend(ABC):
         """Run a forward for mix."""
         raise NotImplementedError()
 
-    def support_triton(self):
-        """Check if the current backend supports triton."""
-        return True
+    def low_ratio_decode_index_positions(
+        self, *, layer, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """The positions whose indexer queries this backend wants projected ahead of
+        its low-ratio scoring, passed back as ``index_q`` of
+        ``forward_low_ratio_sources``. None means the backend scores its own queries,
+        which is the default and what every backend without a DeepGEMM decode path
+        does, ROCm among them."""
+        return None
 
     def get_indexer_metadata(
         self,

@@ -2,8 +2,8 @@
 
 A diffusion kernel is only as good as the wrapper that decides when to use it,
 and that decision is model-specific: FLUX.1 and GLM-Image feed different adaLN
-layouts to the same LayerNorm+modulate kernel, Sana only engages on non-default
-streams, ERNIE runs a bit-exact chain unconditionally.  Kernel-level numerics
+layouts to the same LayerNorm+modulate kernel, Sana gates on stream and model
+opt-in, ERNIE runs a bit-exact chain unconditionally.  Kernel-level numerics
 live in ``test_norm.py`` / ``test_modulate.py`` / ``test_rope.py``; this file
 covers the wiring: right kernel, right reference, gate ends in the right state.
 
@@ -65,6 +65,10 @@ from sglang.multimodal_gen.configs.models.vaes.qwenimage21 import (
 )
 from sglang.multimodal_gen.configs.models.vaes.stablediffusion3 import (
     StableDiffusion3VAEConfig,
+)
+from sglang.multimodal_gen.configs.models.vaes.wanvae import (
+    WanVAEArchConfig,
+    WanVAEConfig,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -173,7 +177,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=140, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 # backend-specific: preserve ROCm eager fallback coverage for CUDA-only fusions.
-register_amd_ci(est_time=8, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_amd_ci(est_time=8, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -770,6 +774,7 @@ def test_glm_qk_head_layernorm_is_bit_exact(shape):
 
 
 @requires_inline_ptx
+@pytest.mark.parametrize("allow_eager", [False, True])
 @pytest.mark.parametrize(
     "shape,nmod,transposed",
     [
@@ -779,10 +784,15 @@ def test_glm_qk_head_layernorm_is_bit_exact(shape):
         ((1, 37, 2240), 6, False),
     ],
 )
-def test_sana_fused_ln_modulate_is_bit_exact(shape, nmod, transposed):
-    # (., 1024, 2240) is the real Sana 1024px shape; hidden 2240 % 512 != 0
-    # exercises the kernel's partial tail chunk.  nmod mirrors the two adaLN
-    # chunk layouts, transposed the permuted layout the Sana DiT serves.
+def test_sana_fused_ln_modulate_is_bit_exact(
+    shape, nmod, transposed, allow_eager, monkeypatch
+):
+    gate = BitExactFusionGate("Sana test LN+modulate", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_LN_MOD", gate)
+    monkeypatch.setattr(sana, "_SANA_LN_MOD_SIGS", gate.verified_sigs)
+    monkeypatch.setattr(sana, "_SANA_LN_MOD_DISABLED", False)
+    # Width 2240 exercises a partial tail chunk; nmod mirrors the two adaLN
+    # layouts, and transposed covers the permuted layout the DiT serves.
     torch.manual_seed(0)
     batch, seq, hidden = shape
     norm = torch.nn.LayerNorm(hidden, eps=1e-6, elementwise_affine=False).cuda()
@@ -791,27 +801,36 @@ def test_sana_fused_ln_modulate_is_bit_exact(shape, nmod, transposed):
         x = x.permute(0, 2, 1).contiguous().permute(0, 2, 1)
     emb = torch.randn(batch, nmod, hidden, device="cuda").bfloat16()
     shift, scale = emb.chunk(nmod, dim=1)[0], emb.chunk(nmod, dim=1)[-1]
-    # default-stream eager serving must stay on the untouched eager chain
-    n_sigs = len(sana._SANA_LN_MOD.verified_sigs)
-    sana_ln_modulate(norm, x, scale, shift)
-    assert len(sana._SANA_LN_MOD.verified_sigs) == n_sigs
-    # The fusion engages on non-default streams (the BCG warmup/capture path).
-    # x/scale/shift were filled on the default stream, so the side stream must
-    # wait for that work before reading them -- without this the fused kernel
-    # can read a half-written tensor, the first-sight torch.equal check fails,
-    # and the gate disables itself *permanently*, which then breaks every later
-    # parametrization too. It only loses the race when the GPU is contended,
-    # which is why it shows up on shared CI runners and not on an idle box.
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
+
+    # Image inference still defaults to the eager chain.
+    with torch.no_grad():
         out = sana_ln_modulate(norm, x, scale, shift)
-        assert len(sana._SANA_LN_MOD.verified_sigs) == n_sigs + 1  # verified
-        out2 = sana_ln_modulate(norm, x, scale, shift)  # verified-sig lane
-    torch.cuda.current_stream().wait_stream(side)
+        assert torch.equal(out, _sana_eager_ln_modulate(norm, x, scale, shift))
+    assert not gate.verified_sigs
+
+    # The video opt-in must preserve autograd on the default stream.
+    with torch.enable_grad():
+        grad_out = sana_ln_modulate(
+            norm, x.requires_grad_(), scale, shift, allow_eager=allow_eager
+        )
+    assert grad_out.requires_grad
+    assert torch.equal(grad_out, _sana_eager_ln_modulate(norm, x, scale, shift))
+    x = x.detach()
+    assert not gate.verified_sigs
+
+    # The BCG side stream must wait for inputs filled on the default stream
+    # before first-use verification; otherwise a race permanently disables it.
+    current = torch.cuda.current_stream()
+    stream = current if allow_eager else torch.cuda.Stream()
+    stream.wait_stream(current)
+    with torch.no_grad(), torch.cuda.stream(stream):
+        out = sana_ln_modulate(norm, x, scale, shift, allow_eager=allow_eager)
+        assert len(gate.verified_sigs) == 1
+        out2 = sana_ln_modulate(norm, x, scale, shift, allow_eager=allow_eager)
+    current.wait_stream(stream)
     torch.cuda.synchronize()
     assert torch.equal(out, _sana_eager_ln_modulate(norm, x, scale, shift))
-    assert torch.equal(out2, out) and not sana._SANA_LN_MOD.disabled
+    assert torch.equal(out2, out) and not gate.disabled
 
 
 # -------------------------------------------------------------------------
@@ -1155,6 +1174,35 @@ def test_hunyuan_quality_qknorm_matches_rmsnorm():
     assert torch.equal(k_unmounted, k_ref)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="FlashInfer CuTe QK RMSNorm is CUDA-only")
+@pytest.mark.parametrize("supports_pdl", [False, True])
+def test_hunyuan_quality_qknorm_requests_pdl_only_where_supported(supports_pdl):
+    # griddepcontrol needs SM90+; below that the CuTe kernel fails to compile with PDL on
+    site = torch.nn.Module()
+    HUNYUAN_QKNORM.mark(site)
+    q_norm = RMSNorm(128, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    k_norm = RMSNorm(128, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    packed = torch.randn(1, 17, 3, 2, 128, device="cuda", dtype=torch.bfloat16)
+    q, k = packed[:, :, 0], packed[:, :, 1]
+    calls = []
+
+    def fake_qk_rmsnorm_cute(x, weight, out, eps, enable_pdl):
+        calls.append(enable_pdl)
+        out.copy_(x)
+
+    arch = SimpleNamespace(supports_pdl=supports_pdl)
+    with (
+        patch.object(
+            hunyuan_qknorm, "_get_qk_rmsnorm_cute", return_value=fake_qk_rmsnorm_cute
+        ),
+        patch.object(hunyuan_qknorm, "current_arch", return_value=arch),
+    ):
+        assert HUNYUAN_QKNORM.mount(site)
+        _hunyuan_qknorm(site, q, k, q_norm, k_norm)
+
+    assert calls == [supports_pdl, supports_pdl]
+
+
 def test_hunyuan_quality_qknorm_stays_unmounted_without_cute_kernel():
     site = torch.nn.Module()
     HUNYUAN_QKNORM.mark(site)
@@ -1363,6 +1411,47 @@ def test_wan_vae_decoder_install_wires_resample_gate() -> None:
     assert attn._sgl_gate is gate
 
 
+@torch.no_grad()
+@pytest.mark.skipif(
+    torch.version.hip is not None,
+    reason="the encoder fusions install on NVIDIA CUDA only",
+)
+@pytest.mark.parametrize("channels_last", [False, True], ids=["ncdhw", "cl3d"])
+def test_wan_vae_encoder_install_is_exact_and_ignores_the_decode_gate(
+    channels_last,
+) -> None:
+    # The encoder's latents seed the sampler: its fusions must reproduce the
+    # eager encoder bit for bit, also while a decode runs the gated kernels.
+    config = WanVAEConfig(
+        arch_config=WanVAEArchConfig(
+            base_dim=16,
+            z_dim=4,
+            dim_mult=(1, 2),
+            num_res_blocks=1,
+            temperal_downsample=(True,),
+            latents_mean=(0.0,) * 4,
+            latents_std=(1.0,) * 4,
+        )
+    )
+    torch.manual_seed(0)
+    vae = wanvae.AutoencoderKLWan(config).to("cuda", torch.bfloat16).eval()
+    if channels_last:
+        for m in vae.modules():
+            if isinstance(m, nn.Conv3d):
+                m.weight.data = m.weight.data.to(memory_format=torch.channels_last_3d)
+    x = torch.randn(1, 3, 5, 32, 32, device="cuda", dtype=torch.bfloat16)
+    expected = vae.encode(x).mode()
+    keys = set(vae.state_dict())
+    wan_vae_cuda_opt.maybe_optimize_wan_vae(vae)
+    assert set(vae.state_dict()) == keys
+    fused = [m for m in vae.encoder.modules() if isinstance(m, FusedWanRMSNormSiLU)]
+    assert fused
+    with use_vae_fast_path(vae, True):
+        actual = vae.encode(x).mode()
+    assert torch.equal(actual, expected)
+    assert all(m._post_gate.verified and not m._post_gate.disabled for m in fused)
+
+
 # -------------------------------------------------------------------------
 # Qwen-Image VAE (Wan 2.1 VAE) -- lossless causal-conv data movement and the
 # quality-gated RMSNorm+SiLU / channels_last upsample fast path
@@ -1501,6 +1590,34 @@ def test_qwen_vae_decoder_install_is_gated_and_close() -> None:
 
 
 @torch.no_grad()
+def test_flux2_decoder_conv_keeps_hooks_and_gradients():
+    from diffusers.models.resnet import ResnetBlock2D
+
+    gate = vae_opt.VaeFastPathGate()
+    block = ResnetBlock2D(in_channels=32, out_channels=64, temb_channels=None)
+    block = block.to("cuda", torch.bfloat16, memory_format=torch.channels_last).eval()
+    vae_opt._install_norm_silu(block, ResnetBlock2D, gate, vectorize_conv_bias=True)
+    x = torch.randn(1, 32, 13, 17, device="cuda", dtype=torch.bfloat16).contiguous(
+        memory_format=torch.channels_last
+    )
+    for enabled in (False, True):
+        gate.enabled = enabled
+        reference = ResnetBlock2D.forward(block, x, None)
+        assert torch.equal(block(x, None), reference)
+    for conv in (block.conv2, block.conv_shortcut):
+        with conv.register_forward_hook(lambda module, args, output: output.neg()):
+            hooked = ResnetBlock2D.forward(block, x, None)
+            assert not torch.equal(hooked, reference)
+            assert torch.equal(block(x, None), hooked)
+    with torch.enable_grad():
+        grad_input = torch.autograd.grad(block(x.requires_grad_(), None).sum(), x)[0]
+        reference_grad = torch.autograd.grad(
+            ResnetBlock2D.forward(block, x, None).sum(), x
+        )[0]
+        assert torch.equal(grad_input, reference_grad)
+
+
+@torch.no_grad()
 def test_flux2_vae_fast_path():
     torch.manual_seed(0)
     gate = vae_opt.VaeFastPathGate()
@@ -1577,51 +1694,6 @@ def test_autoencoder_kl_fastpath_install():
     with use_vae_fast_path(opt, True):
         torch.testing.assert_close(opt.decode(z).float(), ref.float(), atol=0.1, rtol=0)
     assert torch.equal(opt.decode(z), ref)
-
-
-@torch.no_grad()
-@pytest.mark.skipif(not is_cuda(), reason="the fused Q/K norm is CUDA-only")
-def test_qwen21_qk_norm_verifies_and_preserves_native_fallback(monkeypatch):
-    x = torch.randn(1, 257, 8, 128, device="cuda", dtype=torch.bfloat16)
-    norm = qwen_image21.RMSNorm(
-        128, 1e-6, cast_x_before_out_mul=True, force_native=True
-    ).to(device=x.device, dtype=x.dtype)
-    norm.weight.normal_()
-    expected = norm(x)
-    gate = BitExactFusionGate("test Q/K norm")
-    monkeypatch.setattr(qwen_image21, "_QK_NORM_FUSION", gate)
-    assert torch.equal(qwen_image21.apply_qk_norm(x, norm), expected)
-    assert gate.verified and not gate.disabled
-    x.normal_()
-    assert torch.equal(qwen_image21.apply_qk_norm(x, norm), norm(x))
-
-    gate = BitExactFusionGate("test mismatched Q/K norm")
-    monkeypatch.setattr(qwen_image21, "_QK_NORM_FUSION", gate)
-    monkeypatch.setattr(
-        qwen_image21,
-        "rmsnorm_preserve_reduction",
-        lambda x, weight, eps: torch.zeros_like(x),
-    )
-    assert torch.equal(qwen_image21.apply_qk_norm(x, norm), norm(x))
-    assert gate.disabled and not gate.verified
-
-
-@torch.no_grad()
-def test_qwen21_qk_norm_does_not_verify_during_capture(monkeypatch):
-    x = torch.randn(1, 17, 2, 128, device="cuda", dtype=torch.bfloat16)
-    norm = qwen_image21.RMSNorm(
-        128, 1e-6, cast_x_before_out_mul=True, force_native=True
-    ).to(device=x.device, dtype=x.dtype)
-    norm(x)
-    gate = BitExactFusionGate("test captured Q/K norm")
-    monkeypatch.setattr(qwen_image21, "_QK_NORM_FUSION", gate)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = qwen_image21.apply_qk_norm(x, norm)
-    assert not gate.verified and not gate.disabled
-    x.normal_()
-    graph.replay()
-    assert torch.equal(out, norm(x))
 
 
 @torch.no_grad()
@@ -2696,8 +2768,9 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 @pytest.mark.parametrize("mode", ["fused", "strided", "fp32", "mismatch"])
 def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     """Preserve GQA and batch-specific tables, including the native fallback."""
-    from types import SimpleNamespace
-
+    from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
+        HiDreamO1ImageArchConfig,
+    )
     from sglang.multimodal_gen.runtime.models.dits import hidream_o1_image as hidream
 
     gate = BitExactFusionGate("HiDream RoPE test")
@@ -2711,23 +2784,24 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     captured = []
 
     def attention(q, k, v, *, attn_mask):
+        assert attn_mask is mask
         captured.append((q, k, v))
         return q
 
     # Run the real attention forward; isolate its RoPE from projection weights
     # and SDPA so a Q/K rounding mismatch cannot disappear in a later cast.
-    layer = SimpleNamespace(
-        num_heads=8,
-        num_kv_heads=2,
-        head_dim=128,
-        q_size=8 * 128,
-        kv_size=2 * 128,
-        qkv_proj=lambda x: (x, None),
-        q_norm=norm,
-        k_norm=norm,
-        attn=attention,
-        o_proj=lambda x: (x, None),
+    def projection(**kwargs):
+        return lambda x: (x, None)
+
+    monkeypatch.setattr(hidream, "get_tp_world_size", lambda: 1)
+    monkeypatch.setattr(hidream, "QKVParallelLinear", projection)
+    monkeypatch.setattr(hidream, "RowParallelLinear", projection)
+    monkeypatch.setattr(hidream, "RMSNorm", lambda *args, **kwargs: norm)
+    monkeypatch.setattr(hidream, "LocalAttention", lambda **kwargs: attention)
+    config = HiDreamO1ImageArchConfig(
+        hidden_size=8 * 128, num_attention_heads=8, num_key_value_heads=2
     )
+    layer = hidream.HiDreamO1Attention(config, supported_attention_backends=set())
     fused = MagicMock(
         side_effect=(
             (lambda x, cos, sin: torch.zeros_like(x))
@@ -2746,7 +2820,8 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
             cos.unsqueeze(2),
             sin.unsqueeze(2),
         )
-        hidream.HiDreamO1Attention.forward(layer, x, cos, sin, mask)
+        output = layer(x, cos, sin, mask)
+        assert torch.equal(output, expected_q.reshape(2, 17, -1))
         actual_q, actual_k, actual_v = captured[-1]
         assert torch.equal(actual_q, expected_q) and torch.equal(actual_k, expected_k)
         assert torch.equal(actual_v, v.reshape(2, 17, 2, 128))

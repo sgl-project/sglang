@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from queue import Empty, Queue
@@ -15,6 +16,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -39,19 +41,106 @@ device_module = get_device_module()
 
 DEFAULT_LOAD_LAYER_GROUP = 8
 DEFAULT_LOAD_THREADS = 4
+MAX_RANGES_PER_READ = 4096
 
 
 def _storage_suffix(
-    *, rank_replicated: bool, tp_rank: int, attn_cp_rank: int, pp_rank: int
+    *, rank_replicated: bool, tp_rank: int, attn_cp_rank: int | None, pp_rank: int
 ) -> str:
     parts = []
     if not rank_replicated:
         parts.append(f"tp{tp_rank}")
-    parts.extend((f"cp{attn_cp_rank}", f"pp{pp_rank}"))
+    if attn_cp_rank is not None:
+        parts.append(f"cp{attn_cp_rank}")
+    parts.append(f"pp{pp_rank}")
     return "_".join(parts)
 
 
+_LEASE_RENEW_ATTEMPTS = 4
+
+
+def _shared_pool_suffix(
+    *,
+    tp_shared: bool,
+    tp_rank: int,
+    attn_cp_rank: int | None,
+    pp_rank: int,
+    dcp_sharded: bool,
+    dcp_size: int,
+    dcp_rank: int,
+) -> str:
+    """Key suffix for a pool whose pages are byte-identical across attention TP.
+    The versioned shared term keeps it from aliasing an older per-rank object."""
+    parts = ["tpshared_v1" if tp_shared else f"tp{tp_rank}"]
+    if dcp_sharded:
+        parts.append(f"dcp{dcp_size}r{dcp_rank}")
+    if attn_cp_rank is not None:
+        parts.append(f"cp{attn_cp_rank}")
+    parts.append(f"pp{pp_rank}")
+    return "_".join(parts)
+
+
+def _storage_sharing(
+    pools,
+    *,
+    rank_replicated: bool,
+    tp_rank: int,
+    tp_size: int,
+    attn_cp_rank: int | None,
+    pp_rank: int,
+    offload_owner: bool,
+    dcp_size: int,
+    dcp_rank: int,
+):
+    """Per-pool key suffixes and the pools this rank offloads. A pool replicated
+    across attention TP is written by TP rank 0 (or the first DCP block) only."""
+    dcp_sharded = {name for name, pool in pools.items() if pool.dcp_sharded}
+    tp_shared = {
+        name
+        for name, pool in pools.items()
+        if not rank_replicated and tp_size > 1 and pool.tp_replicated
+    }
+    suffixes = {
+        name: _shared_pool_suffix(
+            tp_shared=name in tp_shared,
+            tp_rank=tp_rank,
+            attn_cp_rank=attn_cp_rank,
+            pp_rank=pp_rank,
+            dcp_sharded=name in dcp_sharded,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+        )
+        for name in tp_shared | dcp_sharded
+    }
+    offload_pools = {
+        name
+        for name in pools
+        if offload_owner
+        and (
+            name not in tp_shared or tp_rank < (dcp_size if name in dcp_sharded else 1)
+        )
+    }
+    return suffixes, offload_pools, tp_shared
+
+
+def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
+    num_pages = len(page_exists)
+    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+        boundary = page_exists.index(False) if False in page_exists else num_pages
+        return list(range(1, boundary + 1))
+    if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+        window = max(1, len(transfer.keys))
+        return [
+            prefix
+            for prefix in range(1, num_pages + 1)
+            if all(page_exists[max(0, prefix - window) : prefix])
+        ]
+    raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
+    supports_batched_lookup = True
+
     def __init__(
         self,
         server_args,
@@ -91,6 +180,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -117,23 +207,56 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage = storage
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
+        # A page-interleaved page has one owner rank, and a load may place it
+        # on another CP rank than the one that offloaded it.
+        kv_sharded = any(pool.placement is not None for pool in self.pools.values())
+        key_cp_rank = None if kv_sharded else params.attn_cp_rank
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
-            attn_cp_rank=params.attn_cp_rank,
+            attn_cp_rank=key_cp_rank,
             pp_rank=params.pp_rank,
         )
         self.storage.mla_suffix = storage_suffix
         self.storage.mha_suffix = storage_suffix
+        self.storage.pool_suffixes, self.offload_pools, tp_shared = _storage_sharing(
+            self.pools,
+            rank_replicated=rank_replicated,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            attn_cp_rank=key_cp_rank,
+            pp_rank=params.pp_rank,
+            offload_owner=self.offload_owner,
+            dcp_size=get_parallel().attn_dcp_size,
+            dcp_rank=get_parallel().attn_dcp_rank,
+        )
         logger.info(
             "Mooncake direct linker storage topology: "
-            "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s",
+            "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
+            "tp_shared=%s, offload_pools=%s",
             rank_replicated,
             tp_rank,
             tp_size,
             self.offload_owner,
             storage_suffix,
+            sorted(tp_shared),
+            sorted(self.offload_pools),
         )
+        self.pp_rank = params.pp_rank
+        local_suffixes = {
+            name: self.storage.pool_suffixes.get(name, storage_suffix)
+            for name in self.pools
+        }
+        # PP0 probes every stage's keys, so it records each stage's suffixes.
+        self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
+        if self.pp_stage_suffixes is not None:
+            self.uniform_attn_keys = self._attn_group_keys_are_uniform(
+                params, local_suffixes
+            )
+            logger.info(
+                "Mooncake direct linker attention-group keys uniform=%s",
+                self.uniform_attn_keys,
+            )
 
         self.register_buffers()
         self.mla_broadcaster = None
@@ -146,7 +269,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             and tp_size > 1
         ):
             self.mla_broadcaster = LinkerMLADedupBroadcaster.build(
-                self.pool_group, params.tp_cache_group, params.attn_tp_cache_group
+                self.pool_group,
+                params.tp_cache_group,
+                params.attn_tp_cache_group,
+                kv_sharded=kv_sharded,
             )
             logger.info(
                 "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size
@@ -157,6 +283,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
+        self.lookup_queue: Queue[
+            tuple[Future[list[int]], str, list[PoolTransfer]] | None
+        ] = Queue()
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object]
             | tuple[Future[bool], list[PoolTransfer], object]
@@ -170,6 +299,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
+        self.lookup_thread: threading.Thread | None = None
+        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+            self.lookup_thread = threading.Thread(
+                target=self.lookup_thread_func,
+                daemon=True,
+                name=f"mooncake-lookup-tp{tp_rank}",
+            )
+            self.lookup_thread.start()
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
@@ -199,7 +336,83 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         f"error code: {result}."
                     )
 
+    def _gather_pp_stage_suffixes(
+        self, params: CacheInitParams, local_suffixes: dict
+    ) -> list[dict] | None:
+        if params.pp_size <= 1:
+            return None
+        gathered: list = [None] * params.pp_size
+        torch.distributed.all_gather_object(
+            gathered, local_suffixes, group=params.pp_cache_group
+        )
+        return gathered
+
+    def _attn_group_keys_are_uniform(
+        self, params: CacheInitParams, local_suffixes: dict
+    ) -> bool:
+        local = (local_suffixes, self.pp_stage_suffixes)
+        uniform = True
+        for group in (params.attn_cp_cache_group, params.attn_tp_cache_group):
+            if group is None or torch.distributed.get_world_size(group) <= 1:
+                continue
+            gathered: list = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(gathered, local, group=group)
+            uniform = uniform and all(peer == local for peer in gathered)
+        return uniform
+
+    def _record_lookup(self, rid: str, restorable: list[int]) -> None:
+        self.stats["lookup"] += 1
+        if restorable:
+            logger.info(
+                "Mooncake direct linker lookup hit: rid=%s pages=%d candidates=%d",
+                rid,
+                restorable[-1],
+                len(restorable),
+            )
+
+    def lookup_many(
+        self, requests: Sequence[tuple[str, list[PoolTransfer]]]
+    ) -> list[list[int]]:
+        # Under PP, one query probes every stage's keys of every request.
+        if self.pp_stage_suffixes is None or self.pp_rank != 0:
+            return super().lookup_many(requests)
+        keys: list[str] = []
+        plans = []
+        for index, (rid, transfers) in enumerate(requests):
+            expanded = self.pool_group.resolve_transfers(transfers)
+            kv = next(
+                transfer for transfer in transfers if transfer.name == PoolName.KV
+            )
+            page_keys = list(kv.keys)
+            if not expanded or not page_keys:
+                continue
+            rows = []
+            for stage_suffixes in self.pp_stage_suffixes:
+                for transfer in expanded:
+                    component_keys, _ = self.storage._get_hybrid_page_component_keys(
+                        page_keys, transfer, stage_suffixes[transfer.name]
+                    )
+                    rows.append((transfer, len(keys)))
+                    keys.extend(self.storage._tag_keys(component_keys))
+            plans.append((index, len(page_keys), rows))
+        exists = self.storage._batch_exist(keys) if keys else []
+        results: list[list[int]] = [[] for _ in requests]
+        for index, num_pages, rows in plans:
+            restorable = set(range(1, num_pages + 1))
+            for transfer, start in rows:
+                page_exists = [
+                    result == 1 for result in exists[start : start + num_pages]
+                ]
+                restorable.intersection_update(
+                    _restorable_prefixes(transfer, page_exists)
+                )
+            results[index] = sorted(restorable)
+            self._record_lookup(requests[index][0], results[index])
+        return results
+
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+        if self.pp_stage_suffixes is not None and self.pp_rank == 0:
+            return self.lookup_many([(rid, transfers)])[0]
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
             return []
@@ -209,15 +422,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return []
         result = self.storage.batch_exists_v2(page_keys, expanded)
         restorable = result.restorable_prefix_pages or []
-        self.stats["lookup"] += 1
-        if restorable:
-            logger.info(
-                "Mooncake direct linker lookup hit: rid=%s pages=%d candidates=%d",
-                rid,
-                restorable[-1],
-                len(restorable),
-            )
+        self._record_lookup(rid, restorable)
         return restorable
+
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer]
+    ) -> Future[list[int]] | None:
+        if self.lookup_thread is None or not self.lookup_thread.is_alive():
+            return None
+        future = Future()
+        self.lookup_queue.put((future, rid, list(transfers)))
+        return future
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;
@@ -373,6 +588,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.load_queue.task_done()
 
+    def lookup_thread_func(self) -> None:
+        while True:
+            task = self.lookup_queue.get()
+            try:
+                if task is None:
+                    return
+                future, rid, transfers = task
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    future.set_result(self.lookup(rid, transfers))
+                except BaseException as error:
+                    future.set_exception(error)
+            finally:
+                self.lookup_queue.task_done()
+
     def load_layer_wise(
         self,
         counter_index: int,
@@ -390,19 +621,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         list(transfer.keys), transfer
                     )
                     keys.extend(self.storage._tag_keys(component_keys))
-            # Wait before opening sessions so the slot fence does not consume
-            # their leases. Key preparation above still overlaps the GPU work.
+            # Locations need only the page indices, so resolving them overlaps
+            # the forward that may still use the slots.
             if ready_event is not None:
-                ready_event.synchronize()
-            # Track every submitted key: a failed batch can still open some sessions.
-            session_keys = [key for keys, _ in batches.values() for key in keys]
-            if session_keys:
-                result = self.storage.store.batch_get_session_start(session_keys)
-                if list(result) != [0] * len(session_keys):
-                    raise RuntimeError(
-                        f"Mooncake get session start failed: keys={len(session_keys)}, "
-                        f"results={result}"
-                    )
+                ready_event.synchronize_indices()
             for transfers in request_transfers:
                 for transfer in transfers:
                     batches[transfer.name][1].extend(
@@ -414,23 +636,48 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 name: (keys, np.asarray(locations, dtype=np.int64))
                 for name, (keys, locations) in batches.items()
             }
-
+            # Range building needs only the locations. Its Python contends with
+            # the I/O threads for the GIL, so finish it before any read starts.
             groups = [
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
-            for group in groups:
+            reads = [
+                [
+                    read
+                    for name, (keys, locations) in batches.items()
+                    for read in self._range_get_reads(name, keys, locations, group)
+                ]
+                for group in groups
+            ]
+            # Wait before opening sessions so the slot fence does not consume
+            # their leases.
+            if ready_event is not None:
+                ready_event.synchronize()
+            # Track every submitted key: a failed batch can still open some sessions.
+            session_keys = [key for keys, _ in batches.values() for key in keys]
+            if session_keys:
+                result = self.storage.store.batch_get_session_start(session_keys)
+                if list(result) != [0] * len(session_keys):
+                    raise RuntimeError(
+                        f"Mooncake get session start failed: keys={len(session_keys)}, "
+                        f"results={result}"
+                    )
+            completed = 0
+            for group_reads in reads:
                 group_futures = []
                 futures.append(group_futures)
-                for name, (keys, locations) in batches.items():
-                    meta = self._group_range_meta(name, locations, group)
-                    if meta is not None:
-                        group_futures.extend(self._submit_range_gets(name, keys, *meta))
-            for group, group_futures in zip(groups, futures):
-                for future in group_futures:
-                    future.result()
-                for layer in group:
-                    self.layer_done_counter.complete(counter_index, layer)
+                # Retain each future even if a later submit fails.
+                for read in group_reads:
+                    group_futures.append(
+                        self.load_io_executor.submit(self._range_get, *read)
+                    )
+                # Publish groups that landed during this submit: the next submit
+                # can take longer than the earlier groups' reads.
+                completed = self._complete_groups(
+                    counter_index, groups, futures, completed, block=False
+                )
+            self._complete_groups(counter_index, groups, futures, completed, block=True)
         except BaseException as error:
             # Failure wakes consumers, which may release the destination rows.
             # Stop every submitted write before publishing it.
@@ -448,43 +695,104 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     self.layer_done_counter.fail(counter_index, error)
                     logger.exception("Mooncake layer-wise load session cleanup failed")
 
-    def _group_range_meta(self, name: PoolName, locations: list[int], group: range):
-        merged = None
-        for layer in group:
-            meta = self.pools[name].get_prepared_layer_range_meta(locations, layer)
-            if meta is None:
-                continue
-            if merged is None:
-                # Pool metadata may share read-only size/offset rows.
-                # Grouping extends each row, so give it independent ownership.
-                merged = tuple([list(row) for row in rows] for rows in meta)
-                continue
-            for merged_rows, rows in zip(merged, meta):
-                for merged_row, row in zip(merged_rows, rows):
-                    merged_row.extend(row)
-        return merged
+    def _complete_groups(
+        self,
+        counter_index: int,
+        groups: list[range],
+        futures: list[list[Future]],
+        completed: int,
+        *,
+        block: bool,
+    ) -> int:
+        """Complete submitted groups in order, from ``completed``; return the next one.
 
-    def _submit_range_gets(
-        self, name: PoolName, keys: list[str], ptrs, sizes, offsets
-    ) -> Iterator[Future]:
-        if not keys:
-            return
-        step = -(-len(keys) // self.load_threads)
-        # Yield each future so the caller retains it even if a later submit fails.
-        for start in range(0, len(keys), step):
-            yield self.load_io_executor.submit(
-                self._range_get,
+        Without ``block``, stop at the first group with a read still in flight.
+        Order matters: the MLA broadcast of the layers up to a waited one
+        assumes they all landed. A failed read raises from here.
+        """
+        for group_index in range(completed, len(futures)):
+            group_futures = futures[group_index]
+            if not block and not all(future.done() for future in group_futures):
+                return group_index
+            for future in group_futures:
+                future.result()
+            for layer in groups[group_index]:
+                self.layer_done_counter.complete(counter_index, layer)
+        return len(futures)
+
+    def _range_get_reads(
+        self, name: PoolName, keys: list[str], locations: np.ndarray, group: range
+    ) -> list[tuple]:
+        """One pool's range gets for one layer group, split across the I/O threads."""
+        meta = self.pools[name].get_prepared_layers_range_meta(locations, group)
+        if meta is None or not keys:
+            return []
+        ptrs, sizes, offsets = meta
+        # Mooncake's RDMA submit is quadratic in queued ranges, so bound each read.
+        # TODO(alphabetc1): remove once Mooncake fixes its submit path.
+        step = min(
+            -(-len(keys) // self.load_threads),
+            max(1, MAX_RANGES_PER_READ // len(sizes[0])),
+        )
+        return [
+            (
                 name,
                 keys[start : start + step],
                 ptrs[start : start + step],
                 sizes[start : start + step],
                 offsets[start : start + step],
             )
+            for start in range(0, len(keys), step)
+        ]
+
+    def _get_layer_ranges(self, keys, ptrs, sizes, offsets):
+        store = self.storage.store
+        result = store.batch_get_into_multi_buffer_ranges(keys, ptrs, sizes, offsets)
+        if result is None or isinstance(result, int):
+            return result
+        result = list(result)
+        if len(result) != len(keys):
+            return result
+        expected = [sum(item) for item in sizes]
+        # A long load can outlive its read leases: the first read of a lapsed key
+        # reports -707, later reads -600. A renewal can race reads still in flight
+        # on the old lease, so renew and retry a few times with backoff.
+        for attempt in range(_LEASE_RENEW_ATTEMPTS):
+            expired = [
+                i
+                for i, (value, want) in enumerate(zip(result, expected))
+                if value != want
+            ]
+            if not expired or any(result[i] not in (-707, -600) for i in expired):
+                return result
+            if attempt:
+                time.sleep(0.05 * 2 ** (attempt - 1))
+            lapsed = list(dict.fromkeys(keys[i] for i in expired))
+            renewed = list(store.batch_get_session_start(lapsed))
+            if renewed != [0] * len(lapsed):
+                raise RuntimeError(
+                    f"Mooncake get session renewal failed: keys={len(lapsed)}, "
+                    f"result_sample={renewed[:8]}"
+                )
+            retried = store.batch_get_into_multi_buffer_ranges(
+                [keys[i] for i in expired],
+                [ptrs[i] for i in expired],
+                [sizes[i] for i in expired],
+                [offsets[i] for i in expired],
+            )
+            if retried is None or isinstance(retried, int):
+                return retried
+            retried = list(retried)
+            if len(retried) != len(expired):
+                raise RuntimeError(
+                    "Mooncake renewed range get returned wrong result count"
+                )
+            for index, value in zip(expired, retried):
+                result[index] = value
+        return result
 
     def _range_get(self, name: PoolName, keys, ptrs, sizes, offsets) -> None:
-        result = self.storage.store.batch_get_into_multi_buffer_ranges(
-            keys, ptrs, sizes, offsets
-        )
+        result = self._get_layer_ranges(keys, ptrs, sizes, offsets)
         expected = [sum(item) for item in sizes]
         if result is None or isinstance(result, int) or list(result) != expected:
             raise RuntimeError(
@@ -499,7 +807,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not expanded:
             return False
         self.freeze_gc_once()
-        if not self.offload_owner:
+        expanded = [t for t in expanded if t.name in self.offload_pools]
+        if not expanded:
             self.offload_results.put(True)
             return True
         kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
@@ -521,7 +830,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     if session_id
                     else None
                 )
-                results = self.storage.batch_set_v2(expanded, extra_info)
+                # A shard rank may own none of the pages; it still ACKs in order.
+                expanded = [transfer for transfer in expanded if transfer.keys]
+                results = (
+                    self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
+                )
                 success = all(all(pool_results) for pool_results in results.values())
                 if success:
                     self.stats["offload"] += 1
@@ -543,6 +856,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def reset(self) -> None:
         self.pending_loads.clear()
         # Both load modes must stop writing before any destination is recycled.
+        self.lookup_queue.join()
         self.load_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
@@ -555,8 +869,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def close(self) -> None:
         self.reset()
+        if self.lookup_thread is not None:
+            self.lookup_queue.put(None)
         self.load_queue.put(None)
         self.offload_queue.put(None)
+        if self.lookup_thread is not None:
+            self.lookup_thread.join()
         self.load_thread.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()

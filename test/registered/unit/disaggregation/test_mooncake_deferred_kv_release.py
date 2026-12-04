@@ -21,6 +21,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
+from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -36,6 +37,7 @@ def _manager(
 ) -> MooncakeKVManager:
     manager = MooncakeKVManager.__new__(MooncakeKVManager)
     manager.customized_info_enabled = False
+    manager.exchange_aux_item_lens = False
     manager.enable_deferred_decode_kv_release = enabled
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
@@ -87,6 +89,37 @@ class TestMooncakeAbortNotification(
 
     def _make_abort_manager(self, status: KVPoll | None):
         return _manager(status=status)
+
+    def test_decode_abort_records_requested_abort_reason(self):
+        """A decode-side abort must conclude on prefill as an abort, not a 500."""
+        for enabled in (True, False):
+            with self.subTest(deferred_release=enabled):
+                manager = _manager(enabled=enabled, status=KVPoll.Transferring)
+
+                self.assertTrue(
+                    manager._handle_abort_notification(self._abort_message())
+                )
+
+                self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+                # Prefill must conclude the request as an abort, not a 500.
+                self.assertTrue(is_abort_failure_reason(manager.failure_records[ROOM]))
+
+    def test_decode_abort_keeps_an_earlier_transfer_error(self):
+        """Decode also sends an ABORT in reaction to a failure it did not
+        initiate; that must not hide the root cause prefill already recorded."""
+        for enabled in (True, False):
+            with self.subTest(deferred_release=enabled):
+                manager = _manager(enabled=enabled, status=KVPoll.Transferring)
+                manager.record_failure(ROOM, "Failed to send kv chunk")
+                manager.update_status(ROOM, KVPoll.Failed)
+
+                self.assertTrue(
+                    manager._handle_abort_notification(self._abort_message())
+                )
+
+                self.assertEqual(
+                    manager.failure_records[ROOM], "Failed to send kv chunk"
+                )
 
     def _provoke_worker_failure(self, manager) -> None:
         manager.enable_trace = False

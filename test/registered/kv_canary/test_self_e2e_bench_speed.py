@@ -16,12 +16,15 @@ from sglang.benchmark.one_batch_server import (
 from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER
+from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
+    DEFAULT_PORT_FOR_SRT_TEST_RUNNER,
+)
 
 # CUDA-only: this self-bench asserts a 1.0% kv_canary overhead budget tuned on
 # the CUDA (H100) runner. On ROCm the measured overhead is ~1.26%, so the
 # benchmark is not portable as-is; keep it off AMD CI rather than register-and-skip.
-register_cuda_ci(est_time=480, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=480, stage="nightly", runner_config="1-gpu-large")
 
 
 _QWEN3_MODEL = "Qwen/Qwen3-30B-A3B"
@@ -46,9 +49,10 @@ def _make_server_args(
         "--cuda-graph-backend-prefill=disabled",
         "--gc-warning-threshold-secs",
         "0.5",
+        *ADMIN_LAUNCH_ARGS_FOR_TEST,
     ]
     if disable_cuda_graph:
-        extra.append("--disable-cuda-graph")
+        extra.extend(["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"])
     if canary_on:
         extra += ["--kv-canary", "raise"]
     extra += ["--port", str(DEFAULT_PORT_FOR_SRT_TEST_RUNNER)]

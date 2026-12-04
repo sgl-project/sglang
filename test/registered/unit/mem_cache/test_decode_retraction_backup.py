@@ -13,13 +13,14 @@ from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferDestination
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVManager
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.managers.utils import allocate_distinct_stream
 from sglang.srt.mem_cache.allocator import (
@@ -51,12 +52,13 @@ from sglang.srt.speculative.base_spec_worker import (
     HiCacheDraftMode,
     HiCacheDraftPlan,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class TestDecodeRetractionBackup(CustomTestCase):
@@ -140,10 +142,12 @@ class TestDecodeRetractionBackup(CustomTestCase):
         host_receive_threshold=0.5,
         hybrid_swa=False,
         draft_reach=0,
+        overlap=False,
     ):
         """Bring up a UnifiedRadixCache over fresh pools, optionally with draft KV."""
         server_args = ServerArgs(
             model_path="dummy",
+            disable_overlap_schedule=not overlap,
             page_size=page_size,
             hicache_ratio=hicache_ratio,
             hicache_io_backend=io_backend,
@@ -164,7 +168,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
 
         req_to_token_pool = ReqToTokenPool(
             size=2,
-            max_context_len=self.pool_size,
+            row_width=self.pool_size,
             device=self.device,
             enable_memory_saver=False,
         )
@@ -366,6 +370,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
             tree_cache=env.cache,
             token_to_kv_pool=env.target_pool,
             draft_token_to_kv_pool=env.draft_pool,
+            draft_kv_ring=None,
             token_to_kv_pool_allocator=env.allocator,
             req_to_token_pool=env.req_to_token_pool,
             req_to_metadata_buffer_idx_allocator=ReqToMetadataIdxAllocator(2),
@@ -381,7 +386,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 queue=decode_queue(ListKind.PD_RECEIVING), enable_staging=False
             ),
             queue=decode_queue(ListKind.PD_PREALLOC),
-            pending_reqs=[],
             retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),
             _prefill_dp_rank_queries={},
             _num_published_destinations=0,
@@ -400,7 +404,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 enable_decode_hicache=False,
                 enable_lora=False,
                 enable_priority_scheduling=False,
-                enable_overlap=False,
                 metrics_reporter=SimpleNamespace(
                     current_scheduler_metrics_enabled=False
                 ),
@@ -622,7 +625,10 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 receiver.poll.return_value = KVPoll.WaitingForInput
                 decode_req = DecodeRequest(req=req, kv_receiver=receiver)
                 queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
-                self.assertEqual(queue.pop_preallocated(), ([decode_req], []))
+                self.assertEqual(
+                    queue.move_preallocated(queue.transfer_queue.queue),
+                    ([decode_req], []),
+                )
                 self.assertEqual(decode_req.host_staged, host_staged)
                 self.assertEqual(len(host_admissions), int(host_staged))
                 self.assertEqual(req.kv.req_pool_idx is None, host_staged)
@@ -674,7 +680,10 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
                 host_free_before = cache.host_pool_group.available_size()
                 blocker = env.allocator.alloc(self.pool_size)
-                self.assertEqual(queue.pop_preallocated(), ([], []))
+                self.assertEqual(
+                    queue.move_preallocated(queue.transfer_queue.queue), ([], [])
+                )
+                self.assertFalse(queue.host_pool_blocked)
                 receiver.send_metadata.assert_not_called()
                 self.assertEqual(
                     cache.host_pool_group.available_size(), host_free_before
@@ -682,7 +691,10 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 env.allocator.free(blocker)
                 pressure = env.allocator.alloc(num_slots)
                 receiver.supports_host_destination = True
-                self.assertEqual(queue.pop_preallocated(), ([decode_req], []))
+                self.assertEqual(
+                    queue.move_preallocated(queue.transfer_queue.queue),
+                    ([decode_req], []),
+                )
                 self.assertIsNone(req.kv.req_pool_idx)
                 self.assertEqual(
                     env.allocator.available_size(), self.pool_size - num_slots
@@ -742,7 +754,10 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 )
                 pending = DecodeRequest(req=pending_req, kv_receiver=receiver)
                 queue.queue = decode_queue(ListKind.PD_PREALLOC, [pending])
-                self.assertEqual(queue.pop_preallocated(), ([], []))
+                self.assertEqual(
+                    queue.move_preallocated(queue.transfer_queue.queue), ([], [])
+                )
+                self.assertTrue(queue.host_pool_blocked)
                 self.assertEqual(list(queue.queue.items()), [pending])
                 self.assertIsNone(pending_req.kv.req_pool_idx)
                 self.assertIsNone(pending_req.kv.retraction_backup)
@@ -788,7 +803,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
                     cache.host_pool_group.available_size(), host_free_before
                 )
                 # Abort cleanup uses the same descriptor, including sidecars.
-                self.assertEqual(queue.pop_preallocated(), ([pending], []))
+                self.assertEqual(
+                    queue.move_preallocated(queue.transfer_queue.queue), ([pending], [])
+                )
                 cache.discard_kv_cache_backup(pending_req.kv.retraction_backup)
                 self.assertEqual(
                     cache.host_pool_group.available_size(), host_free_before
@@ -803,14 +820,16 @@ class TestDecodeRetractionBackup(CustomTestCase):
         writing slots that a resumed request is given; the restore must land after
         that write, or the stale write replaces the restored KV."""
         env = self._build_cache(
-            hicache_ratio=2.0, shared_receive=True, draft_mode=HiCacheDraftMode.NONE
+            hicache_ratio=2.0,
+            shared_receive=True,
+            draft_mode=HiCacheDraftMode.NONE,
+            overlap=True,
         )
         queue, _ = self._receive_queue(env)
         engine = env.cache.cache_controller.l2_transfer_engine
         # Pool streams can alias; an alias of the copy streams would order the race.
         avoid = (engine.host_to_device_stream, engine.device_to_host_stream)
         forward_stream = allocate_distinct_stream(torch.cuda, avoid)
-        queue.scheduler.enable_overlap = True
         queue.scheduler.forward_stream = forward_stream
         queue.scheduler.schedule_stream = allocate_distinct_stream(
             torch.cuda, (*avoid, forward_stream)
@@ -841,7 +860,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 )
 
             queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
-            queue.retracted_queue.join([req])
+            move([req], queue.retracted_queue)
             with (
                 patch.object(queue, "_uses_swa_reservation", return_value=False),
                 patch.object(queue, "_allocatable_token_budgets", return_value=1 << 20),
@@ -850,7 +869,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 patch.object(queue, "_pre_alloc", side_effect=pre_alloc),
                 torch.cuda.stream(queue.scheduler.schedule_stream),
             ):
-                self.assertEqual(queue.resume_retracted_reqs(), [req])
+                self.assertEqual(
+                    queue.move_resumed(IndexedReqList(ListKind.WAITING)), [req]
+                )
             torch.cuda.synchronize()
             restored = [buffer[reused].clone() for buffer in buffers]
             env.allocator.free(reused)
@@ -896,7 +917,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
         decode_req = DecodeRequest(req=req, kv_receiver=receiver)
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
         host_free_before = cache.host_pool_group.available_size()
-        self.assertEqual(queue.pop_preallocated(), ([decode_req], []))
+        self.assertEqual(
+            queue.move_preallocated(queue.transfer_queue.queue), ([decode_req], [])
+        )
         self.assertIsNone(req.kv.req_pool_idx)
         self.assertEqual(cache.protected_size(), 4)
         env.allocator.free(pressure)
