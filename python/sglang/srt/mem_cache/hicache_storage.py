@@ -950,7 +950,9 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
-    def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
+    def _init_config_suffix(
+        self, storage_config: HiCacheStorageConfig, *, include_format_tags: bool
+    ) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
         self._unified_chunk_sizes = {}
@@ -1004,19 +1006,21 @@ class HiCacheFile(HiCacheStorage):
         shard_suffix = ""
         if storage_config.pp_size > 1:
             shard_suffix += f"_{storage_config.pp_size}_{storage_config.pp_rank}"
-        # A non-page-first page is not one format: for example, MHA
-        # layer_first and page_head serialize layer and head in different order.
-        # Never reuse the old ambiguous, untagged files for a known layout.
-        layout = storage_config.storage_page_layout
-        if layout == "page_first" or (
-            layout is None and storage_config.is_page_first_layout
-        ):
-            shard_suffix += "_page1st"
-        elif layout is not None:
-            shard_suffix += f"_layout_{layout}"
-        extra_backend_tag = (storage_config.extra_config or {}).get("extra_backend_tag")
-        if extra_backend_tag is not None:
-            shard_suffix += f"_bkt{extra_backend_tag}"
+        if include_format_tags:
+            # MHA layer_first and page_head serialize layer and head in different
+            # orders. Do not reuse ambiguous untagged files for a known layout.
+            layout = storage_config.storage_page_layout
+            if layout == "page_first" or (
+                layout is None and storage_config.is_page_first_layout
+            ):
+                shard_suffix += "_page1st"
+            elif layout is not None:
+                shard_suffix += f"_layout_{layout}"
+            extra_backend_tag = (storage_config.extra_config or {}).get(
+                "extra_backend_tag"
+            )
+            if extra_backend_tag is not None:
+                shard_suffix += f"_bkt{extra_backend_tag}"
         # Under NSA context parallel each CP rank holds a disjoint slice of
         # every page, so give each rank its own file key to avoid a cross-rank
         # write race.
@@ -1053,7 +1057,7 @@ class HiCacheFile(HiCacheStorage):
             or file_path
         )
 
-        self._init_config_suffix(storage_config)
+        self._init_config_suffix(storage_config, include_format_tags=True)
         tp_rank = storage_config.tp_rank
         attn_cp_rank = storage_config.attn_cp_rank
 
