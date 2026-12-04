@@ -663,6 +663,12 @@ class TestCapEviction(FastFileTestBase):
                     self.assertTrue(cached)
                 self.assertFalse(os.path.exists(path))
 
+    def test_untracked_missing_page_does_not_repeat_the_file_probe(self):
+        backend = self.make_backend(max_size="200", enable_metadata_cache=True)
+        with mock.patch("os.stat", wraps=os.stat) as stat:
+            self.assertIsNone(backend.get("untracked", _t(100)))
+        stat.assert_not_called()
+
     def test_wrong_sized_page_is_a_miss_and_is_removed(self):
         for target_bytes in (200, 50):
             with self.subTest(target_bytes=target_bytes):

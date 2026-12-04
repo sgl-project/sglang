@@ -428,6 +428,10 @@ class HiCacheFastFile(HiCacheFile):
         if not lock.acquire(blocking=False):
             return
         try:
+            if not self._evictor.is_tracked(suffixed) and (
+                self.metadata_cache is None or not self.metadata_cache.contains(suffixed)
+            ):
+                return
             os.stat(tensor_path)
         except FileNotFoundError:
             if self.metadata_cache is not None:
