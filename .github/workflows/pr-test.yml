@@ -10,12 +10,8 @@ run-name: >-
 on:
   schedule:
     - cron: '0 11,23 * * *'  # Run 2x daily, 12h apart, off PR-push peaks
-  # The workflow file comes from the base branch, so a PR cannot edit the gate (pr-gate.yml,
-  # approval-mode commit). No `labeled` type: a label event would cancel the run in progress
-  # through the concurrency group; the approving slash command reruns the gated run instead.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
       force_continue_on_error:

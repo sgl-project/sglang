@@ -229,7 +229,10 @@ jobs:
         with:
           filters: |
             main_package:
-              - "python/sglang/!(multimodal_gen|kernels)/**/!(*.md)"
+              # python/sglang/cli/_commands/ is generated from the Cookbook; only a CPU test reads it.
+              - "python/sglang/!(multimodal_gen|kernels|cli)/**/!(*.md)"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/kernels/!(*.md)"
               - "python/sglang/kernels/!(aot)/**/!(*.md)"
               - "python/pyproject_rocm.toml"
@@ -251,7 +254,8 @@ jobs:
               - "docker/rocm.Dockerfile"
             multimodal_gen:
               - "python/sglang/multimodal_gen/**/!(*.md|*.ipynb)"
-              - "python/sglang/cli/**"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/srt/observability/**"
               - "python/sglang/kernels/ops/diffusion/**"
               - "test/registered/kernels/ops/diffusion/**"
@@ -950,8 +954,8 @@ jobs:
       - name: Run diffusion server tests (2-GPU)
         timeout-minutes: ${{ (inputs.runner_arch || 'mi300') == 'mi300' && 180 || 150 }}
         env:
-          HF_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
-          HUGGING_FACE_HUB_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           # AMD CI: All 2-GPU tests including LoRA
           # Tests: T2V, T2I, I2V, LoRA
