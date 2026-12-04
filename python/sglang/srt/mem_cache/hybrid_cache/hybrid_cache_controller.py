@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    SidecarPoolSpec,
     count_pool_hits,
     merge_source_transfers,
 )
@@ -529,6 +530,7 @@ class HybridCacheController(BaseHiCacheController):
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
+        sidecar_pool_specs: tuple[SidecarPoolSpec, ...] = (),
     ):
         if any(
             isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool)
@@ -580,6 +582,8 @@ class HybridCacheController(BaseHiCacheController):
 
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        if sidecar_pool_specs:
+            self.storage_backend.configure_sidecars(sidecar_pool_specs)
         self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
