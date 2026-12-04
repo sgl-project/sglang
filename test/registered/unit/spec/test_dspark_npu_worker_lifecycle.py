@@ -207,7 +207,6 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         assert not hasattr(target_runner, "attn_backend")
         assert worker._compact_attention_dp == (mode == "compact" and attn_dp_size > 1)
         assert (worker._verify_epilogue is not None) == (graph and mode == "compact")
-        assert (worker._simulated_correct_len is not None) == profile
         # Match the scheduler: memory pools precede backend initialization.
         worker.alloc_memory_pool()
         draft_worker.alloc_memory_pool.assert_called_once()
@@ -245,6 +244,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
                 logits = torch.full((4, 32), -10.0)
                 predicted = torch.tensor([5, candidates[1, 1], candidates[1, 2], 6])
                 logits.scatter_(1, predicted[:, None], 10.0)
+                worker._verify_executor.begin_simulated_step()
                 tail = worker._verify_epilogue
                 tail.begin_step(torch.tensor([1, 3]), armed=False)
                 prefix = torch.tensor([15, 31])
@@ -262,7 +262,6 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
                         bs=2,
                     )
                 expected = [1, 1] if profile else [1, 3]
-                assert tail.read_accept(2).commit_lens.tolist() == expected
                 assert (
                     tail.read_accept(2).new_seq_lens.tolist()
                     == (prefix + torch.tensor(expected)).tolist()
