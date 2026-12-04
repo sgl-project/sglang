@@ -1,7 +1,6 @@
 """Qwen4-Exp BF16 packed GDN in_proj + gfx950 row-major shape registration."""
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
