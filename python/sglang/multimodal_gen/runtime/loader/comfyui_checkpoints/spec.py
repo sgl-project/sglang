@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.quantization import ONLINE_QUANTIZATIONS
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
     comfy_quant_key_filter,
@@ -78,9 +79,6 @@ class ComfyUICheckpointSpec:
     # Drops checkpoint keys that are not DiT weights (e.g. all-in-one files).
     checkpoint_key_filter: Callable[[str], bool] | None = None
 
-
-# Methods whose no-arg config quantizes BF16 weights after loading.
-_ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8"})
 
 _SPEC_REGISTRY: dict[str, ComfyUICheckpointSpec] = {}
 
@@ -274,11 +272,11 @@ def _resolve_online_quant_spec(
         resolve_transformer_quant_load_spec,
     )
 
-    if server_args.quantization not in _ONLINE_QUANTIZATIONS:
+    if server_args.quantization not in ONLINE_QUANTIZATIONS:
         raise ValueError(
             f"--quantization {server_args.quantization} needs a pre-quantized "
             "checkpoint; a BF16 ComfyUI file can only be quantized online with "
-            f"one of {sorted(_ONLINE_QUANTIZATIONS)}"
+            f"one of {sorted(ONLINE_QUANTIZATIONS)}"
         )
     return resolve_transformer_quant_load_spec(
         hf_config={},
