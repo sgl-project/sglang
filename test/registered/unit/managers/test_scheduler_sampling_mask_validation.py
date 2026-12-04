@@ -125,6 +125,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
     def test_dfly_refusal_returns_bad_request_before_admission(self):
         """A DFly-refused request must not be queued: its prefill would still
         sample with the refused custom logit processor."""
+        enter_scope(self, published_topology())
         req = MagicMock(
             return_sampling_mask=False,
             return_logprob=False,
