@@ -42,3 +42,28 @@ def moe_topk_sum(
     """
     _jit_topk_sum_module(threads).run(x, out, scale)
     return out
+
+
+@cache_once
+def _jit_topk_sum_masked_module(threads: int, idx_dtype: torch.dtype) -> Module:
+    args = make_cpp_args(threads, is_arch_support_pdl(), idx_dtype)
+    return load_jit(
+        "moe_topk_sum_masked",
+        *args,
+        cuda_files=["moe/topk_sum.cuh"],
+        cuda_wrappers=[("run", f"TopkSumMaskedKernel<{args}>::run")],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+def moe_topk_sum_masked(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out: torch.Tensor,
+    scale: float = 1.0,
+    threads: int = _THREADS,
+) -> torch.Tensor:
+    """out[M, K] = sum_{j: topk_ids[m, j] >= 0} x[m, j, K] * scale for contiguous bf16 tensors."""
+    ids = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+    _jit_topk_sum_masked_module(threads, ids.dtype).run(x, ids, out, scale)
+    return out

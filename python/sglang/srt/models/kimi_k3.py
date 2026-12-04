@@ -613,6 +613,7 @@ class KimiK3MoE(nn.Module):
         prefix: str = "",
         layer_idx: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
+        decode_shared_alt_stream: Optional[torch.cuda.Stream] = None,
         kda_dwdp: Optional[KdaDwdp] = None,
     ):
         super().__init__()
@@ -636,6 +637,7 @@ class KimiK3MoE(nn.Module):
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
+        self._decode_shared_alt_stream = decode_shared_alt_stream
 
         self.use_latent_moe = _uses_latent_moe(config)
         # Merged front weight ([H, gate_up + E + latent]), built after weight
@@ -1705,6 +1707,62 @@ class KimiK3MoE(nn.Module):
             routed_input = routed_input.to(hidden_states.dtype).contiguous()
         return gate_up, router_logits, routed_input
 
+    def _fused_front_with_shared_act(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[
+        Optional[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+    ]:
+        """Run the merged front GEMM and, when eligible on CUDA, fold the
+        fp32->bf16 routed_input cast into the shared experts' PDL SiTU launch."""
+        shared = self.shared_experts
+        if (
+            shared is not None
+            and self._front_fp32
+            and self._moe_front_needs_dense_bf16
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and not _is_hip
+            and isinstance(shared.act_fn, SituAndMul)
+        ):
+            gate_up, router_logits, routed_input = self._fused_front(
+                hidden_states, cast_routed=False
+            )
+            half_d = gate_up.shape[-1] // 2
+            if (
+                gate_up.dim() == 2
+                and gate_up.dtype == torch.float32
+                and gate_up.stride(1) == 1
+                and routed_input.dim() == 2
+                and routed_input.dtype == torch.float32
+                and routed_input.stride(1) == 1
+                and half_d % 8 == 0
+                and gate_up.stride(0) % 8 == 0
+                and routed_input.shape[1] % 8 == 0
+                and routed_input.stride(0) % 8 == 0
+                and routed_input.data_ptr() % 32 == 0
+            ):
+                from sglang.kernels.ops.activation import situ_and_mul
+
+                shared_act = hidden_states.new_empty((hidden_states.shape[0], half_d))
+                routed_bf16 = hidden_states.new_empty(
+                    (hidden_states.shape[0], routed_input.shape[1])
+                )
+                situ_and_mul(
+                    gate_up,
+                    shared_act,
+                    shared.act_fn.beta,
+                    shared.act_fn.linear_beta,
+                    cast=(routed_input, routed_bf16),
+                )
+                return None, router_logits, routed_bf16, shared_act
+            routed_input = routed_input.to(hidden_states.dtype).contiguous()
+            return gate_up, router_logits, routed_input, None
+        gate_up, router_logits, routed_input = self._fused_front(hidden_states)
+        return gate_up, router_logits, routed_input, None
+
     def _sharded_front_gemm(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1765,8 +1823,13 @@ class KimiK3MoE(nn.Module):
 
         num_tokens, hidden_size = hidden_states.shape
         sharded = self._sharded_front_covers(num_tokens)
+        shared_act: Optional[torch.Tensor] = None
         if sharded:
             gate_up, front_block = self._sharded_front_gemm(hidden_states)
+        elif not k3_ar_fusion.enabled():
+            gate_up, router_logits, routed_input, shared_act = (
+                self._fused_front_with_shared_act(hidden_states)
+            )
         else:
             gate_up, router_logits, routed_input = self._fused_front(hidden_states)
         latent_numel = num_tokens * self.moe_hidden_size
@@ -1879,8 +1942,45 @@ class KimiK3MoE(nn.Module):
                     prefix_sum,
                 )
         else:  # single collective over the flat [latent | shared] pair
-            self._forward_shared(gate_up, shared_output)
-            self._forward_routed(hidden_states, router_logits, routed_input, latent)
+            decode_alt = self._decode_shared_alt_stream
+            if (
+                decode_alt is not None
+                and not k3_ar_fusion.enabled()
+                and get_is_capture_mode()
+                and not is_in_breakable_cuda_graph()
+                and 0 < num_tokens <= _k3_side_stream_max_tokens()
+            ):
+                # Reuse alt_streams[2] (already carrying a cuBLAS workspace for
+                # KDA/MLA decode and idle during MoE) strictly during decode
+                # CUDA graph capture -> 0 bytes extra GPU memory. Record the
+                # main routed branch first to avoid replay stream expansion.
+                cur = torch.cuda.current_stream()
+                decode_alt.wait_stream(cur)
+                self._forward_routed(hidden_states, router_logits, routed_input, latent)
+                with torch.cuda.stream(decode_alt):
+                    if shared_act is not None:
+                        _k3_bf16_gemm(
+                            shared_act,
+                            self.shared_experts.down_proj.weight,  # type: ignore
+                            out=shared_output,
+                        )
+                    else:
+                        self._forward_shared(gate_up, shared_output)
+                cur.wait_stream(decode_alt)
+                shared_act = None
+                gate_up = None
+            else:
+                if shared_act is not None:
+                    _k3_bf16_gemm(
+                        shared_act,
+                        self.shared_experts.down_proj.weight,  # type: ignore
+                        out=shared_output,
+                    )
+                    shared_act = None
+                else:
+                    self._forward_shared(gate_up, shared_output)
+                    gate_up = None
+                self._forward_routed(hidden_states, router_logits, routed_input, latent)
             if scatters:
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
@@ -3286,6 +3386,9 @@ class KimiK3DecoderLayer(nn.Module):
                 layer_idx=layer_idx,
                 prefix=f"{prefix}.mlp",
                 alt_stream=alt_streams[0] if alt_streams is not None else None,
+                decode_shared_alt_stream=(
+                    alt_streams[2] if alt_streams is not None else None
+                ),
                 kda_dwdp=kda_dwdp,
             )
         else:

@@ -46,10 +46,27 @@ def _jit_moe_wna16_marlin_module(
     )
 
 
+_EMPTY_PLACEHOLDER_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+
+
+def _empty_placeholder(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        key = (idx, dtype)
+        cached = _EMPTY_PLACEHOLDER_CACHE.get(key)
+        if cached is not None:
+            return cached
+        t = torch.empty(0, device=device, dtype=dtype)
+        if not torch.cuda.is_current_stream_capturing():
+            _EMPTY_PLACEHOLDER_CACHE[key] = t
+        return t
+    return torch.empty(0, device=device, dtype=dtype)
+
+
 def _or_empty(
     t: Optional[torch.Tensor], device: torch.device, dtype: torch.dtype
 ) -> torch.Tensor:
-    return t if t is not None else torch.empty(0, device=device, dtype=dtype)
+    return t if t is not None else _empty_placeholder(device, dtype)
 
 
 @debug_kernel_api
@@ -161,7 +178,7 @@ def moe_wna16_marlin_gemm(
     if has_act_order:
         a_tmp = torch.empty((size_m * top_k, size_k), dtype=a.dtype, device=device)
     else:
-        a_tmp = torch.empty(0, dtype=a.dtype, device=device)
+        a_tmp = _empty_placeholder(device, a.dtype)
 
     # Allocate c_tmp for fp32 reduce
     if use_fp32_reduce and not use_atomic_add:
@@ -175,7 +192,7 @@ def moe_wna16_marlin_gemm(
             max_c_tmp_size *= 2
         c_tmp = torch.empty(max_c_tmp_size, dtype=torch.float32, device=device)
     else:
-        c_tmp = torch.empty(0, dtype=torch.float32, device=device)
+        c_tmp = _empty_placeholder(device, torch.float32)
 
     # Convert Optional tensors to empty tensors
     g_idx_t = _or_empty(g_idx_or_none, device, torch.int32)

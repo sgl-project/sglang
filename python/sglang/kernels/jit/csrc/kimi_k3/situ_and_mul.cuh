@@ -8,6 +8,7 @@
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/math.cuh>
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tile.cuh>
 #include <sgl_kernel/type.cuh>   // For dtype_trait, bf16_t, fp32_t, cast
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE, PDL helpers
@@ -131,6 +132,64 @@ __global__ void situ_and_mul_kernel(const __grid_constant__ SituAndMulParams par
   store_as<out_vec_t>(params.out, out, output_offset);
 }
 
+struct SituAndMulActiveParams {
+  const void* __restrict__ input;
+  void* __restrict__ out;
+  const int32_t* __restrict__ sorted_token_ids;
+  const int32_t* __restrict__ num_tokens_post_padded;
+  float beta;
+  float inv_beta;
+  float linear_beta;
+  float inv_linear_beta;
+  uint32_t num_routes;
+  uint32_t num_vecs;  // D / kVecSize
+};
+
+template <typename TIn, typename TOut, bool kHasLinearBeta, bool kUsePDL>
+__global__ void situ_and_mul_active_kernel(const __grid_constant__ SituAndMulActiveParams params) {
+  using namespace device;
+  constexpr auto kWidest = sizeof(TIn) > sizeof(TOut) ? sizeof(TIn) : sizeof(TOut);
+  constexpr auto kVecSize = kMaxVecBytes / kWidest;
+  using vec_t = AlignedVector<TIn, kVecSize>;
+  using out_vec_t = AlignedVector<TOut, kVecSize>;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  const uint32_t num_padded = static_cast<uint32_t>(params.num_tokens_post_padded[0]);
+  const uint32_t num_vecs = params.num_vecs;
+  const uint32_t num_routes = params.num_routes;
+  const float beta = params.beta;
+  const float inv_beta = params.inv_beta;
+  const float linear_beta = params.linear_beta;
+  const float inv_linear_beta = params.inv_linear_beta;
+  const auto input = assume_global(params.input);
+
+  for (uint32_t idx = blockIdx.x; idx < num_padded; idx += gridDim.x) {
+    const uint32_t route = static_cast<uint32_t>(params.sorted_token_ids[idx]);
+    if (route >= num_routes) continue;
+
+    const uint64_t row_in_base = static_cast<uint64_t>(route) * (2u * num_vecs);
+    const uint64_t row_out_base = static_cast<uint64_t>(route) * num_vecs;
+
+    for (uint32_t v = threadIdx.x; v < num_vecs; v += blockDim.x) {
+      vec_t gate, up;
+      gate.load(input, row_in_base + v);
+      up.load(input, row_in_base + num_vecs + v);
+
+      out_vec_t out;
+#pragma unroll
+      for (int i = 0; i < kVecSize; ++i) {
+        const float g = cast<fp32_t>(gate[i]);
+        const float u = cast<fp32_t>(up[i]);
+        out[i] = cast<TOut>(kimi_k3::situ_activate<kHasLinearBeta>(g, u, beta, inv_beta, linear_beta, inv_linear_beta));
+      }
+      store_as<out_vec_t>(params.out, out, row_out_base + v);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 // Host launcher
 
 template <typename TIn, typename TOut, bool kUsePDL>
@@ -237,6 +296,65 @@ struct SituAndMulKernel {
     } else {
       LaunchKernel(num_blocks, kBlockSize, device)
           .enable_pdl(kUsePDL)(situ_and_mul_kernel<TIn, TOut, false, kUsePDL>, params);
+    }
+  }
+
+  static void run_active(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView sorted_token_ids,
+      const tvm::ffi::TensorView num_tokens_post_padded,
+      const double beta,
+      const double linear_beta,
+      const bool has_linear_beta) {
+    using namespace host;
+
+    auto R = SymbolicSize{"num_routes"};
+    auto D_in = SymbolicSize{"input_width"};
+    auto D_out = SymbolicSize{"output_width"};
+    auto P = SymbolicSize{"max_padded"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({R, D_in}).with_dtype<TIn>().with_device(device_).verify(input);
+    TensorMatcher({R, D_out}).with_dtype<TOut>().with_device(device_).verify(out);
+    TensorMatcher({P}).with_dtype<int32_t>().with_device(device_).verify(sorted_token_ids);
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(num_tokens_post_padded);
+
+    const uint32_t num_routes = static_cast<uint32_t>(R.unwrap());
+    const uint32_t max_padded = static_cast<uint32_t>(P.unwrap());
+    const uint32_t hidden_size = static_cast<uint32_t>(D_out.unwrap());
+    if (num_routes == 0 || max_padded == 0) return;
+
+    RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension: D_out * 2 != D_in");
+    RuntimeCheck(hidden_size % kVecSize == 0, "hidden size must be divisible by vector size");
+
+    const DLDevice dev = device_.unwrap();
+    const uint32_t sm_count = runtime::get_sm_count(dev.device_id);
+    const uint32_t cap_blocks = sm_count * 4u;
+    const uint32_t num_blocks = max_padded < cap_blocks ? max_padded : cap_blocks;
+    const float beta_f = static_cast<float>(beta);
+    const float linear_beta_f = static_cast<float>(linear_beta);
+
+    const auto params = SituAndMulActiveParams{
+        .input = input.data_ptr(),
+        .out = out.data_ptr(),
+        .sorted_token_ids = static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+        .num_tokens_post_padded = static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+        .beta = beta_f,
+        .inv_beta = 1.0f / beta_f,
+        .linear_beta = linear_beta_f,
+        .inv_linear_beta = has_linear_beta ? (1.0f / linear_beta_f) : 0.0f,
+        .num_routes = num_routes,
+        .num_vecs = static_cast<uint32_t>(hidden_size / kVecSize),
+    };
+
+    if (has_linear_beta) {
+      LaunchKernel(num_blocks, kBlockSize, dev)
+          .enable_pdl(kUsePDL)(situ_and_mul_active_kernel<TIn, TOut, true, kUsePDL>, params);
+    } else {
+      LaunchKernel(num_blocks, kBlockSize, dev)
+          .enable_pdl(kUsePDL)(situ_and_mul_active_kernel<TIn, TOut, false, kUsePDL>, params);
     }
   }
 };

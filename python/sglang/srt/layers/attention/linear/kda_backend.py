@@ -1040,7 +1040,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # full qkv width matches the decode path and saves two kernel launches.
         split_size = (
             layer.q_dim
-            if self.kernel_dispatcher.prefill_backend.is_flashinfer()
+            if (
+                self.kernel_dispatcher.prefill_backend.is_flashinfer()
+                or self.kernel_dispatcher.prefill_backend.is_triton()
+            )
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -130,3 +135,54 @@ def attn_res_fused_tma(
     _jit_fused_tma_module(*_tuning(nvb, prefix_sum.shape[0])).run(
         prefix_sum, bank, cw, ow, out, nvb, eps, write_prefix
     )
+
+
+@cache_once
+def _jit_fused_sm90_module() -> Module:
+    """Compile and cache the single-pass Hopper SM90 attention-residual kernel."""
+    args = make_cpp_args(_DIM, is_arch_support_pdl())
+    return load_jit(
+        _make_name("fused_sm90"),
+        *args,
+        cuda_files=["kimi_k3/attn_res/fused_sm90.cuh"],
+        cuda_wrappers=[
+            ("run", f"AttnResFusedSM90Kernel<{args}>::run"),
+            ("run_add", f"AttnResFusedSM90Kernel<{args}>::run_add"),
+        ],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+def attn_res_fused_sm90(
+    prefix_sum: torch.Tensor,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out: torch.Tensor,
+    nvb: int,
+    eps: float,
+    *,
+    addend: Optional[torch.Tensor] = None,
+    prefix_out: Optional[torch.Tensor] = None,
+    write_prefix: bool = False,
+) -> None:
+    """Single-pass Hopper SM90 attention residual (score -> online softmax ->
+    weighted combine -> fused output RMSNorm), with optional fused residual add
+    and optional fused bank snapshot write."""
+    mod = _jit_fused_sm90_module()
+    if addend is None:
+        mod.run(prefix_sum, bank, cw, ow, out, int(nvb), float(eps), bool(write_prefix))
+    else:
+        assert prefix_out is not None
+        mod.run_add(
+            prefix_sum,
+            addend,
+            prefix_out,
+            bank,
+            cw,
+            ow,
+            out,
+            int(nvb),
+            float(eps),
+            bool(write_prefix),
+        )

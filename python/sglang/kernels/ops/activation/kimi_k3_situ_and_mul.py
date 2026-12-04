@@ -32,6 +32,7 @@ def _jit_situ_and_mul_module(in_dtype: torch.dtype, out_dtype: torch.dtype) -> M
         cuda_wrappers=[
             ("run", f"SituAndMulKernel<{args}>::run"),
             ("run_with_cast", f"SituAndMulKernel<{args}>::run_with_cast"),
+            ("run_active", f"SituAndMulKernel<{args}>::run_active"),
         ],
         extra_cuda_cflags=get_activation_cuda_cflags(),
     )
@@ -87,6 +88,29 @@ def situ_and_mul(
         module.run(input_2d, out_2d, *scalars)
     else:
         module.run_with_cast(input_2d, out_2d, cast[0], cast[1], *scalars)
+    return out
+
+
+def situ_and_mul_active(
+    input: torch.Tensor,
+    out: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    beta: float,
+    linear_beta: Optional[float],
+) -> torch.Tensor:
+    """Active-only PDL CUDA-JIT SiTU gated activation over aligned EP routes."""
+    has_linear_beta = linear_beta is not None
+    module = _jit_situ_and_mul_module(input.dtype, out.dtype)
+    module.run_active(
+        input,
+        out,
+        sorted_token_ids,
+        num_tokens_post_padded,
+        float(beta),
+        float(linear_beta) if has_linear_beta else 0.0,
+        has_linear_beta,
+    )
     return out
 
 

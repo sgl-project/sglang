@@ -33,6 +33,7 @@ _SCORE_MAX_BLOCK_H: int = 8192  # one _score_kernel block spans H up to this
 _MAX_ROWS: int = 16  # next_pow2(8 + 1), K3 has <= 8 snapshots
 
 _FAST_SUPPORTED = None
+_SM90_SUPPORTED = None
 _HIP_SHAPE_GATE = None
 
 
@@ -40,6 +41,12 @@ def _supports_attn_res_tma(capability: tuple[int, int]) -> bool:
     """Return whether the device is eligible for the TMA fast path."""
     major, _ = capability
     return major >= 10 and major != 12
+
+
+def _supports_attn_res_sm90(capability: tuple[int, int]) -> bool:
+    """Return whether the device is eligible for the SM90 single-pass path."""
+    major, _ = capability
+    return major == 9
 
 
 def _use_fast(hidden_size: int) -> bool:
@@ -51,6 +58,16 @@ def _use_fast(hidden_size: int) -> bool:
     if _FAST_SUPPORTED is None:
         _FAST_SUPPORTED = _supports_attn_res_tma(torch.cuda.get_device_capability())
     return _FAST_SUPPORTED and hidden_size == 7168
+
+
+def _use_sm90_fused(hidden_size: int) -> bool:
+    """Single-pass Hopper SM90 CUDA kernel for H=7168."""
+    global _SM90_SUPPORTED
+    if not is_cuda():
+        return False
+    if _SM90_SUPPORTED is None:
+        _SM90_SUPPORTED = _supports_attn_res_sm90(torch.cuda.get_device_capability())
+    return _SM90_SUPPORTED and hidden_size == 7168
 
 
 def _use_hip_fused(hidden_size: int, nvb: int) -> bool:
@@ -121,6 +138,81 @@ def _aggregate_fast(
         write_prefix=write_bank_row,
     )
     return out
+
+
+def _can_use_sm90_fused(
+    prefix_sum: torch.Tensor,
+    bank: torch.Tensor,
+    nvb: int,
+    score_norm: RMSNorm,
+    out_norm: RMSNorm,
+    addend: Optional[torch.Tensor] = None,
+    write_bank_row: bool = False,
+) -> bool:
+    if not _use_sm90_fused(prefix_sum.shape[1]):
+        return False
+    if (
+        not prefix_sum.is_cuda
+        or prefix_sum.dtype != torch.bfloat16
+        or bank.dtype != torch.bfloat16
+        or out_norm.weight.dtype != torch.bfloat16
+        or score_norm.variance_epsilon != out_norm.variance_epsilon
+        or nvb < 1
+        or nvb > bank.shape[1]
+        or (write_bank_row and nvb >= bank.shape[1])
+        or prefix_sum.stride(-1) != 1
+        or prefix_sum.stride(0) % 8 != 0
+        or bank.stride(-1) != 1
+        or bank.stride(1) % 8 != 0
+        or bank.stride(0) % 8 != 0
+        or not out_norm.weight.is_contiguous()
+        or prefix_sum.data_ptr() % 16 != 0
+        or bank.data_ptr() % 16 != 0
+        or out_norm.weight.data_ptr() % 16 != 0
+    ):
+        return False
+    if addend is not None and (
+        not addend.is_cuda
+        or addend.dtype != torch.bfloat16
+        or addend.shape != prefix_sum.shape
+        or addend.stride(-1) != 1
+        or addend.stride(0) % 8 != 0
+        or addend.data_ptr() % 16 != 0
+    ):
+        return False
+    return True
+
+
+def _aggregate_sm90(
+    prefix_sum: torch.Tensor,
+    addend: Optional[torch.Tensor],
+    bank: torch.Tensor,
+    nvb: int,
+    score_proj: ReplicatedLinear,
+    score_norm: RMSNorm,
+    out_norm: RMSNorm,
+    write_bank_row: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass Hopper SM90 CUDA kernel fusing optional residual add,
+    2-row chunked online softmax, optional bank write, and output RMSNorm."""
+    from sglang.kernels.ops.attention.attn_res import attn_res_fused_sm90
+
+    cw = get_cw(score_proj, score_norm, dtype=torch.float32)
+    out = torch.empty_like(prefix_sum)
+    prefix = prefix_sum if addend is None else torch.empty_like(prefix_sum)
+    attn_res_fused_sm90(
+        prefix_sum,
+        bank,
+        cw,
+        out_norm.weight,
+        out,
+        nvb,
+        score_norm.variance_epsilon,
+        addend=addend,
+        prefix_out=prefix if addend is not None else None,
+        write_prefix=write_bank_row,
+    )
+    return out, prefix
 
 
 @triton.jit
@@ -380,6 +472,27 @@ def _aggregate_fused_add(
     """Aggregation point with a pending upstream residual add: materialize
     prefix = prefix_a + prefix_b, then aggregate. Returns (normed, prefix).
     write_bank_row rides _aggregate (fast path only)."""
+    if prefix_a.shape[0] == 0:
+        return prefix_a, prefix_a
+    if _can_use_sm90_fused(
+        prefix_a,
+        bank,
+        nvb,
+        score_norm,
+        out_norm,
+        addend=prefix_b,
+        write_bank_row=write_bank_row,
+    ):
+        return _aggregate_sm90(
+            prefix_a,
+            prefix_b,
+            bank,
+            nvb,
+            score_proj,
+            score_norm,
+            out_norm,
+            write_bank_row=write_bank_row,
+        )
     if _use_hip_fused(prefix_a.shape[1], nvb):
         # The hip kernel reads the prefix row anyway, so the add folds into it.
         return _aggregate_hip(
@@ -435,6 +548,24 @@ def _aggregate(
             out_norm,
             write_bank_row=write_bank_row,
         )
+    if _can_use_sm90_fused(
+        prefix_sum,
+        bank,
+        nvb,
+        score_norm,
+        out_norm,
+        write_bank_row=write_bank_row,
+    ):
+        return _aggregate_sm90(
+            prefix_sum,
+            None,
+            bank,
+            nvb,
+            score_proj,
+            score_norm,
+            out_norm,
+            write_bank_row=write_bank_row,
+        )[0]
     if _use_hip_fused(prefix_sum.shape[1], nvb):
         return _aggregate_hip(
             prefix_sum,
@@ -536,6 +667,15 @@ class AttnResidual:
 
         fused_write = write and (
             _use_fast(hidden_states.shape[1])
+            or _can_use_sm90_fused(
+                hidden_states if prefix_sum is None else prefix_sum,
+                block_residual,
+                nvb,
+                score_norm,
+                out_norm,
+                addend=hidden_states if prefix_sum is not None else None,
+                write_bank_row=True,
+            )
             or _use_hip_fused(hidden_states.shape[1], nvb)
         )
         if prefix_sum is None:
