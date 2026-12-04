@@ -63,6 +63,7 @@ def _stats_kernel(
     TEMP,
     STATS,
     TARGET_S,
+    TARGET_COL_OFFSET,
     START,
     WIDTH,
     PADDED,
@@ -72,14 +73,16 @@ def _stats_kernel(
 ):
     """
     Row r over this rank's vocab slice, logits divided by the temperature,
-    target then draft: (max logit, sum-exp, drafted token's logit). The drafted
+    target then draft: (max logit, sum-exp, drafted token's logit) padded to
+    8 FP32 (32B/row) so NVLinkVocabGather meets 16B alignment. The drafted
     token's logit is -inf when another rank holds it.
     """
     r = tl.program_id(0)
     b, i = r // SLOTS, r % SLOTS
     has_x = i < SLOTS - 1
-    inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
-    target = TARGET + r.to(tl.int64) * TARGET_S + START
+    raw_t = tl.load(TEMP + b)
+    inv_t = tl.where(raw_t > 0.0, 1.0 / tl.maximum(raw_t, 1e-5), 1.0)
+    target = TARGET + r.to(tl.int64) * TARGET_S + TARGET_COL_OFFSET
     draft = DRAFT + (b * GAMMA + i).to(tl.int64) * PADDED
     t_m, t_s, d_m, d_s = -float("inf"), 0.0, -float("inf"), 0.0
     for k in range(0, WIDTH, BLOCK):
@@ -90,13 +93,15 @@ def _stats_kernel(
         d_m, d_s = _fold(d_m, d_s, d * inv_t)
     x = tl.load(CAND + r + 1, has_x, -1) - START
     own = has_x & (x >= 0) & (x < WIDTH)
-    out = STATS + r * 6
+    out = STATS + r * 8
     tl.store(out, t_m)
     tl.store(out + 1, t_s)
     tl.store(out + 2, tl.load(target + x, own, -float("inf")).to(tl.float32) * inv_t)
     tl.store(out + 3, d_m)
     tl.store(out + 4, d_s)
     tl.store(out + 5, tl.load(draft + x, own, -float("inf")).to(tl.float32) * inv_t)
+    tl.store(out + 6, 0.0)
+    tl.store(out + 7, 0.0)
 
 
 @triton.jit
@@ -113,16 +118,19 @@ def _accept_kernel(
     PARTIAL,
     BS,
     TARGET_S,
+    TARGET_COL_OFFSET,
     START,
     WIDTH,
     PADDED,
     PARTS,
+    SIM_LEN,
     SLOTS: tl.constexpr,
     SLOTS_P2: tl.constexpr,
     GAMMA: tl.constexpr,
     WORLD: tl.constexpr,
     WORLD_P2: tl.constexpr,
     HAS_CUTOFF: tl.constexpr,
+    HAS_SIM: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """
@@ -130,7 +138,7 @@ def _accept_kernel(
     1. merge the ranks' stats into p(x) and q(x)
     2. find the accepted length, capped by VERIFY_LENS; block 0 writes LENS
     3. race this block of the bonus row for one bonus candidate; the mass is
-       max(p - q, 0) after a rejection and p after a full chain
+       max(p - q, 0) after a rejection and p after a full chain (or simulated)
     """
     b, part = tl.program_id(0), tl.program_id(1)
 
@@ -138,20 +146,32 @@ def _accept_kernel(
     slot = tl.arange(0, SLOTS_P2)
     rank = tl.arange(0, WORLD_P2)
     mask = (slot < SLOTS)[:, None] & (rank < WORLD)[None, :]
-    stats = STATS + (rank[None, :] * BS * SLOTS + b * SLOTS + slot[:, None]) * 6
+    stats = STATS + (rank[None, :] * BS * SLOTS + b * SLOTS + slot[:, None]) * 8
     t_m, t_s = _merge(
         tl.load(stats, mask, -float("inf")), tl.load(stats + 1, mask, 0.0)
     )
     d_m, d_s = _merge(
         tl.load(stats + 3, mask, -float("inf")), tl.load(stats + 4, mask, 0.0)
     )
-    p_x = tl.exp(tl.max(tl.load(stats + 2, mask, -float("inf")), 1) - t_m) / t_s
-    q_x = tl.exp(tl.max(tl.load(stats + 5, mask, -float("inf")), 1) - d_m) / d_s
+    safe_t_s = tl.where(t_s > 0.0, t_s, 1.0)
+    safe_d_s = tl.where(d_s > 0.0, d_s, 1.0)
+    p_x = tl.where(
+        t_s > 0.0,
+        tl.exp(tl.max(tl.load(stats + 2, mask, -float("inf")), 1) - t_m) / safe_t_s,
+        0.0,
+    )
+    q_x = tl.where(
+        d_s > 0.0,
+        tl.exp(tl.max(tl.load(stats + 5, mask, -float("inf")), 1) - d_m) / safe_d_s,
+        0.0,
+    )
 
     # 2. Accepted length, capped by VERIFY_LENS; block 0 writes LENS.
     u, _, _, _ = _philox(KEY, slot, b, _ACCEPT_STEP, OFFSET)
     ok = (q_x > 0.0) & (tl.uint_to_uniform_float(u) * q_x < p_x)
     accepted = tl.min(tl.where((slot < SLOTS - 1) & ~ok, slot, SLOTS - 1), 0)
+    if HAS_SIM:
+        accepted = tl.load(SIM_LEN).to(tl.int32)
     capped = accepted
     if HAS_CUTOFF:
         capped = tl.minimum(accepted, tl.load(VERIFY_LENS + b).to(tl.int32) - 1)
@@ -166,17 +186,25 @@ def _accept_kernel(
     at = slot == accepted
     t_m, t_s = tl.sum(tl.where(at, t_m, 0.0), 0), tl.sum(tl.where(at, t_s, 0.0), 0)
     d_m, d_s = tl.sum(tl.where(at, d_m, 0.0), 0), tl.sum(tl.where(at, d_s, 0.0), 0)
-    residual = accepted < SLOTS - 1
     j = part * BLOCK + tl.arange(0, BLOCK)
     valid = j < WIDTH
-    inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
-    t_row = TARGET + (b * SLOTS + accepted).to(tl.int64) * TARGET_S + START
+    raw_t = tl.load(TEMP + b)
+    inv_t = tl.where(raw_t > 0.0, 1.0 / tl.maximum(raw_t, 1e-5), 1.0)
+    t_row = TARGET + (b * SLOTS + accepted).to(tl.int64) * TARGET_S + TARGET_COL_OFFSET
     t = tl.load(t_row + j, valid, -float("inf")).to(tl.float32)
-    d_row = DRAFT + (b * GAMMA + accepted).to(tl.int64) * PADDED
-    d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
-    p = tl.exp(t * inv_t - t_m) / t_s
-    q = tl.exp(d * inv_t - d_m) / d_s
-    mass = tl.where(residual, tl.maximum(p - q, 0.0), p)
+    p = tl.where(
+        t_s > 0.0, tl.exp(t * inv_t - t_m) / tl.where(t_s > 0.0, t_s, 1.0), 0.0
+    )
+    if HAS_SIM:
+        mass = p
+    else:
+        residual = accepted < SLOTS - 1
+        d_row = DRAFT + (b * GAMMA + accepted).to(tl.int64) * PADDED
+        d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
+        q = tl.where(
+            d_s > 0.0, tl.exp(d * inv_t - d_m) / tl.where(d_s > 0.0, d_s, 1.0), 0.0
+        )
+        mass = tl.where(residual, tl.maximum(p - q, 0.0), p)
     # Word k of a Philox call goes to token 4 * quad + k, keyed by global ids.
     quad = (part * BLOCK + START) // 4 + tl.arange(0, BLOCK // 4)
     w0, w1, w2, w3 = _philox(KEY, quad, b, _BONUS_STEP, OFFSET)
@@ -203,12 +231,14 @@ def accept_sampling_sharded(
     key: int,
     offset: torch.Tensor,
     verify_lens: Optional[torch.Tensor] = None,
+    target_sharded: bool = False,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Returns (correct_len int32, bonus int64, cap_trim_lens int32), each [bs].
 
     candidates     [bs, slots]
-    target_logits  [bs * slots, vocab]
+    target_logits  [bs * slots, vocab] (or [bs * slots, shard_width] if sharded)
     draft_logits   [bs, gamma, padded]
     temperatures   [bs]
     key, offset    the draft's Philox key and its block counter
@@ -221,9 +251,11 @@ def accept_sampling_sharded(
 
     device = candidates.device
     parts = triton.cdiv(padded, _BLOCK)
+    target_col_offset = 0 if target_sharded else vocab_start
 
-    # Per row, target then draft: (max logit, sum-exp, drafted token's logit)
-    stats = torch.empty((bs * slots, 6), dtype=torch.float32, device=device)
+    # Per row, target then draft: (max logit, sum-exp, drafted token's logit),
+    # padded to 8 FP32 (32B/row) so NVLinkVocabGather meets 16B alignment.
+    stats = torch.empty((bs * slots, 8), dtype=torch.float32, device=device)
     _stats_kernel[(bs * slots,)](
         target_logits,
         draft_logits,
@@ -231,6 +263,7 @@ def accept_sampling_sharded(
         temperatures,
         stats,
         target_logits.stride(0),
+        target_col_offset,
         vocab_start,
         width,
         padded,
@@ -259,16 +292,23 @@ def accept_sampling_sharded(
         partial,
         bs,
         target_logits.stride(0),
+        target_col_offset,
         vocab_start,
         width,
         padded,
         parts,
+        (
+            offset
+            if simulated_num_correct_drafts is None
+            else simulated_num_correct_drafts
+        ),
         slots,
         triton.next_power_of_2(slots),
         gamma,
         world,
         triton.next_power_of_2(world),
         verify_lens is not None,
+        simulated_num_correct_drafts is not None,
         _BLOCK,
         num_warps=8,
     )

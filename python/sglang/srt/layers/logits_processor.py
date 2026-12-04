@@ -831,6 +831,15 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            vp_output = self._maybe_forward_lm_head_vp_verify(
+                pruned_states=pruned_states,
+                lm_head=lm_head,
+                logits_metadata=logits_metadata,
+                hidden_states_to_store=hidden_states_to_store,
+                last_hidden_states_to_store=last_hidden_states_to_store,
+            )
+            if vp_output is not None:
+                return vp_output
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -884,6 +893,46 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
+
+    def _maybe_forward_lm_head_vp_verify(
+        self,
+        *,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        hidden_states_to_store: Optional[torch.Tensor],
+        last_hidden_states_to_store: Optional[torch.Tensor],
+    ) -> Optional[LogitsProcessorOutput]:
+        if not (
+            self.lm_head_vp_group is not None
+            and logits_metadata.forward_mode.is_target_verify()
+            and self.final_logit_softcapping is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.tp_group is self.lm_head_vp_group
+            and lm_head.shard_indices.num_added_elements_padded == 0
+            and (
+                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+                or logits_metadata.global_num_tokens_for_logprob_cpu is None
+            )
+        ):
+            return None
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        gathered_hidden = vp_hidden_all_gather(self.lm_head_vp_group, pruned_states)
+        shard_logits = self._compute_lm_head(gathered_hidden, lm_head)
+        apply_logit_scale(shard_logits, self.logit_scale)
+        indices = lm_head.shard_indices
+        return LogitsProcessorOutput(
+            next_token_logits=shard_logits,
+            next_token_logits_vocab_shard=VocabShard(
+                start=indices.org_vocab_start_index,
+                valid=indices.num_org_elements,
+                vocab_size=self.vocab_size,
+            ),
+            hidden_states=hidden_states_to_store,
+            last_hidden_states=last_hidden_states_to_store,
+            mm_input_embeds=logits_metadata.mm_input_embeds,
+        )
 
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata

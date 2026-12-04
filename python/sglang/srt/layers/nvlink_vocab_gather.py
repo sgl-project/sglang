@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _HIDDEN_PUSH_SLOT_BYTES = 1024 * 1024
+_LAMPORT_SIGN_MASK = 0x7FFFFFFF
+_VERIFY_META_MAX_SLOTS = 6
+_VERIFY_META_TEMP_COL = 6
 _SUPPORTED_PUSH_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
@@ -135,3 +138,44 @@ def vp_all_to_all_logits(
         .reshape(max_num_tokens, -1)
     )
     return full[:local_num_tokens, :vocab_size]
+
+
+def pack_and_gather_draft_meta(
+    gather_stacked: Callable[[torch.Tensor], torch.Tensor],
+    anchor: torch.Tensor,
+    step_temperatures: torch.Tensor,
+    bs: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [bs] anchor + temp into 16B-aligned [bs, 4] int32 and strip Lamport bit."""
+    meta = torch.empty((bs, 4), dtype=torch.int32, device=anchor.device)
+    meta[:, 0].copy_(anchor[:bs].to(torch.int32))
+    meta[:, 1].copy_(step_temperatures[:bs].contiguous().view(torch.int32))
+    meta[:, 2:].zero_()
+    gathered = gather_stacked(meta.view(torch.float32)).view(torch.int32)
+    vp_anchors = (gathered[:, 0] & _LAMPORT_SIGN_MASK).to(torch.int64)
+    vp_temps = gathered[:, 1].view(torch.float32).abs()
+    return vp_anchors, vp_temps
+
+
+def pack_and_gather_verify_meta(
+    gather_stacked: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    bsg: int,
+    slots: int,
+    device: torch.device,
+    candidates: Optional[torch.Tensor] = None,
+    temperatures: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [bs, slots] candidates + [bs] temp into 32B-aligned [bsg, 8] int32."""
+    assert slots <= _VERIFY_META_MAX_SLOTS, f"slots {slots} > {_VERIFY_META_MAX_SLOTS}"
+    pack = torch.zeros((bsg, 8), dtype=torch.int32, device=device)
+    if candidates is not None and temperatures is not None:
+        bs = candidates.shape[0]
+        pack[:bs, :slots].copy_(candidates.to(torch.int32))
+        pack[:bs, _VERIFY_META_TEMP_COL].copy_(
+            temperatures[:bs].contiguous().view(torch.int32)
+        )
+    gathered = gather_stacked(pack.view(torch.float32)).view(torch.int32)
+    vp_cands = (gathered[:, :slots] & _LAMPORT_SIGN_MASK).to(torch.int64).contiguous()
+    vp_temps = gathered[:, _VERIFY_META_TEMP_COL].view(torch.float32).abs().contiguous()
+    return vp_cands, vp_temps
