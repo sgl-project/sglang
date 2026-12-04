@@ -100,6 +100,9 @@ class TestJitPrewarm(unittest.TestCase):
         self.assertEqual(done, [True])
         prewarm.wait()
 
+
+class TestJitPrewarmProviders(unittest.TestCase):
+    # Outside TestJitPrewarm: its fake CUDA device breaks the provider imports.
     def test_providers_resolve(self):
         for path in jit_prewarm.PROVIDERS:
             module_name, _, attr = path.partition(":")
