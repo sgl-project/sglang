@@ -53,6 +53,10 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
+    VLARaggedDenoiseRunner,
+    ragged_attention_available,
+)
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
     VLADensePrefixCache,
@@ -214,6 +218,7 @@ class Pi05PolicyModel(nn.Module):
             max_entries=config.action_cuda_graph_max_entries,
             evict_on_miss=evict_graphs_on_miss,
         )
+        self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
     def _supports_resident_quantization(
         self,
@@ -1397,6 +1402,110 @@ class Pi05PolicyModel(nn.Module):
             self._move_action_modules_to_device(torch.device("cpu"))
             torch.cuda.empty_cache()
         return x_t
+
+    def ragged_actions_supported(self, prefix_context: PrefixContext) -> bool:
+        """Whether a batch can denoise over ragged prefixes without padding."""
+        key = next(iter(prefix_context.past_key_values))[0]
+        return (
+            self.runtime_role == "all"
+            and get_vla_split_group() is None
+            and not self._offload_action_expert_between_requests()
+            and key.dtype in (torch.bfloat16, torch.float16)
+            and ragged_attention_available(key.device)
+        )
+
+    def _ragged_denoise_runner(self, batch_size: int) -> VLARaggedDenoiseRunner:
+        runner = self._ragged_runner
+        if runner is None or runner.max_batch_size < batch_size:
+            vision = (
+                self.core_model.paligemma_with_expert.paligemma.config.vision_config
+            )
+            tokens_per_camera = (vision.image_size // vision.patch_size) ** 2
+            longest = (
+                len(self.config.image_keys) * tokens_per_camera
+                + self.config.max_token_len
+                + self.config.action_horizon
+            )
+            expert = self.core_model.paligemma_with_expert.gemma_expert.model.config
+            runner = VLARaggedDenoiseRunner(
+                num_layers=expert.num_hidden_layers,
+                kv_heads=expert.num_key_value_heads,
+                head_dim=expert.head_dim,
+                stride=-(-longest // 64) * 64,
+                action_len=self.config.action_horizon,
+                # The default grouped batch cap; a larger group reallocates once.
+                max_batch_size=max(batch_size, 8),
+                dtype=self.dtype,
+                device=self.device,
+                use_cuda_graph=self.graph_runner.enabled,
+            )
+            self._ragged_runner = runner
+        return runner
+
+    @torch.inference_mode()
+    def ragged_denoise(
+        self,
+        prefix_context: PrefixContext,
+        x_t: torch.Tensor,
+        timesteps: list[torch.Tensor],
+        dts: list[float],
+        *,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Run one Euler step per entry of ``timesteps`` (each ``[batch]``) on ``x_t`` in place."""
+        batch_size = x_t.shape[0]
+        runner = self._ragged_denoise_runner(batch_size)
+        cache = runner.cache(batch_size)
+        cache.load(prefix_context)
+        position_ids = cache.action_position_ids()
+
+        def step(current_cache, current_positions, current_x, current_t):
+            return self.core_model.denoise_step(
+                None,
+                current_cache,
+                current_x,
+                current_t,
+                denoise_layout=(None, current_positions),
+            )
+
+        uniform_dt = dts[0] if all(dt == dts[0] for dt in dts) else None
+        for timestep in timesteps:
+            if use_cuda_graph:
+                velocity = runner.step(step, cache, position_ids, x_t, timestep)
+            else:
+                velocity = step(cache, position_ids, x_t, timestep)
+            if uniform_dt is not None:
+                x_t.add_(velocity, alpha=uniform_dt)
+            else:
+                for row, dt in enumerate(dts):
+                    x_t[row : row + 1].add_(velocity[row : row + 1], alpha=dt)
+        return x_t
+
+    def sample_actions_ragged(
+        self,
+        prefix_context: PrefixContext,
+        *,
+        noise: torch.Tensor | None,
+        num_steps: int,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Denoise a grouped batch whose rows keep their own prefix lengths."""
+        batch_size = prefix_context.prefix_pad_masks.shape[0]
+        x_t = (
+            self.sample_noise(batch_size)
+            if noise is None
+            else noise.to(device=self.device, dtype=torch.float32).clone()
+        )
+        timesteps = torch.linspace(
+            1.0, 1.0 / num_steps, num_steps, dtype=torch.float32, device=self.device
+        )
+        return self.ragged_denoise(
+            prefix_context,
+            x_t,
+            [t.expand(batch_size) for t in timesteps],
+            [-1.0 / num_steps] * batch_size,
+            use_cuda_graph=use_cuda_graph,
+        )
 
     def warmup_actions(self, batch_size: int = 1) -> torch.Tensor:
         return torch.zeros(
