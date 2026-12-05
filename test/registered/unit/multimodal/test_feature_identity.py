@@ -950,7 +950,7 @@ class TestFeatureIdentity(CustomTestCase):
         scalar_ids = list(bound_ids)
         scalar_ids[b_start : b_start + 8] = [b.pad_value] * 8
         swapped_ids, swapped_items = _prompt(text, (b, [8]), text, (clip, [1]))
-        # (ids, items), number of leading identities in the namespace (None: no namespace)
+        # (ids, items), leading count or explicit unforced identity tuple (None: no namespace)
         cases = {
             "bound": ((bound_ids, bound_items), None),
             "repeated": (_prompt(text, (a, [8]), (a, [8])), None),
@@ -961,7 +961,11 @@ class TestFeatureIdentity(CustomTestCase):
             "short": (_prompt(text, (a, [8]), text, (b, [3])), 2),
             "narrow_row": (_prompt(text, (a, [8]), text, (b, [4, 2])), 2),
             "unbound_then_bound": (_prompt(text, (a, [8]), (clip, [1]), (b, [8])), 2),
-            "unbound_after_bound": ((swapped_ids, swapped_items[::-1]), 2),
+            "unbound_after_bound": (
+                (swapped_ids, swapped_items[::-1]),
+                tuple(item.cache_key for item in swapped_items),
+            ),
+            "reordered_same_modality": ((bound_ids, bound_items[::-1]), 2),
             "scalar_padding": (edited(scalar_ids), 2),
             "forged_sentinel": (_prompt(text, (a, [8]), text, (forged, [8])), 2),
             "no_offsets": (edited(offsets=None), 2),
@@ -987,16 +991,21 @@ class TestFeatureIdentity(CustomTestCase):
                 None,
             ),
         }
-        for name, ((ids, items), num_named) in cases.items():
+        for name, ((ids, items), expected_named) in cases.items():
             for force in (False, True):
                 with self.subTest(case=name, force=force):
                     with envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(force):
                         req = _mm_req(ids, items)
                     if force and items:
-                        num_named = len(items)
+                        named = tuple(item.cache_key for item in items)
+                    elif isinstance(expected_named, tuple):
+                        named = expected_named
+                    elif expected_named is not None:
+                        named = tuple(item.cache_key for item in items[:expected_named])
+                    else:
+                        named = None
                     expected = "tenant"
-                    if num_named is not None:
-                        named = tuple(item.cache_key for item in items[:num_named])
+                    if named is not None:
                         expected = (
                             "sglang-mm-v1:" + structured_digest(("tenant", named)).hex()
                         )

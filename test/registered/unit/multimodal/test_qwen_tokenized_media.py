@@ -42,6 +42,7 @@ import functools
 import re
 import threading
 import unittest
+from array import array
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -64,7 +65,11 @@ from transformers import (
 )
 
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalInputs
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import get_rope_index
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
@@ -88,6 +93,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1046,6 +1052,327 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
         self.assertNotEqual(items[0].hash, items[1].hash)
 
+    def test_legacy_omni_video_first_processor_output_binds_timing_and_isolates_external_mrope(
+        self,
+    ):
+        omni_holder = _make_hf_processor(
+            Qwen3OmniMoeProcessor, 16, model_type="qwen3_omni_moe"
+        )
+        hf_processor = omni_holder._processor
+        omni_holder._core.strategy._position_id_per_seconds = 25
+        omni_holder._core.strategy._audio_start_token_id = EOS + 1
+        thinker_config = SimpleNamespace(
+            architectures=["Qwen3OmniMoeForConditionalGeneration"],
+            model_type="qwen3_omni_moe",
+            image_token_id=IMAGE,
+            video_token_id=VIDEO,
+            audio_token_id=AUDIO,
+            audio_start_token_id=EOS + 1,
+            vision_start_token_id=START,
+            vision_end_token_id=END,
+            position_id_per_seconds=25,
+            vision_config=SimpleNamespace(
+                spatial_merge_size=2, temporal_patch_size=2, tokens_per_second=25
+            ),
+            to_dict=lambda: {"model_type": "qwen3_omni_moe"},
+        )
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        legacy = QwenVLImageProcessor(
+            SimpleNamespace(model_type="qwen3_omni_moe", thinker_config=thinker_config),
+            server_args,
+            hf_processor,
+            None,
+        )
+        self.addCleanup(legacy.shutdown)
+
+        input_ids = (
+            [10] * 16
+            + [START]
+            + [VIDEO] * 8
+            + [END]
+            + [11] * 8
+            + [START]
+            + [IMAGE] * 4
+            + [END]
+        )
+        video_pixels = torch.ones((32, 16), dtype=torch.float32)
+        video_grid, image_grid = torch.tensor([[2, 4, 4]]), torch.tensor([[1, 4, 4]])
+
+        def run_request(
+            image_val,
+            sec_per_grid,
+            *,
+            combined=False,
+            external_mrope=None,
+            external_len=None,
+            img_extra=None,
+            omit_video_timing=False,
+        ):
+            img_dict = {
+                "format": "processor_output",
+                "pixel_values": torch.full((16, 16), image_val, dtype=torch.float32),
+                "image_grid_thw": image_grid,
+                **(img_extra or {}),
+            }
+            vid_fields = {
+                "pixel_values_videos": video_pixels,
+                "video_grid_thw": video_grid,
+            }
+            if not omit_video_timing:
+                vid_fields["video_second_per_grid"] = torch.tensor(
+                    [sec_per_grid], dtype=torch.float32
+                )
+            if external_mrope is not None:
+                pos_len = len(input_ids) if external_len is None else external_len
+                vid_fields["mrope_positions"] = torch.full(
+                    (3, pos_len), external_mrope, dtype=torch.long
+                )
+                vid_fields["mrope_position_delta"] = torch.tensor(
+                    [[0]], dtype=torch.long
+                )
+            if combined:
+                img_data, vid_data = [{**img_dict, **vid_fields}], None
+            else:
+                img_data, vid_data = (
+                    [img_dict],
+                    [{"format": "processor_output", **vid_fields}],
+                )
+            output = asyncio.run(
+                legacy.process_mm_data_async(
+                    image_data=img_data,
+                    input_text=input_ids,
+                    request_obj=GenerateReqInput(
+                        input_ids=input_ids, image_data=img_data, video_data=vid_data
+                    ),
+                )
+            )
+            legacy.finalize_cache_identities(output)
+            req = Req(
+                "r",
+                None,
+                array("q", output.padded_input_ids),
+                SamplingParams(),
+                cache_salt="tenant",
+            )
+            req.extend_image_inputs(
+                MultimodalInputs.from_processor_output(output), cache_page_size=16
+            )
+            return output, req
+
+        for combined in (False, True):
+            with self.subTest(combined=combined):
+                out_a, req_a = run_request(1.0, 0.5, combined=combined)
+                out_b, req_b = run_request(2.0, 2.0, combined=combined)
+                _, req_same_timing = run_request(3.0, 0.5, combined=combined)
+
+                self.assertEqual(
+                    [i.modality for i in out_a.mm_items],
+                    [Modality.IMAGE, Modality.VIDEO],
+                )
+                self.assertFalse(
+                    torch.equal(out_a.mrope_positions, out_b.mrope_positions)
+                )
+                self.assertEqual(
+                    (req_a.cache_salt, req_b.cache_salt), ("tenant", "tenant")
+                )
+                self.assertEqual(
+                    list(req_a.origin_input_ids[:17]), list(req_b.origin_input_ids[:17])
+                )
+                self.assertNotEqual(
+                    req_a.origin_input_ids[17], req_b.origin_input_ids[17]
+                )
+                self.assertEqual(
+                    list(req_a.origin_input_ids[:34]),
+                    list(req_same_timing.origin_input_ids[:34]),
+                )
+
+                # Scheduler fallback reconstructs identical M-RoPE from sentinel-padded IDs on both legacy and token-space processors.
+                for proc in (legacy, omni_holder):
+                    sched_req = Req(
+                        "s",
+                        None,
+                        array("q", req_a.origin_input_ids),
+                        SamplingParams(),
+                    )
+                    sched_mm = MultimodalInputs.from_processor_output(out_a)
+                    sched_mm.mrope_positions = None
+                    sched_mm.mrope_position_delta = None
+                    sched_req.extend_image_inputs(sched_mm, cache_page_size=16)
+                    Scheduler._maybe_compute_mrope_positions(
+                        SimpleNamespace(_mm_processor=proc), sched_req
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            sched_req.multimodal_inputs.mrope_positions,
+                            out_a.mrope_positions,
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            sched_req.multimodal_inputs.mrope_position_delta,
+                            out_a.mrope_position_delta,
+                        )
+                    )
+
+                ext_1, req_ext_1 = run_request(
+                    1.0, 0.5, combined=combined, external_mrope=7
+                )
+                _, req_ext_other_img = run_request(
+                    2.0, 0.5, combined=combined, external_mrope=7
+                )
+                _, req_ext_other_pos = run_request(
+                    1.0, 0.5, combined=combined, external_mrope=9
+                )
+                _, req_ext_repeat = run_request(
+                    1.0, 0.5, combined=combined, external_mrope=7
+                )
+                self.assertFalse(ext_1.has_causal_image_positions)
+                self.assertTrue(ext_1.has_independent_positions)
+                self.assertTrue(req_ext_1.cache_salt.startswith("sglang-mm-v1:"))
+                self.assertNotEqual(req_ext_1.cache_salt, req_ext_other_img.cache_salt)
+                self.assertNotEqual(req_ext_1.cache_salt, req_ext_other_pos.cache_salt)
+                self.assertEqual(req_ext_1.cache_salt, req_ext_repeat.cache_salt)
+
+        # Split-record ownership (both unlabelled and explicit modality="image"):
+        # conflicting video timing or grid on the image record is ignored, while a sole timing
+        # on the image record moves to the video item before canonical identity hashing.
+        out_clean, req_clean = run_request(1.0, 0.5)
+        for extra_mod in ({}, {"modality": "image"}):
+            with self.subTest(img_record_modality=extra_mod):
+                out_rogue, _ = run_request(
+                    1.0,
+                    0.5,
+                    img_extra={
+                        **extra_mod,
+                        "video_second_per_grid": torch.tensor(
+                            [9.0], dtype=torch.float32
+                        ),
+                        "video_grid_thw": torch.tensor([[2, 2, 8]]),
+                    },
+                )
+                self.assertEqual(len(out_rogue.mm_items), 2)
+                self.assertTrue(
+                    torch.equal(out_rogue.mrope_positions, out_clean.mrope_positions)
+                )
+
+                out_sole_05, req_sole_05 = run_request(
+                    1.0,
+                    0.5,
+                    omit_video_timing=True,
+                    img_extra={
+                        **extra_mod,
+                        "video_second_per_grid": torch.tensor(
+                            [0.5], dtype=torch.float32
+                        ),
+                    },
+                )
+                out_sole_20, req_sole_20 = run_request(
+                    2.0,
+                    2.0,
+                    omit_video_timing=True,
+                    img_extra={
+                        **extra_mod,
+                        "video_second_per_grid": torch.tensor(
+                            [2.0], dtype=torch.float32
+                        ),
+                    },
+                )
+                self.assertEqual(len(out_sole_05.mm_items), 2)
+                self.assertTrue(
+                    torch.equal(out_sole_05.mrope_positions, out_clean.mrope_positions)
+                )
+                self.assertEqual(
+                    list(req_sole_05.origin_input_ids[:34]),
+                    list(req_clean.origin_input_ids[:34]),
+                )
+                self.assertFalse(
+                    torch.equal(
+                        out_sole_05.mrope_positions, out_sole_20.mrope_positions
+                    )
+                )
+                self.assertNotEqual(
+                    req_sole_05.origin_input_ids[17], req_sole_20.origin_input_ids[17]
+                )
+
+        out_partial_pos, req_partial_pos = run_request(
+            1.0, 0.5, external_mrope=7, external_len=5
+        )
+        self.assertFalse(out_partial_pos.has_independent_positions)
+        self.assertTrue(out_partial_pos.has_causal_image_positions)
+        self.assertTrue(
+            torch.equal(out_partial_pos.mrope_positions, out_clean.mrope_positions)
+        )
+        self.assertEqual(req_partial_pos.cache_salt, "tenant")
+
+        # Vision + two separately expanded audio clips through both processors' scheduler fallback.
+        audio_ids = (
+            [10] * 4
+            + [START]
+            + [IMAGE] * 4
+            + [END]
+            + [EOS + 1]
+            + [AUDIO] * 2
+            + [END]
+            + [EOS + 1]
+            + [AUDIO] * 4
+            + [END]
+        )
+        audio_img = [
+            {
+                "format": "processor_output",
+                "pixel_values": torch.ones((16, 16), dtype=torch.float32),
+                "image_grid_thw": image_grid,
+            }
+        ]
+        audio_clips = [
+            {
+                "format": "processor_output",
+                "input_features": torch.ones((2, 128, 26), dtype=torch.float32),
+                "feature_attention_mask": torch.tensor(
+                    [[1] * 10 + [0] * 16, [1] * 26], dtype=torch.long
+                ),
+            }
+        ]
+        audio_out = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=audio_img,
+                input_text=audio_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=audio_ids, image_data=audio_img, audio_data=audio_clips
+                ),
+            )
+        )
+        legacy.finalize_cache_identities(audio_out)
+        self.assertEqual(sum(i.is_audio() for i in audio_out.mm_items), 2)
+        for proc in (legacy, omni_holder):
+            sched_audio_req = Req(
+                "sa",
+                None,
+                array("q", audio_out.padded_input_ids),
+                SamplingParams(),
+            )
+            sched_audio_mm = MultimodalInputs.from_processor_output(audio_out)
+            sched_audio_mm.mrope_positions = None
+            sched_audio_mm.mrope_position_delta = None
+            sched_audio_req.extend_image_inputs(sched_audio_mm, cache_page_size=16)
+            Scheduler._maybe_compute_mrope_positions(
+                SimpleNamespace(_mm_processor=proc), sched_audio_req
+            )
+            self.assertTrue(
+                torch.equal(
+                    sched_audio_req.multimodal_inputs.mrope_positions,
+                    audio_out.mrope_positions,
+                )
+            )
+
     def test_omni_audio_in_video_is_not_implicitly_enabled(self):
         processor = _make_hf_processor(
             Qwen3OmniMoeProcessor, 16, model_type="qwen3_omni_moe"
@@ -1060,6 +1387,336 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 videos=[object()],
                 preprocess_kwargs={"videos": [{"use_audio_in_video": True}]},
             )
+
+    def test_qwen3_vl_two_frame_video_with_single_timing_computes_mrope(self):
+        token_space = _make_hf_processor(Qwen3VLProcessor, 16)
+        hf_processor = token_space._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        legacy = QwenVLImageProcessor(
+            _qwen3_vl_config(), server_args, hf_processor, None
+        )
+        self.addCleanup(legacy.shutdown)
+
+        input_ids = (
+            [10, START]
+            + [IMAGE] * 4
+            + [END, START]
+            + [VIDEO] * 4
+            + [END, START]
+            + [VIDEO] * 4
+            + [END]
+        )
+        image_data = [
+            {
+                "format": "processor_output",
+                "pixel_values": torch.ones((16, 16), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+            }
+        ]
+        video_base = {
+            "format": "processor_output",
+            "pixel_values_videos": torch.ones((32, 16), dtype=torch.float32),
+            "video_grid_thw": torch.tensor([[2, 4, 4]]),
+        }
+        video_timed = [{**video_base, "video_second_per_grid": torch.tensor([0.5])}]
+        out_timed = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=image_data,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=input_ids, image_data=image_data, video_data=video_timed
+                ),
+            )
+        )
+        out_plain = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=image_data,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=input_ids, image_data=image_data, video_data=[video_base]
+                ),
+            )
+        )
+        self.assertTrue(
+            torch.equal(out_timed.mrope_positions, out_plain.mrope_positions)
+        )
+        for proc in (legacy, token_space):
+            recomputed, _ = proc.compute_mrope_positions(
+                out_timed.padded_input_ids, out_timed.mm_items
+            )
+            self.assertTrue(torch.equal(recomputed, out_plain.mrope_positions))
+        direct_pos, _ = get_rope_index(
+            spatial_merge_size=2,
+            image_token_id=IMAGE,
+            video_token_id=VIDEO,
+            vision_start_token_id=START,
+            model_type="qwen3_vl",
+            input_ids=torch.tensor(input_ids, dtype=torch.long).unsqueeze(0),
+            image_grid_thw=torch.tensor([[1, 4, 4]]),
+            video_grid_thw=torch.tensor([[2, 4, 4]]),
+            second_per_grid_ts=torch.tensor([0.5]),
+        )
+        self.assertTrue(torch.equal(direct_pos.squeeze(1), out_plain.mrope_positions))
+
+    def test_image_record_with_offsets_and_video_timing_keeps_explicit_span(self):
+        hf_processor = _make_hf_processor(
+            Qwen2_5_VLProcessor, 14, model_type="qwen2_5_vl"
+        )._processor
+        config = SimpleNamespace(
+            architectures=["Qwen2_5_VLForConditionalGeneration"],
+            model_type="qwen2_5_vl",
+            image_token_id=IMAGE,
+            video_token_id=VIDEO,
+            vision_start_token_id=START,
+            vision_end_token_id=END,
+            vision_config=SimpleNamespace(
+                spatial_merge_size=2, temporal_patch_size=2, tokens_per_second=2
+            ),
+            to_dict=lambda: {"model_type": "qwen2_5_vl"},
+        )
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        legacy = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy.shutdown)
+
+        # Index 7 is a literal image-pad token outside the declared [(2, 5)] image span.
+        input_ids = (
+            [10, START] + [IMAGE] * 4 + [END, IMAGE, START] + [VIDEO] * 8 + [END]
+        )
+        image_data = [
+            {
+                "format": "processor_output",
+                "pixel_values": torch.ones((16, 16), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                "offsets": [(2, 5)],
+                "video_second_per_grid": torch.tensor([0.5], dtype=torch.float32),
+            }
+        ]
+        video_data = [
+            {
+                "format": "processor_output",
+                "pixel_values_videos": torch.ones((32, 16), dtype=torch.float32),
+                "video_grid_thw": torch.tensor([[2, 4, 4]]),
+            }
+        ]
+        out = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=image_data,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=input_ids, image_data=image_data, video_data=video_data
+                ),
+            )
+        )
+        image_item = next(item for item in out.mm_items if item.is_image())
+        video_item = next(item for item in out.mm_items if item.is_video())
+        self.assertEqual(image_item.offsets, [(2, 5)])
+        self.assertEqual(out.padded_input_ids[7], IMAGE)
+        self.assertTrue(
+            torch.equal(
+                torch.as_tensor(
+                    video_item.model_specific_data["video_second_per_grid"]
+                ),
+                torch.tensor([0.5], dtype=torch.float32),
+            )
+        )
+
+        img_only_ids = [10, START] + [IMAGE] * 4 + [END, IMAGE]
+        out_img_only = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=image_data,
+                input_text=img_only_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=img_only_ids, image_data=image_data
+                ),
+            )
+        )
+        self.assertEqual(len(out_img_only.mm_items), 1)
+        self.assertEqual(out_img_only.mm_items[0].offsets, [(2, 5)])
+        self.assertEqual(out_img_only.padded_input_ids[7], IMAGE)
+
+    def test_reconciled_timing_invalidates_stale_identity_and_unbound_grid_isolates_namespace(
+        self,
+    ):
+        hf_processor = _make_hf_processor(
+            Qwen2_5_VLProcessor, 14, model_type="qwen2_5_vl"
+        )._processor
+        config = SimpleNamespace(
+            architectures=["Qwen2_5_VLForConditionalGeneration"],
+            model_type="qwen2_5_vl",
+            image_token_id=IMAGE,
+            video_token_id=VIDEO,
+            vision_start_token_id=START,
+            vision_end_token_id=END,
+            vision_config=SimpleNamespace(
+                spatial_merge_size=2, temporal_patch_size=2, tokens_per_second=2
+            ),
+            to_dict=lambda: {"model_type": "qwen2_5_vl"},
+        )
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        legacy = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy.shutdown)
+
+        # Negative caller hash freezes identity in __post_init__ before reconciliation;
+        # merging video_second_per_grid must invalidate that stale identity without losing hash.
+        single_ids = [10, START] + [IMAGE] * 4 + [END, START] + [VIDEO] * 8 + [END]
+        video_emb = torch.ones((8, 16), dtype=torch.float32)
+
+        def run_neg_hash(sec_per_grid):
+            img_data = [
+                {
+                    "format": "processor_output",
+                    "pixel_values": torch.ones((16, 16), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                    "video_second_per_grid": torch.tensor(
+                        [sec_per_grid], dtype=torch.float32
+                    ),
+                }
+            ]
+            vid_data = [
+                {
+                    "format": "precomputed_embedding",
+                    "feature": video_emb,
+                    "video_grid_thw": torch.tensor([[2, 4, 4]]),
+                    "hash": -2,
+                }
+            ]
+            out = asyncio.run(
+                legacy.process_mm_data_async(
+                    image_data=img_data,
+                    input_text=single_ids,
+                    request_obj=GenerateReqInput(
+                        input_ids=single_ids, image_data=img_data, video_data=vid_data
+                    ),
+                )
+            )
+            legacy.finalize_cache_identities(out)
+            return out
+
+        out_a, out_b = run_neg_hash(0.5), run_neg_hash(2.0)
+        vid_a = next(i for i in out_a.mm_items if i.is_video())
+        vid_b = next(i for i in out_b.mm_items if i.is_video())
+        self.assertFalse(torch.equal(out_a.mrope_positions, out_b.mrope_positions))
+        self.assertNotEqual(vid_a.identity, vid_b.identity)
+        self.assertEqual(vid_a.hash, vid_b.hash)
+        self.assertIsNotNone(vid_a.hash)
+        self.assertNotEqual(out_a.padded_input_ids, out_b.padded_input_ids)
+
+        # Unbound video_grid_thw on image record across 2 precomputed videos (same token
+        # count, different H/W M-RoPE) must isolate requests via has_independent_positions.
+        two_vid_ids = (
+            [10, START]
+            + [IMAGE] * 4
+            + [END, START]
+            + [VIDEO] * 8
+            + [END, START]
+            + [VIDEO] * 8
+            + [END]
+        )
+
+        def run_unbound_grid(grid):
+            img_data = [
+                {
+                    "format": "processor_output",
+                    "pixel_values": torch.ones((16, 16), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                    "video_grid_thw": grid,
+                }
+            ]
+            vid_data = [
+                {
+                    "format": "precomputed_embedding",
+                    "feature": video_emb,
+                    "offsets": [(8, 15)],
+                }
+            ]
+            # Second video item carried via a separate slot keeps len(video_items) == 2
+            # so video_grid_thw on image_data[0] cannot merge and hits the unbound ret fallback.
+            extra_vid_data = [
+                {
+                    "format": "processor_output",
+                    "modality": "video",
+                    "pixel_values_videos": torch.ones((32, 16), dtype=torch.float32),
+                    "offsets": [(18, 25)],
+                }
+            ]
+            out = asyncio.run(
+                legacy.process_mm_data_async(
+                    image_data=img_data,
+                    input_text=two_vid_ids,
+                    request_obj=GenerateReqInput(
+                        input_ids=two_vid_ids,
+                        image_data=img_data,
+                        video_data=vid_data,
+                        audio_data=extra_vid_data,
+                    ),
+                )
+            )
+            legacy.finalize_cache_identities(out)
+            req = Req(
+                "r",
+                None,
+                array("q", out.padded_input_ids),
+                SamplingParams(),
+                cache_salt="tenant",
+            )
+            req.extend_image_inputs(
+                MultimodalInputs.from_processor_output(out), cache_page_size=16
+            )
+            return out, req
+
+        out_g1, req_g1 = run_unbound_grid(torch.tensor([[2, 4, 4], [2, 4, 4]]))
+        out_g2, req_g2 = run_unbound_grid(torch.tensor([[2, 2, 8], [2, 2, 8]]))
+        self.assertTrue(out_g1.has_independent_positions)
+        self.assertFalse(out_g1.has_causal_image_positions)
+        self.assertFalse(torch.equal(out_g1.mrope_positions, out_g2.mrope_positions))
+        self.assertTrue(req_g1.cache_salt.startswith("sglang-mm-v1:"))
+        self.assertNotEqual(req_g1.cache_salt, req_g2.cache_salt)
+
+        # Orphan video_grid_thw on an image-only request must be ignored, not fed to M-RoPE.
+        img_only_ids = [10, START] + [IMAGE] * 4 + [END]
+        img_only_stray = [
+            {
+                "format": "processor_output",
+                "pixel_values": torch.ones((16, 16), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                "video_grid_thw": torch.tensor([[2, 4, 4]]),
+            }
+        ]
+        out_stray = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=img_only_stray,
+                input_text=img_only_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=img_only_ids, image_data=img_only_stray
+                ),
+            )
+        )
+        self.assertFalse(out_stray.has_independent_positions)
+        self.assertTrue(out_stray.has_causal_image_positions)
 
 
 if __name__ == "__main__":

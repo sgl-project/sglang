@@ -482,9 +482,11 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         input_ids = torch.as_tensor(output["input_ids"], dtype=torch.long).flatten()
         image_grid_thw = output.get("image_grid_thw")
         video_grid_thw = output.get("video_grid_thw")
-        second_per_grid_ts = output.get("second_per_grid_ts")
-        if second_per_grid_ts is None:
-            second_per_grid_ts = output.get("video_second_per_grid")
+        second_per_grid_ts = None
+        if self.model_type in ("qwen2_5_vl", "paddleocr_vl", "qwen3_omni_moe"):
+            second_per_grid_ts = output.get("second_per_grid_ts")
+            if second_per_grid_ts is None:
+                second_per_grid_ts = output.get("video_second_per_grid")
         audio_feature_lengths = None
         if output.get("feature_attention_mask") is not None:
             audio_feature_lengths = output["feature_attention_mask"].sum(-1)

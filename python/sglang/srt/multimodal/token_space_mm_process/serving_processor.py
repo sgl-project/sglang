@@ -5,7 +5,11 @@ from typing import Optional
 import torch
 from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+    unpad_mm_input_ids,
+)
 from sglang.srt.multimodal.cache import build_processor_fingerprint
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
@@ -298,8 +302,15 @@ class TokenSpaceSGLangProcessor:
             }
             for item in mm_items
         ]
+        params = strategy.mm_token_expansion_params
         output = dict(strategy.merge_media(media_items, item_features))
-        output["input_ids"] = input_ids
+        output["input_ids"] = unpad_mm_input_ids(
+            input_ids,
+            mm_items,
+            image_token_id=params.get("image_token_id"),
+            video_token_id=params.get("video_token_id"),
+            audio_token_id=params.get("audio_token_id"),
+        )
         return strategy.compute_mrope_positions(output)
 
     def resolve_image_token_counts(self, images: list) -> list[int]:

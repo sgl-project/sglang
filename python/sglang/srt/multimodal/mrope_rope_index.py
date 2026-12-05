@@ -135,7 +135,10 @@ def get_rope_index(
                         video_grid_thw[video_index][1],
                         video_grid_thw[video_index][2],
                     )
-                    if second_per_grid_ts is not None:
+                    if second_per_grid_ts is not None and model_type in (
+                        "qwen2_5_vl",
+                        "paddleocr_vl",
+                    ):
                         second_per_grid_t = second_per_grid_ts[video_index]
                     else:
                         second_per_grid_t = 1.0

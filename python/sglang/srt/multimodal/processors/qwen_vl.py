@@ -13,7 +13,11 @@ from transformers import BaseImageProcessor, ProcessorMixin
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.io_struct import EmbeddingReqInput
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+    unpad_mm_input_ids,
+)
 from sglang.srt.models.cosmos3 import Cosmos3ForConditionalGeneration
 from sglang.srt.models.interns2_mobius import (
     InternS2MobiusForConditionalGeneration,
@@ -42,9 +46,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import (
-    MultimodalSpecialTokens,
-)
+from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     IMAGE_FACTOR,
     MAX_PIXELS,
@@ -219,6 +221,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     supports_transformers_backend = True
     generates_input_ids_from_raw_prompt = True
     artifact_modality = Modality.IMAGE
+    # Only these model types consume second_per_grid_ts in get_rope_index;
+    # frame-marker models (Qwen3-VL, Qwen3.5, etc.) expand video_grid_thw per
+    # frame and do not index video timing.
+    _SECOND_PER_GRID_MODEL_TYPES = ("qwen2_5_vl", "paddleocr_vl", "qwen3_omni_moe")
     models = [
         Qwen2VLForConditionalGeneration,
         Qwen2_5_VLForConditionalGeneration,
@@ -392,6 +398,21 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         return input_ids, offsets, modality_list
 
+    @staticmethod
+    def _concat_mm_item_audio_lengths(mm_items: list[MultimodalDataItem]):
+        masks = [
+            torch.as_tensor(mm.model_specific_data["feature_attention_mask"])
+            for mm in mm_items
+            if mm.is_audio()
+            and mm.model_specific_data.get("feature_attention_mask") is not None
+        ]
+        if not masks:
+            return None
+        return torch.cat(
+            [mask.reshape(-1, mask.shape[-1]).sum(dim=-1) for mask in masks],
+            dim=0,
+        )
+
     def compute_mrope_positions(self, input_ids, mm_items):
         image_grid_thw = self._concat_mm_item_grid(
             mm_items, "image_grid_thw", Modality.IMAGE
@@ -399,8 +420,25 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         video_grid_thw = self._concat_mm_item_grid(
             mm_items, "video_grid_thw", Modality.VIDEO
         )
+        second_per_grid_ts = (
+            self._concat_mm_item_second_per_grid(mm_items)
+            if self.model_type in self._SECOND_PER_GRID_MODEL_TYPES
+            else None
+        )
+        audio_feature_lengths = (
+            self._concat_mm_item_audio_lengths(mm_items)
+            if self.model_type == "qwen3_omni_moe"
+            else None
+        )
 
-        input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
+        unpadded_ids = unpad_mm_input_ids(
+            input_ids,
+            mm_items,
+            image_token_id=self.mm_tokens.image_token_id,
+            video_token_id=self.mm_tokens.video_token_id,
+            audio_token_id=getattr(self.hf_config, "audio_token_id", None),
+        )
+        input_ids_tensor = torch.tensor(unpadded_ids, dtype=torch.long).unsqueeze(0)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index(
             spatial_merge_size=self._spatial_merge_size,
             image_token_id=self.mm_tokens.image_token_id,
@@ -411,6 +449,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             input_ids=input_ids_tensor,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
+            second_per_grid_ts=second_per_grid_ts,
+            use_audio_in_video=False,
+            audio_seqlens=audio_feature_lengths,
+            audio_token_id=getattr(self.hf_config, "audio_token_id", None),
+            audio_start_token_id=self.audio_start_token_id,
+            position_id_per_seconds=getattr(
+                self.hf_config, "position_id_per_seconds", None
+            ),
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
@@ -420,7 +466,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return None
         return ret.get(key) if hasattr(ret, "get") else getattr(ret, key, None)
 
-    def _get_precomputed_mrope_from_output(self, ret):
+    def _get_precomputed_mrope_from_output(
+        self, ret, expected_seq_len: Optional[int] = None
+    ):
         mrope_positions = self._get_processor_output_value(ret, "mrope_positions")
         mrope_position_delta = self._get_processor_output_value(
             ret, "mrope_position_delta"
@@ -435,11 +483,35 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions = mrope_positions.squeeze(1)
         if mrope_positions.ndim != 2 or mrope_positions.shape[0] != 3:
             return None
+        if (
+            expected_seq_len is not None
+            and mrope_positions.shape[1] != expected_seq_len
+        ):
+            return None
 
         mrope_position_delta = torch.as_tensor(mrope_position_delta)
-        if mrope_position_delta.ndim <= 1:
-            mrope_position_delta = mrope_position_delta.reshape(-1, 1)
+        if mrope_position_delta.numel() != 1:
+            return None
+        mrope_position_delta = mrope_position_delta.reshape(1, 1)
         return mrope_positions, mrope_position_delta
+
+    def _find_precomputed_mrope_from_outputs(
+        self, ret, expected_seq_len: int, *data_lists
+    ):
+        mrope_result = self._get_precomputed_mrope_from_output(
+            ret, expected_seq_len=expected_seq_len
+        )
+        if mrope_result is not None:
+            return mrope_result
+        for data_list in data_lists:
+            for item in data_list or ():
+                if item is not ret and self._is_preprocessed_input(item):
+                    mrope_result = self._get_precomputed_mrope_from_output(
+                        item, expected_seq_len=expected_seq_len
+                    )
+                    if mrope_result is not None:
+                        return mrope_result
+        return None
 
     @staticmethod
     def _as_grid_batch(value):
@@ -567,12 +639,49 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     def _get_grid_from_output_or_items(
         cls, ret, mm_items, key, modality, input_data=None
     ):
+        owning_items = [item for item in mm_items if item.is_modality(modality)]
+        if not owning_items:
+            return None, False
+        present = [
+            item.model_specific_data.get(key) is not None for item in owning_items
+        ]
+        if all(present):
+            return cls._concat_mm_item_grid(mm_items, key, modality), False
+        if any(present):
+            raise ValueError(f"Incomplete {key} metadata across {modality.name} items")
         grid = cls._get_processor_output_value(ret, key)
-        if grid is None:
-            grid = cls._concat_mm_item_grid(mm_items, key, modality)
         if grid is None and input_data and isinstance(input_data[0], dict):
             grid = input_data[0].get(key)
-        return grid
+        return grid, grid is not None
+
+    @classmethod
+    def _concat_mm_item_second_per_grid(cls, mm_items: list[MultimodalDataItem]):
+        video_items = [item for item in mm_items if item.is_video()]
+        if not video_items:
+            return None
+        has_any = False
+        parts = []
+        for item in video_items:
+            grid = cls._as_grid_batch(item.model_specific_data.get("video_grid_thw"))
+            count = int(grid.shape[0]) if grid is not None and grid.ndim >= 1 else 1
+            value = item.model_specific_data.get("second_per_grid_ts")
+            if value is None:
+                value = item.model_specific_data.get("video_second_per_grid")
+            if value is None:
+                parts.append(torch.ones(count, dtype=torch.float32))
+                continue
+            has_any = True
+            tensor = torch.as_tensor(value, dtype=torch.float32).reshape(-1)
+            if tensor.numel() == 1 and count > 1:
+                tensor = tensor.expand(count)
+            elif tensor.numel() != count:
+                raise ValueError(
+                    f"Expected {count} video timing value(s), got {tensor.numel()}"
+                )
+            parts.append(tensor)
+        if not has_any:
+            return None
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def get_mm_data(self, prompt, embeddings, **kwargs):
         img_grid_thw = kwargs.get("img_grid_thw", None)
@@ -1120,20 +1229,16 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
 
-        audio_feature_lengths = None
-
-        if self.model_type == "qwen3_omni_moe":
-            audio_item = next((mm for mm in mm_items if mm.is_audio()), None)
-            if audio_item:
-                audio_feature_lengths = torch.sum(
-                    audio_item.feature_attention_mask, dim=1
-                )
-
-        second_per_grid_ts = self._get_processor_output_value(ret, "second_per_grid_ts")
-        if second_per_grid_ts is None:
-            second_per_grid_ts = self._get_processor_output_value(
-                ret, "video_second_per_grid"
-            )
+        audio_feature_lengths = (
+            self._concat_mm_item_audio_lengths(mm_items)
+            if self.model_type == "qwen3_omni_moe"
+            else None
+        )
+        second_per_grid_ts = (
+            self._concat_mm_item_second_per_grid(mm_items)
+            if self.model_type in self._SECOND_PER_GRID_MODEL_TYPES
+            else None
+        )
 
         process_time = time.perf_counter()
 
@@ -1160,21 +1265,31 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         else:
             padded_input_ids = list(padded_input_ids)
 
-        image_grid_thw = self._get_grid_from_output_or_items(
+        image_grid_thw, image_grid_unbound = self._get_grid_from_output_or_items(
             ret, mm_items, "image_grid_thw", Modality.IMAGE, image_data
         )
-        video_grid_thw = self._get_grid_from_output_or_items(
+        video_grid_thw, video_grid_unbound = self._get_grid_from_output_or_items(
             ret,
             mm_items,
             "video_grid_thw",
             Modality.VIDEO,
             request_obj.video_data,
         )
+        used_unbound_grid = image_grid_unbound or video_grid_unbound
 
-        mrope_result = self._get_precomputed_mrope_from_output(ret)
+        precomputed_mrope = self._find_precomputed_mrope_from_outputs(
+            ret,
+            input_ids.numel(),
+            image_data,
+            request_obj.video_data,
+            request_obj.audio_data,
+        )
+        mrope_result = precomputed_mrope
+        has_independent_positions = precomputed_mrope is not None or used_unbound_grid
+        has_causal_image_positions = not has_independent_positions
         has_causal_media_positions = (
             self.model_type == "qwen2_5_vl"
-            and mrope_result is None
+            and not has_independent_positions
             and not request_obj.audio_data
             and not any(
                 self._is_preprocessed_input(item) for item in (image_data or ())
@@ -1242,7 +1357,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions,
             mrope_position_delta=mrope_position_delta,
+            has_causal_image_positions=has_causal_image_positions,
             causal_media_prefix=has_causal_media_positions,
+            has_independent_positions=has_independent_positions,
         )
 
     async def process_mm_data_async(
