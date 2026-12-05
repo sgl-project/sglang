@@ -27,20 +27,13 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable
 from functools import lru_cache
-from typing import TYPE_CHECKING
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
-from sglang.srt.runtime_context import get_memory
-from sglang.srt.utils import is_npu
-
-if TYPE_CHECKING:
-    from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MLASplitBuffers
 
 logger = logging.getLogger(__name__)
 
@@ -116,12 +109,17 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
     ``pool.initialize`` reserves and pre-registers the whole DRAM range, so
     every ``pool.malloc``/``pool.empty`` block is device-visible immediately
     (16-byte-bump allocation, no per-block GB rounding), and
-    ``pool.host_register`` on a block is an idempotent in-pool check.  The
-    instance is published via the kernel-side ``set_memfabric_pool``
-    so its register/get-device-pointer calls resolve through the same pool.
+    ``pool.host_register`` on a block is an idempotent in-pool check.
+    Independent pools register their own blocks with an explicit owner.
+    The default backend publishes its owner for legacy callers.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        register_block_for_pool: Callable[[torch.Tensor, object], object] | None = None,
+    ):
+        self._register_block_for_pool = register_block_for_pool
         self._pool = None
         self._initialized = False
         self._reserved_bytes = 0
@@ -151,6 +149,9 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
         happens once, at allocation time; interior views resolve by byte
         offset at transfer time.
         """
+        if self._register_block_for_pool is not None:
+            self._register_block_for_pool(tensor, self._pool)
+            return
         try:
             from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
                 register_host_memory,
@@ -198,7 +199,8 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
                     f"Offload.initialize failed: ret={ret}, "
                     f"device_id={device_id}, reserve_size={total_bytes}"
                 )
-            set_memfabric_pool(self._pool)
+            if self._register_block_for_pool is None:
+                set_memfabric_pool(self._pool)
             self._initialized = True
             self._reserved_bytes = total_bytes
             self._device_id = device_id
@@ -232,10 +234,13 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
         device: str,
         pin_memory: bool,
         allocator: None,
+        *,
+        registration_granularity_bytes: int | None = None,
     ) -> torch.Tensor:
         """Allocate one host-pool block and enter it into the DVA table.
 
-        The Python-side accounting tracks the exact block byte size.
+        MemFabric registers the entire instance range during initialization,
+        so allocation does not use registration_granularity_bytes.
         """
         if not self._initialized:
             raise RuntimeError("MemFabric ensure_capacity must run before alloc")
@@ -307,8 +312,7 @@ _backend: NpuHostMemoryBackend | None = None
 def get_host_memory_backend() -> NpuHostMemoryBackend | None:
     """Return the backend selected by SGLANG_HICACHE_HOST_MEM_BACKEND.
 
-    ACL is the default. The instance is cached, so the selection and the
-    MemFabric entity state are process-wide singletons.
+    ACL is the default. This backend is cached process-wide.
     """
     global _backend
     if _backend is None:
@@ -319,155 +323,50 @@ def get_host_memory_backend() -> NpuHostMemoryBackend | None:
     return _backend
 
 
-def reserve_mla_split_host_memory(
-    *,
-    num_pages: int,
-    page_size: int,
-    num_layers: int,
-    k_width: int,
-    v_width: int,
-    dtype: torch.dtype,
-    v_dtype: torch.dtype,
-    buffers: MLASplitBuffers,
-) -> None:
-    """Reserve the split MLA host buffers before allocating them."""
-    if not is_npu():
-        return
-    backend = get_host_memory_backend()
-    if backend is None:
-        return
+def ensure_memfabric_host_capacity(total_bytes: int) -> None:
+    """Pass the calculated Host bytes to the MemFabric backend."""
+    if total_bytes and memfabric_host_memory_enabled():
+        backend = get_host_memory_backend()
+        if backend is not None:
+            backend.ensure_capacity(total_bytes, torch.npu.current_device())
 
-    num_tokens = num_pages * page_size
-    num_kv_rows = num_tokens * num_layers
-    total_bytes = num_kv_rows * k_width * dtype.itemsize
-    if v_width > 0:
-        total_bytes += num_kv_rows * v_width * v_dtype.itemsize
 
-    # GLM-5.3-Flash index_kpool > 1 packs Indexer pages compressed
-    # (index_page_size < page_size).
-    num_index_tokens = (
-        num_pages * buffers.index_k.shape[2]
-        if buffers.index_k is not None
-        else num_tokens
-    )
-    num_indexer_rows = num_index_tokens * len(buffers.index_layer_indices)
-    if buffers.index_k is not None:
-        total_bytes += (
-            num_indexer_rows * buffers.index_width * buffers.index_k.dtype.itemsize
+def create_memfabric_host_backend(
+    mapping_lengths: list[int], *, allocator, device
+) -> MemfabricHostMemoryBackend | None:
+    """Initialize an instance for one HiCache Host pool."""
+    try:
+        from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
+            register_host_memory_for_pool,
         )
-    if buffers.index_scales is not None:
-        total_bytes += num_indexer_rows * buffers.index_scales.dtype.itemsize
+    except ImportError:
+        # Older kernel wheels use the published process-wide instance.
+        ensure_memfabric_host_capacity(sum(mapping_lengths))
+        return None
 
+    total_bytes = sum((length + 15) // 16 * 16 for length in mapping_lengths)
+    if not total_bytes:
+        return None
+
+    from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+
+    # The Host constructor already charged the raw mappings. Book the extra
+    # RAM consumed by this Offload instance's LOCAL GiB rounding.
+    physical_bytes = -(-total_bytes // _MEMFABRIC_GB) * _MEMFABRIC_GB
+    extra_bytes = physical_bytes - sum(mapping_lengths)
+    if extra_bytes:
+        needed, available = host_memory_preflight([extra_bytes], allocator, device)
+        if needed > available:
+            raise ValueError(
+                "Not enough Host memory for MemFabric instance alignment "
+                f"({needed} additional bytes required, {available} available)"
+            )
+
+    backend = MemfabricHostMemoryBackend(
+        register_block_for_pool=register_host_memory_for_pool
+    )
     backend.ensure_capacity(total_bytes, torch.npu.current_device())
-
-
-def reserve_dsv4_paged_host_memory(
-    *,
-    infos: Mapping[PoolName, DevicePoolInfo],
-    num_host_pages: int,
-    swa_num_host_pages: int,
-    c128_num_host_pages: int,
-    num_draft_swa_layers: int,
-    sidecar_draft_swa_layer_bytes: Sequence[int] = (),
-) -> None:
-    """Reserve DSV4 paged buffers before constructing the host pools."""
-    if not is_npu():
-        return
-
-    # Declare every DSV4 paged host block before constructing the SWA pool.
-    # Per-block byte sizes; MemFabric fixes its reservation at the first
-    # declaration, so the blocks are summed before declaring.
-    paged_blocks = []
-    layer_first = get_memory().hicache_mem_layout == "layer_first"
-
-    def add_blocks(layer_bytes):
-        if not layer_bytes:
-            return
-        # Match actual allocator calls: one block per layer for layer_first,
-        # one block for the entire pool for page-first layouts.
-        if layer_first:
-            paged_blocks.extend(layer_bytes)
-        else:
-            paged_blocks.append(sum(layer_bytes))
-
-    def add_paged(name: PoolName, pages: int, draft_layers: int = 0) -> None:
-        info = infos.get(name)
-        if info is not None:
-            region = info.buffer_info
-            add_blocks(
-                [pages * region.page_bytes] * (len(region.buffers) + draft_layers)
-            )
-
-    add_paged(PoolName.SWA, swa_num_host_pages, num_draft_swa_layers)
-    # Sidecar DSpark SWA rows can differ from the target's, so reserve them
-    # with the draft's own page bytes instead of the target SWA block.
-    add_blocks(list(sidecar_draft_swa_layer_bytes))
-
-    # V4.1 indexer pages are K-slot native pages; one host full page covers I.
-    for kv_name, index_names in (
-        (
-            PoolName.DEEPSEEK_V4_C1,
-            (
-                PoolName.DEEPSEEK_V4_C1_INDEXER,
-                PoolName.DEEPSEEK_V4_C1_INDEXER_SCALE,
-            ),
-        ),
-        (
-            PoolName.DEEPSEEK_V4_C2,
-            (
-                PoolName.DEEPSEEK_V4_C2_INDEXER,
-                PoolName.DEEPSEEK_V4_C2_INDEXER_SCALE,
-            ),
-        ),
-    ):
-        kv = infos.get(kv_name)
-        if kv is None or not kv.layer_ids:
-            continue
-        add_paged(kv_name, num_host_pages)
-        slots_per_full_page = kv.buffer_info.page_slots
-        for name in index_names:
-            index = infos.get(name)
-            if index is None:
-                continue
-            native_slots = index.buffer_info.page_slots
-            if slots_per_full_page % native_slots:
-                raise ValueError(
-                    f"{name}: {slots_per_full_page} slots per full page is not "
-                    f"tiled by native pages of {native_slots} slots"
-                )
-            add_paged(
-                name,
-                num_host_pages * (slots_per_full_page // native_slots),
-            )
-
-    c4 = infos.get(PoolName.DEEPSEEK_V4_C4)
-    if c4 is not None and c4.layer_ids:
-        for name in (
-            PoolName.DEEPSEEK_V4_C4,
-            PoolName.DEEPSEEK_V4_C4_INDEXER,
-            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
-            PoolName.DEEPSEEK_V4_C4_ROPE,
-        ):
-            add_paged(name, num_host_pages)
-        for name in (
-            PoolName.DEEPSEEK_V4_C4_STATE,
-            PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
-        ):
-            checkpoint = infos.get(name)
-            if checkpoint is not None:
-                add_blocks(
-                    [
-                        swa_num_host_pages * state.pages.shape[1]
-                        for state in checkpoint.buffer_info.states
-                    ]
-                )
-    c128 = infos.get(PoolName.DEEPSEEK_V4_C128)
-    if c128 is not None and c128.layer_ids:
-        add_paged(PoolName.DEEPSEEK_V4_C128, c128_num_host_pages)
-        add_paged(PoolName.DEEPSEEK_V4_C128_ROPE, c128_num_host_pages)
-    backend = get_host_memory_backend()
-    if paged_blocks and backend is not None:
-        backend.ensure_capacity(sum(paged_blocks), torch.npu.current_device())
+    return backend
 
 
 # ---------------------------------------------------------------------------

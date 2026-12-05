@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -45,7 +46,8 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.npu_host_memory import (
-    reserve_dsv4_paged_host_memory,
+    ensure_memfabric_host_capacity,
+    memfabric_host_memory_enabled,
 )
 from sglang.srt.mem_cache.pool_host.page_interleave import (
     PageInterleaveHostPool,
@@ -58,6 +60,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     tree_slot_ids,
 )
 from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -689,12 +692,14 @@ def _dsv4_low_ratio_entries(
     page_size: int,
     num_host_pages: int,
     transfer_layer_id_max: int,
+    *,
+    regions: list[tuple[PoolName, Any, list, dict[int, int]]] | None = None,
 ):
     """Mirror shared KV; ratio-2 request state is rebuilt at page boundaries."""
+    if regions is None:
+        regions = _dsv4_low_ratio_regions(kvcache, infos, page_size)
     entries = []
-    for name, device_pool, buffers, layer_mapping in _dsv4_low_ratio_regions(
-        kvcache, infos, page_size
-    ):
+    for name, device_pool, buffers, layer_mapping in regions:
         entries.append(
             build_pool_entry(
                 name=name,
@@ -811,6 +816,73 @@ def _build_dsv4_rope_entry(
     )
 
 
+def _dsv4_host_mapping_lengths(
+    pool_infos: dict[PoolName, DevicePoolInfo],
+    host_pages: tuple[int, int, int],
+    num_draft_swa_layers: int,
+    layout: str,
+    *,
+    low_ratio_buffers: Iterable[list[torch.Tensor]] = (),
+    sidecar_draft_swa_layer_bytes: Sequence[int] = (),
+) -> list[int]:
+    """Collect the allocation lengths for DSV4 Host pools before they are built."""
+    full_pages, swa_pages, c128_pages = host_pages
+    lengths = []
+
+    def add_paged(name: PoolName, pages: int, draft_layers: int = 0) -> None:
+        info = pool_infos.get(name)
+        if info is not None:
+            region = info.buffer_info
+            layer_num = len(region.buffers) + draft_layers
+            if layer_num:
+                lengths.extend(
+                    DeepSeekV4PagedHostPool.mapping_lengths_for(
+                        pages, layer_num, region.page_bytes, layout
+                    )
+                )
+
+    add_paged(PoolName.SWA, swa_pages, num_draft_swa_layers)
+    c4 = pool_infos.get(PoolName.DEEPSEEK_V4_C4)
+    if c4 is not None and c4.layer_ids:
+        for name in (
+            PoolName.DEEPSEEK_V4_C4,
+            PoolName.DEEPSEEK_V4_C4_INDEXER,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
+            PoolName.DEEPSEEK_V4_C4_ROPE,
+        ):
+            add_paged(name, full_pages)
+        for name in (
+            PoolName.DEEPSEEK_V4_C4_STATE,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
+        ):
+            checkpoint = pool_infos.get(name)
+            if checkpoint is not None and checkpoint.buffer_info.states:
+                lengths.extend(
+                    DeepSeekV4StateHostPool.mapping_lengths_for(
+                        swa_pages, checkpoint.buffer_info.states, layout
+                    )
+                )
+    c128 = pool_infos.get(PoolName.DEEPSEEK_V4_C128)
+    if c128 is not None and c128.layer_ids:
+        add_paged(PoolName.DEEPSEEK_V4_C128, c128_pages)
+        add_paged(PoolName.DEEPSEEK_V4_C128_ROPE, c128_pages)
+
+    for buffers in low_ratio_buffers:
+        lengths.extend(
+            DeepSeekV4PagedHostPool.mapping_lengths_for(
+                full_pages, len(buffers), _dsv4_full_page_bytes(buffers), layout
+            )
+        )
+
+    # The late DRAFT_SWA pool uses its own row width.
+    if sidecar_draft_swa_layer_bytes:
+        if layout == "layer_first":
+            lengths.extend(sidecar_draft_swa_layer_bytes)
+        else:
+            lengths.append(sum(sidecar_draft_swa_layer_bytes))
+    return lengths
+
+
 def _sidecar_draft_swa_layer_bytes(
     params: CacheInitParams, *, swa_num_host_pages: int
 ) -> list[int]:
@@ -908,20 +980,29 @@ def build_deepseek_v4_hicache_stack(
         c128_attn_allocator=c128_attn_allocator,
     )
 
-    reserve_dsv4_paged_host_memory(
-        infos=infos,
-        num_host_pages=num_host_pages,
-        swa_num_host_pages=swa_num_host_pages,
-        c128_num_host_pages=c128_num_host_pages,
-        num_draft_swa_layers=len(mtp_swa_device_buffers),
-        sidecar_draft_swa_layer_bytes=(
-            _sidecar_draft_swa_layer_bytes(
-                params, swa_num_host_pages=swa_num_host_pages
+    low_ratio_regions = None
+    if is_npu() and memfabric_host_memory_enabled():
+        low_ratio_regions = _dsv4_low_ratio_regions(kvcache, infos, page_size)
+        ensure_memfabric_host_capacity(
+            sum(
+                _dsv4_host_mapping_lengths(
+                    infos,
+                    (num_host_pages, swa_num_host_pages, c128_num_host_pages),
+                    len(mtp_swa_device_buffers),
+                    get_memory().hicache_mem_layout,
+                    low_ratio_buffers=(
+                        buffers for _, _, buffers, _ in low_ratio_regions
+                    ),
+                    sidecar_draft_swa_layer_bytes=(
+                        _sidecar_draft_swa_layer_bytes(
+                            params, swa_num_host_pages=swa_num_host_pages
+                        )
+                        if swa_info is not None
+                        else ()
+                    ),
+                )
             )
-            if swa_info is not None
-            else ()
-        ),
-    )
+        )
 
     logical_host_pool = LogicalHostPool(
         num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
@@ -1130,7 +1211,12 @@ def build_deepseek_v4_hicache_stack(
 
     entries.extend(
         _dsv4_low_ratio_entries(
-            kvcache, infos, page_size, num_host_pages, transfer_layer_id_max
+            kvcache,
+            infos,
+            page_size,
+            num_host_pages,
+            transfer_layer_id_max,
+            regions=low_ratio_regions,
         )
     )
     entries.extend(
