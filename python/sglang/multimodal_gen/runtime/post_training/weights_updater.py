@@ -50,6 +50,7 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
     invalidate_conditioning_caches,
 )
 from sglang.multimodal_gen.runtime.cache.teacache import TeaCacheMixin
+from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.multimodal_gen.runtime.loader.utils import (
     _list_safetensors_files,
     get_param_names_mapping,
@@ -64,6 +65,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
     restore_weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
+from sglang.multimodal_gen.runtime.models.parameter import ModelWeightParameter
 from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import DiffusersPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
@@ -174,6 +176,111 @@ def _validate_weight_files(
     return weights_map, missing
 
 
+def _collect_fp8_linear_layers(
+    module: torch.nn.Module,
+    model_params: dict,
+    updated_param_names: set[str],
+) -> list[torch.nn.Module]:
+    """Return the Fp8LinearMethod layers whose ``weight`` is being updated.
+
+    Only layers whose post-load weight layout can be restored safely (see
+    :func:`_restore_fp8_linear_layer`) are returned. Serialized per-tensor
+    FP8 layouts raise NotImplementedError here, before anything is mutated,
+    so the update fails loudly instead of crashing mid-load or silently
+    storing weights in the wrong layout. Block-quantized FP8 layers are left
+    untouched (their post-load transform is platform-dependent; see below).
+    """
+    layers: list[torch.nn.Module] = []
+    for prefix, submodule in module.named_modules():
+        quant_method = getattr(submodule, "quant_method", None)
+        if not isinstance(quant_method, Fp8LinearMethod):
+            continue
+        weight_name = f"{prefix}.weight" if prefix else "weight"
+        if weight_name not in updated_param_names:
+            continue
+        weight = model_params[weight_name]
+        if isinstance(weight, DTensor) or isinstance(weight.data, DTensor):
+            raise NotImplementedError(
+                f"Cannot hot-reload FP8 weights for layer {prefix or type(submodule).__name__!r}: "
+                "DTensor-sharded FP8 linear weights are not supported."
+            )
+        if quant_method.per_channel_serialized or (
+            not quant_method.quant_config.is_checkpoint_fp8_serialized
+            and not quant_method.block_quant
+        ):
+            layers.append(submodule)
+        elif quant_method.block_quant:
+            # Block-quantized FP8 is left untouched: what
+            # process_weights_after_loading does to the weight depends on the
+            # platform (Marlin repack, AMX pack, fnuz normalize, ue8m0
+            # requant), so there is no single safe restore here. Its updates
+            # behave exactly as before this fix; per-platform handling is a
+            # follow-up.
+            continue
+        else:
+            raise NotImplementedError(
+                f"Cannot hot-reload FP8 weights for layer {prefix or type(submodule).__name__!r}: "
+                "serialized per-tensor FP8 weights cannot be restored to the "
+                "checkpoint layout (their scales are converted in place by "
+                "process_weights_after_loading). Weights were not modified."
+            )
+    return layers
+
+
+def _restore_fp8_linear_layer(layer: torch.nn.Module) -> None:
+    """Restore an Fp8LinearMethod layer's weight to its checkpoint layout.
+
+    ``Fp8LinearMethod.process_weights_after_loading`` repacks the weight for
+    inference (``apply_fp8_linear`` consumes ``[K, N]`` weights), so the
+    in-memory weight no longer matches the ``(out_features, in_features)``
+    checkpoint layout that the weight loader expects. Rebuild the
+    pre-process weight parameter so the loader can fill it; the caller then
+    re-runs ``process_weights_after_loading`` to repack the new weights.
+
+    Only the two layouts below are restored here; serialized per-tensor FP8
+    is rejected by :func:`_collect_fp8_linear_layers` before this runs, and
+    block-quantized FP8 is left untouched there.
+
+    - Rowwise (per-channel serialized) FP8: post-load only transposed
+      ``weight.data`` in place, so transposing back restores the checkpoint
+      layout. The parameter object (and its ``weight_loader``) is unchanged,
+      and the scales are untouched. The transpose is applied only when the
+      weight is not already in checkpoint layout (transposed view, or a
+      rectangular shape), so restoring twice -- e.g. when a failed update is
+      retried or rolled back -- is a no-op instead of undoing itself.
+    - Online FP8: post-load replaced the BF16 ``(out, in)`` weight with a
+      plain FP8 ``[K, N]`` parameter and recomputed ``weight_scale``. Rebuild
+      the BF16 parameter; the old quantized values are fully overwritten by
+      the load and ``weight_scale`` is recomputed by post-load afterwards.
+      ``Fp8LinearMethod`` never selects the v2 weight loader, so the layer's
+      ``weight_loader`` is the one ``create_weights`` used.
+    """
+    quant_method = layer.quant_method
+    weight = layer.weight
+    if quant_method.per_channel_serialized:
+        if (
+            tuple(weight.shape)
+            != (
+                layer.output_size_per_partition,
+                layer.input_size_per_partition,
+            )
+            or not weight.is_contiguous()
+        ):
+            weight.data = weight.data.t()
+        return
+    layer.weight = ModelWeightParameter(
+        data=torch.empty(
+            layer.output_size_per_partition,
+            layer.input_size_per_partition,
+            dtype=getattr(layer, "orig_dtype", layer.params_dtype),
+            device=weight.device,
+        ),
+        input_dim=1,
+        output_dim=0,
+        weight_loader=layer.weight_loader,
+    )
+
+
 def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     """Load weights into a module, handling offload-managed parameters.
 
@@ -189,11 +296,27 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     restore path).  Without this the weight-update API raises
     "Inplace update to inference tensor outside InferenceMode is not allowed"
     and returns an HTTP error.
+
+    FP8 linear layers need extra handling: ``Fp8LinearMethod`` repacks the
+    weight for inference in ``process_weights_after_loading`` (transposing
+    it to ``[K, N]``), so loading checkpoint-layout weights into the
+    repacked parameter either crashes (rectangular layers) or silently
+    stores un-transposed weights (square layers). Such layers are restored
+    to the checkpoint layout before loading and re-processed afterwards.
+    Serialized per-tensor FP8 layouts (and FP8 layers under layerwise
+    offload, whose CPU buffers hold the repacked weights) raise before
+    anything is mutated; block-quantized FP8 is left untouched (its
+    post-load transform is platform-dependent -- see
+    :func:`_collect_fp8_linear_layers`).
     """
     with torch.inference_mode():
         restore_weight_snapshot(module)
         model_params = dict(module.named_parameters())
-        weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
+        entries = list(_iter_module_weight_updates(module, weights_iter, model_params))
+
+        fp8_layers = _collect_fp8_linear_layers(
+            module, model_params, {name for name, _, _ in entries}
+        )
 
         offload_managers: list = []
         if is_layerwise_offloaded_module(module):
@@ -202,7 +325,14 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             ]
 
         if offload_managers:
-            entries = list(weights_iter)
+            if fp8_layers:
+                raise NotImplementedError(
+                    "Cannot hot-reload FP8-quantized linear weights while "
+                    "layerwise offload is active: the offload CPU buffers hold "
+                    "the post-processed (transposed/quantized) weights and the "
+                    "updater cannot restore them to the checkpoint layout. "
+                    "Weights were not modified."
+                )
             if any(shard_id is not None for _, _, shard_id in entries):
                 raise NotImplementedError(
                     "Fused-parameter weight updates are not supported for "
@@ -217,7 +347,15 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             )
             load_weights_into_model(remaining, model_params)
         else:
-            load_weights_into_model(weights_iter, model_params)
+            for layer in fp8_layers:
+                _restore_fp8_linear_layer(layer)
+            if fp8_layers:
+                # Restore may have replaced weight Parameter objects; the
+                # loader must resolve the new ones.
+                model_params = dict(module.named_parameters())
+            load_weights_into_model(entries, model_params)
+            for layer in fp8_layers:
+                layer.quant_method.process_weights_after_loading(layer)
 
 
 def _build_module_weight_name_mapper(module: torch.nn.Module):
