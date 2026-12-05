@@ -2837,13 +2837,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             "open": False,
             "item_id": "",
             "output_index": -1,
-            "text": "",
+            "text_parts": [],
         }
         message_state = {
             "open": False,
             "item_id": "",
             "output_index": -1,
-            "text": "",
+            "text_parts": [],
         }
         tool_call_states: dict[int, dict[str, Any]] = {}
         # Items closed during the stream, in wire order. Feeds the final
@@ -2877,7 +2877,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"rs_{random_uuid()}"
             reasoning_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text_parts=[],
             )
             return item_id
 
@@ -2886,7 +2889,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         def _close_reasoning_item():
             if not reasoning_state["open"]:
                 return []
-            text = reasoning_state["text"]
+            text = "".join(reasoning_state["text_parts"])
             completed_item = self._make_reasoning_item(
                 request,
                 text,
@@ -2960,6 +2963,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             ]
             emitted_items.append(completed_item)
             reasoning_state["open"] = False
+            reasoning_state["text_parts"] = []
             return events
 
         def _open_message_item() -> str:
@@ -2967,14 +2971,17 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"msg_{random_uuid()}"
             message_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text_parts=[],
             )
             return item_id
 
         def _close_message_item():
             if not message_state["open"]:
                 return []
-            text = message_state["text"]
+            text = "".join(message_state["text_parts"])
             text_content = openai_responses_types.ResponseOutputText(
                 type="output_text", text=text, annotations=[], logprobs=None
             )
@@ -3019,6 +3026,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             ]
             emitted_items.append(completed_item)
             message_state["open"] = False
+            message_state["text_parts"] = []
             return events
 
         def _namespace_field(state: dict) -> dict:
@@ -3028,7 +3036,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             state = tool_call_states.get(tool_index)
             if state is None or state.get("done"):
                 return []
-            arguments = state["arguments"]
+            arguments = (
+                state["arguments"]
+                if state["custom"]
+                else "".join(state["argument_parts"])
+            )
             events: list = []
             done_event = openai_responses_types.ResponseOutputItemDoneEvent
             if state["search"]:
@@ -3114,6 +3126,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             )
             emitted_items.append(completed_item)
+            state["arguments"] = ""
+            state["argument_parts"] = []
             state["done"] = True
             return events
 
@@ -3234,7 +3248,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     sequence_number=-1,
                                 )
                             )
-                    reasoning_state["text"] += reasoning_chunk
+                    reasoning_state["text_parts"].append(reasoning_chunk)
                     if wants_summary:
                         yield _send_event(
                             openai_responses_types.ResponseReasoningSummaryTextDeltaEvent(
@@ -3317,6 +3331,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 "name": name,
                                 "namespace": namespace,
                                 "arguments": "",
+                                "argument_parts": [],
                                 "custom": is_custom,
                                 "search": is_search,
                                 "payload": "",
@@ -3372,11 +3387,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 )
                             )
                         if call.parameters:
-                            state["arguments"] += call.parameters
                             if state["custom"]:
-                                # The payload is a JSON string value inside the
-                                # shim arguments, so un-escape what has arrived
-                                # so far and stream only the new suffix.
+                                # Custom tool calls decode the cumulative JSON
+                                # prefix on each delta.
+                                state["arguments"] += call.parameters
                                 decoded = decode_custom_tool_input_prefix(
                                     state["arguments"]
                                 )
@@ -3394,16 +3408,18 @@ class OpenAIServingResponses(OpenAIServingChat):
                                             delta=delta,
                                         )
                                     )
-                            elif not state["search"]:
-                                yield _send_event(
-                                    openai_responses_types.ResponseFunctionCallArgumentsDeltaEvent(
-                                        type="response.function_call_arguments.delta",
-                                        sequence_number=-1,
-                                        item_id=state["item_id"],
-                                        output_index=state["output_index"],
-                                        delta=call.parameters,
+                            else:
+                                state["argument_parts"].append(call.parameters)
+                                if not state["search"]:
+                                    yield _send_event(
+                                        openai_responses_types.ResponseFunctionCallArgumentsDeltaEvent(
+                                            type="response.function_call_arguments.delta",
+                                            sequence_number=-1,
+                                            item_id=state["item_id"],
+                                            output_index=state["output_index"],
+                                            delta=call.parameters,
+                                        )
                                     )
-                                )
 
                 def _emit_normal_text():
                     if normal_text and _should_emit_normal_text_as_message(
@@ -3450,7 +3466,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     ),
                                 )
                             )
-                        message_state["text"] += normal_text
+                        message_state["text_parts"].append(normal_text)
                         yield _send_event(
                             openai_responses_types.ResponseTextDeltaEvent(
                                 type="response.output_text.delta",
