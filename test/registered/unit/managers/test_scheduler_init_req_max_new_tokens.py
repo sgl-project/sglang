@@ -44,15 +44,15 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     Rules enforced when clipping a request's max_new_tokens:
       1. context: input_len + max_new_tokens <= max_req_len
       2. admission budget (PrefillAdder):
-         ceil_page(input_len) + max_new_tokens + page_size * shard_widening
+         input_len + max_new_tokens + page_size * shard_widening
          < max_total_num_tokens * shard_widening
       3. env limit: <= SGLANG_MAX_NEW_TOKENS_LIMIT when set and positive
       4. never above the requested value
       5. min_new_tokens <= max_new_tokens afterwards
 
     Each case asserts all rules hold and the result is tight: one more token
-    would violate a rule or exceed the request. Over-long inputs degenerate to
-    max_new_tokens = 0 and are rejected by later admission checks.
+    would violate a rule or exceed the request. An input the budget cannot
+    admit even with max_new_tokens = 0 aborts the request.
 
     PD-prefill requests bypass all rules: they always budget exactly one
     handoff token (test_pd_prefill_forces_one_handoff_token).
@@ -134,14 +134,13 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         input_len = len(req.origin_input_ids)
         page_size = scheduler.page_size
         shard_widening = scheduler.kv_shard_widening
-        paged_input_len = -(-input_len // page_size) * page_size
         limit = scheduler.max_new_tokens_limit
         limit_active = limit is not None and limit > 0
 
         def satisfies_rules(candidate: int) -> bool:
             context_ok = input_len + candidate <= scheduler.max_req_len
             budget_ok = (
-                paged_input_len + candidate + page_size * shard_widening
+                input_len + candidate + page_size * shard_widening
                 < scheduler.max_total_num_tokens * shard_widening
             )
             limit_ok = not limit_active or candidate <= limit
@@ -194,16 +193,16 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         )
 
     def test_budget_rule_binds_tighter_than_limit(self):
-        max_total_num_tokens, page_size, input_len = 24, 4, 8
+        # An input off the page grid: admission charges it raw, not page-rounded.
+        max_total_num_tokens, page_size, input_len = 24, 4, 9
         with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(32):
             scheduler = self._new_scheduler(
                 max_total_num_tokens=max_total_num_tokens, page_size=page_size
             )
             req = self._new_req(max_new_tokens=64, input_len=input_len)
-            paged_input_len = -(-input_len // page_size) * page_size
             self.assertEqual(
                 self._init_and_check(scheduler, req),
-                max_total_num_tokens - paged_input_len - page_size - 1,
+                max_total_num_tokens - input_len - page_size - 1,
             )
 
     def test_dcp_budget_is_already_in_logical_tokens(self):
