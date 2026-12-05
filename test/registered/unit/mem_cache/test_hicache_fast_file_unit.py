@@ -573,6 +573,52 @@ class TestParallelReads(FastFileTestBase):
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], RuntimeError)
 
+    def test_init_failure_stops_an_already_started_evictor(self):
+        module_name = "sglang.srt.mem_cache.storage.fast_file.fast_file_store"
+        for target in (
+            f"{module_name}.HiCacheFastFile._scan_existing_files_to_metadata_cache",
+            f"{module_name}.ThreadPoolExecutor",
+        ):
+            with self.subTest(target=target):
+                created = []
+
+                def track_evictor(*args, **kwargs):
+                    evictor = LRUFileEvictor(*args, **kwargs)
+                    thread = evictor._eviction_thread
+                    created.append((evictor, thread))
+                    self.assertIsNotNone(thread)
+                    self.assertTrue(thread.is_alive())
+                    return evictor
+
+                try:
+                    with (
+                        mock.patch(
+                            f"{module_name}.LRUFileEvictor", side_effect=track_evictor
+                        ),
+                        mock.patch(
+                            target, side_effect=PermissionError("injected init failure")
+                        ),
+                        self.assertRaisesRegex(
+                            PermissionError, "injected init failure"
+                        ),
+                    ):
+                        self.make_backend(
+                            max_size=128,
+                            evict_high_watermark=0.95,
+                            enable_metadata_cache=True,
+                            read_workers=2,
+                            subdir="reattach",
+                        )
+                    self.assertEqual(len(created), 1)
+                    self.assertFalse(created[0][1].is_alive())
+                finally:
+                    for evictor, _ in created:
+                        evictor.close()
+
+                backend = self.make_backend(max_size=128, subdir="reattach")
+                self.assertTrue(backend.set("page", _t(64, fill=7)))
+                torch.testing.assert_close(backend.get("page", _t(64)), _t(64, fill=7))
+
     def test_invalid_config_is_rejected_before_any_thread_starts(self):
         cases = [
             ({"read_workers": 0}, "read_workers"),

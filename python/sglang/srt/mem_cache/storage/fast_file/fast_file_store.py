@@ -159,14 +159,19 @@ class HiCacheFastFile(HiCacheFile):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
-        if self.metadata_cache is not None:
-            self._scan_existing_files_to_metadata_cache()
         self._read_executor: Optional[ThreadPoolExecutor] = None
-        if self.read_workers > 1:
-            self._read_executor = ThreadPoolExecutor(
-                max_workers=self.read_workers,
-                thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
-            )
+        try:
+            if self.metadata_cache is not None:
+                self._scan_existing_files_to_metadata_cache()
+            if self.read_workers > 1:
+                self._read_executor = ThreadPoolExecutor(
+                    max_workers=self.read_workers,
+                    thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
+                )
+        except BaseException:
+            # The controller cannot close a backend whose constructor failed.
+            self._evictor.close()
+            raise
         if not self._vector_io_supported:
             logger.warning(
                 "HiCacheFastFile vectored I/O is unavailable; using staged copies."
