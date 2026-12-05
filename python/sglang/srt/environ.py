@@ -1081,6 +1081,10 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
+    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
+    # Falls back to Triton without TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
@@ -2436,6 +2440,10 @@ class Envs:
     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
     # one kernel merges them into the global top-k with the unary-logit transform.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
+    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
+    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
+    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
+    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
