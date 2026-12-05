@@ -783,23 +783,28 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         device: str,
         kvcache: BaseSWAKVPool,
         need_sort: bool,
+        page_major: bool = False,
     ):
-        assert page_size == 1
         assert isinstance(kvcache, BaseSWAKVPool)
 
         self.page_size = page_size
         self.dtype = dtype
         self.device = device
         self.need_sort = need_sort
+        self.page_major = page_major
         self._size_full = self._size_swa = size_swa
 
-        self.swa_attn_allocator = TokenToKVPoolAllocator(
-            size_swa,
-            dtype,
-            device,
-            kvcache.swa_kv_pool,
-            need_sort,
-        )
+        if page_size == 1:
+            self.swa_attn_allocator = TokenToKVPoolAllocator(
+                size_swa, dtype, device, kvcache.swa_kv_pool, need_sort
+            )
+        else:
+            assert page_major and _is_npu, (
+                "PureSWA page_size > 1 requires the Ascend page-major pool"
+            )
+            self.swa_attn_allocator = NPUPagedTokenToKVPoolAllocator(
+                size_swa, page_size, dtype, device, kvcache.swa_kv_pool, need_sort
+            )
         self.full_attn_allocator = self.swa_attn_allocator
 
         self.full_to_swa_index_mapping = torch.cat(
@@ -818,6 +823,9 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
 
     def available_size(self):
+        regions = getattr(self, "_uocr_ring_regions", None)
+        if regions is not None:
+            return regions.available_tokens()
         return self.swa_attn_allocator.available_size()
 
     def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
@@ -861,18 +869,22 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         )
 
     def alloc(self, need_size: int):
-        assert self.page_size == 1
+        assert self.page_size == 1 or self.page_major
         return self.swa_attn_allocator.alloc(need_size)
 
     def alloc_extend(self, *args, **kwargs):
-        raise NotImplementedError(
-            "PureSWATokenToKVPoolAllocator does not support page_size > 1."
-        )
+        if not self.page_major:
+            raise NotImplementedError(
+                "PureSWATokenToKVPoolAllocator does not support page_size > 1."
+            )
+        return self.swa_attn_allocator.alloc_extend(*args, **kwargs)
 
     def alloc_decode(self, *args, **kwargs):
-        raise NotImplementedError(
-            "PureSWATokenToKVPoolAllocator does not support page_size > 1."
-        )
+        if not self.page_major:
+            raise NotImplementedError(
+                "PureSWATokenToKVPoolAllocator does not support page_size > 1."
+            )
+        return self.swa_attn_allocator.alloc_decode(*args, **kwargs)
 
     def alloc_extend_swa_tail(self, *args, **kwargs):
         raise NotImplementedError(
@@ -882,6 +894,12 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
+        regions = getattr(self, "_uocr_ring_regions", None)
+        if regions is not None:
+            # The ring mode hands out per-request runs and never pops the page
+            # free list, so release the run instead of individual slots.
+            regions.free_run(int(free_index.min()))
+            return
         if self.free_group is None:
             self.swa_attn_allocator.free(free_index[free_index > 0])
         else:
@@ -890,6 +908,10 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
 
     def free_swa(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
+            return
+        regions = getattr(self, "_uocr_ring_regions", None)
+        if regions is not None:
+            regions.free_run(int(free_index.min()))
             return
         if self.free_group is None:
             self.swa_attn_allocator.free(free_index[free_index > 0])

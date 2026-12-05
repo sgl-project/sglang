@@ -24,6 +24,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
     AscendTorchNativeAttnBackend,
+    reference_swa_decode_mask,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
@@ -44,6 +45,11 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     build_dcp_extend_gather_plan,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
+from sglang.srt.hardware_backend.npu.ring_swa import (
+    attn_len,
+    ring_swa_requested,
+    ring_write_slots,
+)
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparsity_driven_kv_offload_sparse_context_len,
     is_sparsity_driven_kv_offload_enabled,
@@ -352,6 +358,12 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    # Set in __init__ from the model; class defaults keep instances built
+    # without it (unit tests, non-SWA models) on the plain attention path.
+    prefill_aware_swa = False
+    ring_swa = False
+    ring_triton = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
@@ -452,6 +464,30 @@ class AscendAttnBackend(AttentionBackend):
 
             # The DCP read (dsa_dcp) passes no tile_size.
             self.dcp_fp8_sparse_attention = kv_quant_sparse_flash_attention
+        self.prefill_aware_swa = getattr(model_runner, "prefill_aware_swa", False)
+        self.ring_swa = self.prefill_aware_swa and ring_swa_requested()
+        # UOCR_RING_TRITON=0 keeps the FIA decode path for A/B.
+        self.ring_triton = self.ring_swa and get_bool_env_var("UOCR_RING_TRITON", "1")
+        # Last block-table fill signature (per bs) and the replay's request rows
+        # (host, read by the graph runner).
+        self._ring_block_key = {}
+        self.ring_rows_host = None
+        self._ring_rows_src = None
+        if self.prefill_aware_swa:
+            if self.use_mla:
+                raise ValueError("Ascend reference SWA requires MHA KV storage.")
+            self.sliding_window_size = model_runner.sliding_window_size
+            # Slot zero is reserved; slot IDs are not batch-row IDs.
+            self.reference_lens = torch.zeros(
+                model_runner.req_to_token_pool.size + 1, dtype=torch.int32
+            )
+            num_rows = model_runner.req_to_token_pool.size + 1
+            self.reference_lens_dev = torch.zeros(
+                num_rows, dtype=torch.int64, device=self.device
+            )
+            self.base_dev = torch.zeros_like(self.reference_lens_dev)
+            # Shared by the layers of one captured forward.
+            self._ring_loc_cache = None
         self.graph_mode = False
         self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
         self.enable_sparsity_driven_kv_offload = is_sparsity_driven_kv_offload_enabled(
@@ -676,6 +712,13 @@ class AscendAttnBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        if self.prefill_aware_swa and forward_batch.forward_mode.is_extend():
+            # Prompt lengths remain stable across chunks and retraction; a
+            # re-prefill may include generated tokens that are not references.
+            prompt_lens = forward_batch.reference_lens_cpu
+            rows = forward_batch.req_pool_indices[: len(prompt_lens)].cpu().long()
+            self.reference_lens[rows] = torch.tensor(prompt_lens, dtype=torch.int32)
+            self._sync_ring_rows(rows, prompt_lens)
         self.forward_metadata = self._create_forward_metadata()
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
@@ -779,6 +822,22 @@ class AscendAttnBackend(AttentionBackend):
 
         if forward_batch.seq_lens_cpu is not None:
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
+
+        if self.ring_swa and forward_batch.forward_mode.is_decode_or_idle():
+            # Ring layout: attention never reads past prompt + window.
+            prompt_lens = self.reference_lens[
+                forward_batch.req_pool_indices.cpu().long()
+            ]
+            if self.forward_metadata.seq_lens_cpu_int is not None:
+                self.forward_metadata.seq_lens_cpu_int = torch.minimum(
+                    self.forward_metadata.seq_lens_cpu_int,
+                    prompt_lens.int() + self.sliding_window_size,
+                )
+            if self.forward_metadata.seq_lens is not None:
+                self.forward_metadata.seq_lens = torch.minimum(
+                    self.forward_metadata.seq_lens,
+                    prompt_lens.to(self.device).int() + self.sliding_window_size,
+                )
 
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
@@ -971,11 +1030,19 @@ class AscendAttnBackend(AttentionBackend):
                 )
 
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
-            self.forward_metadata.swa_out_cache_loc = (
-                self.token_to_kv_pool.translate_loc_from_full_to_swa(
+            swa_loc = None
+            if self.ring_swa and forward_batch.forward_mode.is_decode_or_idle():
+                rows_host = forward_batch.req_pool_indices.cpu().tolist()
+                swa_loc = self._ring_write_slots(
+                    rows_host,
+                    forward_batch.seq_lens_cpu,
+                    forward_batch.out_cache_loc.shape[0],
+                )
+            if swa_loc is None:
+                swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
                     forward_batch.out_cache_loc
                 )
-            )
+            self.forward_metadata.swa_out_cache_loc = swa_loc
 
         if self.use_flash_mla and (
             forward_batch.forward_mode.is_target_verify()
@@ -989,6 +1056,24 @@ class AscendAttnBackend(AttentionBackend):
                 self.forward_metadata, forward_batch.seq_lens
             )
         self.graph_mode = False
+
+        if (
+            self.prefill_aware_swa
+            and not self.ring_swa
+            and forward_batch.forward_mode.is_decode_or_idle()
+        ):
+            positions = torch.arange(
+                self.forward_metadata.block_tables.shape[1] * self.page_size,
+                device=self.device,
+            )
+            self.forward_metadata.swa_mask = reference_swa_decode_mask(
+                self.forward_metadata.seq_lens,
+                self.reference_lens[forward_batch.req_pool_indices.cpu().long()].to(
+                    self.device
+                ),
+                positions,
+                self.sliding_window_size,
+            )
 
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""
@@ -1130,18 +1215,21 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
+        if self.is_hybrid_swa or self.prefill_aware_swa:
             # SWA mask: True = masked out (don't attend), False = attend.
             # Pre-allocated at max size, sliced per batch size during capture,
             # content updated via copy_() during replay.
             self.graph_metadata["swa_mask"] = torch.ones(
-                (max_bs, 1, total_context_len),
+                (max_bs, 1, (total_context_len // self.page_size) * self.page_size),
                 dtype=torch.bool,
                 device=self.device,
             )
             # Pre-allocated index buffer for mask generation during replay,
             # avoids torch.arange allocation on every replay step.
             self.graph_metadata["swa_indices"] = torch.arange(
-                total_context_len, device=self.device, dtype=torch.int32
+                (total_context_len // self.page_size) * self.page_size,
+                device=self.device,
+                dtype=torch.int32,
             )
         if self.use_sliding_window_kv_pool:
             # refilled in place at replay; the captured graph reads this storage
@@ -1201,6 +1289,7 @@ class AscendAttnBackend(AttentionBackend):
             ]
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
+        if self.is_hybrid_swa or self.prefill_aware_swa:
             metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
@@ -1274,6 +1363,128 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_metadata[bs] = metadata
         return metadata
 
+    def _sync_ring_rows(self, rows, prompt_lens):
+        """Mirror the per-row region base and prompt length onto the device."""
+        if not self.ring_swa:
+            return
+        row_dev = rows.to(self.device)
+        self.reference_lens_dev[row_dev] = torch.tensor(
+            prompt_lens, dtype=torch.int64, device=self.device
+        )
+        regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
+        if regions is None:
+            return
+        bases = [int(regions.base_by_row.get(int(row), -1)) for row in rows.tolist()]
+        self.base_dev[row_dev] = torch.tensor(
+            bases, dtype=torch.int64, device=self.device
+        )
+
+    def _ring_graph_locs(self, forward_batch: ForwardBatch):
+        """Ring write slot and visible KV length, from the graph's static buffers."""
+        n = forward_batch.out_cache_loc.shape[0]
+        key = (
+            n,
+            forward_batch.out_cache_loc.data_ptr(),
+            forward_batch.seq_lens.data_ptr(),
+            forward_batch.req_pool_indices.data_ptr(),
+        )
+        if self._ring_loc_cache is not None and self._ring_loc_cache[0] == key:
+            return self._ring_loc_cache[1], self._ring_loc_cache[2]
+        rows = forward_batch.req_pool_indices[:n]
+        lens = forward_batch.seq_lens[:n]
+        prompt = self.reference_lens_dev[rows]
+        slots = ring_write_slots(
+            cache_loc=forward_batch.out_cache_loc[:n],
+            region_base=self.base_dev[rows],
+            prompt_lens=prompt,
+            window=self.sliding_window_size,
+        )
+        slots = torch.where(lens > 0, slots, torch.zeros_like(slots))
+        visible = attn_len(
+            prompt_lens=prompt, seq_lens=lens, window=self.sliding_window_size
+        )
+        self._ring_loc_cache = (key, slots, visible)
+        return slots, visible
+
+    def reset_decode_graph_cache(self) -> None:
+        """Drop tensors cached across the layers of one captured forward."""
+        self._ring_loc_cache = None
+
+    def _ring_block_table_valid(self, bs, ring_rows, pages):
+        """Ring regions are fixed, so the table only changes with the batch."""
+        if ring_rows is None:
+            return False
+        return self._ring_block_key.get(bs) == self._ring_block_signature(
+            ring_rows, pages
+        )
+
+    def _ring_block_table_mark(self, bs, ring_rows, pages):
+        if ring_rows is not None:
+            self._ring_block_key[bs] = self._ring_block_signature(ring_rows, pages)
+
+    def _ring_block_signature(self, ring_rows, pages):
+        regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
+        bases = (
+            tuple(regions.base_by_row.get(int(row), -1) for row in ring_rows)
+            if regions is not None
+            else ()
+        )
+        return (tuple(ring_rows), bases, pages)
+
+    def _ring_needed_pages(self, ring_rows, seq_lens_cpu):
+        """Per-row visible page count; a table row depends on it, not on the
+        batch max. A slower row entering a new page must invalidate the table,
+        or its newest entry keeps a slot gathered before that row wrote it."""
+        if seq_lens_cpu is None:
+            return ()
+        lens = seq_lens_cpu.tolist()
+        window = self.sliding_window_size
+        page = self.page_size
+        return tuple(
+            (min(int(length), int(self.reference_lens[int(row)]) + window) + page - 1)
+            // page
+            for row, length in zip(ring_rows, lens)
+        )
+
+    def _ring_write_slots(self, rows_host, seq_lens_cpu, n):
+        """Ring write slot per decode token; None falls back to the legacy path."""
+        regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
+        if regions is None or seq_lens_cpu is None:
+            return None
+        lens = seq_lens_cpu.tolist()
+        rows = min(n, len(rows_host), len(lens))
+        if rows == 0:
+            return None
+        device = self.cuda_graph_swa_out_cache_loc.device
+        bases, prompts, positions = [], [], []
+        for i in range(rows):
+            row = int(rows_host[i])
+            length = int(lens[i])
+            if length == 0:
+                # Padded graph row: owns no region and keeps the sentinel slot.
+                bases.append(0)
+                prompts.append(0)
+                positions.append(0)
+                continue
+            base = regions.base_by_row.get(row)
+            if base is None:
+                return None
+            bases.append(base)
+            prompts.append(int(self.reference_lens[row]))
+            # Position of this step's token is the length before the increment.
+            positions.append(length - 1)
+        base_t = torch.tensor(bases, dtype=torch.int64, device=device)
+        out = ring_write_slots(
+            cache_loc=base_t
+            + torch.tensor(positions, dtype=torch.int64, device=device),
+            region_base=base_t,
+            prompt_lens=torch.tensor(prompts, dtype=torch.int64, device=device),
+            window=self.sliding_window_size,
+        )
+        if n > rows:
+            out = torch.cat([out, out.new_zeros(n - rows)])
+        return out.to(self.cuda_graph_swa_out_cache_loc.dtype)
+
     def _apply_cuda_graph_metadata(
         self,
         bs: int,
@@ -1292,13 +1503,31 @@ class AscendAttnBackend(AttentionBackend):
         """
         metadata = self.graph_metadata[bs]
 
-        # refill the captured SWA write-target buffer in place from the live loc
-        if self.use_sliding_window_kv_pool and out_cache_loc is not None:
+        # One host round trip per step; the other ring decisions reuse it.
+        ring_rows = None
+        if self.ring_swa and forward_mode.is_decode_or_idle():
+            ring_rows = req_pool_indices[:bs].cpu().tolist()
+            self.ring_rows_host = ring_rows
+            self._ring_rows_src = req_pool_indices.data_ptr()
+
+        # refill the captured SWA write-target buffer in place from the live loc.
+        # The in-graph ring path derives its own write slot, so it skips this.
+        if (
+            self.use_sliding_window_kv_pool
+            and out_cache_loc is not None
+            and not self.ring_triton
+        ):
             n = out_cache_loc.shape[0]
-            self.cuda_graph_swa_out_cache_loc[n:].zero_()
-            self.cuda_graph_swa_out_cache_loc[:n].copy_(
-                self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc)
-            )
+            swa_loc = None
+            if ring_rows is not None:
+                swa_loc = self._ring_write_slots(ring_rows, seq_lens_cpu, n)
+            if swa_loc is None:
+                swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    out_cache_loc
+                )
+            if n < self.cuda_graph_swa_out_cache_loc.numel():
+                self.cuda_graph_swa_out_cache_loc[n:].zero_()
+            self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_loc)
         if seq_lens_cpu is not None:
             # Compute the host-side KV lengths visible to this attention step. Target
             # verify adds the draft block except for DFlash, whose seq_lens_cpu already
@@ -1350,7 +1579,14 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.swa_mask[:bs, 0, :].copy_(mask)
                 metadata.swa_mask[bs:, :, :].fill_(True)
 
-            if not self.dense_mla_dcp_target:
+            ring_key = (
+                self._ring_needed_pages(ring_rows, seq_lens_cpu)
+                if ring_rows is not None
+                else ()
+            ) or max_seq_pages
+            if not self.dense_mla_dcp_target and not self._ring_block_table_valid(
+                bs, ring_rows, ring_key
+            ):
                 metadata.block_tables[:bs, :max_seq_pages].copy_(
                     self.req_to_token[
                         req_pool_indices[:bs], 0 : max_len : self.page_size
@@ -1358,6 +1594,7 @@ class AscendAttnBackend(AttentionBackend):
                     // self.page_size
                 )
                 metadata.block_tables[:bs, max_seq_pages:].fill_(0)
+                self._ring_block_table_mark(bs, ring_rows, ring_key)
         elif max_seq_len_host is not None and not self.dense_mla_dcp_target:
             # Mirrorless replay (e.g. DSA models): the scheduler publishes the
             # host-side max of the page-aligned allocated seq lens (>= committed
@@ -1385,14 +1622,28 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.block_tables.shape[1],
                 self.max_num_pages,
             )
-            metadata.block_tables[:bs, :total_pages].copy_(
-                self.req_to_token[
-                    req_pool_indices[:bs],
-                    0 : total_pages * self.page_size : self.page_size,
-                ]
-                // self.page_size
+            if not self._ring_block_table_valid(bs, ring_rows, total_pages):
+                metadata.block_tables[:bs, :total_pages].copy_(
+                    self.req_to_token[
+                        req_pool_indices[:bs],
+                        0 : total_pages * self.page_size : self.page_size,
+                    ]
+                    // self.page_size
+                )
+                metadata.block_tables[:bs, total_pages:].fill_(0)
+                self._ring_block_table_mark(bs, ring_rows, total_pages)
+
+        if self.prefill_aware_swa and not self.ring_swa:
+            references = self.reference_lens[req_pool_indices[:bs].cpu().long()].to(
+                self.device
             )
-            metadata.block_tables[:bs, total_pages:].fill_(0)
+            mask = reference_swa_decode_mask(
+                seq_lens[:bs].int(),
+                references,
+                self.graph_metadata["swa_indices"],
+                self.sliding_window_size,
+            )
+            metadata.swa_mask[:bs].copy_(mask)
 
         if self.dense_mla_dcp_target:
             assert seq_lens_cpu is not None, "MLA DCP requires seq_lens_cpu"
@@ -1480,6 +1731,23 @@ class AscendAttnBackend(AttentionBackend):
         elif forward_mode.is_decode_or_idle() and spec_info is not None:
             device_kv_lens = seq_lens + self.speculative_step_offset_npu
 
+        if ring_rows is not None and not self.ring_triton:
+            # Visibility stops at prompt + window; ring slots past it are older.
+            caps = torch.tensor(
+                [
+                    int(self.reference_lens[int(row)]) + self.sliding_window_size
+                    for row in ring_rows
+                ],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            capped = torch.minimum(device_kv_lens[:bs], caps)
+            device_kv_lens = (
+                capped
+                if device_kv_lens.shape[0] == bs
+                else torch.cat([capped, device_kv_lens[bs:]])
+            )
+
         if self.dense_mla_dcp_target:
             if forward_mode.is_target_verify():
                 query_len = self.speculative_num_draft_tokens
@@ -1511,7 +1779,8 @@ class AscendAttnBackend(AttentionBackend):
                 else:
                     kv_lens = device_kv_lens[:bs]
                 metadata.seq_lens_cpu_list = kv_lens.cpu().int().tolist()
-        if not self.dense_mla_dcp_target:
+        # The in-graph ring path bounds its own lengths, so it skips this copy.
+        if not self.dense_mla_dcp_target and not self.ring_triton:
             metadata.seq_lens[:bs].copy_(device_kv_lens[:bs])
 
         self.forward_metadata = metadata
@@ -2591,6 +2860,40 @@ class AscendAttnBackend(AttentionBackend):
                         dim=0,
                     )
                 return attn_output
+
+            if (
+                self.prefill_aware_swa
+                and not self.ring_swa
+                and any(
+                    seq_len > prompt_len
+                    for seq_len, prompt_len in zip(
+                        forward_batch.seq_lens_cpu.tolist(),
+                        forward_batch.reference_lens_cpu,
+                    )
+                )
+            ):
+                query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                output = q.new_empty(
+                    (q.shape[0], layer.tp_q_head_num, layer.v_head_dim)
+                )
+                self.native_attn.run_sdpa_forward_extend(
+                    query,
+                    output,
+                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens_cpu,
+                    forward_batch.extend_prefix_lens,
+                    forward_batch.extend_seq_lens,
+                    scaling=layer.scaling,
+                    enable_gqa=layer.tp_q_head_num != layer.tp_k_head_num,
+                    sliding_window_size=self.sliding_window_size,
+                    reference_lens=torch.tensor(forward_batch.reference_lens_cpu),
+                    logit_cap=layer.logit_cap,
+                    logit_capping_method=layer.logit_capping_method,
+                )
+                return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
@@ -3999,6 +4302,10 @@ class AscendAttnBackend(AttentionBackend):
     ):
         modelslim_kv_scheme = getattr(layer, "scheme", None)
 
+        ring_slots = ring_lens = None
+        if self.ring_triton and forward_batch.out_cache_loc is not None:
+            ring_slots, ring_lens = self._ring_graph_locs(forward_batch)
+
         if save_kv_cache:
             if self.use_mla:
                 k = k.view(-1, layer.tp_k_head_num, self.kv_lora_rank)
@@ -4012,7 +4319,10 @@ class AscendAttnBackend(AttentionBackend):
                     KVWriteLoc(
                         forward_batch.out_cache_loc,
                         window_locs=window_write_locs(
-                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                            self.runner_ids,
+                            ring_slots
+                            if ring_slots is not None
+                            else self.forward_metadata.swa_out_cache_loc,
                         ),
                     ),
                     k,
@@ -4054,7 +4364,7 @@ class AscendAttnBackend(AttentionBackend):
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             return attn_output
 
-        if sinks is not None or self.is_hybrid_swa:
+        if (sinks is not None or self.is_hybrid_swa) and not self.prefill_aware_swa:
             # Use SWA block tables if hybrid SWA is enabled for this layer
             if self._is_swa_layer(layer):
                 block_tables = self.forward_metadata.block_tables_swa
@@ -4144,7 +4454,10 @@ class AscendAttnBackend(AttentionBackend):
         if not self.use_mla:
             seq_lens_cpu_int = self.forward_metadata.seq_lens_cpu_int
             seq_lens_cpu_list = self.forward_metadata.seq_lens_cpu_list
-            if self._is_swa_layer(layer):
+            if self.prefill_aware_swa:
+                block_tables = self.forward_metadata.block_tables
+                attn_mask = None if self.ring_swa else self.forward_metadata.swa_mask
+            elif self._is_swa_layer(layer):
                 # CUDA/NPU graph capture uses seq_len fill value 0 on Ascend.
                 # Avoid dynamic window block-table construction during capture,
                 # because it can create a zero-width block table and break tiling.
@@ -4153,6 +4466,38 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 block_tables = self.forward_metadata.block_tables
                 attn_mask = None
+            if self.ring_triton:
+                # Mask-free contiguous regions let this kernel take device
+                # lengths and skip FIA's per-step host tiling.
+                from sgl_kernel_npu.attention.decode_attention import decode_gqa
+
+                q_tri = q.reshape(
+                    -1, layer.tp_q_head_num, layer.qk_head_dim
+                ).contiguous()
+                # Padding rows have length 0; clamp so the online softmax never
+                # divides by zero. They read page 0, whose output is discarded.
+                kv_lens_tri = (
+                    ring_lens
+                    if ring_lens is not None
+                    else self.forward_metadata.seq_lens[: q_tri.shape[0]]
+                )
+                kv_lens_tri = torch.clamp(kv_lens_tri, min=1)
+                out_tri = torch.empty(
+                    (q_tri.shape[0], layer.tp_q_head_num, layer.v_head_dim),
+                    dtype=q_tri.dtype,
+                    device=q_tri.device,
+                )
+                decode_gqa(
+                    q_tri,
+                    self.token_to_kv_pool.get_key_buffer(layer.layer_id),
+                    self.token_to_kv_pool.get_value_buffer(layer.layer_id),
+                    out_tri,
+                    kv_lens_tri,
+                    layer.scaling,
+                    self.page_size,
+                    block_tables,
+                )
+                return out_tri.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
                 -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
             )
@@ -4480,6 +4825,30 @@ class AscendAttnBackend(AttentionBackend):
                         dim=0,
                     )
                 return attn_output
+
+            if self.prefill_aware_swa and not self.ring_swa:
+                query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                output = q.new_empty(
+                    (num_tokens, layer.tp_q_head_num, layer.v_head_dim)
+                )
+                self.native_attn.run_sdpa_forward_decode(
+                    query,
+                    output,
+                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens_cpu,
+                    scaling=layer.scaling,
+                    enable_gqa=layer.tp_q_head_num != layer.tp_k_head_num,
+                    sliding_window_size=self.sliding_window_size,
+                    reference_lens=self.reference_lens[
+                        forward_batch.req_pool_indices.cpu().long()
+                    ],
+                    logit_cap=layer.logit_cap,
+                    logit_capping_method=layer.logit_capping_method,
+                )
+                return output.view(num_tokens, layer.tp_q_head_num * layer.v_head_dim)
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer

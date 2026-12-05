@@ -215,7 +215,28 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 seq_lens = forward_batch.seq_lens.cpu().tolist() + [0] * (
                     runner.bs - runner.raw_bs
                 )
-        return seq_lens
+        return self._clamp_ring_swa_lengths(seq_lens, forward_batch, runner)
+
+    def _clamp_ring_swa_lengths(self, seq_lens, forward_batch, runner):
+        """Ring layout: FIA must see prompt + one window, not the full history."""
+        attn = getattr(runner, "attn_backend", None)
+        if not getattr(attn, "ring_swa", False):
+            return seq_lens
+        if not forward_batch.forward_mode.is_decode_or_idle():
+            return seq_lens
+        references = attn.reference_lens
+        # Reuse the metadata pass's host rows when they came from this step.
+        indices = None
+        rows_ptr = getattr(attn, "_ring_rows_src", None)
+        if rows_ptr == forward_batch.req_pool_indices.data_ptr():
+            indices = getattr(attn, "ring_rows_host", None)
+        if indices is None:
+            indices = forward_batch.req_pool_indices.cpu().tolist()
+        window = attn.sliding_window_size
+        out = list(seq_lens)
+        for i in range(min(len(indices), len(out))):
+            out[i] = min(out[i], int(references[indices[i]]) + window)
+        return out
 
     def prepare_replay(self, forward_batch):
         runner = self._decode_runner
@@ -451,6 +472,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        runner = self._decode_runner
+        if runner is not None and getattr(runner.attn_backend, "ring_triton", False):
+            # The warmups just ran the ring path eagerly; drop what it cached
+            # so capture records fresh tensors instead of reusing eager ones.
+            runner.attn_backend.reset_decode_graph_cache()
+
         graph = torch.npu.NPUGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
@@ -512,6 +539,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             attn_backend = getattr(runner, "attn_backend", None)
             full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
+            if getattr(attn_backend, "ring_triton", False):
+                # No host-bound attention op in the captured graph; nothing to rebind.
+                needs_cpu_seq_lens = False
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
                 needs_cpu_seq_lens = False

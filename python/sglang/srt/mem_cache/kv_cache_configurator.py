@@ -617,6 +617,10 @@ class KVCacheConfigurator:
                 # the target's state.
                 pools.token_to_kv_pool_allocator.state = state
 
+        self._install_ring_swa_regions(
+            pools.token_to_kv_pool_allocator, pools.token_to_kv_pool
+        )
+
         swa_max_total_num_tokens = sizes.swa_max_total_num_tokens
         alloc = pools.token_to_kv_pool_allocator
         if not self.is_draft_worker and is_swa_req_ring(alloc):
@@ -692,6 +696,37 @@ class KVCacheConfigurator:
     @property
     def pool_page_size(self) -> int:
         return get_schedule().page_size * self.loc_space_scale
+
+    def _install_ring_swa_regions(self, allocator, pool) -> None:
+        """Attach the per-request prompt+ring region allocator to the SWA pool."""
+        from sglang.srt.hardware_backend.npu.ring_swa import (
+            RingRegionAllocator,
+            ring_swa_requested,
+        )
+
+        if self.is_draft_worker or not ring_swa_requested():
+            return
+        hf_config = self.model_config.hf_config
+        window = getattr(hf_config, "sliding_window_size", None)
+        if hf_config.model_type not in ("unlimited-ocr", "unlimited_ocr") or not window:
+            return
+        if not get_memory().disable_radix_cache:
+            raise ValueError("--uocr-ring-swa requires --disable-radix-cache")
+        page_size = get_schedule().page_size
+        regions = RingRegionAllocator(
+            page_size=page_size,
+            window=window,
+            total_pages=allocator.size_swa // page_size,
+        )
+        allocator._uocr_ring_regions = regions
+        pool._uocr_ring_regions = regions
+        logger.info(
+            "uocr ring SWA: prompt-sized KV regions over %d tokens "
+            "(window=%d, page=%d)",
+            regions.available_tokens(),
+            window,
+            page_size,
+        )
 
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:
         max_total_num_tokens = config.max_total_num_tokens
@@ -3184,6 +3219,22 @@ class KVCacheConfigurator:
                 or self.hybrid_gdn_config is not None
             ):
                 if self.is_hybrid_swa:
+                    # Unlimited-OCR has no full-attention side; both checkpoint
+                    # spellings of model_type reach this branch.
+                    if sizes.full_max_total_num_tokens == 0 and (
+                        self.model_config.hf_config.model_type
+                        in ("unlimited-ocr", "unlimited_ocr")
+                    ):
+                        token_to_kv_pool_allocator = PureSWATokenToKVPoolAllocator(
+                            sizes.swa_max_total_num_tokens,
+                            page_size=get_schedule().page_size,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            kvcache=token_to_kv_pool,
+                            need_sort=need_sort,
+                            page_major=True,
+                        )
+                        return token_to_kv_pool_allocator
                     # DSV4 on NPU: SWA allocator subclass that also drives the
                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
                     # V4.1 (compress_ratios 1/2) is excluded: its compressed
