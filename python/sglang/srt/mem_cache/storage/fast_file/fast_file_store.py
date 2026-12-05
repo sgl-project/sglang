@@ -391,14 +391,20 @@ class HiCacheFastFile(HiCacheFile):
             return [fn(*args) for args in arguments]
         results = [None] * len(futures)
         first_error = None
+        cancelled_probes = []
         for index, future in enumerate(futures):
             try:
                 results[index] = future.result()
             except Exception as exc:
-                if first_error is None:
+                if retry_serial and future.cancelled():
+                    cancelled_probes.append(index)
+                elif first_error is None:
                     first_error = exc
         if first_error is not None:
             raise first_error
+        # Another caller may have stopped the shared executor after we submitted.
+        for index in cancelled_probes:
+            results[index] = fn(*arguments[index])
         return results
 
     # ----- single page read / write ------------------------------------------

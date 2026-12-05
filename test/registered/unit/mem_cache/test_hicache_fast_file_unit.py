@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -666,6 +667,63 @@ class TestParallelReads(FastFileTestBase):
 
 
 class TestParallelPrefixLookup(FastFileTestBase):
+    def test_prefix_retries_when_another_caller_cancels_a_queued_probe(self):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        self.assertTrue(backend.set("first", _t(32, fill=1)))
+        self.assertTrue(backend.set("second", _t(32, fill=2)))
+        executor = backend._read_executor
+        start = threading.Thread.start
+        submit = executor.submit
+        queued = threading.Event()
+        cancelled = threading.Event()
+        release_worker = threading.Event()
+        started_worker = False
+
+        def start_worker(thread):
+            nonlocal started_worker
+            if thread.name.startswith("HiCacheFastFileRead-"):
+                if started_worker:
+                    raise RuntimeError("injected second worker startup failure")
+                started_worker = True
+                run = thread.run
+
+                def delayed_run():
+                    if release_worker.wait(timeout=5):
+                        run()
+
+                thread.run = delayed_run
+            return start(thread)
+
+        def track_submit(fn, *args, **kwargs):
+            result = submit(fn, *args, **kwargs)
+            if args == ("second",):
+                result.add_done_callback(
+                    lambda completed: cancelled.set() if completed.cancelled() else None
+                )
+                queued.set()
+            return result
+
+        with (
+            mock.patch.object(threading.Thread, "start", new=start_worker),
+            mock.patch.object(executor, "submit", side_effect=track_submit),
+            ThreadPoolExecutor(max_workers=2) as callers,
+        ):
+            prefix = callers.submit(backend.batch_exists, ["first", "second"])
+            try:
+                self.assertTrue(queued.wait(timeout=5))
+                read = callers.submit(backend.batch_get, ["first"], [_t(32)])
+                self.assertTrue(cancelled.wait(timeout=5))
+            finally:
+                release_worker.set()
+
+            with self.assertRaisesRegex(RuntimeError, "second worker startup failure"):
+                read.result(timeout=5)
+            self.assertEqual(prefix.result(timeout=5), 2)
+
+        self.assertIsNone(backend._read_executor)
+        self.assertEqual(backend.batch_exists(["first", "second"]), 2)
+
+
     def test_prefix_queries_retry_serially_when_worker_cannot_start(self):
         keys = ["first", "second", "gap", "tail"]
         for sidecar in (False, True):
