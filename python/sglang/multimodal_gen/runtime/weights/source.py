@@ -64,6 +64,13 @@ class NoSafetensorsWeightsError(FileNotFoundError):
     """The source has no safetensors payload to resolve as a weight set."""
 
 
+def is_metadata_only_component(name: str) -> bool:
+    return any(
+        hint in name.lower()
+        for hint in ("tokenizer", "scheduler", "processor", "feature_extractor")
+    )
+
+
 def filter_duplicate_precision_variant_safetensors(
     safetensors_files: Sequence[str],
 ) -> list[str]:

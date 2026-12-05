@@ -52,7 +52,10 @@ from sglang.multimodal_gen.runtime.utils.model_overlay import (
 from sglang.multimodal_gen.runtime.utils.quantization_utils import (
     normalize_flat_modelopt_quant_config,
 )
-from sglang.multimodal_gen.runtime.weights.source import resolve_weight
+from sglang.multimodal_gen.runtime.weights.source import (
+    is_metadata_only_component,
+    resolve_weight,
+)
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import check_gguf_file
 from sglang.utils import is_in_ci
@@ -60,12 +63,6 @@ from sglang.utils import is_in_ci
 logger = init_logger(__name__)
 
 
-_NON_WEIGHT_DIFFUSERS_COMPONENT_HINTS = (
-    "tokenizer",
-    "scheduler",
-    "processor",
-    "feature_extractor",
-)
 _WEIGHT_FILE_PATTERNS = (
     "*.safetensors",
     "*.bin",
@@ -144,8 +141,7 @@ def _is_weight_bearing_diffusers_component(key: str, value: Any) -> bool:
     ):
         return False
 
-    key_lower = key.lower()
-    return not any(hint in key_lower for hint in _NON_WEIGHT_DIFFUSERS_COMPONENT_HINTS)
+    return not is_metadata_only_component(key)
 
 
 def _get_declared_weight_component_dirs(model_path: str) -> list[str]:

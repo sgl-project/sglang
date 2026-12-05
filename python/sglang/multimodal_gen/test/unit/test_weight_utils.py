@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from huggingface_hub import parse_local_safetensors_file_metadata
 from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors import safe_open
 from safetensors.torch import save_file as safetensors_save_file
@@ -399,8 +400,74 @@ class TestCheckpointComponentSizes(CustomTestCase):
                     checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
                 )
 
-    def test_uncached_repo_is_unsized(self):
-        with patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")):
+    def test_cold_partial_and_warm_hub_snapshots_have_identical_sizes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "upstream"
+            cached = Path(tmpdir) / "cache"
+            _write_pipeline(repo / "sub")
+            info = SimpleNamespace(
+                sha="pinned",
+                siblings=[
+                    SimpleNamespace(rfilename=p.relative_to(repo).as_posix())
+                    for p in repo.rglob("*")
+                    if p.is_file()
+                ],
+            )
+
+            def fetch_json(repo_id, filename, *, revision):
+                self.assertEqual((repo_id, revision), ("org/model", "pinned"))
+                self.assertTrue(filename.endswith(".json"))
+                return str(repo / filename)
+
+            def header(*, repo_id, filename, revision):
+                self.assertEqual((repo_id, revision), ("org/model", "pinned"))
+                return parse_local_safetensors_file_metadata(repo / filename)
+
+            def size():
+                return checkpoint_component_sizes(
+                    "org/model", subfolder="sub", revision="branch"
+                )
+
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, return_value=str(cached)),
+                patch(f"{_LOADER_UTILS}.model_info", return_value=info) as listing,
+                patch(f"{_LOADER_UTILS}.hf_hub_download", side_effect=fetch_json),
+                patch(
+                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
+                    side_effect=header,
+                ) as headers,
+            ):
+                self.assertEqual(size(), self.SIZES)
+                listing.assert_called_once_with("org/model", revision="branch")
+                self.assertEqual(headers.call_count, 3)
+                shutil.copytree(repo, cached)
+                encoder = Path("sub/text_encoder/model.safetensors")
+                (cached / encoder).unlink()
+                self.assertEqual(size(), self.SIZES)
+                self.assertEqual(listing.call_count, 2)
+                shutil.copyfile(repo / encoder, cached / encoder)
+                listing.reset_mock()
+                headers.reset_mock()
+                self.assertEqual(size(), self.SIZES)
+                listing.assert_not_called()
+                headers.assert_not_called()
+
+    def test_missing_numbered_shard_without_an_index_is_not_a_size(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            (root / "text_encoder/model.safetensors").rename(
+                root / "text_encoder/model-00001-of-00002.safetensors"
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_unreachable_uncached_repo_is_unsized(self):
+        with (
+            patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")),
+            patch(f"{_LOADER_UTILS}.model_info", side_effect=OSError("offline")),
+        ):
             self.assertIsNone(
                 checkpoint_component_sizes("org/model", subfolder=None, revision=None)
             )

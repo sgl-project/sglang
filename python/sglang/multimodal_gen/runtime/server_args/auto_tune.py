@@ -897,8 +897,8 @@ class ServerArgsAutoTuner:
     def _fits_all_components_resident(self) -> bool:
         """Memory-rich auto tier: the least-free GPU holds every weight twice over.
 
-        Sized from the local checkpoint, so overrides, quantization and weights not
-        yet downloaded keep the per-model policy; one request's activations are
+        Sized from checkpoint headers, so overrides, quantization and weights we
+        cannot size keep the per-model policy; one request's activations are
         assumed, so batching and shared host/device pools are excluded too.
         Components the pipeline config says it does not load are left out.
         """
