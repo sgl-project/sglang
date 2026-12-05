@@ -63,6 +63,7 @@ def _component_dir(
 
 class PraxisPipeline(ComposedPipelineBase):
     pipeline_name = "PraxisPipeline"
+    supports_model_checksum = False
     pipeline_config_cls = PraxisPipelineConfig
     sampling_params_cls = PraxisSamplingParams
     _required_config_modules: list[str] = []

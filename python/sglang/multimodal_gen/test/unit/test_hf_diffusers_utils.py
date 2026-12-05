@@ -419,7 +419,9 @@ def test_pipeline_load_repairs_only_its_requested_cached_subfolder(
     pipeline = SimpleNamespace(
         model_path="org/repo",
         default_model_subfolder="Ref2VA",
-        server_args=SimpleNamespace(model_subfolder=None, revision="a" * 40),
+        server_args=SimpleNamespace(
+            model_subfolder=None, revision="a" * 40, model_checksum=None
+        ),
     )
 
     loaded = ComposedPipelineBase._load_config(pipeline)

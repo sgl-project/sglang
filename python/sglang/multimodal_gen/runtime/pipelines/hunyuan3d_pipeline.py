@@ -77,6 +77,7 @@ class Hunyuan3D2Pipeline(ComposedPipelineBase):
     """
 
     pipeline_name = "Hunyuan3D2Pipeline"
+    supports_model_checksum = False
     _required_config_modules = [
         "hy3dshape_model",
         "hy3dshape_vae",

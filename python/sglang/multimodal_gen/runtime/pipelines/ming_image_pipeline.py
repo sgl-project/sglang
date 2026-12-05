@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_downloa
 
 class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "MingImagePipeline"
+    supports_model_checksum = False
     _required_config_modules = [
         "text_encoder",
         "tokenizer",
