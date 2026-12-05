@@ -10,6 +10,7 @@ import torch
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
+    MambaStateBufferInfo,
     MHABufferInfo,
     MLABufferInfo,
     PageRowBufferInfo,
@@ -223,17 +224,26 @@ def build_kv_host_pool(
     return host_pool
 
 
+def _pool_host_weight_bytes(kv_pool: Any) -> float:
+    size_bytes = kv_pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = kv_pool.get_kv_size_bytes()
+    total = float(sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes)
+    if get_memory().hicache_mamba_dtype == "int8":
+        infos = kv_pool.get_device_pool_infos()
+        if (
+            len(infos) == 1
+            and infos[0].pool_name == PoolName.MAMBA
+            and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
+        ):
+            total *= MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
+    return total
+
+
 def _split_hicache_size(
     hicache_size: int, kv_pools: tuple[Any, ...]
 ) -> tuple[float, ...]:
-    device_pool_sizes = []
-    for kv_pool in kv_pools:
-        size_bytes = kv_pool.host_capacity_bytes
-        if size_bytes is None:
-            size_bytes = kv_pool.get_kv_size_bytes()
-        device_pool_sizes.append(
-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
-        )
+    device_pool_sizes = [_pool_host_weight_bytes(kv_pool) for kv_pool in kv_pools]
     total_device_pool_size = sum(device_pool_sizes)
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
@@ -1186,6 +1196,7 @@ def build_mamba_host_pool(
         draft_buffer_infos.append(draft_info.buffer_info)
     from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
 
+    mamba_dtype = get_memory().hicache_mamba_dtype
     return MambaPoolHost(
         pool_info.buffer_info,
         mamba_host_ratio(get_memory().hicache_ratio),
@@ -1194,6 +1205,7 @@ def build_mamba_host_pool(
         mtp_draft_buffer_infos=draft_buffer_infos,
         allocator_type=_get_allocator_type(),
         layout=layout,
+        temporal_quant=(None if mamba_dtype == "auto" else mamba_dtype),
     )
 
 
@@ -1517,6 +1529,7 @@ def build_unified_host_stack(
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
             io_backend=memory.hicache_io_backend,
+            mamba_host_dtype=memory.hicache_mamba_dtype,
         )
         return layout.build(
             options,
