@@ -24,6 +24,7 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     routed_exchange,
 )
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
+from sglang.kernels.ops.gemm import inkling2_humming_sm90 as humming_sm90
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import (
     linear,
@@ -274,6 +275,8 @@ class Inkling2Experts(nn.Module):
         self.multicast_combine = not platform.is_sm120
         self.output_sizes = {"w13": 2 * intermediate, "w2": config.hidden_size}
         self._marlin = {}
+        self._humming = {}
+        self.humming_min_rows = envs.SGLANG_OPT_INKLING2_HUMMING_MIN_EXPERT_ROWS.get()
         # identity src2dst of combined decode rows (Hopper Marlin and ROCm paths)
         self._identity = None
         self.max_routed_ids = min(
@@ -610,6 +613,12 @@ class Inkling2Experts(nn.Module):
                     continue
                 if name in self._nvfp4_scale_shapes:
                     self._marlin[name] = marlin_sm90.repack(weight.data, scale.data)
+                    if self.humming_min_rows > 0 and humming_sm90.available(
+                        weight.device
+                    ):
+                        self._humming[name] = humming_sm90.pack(
+                            self._marlin[name], n=weight.shape[1], k=2 * weight.shape[2]
+                        )
                 elif weight.dtype == torch.float8_e4m3fn:
                     self._marlin[name] = marlin_sm90.repack_mxfp8(
                         weight.data, scale.data
@@ -827,12 +836,21 @@ class Inkling2Experts(nn.Module):
             counts = counts[start : start + num_local]
             offsets = offsets[start : start + num_local + 1]
             dst2src = permutation.to(torch.int32)
+        w13, w2 = self._marlin["w13"], self._marlin["w2"]
         if marlin_sm90.uses_gemv(self._marlin["w13"], tokens, num_local):
             matmul = partial(
                 marlin_sm90.gemv,
                 metadata=(counts, offsets, dst2src),
                 tokens=tokens,
             )
+        elif self._humming and n >= self.humming_min_rows * self.num_global_experts:
+            w13, w2 = self._humming["w13"], self._humming["w2"]
+            # The expected local rows pick Humming's kernel, never the device counts.
+            valid_m = n * num_local // self.num_global_experts
+            routings = humming_sm90.route(
+                (w13, w2), counts, offsets, n, dst2src, valid_m
+            )
+            matmul = partial(humming_sm90.gemm, routings=routings, valid_m=valid_m)
         else:
             routing = marlin_sm90.route(counts, offsets, n, tokens, dst2src)
             matmul = partial(marlin_sm90.gemm, routing=routing)
@@ -841,7 +859,7 @@ class Inkling2Experts(nn.Module):
             xq, x_amax = experts_sm90.fake_quantize(x.contiguous())
         else:
             xq = experts_sm90.fake_quantize_mxfp8(x.contiguous())
-        acc = matmul(xq, self._marlin["w13"], self.output_sizes["w13"], top_k=top_k)
+        acc = matmul(xq, w13, self.output_sizes["w13"], top_k=top_k)
         if nvfp4:
             hidden, hidden_amax = marlin_sm90.swiglu_fake_quantize(
                 acc,
@@ -859,7 +877,7 @@ class Inkling2Experts(nn.Module):
                 acc, flat, weights.flatten(), start, num_local, caps
             )
             scales = (None, None, None)
-        down = matmul(hidden, self._marlin["w2"], self.output_sizes["w2"], top_k=1)
+        down = matmul(hidden, w2, self.output_sizes["w2"], top_k=1)
         group = get_parallel().moe_ep_group
         if self.multicast_combine:
             bf16 = tokens > BF16_COMBINE_MIN_TOKENS

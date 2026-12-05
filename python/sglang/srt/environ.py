@@ -2533,6 +2533,11 @@ class Envs:
     # Under MegaMoE, prefill computes the MoE input (AttnRes, norm, router) only
     # for the tokens this rank dispatches.
     SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT = EnvBool(True)
+    # On Hopper, NVFP4 expert forwards with at least this many rows per expert
+    # (tokens x top-k / experts) run Humming's WGMMA GEMM instead of Marlin's;
+    # 0 keeps Marlin. 32 is the smallest value measured faster on the whole expert
+    # layer (H100 and H200).
+    SGLANG_OPT_INKLING2_HUMMING_MIN_EXPERT_ROWS = EnvInt(32)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
