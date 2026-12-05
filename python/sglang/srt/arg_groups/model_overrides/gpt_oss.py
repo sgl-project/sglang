@@ -16,6 +16,16 @@ from sglang.srt.utils.device import get_device_sm, is_cpu, is_mps, is_sail
 logger = logging.getLogger(__name__)
 
 
+def _speculative_tree_draft(cfg: Any) -> bool:
+    if cfg.speculative_eagle_topk is not None:
+        return cfg.speculative_eagle_topk > 1
+    # NGRAM declares its topk (= BFS breadth) after the model overrides run.
+    return (
+        str(cfg.speculative_algorithm).upper() == "NGRAM"
+        and cfg.speculative_ngram_max_bfs_breadth > 1
+    )
+
+
 @_register_for("GptOssForCausalLM")
 def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
@@ -23,7 +33,11 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
     # Set attention backend for GPT-OSS
     if is_attention_backend_not_set(cfg):
         if get_platform().is_sm100:
-            overrides["attention_backend"] = "trtllm_mha"
+            # trtllm_mha runs page_size 64, which the speculative checks reject for
+            # tree drafts (topk > 1); triton also serves the attention sinks.
+            overrides["attention_backend"] = (
+                "triton" if _speculative_tree_draft(cfg) else "trtllm_mha"
+            )
         elif get_platform().is_sm90 or is_sail():
             overrides["attention_backend"] = "fa3"
         elif is_cpu() and get_platform().has_amx:
