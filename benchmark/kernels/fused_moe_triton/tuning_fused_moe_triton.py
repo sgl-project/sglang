@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/main/benchmarks/kernels/benchmark_moe.py
 import argparse
 import json
+import math
 import time
 from contextlib import nullcontext
 from datetime import datetime
@@ -22,7 +23,7 @@ from common_utils import (
 )
 from ray.experimental.tqdm_ray import tqdm
 
-from sglang.srt.hf_transformers import get_config
+from sglang.kernels.arch import current_arch
 from sglang.srt.layers.moe.fused_moe_triton import override_config
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_moe
@@ -42,6 +43,59 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 
 
+def _benchmark_cold(run, prepare, num_iters: int) -> float:
+    if num_iters <= 0:
+        raise ValueError("num_iters must be positive")
+    flush_bytes = max(256 * 1024**2, 4 * current_arch().l2_cache_bytes)
+    buffer = torch.empty(flush_bytes // 4, dtype=torch.int, device="cuda")
+    reduction = buffer.new_empty(())
+    pairs = [
+        (
+            torch.cuda.Event(enable_timing=True, external=True),
+            torch.cuda.Event(enable_timing=True, external=True),
+        )
+        for _ in range(10)
+    ]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for start, end in pairs:
+            torch.amax(buffer, out=reduction)
+            start.record()
+            run()
+            end.record()
+    for _ in range(5):
+        graph.replay()
+    total_ms = 0.0
+    for iteration in range(num_iters):
+        prepare(iteration)
+        graph.replay()
+        torch.cuda.current_stream().synchronize()
+        total_ms += sum(start.elapsed_time(end) for start, end in pairs)
+    return total_ms * 1000 / (num_iters * len(pairs))
+
+
+def _resolve_l2_state(l2_state, threshold, num_experts, num_tokens, topk, w1, w2):
+    if l2_state not in ("auto", "cold", "warm"):
+        raise ValueError(f"Invalid L2 state: {l2_state}")
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError("L2 auto threshold must be finite and positive")
+    if l2_state == "auto":
+        if _is_hip or _is_xpu:
+            return "warm"
+        active_experts = min(num_experts, num_tokens * topk)
+        weight_bytes = (
+            w1[0].numel() * w1.element_size() + w2[0].numel() * w2.element_size()
+        )
+        return (
+            "cold"
+            if active_experts * weight_bytes < threshold * current_arch().l2_cache_bytes
+            else "warm"
+        )
+    if l2_state == "cold" and (_is_hip or _is_xpu):
+        raise ValueError("Cold L2 timing is currently supported on NVIDIA CUDA only")
+    return l2_state
+
+
 def benchmark_config(
     config: BenchmarkConfig,
     num_tokens: int,
@@ -59,6 +113,9 @@ def benchmark_config(
     num_iters: int = 100,
     activation: str = "silu",
     is_gated: bool = True,
+    l2_state: str = "warm",
+    l2_auto_threshold: float = 1.5,
+    is_dsv4: bool = False,
 ) -> float:
     init_dtype = torch.float16 if use_fp8_w8a8 else dtype
     # w2 takes the activation output: half of w1's rows when gated, all of them otherwise
@@ -163,6 +220,10 @@ def benchmark_config(
         w1 = w1.to(torch.float8_e4m3fnuz if _is_hip else torch.float8_e4m3fn)
         w2 = w2.to(torch.float8_e4m3fnuz if _is_hip else torch.float8_e4m3fn)
 
+    l2_state = _resolve_l2_state(
+        l2_state, l2_auto_threshold, num_experts, num_tokens, topk, w1, w2
+    )
+
     input_gating = torch.randn(num_tokens, num_experts, dtype=torch.float32)
     topk_config = TopKConfig(
         top_k=topk,
@@ -178,9 +239,6 @@ def benchmark_config(
         topk_output.router_logits.copy_(new_topk_output.router_logits)
 
     def run():
-        model_config = get_config(args.model, trust_remote_code=True)
-        architecture = model_config.architectures[0]
-        is_dsv4 = architecture == "DeepseekV4ForCausalLM"
         moe_runner_config = MoeRunnerConfig(
             activation=activation,
             is_gated=is_gated,
@@ -213,6 +271,9 @@ def benchmark_config(
     # JIT compilation & warmup
     run()
     device_module.synchronize()
+
+    if l2_state == "cold":
+        return _benchmark_cold(run, prepare, num_iters)
 
     # Capture 10 invocations with a device graph
     graph = graph_cls()
@@ -278,6 +339,9 @@ class BenchmarkWorker:
         block_shape: List[int],
         activation: str = "silu",
         is_gated: bool = True,
+        l2_state: str = "warm",
+        l2_auto_threshold: float = 1.5,
+        is_dsv4: bool = False,
     ) -> Tuple[Dict[str, int], float]:
         torch.get_device_module().manual_seed_all(0)
         dtype_str = get_config_dtype_str(
@@ -329,6 +393,9 @@ class BenchmarkWorker:
                 block_shape,
                 activation=activation,
                 is_gated=is_gated,
+                l2_state=l2_state,
+                l2_auto_threshold=l2_auto_threshold,
+                is_dsv4=is_dsv4,
             )
         return config, kernel_time
 
@@ -349,9 +416,13 @@ class BenchmarkWorker:
         search_space: List[Dict[str, int]],
         activation: str = "silu",
         is_gated: bool = True,
+        l2_state: str = "auto",
+        l2_auto_threshold: float = 1.5,
+        is_dsv4: bool = False,
     ) -> Dict[str, int]:
         best_config = None
         best_time = float("inf")
+        valid_configs = 0
         with (
             torch.get_device_module().device(self.device_id)
             if _is_xpu or _is_hip
@@ -376,21 +447,31 @@ class BenchmarkWorker:
                         num_iters=10,
                         activation=activation,
                         is_gated=is_gated,
+                        l2_state=l2_state,
+                        l2_auto_threshold=l2_auto_threshold,
+                        is_dsv4=is_dsv4,
                     )
-                except (triton.runtime.autotuner.OutOfResources, RuntimeError):
+                except (triton.runtime.autotuner.OutOfResources, RuntimeError) as exc:
                     # Some configurations may be invalid and fail to compile.
+                    print(f"Skipping config {config}: {exc}", flush=True)
                     continue
 
+                valid_configs += 1
                 if kernel_time < best_time:
                     best_time = kernel_time
                     best_config = config
         now = datetime.now()
         print(f"{now.ctime()}] Completed tuning for batch_size={num_tokens}")
+        print(f"Valid configurations: {valid_configs}/{len(search_space)}")
         assert best_config is not None
         return best_config
 
 
 def main(args: argparse.Namespace):
+    if not math.isfinite(args.l2_auto_threshold) or args.l2_auto_threshold <= 0:
+        raise ValueError("--l2-auto-threshold must be finite and positive")
+    l2_state = args.l2_state or ("auto" if args.tune else "warm")
+    print(f"L2 timing policy: {l2_state}")
     server_args = ServerArgs(
         model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size
     )
@@ -494,6 +575,9 @@ def main(args: argparse.Namespace):
                     search_space,
                     activation,
                     is_gated,
+                    l2_state,
+                    args.l2_auto_threshold,
+                    model_config["architecture"] == "DeepseekV4ForCausalLM",
                 )
                 for batch_size in batch_sizes
             ],
@@ -526,6 +610,9 @@ def main(args: argparse.Namespace):
                     block_shape,
                     activation,
                     is_gated,
+                    l2_state,
+                    args.l2_auto_threshold,
+                    model_config["architecture"] == "DeepseekV4ForCausalLM",
                 )
                 for batch_size in batch_sizes
             ],
@@ -562,6 +649,8 @@ if __name__ == "__main__":
         help="Tune or benchmark an explicit set of token counts in parallel.",
     )
     parser.add_argument("--tune", action="store_true")
+    parser.add_argument("--l2-state", choices=["warm", "cold", "auto"])
+    parser.add_argument("--l2-auto-threshold", type=float, default=1.5)
     parser.add_argument(
         "--search-space-file",
         type=str,

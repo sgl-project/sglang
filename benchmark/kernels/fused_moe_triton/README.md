@@ -226,3 +226,33 @@ The benchmark results will be saved as plots and data files in the specified out
 - `benchmark_torch_compile_fused_moe.py`: A tool for benchmarking the performance of the fused MoE kernel with `torch.compile` and original fused MoE kernel.
 
 Usage is similar to `benchmark_vllm_vs_sglang_fused_moe_triton.py`, note that `torch.compile` does not support `fp8_w8a8` and `int8_w8a8` fused_moe_kernel. Both tools now support EP mode with `--ep-size` parameter.
+
+### Verify L2 timing on one NVIDIA GPU
+
+From the repository root, use a CUDA environment with PyTorch, Triton, Ray,
+sgl-kernel and pytest installed. The default model is
+`ibm-granite/granite-3.1-3b-a800m-instruct`; set `MODEL` to a local model
+snapshot to avoid downloading its configuration. The script uses TP=1, batch
+size 1 and the model's original dtype (`DTYPE=auto`).
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash benchmark/kernels/fused_moe_triton/verify_cold_timing.sh
+```
+
+The printed results directory contains environment information, test logs,
+candidate configurations, warm/cold/auto winners, tuning times, and cold
+rescoring logs for the warm and cold winners. Confirm that the tests pass and
+both candidates compile before interpreting rankings. The rescoring checks
+that the selected JSON configuration is actually loaded. Different GPUs may
+select the same winner; identical winners or differences smaller than run-to-run
+variation do not establish a stable performance improvement.
+
+`--l2-state warm|cold|auto` selects the timing policy. Benchmarking defaults to
+warm and tuning defaults to auto. Cold timing is NVIDIA-only: every invocation
+in the CUDA graph follows a reduction over at least 256 MiB, and external
+events measure the MoE invocation alone. Each measured replay updates routing
+and contains ten invocations. Auto uses cold when the estimated active expert
+weight storage is less than `--l2-auto-threshold` times the GPU L2 size
+(default 1.5); otherwise it uses warm. The estimate accounts for packed
+weights, but not scales or repeated routes. On HIP and XPU auto uses warm.
+`--search-space-file` accepts a JSON list of candidate configurations.
