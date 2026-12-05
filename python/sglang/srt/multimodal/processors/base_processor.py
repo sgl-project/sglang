@@ -61,7 +61,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
-from sglang.srt.utils import envs, logger
+from sglang.srt.utils import envs, is_cuda_alike, logger
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
@@ -415,6 +415,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+
+    def _worker_thread_initializer(self):
+        if not is_cuda_alike():
+            return None
+        return self._bind_worker_thread_to_base_gpu
+
+    def _bind_worker_thread_to_base_gpu(self):
+        # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
+        # set_device opens a CUDA context, so bind only a processor that can
+        # decode images or video on the GPU.
+        processor = self._processor
+        visual = hasattr(processor, "image_processor") or hasattr(
+            processor, "video_processor"
+        )
+        gpu_decode = self.gpu_image_decode or (
+            self.gpu_video_decode and self.video_preprocessing_device != "cpu"
+        )
+        if visual and gpu_decode:
+            torch.cuda.set_device(self.server_args.base_gpu_id)
 
     def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
         start_method = (
