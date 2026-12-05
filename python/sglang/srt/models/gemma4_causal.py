@@ -214,6 +214,10 @@ class Gemma4Router(nn.Module):
             prefix=add_prefix("proj", prefix),
         )
         self._scale_fused = False
+        self._direct_weight_update_error = (
+            "load_format='direct' copies Gemma4Router.scale without refolding "
+            "it into norm.weight; update weights with the default load format."
+        )
 
     def _load_scale(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         default_weight_loader(param, loaded_weight)

@@ -50,6 +50,17 @@ class TestGemma4RouterFold(CustomTestCase):
         self.assertTrue(model.router._scale_fused)
         self.assertTrue(torch.allclose(model.router.norm.weight, folded(model.router)))
 
+    def test_direct_weight_update_is_refused(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _direct_weight_update_error,
+        )
+
+        model = nn.Module()
+        model.router = Gemma4Router(CONFIG)
+        err = _direct_weight_update_error(model)
+        self.assertIsNotNone(err)
+        self.assertIn("Gemma4Router", err)
+
 
 if __name__ == "__main__":
     unittest.main()
