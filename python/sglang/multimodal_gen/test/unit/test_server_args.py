@@ -19,6 +19,9 @@ from sglang.multimodal_gen.configs.models.fsdp import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
+    DiffusersGenericPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
     FluxPipelineConfig,
@@ -2522,6 +2525,27 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             available_memory_gb=45,
             checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
         )
+        self.assertEqual(set(self._residency(args).values()), {RESIDENT})
+
+    def test_auto_tier_sizes_diffusers_fallback_in_its_load_dtype(self):
+        # diffusers loads the whole fallback pipeline in one dtype, so a checkpoint
+        # with a second text encoder needs no per-encoder precision
+        args = self._from_dict_with_pipeline_config(
+            DiffusersGenericPipelineConfig(),
+            memory_gb=141,
+            available_memory_gb=139,
+            checkpoint_sizes={
+                "transformer": (8_331_115_584, 16_662_231_168),
+                "text_encoder": (7_070_619_136, 14_141_238_272),
+                "text_encoder_2": (219_315_968, 877_263_872),
+                "vae": (1_215_016_515, 2_430_033_030),
+            },
+            kwargs={
+                "model_path": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+                "performance_mode": "auto",
+            },
+        )
+        self.assertFalse(args.text_encoder_cpu_offload)
         self.assertEqual(set(self._residency(args).values()), {RESIDENT})
 
     def test_auto_tier_leaves_consumer_gpus_on_their_policy(self):

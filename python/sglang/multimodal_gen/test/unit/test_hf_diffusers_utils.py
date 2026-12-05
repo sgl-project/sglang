@@ -196,6 +196,27 @@ def test_diffusers_cache_validation_rejects_declared_component_without_weights(
     assert "transformer" in checked_subdirs
 
 
+def test_diffusers_cache_validation_accepts_config_only_guider(tmp_path):
+    (tmp_path / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "HunyuanVideo15Pipeline",
+                "guider": ["diffusers", "ClassifierFreeGuidance"],
+                "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"],
+                "transformer": ["diffusers", "HunyuanVideo15Transformer3DModel"],
+                "vae": ["diffusers", "AutoencoderKLHunyuanVideo15"],
+            }
+        )
+    )
+    for subdir in ("guider", "scheduler", "transformer", "vae"):
+        (tmp_path / subdir).mkdir()
+    (tmp_path / "guider" / "guider_config.json").write_text("{}")
+    (tmp_path / "transformer" / "model.safetensors").write_bytes(b"weights")
+    (tmp_path / "vae" / "model.safetensors").write_bytes(b"weights")
+
+    assert _verify_diffusers_model_complete(str(tmp_path))
+
+
 def test_diffusers_cache_validation_checks_declared_component_shards(tmp_path):
     _write_model_index(tmp_path)
     for subdir in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
