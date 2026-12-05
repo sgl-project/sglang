@@ -2558,6 +2558,14 @@ class Envs:
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.
     # Separate from the CUDA flag: that one also packs wk+weights_proj.
     SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER = EnvBool(False)
+    # Prefill indexer: split the logits and top-k rows of extends of at least this
+    # many rows across the attention-TP ranks (Indexer.tp_split_min_rows); unset
+    # keeps the model's own choice (off unless the model enables it). Must be at
+    # least 1; the effective minimum is the attention-TP size. The split runs on
+    # ROCm gfx95 and on CUDA (PyNCCL all_gatherv); only gfx95 was benchmarked with
+    # this switch. 64 is a gfx95 value (GLM-5.3 on MI355X), not one for NVIDIA,
+    # where Kimi-K3's default is 1024.
+    SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS = EnvInt(None)
     # Opt-in perf path for --dsa-prefill-backend flashmla_sparse_q8: fuse the
     # absorbed q bmm with the nope/rope concat + fp8 cast so q is written
     # directly in fp8 ("born fp8") and the standalone concat-cast kernel
