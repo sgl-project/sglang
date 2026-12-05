@@ -7,10 +7,12 @@ dequantized per 32 values (e4m3, power-of-two scale; fp8_act_quant), the same va
 the reference's FP8 activation quant gives, so this is W8A8 arithmetic on BF16 tensor
 cores.
 
-Two kernels, chosen by the number of rows M:
+Three kernels, chosen by the number of rows M:
 - M <= 2 (K >= 1024): a GEMV on CUDA cores, split over K;
-- otherwise: a tiled GEMM that decodes the weight in the K loop, split over K for
-  long K.
+- small M: a tiled GEMM that decodes the weight in the K loop, split over K for long K;
+- prefill (a few hundred rows on, per shape): the weight is decoded once per call to
+  BF16 and a plain tiled GEMM reads it. From 64 rows on it gives the same bits as the
+  GEMM above, so the switch does not make a row's result depend on the batch.
 
 No kernel uses a float atomic add, so the output is the same from run to run, and a
 row's output does not depend on the other rows of the batch. The GEMV (M <= 2) and the
@@ -31,6 +33,19 @@ from sglang.kernels.ops.quantization.fp8_bytes import load_fp8_block32
 GEMV_M = 2  # from M = 3 on the tensor cores win
 SMALL_M = 16
 SPLIT_M = 48
+# Prefill settings per weight shape (N, K): the row count from which the decode-once
+# path is faster, then (BM, BN, BK, num_warps, num_stages) for M >= 2048 and below.
+# Any tile setting gives the same bits (the K order is fixed by the MMA operand
+# layout); these are the fastest at M = 4096 / 1024 on A100.
+_PREFILL_TILES = {
+    (1792, 5120): (256, (64, 128, 64, 4, 2), (64, 64, 64, 4, 3)),
+    (8192, 1280): (288, (128, 64, 64, 8, 3), (64, 128, 64, 4, 2)),
+    (2048, 4096): (256, (128, 64, 64, 8, 3), (64, 64, 64, 4, 2)),
+    (5120, 2048): (288, (128, 64, 64, 8, 3), (64, 128, 64, 4, 2)),
+    (1152, 5120): (512, (64, 128, 64, 4, 2), (64, 64, 64, 4, 2)),
+    (5120, 576): (1024, (64, 128, 64, 4, 2), (64, 128, 64, 8, 2)),
+}
+_DEFAULT_PREFILL = (512, (64, 128, 64, 4, 2), (64, 64, 64, 4, 2))
 
 
 @triton.jit
@@ -143,6 +158,112 @@ def _reduce_partials(parts: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@triton.jit
+def _decode_kernel(
+    w_ptr, s_ptr, out_ptr, n_size, k_size, BN: tl.constexpr, BK: tl.constexpr
+):
+    # Rows past n_size (the buffer is padded to BN) are written as 0.
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    k0 = tl.program_id(1) * BK
+    w = load_fp8_block32(w_ptr, s_ptr, n, n < n_size, k0, k_size, BN, BK)
+    tl.store(
+        out_ptr + n[:, None].to(tl.int64) * k_size + (k0 + tl.arange(0, BK))[None, :],
+        w.to(tl.bfloat16),
+    )
+
+
+@triton.jit
+def _gemm_bf16_kernel(
+    a_ptr,
+    w_ptr,
+    c_ptr,
+    a_stride_m,
+    a_stride_g,
+    rows,
+    n_size,
+    k_size,
+    groups,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    # _gemm_kernel's loop over a weight already decoded to BF16. The weight is read as
+    # bytes: with an 8-bit load in the operand's history Triton picks kWidth = 4 for
+    # the MMA operands, as it does for _gemm_kernel's decode. A plain BF16 load gives
+    # kWidth = 2, which groups K differently inside the MMAs: different bits.
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    column = tl.program_id(1)
+    per_group = (n_size + BN - 1) // BN
+    group = column // per_group
+    n = (column % per_group) * BN + tl.arange(0, BN)
+    m_ok, n_ok = m < rows, n < n_size
+    n_all = group * n_size + n
+    w_bytes = w_ptr.to(tl.pointer_type(tl.uint8))
+    row = w_bytes + n_all[:, None].to(tl.int64) * (2 * k_size)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for tile in range(0, k_size // BK):
+        k = tile * BK + tl.arange(0, BK)
+        a = tl.load(
+            a_ptr + m[:, None] * a_stride_m + group * a_stride_g + k[None, :],
+            mask=m_ok[:, None],
+            other=0.0,
+        )
+        raw = tl.load(
+            row + (tile * (2 * BK) + tl.arange(0, 2 * BK))[None, :],
+            mask=n_ok[:, None],
+            other=0,
+        )
+        lo, hi = tl.split(tl.reshape(raw, (BN, BK, 2)))
+        w = (lo.to(tl.int16) | (hi.to(tl.int16) << 8)).to(tl.bfloat16, bitcast=True)
+        acc += tl.dot(a, tl.trans(w))
+    out = c_ptr + m[:, None] * (groups * n_size) + n_all[None, :]
+    tl.store(out, acc.to(tl.bfloat16), mask=m_ok[:, None] & n_ok[None, :])
+
+
+def _decode_weight(weight_u8: torch.Tensor, scale_bits: torch.Tensor) -> torch.Tensor:
+    """The weight decoded to BF16, padded to a multiple of 64 rows. A fresh tensor
+    each call, so that it is safe under CUDA graph capture."""
+    total, k_size = weight_u8.shape
+    rows = triton.cdiv(total, 64) * 64
+    out = torch.empty(rows, k_size, dtype=torch.bfloat16, device=weight_u8.device)
+    bk = 128 if k_size % 128 == 0 else 32
+    _decode_kernel[(rows // 64, k_size // bk)](
+        weight_u8, scale_bits, out, total, k_size, BN=64, BK=bk, num_warps=4
+    )
+    return out
+
+
+def _prefill_linear(grouped, weight_u8, scale_bits, groups, quant):
+    rows, _, k_size = grouped.shape
+    total = weight_u8.shape[0]
+    n_size = total // groups
+    if quant:
+        grouped = quantize_activation(grouped[:, 0]).unsqueeze(1)
+    _, big, mid = _PREFILL_TILES.get((total, k_size), _DEFAULT_PREFILL)
+    bm, bn, bk, warps, stages = big if rows >= 2048 else mid
+    while k_size % bk:
+        bk //= 2
+    decoded = _decode_weight(weight_u8, scale_bits)
+    out = torch.empty(rows, total, dtype=torch.bfloat16, device=grouped.device)
+    _gemm_bf16_kernel[(triton.cdiv(rows, bm), groups * triton.cdiv(n_size, bn))](
+        grouped,
+        decoded,
+        out,
+        grouped.stride(0),
+        grouped.stride(1),
+        rows,
+        n_size,
+        k_size,
+        groups,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
 def fp8_block32_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -150,12 +271,15 @@ def fp8_block32_linear(
     *,
     groups: int = 1,
     quant: bool = True,
+    decode_once: bool | None = None,
 ) -> torch.Tensor:
     """``x`` [M, K] (or [M, G, K]) times the e4m3 ``weight`` [G * N, K] -> [M, G * N] BF16.
 
     scale: float32 [cdiv(G * N, 32), K // 32], powers of two (UE8M0 values).
     groups: G weights side by side, group g reading ``x[:, g]`` (DeepSeek-V4 wo_a).
     quant: quantize the activation per 32 values first (FP8 activation quant).
+    decode_once: force the prefill path on or off (from 64 rows); None picks it by
+        the row count.
     """
     total = weight.shape[0]
     if x.shape[0] == 0:
@@ -206,6 +330,11 @@ def fp8_block32_linear(
             num_warps=4,
         )
         return out if split == 1 else _reduce_partials(out)
+
+    if decode_once is None:
+        decode_once = rows >= _PREFILL_TILES.get((total, k_size), _DEFAULT_PREFILL)[0]
+    if decode_once and rows >= 64:
+        return _prefill_linear(grouped, weight_u8, scale_bits, groups, quant)
 
     bm, bn = (16 if rows <= SMALL_M else 32), 64
     if quant and rows > SMALL_M:
