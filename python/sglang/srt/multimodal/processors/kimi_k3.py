@@ -60,10 +60,13 @@ from sglang.srt.multimodal.processors.kimi_common import (
     unwrap_kimi_images,
 )
 from sglang.srt.multimodal.processors.kimi_k25 import (
+    _MAX_GPU_RESIZE_PIXELS,
     KimiGPUProcessorWrapper,
     _get_image_dimensions,
     _gpu_preprocess_images,
     _grid_thw_from_resize_config,
+    _release_preprocess_cache,
+    _run_with_cpu_fallback,
     navit_resize_config,
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -241,6 +244,8 @@ def _preprocess_k3_video(
             image_bias,
             config.patch_size,
             to_chw=lambda frame: frame,
+            # Decoded frames and the norm tensors stay on the CPU.
+            max_gpu_resize_pixels=None,
         )
         _, grid_h, grid_w = grids[0].tolist()
         timestamps.append(_format_k3_timestamp(chunk[0], video.avg_fps))
@@ -331,7 +336,11 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
         if images and torch.cuda.is_available():
-            return self._gpu_call(text, images, original_input_ids)
+            return _run_with_cpu_fallback(
+                lambda: self._gpu_call(text, images, original_input_ids),
+                lambda: self._cpu_call(text, images, original_input_ids, **kwargs),
+                len(images),
+            )
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
     def _gpu_call(self, text, images, original_input_ids=None):
@@ -371,7 +380,9 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             self._patch_size,
             to_chw=_k3_to_cuda_chw,
             post_resize=lambda x: _fill_transparent_bg(x, self._transparent_bg_config),
+            max_gpu_resize_pixels=_MAX_GPU_RESIZE_PIXELS,
         )
+        _release_preprocess_cache()
 
         return {
             "input_ids": input_ids,
@@ -456,9 +467,9 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if images and torch.cuda.is_available():
+        def gpu_features():
             image_scale, image_bias = self._get_gpu_norm_tensors()
-            pixel_values, grid_thws = _gpu_preprocess_images(
+            features = _gpu_preprocess_images(
                 images,
                 resize_configs,
                 image_scale,
@@ -468,14 +479,24 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
                 post_resize=lambda x: _fill_transparent_bg(
                     x, self._transparent_bg_config
                 ),
+                max_gpu_resize_pixels=_MAX_GPU_RESIZE_PIXELS,
             )
-        else:
+            _release_preprocess_cache()
+            return features
+
+        def cpu_features():
             # The checkpoint CPU processor couples prompt composition with media
             # preprocessing. A synthetic prompt keeps that API but is discarded;
             # image features and grids are independent of its text.
             output = self._cpu_call(self._image_token * len(images), images)
-            pixel_values = output["pixel_values"]
-            grid_thws = output["image_grid_thw"]
+            return output["pixel_values"], output["image_grid_thw"]
+
+        if images and torch.cuda.is_available():
+            pixel_values, grid_thws = _run_with_cpu_fallback(
+                gpu_features, cpu_features, len(images)
+            )
+        else:
+            pixel_values, grid_thws = cpu_features()
 
         grids = [tuple(int(value) for value in grid) for grid in grid_thws.tolist()]
         patch_counts = [math.prod(grid) for grid in grids]
@@ -732,6 +753,9 @@ class KimiK3ImageProcessor(
                     grid_thw=grid,
                     feature=feature,
                 )
+            # the artifacts hold CPU copies; free the GPU features first
+            del features, feature
+            _release_preprocess_cache()
 
         # 3. return artifacts in the original processor-input order
         if any(artifact is None for artifact in artifacts):
