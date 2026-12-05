@@ -203,15 +203,6 @@ class LaserAttentionImpl(AttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
-    ) -> torch.Tensor:
-        return self._forward_dense(query, key, value, attn_metadata)
-
-    def _forward_dense(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: AttentionMetadata,
         *,
         preserve_bf16_range: bool = False,
     ) -> torch.Tensor:
@@ -288,7 +279,7 @@ class LaserAttentionImpl(AttentionImpl):
             and bounds[0] == 0
             and bounds[1] == padding_start
         ):
-            segment = self._forward_dense(
+            segment = self.forward(
                 query[:padding_start].unsqueeze(0),
                 key[:padding_start].unsqueeze(0),
                 value[:padding_start].unsqueeze(0),
@@ -309,7 +300,7 @@ class LaserAttentionImpl(AttentionImpl):
                 break
             if start == stop:
                 continue
-            segment = self._forward_dense(
+            segment = self.forward(
                 query[start:stop].unsqueeze(0),
                 key[start:stop].unsqueeze(0),
                 value[start:stop].unsqueeze(0),
