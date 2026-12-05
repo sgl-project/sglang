@@ -10,8 +10,9 @@ narrow grid (``copy_blocks``), beside this layer's compute. The next layer joins
 side stream before it routes (``join``), so its decide sees the copied experts as resident. A right
 prediction takes a page-in off the critical path; a wrong one costs its copy and its victim slot.
 
-Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
-top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other layers are skipped and logged.
+Installed for every pair of consecutive paged MoE layers on a single-stream residual whose second
+one routes by plain softmax top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); layers
+with multi-stream hyper-connection residuals or other routers are skipped and logged.
 Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
 segments could split the fork from its join.
 """
@@ -180,6 +181,58 @@ def maybe_log() -> None:
     logger.debug("Paged experts: pre-copy %s", counts())
 
 
+_DECODER_LAYER_PATHS = (
+    ("model", "layers"),
+    ("model", "model", "layers"),
+    ("language_model", "model", "layers"),
+    ("model", "language_model", "layers"),
+    ("language_model", "layers"),
+    ("thinker", "model", "layers"),
+    ("layers",),
+)
+
+_MULTI_STREAM_ATTRS = (
+    "mlp_hyper_connection",
+    "attn_hyper_connection",
+    "_ffn_mix",
+    "ffn_hc",
+    "attn_hc",
+    "hc_ffn_fn",
+    "hc_mlp_layer",
+    "hc_attn_layer",
+    "hyper_connection_mixer",
+)
+
+
+def _find_decoder_layers(model) -> list:
+    """Locate decoder layers on ``model`` across text-only CausalLMs (``model.layers``),
+    nested VLM wrappers (``model.model.layers``, ``language_model.model.layers``,
+    ``model.language_model.layers``, ``language_model.layers``, ``thinker.model.layers``),
+    and bare backbones (``layers``)."""
+    for path in _DECODER_LAYER_PATHS:
+        cur = model
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if isinstance(cur, (list, tuple, torch.nn.ModuleList)) and cur:
+            return list(cur)
+    return []
+
+
+def _has_multi_stream_residual(layer) -> bool:
+    """Whether ``layer`` uses a multi-stream hyper-connection / mHC residual rather than a single
+    hidden-state stream, where zero-order ``W_router_L @ x_{L-1}`` predicts the next layer's
+    routing poorly."""
+    if any(getattr(layer, attr, None) is not None for attr in _MULTI_STREAM_ATTRS):
+        return True
+    for attr in ("hc_count", "hc_mult"):
+        val = getattr(layer, attr, None)
+        if isinstance(val, int) and val > 1:
+            return True
+    return False
+
+
 def _routing_ok(moe) -> Optional[str]:
     """Why the plan kernel cannot reproduce this layer's routing, or None."""
     tk = getattr(getattr(moe, "topk", None), "topk_config", None)
@@ -210,7 +263,7 @@ def install(model) -> int:
     pre-copies there are."""
     from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
 
-    layers = getattr(getattr(model, "model", None), "layers", None) or []
+    layers = _find_decoder_layers(model)
     moes = []
     for layer in layers:
         m = getattr(layer, "mlp", None)
@@ -220,8 +273,8 @@ def install(model) -> int:
             and method.device_executor is not None
             and hasattr(getattr(m, "gate", None), "weight")
         ):
-            moes.append((m, method))
-    if moes and any(m.device_executor.precopy_next is not None for _, m in moes):
+            moes.append((layer, m, method))
+    if moes and any(m.device_executor.precopy_next is not None for _, _, m in moes):
         return len(
             precopies
         )  # linked by an earlier capture (recapture keeps the links)
@@ -230,8 +283,13 @@ def install(model) -> int:
         return 0
     stream = None
     skipped = {}
-    for (_, method), (nxt, nxt_method) in zip(moes, moes[1:]):
+    for (prev_layer, _, method), (nxt_layer, nxt, nxt_method) in zip(moes, moes[1:]):
         why = _routing_ok(nxt)
+        if why is None and (
+            _has_multi_stream_residual(prev_layer)
+            or _has_multi_stream_residual(nxt_layer)
+        ):
+            why = "multi-stream hyper-connection residual"
         if why is None and not _copies_ahead(nxt_method.device_executor.store):
             why = "a store that plans its own copies"
         weight = nxt.gate.weight
