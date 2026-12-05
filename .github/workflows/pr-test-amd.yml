@@ -20,6 +20,7 @@ on:
   pull_request:
     paths:
       - "python/**"
+      - "!python/sglang/cli/_commands/**"
       - "scripts/ci/**"
       - "test/**"
       - "python/sglang/kernels/aot/**"
