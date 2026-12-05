@@ -92,6 +92,7 @@ def prepare_hicache_staging(
     if memory.hicache_mem_layout not in ("page_first", "page_unified") or not (
         memory.enable_hierarchical_cache
         or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+        or get_disagg().disaggregation_decode_enable_offload_kvcache
     ):
         return
 

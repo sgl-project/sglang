@@ -663,7 +663,7 @@ class SchedulerPPMixin:
                 + len(self.disagg_decode_prealloc_queue.queue)
             )
             if get_disagg().disaggregation_decode_enable_offload_kvcache:
-                queue_size += len(self.decode_offload_manager.ongoing_offload)
+                queue_size += int(self.decode_offload_manager.has_pending_work())
 
             if server_is_idle:
                 self._sched_idled = True

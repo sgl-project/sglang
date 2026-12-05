@@ -348,10 +348,13 @@ class BaseSpecWorker(ABC):
         target_model_runner.mtp_draft_device_pools = ()
         target_model_runner.mtp_draft_mamba_pools = ()
         spec_algorithm = target_model_runner.spec_algorithm
-        if not (
+        has_full_hicache_consumer = (
             get_memory().enable_hierarchical_cache
             or get_memory().enable_unified_cache_external_linker
             or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+        )
+        if not (
+            has_full_hicache_consumer
             or get_disagg().disaggregation_decode_enable_offload_kvcache
         ):
             return HiCacheDraftPlan()
@@ -394,6 +397,10 @@ class BaseSpecWorker(ABC):
                 pool is not None and pool is not target_mamba_pool
                 for pool in draft_mamba_pools
             ):
+                if not has_full_hicache_consumer:
+                    # Decode offload does not support Mamba state pools.
+                    target_model_runner.mtp_draft_device_pools = ()
+                    return HiCacheDraftPlan()
                 assert target_mamba_pool is not None, (
                     "Packed draft state requires target Mamba slot indices"
                 )
@@ -406,6 +413,11 @@ class BaseSpecWorker(ABC):
                 mode=HiCacheDraftMode.PACKED,
                 device_pools=draft_pools,
             )
+
+        if not has_full_hicache_consumer:
+            # DecodeKVCacheOffloadManager consumes packed/fused MTP layouts only;
+            # skip registering unwired draft sidecar plans (e.g. EAGLE3 / DFlash).
+            return HiCacheDraftPlan()
 
         if get_memory().enable_unified_cache_external_linker and len(draft_pools) > 1:
             raise NotImplementedError(

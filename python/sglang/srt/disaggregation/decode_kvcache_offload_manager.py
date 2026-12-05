@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     MLATokenToKVPool,
@@ -112,13 +113,19 @@ class DecodeKVCacheOffloadManager:
 
         self.kv_cache = self.token_to_kv_pool_allocator.get_kvcache()
         router = self.kv_cache.layer_router
+        storage = getattr(self.token_to_kv_pool_allocator, "storage", None)
+        is_unified_storage = isinstance(storage, KVStorage)
         # A unified pool's window sub-pool: its pages are bound per virtual page.
         self._unified_window = (
             self.token_to_kv_pool_allocator.hands_out_virtual_ids
             and router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
         )
         self._sidecars: tuple[SidecarPoolSpec, ...] = ()
-        if self._unified_window:
+        if (
+            is_unified_storage and any(s.holds_state for s in storage.sub_pools())
+        ) or getattr(self.req_to_token_pool, "holds_state_slots", False) is True:
+            raise ValueError("Unsupported KV cache type for decode offload")
+        if is_unified_storage or self._unified_window:
             params = CacheInitParams(
                 disable=False,
                 req_to_token_pool=self.req_to_token_pool,
@@ -128,7 +135,7 @@ class DecodeKVCacheOffloadManager:
                 mtp_draft_device_pools=mtp_draft_device_pools,
             )
             stack = build_unified_host_stack(
-                storage=self.token_to_kv_pool_allocator.storage,
+                storage=storage,
                 params=params,
                 cache=None,
                 load_cache_event=threading.Event(),
@@ -201,7 +208,30 @@ class DecodeKVCacheOffloadManager:
     def request_lists(self) -> Dict[ListKind, ReqList]:
         return {ListKind.PD_OFFLOADING: self.offloading_reqs}
 
+    def has_pending_work(self) -> bool:
+        """Whether any D2H offload or L3 storage backup work is still pending."""
+        cc = getattr(self, "cache_controller", None)
+        return bool(
+            self.ongoing_offload
+            or self.ongoing_backup
+            or (
+                cc is not None
+                and (
+                    bool(getattr(cc, "write_queue", ()))
+                    or bool(getattr(cc, "ack_write_queue", ()))
+                    or (
+                        getattr(cc, "ack_backup_queue", None) is not None
+                        and cc.ack_backup_queue.qsize() > 0
+                    )
+                )
+            )
+        )
+
     def release_host_resources(self) -> None:
+        if getattr(self, "cache_controller", None) is not None:
+            detach = getattr(self.cache_controller, "detach_storage_backend", None)
+            if callable(detach):
+                detach()
         self.decode_host_mem_pool.destroy()
 
     def _mark_offload_started(self, req: Req):
@@ -244,9 +274,14 @@ class DecodeKVCacheOffloadManager:
         # Window rows go by the owner's ids; the copy translates them.
         live_indices = virtual_indices[swa_indices > 0].to(torch.int64)
         if live_indices.numel() > 0:
+            storage = getattr(self.token_to_kv_pool_allocator, "storage", None)
+            host_pool_fn = getattr(storage, "host_pool", None)
+            window_pool_name = (
+                host_pool_fn(window) if callable(host_pool_fn) else PoolName.SWA
+            )
             transfers.append(
                 PoolTransfer(
-                    name=PoolName.SWA,
+                    name=window_pool_name,
                     device_indices=live_indices,
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
                 )

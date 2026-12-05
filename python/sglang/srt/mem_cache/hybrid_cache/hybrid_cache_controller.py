@@ -1884,23 +1884,38 @@ class HybridCacheController(BaseHiCacheController):
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[list[PoolTransfer]]]:
         if self.is_kv_sharded:
             return self._move_kv_shard_indices(operation, write_back_jit=write_back_jit)
-        host_indices, device_indices = self._move_pool_indices(
+        moved_cache = {}
+
+        def move_cached(host_pool, host, device):
+            mode = (
+                uses_shared_host_layout(host_pool),
+                bool(write_back_jit and host_pool.can_use_write_back_jit),
+            )
+            key = (id(host), id(device), mode)
+            result = moved_cache.get(key)
+            if result is None:
+                result = self._move_pool_indices(
+                    host_pool,
+                    host,
+                    device,
+                    write_back_jit=write_back_jit,
+                )
+                moved_cache[key] = result
+            return result
+
+        host_indices, device_indices = move_cached(
             self.mem_pool_host.anchor_entry.host_pool,
             operation.host_indices,
             operation.device_indices,
-            write_back_jit=write_back_jit,
         )
         resolved_pool_transfers = None
         if operation.pool_transfers:
             resolved_pool_transfers = []
             for transfer in operation.pool_transfers:
-                transfer_host_indices, transfer_device_indices = (
-                    self._move_pool_indices(
-                        self.mem_pool_host.entry_map[transfer.name].host_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        write_back_jit=write_back_jit,
-                    )
+                transfer_host_indices, transfer_device_indices = move_cached(
+                    self.mem_pool_host.entry_map[transfer.name].host_pool,
+                    transfer.host_indices,
+                    transfer.device_indices,
                 )
                 # Tree-owned transfers keep their original radix-tree indices.
                 resolved_pool_transfers.append(

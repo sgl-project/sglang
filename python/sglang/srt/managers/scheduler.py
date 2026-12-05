@@ -6764,7 +6764,7 @@ class Scheduler(
                 self.disaggregation_mode == DisaggregationMode.DECODE
                 and self.decode_offload_manager is not None
             ):
-                idle &= len(self.decode_offload_manager.ongoing_offload) == 0
+                idle &= not self.decode_offload_manager.has_pending_work()
 
             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
             # destructive operations like attach/detach/flush_cache.
