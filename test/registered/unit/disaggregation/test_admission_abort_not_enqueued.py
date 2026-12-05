@@ -46,7 +46,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 ERROR_MSG = (
     "Input length (1500 tokens) exceeds the maximum allowed length (1018 tokens)."
@@ -92,6 +92,7 @@ def _make_scheduler():
 def _prefill_queue(sched):
     q = SimpleNamespace(
         scheduler=sched,
+        request_retirer=sched.request_retirer,
         queue=IndexedReqList(ListKind.PD_BOOTSTRAP),
         create_sender=MagicMock(),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
@@ -103,6 +104,7 @@ def _prefill_queue(sched):
 def _decode_queue(sched):
     q = SimpleNamespace(
         scheduler=sched,
+        request_retirer=sched.request_retirer,
         token_to_kv_pool_allocator=MagicMock(),
         retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
