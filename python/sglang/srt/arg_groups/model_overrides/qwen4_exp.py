@@ -12,27 +12,9 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
-
-
-def _is_small_qwen4_on_large_gpu(text_config: Any, platform: Any) -> bool:
-    """Return True for H<=2048 Qwen4 checkpoints on >=180 GiB CUDA GPUs."""
-    if not platform.is_cuda:
-        return False
-    try:
-        hidden_size = text_config.hidden_size
-    except AttributeError:
-        return False
-    if hidden_size is None or hidden_size > 2048:
-        return False
-    try:
-        total_mem = current_platform.get_device_total_memory()
-    except (AssertionError, RuntimeError):
-        return False
-    return total_mem >= 180 * (1024**3)
 
 
 @_register_for("Qwen4ExpForConditionalGeneration")
@@ -112,9 +94,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."
         )
-    if _is_small_qwen4_on_large_gpu(text_config, get_platform()):
-        # Reserve a balanced Mamba pool instead of the 0.9 fallback (~47% of free
-        # VRAM), leaving ~36% more KV cache headroom on >=180 GiB GPUs.
-        if cfg.max_mamba_cache_size is None and cfg.mamba_full_memory_ratio is None:
-            overrides["mamba_full_memory_ratio"] = 0.4
+    # A smaller Mamba state pool than the 0.9 fallback leaves the rest to KV, so
+    # multi-turn prefixes stay resident. Yields to an explicit value.
+    if cfg.max_mamba_cache_size is None and cfg.mamba_full_memory_ratio is None:
+        overrides["mamba_full_memory_ratio"] = 0.4
     return overrides
