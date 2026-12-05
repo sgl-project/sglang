@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
 globally_suppress_loggers()
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     get_sp_group,
@@ -725,11 +726,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     def _mount_request_lora(self, reqs: list[Req]) -> None:
         """Give the layers the batch's request LoRA adapters (or the server's)."""
-        adapters = reqs[0].sampling_params.lora if reqs[0].sampling_params else None
-        if any(
-            (req.sampling_params.lora if req.sampling_params else None) != adapters
-            for req in reqs[1:]
-        ):
+
+        def request_adapters(req: Req):
+            params = req.sampling_params
+            return params.lora if isinstance(params, SamplingParams) else None
+
+        adapters = request_adapters(reqs[0])
+        if any(request_adapters(req) != adapters for req in reqs[1:]):
             raise ValueError("Requests with different LoRA adapters share a batch")
         if isinstance(self.pipeline, LoRAPipeline):
             self.pipeline.apply_request_lora(adapters)

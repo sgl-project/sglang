@@ -225,6 +225,10 @@ def _single_rank():
     with (
         patch(f"{_PIPELINE}.dist.get_rank", return_value=0),
         patch(f"{_PIPELINE}.get_replica_group", return_value=replica),
+        patch(
+            "sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token._request_lora_graph_key",
+            None,
+        ),
     ):
         yield
 
