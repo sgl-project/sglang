@@ -40,8 +40,7 @@ def cp_moe_fp8_transport_supported() -> bool:
     """Whether the parallel topology and MoE backend support the transport. A
     model resolves this once, before declaring its layers."""
     p = get_parallel()
-    runner = get_moe_runner_backend()
-    supported = (
+    return bool(
         p.enable_prefill_cp
         and p.enable_cp_tp_group_sharing
         and p.cp_strategy == "interleave"
@@ -56,11 +55,13 @@ def cp_moe_fp8_transport_supported() -> bool:
         and not p.enable_attn_tp_input_scattered
         and not layernorm_sp.layernorm_sp_enabled()
         and get_moe_a2a_backend().is_none()
-        and (runner.is_triton() or runner.is_deep_gemm())
+        and (
+            get_moe_runner_backend().is_triton()
+            or get_moe_runner_backend().is_deep_gemm()
+        )
         # The gather and the return are the equal-shard attention-CP pair.
         and resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL
     )
-    return supported
 
 
 def cp_moe_fp8_row_transport(bind=None) -> RowTransport:
