@@ -124,6 +124,17 @@ The `/generate` endpoint accepts the following parameters in JSON format. For de
 
 With `return_routed_experts`, a non-streaming request aborted while it holds no KV cache (queued, retracted or mid-chunk) returns no output tokens, no output logprobs and an empty `routed_experts`, because the routing of its earlier tokens is gone.
 
+### Scoring a response after a prompt
+
+For a standard `/generate` request with `return_logprob: true`, `logprob_start_len` can select a zero-based offset within the input tokens. The first entry in `meta_info.input_token_logprobs` is for the token at that offset and has a `null` logprob.
+
+To score response tokens supplied after a non-empty prompt in `input_ids`, set `logprob_start_len` to the prompt length in tokens minus one and skip the first entry in `meta_info.input_token_logprobs`. For example, with prompt IDs `[11, 12]` and response IDs `[21, 22]`:
+
+| `logprob_start_len` | First entry (null logprob) | Tokens with logprobs |
+| --- | --- | --- |
+| `2` | `21` | `22` |
+| `1` | `12` | `21`, `22` |
+
 ## Sampling parameters
 
 The object is defined at `sampling_params.py::SamplingParams`. You can also read the source code to find more arguments and docs.
