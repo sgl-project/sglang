@@ -86,6 +86,19 @@ def _rank_chunk_padding_loader(weight_loader, *, tp_size: int):
     checkpoint chunk to match aiter's assumption."""
 
     def loader(param, loaded_weight, weight_name, shard_id, expert_id, *args, **kw):
+        if expert_id is None and shard_id in ("w1", "w2", "w3"):
+            # A stacked tensor is padded expert by expert, as its own calls would be.
+            for expert_id in range(loaded_weight.shape[0]):
+                loader(
+                    param,
+                    loaded_weight[expert_id],
+                    weight_name,
+                    shard_id,
+                    expert_id,
+                    *args,
+                    **kw,
+                )
+            return
         if shard_id in ("w1", "w2", "w3") and loaded_weight.dim() == 2:
             # Intermediate axis: rows of w1/w3 (into half of w13), cols of w2.
             dim = 1 if shard_id == "w2" else 0
