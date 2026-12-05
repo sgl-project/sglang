@@ -438,7 +438,15 @@ class TestQsaTopkGvr2Dispatch(CustomTestCase):
         seen_widths: list[int] = []
         gvr2_widths: list[int] = []
 
-        def fake_prefill_relative(_q, _ck, _starts, _ends, width: int):
+        def fake_prefill_relative(
+            _q,
+            _ck,
+            _starts,
+            _ends,
+            width: int,
+            _score_scale=None,
+            _min_scored_len: int = 0,
+        ):
             seen_widths.append(width)
             return _FakeCudaTensor((rows, width), dtype=torch.float32)
 
