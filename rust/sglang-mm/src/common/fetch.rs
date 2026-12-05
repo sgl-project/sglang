@@ -189,9 +189,9 @@ pub fn fetch_with_policy(
     if src.starts_with("http://") || src.starts_with("https://") {
         return http_get(src, budget, policy);
     }
-    if src.starts_with("file://")
-        || src.starts_with('/') && policy.allow_local && std::path::Path::new(src).exists()
-    {
+    // Every JPEG's base64 starts "/9j/", so only an existing path is a file.
+    let path = std::path::Path::new(src);
+    if src.starts_with("file://") || path.is_absolute() && policy.allow_local && path.exists() {
         return fetch_local_with_policy(src, budget, policy);
     }
     if let Some(rest) = src.strip_prefix("data:") {
@@ -202,7 +202,17 @@ pub fn fetch_with_policy(
         return decode_base64_budgeted(encoded, budget);
     }
     // Python treats any other string as bare base64.
-    decode_base64_budgeted(src, budget)
+    decode_base64_budgeted(src, budget).map_err(|error| {
+        if !path.is_absolute() {
+            return error;
+        }
+        let hint = if policy.allow_local {
+            "no such file exists"
+        } else {
+            "local media files are not allowed"
+        };
+        format!("{error} (and {hint}: {src:.100})")
+    })
 }
 
 /// Reserve the maximum decoded size before allocating. The reservation is
@@ -404,6 +414,8 @@ mod tests {
             b"hello"
         );
         assert_eq!(fetch_bytes(&b64).unwrap(), b"hello");
+        // Every JPEG's base64 starts "/9j/"; with no such file it is base64.
+        assert_eq!(fetch_bytes("/9j/4A==").unwrap(), [0xFF, 0xD8, 0xFF, 0xE0]);
     }
 
     #[test]
@@ -414,7 +426,22 @@ mod tests {
     #[test]
     fn missing_file_fails() {
         assert!(fetch_bytes("file:///definitely/not/here.jpg").is_err());
-        assert!(fetch_bytes("/definitely/not/here.jpg").is_err());
+        let err = fetch_bytes("/definitely/not/here.jpg").err().unwrap();
+        assert!(
+            err.ends_with("(and no such file exists: /definitely/not/here.jpg)"),
+            "{err}"
+        );
+        let closed = MediaPolicy {
+            allow_local: false,
+            ..Default::default()
+        };
+        let err = fetch_with_policy("/dev/zero", &ByteBudget::new(1024), &closed)
+            .err()
+            .unwrap();
+        assert!(
+            err.ends_with("(and local media files are not allowed: /dev/zero)"),
+            "{err}"
+        );
     }
 
     #[test]
