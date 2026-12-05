@@ -15,6 +15,28 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestChecksumWithoutCuda(CustomTestCase):
+    def test_engram_mapped_addresses_survive_reset_and_reload(self):
+        """Reloading checkpoint weights must preserve both live mapping addresses."""
+        model = nn.Module()
+        model.npu_host_table = nn.Module()
+        table = model.npu_host_table
+        table.register_buffer("weight_bases", torch.tensor([4096]), persistent=False)
+        table.register_buffer("scale_bases", torch.tensor([8192]), persistent=False)
+        # A checkpoint buffer with the same leaf name still participates.
+        model.register_buffer("weight_bases", torch.tensor([123]))
+        checkpoint = {name: buf.clone() for name, buf in model.state_dict().items()}
+
+        with published_topology():
+            checker = WeightChecker(get_model=lambda: model)
+            checker.handle("reset_tensors", role="target")
+            model.load_state_dict(checkpoint)
+            self.assertEqual(table.weight_bases.item(), 4096)
+            self.assertEqual(table.scale_bases.item(), 8192)
+            for action in ("checksum", "raw_checksum"):
+                with self.subTest(action=action):
+                    result = checker.handle(action, role="target")
+                    self.assertEqual(set(result["checksums"]), {"weight_bases"})
+
     def test_checksum_does_not_require_cuda(self):
         """The checksum action must work on hosts without CUDA, e.g. TPU engines
         checked by an RL trainer after every weight update."""
