@@ -116,10 +116,17 @@ def duplicate_pad_mm_input_ids(
     input_ids: array,
     mm_inputs: MultimodalInputs,
     pad_input_ids_func: Callable[[array, MultimodalInputs], array],
+    *,
+    prefix_len: int = 0,
 ) -> array:
     """Validate and duplicate model-padded tokens for scheduler ownership."""
-    padded_ids = pad_input_ids_func(input_ids, mm_inputs)
+    # A session's saved prefix already contains the *previous* images' keys.
+    # Both the new media list and its offsets describe only the appended turn.
+    turn_ids = input_ids[prefix_len:] if prefix_len else input_ids
+    padded_ids = pad_input_ids_func(turn_ids, mm_inputs)
     assert_int64_array(padded_ids, "pad_input_ids result")
+    if prefix_len:
+        return input_ids[:prefix_len] + padded_ids
     # Preserve scheduler ownership: no-op models return the unpadded input,
     # and other models can retain the result in multimodal metadata.
     return padded_ids[:]
