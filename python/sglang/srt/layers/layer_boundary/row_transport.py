@@ -116,7 +116,8 @@ class TransportExit:
         try:
             self.scope.__enter__()
         except BaseException:
-            self.stream.transport = None
+            # A failed __enter__ does not call __exit__.
+            self._release()
             raise
         return self
 
@@ -124,11 +125,16 @@ class TransportExit:
         try:
             result = self.scope.__exit__(*exc)
         finally:
-            self.invocation.release()
-            self.stream.transport = None
+            self._release()
         if exc[0] is None and not self.used:
             raise RuntimeError("compute transport exited without finish")
         return result
+
+    def _release(self):
+        try:
+            self.invocation.release()
+        finally:
+            self.stream.transport = None
 
     def finish(self, output):
         if self.used:

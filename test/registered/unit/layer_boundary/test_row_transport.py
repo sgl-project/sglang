@@ -3,6 +3,7 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import test_declared_decoder_boundary as fixture
 import torch
@@ -41,6 +42,10 @@ class GatheredOperand(ComputeTransport):
             yield
         finally:
             self.events.append("exit")
+
+    def release(self):
+        self.input = None
+        self.events.append("release")
 
     def return_output(self, output):
         self.events.append("sum-return")
@@ -101,7 +106,7 @@ class TestRowTransport(unittest.TestCase):
         torch.testing.assert_close(hidden, source * 12 + 21)
         self.assertIs(batch.residual_stream.pending.update, PLAIN_ADD)
         self.assertIsNone(batch.residual_stream.transport)
-        self.assertEqual(events, ["enter", "sum-return", "exit"])
+        self.assertEqual(events, ["enter", "sum-return", "exit", "release"])
 
     def test_successful_scope_requires_finish_and_error_releases_invocation(self):
         for fails in (False, True):
@@ -119,7 +124,52 @@ class TestRowTransport(unittest.TestCase):
                             if fails:
                                 raise RuntimeError("compute failed")
                 self.assertIsNone(batch.residual_stream.transport)
-                self.assertEqual(events, ["enter", "exit"])
+                self.assertEqual(events, ["enter", "exit", "release"])
+
+    def test_scope_failure_releases_operand_and_detaches_invocation(self):
+        for failure in ("enter", "exit"):
+            with self.subTest(failure=failure):
+                events = []
+                parallel, stage = self.build(events)
+                batch = self.batch()
+                residual_batch.start(batch)
+                with fixture.planning(parallel):
+                    operand = stage.prepare(torch.ones(2, 4), batch)
+                    invocation = stage.transport_context(batch)
+                    scope = SimpleNamespace(__enter__=Mock(), __exit__=Mock())
+                    getattr(scope, "__" + failure + "__").side_effect = RuntimeError(
+                        "scope failed"
+                    )
+                    with patch.object(invocation, "scope", return_value=scope):
+                        with self.assertRaisesRegex(RuntimeError, "scope failed"):
+                            with stage.exit(batch) as output:
+                                output.finish(operand)
+                    self.assertIsNone(invocation.input)
+                    self.assertIsNone(batch.residual_stream.transport)
+                    self.assertEqual(events.count("release"), 1)
+                    if failure == "enter":
+                        scope.__exit__.assert_not_called()
+                        self.assertNotIn("sum-return", events)
+                    residual_batch.clear(batch)
+                    self.assertEqual(events.count("release"), 1)
+
+    def test_release_failure_does_not_leave_an_owned_transport(self):
+        events = []
+        parallel, stage = self.build(events)
+        batch = self.batch()
+        residual_batch.start(batch)
+        with fixture.planning(parallel):
+            operand = stage.prepare(torch.ones(2, 4), batch)
+            invocation = stage.transport_context(batch)
+            with patch.object(
+                invocation, "release", side_effect=RuntimeError("release failed")
+            ) as release:
+                with self.assertRaisesRegex(RuntimeError, "release failed"):
+                    with stage.exit(batch) as output:
+                        output.finish(operand)
+                self.assertIsNone(batch.residual_stream.transport)
+                residual_batch.clear(batch)
+                release.assert_called_once_with()
 
 
 if __name__ == "__main__":
