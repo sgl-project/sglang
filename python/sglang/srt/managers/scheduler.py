@@ -2713,6 +2713,10 @@ class Scheduler(
             return [local_error]
 
         world_size = torch.distributed.get_world_size(group=self.dp_tp_cpu_group)
+        if world_size == 1:
+            # all_gather_object still pickles and runs two collectives on a
+            # one-rank group, on the scheduler thread for every multimodal request.
+            return [local_error]
         errors = [None] * world_size
         torch.distributed.all_gather_object(
             errors,
