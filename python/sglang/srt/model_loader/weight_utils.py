@@ -105,13 +105,25 @@ _ROUTED_EXPERT_KEY_RE = re.compile(
 )
 
 
-def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
+def probe_routed_expert_weight_dtype(
+    model_path: str, weights_path: Optional[str] = None
+) -> Optional[str]:
     """Return the safetensors dtype string (e.g. ``F8_E4M3``, ``U8``) of one
     routed-expert weight tensor, or ``None`` if the checkpoint is remote or has
     no matching key. Reads only the safetensors header of the relevant shard.
+
+    ``weights_path`` is the RunAI object-storage URI when ``model_path`` is its
+    metadata-only cache; the shard header is then read from object storage.
     """
+    from sglang.srt.utils.runai_utils import (
+        is_runai_obj_uri,
+        list_safetensors,
+        read_safetensors_header,
+    )
+
     if not os.path.isdir(model_path):
         return None
+    remote = weights_path if weights_path and is_runai_obj_uri(weights_path) else None
 
     index_file = os.path.join(model_path, "model.safetensors.index.json")
     target_key = None
@@ -124,19 +136,26 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
         for k, shard in weight_map.items():
             if _ROUTED_EXPERT_KEY_RE.search(k):
                 target_key = k
-                target_shard_path = os.path.join(model_path, shard)
+                target_shard_path = os.path.join(remote or model_path, shard)
                 break
         if target_key is None:
             return None
     else:
-        shards = sorted(Path(model_path).glob("*.safetensors"))
+        shards = sorted(
+            list_safetensors(remote)
+            if remote
+            else Path(model_path).glob("*.safetensors")
+        )
         if not shards:
             return None
         target_shard_path = str(shards[0])
 
-    with open(target_shard_path, "rb") as f:
-        (header_len,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(header_len))
+    if remote:
+        header = read_safetensors_header(target_shard_path)
+    else:
+        with open(target_shard_path, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(header_len))
 
     if target_key is not None:
         meta = header.get(target_key)
