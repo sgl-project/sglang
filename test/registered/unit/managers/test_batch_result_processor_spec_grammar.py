@@ -32,7 +32,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class _FakeGrammar:
@@ -78,7 +78,6 @@ class _FakeBatch:
 def _make_processor() -> SchedulerBatchResultProcessor:
     return SchedulerBatchResultProcessor(
         is_generation=True,
-        disaggregation_mode=None,
         model_config=SimpleNamespace(
             think_end_ids=None,
             think_end_lookahead_id=None,
