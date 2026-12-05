@@ -167,6 +167,13 @@ class TestPDScaleChecks(CustomTestCase):
                 rows = _state_indices(scheduler, req, seq_len=10, start_idx=4)
                 self.assertEqual(rows.tolist(), [2, 3, 4])
 
+    def test_pd_rejects_fp4_draft_scales(self):
+        """A draft pool's FP4 KV is sent without its scales; PD must refuse."""
+        with self.assertRaisesRegex(ValueError, "speculative-draft-kv-cache-dtype"):
+            setup_state_kv_args(
+                KVArgs(), _static_storage(_pool()), draft_token_to_kv_pool=_pool()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
