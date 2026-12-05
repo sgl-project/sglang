@@ -35,7 +35,7 @@ from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
 from sglang.benchmark.utils import get_tokenizer, remove_prefix, set_ulimit
-from sglang.srt.utils.auth import admin_auth_headers
+from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=20 * 60 * 60)
 
@@ -145,7 +145,7 @@ async def async_request_openai_completions(
                             # NOTE: Some completion API might have a last
                             # usage summary response without a token so we
                             # want to check a token was generated
-                            if data["usage"] is not None and len(data["usage"]) > 0:
+                            if data.get("usage"):
                                 actual_prompt_len = data["usage"]["prompt_tokens"]
                                 actual_output_len = data["usage"]["completion_tokens"]
                                 continue
@@ -374,6 +374,133 @@ def calculate_metrics(
     return metrics, output_lens
 
 
+def get_sglang_dp_size(base_url: str, timeout: float = 10.0) -> int:
+    """Query an SGLang server's /server_info for the number of active DP ranks.
+
+    Returns 1 if the endpoint is unavailable or does not report multi-DP.
+    """
+    try:
+        response = requests.get(
+            f"{base_url}/server_info",
+            headers=bearer_auth_headers(os.environ.get("OPENAI_API_KEY")),
+            timeout=timeout,
+        )
+        if response.status_code != 200:
+            return 1
+        info = response.json()
+    except Exception:
+        return 1
+
+    internal_states = info.get("internal_states")
+    if isinstance(internal_states, list) and len(internal_states) > 0:
+        return len(internal_states)
+
+    dp_size = info.get("dp_size", 1)
+    attn_dp_size = info.get("attn_dp_size", 1)
+    resolved = max(
+        dp_size if isinstance(dp_size, int) else 1,
+        attn_dp_size if isinstance(attn_dp_size, int) else 1,
+    )
+    return resolved if resolved > 1 else 1
+
+
+def extract_gsp_shared_prefixes(
+    input_requests: SampleOutput,
+) -> List[Tuple[MsgContent, int, int]]:
+    """Extract one warmup prompt tuple (prefix, prompt_len, max_tokens=1) per GSP group.
+
+    Each generated-shared-prefix group formats prompts as
+    ``f"{system_prompt}\n\n{question}"``. Taking the common prefix across all
+    prompts in a group (trimmed to the last ``\n\n`` separator) primes only
+    the shared system prefix without caching any individual question suffix.
+    """
+    prefixes: List[Tuple[MsgContent, int, int]] = []
+    for group in input_requests:
+        if not group:
+            continue
+        first_prompt, first_len, _ = group[0]
+        if not isinstance(first_prompt, str):
+            prefixes.append((first_prompt, first_len, 1))
+            continue
+
+        if len(group) >= 2 and all(isinstance(p[0], str) for p in group):
+            prefix = os.path.commonprefix([p[0] for p in group])
+            if "\n\n" in prefix:
+                prefix = prefix.rsplit("\n\n", 1)[0] + "\n\n"
+            elif not prefix:
+                prefix = first_prompt
+        else:
+            prefix = (
+                first_prompt.rsplit("\n\n", 1)[0] + "\n\n"
+                if "\n\n" in first_prompt
+                else first_prompt
+            )
+        prefixes.append((prefix, first_len, 1))
+    return prefixes
+
+
+async def warmup_gsp_all_dp_ranks(
+    request_func,
+    input_requests: SampleOutput,
+    dp_size: int,
+    api_url: str,
+    model_id: str,
+    lora_name: str,
+    extra_request_body: Dict[str, Any],
+    tokenizer: PreTrainedTokenizerBase,
+    max_concurrency: Optional[int] = None,
+) -> None:
+    """Prime every GSP shared prefix on every DP rank via explicit routed_dp_rank.
+
+    All DP ranks run in parallel while each rank inserts groups in the same
+    deterministic order with ``max_tokens=1``. This avoids routing-dependent
+    cold ranks at measurement start and keeps per-rank LRU cache state aligned.
+    """
+    shared_prefixes = extract_gsp_shared_prefixes(input_requests)
+    if not shared_prefixes:
+        return
+
+    print(
+        f"Warming up {len(shared_prefixes)} shared prefix(es) across "
+        f"{dp_size} DP ranks..."
+    )
+    semaphore = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+
+    async def warm_rank(dp_rank: int) -> None:
+        # Throwaway queue: single-prompt warmup inputs never enqueue follow-up turns.
+        warmup_queue: asyncio.Queue = asyncio.Queue()
+        rank_extra_body = {**extra_request_body, "routed_dp_rank": dp_rank}
+        for group_idx, prefix_item in enumerate(shared_prefixes):
+            warmup_input = RequestFuncInput(
+                model=model_id,
+                prompts=[prefix_item],
+                api_url=api_url,
+                lora_name=lora_name,
+                extra_request_body=rank_extra_body,
+            )
+            if semaphore is None:
+                output = await request_func(
+                    request_func_input=warmup_input,
+                    queue=warmup_queue,
+                    tokenizer=tokenizer,
+                )
+            else:
+                async with semaphore:
+                    output = await request_func(
+                        request_func_input=warmup_input,
+                        queue=warmup_queue,
+                        tokenizer=tokenizer,
+                    )
+            if not output.success:
+                raise ValueError(
+                    f"GSP prefix warmup failed on DP rank {dp_rank} "
+                    f"(group {group_idx}): {output.error}"
+                )
+
+    await asyncio.gather(*(warm_rank(rank) for rank in range(dp_size)))
+    print(f"Multi-DP shared-prefix warmup completed across all {dp_size} DP ranks.")
+
+
 async def benchmark(
     backend: str,
     api_url: str,
@@ -388,6 +515,7 @@ async def benchmark(
     extra_request_body: Dict[str, Any],
     profile: bool,
     enable_shared_prefix: bool,
+    dp_size: Optional[int] = None,
 ):
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS[backend]
@@ -445,13 +573,53 @@ async def benchmark(
     # Check the states
     assert inputs_requests_queue.empty()
 
-    # Flush cache
-    if "sglang" in backend:
-        requests.post(
-            base_url + "/flush_cache", headers=admin_auth_headers(args.admin_api_key)
+    # Determine whether multi-DP GSP prefix priming should run. Single-DP
+    # (effective_dp_size == 1) and all non-GSP datasets keep the original
+    # flush-only behaviour unchanged.
+    effective_dp_size = 1
+    if (
+        "sglang" in backend
+        and args.dataset_name == "generated-shared-prefix"
+        and "routed_dp_rank" not in extra_request_body
+    ):
+        configured_dp = (
+            dp_size if dp_size is not None else getattr(args, "dp_size", None)
+        )
+        effective_dp_size = (
+            configured_dp if configured_dp is not None else get_sglang_dp_size(base_url)
         )
 
+    # Flush cache
+    if "sglang" in backend:
+        flush_kwargs: Dict[str, Any] = {
+            "headers": admin_auth_headers(args.admin_api_key)
+        }
+        if args.dataset_name == "generated-shared-prefix" and effective_dp_size > 1:
+            # Wait for the initial test prompt to finish retiring on every DP
+            # rank so /flush_cache clears all ranks cleanly before prefix warmup.
+            flush_kwargs["params"] = {"timeout": 30}
+        requests.post(base_url + "/flush_cache", **flush_kwargs)
+
     time.sleep(1.0)
+
+    # On multi-DP SGLang deployments, prime every GSP shared prefix on every DP
+    # rank after flushing so no rank enters the measurement window cold.
+    if (
+        "sglang" in backend
+        and args.dataset_name == "generated-shared-prefix"
+        and effective_dp_size > 1
+    ):
+        await warmup_gsp_all_dp_ranks(
+            request_func=request_func,
+            input_requests=input_requests,
+            dp_size=effective_dp_size,
+            api_url=api_url,
+            model_id=model_id,
+            lora_name=lora_name,
+            extra_request_body=extra_request_body,
+            tokenizer=tokenizer,
+            max_concurrency=max_concurrency,
+        )
 
     # Start profiler
     if profile:
@@ -784,6 +952,7 @@ def run_benchmark(args_: argparse.Namespace):
             extra_request_body=extra_request_body,
             profile=args.profile,
             enable_shared_prefix=args.enable_shared_prefix,
+            dp_size=getattr(args, "dp_size", None),
         )
     )
 
@@ -1016,6 +1185,17 @@ if __name__ == "__main__":
         default=256,
         help="Target length in tokens for outputs in generated-shared-prefix dataset",
     )
+    group.add_argument(
+        "--dp-size",
+        type=int,
+        default=None,
+        help="Number of data-parallel ranks on the target SGLang server. "
+        "For generated-shared-prefix on multi-DP deployments (dp_size > 1), "
+        "warmup primes every shared prefix on every DP rank via routed_dp_rank "
+        "after flushing the cache so all ranks start warm. When omitted, "
+        "dp_size is auto-detected from /server_info (defaulting to 1, which "
+        "keeps single-DP behaviour unchanged).",
+    )
     # videos specific
     parser.add_argument(
         "--max-frames",
@@ -1030,5 +1210,8 @@ if __name__ == "__main__":
         parser.error(
             "--enable-multiturn and --enable-shared-prefix cannot be set at the same time."
         )
+
+    if args.dp_size is not None and args.dp_size < 1:
+        parser.error("--dp-size must be >= 1.")
 
     run_benchmark(args)
