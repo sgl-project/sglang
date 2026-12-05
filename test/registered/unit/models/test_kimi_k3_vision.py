@@ -6,8 +6,10 @@ import torch
 from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
 )
+from sglang.srt.models import kimi_k3_vl
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
+    _resolve_mm_attention_backend,
     sdpa_varlen_attention,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -108,6 +110,50 @@ def test_flashinfer_cudnn_metadata_uses_bucketed_element_indptrs():
     assert torch.equal(metadata.packed_indptrs, expected_indptr.repeat(3))
     assert metadata.sequence_lengths.flatten().tolist() == [480, 720] + [0] * 6
     assert metadata.flashinfer_max_seqlen == 4096
+
+
+@pytest.mark.parametrize(
+    (
+        "device_type",
+        "capability",
+        "is_hip",
+        "max_seqlen",
+        "total_tokens",
+        "fa4_available",
+        "expected",
+    ),
+    [
+        ("cuda", (10, 0), False, 256, 256, True, "fa4"),
+        ("cuda", (10, 7), False, 256, 256, True, "fa4"),
+        ("cuda", (10, 0), False, 256, 256, False, "sdpa"),
+        ("cuda", (10, 3), False, 256, 256, True, "triton_attn"),
+        ("cuda", (10, 3), False, 2048, 2048, True, "fa4"),
+        ("cuda", (10, 3), True, 2048, 2048, True, "sdpa"),
+        ("cuda", (9, 0), False, 2048, 2048, True, "sdpa"),
+        ("cpu", (10, 0), False, 2048, 2048, True, "sdpa"),
+    ],
+)
+def test_resolve_mm_attention_backend_sm10x(
+    monkeypatch,
+    device_type,
+    capability,
+    is_hip,
+    max_seqlen,
+    total_tokens,
+    fa4_available,
+    expected,
+):
+    """Auto backend selects FA4 on SM10x (keeping SM103 small-workload Triton) and SDPA on HIP/CPU/non-SM10x."""
+    monkeypatch.setattr(kimi_k3_vl, "_is_hip", is_hip)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
+    actual = _resolve_mm_attention_backend(
+        "auto",
+        max_seqlen=max_seqlen,
+        total_tokens=total_tokens,
+        device=torch.device(device_type),
+        fa4_available=fa4_available,
+    )
+    assert actual == expected
 
 
 if __name__ == "__main__":
