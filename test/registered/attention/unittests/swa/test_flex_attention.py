@@ -1,0 +1,135 @@
+import unittest
+
+import torch
+
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    DenseAttentionCase,
+    make_swa_no_prefix_input_config_cases,
+    make_swa_prefix_input_config_cases,
+    run_dense_attention_case,
+)
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
+class TestFlexSWAAttentionBackendCorrectness(CustomTestCase):
+    # Regression test for sglang#54291: TorchFlexAttnBackend ignored
+    # layer.sliding_window_size, so Gemma-3 prompts longer than the
+    # 1,024-token window silently attended to out-of-window keys.
+    CASES = (
+        make_swa_no_prefix_input_config_cases("flex_attention")
+        + make_swa_prefix_input_config_cases("flex_attention")
+        + (
+            DenseAttentionCase(
+                name="swa_decode_window_edges",
+                backend="flex_attention",
+                forward_mode=ForwardMode.DECODE,
+                num_heads=4,
+                num_kv_heads=4,
+                page_size=16,
+                prefix_lens=(3, 4, 5),
+                sliding_window_size=4,
+            ),
+            DenseAttentionCase(
+                name="swa_gqa_decode_window_edges",
+                backend="flex_attention",
+                forward_mode=ForwardMode.DECODE,
+                num_heads=4,
+                num_kv_heads=2,
+                page_size=16,
+                prefix_lens=(3, 4, 5),
+                sliding_window_size=4,
+            ),
+        )
+    )
+    # Eager runner-mode cases mirroring `swa/test_torch_native.py`.
+    # `flex_attention` has no CUDA-graph hooks, so the eager path is the
+    # only runner mode worth exercising. Cases pick up the SWA window
+    # via `sliding_window_size`.
+    RUNNER_EAGER_CASES = (
+        DenseAttentionCase(
+            name="runner_eager_swa_decode_window_edges",
+            backend="flex_attention",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(3, 4, 5),
+            sliding_window_size=4,
+        ),
+        DenseAttentionCase(
+            name="runner_eager_swa_extend_within_window",
+            backend="flex_attention",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(0,),
+            extend_lens=(3,),
+            sliding_window_size=4,
+        ),
+        DenseAttentionCase(
+            name="runner_eager_swa_gqa_decode_window_edges",
+            backend="flex_attention",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=16,
+            prefix_lens=(3, 4, 5),
+            sliding_window_size=4,
+        ),
+    )
+
+    def test_projected_swa_attention_cases(self):
+        for case in self.CASES:
+            with self.subTest(case=case.name, backend=case.backend):
+                run_dense_attention_case(self, case)
+
+    def test_runner_mode_eager_cases(self):
+        for case in self.RUNNER_EAGER_CASES:
+            with self.subTest(case=case.name, backend=case.backend):
+                run_dense_attention_case(self, case)
+
+    # Layout-robustness. See dense/test_triton.py for the rationale.
+    # Flex attention builds the mask from logical positions, so it's
+    # robust to all non-tidy layouts.
+    LAYOUT_ROBUSTNESS_CASES = (
+        DenseAttentionCase(
+            name="layout_swa_extend_within_window",
+            backend="flex_attention",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=8,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(8, 16),
+            extend_lens=(8, 16),
+            sliding_window_size=12,
+        ),
+        DenseAttentionCase(
+            name="layout_swa_decode_page_boundary",
+            backend="flex_attention",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=8,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(15, 16, 17),
+            sliding_window_size=12,
+        ),
+    )
+
+    def test_layout_robustness_cases(self):
+        for case in self.LAYOUT_ROBUSTNESS_CASES:
+            for layout in ("interleaved_pages", "non_monotonic_extend"):
+                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
+                    continue
+                with self.subTest(case=case.name, layout=layout):
+                    run_dense_attention_case(self, case, loc_layout=layout)
+
+
+if __name__ == "__main__":
+    unittest.main()
