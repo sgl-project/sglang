@@ -3,7 +3,7 @@ import unittest
 from array import array
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -39,6 +39,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
+from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 
@@ -480,6 +481,60 @@ class TestRunningReqsHooks(CustomTestCase):
             s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
 
         self.assertEqual(asked, [True, False])
+
+    def test_a_session_turn_needs_no_free_row_for_its_parked_one(self):
+        """With every row taken, a streaming-session turn runs on the row its
+        session parked, so it must not preempt anyone for a row."""
+        for parked in (True, False):
+            with self.subTest(parked=parked):
+                asked = []
+
+                class _Adder(PrefillAdder):
+                    preempts_by_demand = True
+
+                    def __init__(self, *_, **__):
+                        self.can_run_list = []
+                        self.preempt_list = []
+                        self.preempt_aborted = []
+
+                    def budget_state(self):
+                        return AddReqResult.CONTINUE
+
+                    def preempt_before_matching(self, req, request_retirer):
+                        return True
+
+                    def preempt_after_matching(
+                        self, req, request_retirer, *, needs_row, **_
+                    ):
+                        asked.append(needs_row)
+                        raise _PassSeen
+
+                s = _scheduler()
+                turn = _waiting_req()
+                turn.session = SimpleNamespace(streaming=True, session_id="s")
+                turn.to_finish = None
+                _prepare_preempting_pass(s, _Adder, [turn])
+                session = StreamingSession(cache=None)
+                if parked:
+                    session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
+                s.tree_cache = SimpleNamespace(buffer_pipeline=None, session=session)
+                # No row is free: only rows requests already hold count.
+                s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: (
+                    num_held_rows
+                )
+                running = _req("r")
+                move([running], s.running_reqs)
+
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler.UnifiedRadixCache",
+                        SimpleNamespace,
+                    ),
+                    self.assertRaises(_PassSeen),
+                ):
+                    s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
+
+                self.assertEqual(asked, [not parked])
 
     def _assert_preempted_victim_requeued(self, *, free_rows):
         s = _scheduler()

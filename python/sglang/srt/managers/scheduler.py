@@ -5325,6 +5325,10 @@ class Scheduler(
             if self.enable_priority_preemption and adder.preempts_by_demand:
                 # An earlier release may have freed more rows than were taken since.
                 running_batch.batch_is_full = False
+                # A session turn borrows its parked row, so preempt no one for one.
+                num_held_rows += isinstance(
+                    self.tree_cache, UnifiedRadixCache
+                ) and self.tree_cache.session.will_lend_record(req)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
