@@ -358,6 +358,9 @@ impl SglangService for GrpcService {
             Ok(HealthStatus::Stalled) => Err(Status::unavailable(
                 "no scheduler output within the health-check timeout",
             )),
+            Ok(HealthStatus::ThreadPanicked) => {
+                Err(Status::unavailable("a server thread exited on a panic"))
+            }
             Ok(HealthStatus::Draining) => {
                 Err(Status::unavailable("server is draining before shutdown"))
             }
@@ -1478,11 +1481,13 @@ mod tests {
     use crate::message::request::{GenerateRequest, Request as RuntimeRequest, RequestKind};
     use crate::message::response::{ChunkEvent, ResponseItem, ResponseSink};
     use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
+    use crate::utils::threads::ThreadPanics;
 
     struct Harness {
         service: GrpcService,
         intake_rx: flume::Receiver<TmEvent>,
         abort_rx: flume::Receiver<AbortSource>,
+        thread_panics: Arc<ThreadPanics>,
     }
 
     #[tokio::test]
@@ -1903,12 +1908,14 @@ mod tests {
         ) -> Self {
             let (intake_tx, intake_rx) = flume::unbounded();
             let (abort_tx, abort_rx) = flume::unbounded();
+            let thread_panics = Arc::new(ThreadPanics::default());
             let core = CoreHandle::new(
                 intake_tx,
                 abort_tx,
                 CoreConfig {
                     response_capacity,
                     response_activity: Default::default(),
+                    thread_panics: thread_panics.clone(),
                     startup_ready,
                     is_disaggregation: server_args.disaggregation_mode
                         != crate::message::config::DisaggregationMode::Null,
@@ -1926,6 +1933,7 @@ mod tests {
                 service: GrpcService::for_test(core, preferred, incremental, response_timeout),
                 intake_rx,
                 abort_rx,
+                thread_panics,
             }
         }
 
@@ -2318,6 +2326,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 1,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -2386,6 +2395,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 2,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -2553,10 +2563,11 @@ mod tests {
         assert_eq!(intake.request.sampling_params.top_p, 1.0);
     }
 
-    /// `HealthCheck` is `/health_generate`: not ready and stalled are both
-    /// UNAVAILABLE, and the stalled probe is a real generation submission.
+    /// `HealthCheck` is `/health_generate`: not ready, stalled and a runtime
+    /// thread's death by panic are all UNAVAILABLE, and the stalled probe is
+    /// a real generation submission.
     #[tokio::test]
-    async fn health_check_reports_not_ready_and_stalled_as_unavailable() {
+    async fn health_check_reports_not_ready_stalled_and_panicked_as_unavailable() {
         let not_ready = Harness::build(
             1,
             false,
@@ -2582,6 +2593,18 @@ mod tests {
         assert_eq!(error.code(), Code::Unavailable);
         let probe = stalled.next_generation().await;
         assert_eq!(probe.request.input_ids.as_deref(), Some(&[0][..]));
+
+        let panicked = Harness::new(1, false, Duration::from_secs(1));
+        panicked
+            .thread_panics
+            .record_thread_death("test-pool", &"injected panic");
+        let error = panicked
+            .service
+            .health_check(Request::new(api::HealthCheckRequest {}))
+            .await
+            .expect_err("a panicked server must not report healthy");
+        assert_eq!(error.code(), Code::Unavailable);
+        assert!(panicked.intake_rx.try_recv().is_err());
     }
 
     fn bearer_request<T>(body: T, bearers: &[&str]) -> Request<T> {
@@ -2844,6 +2867,7 @@ mod tests {
             service,
             intake_rx,
             abort_rx: _,
+            thread_panics: _,
         } = Harness::build(
             1,
             false,
@@ -2894,6 +2918,7 @@ mod tests {
             service,
             intake_rx,
             abort_rx: _,
+            thread_panics: _,
         } = Harness::new(1, false, Duration::from_secs(1));
         let mut ids = Vec::new();
         for _ in 0..2 {

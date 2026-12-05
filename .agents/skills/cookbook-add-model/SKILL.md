@@ -229,6 +229,9 @@ diff; Docker mode wraps in `docker run` with the right image; multi-node cells e
 hints + `--nnodes N`; cURL resolves the model name; the NEW badge shows on the new page
 and is gone from same-vendor siblings; the homepage card points to the new model.
 
+**Day-0:** if the model PR is not on `main` yet, add the model to `BRANCH_ONLY_CLI_MODES` in
+`test/registered/unit/cli/test_serve_backends.py`; the model PR removes it.
+
 ## Phase 4 — Interactive testing
 
 The user deploys each cell, runs the benches, and pastes results; you fill the data:

@@ -1406,6 +1406,8 @@ impl ServerArgs {
             )
             .map_err(|e| format!("invalid preferred_sampling_params: {e}"))?;
         }
+        // A malformed media byte budget stops startup, not the first media request.
+        sglang_mm::driver::max_request_bytes()?;
         Ok(())
     }
 
