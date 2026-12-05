@@ -123,6 +123,7 @@ def _marlin_route(
     E: tl.constexpr,
     E_POW2: tl.constexpr,
     BSM: tl.constexpr,
+    BSM_POW2: tl.constexpr,
     BLOCKS: tl.constexpr,
 ):
     experts = tl.arange(0, E_POW2)
@@ -139,30 +140,40 @@ def _marlin_route(
     start = tl.sum(tl.where(experts[None, :] == expert[:, None], starts[None, :], 0), 1)
     count = tl.sum(tl.where(experts[None, :] == expert[:, None], counts[None, :], 0), 1)
     offset = tl.load(Offsets + expert, valid, other=0)
-    slots = tl.arange(0, BSM)
+    slots = tl.arange(0, BSM_POW2)
+    in_block = slots[None, :] < BSM
     local = (b - start)[:, None] * BSM + slots[None, :]
-    used = valid[:, None] & (local < count[:, None])
+    used = valid[:, None] & (local < count[:, None]) & in_block
     ids = offset[:, None] + local
     if Dst2Src is not None:
         ids = tl.load(Dst2Src + ids, used, other=0)
     ids = tl.where(used, ids, rows)
-    tl.store(SortedIds + b[:, None] * BSM + slots[None, :], ids, in_range[:, None])
+    tl.store(
+        SortedIds + b[:, None] * BSM + slots[None, :], ids, in_range[:, None] & in_block
+    )
     if tl.program_id(0) == 0:
         tl.store(NumPadded, total * BSM)
 
 
 def route(counts, offsets, rows, tokens, dst2src=None, block_size=None):
     """Marlin block routing for the local experts' rows in [offsets[0], offsets[-1])
-    of the expert-sorted order; with dst2src, the routed ids are source positions."""
+    of the expert-sorted order; with dst2src, the routed ids are source positions.
+    block_size may be any size, not only a power of 2."""
     experts = counts.numel()
     block_size = block_size or _block_size(min(tokens, rows) / experts)
+    block_pow2 = triton.next_power_of_2(block_size)
     max_blocks = triton.cdiv(rows, block_size) + experts
     sorted_ids = torch.empty(
         max_blocks * block_size, dtype=torch.int32, device=counts.device
     )
     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=counts.device)
     num_padded = torch.empty(1, dtype=torch.int32, device=counts.device)
-    blocks = min(ROUTE_BLOCKS, triton.next_power_of_2(max_blocks))
+    # Blocks above 64 rows keep a program at the 64-row block's ROUTE_BLOCKS x 64 slots.
+    blocks = min(
+        ROUTE_BLOCKS,
+        ROUTE_BLOCKS * 64 // block_pow2,
+        triton.next_power_of_2(max_blocks),
+    )
     _marlin_route[(triton.cdiv(max_blocks, blocks),)](
         counts,
         offsets,
@@ -175,6 +186,7 @@ def route(counts, offsets, rows, tokens, dst2src=None, block_size=None):
         experts,
         triton.next_power_of_2(experts),
         block_size,
+        block_pow2,
         blocks,
     )
     return sorted_ids, expert_ids, num_padded, block_size
