@@ -18,6 +18,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.latent_preparation_av import (
     LTX2AVLatentPreparationStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.reference_encoding import (
+    LTX2ReferenceEncodingStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.text_connector import (
     LTX2TextConnectorStage,
 )
@@ -35,6 +38,7 @@ __all__ = [
     "LTX2DenoisingStage",
     "LTX2HalveResolutionStage",
     "LTX2LoRASwitchStage",
+    "LTX2ReferenceEncodingStage",
     "LTX2RefinementStage",
     "LTX2TextConnectorStage",
     "LTX2UpsampleStage",
