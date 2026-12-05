@@ -1,4 +1,6 @@
-from unittest.mock import MagicMock, patch
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -14,10 +16,15 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     IpcA2AMultiState,
     _PipelinePool,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+    TpPeerPartials,
+    staged_partials,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 _IPC = "sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a"
 _MULTI = f"{_IPC}_multi"
+_TP = "sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial"
 
 # ipc_a2a_ready() only sets up the transport on CUDA. Elsewhere the platform may
 # lack is_full_nvlink and torch may lack the accelerator allocator-settings API.
@@ -212,3 +219,113 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         _PipelinePool(state, torch.bfloat16, 8, 8, 2)
     # flags, timeout flag, staging, pipeline receive/output boxes and counters
     assert [any(t is s for s in shareable) for t in exported] == [True] * 7
+
+
+@requires_cuda
+@pytest.mark.parametrize("nvlink", [False, True])
+def test_tp_peer_partials_push_mode_follows_nvlink_topology(monkeypatch, nvlink):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1")
+    state = TpPeerPartials()
+    shareable, exported = [], []
+
+    def shareable_zeros(*shape, dtype):
+        t = torch.zeros(*shape, dtype=dtype)
+        shareable.append(t)
+        return t
+
+    def open_peer(t, group, rank):
+        exported.append(t)
+        return torch.zeros_like(t)
+
+    main = MagicMock(name="main")
+    with (
+        patch(f"{_TP}.dist.get_world_size", return_value=2),
+        patch(f"{_TP}.dist.get_rank", return_value=0),
+        patch(f"{_TP}.dist.all_reduce"),
+        patch(f"{_TP}.torch.cuda.current_device", return_value=0),
+        patch(f"{_TP}._member_devices", return_value=[0, 1]),
+        patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
+        patch(f"{_TP}._StreamMemOps"),
+        patch(f"{_TP}.torch.tensor", return_value=SimpleNamespace(item=lambda: 1)),
+        patch("ctypes.CDLL"),
+        patch(f"{_TP}._peer_signal_delivered", return_value=True),
+        patch(
+            f"{_TP}.current_platform.is_full_nvlink", return_value=nvlink
+        ) as topology,
+        patch(f"{_TP}.ipc_shareable_zeros", side_effect=shareable_zeros),
+        patch(f"{_TP}._open_peer", side_effect=open_peer),
+        patch(
+            f"{_TP}.torch.empty",
+            side_effect=lambda *s, dtype, device: torch.zeros(*s, dtype=dtype),
+        ),
+        patch(f"{_TP}.torch.cuda.synchronize"),
+        patch(f"{_TP}.torch.cuda.current_stream", return_value=main),
+        patch(f"{_TP}.torch.cuda.Stream", return_value=MagicMock(name="copy")),
+    ):
+        state.init(SimpleNamespace(device_group=object()))
+        state.next_slot(8, torch.bfloat16)
+        state.publish_and_wait()
+
+    topology.assert_called_once_with([1, 3])
+    assert (state.copy_stream is not None) is (not nvlink)
+    assert len(state.buffers[torch.bfloat16]) == (2 if nvlink else 3)
+    assert len(exported) == 2 and all(any(t is s for s in shareable) for t in exported)
+    state.memops.write.assert_called_once_with(
+        main if nvlink else state.copy_stream, state.peer_flag, 1
+    )
+    state.memops.wait.assert_called_once_with(main, state.flag, 1)
+
+
+def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
+    dim, cap_rows = 4, 11
+    state = TpPeerPartials()
+    state.inited, state.flag, state.peer_flag = True, object(), object()
+    state.memops, state.copy_stream = MagicMock(), MagicMock(name="copy")
+    bufs = (
+        torch.zeros(2, cap_rows * dim, dtype=torch.bfloat16),
+        torch.full((2, cap_rows * dim), -1.0, dtype=torch.bfloat16),
+        torch.zeros(2, cap_rows * dim, dtype=torch.bfloat16),
+    )
+    state.buffers[torch.bfloat16] = bufs
+    chunks: list[int] = []
+    layer = SimpleNamespace(
+        tp_size=2,
+        reduce_results=True,
+        tp_group=None,
+        supports_partial_into=lambda _: True,
+        partial_into=lambda rows, out: (chunks.append(rows.shape[0]), out.copy_(rows)),
+    )
+    ev = object()
+    main = MagicMock(name="main")
+    main.record_event.return_value = ev
+
+    with (
+        patch(f"{_TP}.TP_PEER_PARTIALS", state),
+        patch(f"{_TP}._PUSH_CHUNK_BYTES", 24),
+        patch.object(state, "ready", return_value=True),
+        patch(f"{_TP}.torch.cuda.current_stream", return_value=main),
+        patch(
+            f"{_TP}.torch.cuda.stream", side_effect=lambda _: nullcontext()
+        ) as stream_ctx,
+    ):
+        empty = torch.empty(0, dim, dtype=torch.bfloat16)
+        assert staged_partials(layer, empty, empty) is None and state.calls == 0
+
+        for seq, (nrows, want_chunks) in enumerate(((2, [2]), (11, [4, 4, 3])), 1):
+            chunks.clear()
+            state.memops.reset_mock()
+            state.copy_stream.reset_mock()
+            stream_ctx.reset_mock()
+            x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim)
+            mine, recv = staged_partials(layer, x, x)
+            slot = seq & 1
+            assert chunks == want_chunks and torch.equal(mine, x)
+            assert torch.equal(bufs[2][slot, : x.numel()].view(nrows, dim), x)
+            assert recv.data_ptr() == bufs[1][slot, : x.numel()].data_ptr()
+            n = len(want_chunks)
+            assert state.copy_stream.wait_event.call_args_list == [call(ev)] * n
+            assert stream_ctx.call_args_list == [call(state.copy_stream)] * n
+            state.memops.write.assert_called_once_with(
+                state.copy_stream, state.peer_flag, seq
+            )
+            state.memops.wait.assert_called_once_with(main, state.flag, seq)
