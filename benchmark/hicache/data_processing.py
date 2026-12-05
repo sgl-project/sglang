@@ -50,6 +50,7 @@ def common_filter_chat(
     input_tokens = 0
     output_tokens = 0
     while l < num_requests:
+        start_count = l
         for i in range(len(new_dataset)):
             if l == num_requests:
                 break
@@ -85,6 +86,10 @@ def common_filter_chat(
             if len(processed) != 0:
                 filtered_dataset.append(processed)
                 l += 1
+        if l == start_count:
+            raise ValueError(
+                "No conversations match the HiCache benchmark dataset filters."
+            )
 
     print(f"#Input tokens: {input_tokens}")
     print(f"#Output tokens: {output_tokens}")
