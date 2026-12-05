@@ -30,7 +30,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
-register_cuda_ci(est_time=240, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=48, stage="base-c", runner_config="4-gpu-b200")
 
 IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
@@ -66,7 +66,7 @@ class TestFlashinferDispatcher(CustomTestCase):
         parallel = dict(tp_size=world_size, ep_size=world_size, attn_dp_size=world_size)
         server_args = ServerArgs(model_path="dummy", **parallel)
         server_args.moe_runner_backend = "flashinfer_cutlass"
-        server_args.moe_a2a_backend = "flashinfer"
+        server_args.moe_a2a_backend = "flashinfer_nvlink_one_sided"
         cls.server_args = server_args
         set_global_server_args_for_scheduler(server_args)
         publish(server_args, role="scheduler")

@@ -7,7 +7,6 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
-    EvictParams,
     IncLockRefResult,
     InsertResult,
     MatchPrefixParams,
@@ -18,6 +17,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_TOKEN
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
@@ -34,7 +34,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 class FullComponent(TreeComponent):
     component_type = ComponentType.FULL
     family = TREE_TOKEN
+    # A Full host lock is a segment; its boundary moves with the inserted prefix.
+    split_boundary_keys = ("host_uuid",)
 
     def __init__(self, cache, params, slot):
         super().__init__(cache, params, slot)
@@ -58,6 +60,8 @@ class FullComponent(TreeComponent):
             if cache.enable_session_radix_cache
             else None
         )
+        # Kept across one eviction walk; without session refs no priority changes mid-walk.
+        self._host_eviction_heap: Optional[list] = None
 
     def _ensure_eviction_strategy(self) -> None:
         if self.session_ref_eviction_strategy is None:
@@ -144,31 +148,6 @@ class FullComponent(TreeComponent):
             )
         return result
 
-    def redistribute_on_node_split(
-        self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
-    ):
-        ct = self.component_type
-        new_parent.component_data[ct].lock_ref = child.component_data[ct].lock_ref
-        new_parent.component_data[ct].session_ref = child.component_data[ct].session_ref
-        child_cd = child.component_data[ct]
-        new_parent.component_data[ct].host_lock_ref = child_cd.host_lock_ref
-        # A Full host lock starts as a one-node segment. Splitting that node
-        # extends the segment through the inserted prefix, so its boundary
-        # moves to the prefix's older edge just like the SWA segment boundary.
-        host_uuid = child_cd.metadata.pop("host_uuid", None)
-        if host_uuid is not None:
-            new_parent.component_data[ct].metadata["host_uuid"] = host_uuid
-        assert new_parent.component_data[ct].session_ids is None
-        split_len = len(new_parent.key)
-        if child_cd.value is not None:
-            new_parent.component_data[ct].value = child_cd.value[:split_len].clone()
-            child_cd.value = child_cd.value[split_len:].clone()
-        if child_cd.host_value is not None:
-            new_parent.component_data[ct].host_value = child_cd.host_value[
-                :split_len
-            ].clone()
-            child_cd.host_value = child_cd.host_value[split_len:].clone()
-
     def evict_component(
         self,
         node: UnifiedTreeNode,
@@ -246,6 +225,14 @@ class FullComponent(TreeComponent):
     def _evict_device_end(self) -> None:
         self._evict_device_heap = []
         self._evict_device_last_node = None
+        self._host_eviction_heap = None
+
+    def on_host_leaf_added(self, node: UnifiedTreeNode) -> None:
+        if self._host_eviction_heap is not None:
+            heapq.heappush(
+                self._host_eviction_heap,
+                (self.session_ref_eviction_strategy(node), node),
+            )
 
     def drive_host_eviction(
         self,
@@ -257,27 +244,30 @@ class FullComponent(TreeComponent):
     ) -> None:
         """Evict host leaves to free KV host pool space."""
         self._ensure_eviction_strategy()
-        heap = [
-            (self.session_ref_eviction_strategy(n), n)
-            for n in self.tree_core.evictable_host_leaves
-        ]
-        heapq.heapify(heap)
+        if tracker[self.component_type] >= num_tokens:
+            return
+        if self._host_eviction_heap is None:
+            self._host_eviction_heap = [
+                (self.session_ref_eviction_strategy(n), n)
+                for n in self.tree_core.evictable_host_leaves
+            ]
+            heapq.heapify(self._host_eviction_heap)
+        heap = self._host_eviction_heap
         ct = self.component_type
-        while tracker[ct] < num_tokens and heap:
-            _, x = heapq.heappop(heap)
-            if x not in self.tree_core.evictable_host_leaves:
-                continue
-            self.tree_core._evict_host_leaf(
-                x, tracker, device_frees, host_frees, cache_actions=cache_actions
-            )
-            if (
-                x.parent is not None
-                and x.parent in self.tree_core.evictable_host_leaves
-            ):
-                heapq.heappush(
-                    heap,
-                    (self.session_ref_eviction_strategy(x.parent), x.parent),
+        try:
+            while tracker[ct] < num_tokens and heap:
+                _, x = heapq.heappop(heap)
+                if x not in self.tree_core.evictable_host_leaves:
+                    continue
+                self.tree_core._evict_host_leaf(
+                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
                 )
+        finally:
+            if not (
+                self.is_evict_device_ongoing
+                and not self.tree_core.enable_session_radix_cache
+            ):
+                self._host_eviction_heap = None
 
     def acquire_component_lock(
         self,
@@ -504,9 +494,8 @@ class FullComponent(TreeComponent):
         if phase == LinkerTransferPhase.LOAD:
             storage, sub_pool = self.storage_and_sub_pool()
             num_tokens = len(keys) * self.cache.page_size
-            shortfall = max(0, num_tokens - storage.available_units(sub_pool))
-            if shortfall:
-                self.cache.evict(EvictParams(num_tokens=shortfall))
+            if not storage.units_fit(sub_pool, num_tokens):
+                self.cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
             slots = storage.take_units(sub_pool, num_tokens)
             if slots is None:
                 return None
