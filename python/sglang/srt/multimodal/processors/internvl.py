@@ -729,6 +729,9 @@ class InternVLProcessor(BaseMultimodalProcessor):
         return MultimodalProcessorOutput(
             input_ids=input_ids,
             mm_items=items,
+            # With InternLM2, reusing [A] for [A, A] can change the second
+            # answer. Keep multi-image prompts in their ordered media namespace.
+            has_causal_image_positions=len(items) <= 1,
             im_start_id=self.img_start_token_id,
             im_end_id=self.img_end_token_id,
             im_token_id=self.img_context_token_id,

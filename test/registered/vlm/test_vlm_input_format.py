@@ -273,6 +273,9 @@ class TestQwenVLUnderstandsImage(VLMInputTestBase, CustomTestCase):
         )
         red = Image.new("RGB", (224, 224), "red")
         blue = Image.new("RGB", (224, 224), "blue")
+        image_start = self.processor.tokenizer(prompt).input_ids.index(
+            self.processor.image_token_id
+        )
         params = dict(temperature=0.0, max_new_tokens=16)
         # cover identical hints and distinct hints with the same legacy low bits
         for blue_hash in ("7", "40000007"):
@@ -307,8 +310,11 @@ class TestQwenVLUnderstandsImage(VLMInputTestBase, CustomTestCase):
                 self.assertIn("blue", cold_blue["text"].lower())
                 self.assertEqual(warm_blue["text"], cold_blue["text"])
                 self.assertEqual(warm_red["text"], red_output["text"])
-                self.assertEqual(warm_blue["meta_info"]["cached_tokens"], 0)
-                self.assertGreater(warm_red["meta_info"]["cached_tokens"], 0)
+                # Different images may share the text before the first image token.
+                self.assertLessEqual(
+                    warm_blue["meta_info"]["cached_tokens"], image_start
+                )
+                self.assertGreater(warm_red["meta_info"]["cached_tokens"], image_start)
 
     @classmethod
     def _init_visual(cls):
