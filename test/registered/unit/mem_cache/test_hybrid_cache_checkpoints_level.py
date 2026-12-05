@@ -588,7 +588,6 @@ class _DecodeSessionDriver:
         self._next_output_token = 100_000
         self.processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=None,
             model_config=SimpleNamespace(
                 think_end_ids=None, self_opened_think_start_ids=None
             ),
