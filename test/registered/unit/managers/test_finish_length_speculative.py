@@ -179,6 +179,31 @@ class TestSpecOvershootCacheLen(CustomTestCase):
         with get_context().override_server_args(strip_thinking_cache=False):
             self.assertEqual(req.owned_kv_len(), req.kv.kv_committed_len)
 
+    def test_prompt_only_decode_radix_cache_owns_only_the_prompt(self):
+        """Decode-computed output KV goes back as overallocated, running or finished."""
+        req = _make_req([10, 11, 12, EOS_ID], max_new_tokens=100)
+        req.kv.kv_committed_len = len(req.origin_input_ids) + 3
+        prompt_only = get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+        )
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        req.kv.kv_committed_len = len(req.origin_input_ids) + len(req.output_ids)
+        req.update_finish_state(new_accepted_len=4)
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        with get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+        ):
+            self.assertEqual(
+                req.owned_kv_len(), len(req.origin_input_ids) + len(req.output_ids)
+            )
+
 
 def _commit_steps(steps, *, max_new_tokens, ignore_eos):
     """Commit each step's accepted tokens until the request finishes."""
