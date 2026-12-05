@@ -1,7 +1,7 @@
 import concurrent.futures
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from sglang.srt import runtime_context as rc  # noqa: E402
 from sglang.srt.disaggregation import role_switch  # noqa: E402
@@ -65,6 +65,208 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.metrics_reporter = SimpleNamespace(prefill_busy_clock=PrefillBusyClock())
         s.total_prefill_busy_us = 0
         return s
+
+    def _staging_scheduler(self, mode, captured=True):
+        s = self._scheduler(mode)
+        s.device = "cuda"
+        s.tp_worker.get_decode_cuda_graph_bs.return_value = [1] if captured else []
+        manager = SimpleNamespace(
+            supports_role_switch=True,
+            enable_staging=True,
+            engine=SimpleNamespace(supports_session_refresh=True),
+            _staging_unsafe_reason=None,
+            check_staging_role_switch_ready=MagicMock(return_value=None),
+            staging_size_bytes_for_role=MagicMock(
+                side_effect=lambda role, mb: (mb if role == "decode" else 8) * 1024**2
+            ),
+        )
+        s.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=manager)
+        s.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=manager)
+        return s, manager
+
+    def test_staging_and_graph_budgets_are_checked_before_teardown(self):
+        cases = (
+            (
+                "combined",
+                "prefill",
+                "decode",
+                512,
+                False,
+                0.5,
+                0.75,
+                False,
+                "insufficient",
+            ),
+            ("fits", "prefill", "decode", 512, False, 0.5, 1.0, True, "ready"),
+            (
+                "captured",
+                "prefill",
+                "decode",
+                512,
+                True,
+                None,
+                0.25,
+                False,
+                "insufficient",
+            ),
+            (
+                "nan graph",
+                "prefill",
+                "decode",
+                512,
+                False,
+                float("nan"),
+                8.0,
+                False,
+                "finite",
+            ),
+            (
+                "prefill",
+                "decode",
+                "prefill",
+                None,
+                True,
+                None,
+                0.001,
+                False,
+                "insufficient",
+            ),
+            (
+                "zero",
+                "prefill",
+                "decode",
+                0,
+                True,
+                None,
+                8.0,
+                False,
+                "positive integer",
+            ),
+            (
+                "negative",
+                "prefill",
+                "decode",
+                -1,
+                True,
+                None,
+                8.0,
+                False,
+                "positive integer",
+            ),
+            (
+                "boolean",
+                "prefill",
+                "decode",
+                True,
+                True,
+                None,
+                8.0,
+                False,
+                "positive integer",
+            ),
+            (
+                "wrong role",
+                "decode",
+                "prefill",
+                512,
+                True,
+                None,
+                8.0,
+                False,
+                "switching to decode",
+            ),
+            (
+                "same role",
+                "decode",
+                "decode",
+                512,
+                True,
+                None,
+                8.0,
+                False,
+                "transition",
+            ),
+        )
+        for name, old, new, size, captured, graphs, free, success, message in cases:
+            with self.subTest(name=name):
+                s, _ = self._staging_scheduler(DisaggregationMode(old), captured)
+                with patch.object(
+                    role_switch, "get_available_gpu_memory", return_value=free
+                ):
+                    out = Scheduler.handle_pd_role_switch(
+                        s,
+                        PdRoleSwitchReqInput(
+                            new_role=new,
+                            prepare_only=True,
+                            decode_staging_buffer_size_mb=size,
+                            decode_cuda_graph_memory_gb=graphs,
+                        ),
+                    )
+                self.assertEqual(out.success, success)
+                self.assertTrue(out.safe_to_restore)
+                self.assertIn(message, out.message)
+                self.assertFalse(hasattr(s, "_pd_decode_staging_buffer_size_mb"))
+                s.teardown_disaggregation.assert_not_called()
+                s.init_disaggregation.assert_not_called()
+
+    def test_staging_capacity_changes_only_on_committed_decode_transition(self):
+        s, manager = self._staging_scheduler(DisaggregationMode.PREFILL)
+        s.init_disaggregation.side_effect = lambda: setattr(
+            s,
+            "disaggregation_mode",
+            DisaggregationMode(rc.get_disagg().disaggregation_mode),
+        )
+        with patch.object(role_switch, "get_available_gpu_memory", return_value=8.0):
+            for role, size, prepare, expected in (
+                ("decode", 512, True, None),
+                ("decode", 512, False, 512),
+                ("prefill", None, False, 512),
+                ("decode", 256, True, 512),
+                ("decode", None, False, 512),
+                ("prefill", None, False, 512),
+                ("decode", 256, False, 256),
+            ):
+                out = Scheduler.handle_pd_role_switch(
+                    s,
+                    PdRoleSwitchReqInput(
+                        new_role=role,
+                        prepare_only=prepare,
+                        decode_staging_buffer_size_mb=size,
+                    ),
+                )
+                self.assertTrue(out.success, out.message)
+                self.assertEqual(
+                    getattr(s, "_pd_decode_staging_buffer_size_mb", None), expected
+                )
+                if role == "decode" and not prepare:
+                    manager.staging_size_bytes_for_role.assert_called_with(
+                        "decode", expected
+                    )
+
+    def test_staging_preflight_rejects_busy_or_unsafe_handoff(self):
+        s = self._scheduler(DisaggregationMode.DECODE)
+        manager = SimpleNamespace(
+            supports_role_switch=True,
+            enable_staging=True,
+            engine=SimpleNamespace(supports_session_refresh=True),
+            check_staging_role_switch_ready=MagicMock(),
+            _staging_unsafe_reason=None,
+        )
+        s.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=manager)
+        for reason, unsafe, safe in (
+            ("staging allocations are still active", None, True),
+            ("staging drain ACK timed out", "staging drain ACK timed out", False),
+        ):
+            with self.subTest(reason=reason):
+                manager.check_staging_role_switch_ready.return_value = reason
+                manager._staging_unsafe_reason = unsafe
+                out = Scheduler.handle_pd_role_switch(
+                    s, PdRoleSwitchReqInput(new_role="prefill", prepare_only=True)
+                )
+                self.assertFalse(out.success)
+                self.assertEqual(out.safe_to_restore, safe)
+                self.assertIn(reason, out.message)
+                s.teardown_disaggregation.assert_not_called()
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)
@@ -351,6 +553,27 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
     """teardown() must stop+join the transfer workers it started, so a P->D->P
     flip loop does not leak transfer threads per cycle."""
 
+    def test_direct_transfer_does_not_block_staging_role_switch(self):
+        m = MooncakeKVManager.__new__(MooncakeKVManager)
+        m.disaggregation_mode = DisaggregationMode.DECODE
+        m.enable_staging = True
+        m._staging_unsafe_reason = None
+        m._staging_outstanding = {}
+        m._staging_handler = None
+        m._staging_ctx = SimpleNamespace(
+            room_bootstrap={},
+            room_receivers={},
+            allocator=SimpleNamespace(
+                lock=threading.Lock(), allocations={}, alloc_order=[]
+            ),
+        )
+        receiver = SimpleNamespace(require_staging=False)
+        m.register_staging_room_bootstrap(1, [], receiver)
+        self.assertIsNone(m.check_staging_role_switch_ready())
+        receiver.require_staging = True
+        m.register_staging_room_bootstrap(2, [], receiver)
+        self.assertIn("rooms", m.check_staging_role_switch_ready())
+
     def test_teardown_joins_transfer_workers(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
@@ -390,6 +613,68 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         self.assertEqual(m.transfer_queues, [])
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
+
+        # Prefill has staging buffers but no decode-side staging handler.
+        m.enable_staging = True
+        m._staging_unsafe_reason = None
+        m._staging_outstanding = {}
+        buffer, socket = MagicMock(), MagicMock()
+        m._staging_ctx = SimpleNamespace(
+            buffers=[buffer], prefetch_sockets={"peer": socket}
+        )
+        from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+
+        m.engine = MagicMock()
+        m.transport = MooncakeTransport(engine=m.engine)
+        m.kv_args.gpu_id = 0
+        m._staging_keys = {}
+        m._role_staging_ptrs = []
+        m.engine.batch_deregister.return_value = 0
+        m._role_switch_enabled = True
+        m._register_staging_memory(123, 64)
+        device_module = MagicMock()
+        order = MagicMock()
+        order.attach_mock(buffer._gather_stream.synchronize, "synchronize")
+        order.attach_mock(m.engine.batch_deregister, "deregister")
+        order.attach_mock(device_module.empty_cache, "empty_cache")
+        with (
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_device",
+                return_value=SimpleNamespace(device="cuda"),
+            ),
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.torch.get_device_module",
+                return_value=device_module,
+            ),
+        ):
+            m.teardown()
+        self.assertEqual(
+            order.mock_calls,
+            [call.synchronize(), call.deregister([123]), call.empty_cache()],
+        )
+        buffer._gather_stream.synchronize.assert_called_once_with()
+        socket.close.assert_called_once_with(linger=0)
+        m.engine.batch_deregister.assert_called_once_with([123])
+        self.assertIsNone(m._staging_ctx)
+        self.assertEqual(m._role_staging_ptrs, [])
+        self.assertEqual(m._staging_keys, {})
+        self.assertEqual(m.transport._registrations, {})
+
+        # A failed deregistration must retain the storage behind the live MR.
+        ctx = SimpleNamespace(buffers=[buffer], prefetch_sockets={})
+        m._staging_ctx = ctx
+        m._register_staging_memory(456, 64)
+        m.engine.batch_deregister.return_value = -1
+        with self.assertRaisesRegex(RuntimeError, "deregistration failed"):
+            m._release_staging_for_role_switch()
+        self.assertIs(m._staging_ctx, ctx)
+        self.assertEqual(m._role_staging_ptrs, [456])
+        self.assertEqual(m.transport._registrations[m._staging_keys[456]], (456, 64))
+        m.engine.batch_deregister.side_effect = RuntimeError("deregistration failed")
+        with self.assertRaisesRegex(RuntimeError, "deregistration failed"):
+            m._release_staging_for_role_switch()
+        self.assertIs(m._staging_ctx, ctx)
+        self.assertEqual(m.transport._registrations[m._staging_keys[456]], (456, 64))
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")

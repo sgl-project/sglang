@@ -17,8 +17,12 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
+    DecodeStagingContext,
     DecodeStagingHandler,
+    PrefillStagingContext,
     handle_staging_req,
+    handle_watermark_msg,
+    is_watermark_ready,
 )
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
@@ -1957,6 +1961,108 @@ class TestGroupConcurrentContiguous(unittest.TestCase):
 
 
 class TestStagingWatermark(unittest.TestCase):
+    @patch("sglang.srt.disaggregation.common.staging_buffer.StagingBuffer")
+    def test_rebuilt_ring_keeps_old_watermarks_below_its_new_round(self, buffer):
+        buffer.side_effect = [
+            SimpleNamespace(data_ptr=0x1000, device=torch.device("cpu")),
+            SimpleNamespace(data_ptr=0x2000, device=torch.device("cpu")),
+        ]
+        old = StagingAllocator(100, "cpu", 0)
+        for _ in range(5):
+            alloc_id, _, _ = old.assign(80)
+            old.free(alloc_id)
+        old_watermark = old.get_watermark()
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.engine = SimpleNamespace()
+        manager.enable_staging = manager._role_switch_enabled = True
+        manager._staging_unsafe_reason = None
+        manager.disaggregation_mode = DisaggregationMode.DECODE
+        manager._staging_ctx = DecodeStagingContext(allocator=old)
+        manager._staging_handler = None
+        manager._staging_outstanding = {}
+        manager._role_staging_ptrs = []
+        manager._release_staging_for_role_switch()
+        self.assertIsNone(manager._staging_ctx)
+
+        new = StagingAllocator(100, "cpu", 0)
+        manager._staging_ctx = DecodeStagingContext()
+        manager.kv_args = SimpleNamespace()
+        manager._register_staging_memory = Mock()
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.staging_handler.init_staging_allocator",
+                return_value=new,
+            ),
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_device",
+                return_value=SimpleNamespace(device="cpu"),
+            ),
+        ):
+            manager._init_staging_allocator()
+        self.assertNotEqual(old.base_ptr, new.base_ptr)
+        self.assertEqual(new.head, 0)
+        first_id, offset, rnd = new.assign(80)
+        self.assertGreaterEqual(first_id, old.next_alloc_id)
+        ctx = PrefillStagingContext(remote_watermarks={"session": old_watermark})
+        self.assertFalse(is_watermark_ready(ctx, "session", rnd, offset + 80))
+        handle_watermark_msg(
+            ctx, [b"WATERMARK", str(new.watermark_round).encode(), b"0", b"session"]
+        )
+        self.assertTrue(is_watermark_ready(ctx, "session", rnd, offset + 80))
+        _, offset, rnd = new.assign(80)  # wraps over the still-unconsumed first slot
+        handle_watermark_msg(
+            ctx, [b"WATERMARK", str(old_watermark[0]).encode(), b"0", b"session"]
+        )
+        self.assertFalse(is_watermark_ready(ctx, "session", rnd, offset + 80))
+        new.free(first_id)
+        wm_round, wm_tail = new.get_watermark()
+        handle_watermark_msg(
+            ctx,
+            [b"WATERMARK", str(wm_round).encode(), str(wm_tail).encode(), b"session"],
+        )
+        self.assertTrue(is_watermark_ready(ctx, "session", rnd, offset + 80))
+
+    def test_role_switch_registration_reserves_the_refresh_wire_slot(self):
+        manager = SimpleNamespace(
+            get_session_id=Mock(return_value="session"),
+            kv_args=SimpleNamespace(
+                kv_data_ptrs=[4096],
+                aux_data_ptrs=[],
+                aux_item_lens=[],
+                state_data_ptrs=[],
+                state_item_lens=[],
+                state_dim_per_tensor=[],
+                state_layer_ids=[],
+                kv_layer_ids=[0],
+                engine_rank=0,
+                kv_item_lens=[16],
+                draft_rows_dcp_collapsed=False,
+                num_draft_entries=0,
+            ),
+            local_ip="127.0.0.1",
+            rank_port=1234,
+            attn_tp_size=1,
+            dcp_size=1,
+            dcp_rank=0,
+            enable_staging=False,
+            exchange_aux_item_lens=False,
+            decode_enable_radix_cache=True,
+        )
+        legacy = MooncakeKVManager.build_receiver_registration_message(manager)
+        self.assertEqual(len(legacy), 24)
+        self.assertFalse(KVArgsRegisterInfo.from_zmq(legacy).requires_session_refresh)
+        self.assertTrue(KVArgsRegisterInfo.from_zmq(legacy).dst_needs_full_draft_kv)
+        self.assertEqual(KVArgsRegisterInfo.from_zmq(legacy).num_draft_entries, 0)
+        manager._role_switch_enabled = True
+        message = MooncakeKVManager.build_receiver_registration_message(manager)
+        self.assertEqual(message[:24], legacy)
+        self.assertEqual(message[24:], [b"1"])
+        self.assertTrue(KVArgsRegisterInfo.from_zmq(message).requires_session_refresh)
+        manager.decode_enable_radix_cache = False
+        message = MooncakeKVManager.build_receiver_registration_message(manager)
+        self.assertFalse(KVArgsRegisterInfo.from_zmq(message).dst_needs_full_draft_kv)
+        self.assertTrue(KVArgsRegisterInfo.from_zmq(message).requires_session_refresh)
+
     @patch("sglang.srt.disaggregation.common.staging_buffer.StagingBuffer")
     def test_empty_ring_restarts_at_zero(self, staging_buffer):
         staging_buffer.return_value.data_ptr = 0

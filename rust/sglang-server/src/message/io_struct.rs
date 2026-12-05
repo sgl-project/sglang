@@ -338,6 +338,7 @@ control_messages! {
         new_role: String,
         decode_cuda_graph_bs: Option<Vec<i64>>,
         decode_cuda_graph_memory_gb: Option<f64>,
+        decode_staging_buffer_size_mb: Option<i64>,
         prepare_only: bool,
     }
 
@@ -825,6 +826,7 @@ pub struct PdRoleSwitch {
     pub new_role: String,
     pub decode_cuda_graph_bs: Option<Vec<i64>>,
     pub decode_cuda_graph_memory_gb: Option<f64>,
+    pub decode_staging_buffer_size_mb: Option<i64>,
     pub prepare_only: bool,
 }
 
@@ -835,6 +837,7 @@ impl PdRoleSwitchReqInput {
             new_role: switch.new_role,
             decode_cuda_graph_bs: switch.decode_cuda_graph_bs,
             decode_cuda_graph_memory_gb: switch.decode_cuda_graph_memory_gb,
+            decode_staging_buffer_size_mb: switch.decode_staging_buffer_size_mb,
             prepare_only: switch.prepare_only,
         }
     }

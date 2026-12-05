@@ -8,10 +8,12 @@ Kept out of scheduler.py to avoid growing it further.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
@@ -68,6 +70,25 @@ def handle_pd_role_switch(
     rejection = _reject_reason(scheduler, new_role)
     if rejection is not None:
         return _fail(*rejection)
+    km = _current_kv_manager(scheduler)
+    staging_enabled = km is not None and getattr(km, "enable_staging", False)
+    requested_staging_mb = recv_req.decode_staging_buffer_size_mb
+    if requested_staging_mb is not None:
+        if not staging_enabled or new_role != "decode":
+            return _fail(
+                "decode_staging_buffer_size_mb requires switching to decode with staging enabled",
+                safe_to_restore=True,
+            )
+        if type(requested_staging_mb) is not int or requested_staging_mb <= 0:
+            return _fail(
+                "decode_staging_buffer_size_mb must be a positive integer",
+                safe_to_restore=True,
+            )
+        if new_role == old_role:
+            return _fail(
+                "staging capacity changes require a prefill -> decode transition",
+                safe_to_restore=True,
+            )
     if new_role == old_role:
         return PdRoleSwitchReqOutput(
             success=True,
@@ -89,39 +110,33 @@ def handle_pd_role_switch(
             safe_to_restore=True,
         )
 
-    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
-    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
-    # bypassed while the capture still runs.
-    will_capture_graphs = (
-        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
-    )
-    if will_capture_graphs and required_graph_gb is None:
-        return _fail(
-            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
-            safe_to_restore=True,
+    if staging_enabled:
+        if reason := km.check_staging_role_switch_ready():
+            return _fail(reason, safe_to_restore=km._staging_unsafe_reason is None)
+
+    decode_staging_mb = None
+    required_staging_bytes = 0
+    if staging_enabled:
+        if new_role == "decode":
+            decode_staging_mb = requested_staging_mb
+            if decode_staging_mb is None:
+                decode_staging_mb = getattr(
+                    scheduler,
+                    "_pd_decode_staging_buffer_size_mb",
+                    envs.SGLANG_DISAGG_STAGING_POOL_SIZE_MB.get(),
+                )
+        required_staging_bytes = km.staging_size_bytes_for_role(
+            new_role, decode_staging_mb
         )
-    if will_capture_graphs and required_graph_gb is not None:
-        if required_graph_gb < 0:
-            return _fail(
-                "decode_cuda_graph_memory_gb must be non-negative",
-                safe_to_restore=True,
-            )
-        try:
-            available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
-            )
-        except Exception as e:
-            return _fail(
-                f"failed to check decode CUDA graph headroom: {e}",
-                safe_to_restore=True,
-            )
-        if available_graph_gb < required_graph_gb:
-            return _fail(
-                "insufficient decode CUDA graph headroom: "
-                f"required={required_graph_gb:.3f} GB, "
-                f"available={available_graph_gb:.3f} GB",
-                safe_to_restore=True,
-            )
+
+    if reason := _memory_preflight_reason(
+        scheduler,
+        new_role,
+        recv_req,
+        staging_enabled=staging_enabled,
+        required_staging_bytes=required_staging_bytes,
+    ):
+        return _fail(reason, safe_to_restore=True)
 
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
@@ -145,6 +160,8 @@ def handle_pd_role_switch(
             teardown_disaggregation(scheduler)
             scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            if decode_staging_mb is not None:
+                scheduler._pd_decode_staging_buffer_size_mb = decode_staging_mb
             scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
@@ -180,6 +197,54 @@ def handle_pd_role_switch(
     finally:
         scheduler._pd_role_switch_in_progress = False
         scheduler._carry_prefill_busy_us(busy_us)
+
+
+def _memory_preflight_reason(
+    scheduler: Scheduler,
+    new_role: str,
+    recv_req: PdRoleSwitchReqInput,
+    *,
+    staging_enabled: bool,
+    required_staging_bytes: int,
+) -> Optional[str]:
+    """Check staging and first-capture graph memory together before teardown."""
+    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
+    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
+    # bypassed while the capture still runs.
+    will_capture_graphs = (
+        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
+    )
+    if will_capture_graphs and required_graph_gb is None:
+        return "decode_cuda_graph_memory_gb is required before capturing decode graphs"
+    if will_capture_graphs and (
+        not math.isfinite(required_graph_gb) or required_graph_gb < 0
+    ):
+        return "decode_cuda_graph_memory_gb must be finite and non-negative"
+    if will_capture_graphs or staging_enabled:
+        # Match graph preflight: use currently free memory, without counting
+        # storage that the old manager has not yet released as available.
+        graph_budget_gb = required_graph_gb if will_capture_graphs else 0
+        required_gb = required_staging_bytes / (1024**3) + graph_budget_gb
+        headroom_label = "role-switch GPU" if staging_enabled else "decode CUDA graph"
+        try:
+            available_graph_gb = get_available_gpu_memory(
+                scheduler.device, get_device().gpu_id
+            )
+        except Exception as e:
+            return f"failed to check {headroom_label} headroom: {e}"
+        if available_graph_gb < required_gb:
+            staging_detail = (
+                f"staging={required_staging_bytes / (1024**3):.3f} GB, "
+                f"graphs={graph_budget_gb:.3f} GB, "
+                if staging_enabled
+                else ""
+            )
+            return (
+                f"insufficient {headroom_label} headroom: {staging_detail}"
+                f"required={required_gb:.3f} GB, "
+                f"available={available_graph_gb:.3f} GB"
+            )
+    return None
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:
@@ -227,7 +292,13 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
             ),
         ),
         (
-            getattr(km, "enable_staging", False),
+            getattr(km, "enable_staging", False)
+            and not (
+                get_disagg().disaggregation_transfer_backend == "mooncake"
+                and getattr(
+                    getattr(km, "engine", None), "supports_session_refresh", False
+                )
+            ),
             True,
             lambda: (
                 "staging buffer (SGLANG_DISAGG_STAGING_BUFFER) is not "
@@ -250,6 +321,17 @@ def _current_kv_manager(scheduler: Scheduler):
     else:
         q = None
     return getattr(q, "kv_manager", None) if q is not None else None
+
+
+def close_disaggregation(scheduler: Scheduler) -> None:
+    """Stop Mooncake workers and release their buffers on graceful exit."""
+    if (
+        get_disagg().enable_pd_role_switch
+        and get_disagg().disaggregation_transfer_backend == "mooncake"
+    ):
+        km = _current_kv_manager(scheduler)
+        if km is not None:
+            km.teardown()
 
 
 def teardown_disaggregation(scheduler: Scheduler) -> None:
