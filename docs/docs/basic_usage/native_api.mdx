@@ -60,6 +60,19 @@ response = requests.post(url, json=data)
 print_highlight(response.json())
 ```
 
+### Streaming text and token IDs
+
+Set `"stream": true` in the request body to receive server-sent events (`text/event-stream`). A successful stream sends JSON payloads in `data:` events and ends with `data: [DONE]`.
+
+For a single text generation request on the Python HTTP server, `text` and `output_ids` are cumulative by default. Keep the latest values to reconstruct the completion. If the server starts with `--incremental-streaming-output`, these fields contain only the new text and token IDs for that event. Append the text and extend the ID list with each event.
+
+The `text` and `output_ids` fields can look like this when the completion arrives in two events.
+
+| Server setting | First event | Second event |
+| --- | --- | --- |
+| Default | `"Hello"`, `[11]` | `"Hello world"`, `[11, 22]` |
+| `--incremental-streaming-output` | `"Hello"`, `[11]` | `" world"`, `[22]` |
+
 ## Get Model Info
 
 Get the information of the model.
