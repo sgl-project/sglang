@@ -498,6 +498,7 @@ class KimiK3ImageProcessor(
     SGLangBaseProcessor,
 ):
     models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
+    causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
     artifact_modality = Modality.IMAGE
     # Preserve alpha for checkpoint-configured compositing after resize.
     artifact_discard_alpha_channel = False

@@ -13,7 +13,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use tch::{Kind, Tensor};
 
 use crate::components::{ComponentSet, ComponentType, FULL, Family, MAMBA, SWA};
-use crate::node::ChildKeyType;
+use crate::node::{ChildKeyType, KeyQuery, MediaToken};
 use crate::node::{KeyNamespaceRef, NodeAccessError, NodeId, TreeCoreRuntimeError};
 use crate::unified_lru_list::{TlruFloatConfig, TlruPromptEstimate};
 use crate::unified_tree_core::KvCacheEvent;
@@ -540,6 +540,19 @@ impl TreeCoreInitParamsBinding {
     }
 }
 
+fn validate_media_boundaries(boundaries: &[(usize, [u8; 32])], raw_len: usize) -> PyResult<()> {
+    let mut previous = None;
+    for (offset, _) in boundaries {
+        if *offset >= raw_len || previous.is_some_and(|prior| *offset <= prior) {
+            return Err(PyValueError::new_err(
+                "media identity offsets must increase within the raw token buffer",
+            ));
+        }
+        previous = Some(*offset);
+    }
+    Ok(())
+}
+
 /// Python-visible match params; converts into MatchPrefixParams.
 #[pyclass(get_all, set_all, from_py_object)]
 #[derive(Clone)]
@@ -547,22 +560,27 @@ pub struct MatchParamsBinding {
     pub key: Vec<i64>,
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
+    pub media_boundaries: Vec<(usize, [u8; 32])>,
 }
 
 #[pymethods]
 impl MatchParamsBinding {
     #[new]
-    #[pyo3(signature = (key, extra_key = None, cache_salt = None))]
+    #[pyo3(signature = (key, extra_key = None, cache_salt = None, media_boundaries = Vec::new()))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
         extra_key: Option<String>,
         cache_salt: Option<String>,
+        media_boundaries: Vec<(usize, [u8; 32])>,
     ) -> PyResult<Self> {
+        let key = py_array_to_vec_i64(py, key)?;
+        validate_media_boundaries(&media_boundaries, key.len())?;
         Ok(MatchParamsBinding {
-            key: py_array_to_vec_i64(py, key)?,
+            key,
             extra_key,
             cache_salt,
+            media_boundaries,
         })
     }
 }
@@ -578,6 +596,7 @@ pub struct InsertParamsBinding {
     pub cache_salt: Option<String>,
     pub request_cache_salt: Option<String>,
     pub has_request_cache_salt: bool,
+    pub media_boundaries: Vec<(usize, [u8; 32])>,
     pub session_id: Option<String>,
     pub mamba_value: Option<Py<PyAny>>,
     pub mamba_host_value: Option<Py<PyAny>>,
@@ -593,7 +612,7 @@ pub struct InsertParamsBinding {
 #[pymethods]
 impl InsertParamsBinding {
     #[new]
-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false))]
+    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
@@ -613,15 +632,19 @@ impl InsertParamsBinding {
         allow_missing_mamba: bool,
         request_cache_salt: Option<String>,
         has_request_cache_salt: bool,
+        media_boundaries: Vec<(usize, [u8; 32])>,
     ) -> PyResult<Self> {
+        let key = py_array_to_vec_i64(py, key)?;
+        validate_media_boundaries(&media_boundaries, key.len())?;
         Ok(InsertParamsBinding {
             rotation_base,
-            key: py_array_to_vec_i64(py, key)?,
+            key,
             value,
             extra_key,
             cache_salt,
             request_cache_salt,
             has_request_cache_salt,
+            media_boundaries,
             session_id,
             mamba_value,
             mamba_host_value,
@@ -937,6 +960,7 @@ pub struct BufferBackupSnapshotBinding {
     parent_is_root: bool,
     parent_last_hash: Option<String>,
     key_token_ids: Py<PyBytes>,
+    media_boundaries: Vec<(usize, [u8; 32])>,
     extra_key: Option<String>,
     cache_salt: Option<String>,
     is_bigram: bool,
@@ -956,6 +980,7 @@ impl BufferBackupSnapshotBinding {
             parent_is_root: snapshot.parent_is_root,
             parent_last_hash: snapshot.parent_last_hash,
             key_token_ids: PyBytes::new(py, &token_bytes).unbind(),
+            media_boundaries: snapshot.media_boundaries,
             extra_key: snapshot.extra_key,
             cache_salt: snapshot.cache_salt,
             is_bigram: snapshot.is_bigram,
@@ -1106,16 +1131,18 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
-                let params = MatchPrefixParams {
-                    key,
-                    namespace: KeyNamespaceRef::new(
-                        params.extra_key.as_deref(),
-                        params.cache_salt.as_deref(),
-                    ),
-                };
-                let result = py.detach(|| self.core().match_prefix(&params));
+                // borrow media inputs and prepare only visited pages, without holding the GIL
+                let result = py.detach(|| {
+                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let params = MatchPrefixParams {
+                        key: &key,
+                        namespace: KeyNamespaceRef::new(
+                            params.extra_key.as_deref(),
+                            params.cache_salt.as_deref(),
+                        ),
+                    };
+                    self.core().match_prefix(&params)
+                });
                 MatchResultBinding::from_match_result(py, result)
             }
 
@@ -1125,11 +1152,12 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> (usize, NodeId, usize) {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
-                let namespace =
-                    KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
-                py.detach(|| self.core().match_full_device_prefix(key, namespace))
+                py.detach(|| {
+                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let namespace =
+                        KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
+                    self.core().match_full_device_prefix(&key, namespace)
+                })
             }
 
             fn swa_tombstone_ranges(
@@ -1139,7 +1167,7 @@ macro_rules! tree_core_methods {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_with_media(Cow::Borrowed(&params.key), &params.media_boundaries);
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 py.detach(|| {
@@ -1157,7 +1185,7 @@ macro_rules! tree_core_methods {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_with_media(Cow::Borrowed(&params.key), &params.media_boundaries);
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 let swa_values = swa_values.0;
@@ -1189,11 +1217,10 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
+                let key = K::query_key(&params.key, &params.media_boundaries);
                 let value: PyTensor = params.value.bind(py).extract()?;
                 // The value covers key atoms (bigram: raw len - 1), so validate the converted key.
-                self.validate_insert_value(py, &value.0, key.atom_len())?;
+                self.validate_insert_value(py, &value.0, key.query_len())?;
                 let mamba_value = match &params.mamba_value {
                     Some(mamba_value) => Some(mamba_value.bind(py).extract::<PyTensor>()?.0),
                     None => None,
@@ -1206,7 +1233,7 @@ macro_rules! tree_core_methods {
                 };
                 let params = InsertParams {
                     rotation_base: params.rotation_base,
-                    key,
+                    key: &key,
                     namespace: params.namespace(),
                     session_id: params.session_id.as_deref(),
                     value: value.0,
@@ -1232,11 +1259,10 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertStepResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
+                let key = K::query_key(&params.key, &params.media_boundaries);
                 let value: PyTensor = params.value.bind(py).extract()?;
                 // The value covers key atoms (bigram: raw len - 1), so validate the converted key.
-                self.validate_insert_value(py, &value.0, key.atom_len())?;
+                self.validate_insert_value(py, &value.0, key.query_len())?;
                 let mamba_value = match &params.mamba_value {
                     Some(mamba_value) => Some(mamba_value.bind(py).extract::<PyTensor>()?.0),
                     None => None,
@@ -1249,7 +1275,7 @@ macro_rules! tree_core_methods {
                 };
                 let params = InsertParams {
                     rotation_base: params.rotation_base,
-                    key,
+                    key: &key,
                     namespace: params.namespace(),
                     session_id: params.session_id.as_deref(),
                     value: value.0,
@@ -1756,8 +1782,11 @@ macro_rules! tree_core_methods {
                 has_request_cache_salt: bool,
                 priority: Option<i64>,
                 rotation_base: Option<i64>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
-                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
                 let host_value = host_value.0;
                 if host_value.kind() != Kind::Int64 {
                     return Err(PyValueError::new_err(format!(
@@ -1974,8 +2003,11 @@ macro_rules! tree_core_methods {
                 extra_key: Option<String>,
                 key: &Bound<'_, PyAny>,
                 cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<Option<i64>> {
-                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
                 py.detach(|| {
                     self.core().rotation_base_below(
                         node_id,
@@ -2740,9 +2772,12 @@ macro_rules! tree_core_methods {
                 cache_salt: Option<String>,
                 value_chunks: Vec<PyTensor>,
                 best_value_len: usize,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<MatchResultBinding> {
                 let component_type = parse_component_type(component_type)?;
-                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
                 let InspectionMatchResultInput {
                     device_prefix_len,
                     last_device_node: last_device_node_id,
@@ -2858,6 +2893,8 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
+                // setters can change the constructor-validated snapshot before lookup
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.match_prefix(py, params))
             }
 
@@ -2867,6 +2904,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<(usize, NodeId, usize)> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| Ok(self.inner.match_full_device_prefix(py, params)))
             }
 
@@ -2877,6 +2915,7 @@ macro_rules! tree_core_binding {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.swa_tombstone_ranges(py, params, start, end))
             }
 
@@ -2888,6 +2927,7 @@ macro_rules! tree_core_binding {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| {
                     self.inner
                         .attach_swa_window(py, params, window_start, window_end, swa_values)
@@ -2905,6 +2945,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertResultBinding> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.insert(py, params))
             }
 
@@ -2914,6 +2955,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertStepResultBinding> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.begin_insert(py, params))
             }
 
@@ -3237,7 +3279,7 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, priority = None, rotation_base = None))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, priority = None, rotation_base = None, media_boundaries = Vec::new()))]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3251,6 +3293,7 @@ macro_rules! tree_core_binding {
                 has_request_cache_salt: bool,
                 priority: Option<i64>,
                 rotation_base: Option<i64>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
                 catch_native_panic(|| {
                     self.inner.insert_host(
@@ -3265,6 +3308,7 @@ macro_rules! tree_core_binding {
                         has_request_cache_salt,
                         priority,
                         rotation_base,
+                        media_boundaries,
                     )
                 })
             }
@@ -3411,7 +3455,7 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.rotation_base_of(py, node_id))
             }
 
-            #[pyo3(signature = (node_id, extra_key, key, cache_salt = None))]
+            #[pyo3(signature = (node_id, extra_key, key, cache_salt = None, media_boundaries = Vec::new()))]
             fn rotation_base_below(
                 &self,
                 py: Python<'_>,
@@ -3419,9 +3463,10 @@ macro_rules! tree_core_binding {
                 extra_key: Option<String>,
                 key: &Bound<'_, PyAny>,
                 cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<Option<i64>> {
                 catch_native_panic(|| {
-                    self.inner.rotation_base_below(py, node_id, extra_key, key, cache_salt)
+                    self.inner.rotation_base_below(py, node_id, extra_key, key, cache_salt, media_boundaries)
                 })
             }
 
@@ -4064,7 +4109,7 @@ macro_rules! tree_core_binding {
 
             #[cfg(feature = "inspection")]
             #[allow(clippy::too_many_arguments)]
-            #[pyo3(signature = (component_type, result, key, extra_key, cache_salt, value_chunks, best_value_len))]
+            #[pyo3(signature = (component_type, result, key, extra_key, cache_salt, value_chunks, best_value_len, media_boundaries = Vec::new()))]
             fn inspect_finalize_component_match_result(
                 &self,
                 py: Python<'_>,
@@ -4075,6 +4120,7 @@ macro_rules! tree_core_binding {
                 cache_salt: Option<String>,
                 value_chunks: Vec<PyTensor>,
                 best_value_len: usize,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<MatchResultBinding> {
                 catch_native_panic(|| {
                     self.inner.inspect_finalize_component_match_result(
@@ -4086,6 +4132,7 @@ macro_rules! tree_core_binding {
                         cache_salt,
                         value_chunks,
                         best_value_len,
+                        media_boundaries,
                     )
                 })
             }
@@ -4178,20 +4225,29 @@ unified_tree_core_bindings! {
     /// cross the boundary as raw token ids and pair up rust-side.
     RustBigramUnifiedTreeCoreBinding,
     Vec<(i64, i64)>;
+
+    /// Causal multimodal keys retain a full identity at every logical position.
+    RustMediaUnifiedTreeCoreBinding,
+    Vec<MediaToken>;
+
+    RustMediaBigramUnifiedTreeCoreBinding,
+    Vec<(MediaToken, MediaToken)>;
 }
 
 /// Per-page chained hashes over raw token ids.
 #[pyfunction]
-#[pyo3(signature = (token_ids, prior_hash, page_size, is_bigram = false))]
+#[pyo3(signature = (token_ids, prior_hash, page_size, is_bigram = false, media_boundaries = Vec::new()))]
 fn get_hash_str(
     py: Python<'_>,
     token_ids: &Bound<'_, PyAny>,
     prior_hash: Option<String>,
     page_size: usize,
     is_bigram: bool,
+    media_boundaries: Vec<(usize, [u8; 32])>,
 ) -> PyResult<Vec<String>> {
     catch_native_panic(|| {
         let raw = py_array_to_vec_i64(py, token_ids)?;
+        validate_media_boundaries(&media_boundaries, raw.len())?;
         if page_size == 0 {
             return Err(PyValueError::new_err("page_size must be positive"));
         }
@@ -4208,7 +4264,25 @@ fn get_hash_str(
             )));
         }
         Ok(py.detach(move || {
-            if is_bigram {
+            if !media_boundaries.is_empty() && is_bigram {
+                let key = <Vec<(MediaToken, MediaToken)> as ChildKeyType>::key_with_media(
+                    Cow::Owned(raw),
+                    &media_boundaries,
+                )
+                .into_owned();
+                crate::node::get_hash_str::<Vec<(MediaToken, MediaToken)>>(
+                    &key,
+                    prior_hash.as_deref(),
+                    page_size,
+                )
+            } else if !media_boundaries.is_empty() {
+                let key = <Vec<MediaToken> as ChildKeyType>::key_with_media(
+                    Cow::Owned(raw),
+                    &media_boundaries,
+                )
+                .into_owned();
+                crate::node::get_hash_str::<Vec<MediaToken>>(&key, prior_hash.as_deref(), page_size)
+            } else if is_bigram {
                 let key = <Vec<(i64, i64)> as ChildKeyType>::key_from(Cow::Owned(raw)).into_owned();
                 crate::node::get_hash_str::<Vec<(i64, i64)>>(&key, prior_hash.as_deref(), page_size)
             } else {
@@ -4239,6 +4313,8 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HostEvictionResultBinding>()?;
     m.add_class::<RustUnifiedTreeCoreBinding>()?;
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
+    m.add_class::<RustMediaUnifiedTreeCoreBinding>()?;
+    m.add_class::<RustMediaBigramUnifiedTreeCoreBinding>()?;
     Ok(())
 }
 
