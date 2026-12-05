@@ -684,6 +684,7 @@ def _resolve_stage(
     and the stage after it (None when it ends the stack or a branch)."""
     axes, attention, local, full = _row_layouts(variant)
     _reject_unsupported(stage, cp_policy)
+    rows = None
     if stage.row_transport is not None:
         if (
             stage.sum_impl is not None
@@ -704,20 +705,20 @@ def _resolve_stage(
             raise NotImplementedError(
                 "operand transport does not support this batch variant"
             ) from None
+    if rows is not None:
         if rows.group is not None and not isinstance(rows.group, SumGroup):
             raise TypeError("operand transport requires a declared SumGroup")
         if rows.decode_group is not None and not isinstance(
             rows.decode_group, SumGroup
         ):
             raise TypeError("operand transport requires a declared decode SumGroup")
-        # Full-TP KDA leaves a CP sum on gathered rows. The ordinary entry
-        # planner can complete it onto the unchanged source residual before
-        # binding the compute transport. Permit only that exact CP transition;
-        # unrelated row changes or incomplete sums still fail validation.
+        # A full-TP attention leaves its CP sum on gathered rows; the entry
+        # completes it onto the source residual's CP rows before binding.
         cp_sum_to_source = (
             variant is BatchVariant.CONTEXT_PARALLEL
             and arrival.produced.always_partial
-            and arrival.produced.group is SumGroup.ATTN_CP
+            and cp_policy.return_sum is not None
+            and arrival.produced.group is cp_policy.return_sum
             and arrival.residual == rows.source
             and TokenAxis.ATTN_CP in rows.source.sharded
             and arrival.produced.layout
@@ -957,7 +958,10 @@ def _connect_line(
     needs_unpadded = any(
         stage is not None
         and (
-            stage.row_transport is not None
+            (
+                stage.row_transport is not None
+                and stage.row_transport.rows.get(BatchVariant.UNPADDED) is not None
+            )
             or (
                 stage.kind is StageKind.FFN
                 and _ffn_on_rank_rows(stage.sparse, stage.dense_tp_size)
@@ -1232,6 +1236,12 @@ def _handed_off(declaration):
     written stream and the receiver knows it from this declaration."""
     if declaration is None or declaration.kind is not StageKind.FFN:
         return declaration
+    transport = declaration.row_transport
+    if transport is not None and None in transport.rows.values():
+        raise NotImplementedError(
+            "a stage handing off to another pipeline rank cannot leave a batch "
+            "variant on its own rows under a row transport"
+        )
     return replace(
         declaration,
         exit_rows=ExitRows.ATTENTION,

@@ -202,7 +202,7 @@ class StagePlan:
                     writes_residual=path.output.update.applied_at_exit
                     or writes_at_handoff
                 )
-                if row_transport is not None
+                if row_transport is not None and row_transport.rows[variant] is not None
                 else exit_facts(kind, self, variant, path)
             )
             self.paths[variant] = msgspec.structs.replace(path, exit=fixed_exit)
@@ -328,9 +328,9 @@ def _bind_stage(
                 "an update applied at the stage's exit with a gather over attention CP"
             )
         attn_input_adapter = None
-        if (
-            declaration.kind is StageKind.ATTENTION
-            and declaration.row_transport is None
+        if declaration.kind is StageKind.ATTENTION and (
+            declaration.row_transport is None
+            or declaration.row_transport.rows[variant] is None
         ):
             # On an input-scattered batch the step gathers the rows itself for
             # an attention whose QKV hook does not gather them after the

@@ -49,15 +49,17 @@ class GatheredOperand(ComputeTransport):
 
 
 class TestRowTransport(unittest.TestCase):
-    def build(self, events, *, in_token_order=False, update=PLAIN_ADD):
-        parallel = fixture.parallel_of(attn_dp=2, attn_tp=1, pp_size=1)
+    def build(self, events, *, in_token_order=False, update=PLAIN_ADD, own_rows=False):
+        parallel = fixture.parallel_of(
+            attn_dp=1 if own_rows else 2, attn_tp=1, pp_size=1
+        )
         source = Layout.sharded_over(
             TokenAxis.ATTN_DP, axis_sizes={TokenAxis.ATTN_DP: 2}
         )
         rows = TransportRows(source, Layout(frozenset()), source)
         transport = RowTransport(
             {
-                variant: rows
+                variant: None if own_rows else rows
                 for variant in BatchVariant
                 if variant is not BatchVariant.SEQUENCE_PARALLEL
             },
@@ -102,6 +104,27 @@ class TestRowTransport(unittest.TestCase):
         self.assertIs(batch.residual_stream.pending.update, PLAIN_ADD)
         self.assertIsNone(batch.residual_stream.transport)
         self.assertEqual(events, ["enter", "sum-return", "exit"])
+
+    def test_variant_without_rows_follows_the_stages_own_rows(self):
+        source = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
+        for via_exit in (True, False):
+            with self.subTest(via_exit=via_exit):
+                events = []
+                parallel, stage = self.build(events, own_rows=True)
+                batch = self.batch()
+                residual_batch.start(batch)
+                with fixture.planning(parallel):
+                    self.assertFalse(stage.uses_row_transport(batch))
+                    operand = stage.prepare(source, batch)
+                    torch.testing.assert_close(operand, source * 2)
+                    self.assertIsNone(batch.residual_stream.transport)
+                    if via_exit:
+                        with stage.exit(batch) as output:
+                            hidden = output.finish(operand * 3)
+                    else:
+                        hidden = stage.finish(operand * 3, batch)
+                torch.testing.assert_close(hidden, source * 6)
+                self.assertEqual(events, [])
 
     def test_successful_scope_requires_finish_and_error_releases_invocation(self):
         for fails in (False, True):
