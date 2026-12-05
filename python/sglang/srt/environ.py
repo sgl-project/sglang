@@ -673,11 +673,6 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
-    # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
-    # the plan-time load already copied from the same tensors.
-    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # DSpark: draw the simulated acceptance length (and the sim bonus seed) before the
     # draft launch instead of between the draft and the target verify.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD = EnvBool(False)
@@ -1109,11 +1104,6 @@ class Envs:
     # Hand AITER only ceil32(sum of per-rank DP tokens) rows of the MORI EP receive
     # buffer; unproved layouts or metadata keep the full view. Forces DP-synced buckets.
     SGLANG_MORI_RECV_BOUND = EnvBool(False)
-    # MXFP4 trtllm-gen MoE: deferred-finalize calls above 32 rows pass the finalized
-    # output shape, so they hit FlashInfer's tuned tactics (off: only 97-384 rows do).
-    SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 256 tokens run the JIT
     # routing + persistent FC1 / FC2 kernels (kernels/ops/moe/mxfp4_decode_moe.py) on
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
@@ -2137,11 +2127,6 @@ class Envs:
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
-    # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
-    # one dense integer dtype pair with a single foreach launch.
-    SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -2411,16 +2396,6 @@ class Envs:
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
-    # DSpark decode: build the verify window and the draft anchor column in one
-    # launch instead of two adds, assign_extend_cache_locs and a copy.
-    SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # DSpark folded draft: the draft graph's tail writes [anchor | draft tokens]
-    # into the sampler's own buffer, so the step skips its eager concat.
-    SGLANG_OPT_DSV41_DSPARK_MID_FOLD = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # DSpark static verify: run the target verify runner's metadata prep through the
     # metadata glue graph where its backend declares the prep host-free.
     SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE = EnvBool(
@@ -2429,11 +2404,6 @@ class Envs:
     # DSpark static verify: build the target verify metadata on a side stream beside the
     # draft graph (needs the glue switch above).
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # Decode / verify graph replays whose metadata glue graph is captured skip the
-    # replay ForwardBatch view (the graph reads slots and buffers by address).
-    SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     # Spec decode prep (DFlash family only so far): when a step must allocate KV pages,
@@ -2960,6 +2930,24 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."
     ),
+    "SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE": _DeprecatedEnv(
+        note="MXFP4 deferred calls above 32 rows always pass the finalized shape now; "
+        "unset it."
+    ),
+    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH": _DeprecatedEnv(
+        note="The CUDA graph fill fast paths always run now; unset it."
+    ),
+    **{
+        name: _DeprecatedEnv(
+            note="This path always runs now where it applies; unset it."
+        )
+        for name in (
+            "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
+            "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
+            "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS",
+            "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
+        )
+    },
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
     ),

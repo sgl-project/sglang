@@ -312,8 +312,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
-    # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
-    _skip_glued_replay_view = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
 
@@ -335,8 +333,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # In-graph metadata prep: shared buffers -> in-graph private data
         self.in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
-        # SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: the (input_ids, positions)
-        # tensors the plan-time load already copied into this runner's buffers.
+        # The (input_ids, positions) tensors the plan-time load already copied into
+        # this runner's buffers (DSpark target verify).
         self._prefilled_inputs: Optional[tuple] = None
         self.num_prefilled_input_skips = 0
         # SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK: (stream, event) the draft graph's
@@ -681,7 +679,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._metadata_glue = MetadataGlueGraph(
                 self.device, strict=envs.SGLANG_IS_IN_CI.get()
             )
-        self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
         self._padded_glue = (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and not self.ragged_verify_mode
@@ -1937,7 +1934,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._metadata_glue.reinstall(glue_key)
         elif (
             glue_route
-            and self._skip_glued_replay_view
             and isinstance(self._metadata_glue, MetadataGlueGraph)
             and self._metadata_glue.is_captured(glue_key)
         ):
@@ -2155,8 +2151,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """The DSpark target verify runner, whose verify batches are pre-planned by
         prepare_for_verify and then replayed from the same tensors."""
         return (
-            envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
-            and not self.model_runner.is_draft_worker
+            not self.model_runner.is_draft_worker
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and self.model_runner.spec_algorithm.is_dspark()
         )

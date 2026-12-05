@@ -75,12 +75,10 @@ class DsparkDraftSampler:
                 (self.max_bs * self.gamma,), dtype=torch.int64, device=device
             )
         # [max_bs, gamma + 1] verify ids ([anchor | draft tokens]) written by the
-        # graph tail, so the step skips its eager concat (SGLANG_OPT_DSV41_DSPARK_MID_FOLD).
-        self.verify_ids: Optional[torch.Tensor] = None
-        if envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
-            self.verify_ids = torch.empty(
-                (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
-            )
+        # graph tail, so the step skips its eager concat.
+        self.verify_ids = torch.empty(
+            (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
+        )
         confidence_head = model.confidence_head
         self.acceptance_estimator = acceptance_estimator
         self.acceptance_features_out: Optional[torch.Tensor] = None
@@ -221,12 +219,11 @@ class DsparkDraftSampler:
             )
             self.confidence_out[:bs].copy_(confidence)
             self.confidence_raw_out[:bs].copy_(confidence_raw)
-        if self.verify_ids is not None:
-            torch.cat(
-                [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, self.gamma)],
-                dim=1,
-                out=self.verify_ids[:bs],
-            )
+        torch.cat(
+            [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, self.gamma)],
+            dim=1,
+            out=self.verify_ids[:bs],
+        )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)

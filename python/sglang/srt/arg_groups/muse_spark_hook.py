@@ -27,10 +27,6 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
 
-# Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
-# see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
-MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
-
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
     architectures = getattr(hf_config, "architectures", None) or []
@@ -81,9 +77,7 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         )
     sm90 = get_platform().is_sm90 and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
     applied = []
-    for field, value in MUSE_SPARK_ENV_DEFAULTS + (
-        MUSE_SPARK_SM90_ENV_DEFAULTS if sm90 else ()
-    ):
+    for field, value in MUSE_SPARK_ENV_DEFAULTS:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
