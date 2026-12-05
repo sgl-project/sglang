@@ -3,15 +3,23 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
+import msgspec
 import torch
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.distributed.communication_op import control_request_all_gather_object
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
+    PauseGenerationReqInput,
     PluginWeightUpdateReqInput,
     PluginWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
+    UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromDistributedReqInput,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
@@ -21,6 +29,7 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -298,7 +307,13 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         gather.start()
         self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1)
+        override = get_parallel().override(
+            tp_rank=0,
+            tp_size=1,
+            pp_size=1,
+            attn_dp_enabled=False,
+            tp_group=SimpleNamespace(cpu_group=None, device_group=None),
+        )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
         self.recorded = []
@@ -319,6 +334,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             flush_cache=lambda **kwargs: True,
             is_fully_idle=lambda **kwargs: True,
             scheduler=SimpleNamespace(
+                pause_state=PauseState(),
                 record_weight_version_change=lambda new_version: self.recorded.append(
                     new_version
                 ),
@@ -365,6 +381,429 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
+
+
+class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
+    _routes = ("disk", "distributed", "tensor", "ipc")
+
+    def test_direct_pipeline_versioned_requests_reject_before_mutating(self):
+        """Rust transports bypass the Python frontend's PP version guard."""
+        for operation in (
+            "update_weights_from_disk",
+            "update_weights_from_tensor",
+            "begin_weight_update",
+        ):
+            with self.subTest(operation=operation):
+                runner = _runner()
+                manager = self._manager(runner, session=False)
+                with get_parallel().override(pp_size=2):
+                    result = getattr(manager, operation)(_request())
+                self.assertFalse(result.success)
+                self.assertIn("pipeline parallelism", result.message)
+                getattr(runner.weight_updater, operation).assert_not_called()
+                self.assertIsNone(manager._session)
+
+    def test_disk_load_agreement_precedes_graph_recapture(self):
+        """A healthy rank must not enter graph warmup while its peer reports
+        a recoverable disk-loader refusal through a different collective."""
+        for peer_loaded in (False, True):
+            with self.subTest(peer_loaded=peer_loaded):
+                events = []
+                runner = _runner()
+
+                def load(*args, recapture_cuda_graph=False, **kwargs):
+                    events.append("load")
+                    if recapture_cuda_graph:
+                        raise RuntimeError("graph warmup entered before load agreement")
+                    return True, "ok"
+
+                runner.weight_updater.update_weights_from_disk.side_effect = load
+
+                def capture(requested):
+                    if requested:
+                        self.assertIn("agree", events)
+                        events.append("capture")
+
+                runner.weight_updater.recapture_cuda_graph_if_requested.side_effect = (
+                    capture
+                )
+
+                def agree(value):
+                    events.append("agree")
+                    return [value, None if peer_loaded else "peer checkpoint missing"]
+
+                manager = self._manager(runner, session=False)
+                with (
+                    get_parallel().override(tp_size=2),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                        side_effect=agree,
+                    ),
+                ):
+                    result = manager.update_weights_from_disk(
+                        _request(recapture_cuda_graph=True, flush_cache=False)
+                    )
+                self.assertEqual(result.success, peer_loaded)
+                self.assertEqual("capture" in events, peer_loaded)
+
+    def test_rejected_receive_keeps_controls_behind_it_and_work_moving(self):
+        """A pending drain must let the late shard finish batch sync, while
+        a following pause or group teardown cannot overtake the receive."""
+        target = _runner()
+        updater = self._manager(target, session=False)
+        replies = []
+        incoming = [AbortReq()]
+        self.assertIs(updater.take_held_control_requests(incoming), incoming)
+        updater.scheduler.require_mlp_sync = True
+        updater.scheduler.pause_state = PauseState()
+        updater.scheduler.send_control_output = lambda result, request: replies.append(
+            result
+        )
+        request = UpdateWeightsFromDistributedReqInput(
+            names=[], dtypes=[], shapes=[], receive_only_error="unsupported version"
+        )
+        pause = PauseGenerationReqInput()
+        with (
+            get_parallel().override(
+                pp_size=1,
+                num_dp_ranks=2,
+                attn_dp_enabled=True,
+                enable_dp_attention_local_control_broadcast=True,
+            ),
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+        ):
+            self.assertTrue(updater.defer_control_request(request))
+            self.assertTrue(updater.defer_control_request(pause))
+            self.assertFalse(updater.defer_control_request(AbortReq()))
+            self.assertEqual(updater.take_held_control_requests(), [])
+            self.assertEqual(replies, [])
+            target.weight_updater.receive_weights_from_distributed.assert_not_called()
+            updater.drain_pending_rejected_receive()
+        self.assertFalse(replies[0].success)
+        self.assertFalse(replies[0].weights_loaded)
+        self.assertEqual(updater.take_held_control_requests(), [pause])
+        self.assertIsNone(updater._session)
+        self.assertEqual(self.recorded, [])
+        target.weight_updater.load_weights_from_distributed.assert_not_called()
+
+    def test_busy_pipeline_disk_reload_does_not_enter_the_loader(self):
+        """The verdict ring may wait only on an idle pipeline; refuse before
+        changing weights when microbatches are still in flight."""
+        target = _runner()
+        updater = self._manager(target, session=False)
+        updater.is_fully_idle = lambda **kwargs: False
+        request = UpdateWeightFromDiskReqInput(model_path="checkpoint")
+        with get_parallel().override(pp_size=2):
+            result = updater.update_weights_from_disk(request)
+            relayed = msgspec.msgpack.decode(
+                msgspec.msgpack.encode(request), type=UpdateWeightFromDiskReqInput
+            )
+            later = self._manager(target, session=False)
+            later_result = later.update_weights_from_disk(relayed)
+        self.assertFalse(result.success)
+        self.assertFalse(later_result.success)
+        self.assertFalse(result.weights_loaded)
+        target.weight_updater.update_weights_from_disk.assert_not_called()
+
+    def test_pipeline_loader_refusal_does_not_install_later_stages(self):
+        """A missing first-stage checkpoint must stop a later stage from
+        installing its locally readable checkpoint after the failed RPC."""
+        for loaded, flushed in ((False, True), (True, False)):
+            with self.subTest(loaded=loaded, flushed=flushed):
+                first = self._manager(
+                    _runner((loaded, "checkpoint missing")), session=False
+                )
+                first.flush_cache = lambda **kwargs: flushed
+                later_runner = _runner()
+                installed = []
+                later_runner.weight_updater.update_weights_from_disk.side_effect = (
+                    lambda *args, **kwargs: installed.append("new") or (True, "ok")
+                )
+                later = self._manager(later_runner, session=False)
+                request = UpdateWeightFromDiskReqInput(model_path="checkpoint")
+                with get_parallel().override(pp_size=2):
+                    first.update_weights_from_disk(request)
+                    relayed = msgspec.msgpack.decode(
+                        msgspec.msgpack.encode(request),
+                        type=UpdateWeightFromDiskReqInput,
+                    )
+                    result = later.update_weights_from_disk(relayed)
+                self.assertEqual(installed, ["new"] if loaded else [])
+                self.assertEqual(result.weights_loaded, loaded)
+
+    def test_pipeline_retracted_waiters_do_not_block_a_paused_reload(self):
+        """Retracted requests can wait without KV during a pause. They do
+        not block a reload; a live KV holder or an unpaused queue still does."""
+        for paused, holds_kv, accepted in (
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
+        ):
+            with self.subTest(paused=paused, holds_kv=holds_kv):
+                scheduler = SimpleNamespace()
+                scheduler.pause_state = PauseState()
+                if paused:
+                    scheduler.pause_state.pause()
+                scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
+                scheduler.last_batch = None
+                scheduler.running_mbs = scheduler.mbs = []
+                scheduler.waiting_queue = [
+                    SimpleNamespace(kv=SimpleNamespace(holds_kv=holds_kv))
+                ]
+                scheduler.request_lists = lambda: {
+                    ListKind.WAITING: scheduler.waiting_queue
+                }
+                scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)
+                scheduler.uocr_runtime = scheduler.decode_offload_manager = None
+                scheduler.disaggregation_mode = DisaggregationMode.NULL
+                scheduler.enable_hierarchical_cache = scheduler.enable_lmcache = False
+                scheduler.enable_unified_cache_external_linker = False
+                runner = _runner()
+                installed = []
+                runner.weight_updater.update_weights_from_disk.side_effect = (
+                    lambda *args, **kwargs: installed.append("new") or (True, "ok")
+                )
+                updater = self._manager(runner, session=False)
+                updater.scheduler.pause_state = scheduler.pause_state
+                scheduler._pp_microbatches_drained = lambda: (
+                    Scheduler._pp_microbatches_drained(scheduler)
+                )
+                updater.is_fully_idle = lambda **kwargs: Scheduler.is_fully_idle(
+                    scheduler, **kwargs
+                )
+                with (
+                    get_parallel().override(pp_size=2),
+                    patch(
+                        "sglang.srt.managers.scheduler.get_schedule",
+                        return_value=SimpleNamespace(launches_before_result=False),
+                    ),
+                ):
+                    result = updater.update_weights_from_disk(
+                        UpdateWeightFromDiskReqInput(model_path="checkpoint")
+                    )
+                self.assertEqual(result.success, accepted)
+                self.assertEqual(installed, ["new"] if accepted else [])
+
+    def test_staggered_attention_dp_updates_do_not_wait_for_other_shards(self):
+        """A shard receiving control early must finish its update while another
+        shard is still in batch sync, including reporting its own peer's refusal."""
+        for route in self._routes:
+            for attn_tp_size, attn_cp_size in ((2, 1), (1, 2), (2, 2)):
+                for peer_failure in (False, True):
+                    with self.subTest(
+                        route=route,
+                        attn_tp_size=attn_tp_size,
+                        attn_cp_size=attn_cp_size,
+                        peer_failure=peer_failure,
+                    ):
+                        self.recorded.clear()
+                        full_tp = SimpleNamespace(cpu_group=object())
+                        attn_tp = SimpleNamespace(
+                            cpu_group=object(), world_size=attn_tp_size
+                        )
+                        attn_cp = SimpleNamespace(
+                            cpu_group=object(), world_size=attn_cp_size
+                        )
+                        peer_failed = False
+
+                        def gather(outputs, value, group):
+                            nonlocal peer_failed
+                            if group is full_tp.cpu_group:
+                                raise RuntimeError(
+                                    "Other DP shard is still in batch synchronization"
+                                )
+                            peer = [None] * len(value)
+                            if peer_failure and not peer_failed:
+                                peer[0] = "TP rank 1: local shard refused the update"
+                                peer_failed = True
+                            outputs[:] = [value, peer]
+
+                        with (
+                            get_parallel().override(
+                                tp_rank=0,
+                                tp_size=2 * attn_tp_size * attn_cp_size,
+                                attn_tp_size=attn_tp_size,
+                                attn_cp_size=attn_cp_size,
+                                attn_dp_size=2,
+                                attn_dp_enabled=True,
+                                enable_dp_attention_local_control_broadcast=True,
+                                tp_group=full_tp,
+                                attn_tp_group=attn_tp,
+                                attn_cp_group=attn_cp,
+                            ),
+                            patch(
+                                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                                control_request_all_gather_object,
+                            ),
+                            patch(
+                                "torch.distributed.all_gather_object",
+                                side_effect=gather,
+                            ),
+                        ):
+                            manager = self._build_manager(_runner(), None)
+                            manager._session = _WeightUpdateSession(selector="all")
+                            output = getattr(manager, f"update_weights_from_{route}")(
+                                _request()
+                            )
+                        self.assertEqual(output.success, not peer_failure)
+                        self.assertEqual(self.recorded, [] if peer_failure else ["v2"])
+                        if peer_failure:
+                            self.assertIn("local shard refused", output.message)
+
+    def _case(
+        self,
+        route,
+        *,
+        local_error=False,
+        peer_receive_error=False,
+        peer_flush_error=False,
+        peer_draft_error=False,
+        events=None,
+    ):
+        events = [] if events is None else events
+        target, draft = _runner(), _runner()
+
+        def load(*args, **kwargs):
+            events.append("load")
+            if local_error:
+                raise ValueError("local loader failed")
+            return True, "ok"
+
+        def draft_load(*args, **kwargs):
+            events.append("draft_load")
+            return True, "ok"
+
+        for method in (
+            "update_weights_from_disk",
+            "load_weights_from_distributed",
+            "update_weights_from_tensor",
+            "update_weights_from_ipc",
+        ):
+            getattr(target.weight_updater, method).side_effect = load
+            getattr(draft.weight_updater, method).side_effect = draft_load
+
+        manager = self._manager(target, draft)
+
+        def flush(**kwargs):
+            events.append("flush")
+            return True
+
+        manager.flush_cache = flush
+        failed = False
+
+        def gather(value):
+            nonlocal failed
+            events.append("agree")
+            error = None
+            if not failed:
+                if peer_receive_error or (peer_flush_error and "flush" in events):
+                    error = "TP rank 1: peer phase failed"
+                elif peer_draft_error:
+                    if "draft_load" in events:
+                        error = "TP rank 1: peer draft failed"
+                elif not peer_flush_error and "load" in events:
+                    error = "TP rank 1: peer loader failed"
+                failed = error is not None
+            return [value, error]
+
+        with (
+            get_parallel().override(tp_rank=0, tp_size=2),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=gather,
+            ),
+        ):
+            output = getattr(manager, f"update_weights_from_{route}")(_request())
+        return output, manager, draft, events
+
+    def test_peer_load_failure_stops_all_runners_and_preserves_the_version(self):
+        """Rank 0 reported success and loaded the draft after a peer target failed."""
+        for route in self._routes:
+            with self.subTest(route=route):
+                self.recorded.clear()
+                output, manager, draft, events = self._case(route)
+                self.assertFalse(output.success)
+                self.assertIn("TP rank 1", output.message)
+                self.assertEqual(self.recorded, [])
+                self.assertFalse(manager._session.loaded_weights)
+                self.assertEqual(events.count("flush"), 1)
+                self.assertLess(events.index("agree"), events.index("flush"))
+                for method in (
+                    "update_weights_from_disk",
+                    "load_weights_from_distributed",
+                    "update_weights_from_tensor",
+                    "update_weights_from_ipc",
+                ):
+                    self.assertEqual(
+                        getattr(draft.weight_updater, method).call_count, 0
+                    )
+
+    def test_peer_draft_failure_fails_every_rank_and_preserves_the_version(self):
+        """A draft that loaded here still fails the update when a peer's draft did not,
+        so a mixed engine never records the new version."""
+        for route in self._routes:
+            with self.subTest(route=route):
+                self.recorded.clear()
+                output, manager, _, events = self._case(route, peer_draft_error=True)
+                self.assertFalse(output.success)
+                self.assertIn("TP rank 1", output.message)
+                self.assertEqual(self.recorded, [])
+                self.assertFalse(manager._session.loaded_weights)
+                self.assertEqual(events.count("draft_load"), 1)
+                self.assertEqual(events.count("flush"), 1)
+
+    def test_local_exception_terminates_without_entering_the_agreement(self):
+        """A rank whose loader raised must not wait in the agreement gather: a healthy
+        peer can sit in graph capture's TP barrier, so the gather would hold the
+        scheduler's termination until a collective timeout."""
+        for route in self._routes:
+            with self.subTest(route=route):
+                self.recorded.clear()
+                events = []
+                with self.assertRaisesRegex(ValueError, "local loader failed"):
+                    self._case(route, local_error=True, events=events)
+                self.assertNotIn("agree", events[events.index("load") :])
+                self.assertEqual(self.recorded, [])
+
+    def test_deserialization_exception_terminates_without_entering_the_agreement(self):
+        """A rank whose tensor intake raised must exit at once rather than wait in the
+        agreement gather, and must not start loading or record a version."""
+        for tp_size in (1, 2):
+            with self.subTest(tp_size=tp_size):
+                target = _runner()
+                manager = self._manager(target)
+                manager.tp_worker.deserialize_own_rank = Mock(
+                    side_effect=ValueError("invalid tensor payload")
+                )
+                with (
+                    get_parallel().override(tp_rank=0, tp_size=tp_size),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object"
+                    ) as gather,
+                    self.assertRaisesRegex(ValueError, "invalid tensor payload"),
+                ):
+                    manager.update_weights_from_tensor(_request())
+                gather.assert_not_called()
+                target.weight_updater.update_weights_from_tensor.assert_not_called()
+                self.assertEqual(self.recorded, [])
+
+    def test_distributed_receive_failure_on_a_peer_prevents_loading_any_runner(self):
+        """A healthy receiver must not start writing while a peer failed intake."""
+        output, _, _, events = self._case("distributed", peer_receive_error=True)
+        self.assertFalse(output.success)
+        self.assertNotIn("load", events)
+        self.assertNotIn("flush", events)
+        self.assertEqual(self.recorded, [])
+
+    def test_peer_flush_failure_is_reported_after_a_successful_load(self):
+        """New weights are recorded, but one rank refusing invalidation fails the RPC."""
+        for route in self._routes:
+            with self.subTest(route=route):
+                self.recorded.clear()
+                output, manager, _, _ = self._case(route, peer_flush_error=True)
+                self.assertFalse(output.success)
+                self.assertIn("peer phase failed", output.message)
+                self.assertEqual(self.recorded, ["v2"])
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):

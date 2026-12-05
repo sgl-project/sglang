@@ -18,7 +18,7 @@ from typing import (
 
 import torch
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadGroup
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     get_model_loader,
@@ -225,6 +225,7 @@ class WeightUpdater:
         load_format: str,
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
+        load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         self._assert_weight_cache_inactive("update_weights_from_disk")
@@ -241,7 +242,10 @@ class WeightUpdater:
         self.model_config.model_path = model_path
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
-            load_format=load_format, load_group=get_pp_stage_load_group()
+            load_format=load_format,
+            load_group=get_pp_stage_load_group()
+            if load_group is _DEFAULT_LOAD_GROUP
+            else load_group,
         )
 
         # Only support DefaultModelLoader for now
@@ -295,7 +299,14 @@ class WeightUpdater:
             load_config=load_config,
         )
 
-        if recapture_cuda_graph and (
+        self.recapture_cuda_graph_if_requested(recapture_cuda_graph)
+
+        logger.info("Update weights end.")
+        return True, "Succeeded to update model weights."
+
+    @_in_weight_scope
+    def recapture_cuda_graph_if_requested(self, requested: bool) -> None:
+        if requested and (
             self.device == "cuda"
             or self.device == "musa"
             or self.device == "mlu"
@@ -305,9 +316,6 @@ class WeightUpdater:
             )
         ):
             self.recapture_cuda_graph()
-
-        logger.info("Update weights end.")
-        return True, "Succeeded to update model weights."
 
     def receive_weights_from_distributed(
         self: WeightUpdater,

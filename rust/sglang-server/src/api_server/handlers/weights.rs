@@ -180,6 +180,14 @@ impl CoreHandle {
                 "missing field `model_path`".into(),
             ));
         }
+        // These transports dispatch directly to the schedulers; unlike the
+        // Python frontend they do not have a global version-commit phase.
+        // Reject before taking admission, aborting work, or sending any load.
+        if update.weight_version.is_some() && self.inner.metadata.deployment_info.dp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned multi-shard disk updates require frontend version coordination; use an unversioned disk update or the Python frontend.".into(),
+            ));
+        }
         if update.load_format.is_none() {
             update.load_format = self.inner.metadata.load_format.clone();
         }
@@ -782,7 +790,7 @@ mod tests {
     async fn update_weights_from_disk_fills_the_launch_load_format_and_merges_ranks() {
         use crate::api_server::core::fanout::testing::DummyTarget;
         let (intake_tx, intake_rx) = flume::unbounded();
-        let (abort_tx, _abort_rx) = flume::unbounded();
+        let (abort_tx, abort_rx) = flume::unbounded();
         let peer_reply = |success: bool| {
             Bytes::from(
                 rmp_serde::to_vec_named(&serde_json::json!({
@@ -817,9 +825,28 @@ mod tests {
                 peer_endpoints: vec![DummyTarget::replying(&[1], move |_| Ok(peer_reply(true)))],
             },
         );
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.update_weights_from_disk(DiskWeightUpdate {
+                model_path: "/models/new".into(),
+                weight_version: Some("v2".into()),
+                abort_all_requests: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("a versioned multi-rank update must reject before scheduler dispatch")
+        .unwrap_err();
+        assert_eq!(rejected.kind(), CoreErrorKind::InvalidArgument);
+        assert!(intake_rx.try_recv().is_err(), "no scheduler load was sent");
+        assert!(
+            abort_rx.try_recv().is_err(),
+            "no active request was aborted"
+        );
+        assert!(!handle.inner.frontend.is_paused());
+        assert!(!handle.inner.frontend.is_stale());
         let update = DiskWeightUpdate {
             model_path: "/models/new".into(),
-            weight_version: Some("v2".into()),
             flush_cache: true,
             ..Default::default()
         };
@@ -844,15 +871,14 @@ mod tests {
         assert_eq!(items[0].as_str(), Some("UpdateWeightFromDiskReqInput"));
         assert_eq!(items[3].as_str(), Some("/models/new"));
         assert_eq!(items[4].as_str(), Some("safetensors"), "launch load_format");
-        assert_eq!(items[6].as_str(), Some("v2"));
+        assert!(items[6].is_nil());
         assert_eq!(items[12].as_bool(), Some(true));
         assert!(items[13].is_nil());
         assert_eq!(
             outcome.unwrap(),
             DiskUpdateOutcome {
                 success: true,
-                message: "Succeeded to update model weights. | peer Weight version updated to v2."
-                    .into(),
+                message: "Succeeded to update model weights. | peer".into(),
                 num_paused_requests: vec![0, 2],
             }
         );
@@ -867,6 +893,31 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn single_rank_disk_update_keeps_its_explicit_version() {
+        let harness = Harness::unbounded(8);
+        let (outcome, items) = tokio::join!(
+            harness.handle.update_weights_from_disk(DiskWeightUpdate {
+                model_path: "/models/new".into(),
+                weight_version: Some("v2".into()),
+                ..Default::default()
+            }),
+            async {
+                let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                let items = wire_items(&request);
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(status_reply(true, "ok")))
+                    .unwrap();
+                items
+            }
+        );
+        assert_eq!(items[6].as_str(), Some("v2"));
+        let outcome = outcome.unwrap();
+        assert!(outcome.success);
+        assert!(outcome.message.ends_with("Weight version updated to v2."));
     }
 
     /// While an update runs, generates wait at admission and resume once
