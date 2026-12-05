@@ -530,12 +530,11 @@ class TestAllocationIntegration(CustomTestCase):
         first = self.receiver(room=209)
         self.flush()
         other_decode = self.manager("decode2", 4)
-        self.prefill._handle_bootstrap_message(
-            [b"BOOTSTRAP", b"209", b"decode2", b"4", b"1"]
-        )
+        self.endpoints[("decode2", 4)] = other_decode
+        conflict = self.receiver(room=209, decode=other_decode)
         self.flush()
         self.assertEqual(first.poll(), KVPoll.Bootstrapping)
-        self.assertEqual(other_decode.request_status.get(209), KVPoll.Failed)
+        self.assertEqual(conflict.poll(), KVPoll.Failed)
 
     def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
         self,
