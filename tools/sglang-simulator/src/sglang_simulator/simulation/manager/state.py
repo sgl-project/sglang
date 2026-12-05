@@ -1,7 +1,6 @@
 class StateManager:
     _iteration: int = 0
     _global_clock: float = 0
-    _last_inference_dur: float = 0
     _current_inference_dur: float = 0
     _hicache_l2_load_dur: float = 0
     _hicache_l2_backup_dur: float = 0
@@ -16,7 +15,6 @@ class StateManager:
     def reset(cls):
         cls._iteration = 0
         cls._global_clock = 0
-        cls._last_inference_dur = 0
         cls._current_inference_dur = 0
         cls._hicache_l2_backup_dur = 0
         cls._hicache_l2_load_dur = 0
@@ -95,12 +93,7 @@ class StateManager:
 
     @classmethod
     def set_current_inference_dur(cls, dur: float) -> None:
-        cls._last_inference_dur = cls._current_inference_dur
         cls._current_inference_dur = dur
-
-    @classmethod
-    def get_last_inference_dur(cls) -> float:
-        return cls._last_inference_dur
 
     @classmethod
     def get_current_inference_dur(cls) -> float:

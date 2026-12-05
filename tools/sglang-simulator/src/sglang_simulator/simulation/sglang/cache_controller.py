@@ -11,7 +11,6 @@ class C_HiCacheController(BaseHook):
     HOOK_MODULE_NAME = "sglang.srt.managers.cache_controller"
     REQUIRED = False
 
-    KV_CACHE_BYTES: Optional[int] = None
     DISK_READ_BANDWIDTH_BYTES: Optional[float] = None
     DISK_WRITE_BANDWIDTH_BYTES: Optional[float] = None
 
@@ -84,8 +83,6 @@ class C_HiCacheController(BaseHook):
             if not self.enable_storage:
                 return
 
-            if C_HiCacheController.KV_CACHE_BYTES is None:
-                C_HiCacheController.KV_CACHE_BYTES = ConfigManager.get_kv_cache_bytes()
             if C_HiCacheController.DISK_READ_BANDWIDTH_BYTES is None:
                 C_HiCacheController.DISK_READ_BANDWIDTH_BYTES = (
                     ConfigManager.get_platform_config().disk_read_bandwidth
@@ -163,7 +160,7 @@ class C_HiCacheController(BaseHook):
                     completed_tokens, prefetch_dur = (
                         C_HiCacheController.calc_prefetch_pages(
                             (storage_hit_count - operation.completed_tokens),
-                            C_HiCacheController.KV_CACHE_BYTES,
+                            self.mem_pool_host.size_per_token,
                             remain_dur,
                             C_HiCacheController.DISK_READ_BANDWIDTH_BYTES,
                         )
@@ -214,7 +211,7 @@ class C_HiCacheController(BaseHook):
                     completed_tokens, prefetch_dur = (
                         C_HiCacheController.calc_prefetch_pages(
                             storage_hit_count,
-                            C_HiCacheController.KV_CACHE_BYTES,
+                            self.mem_pool_host.size_per_token,
                             remain_dur,
                             C_HiCacheController.DISK_READ_BANDWIDTH_BYTES,
                         )

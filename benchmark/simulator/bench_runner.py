@@ -7,8 +7,6 @@ import os
 from typing import Iterator
 
 import numpy as np
-from msgspec.structs import asdict
-from sglang_simulator.compat import apply_simulator_server_args
 from sglang_simulator.dataset import BaseDataset, GenericRequest
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.utils.logger import get_logger
@@ -27,7 +25,8 @@ from sglang_simulator.simulation.sglang.engine import (  # noqa: E402
     SGLangSimulationEngine,
 )
 
-# SGLang must be imported after the simulator hooks are installed by engine.py.
+# isort: split
+# Import SGLang after engine.py installs the simulator hooks.
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
 logger = get_logger("sglang_simulator")
@@ -37,10 +36,7 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
     """Run a simulator workload directly through SGLang's in-process Engine."""
 
     def __init__(self, server_args: ServerArgs):
-        # Disable features that are unnecessary for simulation.
-        server_args_kwargs = asdict(server_args)
-        apply_simulator_server_args(server_args_kwargs)
-        self.engine = SGLangSimulationEngine(**server_args_kwargs)
+        self.engine = SGLangSimulationEngine(server_args=server_args)
         self.server_args = self.engine.server_args
         self._shutdown = False
 

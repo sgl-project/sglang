@@ -52,15 +52,19 @@ def resolve_scheduler_config(
         model_config = _resolve_model_config(server_args, model_config)
         dtype = str(model_config.dtype).strip("torch.")
     data_type = DataType.from_torch_dtype(dtype)
+    tp_size, ep_size = getattr(
+        server_args, "_simulator_tp_ep", (get_arg("tp_size"), get_arg("ep_size"))
+    )
     return SchedulerConfig(
         data_type=data_type,
         kv_cache_data_type=DataType.from_torch_dtype(get_arg("kv_cache_dtype"))
         or data_type,
         mem_fraction_static=get_arg("mem_fraction_static"),
         max_total_tokens=get_arg("max_total_tokens"),
-        tp_size=get_arg("tp_size"),
-        ep_size=get_arg("ep_size"),
+        tp_size=tp_size,
+        ep_size=ep_size,
         dp_size=get_arg("dp_size"),
+        attention_dp_width=get_arg("attn_dp_size"),
         pp_size=get_arg("pp_size"),
         cp_size=get_arg("attn_cp_size", 1),
         cp_style=get_arg("cp_style", "none"),

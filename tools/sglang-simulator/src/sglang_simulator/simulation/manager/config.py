@@ -4,10 +4,6 @@ from typing import Optional
 
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.types import PlatformConfig, SchedulerConfig
-from sglang_simulator.simulation.utils import (
-    calc_kv_cache_cell_elems,
-    calc_kv_cache_per_layer_elems,
-)
 from sglang_simulator.spec import AcceleratorInfo, DataType, ModelInfo
 from sglang_simulator.time_predictor import InferTimePredictor
 from sglang_simulator.utils import get_logger
@@ -114,14 +110,14 @@ class ConfigManager:
 
     @classmethod
     def set_scheduler_config(cls, config: SchedulerConfig):
-        # The configuration from the external config file has higher priority.
+        # Preserve predictor-only legacy topology when the engine uses defaults.
         external_config = cls._get_raw_config().get("scheduler", {})
+        topology = ("tp_size", "dp_size", "ep_size", "pp_size", "cp_size")
+        legacy_topology = all(getattr(config, field) == 1 for field in topology)
+        if legacy_topology and external_config.get("dp_size") is not None:
+            config.attention_dp_width = external_config["dp_size"]
         for field_name in [
-            "tp_size",
-            "dp_size",
-            "ep_size",
-            "pp_size",
-            "cp_size",
+            *(topology if legacy_topology else ()),
             "cp_style",
             "backend_name",
             "backend_version",
@@ -141,28 +137,6 @@ class ConfigManager:
                 setattr(config, field_name, DataType(field_value))
 
         cls._scheduler_config = config
-
-    @classmethod
-    def get_kv_cache_bytes(cls) -> int:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        return (
-            calc_kv_cache_cell_elems(
-                model, scheduler_config.tp_size, scheduler_config.pp_size
-            )
-            * scheduler_config.kv_cache_data_type.bytes
-        )
-
-    @classmethod
-    def get_kv_cache_bytes_per_layer(cls) -> int:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        return (
-            calc_kv_cache_per_layer_elems(
-                model, scheduler_config.tp_size, scheduler_config.pp_size
-            )
-            * scheduler_config.kv_cache_data_type.bytes
-        )
 
     @classmethod
     def get_scheduler_config(cls):

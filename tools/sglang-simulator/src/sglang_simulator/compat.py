@@ -5,17 +5,11 @@ import os
 from importlib import metadata
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
-    # The simulator models the target deployment topology separately through
-    # sim_config.scheduler. Keep the SGLang runtime single-process so host-side
-    # simulator work is not multiplied by the modeled parallel world size.
-    "tp_size": 1,
-    "ep_size": 1,
-    "dp_size": 1,
-    "pp_size": 1,
-    "attn_cp_size": 1,
-    "dcp_size": 1,
-    "disable_overlap_schedule": True,
-    "disable_cuda_graph": True,
+    "disable_decode_cuda_graph": True,
+    "disable_prefill_cuda_graph": True,
+}
+
+CPU_ATTENTION_OVERRIDES = {
     "attention_backend": "torch_native",
     "prefill_attention_backend": "torch_native",
     "decode_attention_backend": "torch_native",
@@ -62,11 +56,19 @@ def _require_parameters(function, required: set[str], surface: str) -> None:
 
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
+    overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
+    device = (
+        target.get("device")
+        if isinstance(target, dict)
+        else getattr(target, "device", None)
+    )
+    if device == "cpu" or is_cpu_engine_enabled():
+        overrides.update(CPU_ATTENTION_OVERRIDES)
     if isinstance(target, dict):
-        target.update(SIMULATOR_SERVER_ARG_OVERRIDES)
+        target.update(overrides)
         return
 
-    for name, value in SIMULATOR_SERVER_ARG_OVERRIDES.items():
+    for name, value in overrides.items():
         setattr(target, name, value)
 
 

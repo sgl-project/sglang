@@ -25,6 +25,7 @@ class SchedulerConfig:
     ep_size: int = 1
     dp_size: int = 1
     pp_size: int = 1
+    attention_dp_width: Optional[int] = None
     cp_size: int = 1
     cp_style: str = "none"
 
@@ -50,17 +51,19 @@ class SchedulerConfig:
 
     @property
     def attn_tp_size(self) -> int:
-        divisor = self.dp_size * self.cp_size
+        divisor = self.attn_dp_size * self.cp_size
         if self.tp_size % divisor != 0:
             raise ValueError(
-                "tp_size must be divisible by dp_size * cp_size: "
-                f"{self.tp_size} % ({self.dp_size} * {self.cp_size}) != 0"
+                "tp_size must be divisible by attn_dp_size * cp_size: "
+                f"{self.tp_size} % ({self.attn_dp_size} * {self.cp_size}) != 0"
             )
         return self.tp_size // divisor
 
     @property
     def attn_dp_size(self) -> int:
-        return self.dp_size
+        return (
+            self.dp_size if self.attention_dp_width is None else self.attention_dp_width
+        )
 
     @property
     def moe_tp_size(self) -> int:
