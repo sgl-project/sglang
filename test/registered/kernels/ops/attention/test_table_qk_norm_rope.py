@@ -199,5 +199,94 @@ def test_hybrid_ownership_and_native_parity(d, dtype, batch):
     assert_same_bits(storage[:, -8:], before[:, -8:])
 
 
+@pytest.mark.parametrize(
+    "batch,hq,hk,padded",
+    [(1, 32, 8, False), (8, 32, 8, True), (32, 32, 8, False), (129, 16, 4, False)],
+)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_table_rope_direct_kv_matches_native_writer(batch, hq, hk, padded, index_dtype):
+    from sglang.kernels.ops.kvcache.kvcache import store_cache
+
+    _, x, pos, qw, kw, cache = inputs(128, batch, hq, hk, 109, padded, index_dtype)
+    before = x.clone()
+    expected = x.clone()
+    capacity = batch + 16
+    slots = torch.randperm(capacity - 1, device="cuda")[:batch] + 1
+    slots = slots.to(index_dtype)
+    slots[-1] = 0  # reserved graph padding must not be written
+    kc = torch.randn(capacity, hk, 128, device="cuda", dtype=torch.bfloat16)
+    vc = torch.randn_like(kc)
+    expected_k, expected_v = kc.clone(), vc.clone()
+    table_qk_norm_rope_(
+        expected, pos, qw, kw, cache, hq, hk, 128, 1e-6, match_cuda=True
+    )
+    _, k, v = expected.split([hq * 128, hk * 128, hk * 128], dim=-1)
+    store_cache(
+        k, v, expected_k.view(capacity, -1), expected_v.view(capacity, -1), slots.long()
+    )
+    table_qk_norm_rope_(
+        x,
+        pos,
+        qw,
+        kw,
+        cache,
+        hq,
+        hk,
+        128,
+        1e-6,
+        match_cuda=True,
+        kv_cache=(kc, vc),
+        slot_mapping=slots,
+    )
+    assert_same_bits(x[:, : hq * 128], expected[:, : hq * 128])
+    assert_same_bits(x[:, hq * 128 :], before[:, hq * 128 :])
+    assert_same_bits(kc, expected_k)
+    assert_same_bits(vc, expected_v)
+
+
+def test_table_rope_direct_kv_graph_replay():
+    _, x, pos, qw, kw, cache = inputs(128, 8, 32, 8, 111)
+    slots = torch.arange(8, device="cuda", dtype=torch.int64)
+    kc = torch.randn(32, 8, 128, device="cuda", dtype=torch.bfloat16)
+    vc = torch.randn_like(kc)
+
+    def call():
+        table_qk_norm_rope_(
+            x,
+            pos,
+            qw,
+            kw,
+            cache,
+            32,
+            8,
+            128,
+            1e-6,
+            match_cuda=True,
+            kv_cache=(kc, vc),
+            slot_mapping=slots,
+        )
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    for _ in range(3):
+        x.normal_()
+        pos.random_(131072)
+        slots.copy_(torch.randperm(32, device="cuda")[:8])
+        slots[-1] = -1
+        ref = x.clone()
+        table_qk_norm_rope_(ref, pos, qw, kw, cache, 32, 8, 128, 1e-6, match_cuda=True)
+        ek, ev = kc.clone(), vc.clone()
+        _, k, v = ref.split([32 * 128, 8 * 128, 8 * 128], dim=-1)
+        keep = slots > 0
+        ek[slots[keep]] = k.view(8, 8, 128)[keep]
+        ev[slots[keep]] = v.view(8, 8, 128)[keep]
+        graph.replay()
+        assert_same_bits(x[:, : 32 * 128], ref[:, : 32 * 128])
+        assert_same_bits(kc, ek)
+        assert_same_bits(vc, ev)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
