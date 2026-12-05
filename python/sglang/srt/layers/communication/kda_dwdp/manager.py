@@ -24,8 +24,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
     eager_on_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
+
+_is_npu = is_npu()
 
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
@@ -77,7 +80,12 @@ class DwdpWeights:
             self._group_size,
         )
         if self._store is None:
-            self._store = ShardStore(
+            store_type = ShardStore
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
+
+                store_type = NpuVmmShardStore
+            self._store = store_type(
                 unit_layers=self.layers,
                 slot_numel=layout.slot_numel,
                 num_slots=NUM_SLOTS,
