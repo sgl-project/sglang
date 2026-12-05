@@ -307,8 +307,11 @@ class _ImageProcessor:
     pass
 
 
-def _image_processor_stub(gpu_error=None, *, retry=True):
-    """A base processor whose HF call raises `gpu_error()` off the CPU, if given."""
+def _image_processor_stub(gpu_error=None, *, retry=None):
+    """A base processor whose HF call raises `gpu_error()` off the CPU, if given.
+
+    `retry=None` keeps the class default of `retry_on_cpu_after_gpu_oom`.
+    """
     calls = []
     held = []
 
@@ -337,7 +340,8 @@ def _image_processor_stub(gpu_error=None, *, retry=True):
     processor._tokenizer = processor._processor.tokenizer
     processor._tokenizer_auto_adds_specials = False
     processor.disable_fast_image_processor = False
-    processor.retry_on_cpu_after_gpu_oom = retry
+    if retry is not None:
+        processor.retry_on_cpu_after_gpu_oom = retry
     processor.video_preprocessing_device = None
     processor.image_config = {}
     processor.video_config = {}
@@ -363,8 +367,9 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
             return processor.process_mm_data("test", images=["image"])
 
     def test_gpu_oom_retries_on_cpu(self):
-        """A CUDA OOM raised outside the caching allocator (cuBLAS, a kernel
-        launch) arrives as a RuntimeError and must take the CPU retry too."""
+        """A processor that sets nothing retries on CPU; GLM-V did not and
+        answered 500. A CUDA OOM raised outside the caching allocator (cuBLAS,
+        a kernel launch) arrives as a RuntimeError and must take the retry too."""
         for name, error in [
             ("allocator", lambda: torch.cuda.OutOfMemoryError("CUDA out of memory")),
             ("cuda call", lambda: RuntimeError("CUDA error: out of memory")),
