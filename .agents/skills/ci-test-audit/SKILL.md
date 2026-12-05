@@ -9,18 +9,19 @@ Audits what is already in `test/`, `.github/` and `scripts/ci/`. For writing a n
 [write-sglang-test](../write-sglang-test/SKILL.md); for how the pipeline dispatches and
 gates work see [ci-workflow-guide](../ci-workflow-guide/SKILL.md).
 
-## How to use it
+## Steps
 
-Read [action-items.md](action-items.md) first. It is a catalog of patterns that have
-been applied to this repo, each with a way to spot it and example PRs. The catalog is the substance of this skill; everything below is only scaffolding.
-
-The user says what to audit -- a test group, a stage, a workflow file, or a complaint
-like "this suite is slow" -- and how thoroughly. Read that scope and decide which
-patterns apply.
-
-An audit is only useful if it is specific. "This suite could be trimmed" is not a
-finding; "`TestFooLargePage` is a strict subset of `TestFooRetractLargePage`, drop it"
-is. Every finding needs the file, the pattern it matches, and what to do.
+1. **Read [action-items.md](action-items.md).** It is the substance of this skill: patterns
+   applied to this repo, each with a way to spot it, what is not the pattern, and example PRs.
+2. **Take the scope from the user**: a test group, a stage, a workflow file, or a complaint
+   like "this suite is slow", and how thoroughly. Decide which patterns apply to it.
+3. **Collect findings.** Each names the file, the pattern it matches, and what to do.
+   "This suite could be trimmed" is not a finding; "`TestFooLargePage` is a strict subset of
+   `TestFooRetractLargePage`, drop it" is. For hundreds of files, follow
+   [Auditing at scale](#auditing-at-scale).
+4. **Report** as in [Reporting](#reporting): propose, do not apply.
+5. **Update the catalog** when a pattern shows up in newer work or a new one recurs: keep the
+   pattern text general; the example PRs are replaceable evidence.
 
 ## Auditing at scale
 
@@ -39,27 +40,27 @@ the judgment:
 - **The main agent re-judges** every verdict, most expensive first, before reporting.
   Treat cheap-model "covered by X" or "superseded by Y" verdicts as leads: in one audit
   none of 20 proposed file deletions held on verification.
-- **Re-tier before deleting.** For cost, moving a test down a tier (base, extra,
-  nightly, weekly) saves far more than deleting: the tier policy is in
-  [write-sglang-test, Choosing a Tier](../write-sglang-test/SKILL.md#choosing-a-tier).
-  Delete only what never runs in CI or is verified redundant.
+- **Re-tier before deleting.** For cost, moving a test down a tier saves far more than
+  deleting it (B2). Delete only what never runs in CI or is verified redundant.
 - **Failure evidence comes from failed runs' job logs.** `sglang-ci-stats` records only
   successful jobs, so whether a tier catches regressions the tier above misses is read
   from the failed scheduled runs on main.
+- **Prove a re-tier or trim lost nothing it did not mean to.** Without a GPU, collect the
+  test ids of every touched file before and after (`unittest.TestLoader` on the module;
+  importing must not launch a server) and diff them: every removed id belongs to a planned
+  change, every moved id appears in its new file. Then dump each kept class's launch
+  config and test-method source and diff those too.
+- **Measure a CPU speedup from CI, not from one run.** Each CPU shard log carries one
+  `{"file": ..., "passed": ..., "elapsed": ...}` line per file; compare a PR run against
+  the median of several runs of other PRs from the same hour. Runner-to-runner noise on
+  the whole suite is tens of seconds.
 
 ## Reporting
 
-Group findings by confidence in the claim, not by pattern id. Lead with the ones where
-the evidence is in the file you just read; keep the speculative ones separate and say
-what you would need to check. Skip anything you are not reasonably sure about -- a long
-list of maybes costs more to triage than it saves.
-
-Propose, do not apply. Deleting a test, moving a registration to another stage, and
-changing a threshold are all decisions for the user. Land them as separate changes,
-since a trim and a threshold change fail for different reasons.
-
-## Keeping the catalog current
-
-Example PRs age. When a pattern shows up in newer work, or a new pattern recurs, update
-`action-items.md`: the pattern text should stay general, the examples are
-replaceable evidence.
+- Group findings by confidence, not by pattern id. Lead with the ones whose evidence is in
+  the file you read; keep speculative ones separate, with what you would need to check.
+  Skip what you are not reasonably sure about: a long list of maybes costs more to triage
+  than it saves.
+- Deleting a test, moving a registration to another stage, and changing a threshold are
+  decisions for the user. Land them as separate changes, since a trim and a threshold
+  change fail for different reasons.
