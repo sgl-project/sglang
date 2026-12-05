@@ -746,7 +746,7 @@ register_kernel(
         op="gemm.muse_spark_router_gemv",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
-        capabilities=_SM10X,
+        capabilities=_SM90 | _SM10X,
     )
 )
 register_kernel(
