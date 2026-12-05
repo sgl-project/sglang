@@ -1,9 +1,10 @@
-"""Unit tests for --schedule-policy peek-lpm and its pending radix tree.
+"""Unit tests for --schedule-policy peek-lpm and peek, and the pending radix tree.
 
 CPU-only, no model. Tests that need the optional ``peek`` package
 (``pip install "sglang[peek]"``) are skipped without it.
 """
 
+import math
 import random
 import unittest
 from array import array
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.managers import pending_tree as pending_tree_mod
+from sglang.srt.managers import schedule_policy as spm
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
@@ -22,8 +24,8 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
 
 _HAS_PEEK = pending_tree_mod._PendingTree is not None
 
@@ -43,14 +45,23 @@ def _make_req(rid, ids):
     return Req(rid, "", array("q", ids), SamplingParams())
 
 
-def _policy(name, tree_cache):
+def _policy(name, tree_cache, **kw):
     return SchedulePolicy(
         policy=name,
         tree_cache=tree_cache,
         enable_hierarchical_cache=False,
         enable_priority_scheduling=False,
         schedule_low_priority_values_first=False,
+        **kw,
     )
+
+
+def _req(rid, ids, entered=None, processed=0):
+    r = _make_req(rid, ids)
+    if entered is not None:
+        r.time_stats.set_wait_queue_entry_time(entered)
+    r.arrival_processed_tokens = processed
+    return r
 
 
 def _cache_with(*prefixes):
@@ -757,6 +768,270 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
                 getattr(r, "host_hit_length", 0) > 0 for r in lpm_q
             )
         self.assertTrue(saw_host, "write-back host tier never exercised")
+
+
+class TestPeekRegistration(CustomTestCase):
+    def test_registered_as_cache_aware(self):
+        self.assertEqual(CacheAwarePolicy("peek"), CacheAwarePolicy.PEEK)
+
+    def test_missing_peek_raises_clear_error(self):
+        with patch.object(pending_tree_mod, "_PendingTree", None):
+            with self.assertRaises(ImportError) as ctx:
+                _policy("peek", RadixCache.create_simulated())
+        self.assertIn("sglang[peek]", str(ctx.exception))
+
+    @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+    def test_old_peek_kv_fails_at_startup(self):
+        """peek-kv before 0.3.0 lacks min_cluster_depth: peek must refuse to
+        start, not crash the scheduler on its first ranked pass."""
+
+        class _OldTree:
+            def clpm_order(self, rids, main_hits):  # pre-0.3.0 signature stand-in
+                pass
+
+        _OldTree.clpm_order.__text_signature__ = "($self, rids, main_hits)"
+        with patch.object(pending_tree_mod, "_PendingTree", _OldTree):
+            with self.assertRaises(ImportError) as ctx:
+                _policy("peek", RadixCache.create_simulated())
+            self.assertIn("peek-kv>=0.3.0", str(ctx.exception))
+            # peek-lpm does not call clpm_order and keeps working.
+            pending_tree_mod.PendingQueueTree()
+
+    @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+    def test_out_of_scope_cache_runs_as_lpm(self):
+        tree_cache = RadixCache.create_simulated()
+        tree_cache.insert(InsertParams(key=RadixKey(token_ids=array("q", [1, 2, 3]))))
+        sp = _policy("peek", tree_cache)
+        self.assertIsNone(sp.pending_tree)
+        self.assertEqual(sp.policy, CacheAwarePolicy.LPM)
+        q = [_req("a", [1, 2, 3, 4]), _req("b", [9, 9])]
+        self.assertEqual([r.rid for r in sp.calc_priority(q)], ["a", "b"])
+
+
+@unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
+class TestPeekOrder(CustomTestCase):
+    """On the Python tree core, where the walk ranks the queue."""
+
+    def setUp(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        self.kit = UnifiedRadixCacheFixtures()
+        self.kit.cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
+        self.cache, self.allocator, self.pool = build_fixture(
+            self.kit.cfg, tree_core_backend="python"
+        )
+
+    def _insert(self, tokens):
+        self.kit._insert(self.cache, self.allocator, self.pool, tokens)
+
+    def _peek(self, name="peek", **kw):
+        # One mirror per cache tree: detach the previous policy's first.
+        self.cache.tree_core.structure_observer = None
+        sp = _policy(name, self.cache, **kw)
+        self.assertIsNotNone(sp.pending_tree, "walk is not in scope")
+        return sp
+
+    @staticmethod
+    def _queue(t0=100.0):
+        """3 singletons (oldest), a 5-request cluster, a 3-request cluster."""
+        a, b = list(range(1000, 1100)), list(range(2000, 2050))
+        q = [
+            _req(f"s{i}", [9000 + 50 * i + j for j in range(40)], t0 + i)
+            for i in range(3)
+        ]
+        q += [_req(f"a{i}", a + [5000 + i], t0 + 10 + i) for i in range(5)]
+        q += [_req(f"b{i}", b + [6000 + i], t0 + 20 + i) for i in range(3)]
+        return q
+
+    def test_clusters_pioneers_first_siblings_last(self):
+        sp = self._peek()
+        sp.peek_fairness_share = 0.1  # the dynamic lane's floor
+        order = [r.rid for r in sp.calc_priority(self._queue())]
+        # Each cluster's first request (its pioneer) caches the shared prefix;
+        # the rest of the cluster (siblings) waits for it, behind all pioneers.
+        pioneers, siblings = order[:5], order[5:]
+        self.assertEqual(set(pioneers), {"s0", "s1", "s2", "a0", "b0"})
+        self.assertEqual(set(siblings), {"a1", "a2", "a3", "a4", "b1", "b2"})
+        # Larger shared work (depth x size) first: cluster a before cluster b.
+        self.assertLess(order.index("a0"), order.index("b0"))
+        # Group-major: each cluster's siblings are contiguous.
+        a_pos = sorted(order.index(f"a{i}") for i in range(1, 5))
+        self.assertEqual(a_pos, list(range(a_pos[0], a_pos[0] + 4)))
+
+    def test_fairness_lane_bounds_the_oldest_wait(self):
+        # The oldest request in the first section is placed within the first
+        # ceil(1 / share) slots, share >= 0.1 after any pass.
+        for share in (0.1, 0.3, 0.6):
+            sp = self._peek()
+            sp.peek_fairness_share = share
+            order = [r.rid for r in sp.calc_priority(self._queue())]
+            self.assertGreaterEqual(sp.peek_fairness_share, 0.1)
+            self.assertLess(
+                order.index("s0"), math.ceil(1 / sp.peek_fairness_share), share
+            )
+
+    def test_warm_requests_first_with_matching_hits(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = self._queue() + [_req("w", warm + [7], 500.0)]
+        peek_sp = self._peek()
+        order = [r.rid for r in peek_sp.calc_priority(q)]
+        self.assertEqual(order[0], "w")
+        lpm_q = self._queue() + [_req("w", warm + [7], 500.0)]
+        _policy("lpm", self.cache).calc_priority(lpm_q)
+        self.assertEqual(
+            {r.rid: r.num_matched_prefix_tokens for r in q},
+            {r.rid: r.num_matched_prefix_tokens for r in lpm_q},
+        )
+
+    def test_unreusable_cached_request_is_not_deferred(self):
+        """A cached request that cannot reuse its hit (logprobs from token one) is
+        sectioned by its raw hit, as lpm does, not deferred as a cold sibling."""
+        warm = list(range(300, 360))
+        self._insert(warm)
+        c = _req("c", warm[:32] + [8000 + j for j in range(40)], 400.0)
+        w = _req("w", warm + [7], 500.0)
+        w.return_logprob, w.logprob_start_len = True, 0
+        q = self._queue() + [c, w]
+        order = [r.rid for r in self._peek().calc_priority(q)]
+        self.assertEqual(order[0], "w")
+        self.assertEqual(w.num_matched_prefix_tokens, 0)
+
+    def test_shared_template_does_not_cluster(self):
+        """A short shared head (a chat template) forms no cluster, so the dynamic
+        lane's share does not collapse as if the queue were one cluster."""
+        shares = []
+        for tmpl_len in (0, 8):
+            tmpl = list(range(50000, 50000 + tmpl_len))
+            q = [
+                _req(f"x{i}", tmpl + [7000 + 50 * i + j for j in range(40)], 1.0 + i)
+                for i in range(20)
+            ]
+            sp = self._peek()
+            # A nonzero arrival: 0 reads as unset and is stamped with the real clock.
+            with patch.object(spm.time, "perf_counter", return_value=30.0):
+                for _ in range(30):
+                    sp.calc_priority(list(q))
+            shares.append(sp.peek_fairness_share)
+        self.assertAlmostEqual(shares[1], shares[0], places=3)
+
+    def test_fairness_share_adapts_within_bounds(self):
+        sp = self._peek()
+        # All singletons, oldest past the age budget: share rises toward 0.6.
+        lonely = [_req(f"x{i}", [7000 + 50 * i, i], 1.0 + i) for i in range(20)]
+        for _ in range(30):
+            sp.calc_priority(list(lonely))
+        self.assertAlmostEqual(sp.peek_fairness_share, 0.6, places=3)
+        # All clustered and just arrived: share falls to the 0.15 base.
+        sp.peek_fairness_share = 0.6
+        with patch.object(spm.time, "perf_counter", return_value=1e6):
+            shared = list(range(4000, 4080))
+            crowd = [_req(f"c{i}", shared + [i], 1e6) for i in range(20)]
+            for _ in range(60):
+                sp.calc_priority(list(crowd))
+        self.assertAlmostEqual(sp.peek_fairness_share, 0.15, places=3)
+
+    def test_rank_invariant_clock_ignores_wall_time(self):
+        # With TP or PP, ranks stamp different wall times; the order must
+        # depend only on processed prefill tokens.
+        orders = []
+        for skew in (0.0, 37.5):
+            sp = self._peek(peek_rank_invariant=True)
+            q = self._queue(t0=1000.0 + skew)
+            for i, r in enumerate(q):
+                r.arrival_processed_tokens = 10 * i
+            orders.append([r.rid for r in sp.calc_priority(q, processed_tokens=5000)])
+            self.assertLess(orders[-1].index("s0"), 10)
+        self.assertEqual(orders[0], orders[1])
+
+    def test_unwalkable_pass_is_lpm(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+
+        def queue():
+            q = self._queue() + [_req("w", warm + [7], 500.0)]
+            q[4].cache_salt = "tenant-a"
+            return q
+
+        peek_q, lpm_q = queue(), queue()
+        sp = self._peek()
+        peek_order = [r.rid for r in sp.calc_priority(peek_q)]
+        self.assertFalse(sp.pending_tree.walkable())
+        lpm_order = [r.rid for r in _policy("lpm", self.cache).calc_priority(lpm_q)]
+        self.assertEqual(peek_order, lpm_order)
+
+    def test_unusable_order_falls_back_to_lpm(self):
+        """If the native order is unusable (stale tokens or a malformed
+        permutation), the pass ranks exactly as lpm, dropping no request."""
+        for bad in (None, ([0, 0, 1], 0.3)):
+            sp = self._peek()
+            with patch.object(sp.pending_tree, "cluster_order", return_value=bad):
+                peek_order = [r.rid for r in sp.calc_priority(self._queue())]
+            lpm_sp = _policy("lpm", self.cache)
+            lpm_order = [r.rid for r in lpm_sp.calc_priority(self._queue())]
+            self.assertEqual(peek_order, lpm_order)
+
+    def test_fallback_above_lpm_cutoff_keeps_fcfs(self):
+        """When peek's order is unusable on a queue deeper than lpm's cutoff, the
+        pass is lpm's FCFS: it must not re-match every waiting request."""
+        shared = list(range(4000, 4080))
+        self._insert(shared)
+        n = spm.WAITING_QUEUE_PREFIX_MATCH_MAX + 10
+        q = [
+            _req(f"r{i}", (shared if i % 2 else [20000 + 3 * i]) + [i], 10.0 + i)
+            for i in range(n)
+        ]
+        sp = self._peek()
+        with patch.object(sp.pending_tree, "cluster_order", return_value=None):
+            order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertEqual(order, [r.rid for r in q])
+
+    def test_keeps_ranking_above_lpm_cutoff(self):
+        n = spm.WAITING_QUEUE_PREFIX_MATCH_MAX + 80
+        shared = list(range(4000, 4080))
+        q = [
+            (
+                _req(f"c{i}", shared + [i], 10.0 + i)
+                if i % 2
+                else _req(f"s{i}", [20000 + 3 * i, i], 10.0 + i)
+            )
+            for i in range(n)
+        ]
+        sp = self._peek()
+        sp.peek_fairness_share = 0.1
+        order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertNotEqual(order, [r.rid for r in q])  # not FCFS
+        self.assertEqual(order[0], "c1")  # the cluster's pioneer leads
+
+    def test_random_queues_are_permutations_and_deterministic(self):
+        rng = random.Random(3)
+        heads = [
+            list(range(100 * k, 100 * k + rng.randrange(33, 90))) for k in (1, 2, 3)
+        ]
+        self._insert(heads[0][:40])
+        for step in range(20):
+            ids = [
+                rng.choice(heads + [[rng.randrange(30000, 40000)]])
+                + [rng.randrange(1, 30000)]
+                for _ in range(rng.randrange(1, 60))
+            ]
+            times = [rng.uniform(0, 10) for _ in ids]
+            orders = []
+            for _ in range(2):
+                sp = self._peek()
+                q = [
+                    _req(f"s{step}r{i}", t, at)
+                    for i, (t, at) in enumerate(zip(ids, times))
+                ]
+                with patch.object(spm.time, "perf_counter", return_value=20.0):
+                    orders.append([r.rid for r in sp.calc_priority(q)])
+                self.assertEqual(sorted(orders[-1]), sorted(r.rid for r in q))
+            self.assertEqual(orders[0], orders[1])
 
 
 if __name__ == "__main__":
