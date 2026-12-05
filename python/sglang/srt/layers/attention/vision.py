@@ -54,6 +54,8 @@ if _is_npu:
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+    from sglang.kernels.ops.attention.rope import apply_rope_inplace
+    from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module.
@@ -61,13 +63,7 @@ if _is_cuda:
         "flashinfer.prefill", "cudnn_batch_prefill_with_kv_cache"
     )
 
-    def flash_attn_func(*args, ver: int = 3, **kwargs):
-        if ver == 4:
-            from sglang.kernels.ops.attention.flash_attention_v4 import (
-                flash_attn_varlen_func as flash_attn_varlen_func_fa4,
-            )
-
-            return flash_attn_varlen_func_fa4(*args, **kwargs)
+    def flash_attn_func(*args, **kwargs):
         return flash_attn_varlen_func(*args, **kwargs)
 
 
@@ -77,9 +73,7 @@ if _is_cpu and _is_cpu_amx_available:
 if _is_musa:
     from flash_attn_interface import flash_attn_varlen_func
 
-    def flash_attn_func(*args, ver: int = 3, **kwargs):
-        # flash_attn_interface ships only the fa3-style varlen entry; the
-        # ver=4 caller (VisionFlash4Attention) is gated to CUDA.
+    def flash_attn_func(*args, **kwargs):
         return flash_attn_varlen_func(*args, **kwargs)
 
 
@@ -87,6 +81,10 @@ if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
 from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
+from sglang.kernels.ops.attention.vision_rope import (
+    apply_fused_qk_complex_rope,
+    can_use_fused_qk_complex_rope,
+)
 from sglang.srt.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
@@ -156,6 +154,30 @@ class VisionAttentionMetadata:
     packed_indptrs: Optional[torch.Tensor] = None
     sequence_lengths: Optional[torch.Tensor] = None
     flashinfer_max_seqlen: Optional[int] = None
+
+
+# (cos_sin_cache, positions): float32 [rows, head_dim] with cos then sin, and the int32 row of
+# each token; built once per encoder forward and read by every layer.
+VisionRope = Tuple[torch.Tensor, torch.Tensor]
+
+
+def vision_rope_from_cos_sin(cos: torch.Tensor, sin: torch.Tensor) -> VisionRope:
+    """Per-token cos/sin of shape [tokens, rotary_dim // 2] as a VisionRope."""
+    cos_sin_cache = torch.cat([cos, sin], dim=-1).float()
+    positions = torch.arange(
+        cos_sin_cache.shape[0], dtype=torch.int32, device=cos_sin_cache.device
+    )
+    return cos_sin_cache, positions
+
+
+def _rotate_interleaved(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    xf = x.float()
+    x1, x2 = xf[..., 0::2], xf[..., 1::2]
+    cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+    out = torch.stack([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+    return out.flatten(-2).to(x.dtype)
 
 
 def prepare_vision_attention_metadata(
@@ -684,19 +706,18 @@ class VisionFlash4Attention(nn.Module):
                 cu_seqlens_gpu, kwargs.get("max_seqlen")
             )
 
-        output = flash_attn_func(
+        from sglang.kernels.ops.attention.flash_attention_v4 import (
+            flash_attn_varlen_fwd,
+        )
+
+        return flash_attn_varlen_fwd(
             q,
             k,
             v,
-            cu_seqlens_q=cu_seqlens_gpu,
-            cu_seqlens_k=cu_seqlens_gpu,
-            max_seqlen_q=max_seqlen,
-            max_seqlen_k=max_seqlen,
+            cu_seqlens=cu_seqlens_gpu,
+            max_seqlen=max_seqlen,
             softmax_scale=softmax_scale,
-            ver=4,
         )
-
-        return output
 
 
 class VisionFlashInferAttention(nn.Module):
@@ -1178,6 +1199,7 @@ class VisionAttention(nn.Module):
         workspace_buffer: Optional[torch.Tensor] = None,
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
+        rope_is_neox: bool = True,
         **kwargs,
     ):
         super().__init__()
@@ -1202,6 +1224,13 @@ class VisionAttention(nn.Module):
 
         self.qk_normalization = qk_normalization
         self.qk_normalization_by_head_size = qk_normalization_by_head_size
+        self.rope_is_neox = rope_is_neox
+        # On-policy RL matches the trainer's eager torch rounding bit for bit.
+        self.use_rope_kernels = (
+            _is_cuda
+            and torch.get_default_dtype() == torch.bfloat16
+            and get_exec().deterministic.rl_on_policy_target is None
+        )
 
         # Additional dummy heads are used to enable TP for common GPU counts.
         self.dummy_dim = (num_dummy_heads + num_heads) * self.head_size
@@ -1403,6 +1432,46 @@ class VisionAttention(nn.Module):
         k = k_by_head.view(k.shape)
         return q, k
 
+    def _apply_rope(
+        self, qkv: torch.Tensor, q: torch.Tensor, k: torch.Tensor, rope: VisionRope
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The per-head qk-norm if any, then RoPE; the CUDA kernels work in place on qkv."""
+        cos_sin_cache, positions = rope
+        if self.use_rope_kernels and self.qk_normalization_by_head_size:
+            table_qk_norm_rope_(
+                qkv.view(-1, qkv.shape[-1]),
+                positions,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos_sin_cache,
+                num_q_heads=q.shape[1],
+                num_k_heads=k.shape[1],
+                head_dim=self.head_size,
+                eps=self.q_norm.variance_epsilon,
+                match_cuda=True,
+            )
+            return q, k
+        if self.use_rope_kernels:
+            apply_rope_inplace(
+                q, k, cos_sin_cache, positions, is_neox=self.rope_is_neox
+            )
+            return q, k
+        if self.qk_normalization_by_head_size:
+            q, k = self._apply_qk_norm_head_size(q, k)
+        cos, sin = cos_sin_cache[positions].chunk(2, dim=-1)
+        if not self.rope_is_neox:
+            freqs_cis = torch.complex(cos, sin)
+            if can_use_fused_qk_complex_rope(
+                dtype=q.dtype, device=q.device, freqs_cis=freqs_cis
+            ):
+                return apply_fused_qk_complex_rope(q, k, freqs_cis)
+            return _rotate_interleaved(q, cos, sin), _rotate_interleaved(k, cos, sin)
+        cos, sin = torch.cat([cos, cos], dim=-1), torch.cat([sin, sin], dim=-1)
+        rotary_fn = (
+            apply_rotary_pos_emb_native_eager if _is_cuda else apply_rotary_pos_emb
+        )
+        return rotary_fn(q, k, cos, sin)
+
     def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor):
         """apply qk norm for internvl vit attn"""
 
@@ -1451,18 +1520,24 @@ class VisionAttention(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         full_attn: bool = True,
+        rope: Optional[VisionRope] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
         Args:
             x: [b, s, embed_dim]
             cu_seqlens: [b]
+            rope: rotates q and k in place on the packed QKV output, so strided
+                backends read q, k and v without copies
         Returns:
              [s, b, head * head_size]
         """
         if x.dim() == 2:
             x = x.unsqueeze(0)
         assert x.dim() == 3, x.shape
+        if cu_seqlens is None and forward_metadata is not None:
+            # Backends that ignore forward_metadata still see each image's bounds.
+            cu_seqlens = forward_metadata.cu_seqlens
         if (
             get_exec().deterministic.rl_on_policy_target is not None
             and position_embeddings is not None
@@ -1510,11 +1585,13 @@ class VisionAttention(nn.Module):
             # [s, b, head, head_size] --> [b, s, head, head_size]
             q, k, v = [rearrange(x, "s b ... -> b s ...") for x in (q, k, v)]
 
+        if rope is not None:
+            q, k = self._apply_rope(qkv, q, k, rope)
         if not self.pass_strided_qkv:
             q = q.contiguous()
             k = k.contiguous()
             v = v.contiguous()
-        if self.qk_normalization_by_head_size:
+        if self.qk_normalization_by_head_size and rope is None:
             q, k = self._apply_qk_norm_head_size(q, k)
 
         cos = None
