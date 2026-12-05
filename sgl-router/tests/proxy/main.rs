@@ -36,6 +36,7 @@ mod retry;
 mod roundrobin_input_ids;
 mod sampling_overrides;
 mod shared_prefill_admission;
+mod static_worker_lifecycle;
 mod sticky_input_ids;
 mod sticky_routing;
 mod timeout;
