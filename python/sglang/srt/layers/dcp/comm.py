@@ -26,6 +26,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.kernels.ops.attention.dcp_kernels import (
     CPTritonContext,
     DcpDirectAllToAll,
@@ -49,7 +50,9 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.attention import attention_update
+    attention_update = required_npu_ops(
+        "attention", "attention_update", feature="DCP partial-output merge"
+    )
 
 
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:

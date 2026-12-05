@@ -9,6 +9,7 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.verify_sampling import (
@@ -33,7 +34,7 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+    npu_sampler_ops = optional_npu_ops("sampler")
 
 if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
@@ -78,6 +79,8 @@ def _dflash_npu_top_k_top_p_renorm_prob(
     top_ps: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     if not _is_npu or probs.device.type != "npu":
+        return None
+    if npu_sampler_ops is None:
         return None
     try:
         import torch_npu
