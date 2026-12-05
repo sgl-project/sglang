@@ -2786,8 +2786,15 @@ class PrefillAdder:
         if self.can_requeue is None:
             return True
         resumable = [r for r in victims if r.resumable_by_reprefill]
+        # A load-back that fails after the release leaves ``req`` in its slot.
+        stays_queued = (
+            req.needs_host_load_back()
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.load_back_unpredictable(req)
+        )
         return self.can_requeue(
-            [*self.preempt_list, *resumable], [*self.can_run_list, req]
+            [*self.preempt_list, *resumable],
+            self.can_run_list if stays_queued else [*self.can_run_list, req],
         )
 
     def _victims_by_demand(

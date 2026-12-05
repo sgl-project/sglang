@@ -4991,13 +4991,18 @@ class UnifiedRadixCache(BasePrefixCache):
     def _anchor_load_in_flight(self, node_id: NodeId) -> bool:
         return self._mamba_host_only_checkpoint() and node_id in self.ongoing_load_back
 
+    def load_back_unpredictable(self, req: Req) -> bool:
+        """Whether only `init_load_back` itself tells if ``req``'s load runs, as
+        in buffer mode or on an external-linker hit."""
+        return self.buffer_pipeline is not None or (
+            self.linker is not None and self.linker.has_hit(req.rid)
+        )
+
     def load_back_blocked(self, req: Req) -> bool:
         """Whether `init_load_back` would load nothing for ``req`` now: an
         earlier load from its anchor is in flight, or its transfers are empty,
         as when another anchor's load pins a node it needs."""
-        if self.buffer_pipeline is not None or (
-            self.linker is not None and self.linker.has_hit(req.rid)
-        ):
+        if self.load_back_unpredictable(req):
             return False
         if self._anchor_load_in_flight(req.best_match_node):
             return True

@@ -1326,6 +1326,30 @@ class TestPrefillAdder(CustomTestCase):
                         adder, running_batch, new_req, released=not blocked
                     )
 
+    def test_preemption_keeps_a_queue_slot_for_a_load_that_may_still_fail(self):
+        """A load-back that fails after the release leaves the request queued,
+        so with one waiting slot the victim would get a 503."""
+        for unpredictable in (True, False):
+            with self.subTest(unpredictable=unpredictable):
+                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                adder, running_batch = self._shared_preemption_adder([low])
+                new_req = self.create_shared_req("new")
+                new_req.priority = 5
+                new_req.needs_host_load_back.return_value = True
+                new_req.best_match_node = MagicMock()
+                self.mock_tree_cache.load_back_blocked = lambda req: False
+                self.mock_tree_cache.load_back_unpredictable = lambda req: unpredictable
+                adder.memory_budget.load_back_fits = lambda **kwargs: True
+                # The one waiting slot is the request's until it is admitted.
+                adder.can_requeue = lambda preempted, admitted: new_req in admitted
+
+                with patch.object(
+                    schedule_policy, "UnifiedRadixCache", type(self.mock_tree_cache)
+                ):
+                    self._assert_swap(
+                        adder, running_batch, new_req, released=not unpredictable
+                    )
+
     def test_preemption_releases_nothing_for_an_ignore_eos_chunk_of_no_tokens(self):
         """An ignore-EOS chunk limit below the cut grid runs no chunk, so no one
         is released for it."""
