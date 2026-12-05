@@ -329,6 +329,8 @@ def validate_deepseek_v4_swa_recompute(server_args: ServerArgs) -> None:
         ("external cache linker", cfg.enable_unified_cache_external_linker),
         ("HiCache", cfg.enable_hierarchical_cache),
         ("HiCache storage backends", cfg.hicache_storage_backend is not None),
+        ("returning routed experts", cfg.enable_return_routed_experts),
+        ("returning indexer top-k", cfg.enable_return_indexer_topk),
     )
     for feature, enabled in incompatible:
         if enabled:

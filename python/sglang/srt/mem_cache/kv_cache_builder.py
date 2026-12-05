@@ -552,7 +552,7 @@ def build_kv_cache(
             token_to_kv_pool=token_to_kv_pool,
             is_hybrid_swa=is_hybrid_swa,
             sliding_window=sliding_window_size,
-            num_layers=model_config.hf_config.num_hidden_layers,
+            num_layers=model_config.num_hidden_layers,
             page_size=page_size,
         ),
         swa_gates_prefix_match=swa_gates_prefix_match,

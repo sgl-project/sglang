@@ -10,6 +10,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
@@ -42,6 +43,7 @@ from sglang.srt.mem_cache.unified_cache.swa_recompute import (
     init_swa_recompute,
     release_swa_recompute_workspace,
     swa_recompute_hit_length,
+    validate_swa_recompute,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedLRUList,
@@ -2727,6 +2729,24 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                     cache.window_reprefill_tail_tokens(), 128 if bounded_replay else 0
                 )
                 self.assertEqual(self._matched_len(cache, prompt), matched)
+
+
+class TestSWARecomputePoolFloor(CustomTestCase):
+    def _allocator(self, size_swa):
+        allocator = mock.MagicMock(spec=SWATokenToKVPoolAllocator)
+        allocator.swa_req_ring = False
+        allocator.size_swa = size_swa
+        return allocator
+
+    def test_refuses_a_pool_one_replay_cannot_fit(self):
+        """A pool smaller than one replay, a decode window and a page of extend
+        would leave a recompute hit waiting on an idle server forever."""
+        v4_flash = dict(
+            is_swa_enabled=True, replay_len=5632, sliding_window=128, page_size=256
+        )
+        validate_swa_recompute(self._allocator(6400), **v4_flash)
+        with self.assertRaisesRegex(ValueError, "at least 6400 tokens, got 6399"):
+            validate_swa_recompute(self._allocator(6399), **v4_flash)
 
 
 if __name__ == "__main__":

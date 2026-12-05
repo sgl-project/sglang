@@ -2377,6 +2377,21 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual((req.prefix_len, req.extend_end), (0, 512))
         self.assertEqual(adder.log_replay_tokens, 0)
 
+    def test_swa_recompute_replay_counts_against_the_unchunked_input_cap(self):
+        """Without chunking, a later request joins the batch only if its extend
+        and its replay rows both fit what is left of the input cap."""
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=None, bind=True)
+        adder.can_run_list = [self._create_delayer_req(16, rid="first")]
+        adder.rem_input_tokens = 1000
+
+        result = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.init_swa_recompute.assert_not_called()
+        self.assertNotIn(req, adder.can_run_list)
+
     def _adder_with_extend_lens(self, extend_lens):
         adder = PrefillAdder.__new__(PrefillAdder)
         adder.can_run_list = []

@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefill_budget import estimate_swa_kv_tokens
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.utils.common import ceil_align
 
@@ -49,10 +50,37 @@ class SWARecompute(msgspec.Struct):
         return self.start if pending else None
 
 
-def supports_swa_recompute(allocator) -> bool:
-    return (
-        isinstance(allocator, SWATokenToKVPoolAllocator) and not allocator.swa_req_ring
+def validate_swa_recompute(
+    allocator,
+    *,
+    is_swa_enabled: bool,
+    replay_len: int,
+    sliding_window: int,
+    page_size: int,
+) -> None:
+    if not (
+        is_swa_enabled
+        and isinstance(allocator, SWATokenToKVPoolAllocator)
+        and not allocator.swa_req_ring
+    ):
+        raise ValueError(
+            "--enable-swa-recompute needs a sliding-window tree on a separate "
+            "SWA pool without a per-request ring"
+        )
+    # A replay, a decode window and one page of extend must fit the idle pool,
+    # or the hit waits forever.
+    min_pool_tokens = page_size + estimate_swa_kv_tokens(
+        page_size,
+        sliding_window,
+        sliding_window_size=sliding_window,
+        page_size=page_size,
+        host_hit_length=replay_len,
     )
+    if allocator.size_swa < min_pool_tokens:
+        raise ValueError(
+            f"--enable-swa-recompute needs an SWA pool of at least {min_pool_tokens} "
+            f"tokens, got {allocator.size_swa}; raise --swa-full-tokens-ratio"
+        )
 
 
 def _recomputable_full_len(

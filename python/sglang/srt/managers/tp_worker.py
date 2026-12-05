@@ -690,7 +690,7 @@ class TpModelWorker(BaseTpWorker):
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
-        swa_recompute_outputs = []
+        swa_recompute_outputs = None
         if batch is not None:
             # update the consumer index of hicache to the running batch
             self.set_hicache_consumer(batch.hicache_consumer_index)

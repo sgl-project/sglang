@@ -885,7 +885,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         "positional_embed_overrides"
                     )
             self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
-        if any(r.swa_recompute is not None for r in reqs):
+        if get_exec().features.enable_swa_recompute and any(
+            r.swa_recompute is not None for r in reqs
+        ):
             self.swa_recompute_starts = [
                 None if r.swa_recompute is None else r.swa_recompute.take_start()
                 for r in reqs

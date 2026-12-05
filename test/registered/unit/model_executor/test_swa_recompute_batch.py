@@ -50,6 +50,20 @@ class TestSwaRecomputeBatch(CustomTestCase):
         self.assertEqual(replay.out_cache_loc.shape[0], 768)
         self.assertIsNone(replay.swa_recompute_starts)
 
+    def test_replay_drops_the_scheduled_extend_embedding_overrides(self):
+        """The scheduled extend's input and replacement embeds index its own tokens;
+        a replay that kept them would read past its rows or write another request."""
+        batch, runner = self._batch()
+        batch.input_embeds = torch.zeros(48, 4)
+        batch.replace_embeds = torch.zeros(2, 4)
+        batch.replace_positions = torch.tensor([3, 40])
+
+        replay = swa_recompute_batch(batch, runner)
+
+        self.assertIsNone(replay.input_embeds)
+        self.assertIsNone(replay.replace_embeds)
+        self.assertIsNone(replay.replace_positions)
+
     def test_no_replay_when_every_start_was_taken(self):
         """A later chunk of a replayed request owes no replay; prepared before the
         earlier chunk's result frees the workspace, it must not run an empty one."""

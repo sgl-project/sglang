@@ -196,6 +196,11 @@ def handle_model_specific_adjustments(server_args: Any):
             "(DeepSeek Sparse Attention) models."
         )
 
+    if cfg.enable_swa_recompute and model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError(
+            "--enable-swa-recompute is only supported for DeepSeek-V4 models."
+        )
+
     if cfg.enable_cp_decode_attn_tp:
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,

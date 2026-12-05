@@ -32,6 +32,10 @@ def swa_recompute_batch(batch: ScheduleBatch, runner) -> Optional[ScheduleBatch]
     # matches per-request replays.
     replay = build_replay_batch(batch=batch, runner=runner, rows=rows)
     replay.swa_recompute_starts = None
+    # These index the scheduled extend's tokens, not the replayed ones.
+    replay.input_embeds = None
+    replay.replace_embeds = None
+    replay.replace_positions = None
     return replay
 
 

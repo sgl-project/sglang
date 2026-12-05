@@ -413,9 +413,10 @@ class SchedulerBatchResultProcessor:
         if self.is_generation:
             if result.copy_done is not None:
                 result.copy_done.synchronize()
-            for req in batch.reqs:
-                if req.swa_recompute is not None:
-                    release_swa_recompute_workspace(self.tree_cache, req)
+            if get_exec().features.enable_swa_recompute:
+                for req in batch.reqs:
+                    if req.swa_recompute is not None:
+                        release_swa_recompute_workspace(self.tree_cache, req)
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )

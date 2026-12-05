@@ -117,8 +117,8 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
 from sglang.srt.mem_cache.unified_cache.swa_recompute import (
-    supports_swa_recompute,
     swa_recompute_hit_length,
+    validate_swa_recompute,
 )
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
@@ -334,13 +334,13 @@ class UnifiedRadixCache(BasePrefixCache):
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
         )
         self.swa_recompute_len = params.swa_recompute_len
-        if self.swa_recompute_len is not None and not (
-            self.is_swa_enabled
-            and supports_swa_recompute(params.token_to_kv_pool_allocator)
-        ):
-            raise ValueError(
-                "--enable-swa-recompute needs a sliding-window tree on a separate "
-                "SWA pool without a per-request ring"
+        if self.swa_recompute_len is not None:
+            validate_swa_recompute(
+                params.token_to_kv_pool_allocator,
+                is_swa_enabled=self.is_swa_enabled,
+                replay_len=self.swa_recompute_len,
+                sliding_window=params.sliding_window_size,
+                page_size=params.page_size,
             )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,

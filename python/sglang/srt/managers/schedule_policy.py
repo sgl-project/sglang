@@ -2423,7 +2423,7 @@ class PrefillAdder:
         if (
             self.rem_chunk_tokens is None
             and self.can_run_list
-            and input_tokens >= self.rem_input_tokens
+            and input_tokens + replay_len >= self.rem_input_tokens
         ):
             return AddReqResult.OTHER
 
