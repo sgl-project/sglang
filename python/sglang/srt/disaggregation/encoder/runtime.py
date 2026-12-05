@@ -26,6 +26,7 @@ import zmq.asyncio
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder.load_balancer import media_pixels
 from sglang.srt.disaggregation.encoder.server import (
     ENCODER_MAX_BATCH_SIZE,
     ENCODER_MAX_BATCH_SIZE_EXPLICIT,
@@ -426,7 +427,7 @@ class EncoderRuntime:
 
 
 class DPDispatcher:
-    """Routes encode requests across DP ranks by least-pending count."""
+    """Routes encode requests to the DP rank with the fewest in-flight pixels."""
 
     def __init__(
         self,
@@ -451,6 +452,8 @@ class DPDispatcher:
         self.req_id_to_rank: Dict[str, int] = {}
         self._mapping_condition = asyncio.Condition()
         self._rr_counter = 0
+        # Pixels of the encodes each rank is running, for least-work dispatch.
+        self.inflight_pixels: List[int] = [0] * dp_size
         self._broadcast_counter = 0
         self._metadata_counter = 0
         self._dead_ranks: Set[int] = set()
@@ -606,7 +609,6 @@ class DPDispatcher:
         }
 
     async def dispatch(self, request: dict) -> dict:
-        counts = self.pending_counts
         # Skip ranks whose worker process has died.
         alive_ranks = self.alive_ranks
         if not alive_ranks:
@@ -614,10 +616,12 @@ class DPDispatcher:
                 "All encoder DP workers are dead.",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
-        min_p = min(counts[r] for r in alive_ranks)
-        candidates = [r for r in alive_ranks if counts[r] == min_p]
+        pixels = sum(media_pixels(item) for item in request["mm_items"])
+        least = min(self.inflight_pixels[r] for r in alive_ranks)
+        candidates = [r for r in alive_ranks if self.inflight_pixels[r] == least]
         rank = candidates[self._rr_counter % len(candidates)]
         self._rr_counter += 1
+        self.inflight_pixels[rank] += pixels
         req_id = request["req_id"]
         future = asyncio.get_running_loop().create_future()
         self.pending_futures[rank][req_id] = future
@@ -665,6 +669,8 @@ class DPDispatcher:
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
             raise
+        finally:
+            self.inflight_pixels[rank] -= pixels
 
     async def dispatch_register_destinations(self, request: dict) -> dict:
         """Route a scheduler receive URL to the DP worker owning ``req_id``."""
