@@ -655,7 +655,7 @@ def qwen_sparse_fa2_cu_seqlens_triton(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["req_stride"])
 def _compact_kv(
     k,
     v,
@@ -669,8 +669,10 @@ def _compact_kv(
     topk: tl.constexpr,
     heads: tl.constexpr,
     dim: tl.constexpr,
-    req_stride: tl.constexpr,
+    req_stride,
     idx_stride: tl.constexpr,
+    k_row_stride: tl.constexpr,
+    v_row_stride: tl.constexpr,
     pad_cols,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -690,10 +692,13 @@ def _compact_kv(
         mask=valid,
         other=0,
     )
-    # 64-bit element offsets: slot * heads * dim exceeds int32 once the pool holds
+    # 64-bit element offsets: slot * row_stride exceeds int32 once the pool holds
     # more than 2^31 / (heads * dim) tokens (~4.2M for 2 x 256), which an FP8 pool
-    # on one GPU does reach.
-    src = slots.to(tl.int64)[:, None] * heads * dim + head * dim + dims[None, :]
+    # on one GPU does reach. Unified K/V rows are also strided across tokens.
+    slots = slots.to(tl.int64)[:, None]
+    feature = head * dim + dims[None, :]
+    src_k = slots * k_row_stride + feature
+    src_v = slots * v_row_stride + feature
     dst = (
         (pack_start + cols).to(tl.int64)[:, None] * heads * dim
         + head * dim
@@ -715,12 +720,12 @@ def _compact_kv(
     out_dtype = out_k.dtype.element_ty
     tl.store(
         out_k + dst,
-        tl.load(k + src, mask=load_mask, other=0.0).to(out_dtype),
+        tl.load(k + src_k, mask=load_mask, other=0.0).to(out_dtype),
         mask=store_mask,
     )
     tl.store(
         out_v + dst,
-        tl.load(v + src, mask=load_mask, other=0.0).to(out_dtype),
+        tl.load(v + src_v, mask=load_mask, other=0.0).to(out_dtype),
         mask=store_mask,
     )
 
@@ -787,6 +792,8 @@ def qwen_sparse_kv_extraction_compact_triton(
         dim,
         req_to_token.stride(0),
         indices.stride(0),
+        k.stride(0),
+        v.stride(0),
         num_cols,
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
