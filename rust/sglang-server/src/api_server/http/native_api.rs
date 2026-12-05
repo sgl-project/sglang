@@ -586,7 +586,7 @@ fn health_routes() -> Router<Arc<AppState>> {
 }
 
 async fn health_without_generation(State(state): State<Arc<AppState>>) -> Response {
-    if state.core.is_serving() && !state.core.is_draining() {
+    if state.core.is_serving() && !state.core.is_draining() && !state.core.thread_panicked() {
         StatusCode::OK.into_response()
     } else {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -596,9 +596,10 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
 /// `GET /health_generate` — deep health: confirm the scheduler → detok path is
 /// producing output. 200 if the response heartbeat advances within `timeout`
 /// (from `SGLANG_HEALTH_CHECK_TIMEOUT`, frozen at router build), else 503.
-/// It also returns 503 until startup warmup completes. (`/health` uses the same
-/// handler when its env gate is on, without `metadata_headers`.) A healthy
-/// `/health_generate` carries the configured `health_generate_headers`.
+/// It also returns 503 until startup warmup completes, and once a runtime
+/// thread has panicked. (`/health` uses the same handler when its env gate is
+/// on, without `metadata_headers`.) A healthy `/health_generate` carries the
+/// configured `health_generate_headers`.
 ///
 /// Fires a pre-tokenized 1-token probe (`input_ids = [0]`, skips the tokenizer) so
 /// an idle pipeline produces a frame, then watches the *global*
@@ -626,9 +627,12 @@ async fn health_generate(
             }
             response
         }
-        Ok(HealthStatus::NotReady | HealthStatus::Stalled | HealthStatus::Draining) => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Ok(
+            HealthStatus::NotReady
+            | HealthStatus::Stalled
+            | HealthStatus::ThreadPanicked
+            | HealthStatus::Draining,
+        ) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(CoreError::Unavailable) => native_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable",
@@ -1398,6 +1402,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: false,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1425,9 +1430,10 @@ mod tests {
 
     /// The generation-free `/health` of a multimodal model answers 503 until
     /// its MM processor is installed, even with startup warmup skipped, since
-    /// a generation sent earlier would wait in admission.
+    /// a generation sent earlier would wait in admission; and again once a
+    /// runtime thread has died of a panic.
     #[tokio::test]
-    async fn generation_free_health_waits_for_the_mm_processor() {
+    async fn generation_free_health_waits_for_the_mm_processor_and_fails_on_a_panic() {
         struct NoMedia;
         impl crate::multi_modality::worker::MmProcessor for NoMedia {
             fn process(
@@ -1441,6 +1447,7 @@ mod tests {
                 unreachable!("no request carries media")
             }
         }
+        let thread_panics = Arc::new(crate::utils::threads::ThreadPanics::default());
         let state = Arc::new(AppState {
             core: crate::api_server::handlers::CoreHandle::new(
                 flume::unbounded().0,
@@ -1448,6 +1455,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: thread_panics.clone(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1470,8 +1478,11 @@ mod tests {
         let response = health_without_generation(State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(state.core.set_mm_processor(Arc::new(NoMedia)));
-        let response = health_without_generation(State(state)).await;
+        let response = health_without_generation(State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::OK);
+        thread_panics.record_thread_death("test-pool", &"injected panic");
+        let response = health_without_generation(State(state)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// `/health` answers 503 while Python runs `--warmups` through the
@@ -1496,6 +1507,7 @@ mod tests {
                     request_log: None,
                     generate_validator: None,
                     abort_hook: None,
+                    thread_panics: Default::default(),
                 },
             ),
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
@@ -1536,6 +1548,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: activity.clone(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1583,6 +1596,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: true,
                     mm_limits: Default::default(),
@@ -1627,6 +1641,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1793,6 +1808,7 @@ mod tests {
                 request_log: None,
                 generate_validator: None,
                 abort_hook: None,
+                thread_panics: Default::default(),
             },
         );
         let state = Arc::new(AppState {
@@ -1873,6 +1889,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1941,6 +1958,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -2071,6 +2089,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2456,6 +2475,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2580,6 +2600,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2865,6 +2886,7 @@ mod tests {
                     request_log: None,
                     generate_validator: None,
                     abort_hook: None,
+                    thread_panics: Default::default(),
                 },
             );
             let state = Arc::new(AppState {
@@ -3382,6 +3404,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -4330,6 +4353,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),

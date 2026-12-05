@@ -201,6 +201,10 @@ async def preprocess_video(
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+    causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
+    # Qwen2.5-VL computes positions in input order. A later video can fence
+    # its own suffix without invalidating earlier image and text positions.
+    causal_media_prefix_modalities = (Modality.IMAGE, Modality.VIDEO)
     supports_transformers_backend = True
     generates_input_ids_from_raw_prompt = True
     artifact_modality = Modality.IMAGE
@@ -938,7 +942,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
+            causal_media_prefix=self.model_type == "qwen2_5_vl",
         )
+
+    def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
+        # Only positions derived by this processor can attest to a reusable prefix.
+        derived_positions = output.causal_media_prefix
+        super().finalize_cache_identities(output)
+        output.causal_media_prefix &= derived_positions
 
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
         # Non-string input (list of ints) is already in the pre-tokenized shape
@@ -1130,6 +1141,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
+        has_causal_media_positions = (
+            self.model_type == "qwen2_5_vl"
+            and mrope_result is None
+            and not request_obj.audio_data
+            and not any(
+                self._is_preprocessed_input(item) for item in (image_data or ())
+            )
+            and not any(
+                self._is_preprocessed_input(item)
+                for item in (request_obj.video_data or ())
+            )
+        )
         if mrope_result is None:
             if (
                 video_grid_thw is None
@@ -1188,6 +1211,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions,
             mrope_position_delta=mrope_position_delta,
+            causal_media_prefix=has_causal_media_positions,
         )
 
     async def process_mm_data_async(
