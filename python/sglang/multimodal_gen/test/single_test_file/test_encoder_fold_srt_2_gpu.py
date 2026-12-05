@@ -119,6 +119,7 @@ def _worker() -> int:
     server_args = SimpleNamespace(
         pipeline_config=SimpleNamespace(),
         should_start_component_on_cpu=lambda component_name: False,
+        residency_mode=lambda component_name: "resident",
     )
     folded = InMemoryTextEncoderLoader().load_model(
         "unused",
