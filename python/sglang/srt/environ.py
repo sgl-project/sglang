@@ -1806,6 +1806,9 @@ class Envs:
     # ===================================================================
     # Top-k kernels
     # ===================================================================
+    # Fused tcgen05 scoring and exact top-512 for QSA (Qwen4-Exp) prefill block selection,
+    # on SM100 / SM103 with an fp8_e4m3 indexer cache and >= 2^23 row x key scores.
+    SGLANG_ENABLE_QSA_PREFILL_TOPK_CUDA = EnvBool(False)
     SGLANG_OPT_USE_FUSED_HASH_TOPK = EnvBool(True)
     # Opt-in: route DeepSeek-V3 grouped topk through the unified Triton router
     # instead of the flashinfer/AOT grouped kernels. Off by default (flashinfer is
