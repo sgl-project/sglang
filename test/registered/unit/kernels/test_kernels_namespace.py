@@ -375,6 +375,7 @@ _PERSISTED_CUTE_COMPILES = {
     "kernels/ops/attention/cutedsl_gdn.py": 1,
     "kernels/ops/attention/cutedsl_kda.py": 1,
     "kernels/ops/attention/kda_decode_mtp.py": 1,
+    "kernels/ops/attention/kda_decode_mtp_wy.py": 1,
 }
 
 
