@@ -361,6 +361,11 @@ unset fields inherit the CLI flags. See
 
 ### KV cache signals
 
+Worker removal waits for the old subscription's queued KV and load events to
+be consumed before completing cleanup. A worker re-added at the same address
+does not inherit cache entries, sequence cursors, or load reports from those
+events.
+
 - **External KV indexer**: `--cache-prefix-provider indexer
   --kv-indexer-endpoint <url>`; see [sgl-kv-indexer](sgl-kv-indexer/README.md)
   and [external KV indexer](REFERENCE.md#external-kv-indexer).
