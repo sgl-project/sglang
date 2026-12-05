@@ -47,7 +47,10 @@ from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     scatter_mamba_states_after_mtp_verify,
 )
-from sglang.kernels.ops.mamba.sconv_tracking import fill_track_conv_indices
+from sglang.kernels.ops.mamba.sconv_tracking import (
+    fill_track_conv_indices,
+    track_window_ends,
+)
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     ShortConvHybridAttnBackend,
 )
@@ -531,11 +534,12 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         if prefix_lens is None:
             prefix_lens = torch.zeros_like(track_seqlens)
 
-        lens_to_track = forward_batch.mamba_track_seqlens[:live] - prefix_lens[:live]
-        chunk_aligned = (
-            lens_to_track // self.mamba_cache_chunk_size
-        ) * self.mamba_cache_chunk_size
-        start_indices = query_start_loc[:live] + chunk_aligned - self.conv_state_len
+        window_ends = track_window_ends(
+            track_seqlens=forward_batch.mamba_track_seqlens[:live],
+            prefix_lens=prefix_lens[:live],
+            chunk_size=self.mamba_cache_chunk_size,
+        )
+        start_indices = query_start_loc[:live] + window_ends - self.conv_state_len
 
         torch.add(
             start_indices.unsqueeze(-1).to(torch.int64),

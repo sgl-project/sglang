@@ -166,6 +166,11 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
+    # Streaming sessions only: every turn, not just the first, puts the
+    # session's KV into the prefix cache for other requests with the same history.
+    # Hybrid models with a recurrent state abort the request, except Inkling's
+    # short-conv (`hybrid_arch.tracks_exact_state_depth`).
+    publish: Optional[bool] = None
 
 
 # Type definitions for multimodal input data
