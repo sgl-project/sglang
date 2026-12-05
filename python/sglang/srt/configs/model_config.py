@@ -1086,6 +1086,9 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        speculative_algorithm = kwargs.pop(
+            "speculative_algorithm", cfg.speculative_algorithm
+        )
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -1112,7 +1115,7 @@ class ModelConfig:
             ),
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
-            speculative_algorithm=cfg.speculative_algorithm,
+            speculative_algorithm=speculative_algorithm,
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),

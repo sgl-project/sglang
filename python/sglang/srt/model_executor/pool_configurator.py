@@ -304,17 +304,24 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             else get_schedule().max_total_tokens or kvc.model_config.context_len
         )
 
+        has_mtp_capture = get_exec().features.enable_return_mtp_hidden_states
         # Logical-page KV sharding reserves a fixed double-buffered assembly
         # scratch next to the pool; charge it before token sizing.
         self._fixed_overhead_bytes = compute_page_shard_scratch_bytes(
             kvc,
-            include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
+            include_mtp=(
+                not kvc.is_draft_worker
+                and (kvc.spec_algorithm.is_eagle() or has_mtp_capture)
+            ),
         )
 
-        # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
-        # which holds for EAGLE/MTP drafts that reuse the target's attention config.
+        # EAGLE/STANDALONE/MTP-capture: assumes the draft shares the target's
+        # per-layer KV size, which holds for EAGLE/MTP drafts that reuse the
+        # target's attention config.
         if (
-            kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
+            kvc.spec_algorithm.is_eagle()
+            or kvc.spec_algorithm.is_standalone()
+            or has_mtp_capture
         ) and not kvc.is_draft_worker:
             eagle_draft_num_layers = kvc.spec_aux_config.eagle_draft_num_layers
             fused_full_entry = kvc.fused_entry_bytes("full")
@@ -859,7 +866,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._draft_swa_layers_num = 0
         self._draft_swa_full_layers_num = 0
         if (
-            kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
+            kvc.spec_algorithm.is_eagle()
+            or kvc.spec_algorithm.is_standalone()
+            or get_exec().features.enable_return_mtp_hidden_states
         ) and not kvc.is_draft_worker:
             draft_layers = kvc.spec_aux_config.eagle_draft_num_layers
             if draft_layers is not None and int(draft_layers) > 0:

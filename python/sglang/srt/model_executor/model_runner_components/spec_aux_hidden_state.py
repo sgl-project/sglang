@@ -64,6 +64,13 @@ def resolve_spec_aux_hidden_state_config(
         spec_algorithm=spec_algorithm,
         is_draft_worker=is_draft_worker,
     )
+    _resolve_capture_only_mtp_hidden_state(
+        config=config,
+        server_args=server_args,
+        model_config=model_config,
+        spec_algorithm=spec_algorithm,
+        is_draft_worker=is_draft_worker,
+    )
     _resolve_eagle_aux_hidden_state(
         config=config,
         server_args=server_args,
@@ -108,6 +115,42 @@ def _resolve_capture_only_aux_hidden_state(
         config.dflash_use_aux_hidden_state = True
         config.dflash_target_layer_ids = list(layer_ids)
         config.is_dspark = method == "dspark"
+
+
+def _resolve_capture_only_mtp_hidden_state(
+    *,
+    config: SpecAuxHiddenStateConfig,
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    spec_algorithm: SpeculativeAlgorithm,
+    is_draft_worker: bool,
+) -> None:
+    """--enable-return-mtp-hidden-states: reserve native MTP draft KV capacity."""
+    if (
+        not get_exec().features.enable_return_mtp_hidden_states
+        or is_draft_worker
+        or not spec_algorithm.is_none()
+    ):
+        return
+
+    from sglang.srt.state_capturer.mtp_hidden import validate_native_mtp_draft_config
+
+    draft_mode_config = ModelConfig.from_server_args(
+        server_args,
+        is_draft_model=True,
+        speculative_algorithm="NEXTN",
+    )
+    num_layers = validate_native_mtp_draft_config(
+        target_model_config=model_config,
+        draft_model_config=draft_mode_config,
+    )
+    config.draft_model_config = draft_mode_config
+    config.draft_kv_num_layers = num_layers
+    config.eagle_draft_num_layers = num_layers
+    if draft_mode_config.is_hybrid_swa and not draft_mode_config.is_compressed_kv_arch:
+        config.eagle_draft_swa_num_layers = len(
+            draft_mode_config.swa_attention_layer_ids
+        )
 
 
 def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:

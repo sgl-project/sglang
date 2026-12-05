@@ -298,7 +298,11 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             hidden_states,
             self.lm_head,
             forward_batch,
-            hidden_states_before_norm=pre_hc_head,
+            hidden_states_before_norm=(
+                None
+                if getattr(self, "_capture_contracted_mtp_hidden", False)
+                else pre_hc_head
+            ),
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
