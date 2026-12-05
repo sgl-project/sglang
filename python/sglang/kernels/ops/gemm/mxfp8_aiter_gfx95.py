@@ -22,11 +22,36 @@ def _aiter_has_preshuffled_mxfp8() -> bool:
     return importlib.util.find_spec("aiter.ops.flydsl.batched_gemm_a8w8") is not None
 
 
-@cache
+# (N, K) of the DeepSeek-V4.1-Flash dense MXFP8 weights where aiter's preshuffled FlyDSL GEMM
+# is not slower than the Triton group32 GEMM on the plain weight at any row count this route
+# serves (24-2040; MI355X, cold weights, graph-captured). From 2048 rows the in-tree FlyDSL
+# kernel on the shuffled weight (b_shuffled) runs at 0.98-1.18x of it on the plain weight.
+# Left out because they are slower preshuffled:
+# - (1280, 5120), DSpark draft wq_a: aiter has no tuned preshuffled row for it; 0.62-0.88x
+#   at 19 of the 24 row counts.
+# - (512, 5120), DSpark draft wkv: 0.96-0.97x at 24, 48 and 84 rows. The draft's stacked
+#   commit-KV GEMM over the three stages' wkv follows this entry, so it stays row-major too.
+MXFP8_AITER_PRESHUFFLE_DEFAULT_SHAPES = frozenset(
+    {
+        (5120, 8192),  # wo_b: 1.03-1.56x
+        (4608, 5120),  # shared expert gate_up: 1.12-1.54x
+        (32768, 1280),  # wq_b: 1.01-1.46x
+        (5120, 2304),  # shared expert down: 1.08-1.52x
+        (4096, 1280),  # indexer wq_b: 1.05-1.53x
+        (25600, 6144),  # Engram wkv: 1.15-1.95x
+        (1792, 5120),  # wqkv_a: 0.99-1.50x (0.99x at 84 rows)
+        (5120, 15360),  # DSpark main_proj: 1.08-1.55x
+    }
+)
+
+
 def _preshuffle_shapes() -> Optional[frozenset]:
-    """The (N, K) allowlist of SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES; None allows every shape."""
+    """The (N, K) allowlist: SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES, the defaults when it is
+    empty, or None ("all") to allow every shape. Read once per dense layer at load."""
     spec = envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES.get().strip()
     if not spec:
+        return MXFP8_AITER_PRESHUFFLE_DEFAULT_SHAPES
+    if spec.lower() == "all":
         return None
     shapes = set()
     for item in spec.split(","):
@@ -39,19 +64,24 @@ def _preshuffle_shapes() -> Optional[frozenset]:
             n = k = 0
         if n < 1 or k < 1:
             raise ValueError(
-                "SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES: expected comma-separated NxK "
-                f"with N, K >= 1, got {item!r}"
+                "SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES: expected 'all' or comma-separated "
+                f"NxK with N, K >= 1, got {item!r}"
             )
         shapes.add((n, k))
+    if not shapes:
+        raise ValueError(
+            f"SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES: no NxK shape in {spec!r}"
+        )
     return frozenset(shapes)
 
 
 def aiter_preshuffle_supported(n: int, k: int) -> bool:
     """Whether an [N, K] weight of the aiter route is kept (16, 16)-preshuffled."""
+    if not envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get():
+        return False
     allowed = _preshuffle_shapes()
     return (
-        envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get()
-        and n % 16 == 0
+        n % 16 == 0
         and k % 32 == 0
         and (allowed is None or (n, k) in allowed)
         and _aiter_has_preshuffled_mxfp8()
