@@ -19,6 +19,8 @@
 
 import logging
 import math
+import re
+from collections import defaultdict
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple, TypeVar
 
@@ -1139,8 +1141,38 @@ class Qwen3MoeForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
+    _EXPERT_WEIGHT_RE = re.compile(
+        r"^(model\.layers\.(\d+)\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
+    )
+    _PROJ_TO_SLOT = {
+        "gate_proj": ("w13", "w1"),
+        "up_proj": ("w13", "w3"),
+        "down_proj": ("w2", "w2"),
+    }
+
+    def _flush_batched_experts(
+        self,
+        layer_id: int,
+        expert_items: List[Tuple[torch.nn.Parameter, torch.Tensor, str, str, int]],
+    ) -> None:
+        if not expert_items:
+            return
+        moe_experts = self.model.layers[layer_id].mlp.experts
+        if hasattr(moe_experts, "weight_loader_batched"):
+            moe_experts.weight_loader_batched(expert_items)
+        else:
+            for param, loaded_weight, mapped_name, shard_id, eid in expert_items:
+                param.weight_loader(
+                    param, loaded_weight, mapped_name, shard_id=shard_id, expert_id=eid
+                )
+        expert_items.clear()
+
     def load_weights(
-        self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
+        self,
+        weights: Iterable[Tuple[str, torch.Tensor]],
+        is_mtp: bool = False,
+        batched_expert_apply: bool = True,
+        batched_flush_threshold: int = 256,
     ):
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -1160,6 +1192,9 @@ class Qwen3MoeForCausalLM(nn.Module):
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
+        pending_experts: Dict[
+            int, List[Tuple[torch.nn.Parameter, torch.Tensor, str, str, int]]
+        ] = defaultdict(list)
 
         for name, loaded_weight in weights:
             if is_mtp:
@@ -1218,6 +1253,23 @@ class Qwen3MoeForCausalLM(nn.Module):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
+                if batched_expert_apply and not is_mtp:
+                    match = self._EXPERT_WEIGHT_RE.match(name)
+                    if match is not None:
+                        prefix, layer_str, exp_str, proj_name, suffix = match.groups()
+                        slot_prefix, shard_id = self._PROJ_TO_SLOT[proj_name]
+                        mapped_name = f"{prefix}.{slot_prefix}_{suffix}"
+                        param = params_dict.get(mapped_name)
+                        if param is not None:
+                            lid = int(layer_str)
+                            layer_buf = pending_experts[lid]
+                            layer_buf.append(
+                                (param, loaded_weight, mapped_name, shard_id, int(exp_str))
+                            )
+                            if len(layer_buf) >= batched_flush_threshold:
+                                self._flush_batched_experts(lid, layer_buf)
+                        continue
+
                 # Track if this is an expert weight to enable early skipping
                 is_expert_weight = False
 
@@ -1263,6 +1315,9 @@ class Qwen3MoeForCausalLM(nn.Module):
                         weight_loader(param, loaded_weight)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
+
+        for lid, expert_items in pending_experts.items():
+            self._flush_batched_experts(lid, expert_items)
 
         if not hasattr(self, "routed_experts_weights_of_layer"):
             self.routed_experts_weights_of_layer = LazyValue(
