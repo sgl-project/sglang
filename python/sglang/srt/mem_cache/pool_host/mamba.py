@@ -812,19 +812,38 @@ class MambaPoolHost(HostKVCache):
             io_backend=io_backend,
         )
         H, d_v, d_k = self.temporal_state_shape
-        q = (
-            packed[:, : self._qdata_bytes]
-            .contiguous()
-            .view(torch.int8)
-            .reshape(num_slots, H, d_v, d_k)
+        from sglang.srt.mem_cache.pool_host._mamba_int8_triton import (
+            can_use_triton_mamba_int8,
+            triton_dequant_unpack_int8,
         )
-        scale = (
-            packed[:, self._scale_offset : self._scale_offset + self._scale_bytes]
-            .contiguous()
-            .view(self.temporal_dtype)
-            .reshape(num_slots, H, 1, d_k)
-        )
-        deq = Int8CheckpointStore.dequantize(q, scale, self.temporal_dtype)
+
+        if can_use_triton_mamba_int8(dst.device, self.temporal_dtype, d_v):
+            deq = torch.empty(
+                (num_slots, H, d_v, d_k), dtype=self.temporal_dtype, device=dst.device
+            )
+            triton_dequant_unpack_int8(
+                packed,
+                deq,
+                H=H,
+                d_v=d_v,
+                d_k=d_k,
+                packed_layer_bytes=self._temporal_layer_bytes,
+                scale_offset=self._scale_offset,
+            )
+        else:
+            q = (
+                packed[:, : self._qdata_bytes]
+                .contiguous()
+                .view(torch.int8)
+                .reshape(num_slots, H, d_v, d_k)
+            )
+            scale = (
+                packed[:, self._scale_offset : self._scale_offset + self._scale_bytes]
+                .contiguous()
+                .view(self.temporal_dtype)
+                .reshape(num_slots, H, 1, d_k)
+            )
+            deq = Int8CheckpointStore.dequantize(q, scale, self.temporal_dtype)
         dev_idx = device_indices.to(
             device=dst.device, dtype=torch.long, non_blocking=True
         )
@@ -850,23 +869,42 @@ class MambaPoolHost(HostKVCache):
             gathered = torch.stack(
                 [layer.index_select(0, dev_idx) for layer in temporal_layers]
             )
-        q, scale = Int8CheckpointStore.quantize(gathered)
         num_layers = self.num_mamba_layers
+        H, d_v, d_k = self.temporal_state_shape
         packed = torch.empty(
             (num_layers, num_slots, self._temporal_layer_bytes),
             dtype=torch.uint8,
-            device=q.device,
+            device=gathered.device,
         )
-        packed[:, :, : self._qdata_bytes] = (
-            q.contiguous()
-            .view(torch.uint8)
-            .reshape(num_layers, num_slots, self._qdata_bytes)
+        from sglang.srt.mem_cache.pool_host._mamba_int8_triton import (
+            can_use_triton_mamba_int8,
+            triton_quant_pack_int8,
         )
-        packed[:, :, self._scale_offset : self._scale_offset + self._scale_bytes] = (
-            scale.contiguous()
-            .view(torch.uint8)
-            .reshape(num_layers, num_slots, self._scale_bytes)
-        )
+
+        if can_use_triton_mamba_int8(gathered.device, self.temporal_dtype, d_v):
+            triton_quant_pack_int8(
+                gathered,
+                packed,
+                H=H,
+                d_v=d_v,
+                d_k=d_k,
+                packed_layer_bytes=self._temporal_layer_bytes,
+                scale_offset=self._scale_offset,
+            )
+        else:
+            q, scale = Int8CheckpointStore.quantize(gathered)
+            packed[:, :, : self._qdata_bytes] = (
+                q.contiguous()
+                .view(torch.uint8)
+                .reshape(num_layers, num_slots, self._qdata_bytes)
+            )
+            packed[
+                :, :, self._scale_offset : self._scale_offset + self._scale_bytes
+            ] = (
+                scale.contiguous()
+                .view(torch.uint8)
+                .reshape(num_layers, num_slots, self._scale_bytes)
+            )
         packed_ptrs = torch.tensor(
             [packed[i].data_ptr() for i in range(num_layers)],
             dtype=torch.uint64,
