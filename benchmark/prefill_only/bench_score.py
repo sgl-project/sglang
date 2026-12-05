@@ -20,6 +20,7 @@ Usage:
 """
 
 import asyncio
+from functools import partial
 
 from transformers import AutoTokenizer
 from util import (
@@ -112,9 +113,21 @@ def create_score_request_builder():
     return build_score_request
 
 
-def validate_score_response(response_data: dict) -> bool:
-    """Validate score API response."""
-    return "scores" in response_data or "logprobs" in response_data
+def validate_score_response(
+    response_data: object, item_count: int, label_count: int
+) -> bool:
+    """Check that the pointwise response has one score per item and label."""
+    scores = response_data.get("scores") if isinstance(response_data, dict) else None
+    return (
+        isinstance(scores, list)
+        and len(scores) == item_count
+        and all(
+            isinstance(row, list)
+            and len(row) == label_count
+            and all(type(value) in (int, float) for value in row)
+            for row in scores
+        )
+    )
 
 
 def build_warmup_score_request() -> dict:
@@ -164,7 +177,11 @@ async def run_benchmark(rps, duration_secs, item_count):
         config=config,
         http_url=HTTP_URL,
         build_request_func=build_request_func,
-        response_validator=validate_score_response,
+        response_validator=partial(
+            validate_score_response,
+            item_count=item_count,
+            label_count=len(SCORE_LABEL_TOKEN_IDS),
+        ),
         api_name="SINGLE_ITEM_SCORING",
         request_description="score requests",
     )
