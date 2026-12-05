@@ -666,6 +666,48 @@ class TestParallelReads(FastFileTestBase):
 
 
 class TestParallelPrefixLookup(FastFileTestBase):
+    def test_prefix_queries_retry_serially_when_worker_cannot_start(self):
+        keys = ["first", "second", "gap", "tail"]
+        for sidecar in (False, True):
+            with self.subTest(sidecar=sidecar):
+                backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+                for key in ("first", "second", "tail"):
+                    self.assertTrue(backend.set(key, _t(32)))
+                if sidecar:
+                    for key in ("first", "second", "tail"):
+                        self.assertTrue(
+                            backend.set(backend._log_key(PoolName.SWA, key), _t(16))
+                        )
+                with mock.patch.object(
+                    threading.Thread,
+                    "start",
+                    side_effect=RuntimeError("worker unavailable"),
+                ) as start:
+                    if sidecar:
+                        transfer = PoolTransfer(name=PoolName.SWA, keys=keys)
+                        result = backend.batch_exists_v2(keys, [transfer])
+                        self.assertEqual(result.kv_hit_pages, 2)
+                    else:
+                        self.assertEqual(backend.batch_exists(keys), 2)
+                    start.assert_called_once()
+                    self.assertIsNone(backend._read_executor)
+
+    def test_prefix_query_propagates_a_probe_failure(self):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        exists = backend.exists
+
+        def probe(key):
+            if key == "second":
+                raise RuntimeError("injected probe error")
+            return exists(key)
+
+        self.assertTrue(backend.set("first", _t(32)))
+        executor = backend._read_executor
+        with mock.patch.object(backend, "exists", side_effect=probe):
+            with self.assertRaisesRegex(RuntimeError, "injected probe error"):
+                backend.batch_exists(["first", "second"])
+        self.assertIs(backend._read_executor, executor)
+
     def test_prefix_lookup_stops_after_first_incomplete_window(self):
         backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
         keys = [f"page-{index}" for index in range(8)]

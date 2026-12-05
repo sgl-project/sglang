@@ -366,18 +366,29 @@ class HiCacheFastFile(HiCacheFile):
             self._consume_iovecs(pending, transferred)
         return completed
 
-    def _parallel_map(self, fn: Callable, *iterables) -> list:
+    def _parallel_map(
+        self, fn: Callable, *iterables, retry_serial: bool = False
+    ) -> list:
         executor = self._read_executor
         if executor is None:
             return [fn(*args) for args in zip(*iterables)]
+        arguments = zip(*iterables)
+        if retry_serial:
+            arguments = list(arguments)
         try:
-            futures = [executor.submit(fn, *args) for args in zip(*iterables)]
+            futures = [executor.submit(fn, *args) for args in arguments]
         except Exception:
             # submit() can enqueue work before a worker thread fails to start.
             # Stop the pool so even that task cannot outlive its caller's buffers.
             executor.shutdown(wait=True, cancel_futures=True)
             self._read_executor = None
-            raise
+            if not retry_serial:
+                raise
+            logger.warning(
+                "FastFile could not submit a prefix probe; falling back to serial reads.",
+                exc_info=True,
+            )
+            return [fn(*args) for args in arguments]
         results = [None] * len(futures)
         first_error = None
         for index, future in enumerate(futures):
@@ -717,7 +728,7 @@ class HiCacheFastFile(HiCacheFile):
         # Keep a first-page miss cheap and limit speculative probes to one window.
         for start in range(1, len(keys), self.read_workers):
             results = self._parallel_map(
-                self.exists, keys[start : start + self.read_workers]
+                self.exists, keys[start : start + self.read_workers], retry_serial=True
             )
             for offset, present in enumerate(results):
                 if not present:
@@ -746,7 +757,9 @@ class HiCacheFastFile(HiCacheFile):
             target_files.update(
                 f"{self._get_component_key(key, transfer.name)}.bin" for key in keys
             )
-        present = self._parallel_map(self._present_filename, sorted(target_files))
+        present = self._parallel_map(
+            self._present_filename, sorted(target_files), retry_serial=True
+        )
         return {filename for filename in present if filename is not None}
 
     def batch_get_v1(
