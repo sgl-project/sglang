@@ -1033,7 +1033,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             {name: entry.tp_replicated for name, entry in group.entry_map.items()},
             {
                 PoolName.KV: True,
-                PoolName.INDEXER: False,
+                PoolName.INDEXER: True,
                 PoolName.MAMBA: False,
                 PoolName.DRAFT: False,
             },
@@ -1079,6 +1079,17 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         self.assertEqual(kv.prepare_locations(torch.tensor([2, 3])), [2])
         # One slot transfers a whole page: its K block then its V block.
         self.assertEqual(kv.get_page_buffer_meta(torch.tensor([2, 3]))[1], [6, 6, 8, 8])
+        pointers, sizes, offsets = kv.get_prepared_layer_range_meta([2], 3)
+        self.assertEqual(
+            pointers,
+            [[mha.k_buffer[1][2].data_ptr(), mha.v_buffer[1][2].data_ptr()]],
+        )
+        self.assertEqual(sizes, [[6, 8]])
+        # Layer 3 maps to buffer 1, so V follows both K layers.
+        self.assertEqual(offsets, [[6, 20]])
+        # DCP would need the widened-index mapping this MHA entry lacks.
+        with self.assertRaisesRegex(ValueError, "DCP with an MHA full pool"):
+            resolve(dcp_size=2)
         mha.k_scale_buffer = object()
         with self.assertRaisesRegex(ValueError, "scaled KV"):
             resolve()
@@ -1248,6 +1259,200 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
 
         kvcache.k_scale_buffer = [torch.zeros(1, dtype=torch.float32)]
         with self.assertRaisesRegex(ValueError, "scaled KV caches"):
+            resolve()
+
+    def test_plain_mha_nhd_layout_keeps_token_rows(self):
+        from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        kvcache = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        kvcache.start_layer, kvcache.layer_num = 0, 2
+        kvcache.k_scale_buffer = kvcache.native_k_scale_buffer = None
+        kvcache.kv_cache_layout = "nhd"
+        kvcache.page_size = 16
+        # NHD rows are token slots: [tokens, heads * head_dim].
+        kvcache.k_buffer = [
+            torch.zeros((272, 256), dtype=torch.uint8) for _ in range(2)
+        ]
+        kvcache.v_buffer = [
+            torch.zeros((272, 256), dtype=torch.uint8) for _ in range(2)
+        ]
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=()
+        )
+
+        def resolve():
+            with patch.object(
+                linker_pool_assembler,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dcp_size=1),
+            ):
+                return resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=16,
+                    params=params,
+                    components={ComponentType.FULL},
+                )
+
+        kv = resolve().entry_map[PoolName.KV]
+        # A page maps to the token row it starts at (16), not a page row.
+        self.assertEqual(kv.prepare_locations(torch.arange(16, 32)), [16])
+        self.assertEqual(kv.prepare_locations(torch.arange(256, 272)), [256])
+
+        pointers, sizes = kv.get_page_buffer_meta(torch.arange(16, 32))
+        # Each location spans a whole page of token rows in every buffer.
+        self.assertEqual(
+            pointers,
+            [
+                buffer[16].data_ptr()
+                for buffer in (*kvcache.k_buffer, *kvcache.v_buffer)
+            ],
+        )
+        self.assertEqual(sizes, [4096] * 4)
+
+        pointers, sizes, offsets = kv.get_prepared_layer_range_meta([16], 0)
+        self.assertEqual(
+            pointers,
+            [[kvcache.k_buffer[0][16].data_ptr(), kvcache.v_buffer[0][16].data_ptr()]],
+        )
+        self.assertEqual(sizes, [[4096, 4096]])
+        # V of layer 0 starts after both K buffers in the packed component.
+        self.assertEqual(offsets, [[0, 8192]])
+
+    def test_plain_mha_hnd_layout_transfers_page_rows(self):
+        from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        kvcache = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        kvcache.start_layer, kvcache.layer_num = 0, 2
+        kvcache.k_scale_buffer = kvcache.native_k_scale_buffer = None
+        kvcache.kv_cache_layout = "hnd"
+        kvcache.page_size = 16
+        # [pages, heads, page_size, head_dim]: one leading row is one page.
+        kvcache.k_buffer = [
+            torch.zeros((257, 2, 16, 8), dtype=torch.uint8) for _ in range(2)
+        ]
+        kvcache.v_buffer = [
+            torch.zeros((257, 2, 16, 8), dtype=torch.uint8) for _ in range(2)
+        ]
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=()
+        )
+
+        def resolve():
+            with patch.object(
+                linker_pool_assembler,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dcp_size=1),
+            ):
+                return resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=16,
+                    params=params,
+                    components={ComponentType.FULL},
+                )
+
+        kv = resolve().entry_map[PoolName.KV]
+        # Token indices map to the page row they live in, not to the token slot.
+        self.assertEqual(kv.prepare_locations(torch.arange(16, 32)), [1])
+        self.assertEqual(kv.prepare_locations(torch.arange(256, 272)), [16])
+
+        # Whole-page offload moves every layer's buffer at the same page row.
+        pointers, sizes = kv.get_page_buffer_meta(torch.arange(16, 32))
+        self.assertEqual(
+            pointers,
+            [
+                buffer[1].data_ptr()
+                for buffer in (*kvcache.k_buffer, *kvcache.v_buffer)
+            ],
+        )
+        self.assertEqual(sizes, [256] * 4)
+
+        pointers, sizes, offsets = kv.get_prepared_layer_range_meta([1], 0)
+        self.assertEqual(
+            pointers,
+            [[kvcache.k_buffer[0][1].data_ptr(), kvcache.v_buffer[0][1].data_ptr()]],
+        )
+        # One page of 2 heads x 16 x 8 uint8 bytes per buffer.
+        self.assertEqual(sizes, [[256, 256]])
+        # V of layer 0 starts after both K layers in the packed component.
+        self.assertEqual(offsets, [[0, 512]])
+
+        kvcache.k_buffer[0] = torch.zeros((257, 2, 8, 8), dtype=torch.uint8)
+        with self.assertRaisesRegex(ValueError, "HND MHA KV buffer"):
+            resolve()
+        kvcache.k_buffer[0] = torch.zeros((257, 2, 16, 8), dtype=torch.uint8)
+
+        kvcache.page_size = 8
+        with self.assertRaisesRegex(ValueError, "physical page size"):
+            resolve()
+        kvcache.page_size = 16
+
+        kvcache.kv_cache_layout = "page_major"
+        with self.assertRaisesRegex(ValueError, "does not support MHA KV layout"):
+            resolve()
+
+    def test_plain_mha_vectorized_5d_layout_transfers_page_rows(self):
+        from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        kvcache = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        kvcache.start_layer, kvcache.layer_num = 0, 2
+        kvcache.k_scale_buffer = kvcache.native_k_scale_buffer = None
+        kvcache.kv_cache_layout = "vectorized_5d"
+        kvcache.page_size = 16
+        # K: [pages, heads, head_dim // X, page_size, X]
+        # V: [pages, heads, page_size // X, head_dim, X]
+        kvcache.k_buffer = [
+            torch.zeros((17, 2, 1, 16, 16), dtype=torch.uint8) for _ in range(2)
+        ]
+        kvcache.v_buffer = [
+            torch.zeros((17, 2, 1, 16, 16), dtype=torch.uint8) for _ in range(2)
+        ]
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=()
+        )
+
+        def resolve():
+            with patch.object(
+                linker_pool_assembler,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dcp_size=1),
+            ):
+                return resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=16,
+                    params=params,
+                    components={ComponentType.FULL},
+                )
+
+        kv = resolve().entry_map[PoolName.KV]
+        self.assertEqual(kv.prepare_locations(torch.arange(16, 32)), [1])
+        self.assertEqual(kv.prepare_locations(torch.arange(256, 272)), [16])
+
+        pointers, sizes = kv.get_page_buffer_meta(torch.arange(16, 32))
+        self.assertEqual(
+            pointers,
+            [
+                buffer[1].data_ptr()
+                for buffer in (*kvcache.k_buffer, *kvcache.v_buffer)
+            ],
+        )
+        self.assertEqual(sizes, [512] * 4)
+
+        pointers, sizes, offsets = kv.get_prepared_layer_range_meta([1], 0)
+        self.assertEqual(
+            pointers,
+            [[kvcache.k_buffer[0][1].data_ptr(), kvcache.v_buffer[0][1].data_ptr()]],
+        )
+        # One page of 2 heads x 1 x 16 x 16 uint8 bytes per buffer.
+        self.assertEqual(sizes, [[512, 512]])
+        # V of layer 0 starts after both K layers in the packed component.
+        self.assertEqual(offsets, [[0, 1024]])
+
+        # V's page extent is page_size // X * X; a short extent is rejected.
+        kvcache.v_buffer[0] = torch.zeros((17, 2, 1, 4, 8), dtype=torch.uint8)
+        with self.assertRaisesRegex(ValueError, "vectorized_5d MHA KV buffer"):
             resolve()
 
     def test_unsupported_strategy_fails_with_context(self):

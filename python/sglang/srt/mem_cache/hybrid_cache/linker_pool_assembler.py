@@ -467,6 +467,56 @@ def _build_dsa_device_pool_group(
     return DevicePoolGroup(entries, num_layers, page_size, rank_replicated=True)
 
 
+def _mha_rows_are_pages(pool: Any, page_size: int) -> bool:
+    """Whether one physical buffer row is one whole page.
+
+    HND and vectorized_5d put pages on the leading axis, so device indices map
+    to page rows and one transfer span is a single physical page. NHD rows are
+    token slots and use the token index directly.
+    """
+    layout = getattr(pool, "kv_cache_layout", "nhd")
+    if layout == "nhd":
+        return False
+    if layout not in ("hnd", "vectorized_5d"):
+        raise ValueError(
+            "The direct external linker does not support MHA KV layout "
+            f"{layout!r}."
+        )
+    if getattr(pool, "page_size", page_size) != page_size:
+        raise ValueError(
+            "MHA physical page size must match the logical transfer page size: "
+            f"{pool.page_size} != {page_size}."
+        )
+    for kind, buffers in (("K", pool.k_buffer), ("V", pool.v_buffer)):
+        for buffer in buffers:
+            if layout == "hnd":
+                # [pages, heads, page_size, head_dim]
+                if buffer.ndim != 4 or buffer.shape[2] != page_size:
+                    raise ValueError(
+                        "HND MHA KV buffers must be [pages, heads, page_size, "
+                        f"head_dim]; got {tuple(buffer.shape)}."
+                    )
+            else:
+                # K: [pages, heads, head_dim // X, page_size, X]
+                # V: [pages, heads, page_size // X, head_dim, X]
+                if buffer.ndim != 5:
+                    raise ValueError(
+                        "vectorized_5d MHA KV buffers must be 5-D; got "
+                        f"{kind} shape {tuple(buffer.shape)}."
+                    )
+                page_extent = (
+                    buffer.shape[3]
+                    if kind == "K"
+                    else buffer.shape[2] * buffer.shape[4]
+                )
+                if page_extent != page_size:
+                    raise ValueError(
+                        "vectorized_5d MHA KV buffers must hold one page per "
+                        f"leading row; got {kind} shape {tuple(buffer.shape)}."
+                    )
+    return True
+
+
 def _mha_device_pool_entry(
     name: PoolName,
     pool: Any,
@@ -500,7 +550,7 @@ def _mha_device_pool_entry(
             for layer, index in layer_mapping.items()
         },
         page_size=page_size,
-        rows_are_pages=False,
+        rows_are_pages=_mha_rows_are_pages(pool, page_size),
     )
 
 
@@ -611,9 +661,15 @@ def _build_mamba_device_pool_group(
         kvcache.full_attention_layer_id_mapping, kvcache.start_layer
     )
     if type(full_kv_pool) is MHATokenToKVPool:
-        # MHA keeps a K and a V buffer per layer, each TP-sharded.
+        # MHA keeps a K and a V buffer per layer, each TP-sharded. DCP would
+        # need the widened-index mapping the plain-KV builder does not have.
+        if dcp_sharded:
+            raise ValueError(
+                "The direct external linker does not support DCP with an MHA "
+                "full pool yet."
+            )
         full_entry = _mha_device_pool_entry(
-            PoolName.KV, full_kv_pool, full_mapping, page_size // dcp_size
+            PoolName.KV, full_kv_pool, full_mapping, page_size
         )
     else:
         full_entry = DevicePoolEntry(
@@ -658,8 +714,10 @@ def _build_mamba_device_pool_group(
                     },
                     page_size=page_size // dcp_size,
                     rows_are_pages=True,
-                    # The indexer rides the KV pool's DCP split regardless of
-                    # whether its own layers use an MLA or MHA full pool.
+                    # Indexer bytes are identical across attention TP ranks, so
+                    # one shared object serves them all; only the DCP split
+                    # decides the key suffix.
+                    tp_replicated=True,
                     dcp_sharded=dcp_sharded,
                     index_mapper=dcp_mapper,
                 )
