@@ -123,6 +123,7 @@ _SPECIAL_TOKEN_RE = re.compile(
 
 @register_transcription_adapter("Whisper")
 class WhisperAdapter(TranscriptionAdapter):
+    supports_prompt = True
     TIMESTAMP_BASE_TOKEN_ID = 50365  # <|0.00|>
     TIMESTAMP_BASE_OFFSET = 0.02  # each token step = 0.02 s
 
