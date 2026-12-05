@@ -29,6 +29,7 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -43,6 +44,7 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -129,6 +131,43 @@ def _get_awq_dequantize():
     return None
 
 
+def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[dict]]:
+    rope_parameters = config.rope_parameters
+    rope_theta = rope_parameters.get("rope_theta", 600000)
+    rope_type = rope_parameters.get("rope_type")
+    # VL uses default RoPE with additional multimodal position parameters.
+    rope_scaling = (
+        rope_parameters
+        if rope_type != "default" or "mrope_section" in rope_parameters
+        else None
+    )
+    return rope_theta, rope_scaling
+
+
+_YARN_SCALING_KEYS = (
+    "factor",
+    "original_max_position_embeddings",
+    "beta_fast",
+    "beta_slow",
+    "mscale",
+    "mscale_all_dim",
+    "attn_factor",
+    "extrapolation_factor",
+)
+
+
+def isolate_bailing_video_rope(rope_scaling: Optional[dict]) -> Optional[dict]:
+    if not (
+        rope_scaling is not None
+        and "mrope_section" in rope_scaling
+        and rope_scaling.get("video_rope", False)
+    ):
+        return rope_scaling
+    if rope_scaling.get("rope_type") != "default":
+        return dict(rope_scaling)
+    return {k: v for k, v in rope_scaling.items() if k not in _YARN_SCALING_KEYS}
+
+
 class DsV3MLA(DeepseekV2AttentionMLA):
     def __init__(
         self,
@@ -149,7 +188,10 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
         skip_rope: bool = False,
+        quantize_output_gate: bool = False,
     ) -> None:
+        # The MLA parent retags its dict in place; do not mutate the VL config.
+        rope_scaling = isolate_bailing_video_rope(rope_scaling)
         super().__init__(
             config,
             hidden_size,
@@ -172,8 +214,21 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         self.gated_attention_proj_granularity_type = getattr(
             config, "gated_attention_proj_granularity_type", None
         )
+        self.quantize_output_gate = quantize_output_gate
+        self.output_gate_tp_rank = (
+            get_parallel().attn_tp_rank if quantize_output_gate else 0
+        )
         # gated_attn now not support NPU
-        if self.gated_attention_proj_granularity_type == "head_wise":
+        if quantize_output_gate:
+            # The 32-row FP8 MTP gate cannot be split across 128-row scale blocks.
+            self.g_proj = ReplicatedLinear(
+                self.hidden_size,
+                self.num_heads,
+                bias=False,
+                prefix=f"{prefix}.g_proj",
+                quant_config=quant_config,
+            )
+        elif self.gated_attention_proj_granularity_type == "head_wise":
             self.g_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.num_heads,
@@ -193,8 +248,14 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         else:
             self.g_proj = None
 
-        if "mrope_section" in rope_scaling and rope_scaling.get("video_rope", False):
-            rope_scaling["rope_type"] = "default"
+        if (
+            not skip_rope
+            and rope_scaling is not None
+            and "mrope_section" in rope_scaling
+            and rope_scaling.get("video_rope", False)
+        ):
+            if "factor" not in rope_scaling:
+                rope_scaling["rope_type"] = "default"
             self.rotary_emb = get_rope(
                 qk_rope_head_dim,
                 rotary_dim=qk_rope_head_dim,
@@ -219,13 +280,20 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             zero_allocator=zero_allocator,
             llama_4_scaling=llama_4_scaling,
         )
-        gate = self._forward_gated(hidden_states)
-        s = (s[0], s[1], s[2], s[3] + (gate,))
+        if s[3] is not None:
+            gate = self._forward_gated(hidden_states)
+            s = (s[0], s[1], s[2], s[3] + (gate,))
         return self.forward_core(s)
 
     def _forward_gated(self, hidden_states: torch.Tensor):
         if self.g_proj:
             gate, _ = self.g_proj(hidden_states)
+            if self.quantize_output_gate:
+                gate = gate.narrow(
+                    -1,
+                    self.output_gate_tp_rank * self.num_local_heads,
+                    self.num_local_heads,
+                )
             gate = F.sigmoid(gate.float()).type_as(hidden_states)
             return gate
         else:
@@ -295,6 +363,30 @@ def is_pp_missing_parameter(
     if isinstance(model, PPMissingLayer):
         return True
     return False
+
+
+def _reject_unverified_ue8m0_deep_gemm(
+    *, quant_method, runner_backend, intermediate_size_per_partition: int
+) -> None:
+    # Unresolved SM103 masked-GEMM failure at K=1280 (10 scale groups); 512 is the
+    # 4-group UE8M0 packing unit. Drop once DeepGEMM is qualified on this geometry.
+    if (
+        deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and isinstance(quant_method, Fp8MoEMethod)
+        and not quant_method.use_mxfp8
+        and not quant_method.is_fp4_expert
+        and quant_method.weight_block_size == [128, 128]
+        and intermediate_size_per_partition % 512 != 0
+        and runner_backend.is_deep_gemm()
+    ):
+        raise NotImplementedError(
+            "The DeepGEMM MoE runner is unverified on UE8M0-scale GPUs "
+            "(SM100/SM103/SM120) for 128x128 block-FP8 experts whose per-rank "
+            "intermediate size is not a multiple of 512 (got "
+            f"{intermediate_size_per_partition}); its masked FP8 grouped GEMM fails "
+            "on SM103 at 1280. Use --moe-runner-backend triton with "
+            "--moe-a2a-backend none."
+        )
 
 
 class BailingMLP(nn.Module):
@@ -975,6 +1067,11 @@ class BailingMoE(nn.Module):
             prefix=f"{prefix}.experts",
             gemm1_clamp_limit=self.expert_swiglu_limit,
             allow_fp8_blockwise_tail=True,
+        )
+        _reject_unverified_ue8m0_deep_gemm(
+            quant_method=self.experts.quant_method,
+            runner_backend=self.experts.runner_backend,
+            intermediate_size_per_partition=self.experts.intermediate_size_per_partition,
         )
         self.topk = TopK(
             top_k=self.top_k,
@@ -1763,6 +1860,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
             )
         elif config.attention_type == 1:  # softmax layer
             if self.use_mla:
+                rope_theta, rope_scaling = resolve_bailing_mla_rope(config)
                 self.attention = DsV3MLA(
                     config=config,
                     hidden_size=config.hidden_size,
@@ -1774,8 +1872,8 @@ class BailingMoELinearDecoderLayer(nn.Module):
                         config.q_lora_rank if hasattr(config, "q_lora_rank") else None
                     ),
                     kv_lora_rank=config.kv_lora_rank,
-                    rope_theta=config.rope_parameters.get("rope_theta", 600000),
-                    rope_scaling=config.rope_parameters,
+                    rope_theta=rope_theta,
+                    rope_scaling=rope_scaling,
                     max_position_embeddings=config.max_position_embeddings,
                     quant_config=quant_config,
                     layer_id=layer_id,
@@ -1786,6 +1884,8 @@ class BailingMoELinearDecoderLayer(nn.Module):
                         getattr(config, "use_mla_nope", False)
                         or config.qk_rope_head_dim == 0
                     ),
+                    quantize_output_gate=is_nextn
+                    and getattr(config, "is_vl_nextn", False),
                 )
             else:
                 self.attention = BailingMoEAttention(
@@ -1873,18 +1973,20 @@ class BailingMoELinearDecoderLayer(nn.Module):
             ),
         )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
-        capture_output=None,
+        captured_last_layer_outputs: Optional[AuxHiddenStateList] = None,
         **kwargs,
     ) -> torch.Tensor:
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture_gathered=captured_last_layer_outputs,
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2017,6 +2119,10 @@ class BailingMoELinearModel(nn.Module):
         self.capture_aux_hidden_states = False
         return
 
+    @property
+    def supports_hybrid_prefill_graph(self) -> bool:
+        return True
+
     def forward(
         self,
         input_ids: Optional[torch.Tensor],
@@ -2074,7 +2180,9 @@ class BailingMoELinearModel(nn.Module):
                     positions=positions,
                     forward_batch=forward_batch,
                     zero_allocator=zero_allocator,
-                    capture_output=capture_output
+                    # Capture on attention input rows: DeepEP may leave the
+                    # previous FFN output scattered over attention TP.
+                    captured_last_layer_outputs=dspark_aux_hidden_states
                     if capture_aux
                     and i > self.start_layer
                     and (i - 1 in self.layers_to_capture)
@@ -2094,12 +2202,44 @@ class BailingMoELinearModel(nn.Module):
                     if capture_aux and self.end_layer - 1 in self.layers_to_capture
                     else None,
                 )
-            if capture_aux and len(dspark_aux_hidden_states) > 0:
+            if (
+                capture_aux
+                and hidden_states.shape[0] > 0
+                and len(dspark_aux_hidden_states) > 0
+            ):
                 return hidden_states, dspark_aux_hidden_states
             return hidden_states
 
 
 class BailingMoeV3ForCausalLM(nn.Module):
+    def prepare_context_parallel_metadata_for_dcp(
+        self,
+        seq_lens,
+        extend_prefix_lens,
+        extend_prefix_lens_cpu,
+        extend_seq_lens,
+        req_pool_indices,
+        req_to_token,
+        seq_lens_sum,
+        kv_buffer_shape,
+        kv_cache_dtype,
+        kv_cache_device,
+        create_chunked_prefix_cache_kv_indices_fn,
+    ):
+        return prepare_decode_context_parallel_metadata(
+            seq_lens=seq_lens,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_seq_lens=extend_seq_lens,
+            req_pool_indices=req_pool_indices,
+            req_to_token=req_to_token,
+            seq_lens_sum=seq_lens_sum,
+            kv_buffer_shape=kv_buffer_shape,
+            kv_cache_dtype=kv_cache_dtype,
+            kv_cache_device=kv_cache_device,
+            create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+        )
+
     def __init__(
         self,
         *,
@@ -2676,7 +2816,6 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 ):
                     loaded_params.add(name)
                     continue
-
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
@@ -2829,7 +2968,6 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         )
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
-
         # DefaultModelLoader invokes each quant method immediately after this
         # method returns, so rebuild TP-local blocks before generic post-load
         # quantization can transform the scale layout.
@@ -2850,7 +2988,6 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 f"{requantized_moe_layers} Bailing MoE layer(s) and "
                 f"{requantized_shared_mlps} standalone shared MLP(s).",
             )
-
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         return loaded_params

@@ -1,15 +1,30 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.configs.draft_parallel import (
+    DraftParallelLayout,
+    DraftParallelSpec,
+    DraftTPExecution,
+)
+from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import DpPaddingMode
+from sglang.srt.model_executor import forward_batch_info as fbi
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+from sglang.srt.runtime_context import get_parallel, override_platform, reset_context
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockProposer
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+    _draft_requires_dp_sync,
+    _validate_dp_deepep_draft,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -79,6 +94,348 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
                     plan.apply(batch, "target", rank, local_only=False)
                     self.assertEqual(batch.global_num_tokens, [8192, 21, 0])
                     self.assertEqual(batch.global_num_tokens_for_logprob, [1, 21, 0])
+
+    @staticmethod
+    def _run_dspark_mlp_sync(
+        *,
+        rank: int,
+        mode: ForwardMode,
+        counts: list[int],
+        attn_tp_size: int,
+        block_width: int,
+        is_extend_in_batch: bool,
+        coordinated: bool,
+        prefills: list[bool] | None,
+        is_draft_worker: bool = False,
+        spec_info=None,
+        ragged_mode: str = "static",
+    ) -> ForwardBatch:
+        local_tokens = counts[rank]
+        if mode.is_idle():
+            bs = 0
+        elif mode.is_extend() and not mode.is_target_verify():
+            bs = 1
+        else:
+            bs = local_tokens // block_width
+        batch = ForwardBatch(
+            forward_mode=mode,
+            batch_size=bs,
+            input_ids=torch.arange(local_tokens),
+            req_pool_indices=torch.arange(bs),
+            seq_lens=torch.full((bs,), 5),
+            out_cache_loc=torch.arange(local_tokens),
+            seq_lens_sum=5 * bs,
+            positions=torch.arange(local_tokens),
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            spec_info=spec_info,
+            is_extend_in_batch=is_extend_in_batch,
+            dp_spec_prefill_coordination_applied=coordinated,
+            dp_spec_prefill_coordination_prefills=prefills,
+            global_num_tokens_cpu=list(counts),
+            global_num_tokens_for_logprob_cpu=list(counts),
+            global_num_tokens_gpu=torch.tensor(counts, dtype=torch.int64),
+        )
+        runner = MagicMock(
+            enable_elastic_ep=False,
+            is_draft_worker=is_draft_worker,
+        )
+        runner.decode_num_tokens_per_req.return_value = block_width
+        runner.attn_tp_sequence_sharded.return_value = False
+        runner.attn_backend.late_layer_num_tokens.return_value = None
+        no_prefill_graph = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=[]))
+            )
+        )
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override(ragged_mode),
+            patch.multiple(
+                fbi,
+                get_parallel=lambda: SimpleNamespace(attn_tp_size=attn_tp_size),
+                get_exec=lambda: no_prefill_graph,
+                dp_slot_in=lambda per_rank: rank,
+                set_dp_buffer_len_from_batch=lambda *args: None,
+                set_is_extend_in_batch=lambda *args: None,
+                mambaish_config=lambda model_config: None,
+                _is_cpu=True,
+            ),
+            patch.object(
+                DpPaddingMode,
+                "get_dp_padding_mode",
+                return_value=(
+                    DpPaddingMode.SUM_LEN
+                    if is_extend_in_batch
+                    else DpPaddingMode.MAX_LEN
+                ),
+            ),
+            patch.object(ForwardBatch, "_pad_inputs_to_size"),
+            patch(
+                "sglang.srt.batch_overlap.two_batch_overlap.TboForwardBatchPreparer.prepare"
+            ),
+        ):
+            batch.prepare_mlp_sync_batch(runner)
+        return batch
+
+    def test_prepare_mlp_sync_batch_dspark_rank_agreement(self):
+        """Every DP rank computes identical global_num_tokens across coordinated
+        EXTEND/TARGET_VERIFY/IDLE steps, pure fixed-width verify, and compact mode."""
+        # 1. Coordinated mixed target step: attn_tp=1 (regression for extra CI deadlock)
+        #    and attn_tp=4 (must still preserve complete verify blocks on verify rank).
+        cases = [
+            (1, 8, [1, 1, 0], [1, 8, 0], 1),
+            (4, 7, [13, 1, 0], [16, 28, 0], 4),
+        ]
+        for attn_tp_size, width, req_counts, expected, expected_verify_bs in cases:
+            with self.subTest(
+                case="coordinated_target", attn_tp_size=attn_tp_size, width=width
+            ):
+                plan = DPSpecPrefillCoordinationPlan(
+                    req_counts,
+                    req_counts,
+                    torch.tensor([1, 0, 0]),
+                    draft_width=width - 1,
+                    verify_width=width,
+                )
+                modes = (
+                    ForwardMode.EXTEND,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.IDLE,
+                )
+                for rank, mode in enumerate(modes):
+                    sched = SimpleNamespace()
+                    plan.apply(sched, "target", rank, local_only=False)
+                    spec_info = (
+                        None
+                        if mode.is_extend() and not mode.is_target_verify()
+                        else SimpleNamespace(
+                            num_tokens_per_req=width, is_draft_input=lambda: False
+                        )
+                    )
+                    fb = self._run_dspark_mlp_sync(
+                        rank=rank,
+                        mode=mode,
+                        counts=sched.global_num_tokens,
+                        attn_tp_size=attn_tp_size,
+                        block_width=width,
+                        is_extend_in_batch=sched.is_extend_in_batch,
+                        coordinated=sched.dp_spec_prefill_coordination_applied,
+                        prefills=sched.dp_spec_prefill_coordination_prefills,
+                        spec_info=spec_info,
+                    )
+                    self.assertEqual(fb.dp_padding_mode, DpPaddingMode.SUM_LEN)
+                    self.assertEqual(fb.global_num_tokens_padded_cpu, expected)
+                    if mode.is_target_verify():
+                        self.assertEqual(fb.batch_size, expected_verify_bs)
+
+        # 2. Coordinated draft step with attn_tp=4, draft_width=6 -> lcm(4, 6) = 12.
+        draft_plan = DPSpecPrefillCoordinationPlan(
+            [13, 1, 0],
+            [13, 1, 0],
+            torch.tensor([1, 0, 0]),
+            draft_width=6,
+            verify_width=7,
+        )
+        for rank, mode in enumerate(
+            (ForwardMode.IDLE, ForwardMode.TARGET_VERIFY, ForwardMode.IDLE)
+        ):
+            sched = SimpleNamespace()
+            draft_plan.apply(sched, "draft", rank, local_only=False)
+            fb = self._run_dspark_mlp_sync(
+                rank=rank,
+                mode=mode,
+                counts=sched.global_num_tokens,
+                attn_tp_size=4,
+                block_width=6,
+                is_extend_in_batch=sched.is_extend_in_batch,
+                coordinated=sched.dp_spec_prefill_coordination_applied,
+                prefills=sched.dp_spec_prefill_coordination_prefills,
+                is_draft_worker=True,
+                spec_info=SimpleNamespace(
+                    num_tokens_per_req=6, is_draft_input=lambda: False
+                ),
+            )
+            self.assertEqual(fb.global_num_tokens_padded_cpu, [0, 12, 0])
+            if mode.is_target_verify():
+                self.assertEqual(fb.batch_size, 2)
+
+        # 3. Pure fixed-width verify preserves lcm(attn_tp_size, width) on active + idle.
+        for rank, mode in enumerate((ForwardMode.TARGET_VERIFY, ForwardMode.IDLE)):
+            fb = self._run_dspark_mlp_sync(
+                rank=rank,
+                mode=mode,
+                counts=[7, 0],
+                attn_tp_size=4,
+                block_width=7,
+                is_extend_in_batch=False,
+                coordinated=False,
+                prefills=None,
+                spec_info=SimpleNamespace(
+                    num_tokens_per_req=7, is_draft_input=lambda: False
+                ),
+            )
+            self.assertEqual(fb.global_num_tokens_padded_cpu, [28, 28])
+            self.assertEqual(fb.batch_size, 4)
+
+        # 4. Compact ragged verify and non-coordinated prefill both use attn_tp_size.
+        for rank, layout in enumerate((object(), None)):
+            fb = self._run_dspark_mlp_sync(
+                rank=rank,
+                mode=ForwardMode.TARGET_VERIFY,
+                counts=[7, 14],
+                attn_tp_size=4,
+                block_width=7,
+                is_extend_in_batch=False,
+                coordinated=False,
+                prefills=None,
+                spec_info=SimpleNamespace(
+                    num_tokens_per_req=7,
+                    ragged_verify_layout=layout,
+                    is_draft_input=lambda: False,
+                ),
+                ragged_mode="compact",
+            )
+            self.assertEqual(fb.global_num_tokens_padded_cpu, [16, 16])
+
+        for rank, mode in enumerate((ForwardMode.EXTEND, ForwardMode.IDLE)):
+            fb = self._run_dspark_mlp_sync(
+                rank=rank,
+                mode=mode,
+                counts=[13, 0],
+                attn_tp_size=4,
+                block_width=7,
+                is_extend_in_batch=True,
+                coordinated=False,
+                prefills=None,
+                spec_info=None,
+            )
+            self.assertEqual(fb.global_num_tokens_padded_cpu, [16, 0])
+
+
+_TARGET_LAYOUT = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
+_SINGLE_GROUP = DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
+
+
+class TestDSparkDPDraftContracts(CustomTestCase):
+    def test_draft_dp_sync_requires_attention_dp(self):
+        """Gathered-buffer layouts without attention DP keep unsynced drafts."""
+        with patch(
+            "sglang.srt.layers.dp_attention.require_gathered_buffer", return_value=True
+        ):
+            with get_parallel().override(attn_dp_enabled=False):
+                self.assertFalse(_draft_requires_dp_sync(_TARGET_LAYOUT))
+            with get_parallel().override(attn_dp_enabled=True):
+                self.assertTrue(_draft_requires_dp_sync(_TARGET_LAYOUT))
+                self.assertFalse(_draft_requires_dp_sync(_SINGLE_GROUP))
+
+    def test_dp_deepep_requires_a_declaring_draft(self):
+        """DeepEP under attention DP admits only drafts that declare it."""
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+        from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
+
+        deepep = SimpleNamespace(is_deepep=lambda: True)
+        with patch(f"{MODULE}.get_moe_a2a_backend", return_value=deepep):
+            with get_parallel().override(attn_dp_enabled=True):
+                _validate_dp_deepep_draft(
+                    LingV3ForCausalLMDSparkMLA.draft_parallel_spec
+                )
+                for spec in (
+                    DeepseekV4ForCausalLMDSpark.draft_parallel_spec,
+                    _TARGET_LAYOUT,
+                    _SINGLE_GROUP,
+                ):
+                    with self.subTest(spec=spec):
+                        with self.assertRaisesRegex(ValueError, "DeepEP"):
+                            _validate_dp_deepep_draft(spec)
+            with get_parallel().override(attn_dp_enabled=False):
+                _validate_dp_deepep_draft(_SINGLE_GROUP)
+            with (
+                get_parallel().override(attn_dp_enabled=True),
+                override_platform(is_sail=True),
+            ):
+                _validate_dp_deepep_draft(_SINGLE_GROUP)
+
+    def test_ling_mla_write_target_hidden_kv_accepts_swa_loc(self):
+        from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
+
+        attention = SimpleNamespace(
+            q_lora_rank=1,
+            kv_lora_rank=2,
+            num_local_heads=1,
+            qk_rope_head_dim=1,
+            attn_mqa=object(),
+            fused_qkv_a_proj_with_mqa=lambda hidden: (hidden, None),
+            kv_a_layernorm=lambda hidden: hidden,
+            rotary_emb=lambda positions, query, key: (query, key),
+        )
+        model = object.__new__(LingV3ForCausalLMDSparkMLA)
+        model.layers = [SimpleNamespace(attention=attention)]
+        model.project_target_hidden = lambda hidden: hidden
+        pool = SimpleNamespace(set_mla_kv_buffer=Mock())
+
+        model.write_target_hidden_kv(
+            target_hidden=torch.arange(8, dtype=torch.float32).reshape(2, 4),
+            pool=pool,
+            positions=torch.arange(2),
+            cache_loc=torch.tensor([3, 4]),
+            swa_loc=torch.tensor([9, 10]),
+        )
+
+        pool.set_mla_kv_buffer.assert_called_once()
+        _, k_nope, k_rope = pool.set_mla_kv_buffer.call_args.args[1:]
+        self.assertEqual(k_nope.shape, (2, 1, 2))
+        self.assertEqual(k_rope.shape, (2, 1, 1))
+
+    def test_draft_sampler_markov_block_runs_without_published_parallel_context(self):
+        from contextlib import contextmanager
+
+        from sglang.srt.speculative.dspark_components import (
+            dspark_draft_sampler as sampler_mod,
+        )
+
+        reset_context()
+        expected = torch.tensor([[3, 4]], dtype=torch.int64)
+        sampler = sampler_mod.DsparkDraftSampler.__new__(sampler_mod.DsparkDraftSampler)
+        sampler.model = SimpleNamespace(
+            compute_base_logits=lambda hidden: (torch.zeros(2, 5), hidden)
+        )
+        sampler.gamma = 2
+        sampler._markov_walker = None
+        sampler.markov_head = None
+        sampler.params = SimpleNamespace(step_temperatures=torch.zeros(1))
+        sampler._noise = None
+        sampler._tp_sync = None
+        sampler.greedy_draft = True
+        sampler.sharded_accept = False
+        sampler.out = torch.zeros(2, dtype=torch.int64)
+        sampler._base_logits_layout = None
+
+        hidden = torch.zeros(2, 4)
+        sample_hidden = torch.zeros(1, 2, 4)
+        anchor = torch.zeros(1, dtype=torch.int64)
+        with patch.object(
+            sampler_mod, "draft_markov_block", return_value=(expected, None)
+        ):
+            tokens, _ = sampler._markov_block(hidden, sample_hidden, anchor, 1)
+        self.assertTrue(torch.equal(tokens, expected))
+        self.assertTrue(torch.equal(sampler.out, expected.reshape(-1)))
+
+        entered = []
+        layout = DraftParallelLayout(tp_group=object(), attn_tp_size=2)
+        sampler._base_logits_layout = layout
+
+        @contextmanager
+        def _record_context(arg):
+            entered.append(arg)
+            yield
+
+        with (
+            patch.object(sampler_mod, "draft_tp_context", side_effect=_record_context),
+            patch.object(
+                sampler_mod, "draft_markov_block", return_value=(expected, None)
+            ),
+        ):
+            sampler._markov_block(hidden, sample_hidden, anchor, 1)
+        self.assertEqual(entered, [layout])
 
 
 if __name__ == "__main__":
