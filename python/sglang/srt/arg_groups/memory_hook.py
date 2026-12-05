@@ -223,6 +223,9 @@ def handle_gpu_memory_settings(server_args: Any):
     # ------------------------------------------------------------------
     # CUDA graph batch-size materialization
     # ------------------------------------------------------------------
+    if decode_cuda_graph_config.bs == []:
+        raise ValueError("cuda_graph_config.decode.bs must be a non-empty list; got []")
+
     if cfg.device != "cpu":
         if decode_cuda_graph_config.bs is None:
             decode_cuda_graph_config.bs = generate_decode_cuda_graph_batch_sizes(
