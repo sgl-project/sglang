@@ -296,6 +296,9 @@ def terminate_tensorcast_store_session(*, owner: object) -> bool:
 class TensorcastHostTensorAllocator(HostTensorAllocator):
     """Delegate exact HostPool tensor allocations to one TensorCast Session."""
 
+    # The TensorCast daemon owns and places the shared slab.
+    faults_pages_in_process = False
+
     def __init__(self, session: RegionBackedArtifactSession) -> None:
         super().__init__()
         self._session = session
