@@ -149,6 +149,34 @@ class TestRetractionBackupScaleCheck(CustomTestCase):
         self.assertFalse(_has_per_token_kv_scales(_as(_ModelSlimLikePool, _pool())))
 
 
+class _WrappingRouter:
+    """A router that sends every layer to one wrapped token KV view."""
+
+    def __init__(self, view):
+        self._view = view
+
+    def wrapped_view(self):
+        return self._view
+
+    def sub_pool(self, name):
+        return None
+
+
+class _HybridLikePool:
+    """Like HybridLinearKVPool: one MHA view for the attention layers, beside
+    recurrent state."""
+
+    def __init__(self, full_kv_pool):
+        self.full_kv_pool = full_kv_pool
+        self.layer_router = _WrappingRouter(full_kv_pool)
+
+    def get_state_buf_infos(self):
+        return [], [], []
+
+    def get_state_layer_ids(self):
+        return []
+
+
 class TestPDScaleChecks(CustomTestCase):
     def test_checksum_digests_the_block_scale_suffix(self):
         # The BLOCK_SCALE payload sends the pages past the decode prefix, so both
@@ -173,6 +201,13 @@ class TestPDScaleChecks(CustomTestCase):
             setup_state_kv_args(
                 KVArgs(), _static_storage(_pool()), draft_token_to_kv_pool=_pool()
             )
+
+    def test_pd_rejects_fp4_scales_of_a_wrapped_view(self):
+        """The registration checks the outer pool, so the FP4 scales of a wrapped
+        MHA view are not sent; PD must refuse."""
+        pool = _HybridLikePool(_pool())
+        with self.assertRaisesRegex(ValueError, "_HybridLikePool"):
+            setup_state_kv_args(KVArgs(), _static_storage(pool))
 
 
 if __name__ == "__main__":

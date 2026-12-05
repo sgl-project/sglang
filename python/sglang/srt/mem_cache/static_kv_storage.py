@@ -773,6 +773,7 @@ class StaticKVStorage:
     def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
         """Raise before PD sends KV in the per token (FP4) scale layout without
         its scales. MXFP8 and ModelSlim layouts are not checked."""
+        from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.mem_cache.kv.router import PlainPoolRouter
         from sglang.srt.mem_cache.kv_cache_builder import _has_per_token_kv_scales
 
@@ -792,6 +793,24 @@ class StaticKVStorage:
                 "speculative draft pool. Set --speculative-draft-kv-cache-dtype "
                 "to auto, bf16, fp8_e4m3 or fp8_e5m2."
             )
+        states = self._states()
+        registered = {
+            ptr
+            for entry in states.wire_entries
+            if entry.state_type in (StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA)
+            for ptr in states.regions[entry.sub_pool].ptrs
+        }
+        pool = self._allocator.get_kvcache()
+        for view in views_of(pool):
+            if _has_per_token_kv_scales(view) and not registered.issuperset(
+                view.get_kv_scale_buf_infos()[0]
+            ):
+                raise ValueError(
+                    "PD disaggregation does not transfer the FP4 KV scales of "
+                    f"{type(pool).__name__}"
+                    + ("" if view is pool else f" (its {type(view).__name__} layers)")
+                    + "; the decode server would read the KV without them."
+                )
 
     def entry_sub_pool(self, entry: WireEntry) -> Optional[str]:
         """See `KVStorage.entry_sub_pool`: a static pool's entries are slices
