@@ -8,8 +8,8 @@ has a tolerance. Bits are then checked to not change with:
 - the run (no float atomics);
 - the other rows of the batch;
 - the number of rows M and the row's place in the batch, among the M that share a
-  summation order. The split-K GEMM (M <= 48, K >= 4096) sums in another order
-  on purpose.
+  summation order. The GEMV (M <= 2, K >= 1024) and the split-K GEMM (M <= 48,
+  K >= 4096) sum in other orders on purpose.
   (With FP8 activations the float32 sums are often exact, so rows can match
   across those bounds too, but that depends on the data.)
 Runs on any CUDA GPU from SM80.
@@ -188,12 +188,15 @@ class TestLinear(CustomTestCase):
         for name, (n, k_size, groups, quant) in SHAPES.items():
             w, s = random_weight(n, k_size, gen)
             probe = torch.randn(1, groups, k_size, device=D, generator=gen).bfloat16()
-            small = (1, 2, 3, 4, 6, 12, 16, 17, 24, 48)
+            gemv = (1, 2)
+            small = (3, 4, 6, 12, 16, 17, 24, 48)
             large = (49, 64, 65, 256, 300, 511, 777, 1024, 1500, 4096)
-            if k_size >= 4096:  # split-K GEMM, GEMM
-                bands = (small, large)
+            if k_size >= 4096:  # GEMV, split-K GEMM, GEMM
+                bands = (gemv, small, large)
+            elif k_size >= 1024:  # GEMV, GEMM
+                bands = (gemv, small + large)
             else:
-                bands = (small + large,)
+                bands = (gemv + small + large,)
             for band in bands:
                 rows = []
                 for i, m in enumerate(band):

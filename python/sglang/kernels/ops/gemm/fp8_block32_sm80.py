@@ -7,13 +7,15 @@ dequantized per 32 values (e4m3, power-of-two scale; fp8_act_quant), the same va
 the reference's FP8 activation quant gives, so this is W8A8 arithmetic on BF16 tensor
 cores.
 
-A tiled GEMM decodes the weight in its K loop. For long K (K >= 4096) and up to 48
-rows it splits K over programs and adds the partial sums in a fixed order.
+Two kernels, chosen by the number of rows M:
+- M <= 2 (K >= 1024): a GEMV on CUDA cores, split over K;
+- otherwise: a tiled GEMM that decodes the weight in the K loop, split over K for
+  long K.
 
 No kernel uses a float atomic add, so the output is the same from run to run, and a
-row's output does not depend on the other rows of the batch. The split-K GEMM
-(M <= 48 for K >= 4096) sums in another order than the unsplit one, so a row's bits can
-change where M crosses that bound.
+row's output does not depend on the other rows of the batch. The GEMV (M <= 2) and the
+split-K GEMM (M <= 48 for K >= 4096) sum in other orders than the GEMM, so a row's bits
+can change where M crosses those bounds.
 """
 
 import torch
@@ -26,6 +28,7 @@ from sglang.kernels.ops.quantization.fp8_act_quant import (
 )
 from sglang.kernels.ops.quantization.fp8_bytes import load_fp8_block32
 
+GEMV_M = 2  # from M = 3 on the tensor cores win
 SMALL_M = 16
 SPLIT_M = 48
 
@@ -75,6 +78,48 @@ def _gemm_kernel(
         tl.store(out, acc.to(c_ptr.dtype.element_ty), mask=mask)
     else:
         tl.store(out + tl.program_id(2) * rows * (groups * n_size), acc, mask=mask)
+
+
+@triton.jit
+def _gemv_kernel(
+    a_ptr,
+    w_ptr,
+    s_ptr,
+    c_ptr,
+    a_stride_m,
+    a_stride_g,
+    rows,
+    total,
+    n_size,
+    k_size,
+    groups,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    QUANT: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    # No tl.dot, hence no shared memory: many programs run on each SM at once.
+    m = tl.program_id(0)
+    column = tl.program_id(1)
+    per_group = (n_size + BN - 1) // BN
+    group = column // per_group
+    n = (column % per_group) * BN + tl.arange(0, BN)
+    n_ok = n < n_size
+    acc = tl.zeros((BN,), tl.float32)
+    for tile in range(tl.program_id(2), k_size // BK, SPLIT):
+        k = tile * BK + tl.arange(0, BK)
+        a = tl.load(a_ptr + m * a_stride_m + group * a_stride_g + k[None, :])
+        if QUANT:
+            a = fake_quant(a, 1, BK)
+        w = load_fp8_block32(
+            w_ptr, s_ptr, group * n_size + n, n_ok, tile * BK, k_size, BN, BK
+        )
+        acc += tl.sum(w * a.to(tl.float32), axis=1)
+    out = c_ptr + m * total + group * n_size + n
+    if SPLIT == 1:
+        tl.store(out, acc.to(c_ptr.dtype.element_ty), mask=n_ok)
+    else:
+        tl.store(out + tl.program_id(2) * rows * total, acc, mask=n_ok)
 
 
 @triton.jit
@@ -135,6 +180,33 @@ def fp8_block32_linear(
 
     weight_u8, scale_bits = weight.view(torch.uint8), scale.view(torch.int32)
     bk = 128 if k_size % 128 == 0 else 64 if k_size % 64 == 0 else 32
+    if rows <= GEMV_M and k_size >= 1024:
+        bn = 32
+        split = max(1, k_size // bk // 4)
+        if split == 1:
+            out = torch.empty(rows, total, dtype=torch.bfloat16, device=x.device)
+        else:
+            out = torch.empty(split, rows, total, dtype=torch.float32, device=x.device)
+        _gemv_kernel[(rows, groups * triton.cdiv(n_size, bn), split)](
+            grouped,
+            weight_u8,
+            scale_bits,
+            out,
+            grouped.stride(0),
+            grouped.stride(1),
+            rows,
+            total,
+            n_size,
+            k_size,
+            groups,
+            BN=bn,
+            BK=bk,
+            QUANT=quant,
+            SPLIT=split,
+            num_warps=4,
+        )
+        return out if split == 1 else _reduce_partials(out)
+
     bm, bn = (16 if rows <= SMALL_M else 32), 64
     if quant and rows > SMALL_M:
         # Large M: quantize once instead of once per N tile.
