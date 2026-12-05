@@ -1630,5 +1630,131 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
 
+class TestSpeculativeDefaultAttnBackend(CustomTestCase):
+    def _default(
+        self,
+        *,
+        algorithm="NEXTN",
+        topk=1,
+        page_size=16,
+        is_sm100=True,
+        model_config=None,
+        resolved_overrides=(),
+    ):
+        server_args = SimpleNamespace(
+            speculative_algorithm=algorithm,
+            speculative_eagle_topk=topk,
+            page_size=page_size,
+            _resolved_overrides=resolved_overrides,
+        )
+        with override_platform(
+            is_sail=False,
+            is_hopper_with_cuda_12_3=not is_sm100,
+            is_sm100=is_sm100,
+            is_hip=False,
+            has_flashinfer=True,
+        ):
+            return base_module.get_default_attn_backend(
+                server_args,
+                use_mla_backend=False,
+                model_config=model_config or _sm100_head_dim_model_config(256),
+            )
+
+    def test_sm100_topk_one_accepts_paged_kv(self):
+        for algorithm in ("NEXTN", "EAGLE", "EAGLE3"):
+            for page_size in (None, 1, 16, 32, 64, 128):
+                with self.subTest(algorithm=algorithm, page_size=page_size):
+                    self.assertEqual(
+                        self._default(algorithm=algorithm, page_size=page_size),
+                        "trtllm_mha",
+                    )
+
+    def test_sm100_topk_greater_than_one_uses_fallback(self):
+        for topk in (2, 4):
+            for page_size in (1, 16):
+                with self.subTest(topk=topk, page_size=page_size):
+                    self.assertEqual(
+                        self._default(topk=topk, page_size=page_size), "flashinfer"
+                    )
+
+    def test_sm100_unresolved_topk_preserves_algorithm_gate(self):
+        for algorithm, expected in (
+            (None, "trtllm_mha"),
+            ("DFLASH", "trtllm_mha"),
+            ("NEXTN", "flashinfer"),
+            ("EAGLE", "flashinfer"),
+        ):
+            with self.subTest(algorithm=algorithm):
+                self.assertEqual(
+                    self._default(algorithm=algorithm, topk=None), expected
+                )
+
+    def test_hopper_keeps_fa3_page_size_restriction(self):
+        for page_size, expected in (
+            (None, "fa3"),
+            (1, "fa3"),
+            (16, "flashinfer"),
+            (64, "flashinfer"),
+        ):
+            with self.subTest(page_size=page_size):
+                self.assertEqual(
+                    self._default(is_sm100=False, page_size=page_size), expected
+                )
+
+    def test_sm100_paged_topk_one_preserves_head_dim_fallbacks(self):
+        for head_dim, v_head_dim, expected in (
+            (128, 128, "trtllm_mha"),
+            (96, 96, "fa4"),
+            (160, 160, "triton"),
+            (192, 128, "fa4"),
+        ):
+            with self.subTest(head_dim=head_dim, v_head_dim=v_head_dim):
+                self.assertEqual(
+                    self._default(
+                        model_config=_sm100_head_dim_model_config(head_dim, v_head_dim)
+                    ),
+                    expected,
+                )
+
+    def test_sm100_reads_resolved_topk(self):
+        for raw_topk, resolved_topk, expected in (
+            (None, 1, "trtllm_mha"),
+            (4, 1, "trtllm_mha"),
+            (1, 4, "flashinfer"),
+        ):
+            with self.subTest(raw_topk=raw_topk, resolved_topk=resolved_topk):
+                self.assertEqual(
+                    self._default(
+                        topk=raw_topk,
+                        resolved_overrides=[
+                            ("speculative", {"speculative_eagle_topk": resolved_topk})
+                        ],
+                    ),
+                    expected,
+                )
+
+    def test_qwen3_5_paged_nextn_keeps_trtllm_mha(self):
+        from sglang.srt.arg_groups.model_overrides import qwen3_5
+
+        model_config = _sm100_head_dim_model_config(256)
+        model_config.hf_config.architectures = ["Qwen3_5MoeForConditionalGeneration"]
+        server_args = SimpleNamespace(
+            speculative_algorithm="NEXTN",
+            speculative_eagle_topk=1,
+            page_size=16,
+            attention_backend=None,
+            disable_radix_cache=True,
+        )
+        with (
+            override_platform(is_sm100=True, has_flashinfer=True),
+            patch.object(qwen3_5, "use_mla_backend", return_value=False),
+            patch.object(qwen3_5, "model_config_of", return_value=model_config),
+        ):
+            self.assertEqual(
+                qwen3_5._qwen3_5_hybrid_overrides(server_args, model_config.hf_config),
+                {"attention_backend": "trtllm_mha", "page_size": 64},
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
