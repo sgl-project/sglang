@@ -985,6 +985,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         req.kv.mamba_pool_idx = None
         req.last_node = cache.root_node_handle()
         req.best_match_node = leaf
+        req.host_hit_length = node_key_length(cache, leaf)
         with mock.patch.object(
             cache.components[ComponentType.MAMBA],
             "_mamba_host_only_checkpoint",
