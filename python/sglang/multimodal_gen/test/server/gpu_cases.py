@@ -1777,6 +1777,7 @@ STANDALONE_FILES = {
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_nomas_offline.py",
         "../single_test_file/test_update_weights_from_disk.py",
+        "test_server_kandinsky_image_sr.py",
     ],
     "2-gpu": [
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py",
