@@ -32,7 +32,9 @@ from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
+    VisionRope,
     prepare_vision_attention_metadata,
+    vision_rope_from_cos_sin,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -112,8 +114,7 @@ class GlmOcrVisionBlock(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb_cos: torch.Tensor,
-        rotary_pos_emb_sin: torch.Tensor,
+        rope: VisionRope,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         S, B, H = x.shape
@@ -126,8 +127,7 @@ class GlmOcrVisionBlock(nn.Module):
         attn = self.attn(
             hidden_states,
             cu_seqlens=cu_seqlens,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
+            rope=rope,
             forward_metadata=forward_metadata,
         )
         attn = rearrange(attn, "b s h -> s b h")
@@ -251,8 +251,7 @@ class GlmOcrVisionModel(Glm4vVisionModel):
             cu_seqlens, device=x.device
         )
 
-        rotary_pos_emb_cos = torch.cat([rotary_pos_emb_cos, rotary_pos_emb_cos], dim=-1)
-        rotary_pos_emb_sin = torch.cat([rotary_pos_emb_sin, rotary_pos_emb_sin], dim=-1)
+        rope = vision_rope_from_cos_sin(rotary_pos_emb_cos, rotary_pos_emb_sin)
 
         # x.shape: (s, b, d) where b=1 for vision processing
         # transformers
@@ -261,8 +260,7 @@ class GlmOcrVisionModel(Glm4vVisionModel):
             x = blk(
                 x,
                 cu_seqlens=cu_seqlens,
-                rotary_pos_emb_cos=rotary_pos_emb_cos,
-                rotary_pos_emb_sin=rotary_pos_emb_sin,
+                rope=rope,
                 forward_metadata=forward_metadata,
             )
 
