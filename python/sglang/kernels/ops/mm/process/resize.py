@@ -113,16 +113,24 @@ def _normalization(mean: tuple[float, float, float], std: tuple[float, float, fl
 def _upload(arrays: list[np.ndarray], device: torch.device) -> list[torch.Tensor]:
     """Copy int32/float32 tables to the device in one pinned transfer.
 
-    The tables are not cached on the device: callers may run inside a
-    temporary CUDA memory pool, and a cached tensor would pin its segments.
+    Every table starts on a 16-byte boundary: Triton specializes pointer
+    arguments on 16-byte alignment, so unaligned views would compile another
+    kernel variant for some table sizes. The tables are not cached on the
+    device: callers may run inside a temporary CUDA memory pool, and a cached
+    tensor would pin its segments.
     """
-    packed = np.concatenate([array.ravel().view(np.int32) for array in arrays])
-    packed = torch.from_numpy(packed).pin_memory().to(device, non_blocking=True)
-    views, start = [], 0
+    starts, end = [], 0
     for array in arrays:
+        starts.append(end)
+        end += -(-array.size // 4) * 4
+    packed = np.zeros(end, dtype=np.int32)
+    for array, start in zip(arrays, starts):
+        packed[start : start + array.size] = array.ravel().view(np.int32)
+    packed = torch.from_numpy(packed).pin_memory().to(device, non_blocking=True)
+    views = []
+    for array, start in zip(arrays, starts):
         view = packed[start : start + array.size]
         views.append(view.view(torch.float32) if array.dtype == np.float32 else view)
-        start += array.size
     return views
 
 

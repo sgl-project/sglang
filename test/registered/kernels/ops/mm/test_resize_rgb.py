@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.kernels.ops.mm.process.resize import resize_rgb
+from sglang.kernels.ops.mm.process.resize import _upload, resize_rgb
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -247,6 +247,15 @@ class TestResizeRGB(CustomTestCase):
                 resize_rgb(image, 4, 4, filter=filter, reference=reference)
         with self.assertRaises(ValueError):
             resize_rgb(image, 6, 8, patches=(4, 2, 2), **options)
+
+    def test_tables_start_on_16_byte_boundaries(self):
+        """Table views must not change Triton's pointer specialization with image size."""
+        arrays = [np.arange(n, dtype=np.int32) for n in (5, 3, 6)]
+        arrays.append(np.linspace(-1.0, 1.0, 21, dtype=np.float32).reshape(3, 7))
+        views = _upload(arrays, torch.device("cuda"))
+        for array, view in zip(arrays, views):
+            self.assertEqual(view.data_ptr() % 16, 0)
+            np.testing.assert_array_equal(view.cpu().numpy(), array.ravel())
 
     def test_batch_matches_independent_frames_with_padded_strides(self):
         """Batch offsets must not mix frames, including gaps between rows/images."""
