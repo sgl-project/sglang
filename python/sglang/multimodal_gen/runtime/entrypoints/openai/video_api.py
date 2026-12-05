@@ -117,6 +117,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "enable_cache_dit",
     "quality",
     "skip_softmax_params",
+    "vae_decoder",
 )
 
 
@@ -276,6 +277,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "enable_teacache": request.enable_teacache,
         "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
+        "vae_decoder": request_extra_value(request, "vae_decoder"),
         "cache_dit_params": request_extra_value(request, "cache_dit_params"),
         "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
         "attention_backend_override": request_extra_value(
