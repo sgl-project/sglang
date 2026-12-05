@@ -47,10 +47,10 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.memory import host_backing
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pool_host import common as host_memory
-from sglang.srt.mem_cache.pool_host import unified as unified_host_memory
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -585,7 +585,7 @@ class _UnifiedHiCacheCase(_ConfigCase):
         # need no page-locking, and every transfer event comes from `self.device`.
         for patcher in (
             mock.patch.object(host_memory, "_cuda_host_register"),
-            mock.patch.object(unified_host_memory, "_cuda_host_unregister"),
+            mock.patch.object(host_backing, "_cuda_host_unregister"),
             mock.patch.object(cache_controller, "device_module", self.device),
             mock.patch.object(l2_transfer, "device_module", self.device),
         ):
