@@ -124,31 +124,27 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 {}, image_processor=MagicMock(spec=BaseImageProcessor)
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
-        self.assertIsNone(proc.mm_processor_executor)
 
-    def test_auto_single_worker_moves_off_the_event_loop_when_enabled(self):
+    def test_auto_single_worker_runs_off_the_event_loop(self):
         """An inline single worker blocks the tokenizer's event loop for a whole
         preprocessing call (a CPU fallback included), stalling every request.
-        With the flag the auto-sized worker gets its own thread; an explicit
-        count of 1 still runs inline."""
+        The auto-sized worker gets its own thread; an explicit count of 1 still
+        runs inline."""
         from transformers import BaseImageProcessor
 
-        from sglang.srt.environ import envs
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,
         )
 
-        # (flag, requested workers, processor supports threads, executor)
+        # (requested workers, processor supports threads, executor)
         cases = {
-            "flag off": (False, 0, True, False),
-            "flag on, auto": (True, 0, True, True),
-            "flag on, explicit 1": (True, 1, True, False),
-            "flag on, not thread-safe": (True, 0, False, False),
+            "auto": (0, True, True),
+            "explicit 1": (1, True, False),
+            "not thread-safe": (0, False, False),
         }
-        for name, (flag, requested, supported, threaded) in cases.items():
+        for name, (requested, supported, threaded) in cases.items():
             with (
                 self.subTest(name),
-                envs.SGLANG_MM_PROCESSOR_THREAD_FOR_SINGLE_WORKER.override(flag),
                 patch.object(
                     BaseMultimodalProcessor,
                     "supports_mm_processor_concurrency",

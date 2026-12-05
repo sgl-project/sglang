@@ -2075,9 +2075,6 @@ class Envs:
     SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
-    # Run single-worker image preprocessing on a worker thread instead of the
-    # tokenizer's event loop, so a slow request does not block other requests.
-    SGLANG_MM_PROCESSOR_THREAD_FOR_SINGLE_WORKER = EnvBool(False)
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
