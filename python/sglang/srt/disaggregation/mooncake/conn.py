@@ -104,6 +104,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -1793,9 +1794,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ]
         return copies
 
+    @property
+    def _dsa_index_k_relayout(self) -> bool:
+        return not self.kv_args.dsa_index_k_replicated_on_decode
+
     def dsa_index_k_dcp_entries(
         self, registration_info: KVArgsRegisterInfo
     ) -> Optional[_DcpIndexK]:
+        if not self._dsa_index_k_relayout:
+            return None
         state_types = self.kv_args.state_types
         if StateType.DSA not in state_types:
             return None
@@ -2733,6 +2740,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 st == StateType.DSA
                 and target_rank_registration_info is not None
                 and target_rank_registration_info.requires_dcp_relayout
+                and self._dsa_index_k_relayout
             ):
                 continue
             src_keys = self._local_keys.state[i]
@@ -3922,6 +3930,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         dst_item_lens: List[Optional[int]] = [
                             decode_kv_args.dst_kv_item_len
                         ] * (num_entries - num_draft) + [None] * num_draft
+                        if is_npu() and decode_kv_args.dst_kv_item_lens:
+                            dst_item_lens = decode_kv_args.dst_kv_item_lens
+                            if (
+                                self.kv_args.kv_layer_ids
+                                or decode_kv_args.dst_kv_layer_ids
+                            ):
+                                dst_indices = resolve_dcp_dst_entry_indices(
+                                    self.kv_args.kv_layer_ids,
+                                    decode_kv_args.dst_kv_layer_ids,
+                                    num_entries,
+                                    len(dst_item_lens),
+                                )
+                                dst_item_lens = [dst_item_lens[j] for j in dst_indices]
+                            else:
+                                _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                                    self.kv_args.kv_item_lens, dst_item_lens
+                                )
                         decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
                             dst_item_lens,
                             decode_kv_args.dst_dcp_size,

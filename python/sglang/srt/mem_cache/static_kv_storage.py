@@ -1109,37 +1109,44 @@ def _static_state_entries(
             )
             # Hybrid DSA pools keep their index cache and kpool tail in the
             # full-attention sub-pool rather than in the Mamba state above.
-            # Ascend registers index-K alongside K/V in its KV entry groups.
-            # Registering it again as DSA state gives split ranks a different
-            # state schema from decode (including ranks owning no layers).
-            if getattr(token_to_kv_pool, "use_dsa", False) and not isinstance(
-                token_to_kv_pool.full_kv_pool, NPUMLATokenToKVPool
-            ):
+            if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
-                dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    dsa_pool.get_compress_tail_buf_infos()
-                )
-                # The draft's index cache and tail follow the target's in the
-                # same components, as in the plain DSA branch below.
-                if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
-                    draft_ptrs, draft_lens, draft_item_lens = (
-                        draft_token_to_kv_pool.get_state_buf_infos()
+                if isinstance(dsa_pool, NPUMLATokenToKVPool):
+                    from sglang.srt.hardware_backend.npu.disaggregation import (
+                        register_npu_indexer_state,
                     )
-                    dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
-                    dsa_lens = list(dsa_lens) + list(draft_lens)
-                    dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
-                    draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                        draft_token_to_kv_pool.get_compress_tail_buf_infos()
+
+                    register_npu_indexer_state(
+                        add,
+                        dsa_pool,
+                        draft_token_to_kv_pool,
+                        total_kv_layers,
                     )
-                    tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
-                    tail_lens = list(tail_lens) + list(draft_tail_lens)
-                    tail_item_lens = list(tail_item_lens) + list(draft_tail_item_lens)
-                # NPU includes index buffers in its main KV entries.
-                if not isinstance(dsa_pool, NPUMLATokenToKVPool):
+                else:
+                    dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    tail_ptrs, tail_lens, tail_item_lens = (
+                        dsa_pool.get_compress_tail_buf_infos()
+                    )
+                    # The draft's index cache and tail follow the target's in the
+                    # same components, as in the plain DSA branch below.
+                    if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                        draft_ptrs, draft_lens, draft_item_lens = (
+                            draft_token_to_kv_pool.get_state_buf_infos()
+                        )
+                        dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
+                        dsa_lens = list(dsa_lens) + list(draft_lens)
+                        dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
+                        draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
+                            draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                        )
+                        tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
+                        tail_lens = list(tail_lens) + list(draft_tail_lens)
+                        tail_item_lens = list(tail_item_lens) + list(
+                            draft_tail_item_lens
+                        )
                     add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+                    if tail_ptrs:
+                        add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
@@ -1195,12 +1202,18 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
-            tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    token_to_kv_pool.get_compress_tail_buf_infos()
-                )
+        elif isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
+            from sglang.srt.hardware_backend.npu.disaggregation import (
+                register_npu_indexer_state,
+            )
+
+            register_npu_indexer_state(
+                add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+            )
+        elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            tail_ptrs, tail_lens, tail_item_lens = (
+                token_to_kv_pool.get_compress_tail_buf_infos()
+            )
             if draft_token_to_kv_pool is not None and isinstance(
                 draft_token_to_kv_pool, DSATokenToKVPool
             ):
@@ -1218,12 +1231,9 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            # An NPU MLA pool sends its index and tail with the KV (PD reads
-            # its buffer groups from the pool), so it adds no state entry.
-            if not isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
-                add(StateType.DSA, data_ptrs, data_lens, item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            add(StateType.DSA, data_ptrs, data_lens, item_lens)
+            if tail_ptrs:
+                add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         c128_ptrs, c128_lens, c128_item_lens = token_to_kv_pool.get_c128_kv_buf_infos()
