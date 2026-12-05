@@ -33,7 +33,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 )
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     move,
@@ -990,8 +990,6 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
 
     def test_running_timeout_reason_survives_retract_all(self):
         """Retract-all (pause path) must deliver the running timeout, not 503."""
-        from sglang.srt.managers.schedule_batch import retract_all
-
         scheduler = self._scheduler()
         req = self._req(scheduler)
         survivor = self._req(scheduler, "survivor", "instance-b")
