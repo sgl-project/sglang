@@ -34,7 +34,6 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
-    get_spec,
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
@@ -106,19 +105,15 @@ def _kernels_take_flashinfer_tactics(
 ) -> bool:
     mr = model_runner
     if for_speculative_draft:
-        backend_str = (
-            get_spec().speculative_moe_runner_backend
-            or get_exec().moe.moe_runner_backend
-        )
-        a2a_backend_str = (
-            get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend
-        )
+        from sglang.srt.configs.model_execution import draft_moe_backend_names
+
+        backend_str, a2a_backend_str = draft_moe_backend_names()
     else:
         backend_str = get_exec().moe.moe_runner_backend
         a2a_backend_str = get_exec().moe.moe_a2a_backend
 
     # Autotune can run before the MoE backend globals are initialized, so read
-    # the configured backends -- the draft leaves (`get_spec()`) or the target
+    # the configured backends -- the draft's resolved entry or the target
     # leaves (`get_exec().moe`) above. CuteDSL v1 bypasses MoeRunner, and its
     # dummy dispatch can exceed DeepEP low-latency's token limit.
     if backend_str == "flashinfer_cutedsl" and a2a_backend_str == "deepep":
