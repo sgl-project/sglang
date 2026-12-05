@@ -469,6 +469,125 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             self.assertFalse(tiny_gemm_mod._use_pdl(True))
             self.assertFalse(tiny_gemm_mod._use_pdl(False))
 
+    def test_get_pre_quant_handles_non_standard_dispatch_output(self):
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+
+        sentinel = object()
+        std_out = StandardDispatchOutput(
+            hidden_states=torch.zeros(2, 4),
+            hidden_states_scale=None,
+            topk_output=None,
+            hidden_states_pre_quant=sentinel,
+        )
+        self.assertIs(flashinfer_trtllm._get_pre_quant(std_out), sentinel)
+        self.assertIsNone(flashinfer_trtllm._get_pre_quant(SimpleNamespace()))
+
+    def test_forward_router_experts_omits_pre_quant_kwarg_when_none(self):
+        calls = []
+
+        class _TwoArgExperts:
+            def __call__(self, hidden_states, topk_output):
+                calls.append((hidden_states, topk_output))
+                return hidden_states
+
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
+            qwen2_moe.Qwen2MoeSparseMoeBlock
+        )
+        moe.enable_shared_expert_fusion = False
+        moe._tiny_router_max_tokens = 0
+        moe.gate = lambda x: (x, None)
+        moe.topk = lambda x, logits: SimpleNamespace()
+        moe.experts = _TwoArgExperts()
+        hs = torch.zeros(2, 4)
+        out = moe._forward_router_experts(hs, defer_finalize=False, pre_quant=None)
+        self.assertIs(out, hs)
+        self.assertEqual(len(calls), 1)
+
+
+    def test_can_fuse_finalize_gate_guards_a2a_and_torch_compile(self):
+        from sglang.srt.layers.moe.topk import TopKOutputFormat
+
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
+            qwen2_moe.Qwen2MoeSparseMoeBlock
+        )
+        moe.num_experts = 256
+        moe.topk = SimpleNamespace(
+            topk_config=SimpleNamespace(
+                top_k=8, output_format=TopKOutputFormat.BYPASSED
+            )
+        )
+        moe.shared_expert = object()
+        moe.experts = SimpleNamespace(supports_deferred_finalize=True)
+        moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: True)
+        hs = torch.zeros(2, 2048, dtype=torch.bfloat16)
+
+        with (
+            patch.object(qwen2_moe, "_is_cuda", True),
+            patch.object(
+                qwen2_moe,
+                "get_flags",
+                return_value=SimpleNamespace(
+                    capture=SimpleNamespace(enable_torch_compile=False)
+                ),
+            ),
+            patch.object(torch.compiler, "is_compiling", return_value=False),
+        ):
+            self.assertTrue(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+            moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: False)
+            self.assertFalse(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+            moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: True)
+
+        with (
+            patch.object(qwen2_moe, "_is_cuda", True),
+            patch.object(
+                qwen2_moe,
+                "get_flags",
+                return_value=SimpleNamespace(
+                    capture=SimpleNamespace(enable_torch_compile=True)
+                ),
+            ),
+            patch.object(torch.compiler, "is_compiling", return_value=False),
+        ):
+            self.assertFalse(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+
+    def test_gated_shared_expert_skips_folding_under_memory_saver(self):
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
+            qwen2_moe.Qwen2MoeSparseMoeBlock
+        )
+        moe._gated_gate_up_weight = None
+        moe.shared_expert = SimpleNamespace(
+            gate_up_proj=SimpleNamespace(weight=torch.zeros(4, 8, dtype=torch.bfloat16))
+        )
+        moe.shared_expert_gate = SimpleNamespace(
+            weight=torch.zeros(1, 8, dtype=torch.bfloat16)
+        )
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(
+                qwen2_moe,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_memory_saver=True)
+                ),
+            ),
+        ):
+            self.assertFalse(moe._gated_shared_expert_ready())
+            self.assertIsNone(moe._gated_gate_up_weight)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,6 +117,7 @@ from sglang.srt.models.utils import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_lora,
     get_parallel,
     get_platform,
@@ -893,7 +894,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
-        return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+        if pre_quant is not None:
+            return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+        return self.experts(hidden_states, topk_output)
 
     def _gate_shared_output_out_of_place(
         self,
@@ -915,6 +918,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.shared_expert is None
             or self.shared_expert_gate is None
             or torch.cuda.is_current_stream_capturing()
+            or get_exec().features.enable_memory_saver
         ):
             return False
         gate_up = self.shared_expert.gate_up_proj.weight
@@ -971,6 +975,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             and not defer_finalize
             and num_tokens > 0
+            and self.moe_a2a_backend.is_none()
+            and not get_flags().capture.enable_torch_compile
+            and not torch.compiler.is_compiling()
             and self.supports_deferred_finalize
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
         )
