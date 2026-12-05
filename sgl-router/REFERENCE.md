@@ -595,6 +595,12 @@ path should point into the model's directory. Engine env vars that change the
 layer (`SGLANG_TOOL_STRICT_LEVEL`, `SGLANG_FORWARD_UNKNOWN_TOOLS`) are taken as
 unset. `sgl_router_openai_route_total` counts each outcome.
 
+Use `--strict-openai-lowering` to send generation requests only to a worker's `/generate`.
+For a request the router cannot lower, it returns HTTP 400 with
+`openai_lowering_failed` and the lowering reason. It returns 503 while
+the workers have no common OpenAI settings. This also applies to
+`/v1/messages` and `/v1/responses`, which the router converts to chat.
+
 ## Embeddings
 
 `/v1/embeddings` has the engine's interface: the same OpenAI `EmbeddingRequest`
@@ -863,3 +869,22 @@ The legacy `--cache-threshold`, `--balance-abs-threshold`, and
 `--balance-rel-threshold` flags have also been removed. They do not have
 one-to-one replacements; remove them and review the current `sgl-router
 --help` output when tuning Cache-Aware routing.
+
+## Upgrading from the legacy routing path
+
+The bucket routing path that [ARCHITECTURE.md](ARCHITECTURE.md) describes is
+the default; `--chat-routing reorg` is accepted and redundant. Two things
+change for a launch that passed no `--chat-routing`:
+
+- `--policy` defaults to `power_of_two` instead of `round_robin`.
+- Flags only the previous path supports fail at startup, and the error names
+  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
+  `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
+  `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
+  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
+  other than 2; the pressure-guard flags; `--worker-queue-limit`,
+  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
+
+`--chat-routing legacy` restores the previous path with all of the above, and
+logs a warning at startup. A later release removes it.
