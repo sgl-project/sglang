@@ -2,6 +2,12 @@
 
 本目录通过 `python3 -m sglang.benchmark.offline_throughput steady-prefill` 测量纯 Prefill 性能，使用 SGLang 原生 `Engine` 与 `Scheduler.run_event_loop()`（含原生 Overlap Schedule）。每个请求设置 `max_new_tokens=1`，在 Prefill 完成后结束。
 
+纯 Prefill 测试默认设置 `SGLANG_NPU_DSV41_MQSMLA=1`，复用 [PR #123](https://github.com/randgun/sglang/pull/123) 的开关，在 DeepSeek-V4.1 A5 上选择 MQSMLA 及配套的 544B SWA / 320B 压缩 KV 布局。`benchmark.py`、`run_sweep.sh` 和 `source run_sweep.sh env` 均使用此默认值，并保留显式环境变量设置；可提前 `export SGLANG_NPU_DSV41_MQSMLA=0` 恢复原有选择逻辑。`--check` 输出与启动日志会显示该开关，目标 SGLang 源码需包含 PR #123。
+
+Encoder replay 默认关闭。给 `benchmark.py` 或 `run_sweep.sh single/prefill` 增加 `--enable-encoder-swa-bounded-replay` 可显式开启（要求 DeepSeek-V4.1、`--cp 1`）；`--no-enable-encoder-swa-bounded-replay` 可显式关闭。该开关独立于 `--yoco_clip`，后者仍控制 decoder replay。`--check`、启动日志和结果 JSONL 均记录 `enable_encoder_swa_bounded_replay` 状态。
+
+`run_sweep.sh single/prefill` 与 `benchmark.py` 自动透传未定义的原生 SGLang 参数，直接追加到命令后即可，无需分隔符。例如：`--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 2048 4096`。测试脚本参数与原生参数可以混排；目标 SGLang 新增选项后直接追加，无需为测试脚本逐个增加选项，由目标 SGLang 校验。`--check` 会显示完整传入命令。显式 `--cuda-graph-backend-prefill breakable` 的优先级高于脚本默认的 `--disable-prefill-cuda-graph`。
+
 ## 1. 目录结构
 
 - `_config.py`：CANN 9.3 环境变量、`bisheng` GCC 13 C++20 头文件预检、`sitecustomize.py` 子进程源码透传、`Engram` 自动回退与 `sglang.benchmark.offline_throughput` CLI 构造。

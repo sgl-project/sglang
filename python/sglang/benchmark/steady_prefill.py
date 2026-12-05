@@ -614,6 +614,17 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
         # old full-chunk requirement then never fired; the trace records the
         # real per-batch size instead.
         tokens = int(batch.extend_num_tokens or 0)
+        # Encoder SWA bounded replay folds the hit's last SWA window (<= 128
+        # rows) into the same chunk, so the extend alone is chunk - replay:
+        # 4096 requested arrives as 128 replay + 3968 extend.
+        try:
+            from sglang.srt.model_executor.encoder_swa_replay import (
+                folded_replay_rows,
+            )
+
+            replay_tokens = int(folded_replay_rows(batch))
+        except Exception:
+            replay_tokens = 0
         launches += 1
         if launches <= profile_skip:
             return run_batch(self, batch, *b_args, **b_kwargs)
@@ -629,10 +640,11 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
             profiler = build_npu_profiler(output, dp_rank=dp_rank)
             profiler.start()
             profiler_active = True
-            if abs(tokens - target_chunk) >= 128:
+            if tokens + replay_tokens < target_chunk - 128:
                 print(
                     f"steady-prefill: profiling a {tokens}-token extend "
-                    f"(target chunk {target_chunk}); the trace reflects the split",
+                    f"(+{replay_tokens} replay rows, target chunk {target_chunk}); "
+                    "the trace reflects the split",
                     flush=True,
                 )
 

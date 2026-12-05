@@ -55,6 +55,10 @@ def folded_replay_rows(batch) -> int:
 def apply_folded_extend(folded: FoldedExtend, forward_batch) -> None:
     forward_batch.encoder_swa_row_floor = folded.row_floor
     forward_batch.encoder_swa_compress_rows = folded.keep_rows
+    forward_batch.encoder_swa_replay_lens_cpu = folded.replay_lens
+    forward_batch.encoder_swa_row_floor_cpu = [
+        p if r else 0 for p, r in zip(folded.batch.prefix_lens, folded.replay_lens)
+    ]
 
 
 def drop_folded_rows(

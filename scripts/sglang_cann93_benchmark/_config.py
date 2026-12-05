@@ -32,6 +32,8 @@ ASCEND_CANN93_ENV: dict[str, str] = {
     "SGLANG_DSV4_DBG_ATTN": "1",
     "SGLANG_SHALLOW_FUSED_ROPE_FQ4": "0",
     "SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS": "0",
+    # PR #123: pure-prefill uses the legacy MQSMLA operator and packed KV rows.
+    "SGLANG_NPU_DSV41_MQSMLA": "1",
     "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
     "SGLANG_DISABLE_OVERLAP_AFTER_PREFILL": "0",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
@@ -58,8 +60,6 @@ import json
 import os
 import sys
 
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-
 if _sgl_py := os.environ.get("SGLANG_PYTHON_ROOT"):
     while _sgl_py in sys.path:
         sys.path.remove(_sgl_py)
@@ -80,11 +80,23 @@ if _raw_env := os.environ.get("BENCH_BISHENG_ENV_JSON"):
         else:
             os.environ.pop(_k, None)
 
-_rest = [p for p in sys.path if p and os.path.abspath(p) != _THIS_DIR]
-_spec = importlib.machinery.PathFinder.find_spec("sitecustomize", _rest)
-if _spec is not None and _spec.loader is not None:
+# Multiple checkouts can leave benchmark hooks on PYTHONPATH. Track real file
+# identities across the chain so hooks cannot load one another indefinitely.
+_seen = sys.__dict__.setdefault("_sglang_bench_sitecustomize_seen", set())
+_seen.add(os.path.normcase(os.path.realpath(__file__)))
+for _path in sys.path.copy():
+    if not _path:
+        continue
+    _spec = importlib.machinery.PathFinder.find_spec("sitecustomize", [_path])
+    if _spec is None or _spec.loader is None or _spec.origin is None:
+        continue
+    _origin = os.path.normcase(os.path.realpath(_spec.origin))
+    if _origin in _seen:
+        continue
+    _seen.add(_origin)
     _mod = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_mod)
+    break
 """
 
 
@@ -433,6 +445,7 @@ def build_offline_throughput_argv(
     max_total_tokens: int | None = None,
     max_model_len: int | None = None,
     yoco_clip: int = 140,
+    enable_encoder_swa_bounded_replay: bool = False,
     moe_provider: str = "auto",
     enable_deepmegamoe: bool = False,
     num_extra_experts: int = 32,
@@ -452,6 +465,13 @@ def build_offline_throughput_argv(
     model_path = resolve_model_path(model_name)
     hf_cfg = json.loads((Path(model_path) / "config.json").read_text(encoding="utf-8"))
     has_engram = hf_cfg.get("model_type") == "deepseek_v41"
+    if enable_encoder_swa_bounded_replay:
+        if not has_engram:
+            raise ValueError(
+                "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
+            )
+        if cp_size != 1:
+            raise ValueError("--enable-encoder-swa-bounded-replay requires --cp 1")
 
     if enable_deepmegamoe:
         moe_provider = "deepmegamoe"
@@ -492,7 +512,17 @@ def build_offline_throughput_argv(
 
     page_size = 128
     reqs_per_chunk = max(1, (chunksize + non_cached_tokens - 1) // non_cached_tokens)
-    per_rank_slots = max(64, 2 * reqs_per_chunk + 16)
+    # Reserve per-rank request slots for staged requests plus chunk headroom.
+    # Keep the request cap identical across encoder-replay A/B cases.
+    chunk_pages = (chunksize + page_size - 1) // page_size
+    # steady-prefill stages exactly --prefill-num-requests per rank when given;
+    # otherwise the floor applies. Slots = in-flight requests + one chunk.
+    staged_reqs = (
+        num_requests if num_requests is not None else (min_num_requests or 0)
+    )
+    per_rank_slots = max(
+        64, 2 * reqs_per_chunk + 16, staged_reqs + chunk_pages + 8
+    )
     global_max_running_reqs = per_rank_slots * dp_size
 
     engine_ctx_len = max_model_len or max(135168, context_length + 16 + 4096)
@@ -540,17 +570,12 @@ def build_offline_throughput_argv(
     if disable_overlap_schedule:
         common_server_argv.append("--disable-overlap-schedule")
     common_server_argv.append("--disable-decode-cuda-graph")
-    # yoco_clip controls the bounded-replay pair: >0 turns on both the encoder
-    # (request-window) and decoder halves, 0 leaves the full prefill layout.
+    # yoco_clip controls decoder replay; encoder replay is a separate opt-in.
     common_server_argv.append(
         "--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay"
     )
-    # V4.1 prefill attention (A5 FlashMLA sparse prefill) reads the per-request
-    # SWA window that only encoder SWA bounded replay builds; the server rejects
-    # the flag under context parallelism. It also replaces the paged SWA pool
-    # (sized from the request cap) with per-request rings, keeping the KV budget
-    # at long context. No --no- form: the field defaults to off.
-    if yoco_clip > 0 and has_engram and cp_size == 1:
+    # The native encoder flag defaults off and has no --no- form.
+    if enable_encoder_swa_bounded_replay:
         common_server_argv.append("--enable-encoder-swa-bounded-replay")
     effective_engram_offload = False
     if engram_config:
@@ -630,6 +655,7 @@ def build_offline_throughput_argv(
         "effective_engram_offload": effective_engram_offload,
         "effective_deepmegamoe": effective_deepmegamoe,
         "enable_dp_attention": dp_size > 1,
+        "enable_encoder_swa_bounded_replay": "--enable-encoder-swa-bounded-replay" in argv,
         "offline_argv": argv,
     }
     return argv, meta

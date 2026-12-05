@@ -62,6 +62,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -5715,14 +5716,15 @@ class DeepseekV4AscendAttnBackend(
             f"{self._dsv4_sliding_window_size}"
         )
         device = forward_batch.out_cache_loc.device
+        whole_extend = late_layer_whole_extend(
+            forward_batch, dspark=self._is_dspark_algorithm
+        )
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu,
             tail_len=SWA_WINDOW,
             device=device,
-            whole_extend=late_layer_whole_extend(
-                forward_batch, dspark=self._is_dspark_algorithm
-            ),
+            whole_extend=whole_extend,
         )
         row_floor = forward_batch.encoder_swa_row_floor
         if row_floor is not None:
@@ -5756,12 +5758,28 @@ class DeepseekV4AscendAttnBackend(
         # Tail rows may read only from swa_replay_start (decoder + fold floor);
         # without this floor the layout stages never-written ring rows.
         tail_view.encoder_swa_row_floor = swa_replay_start
+        parent_floor_cpu = getattr(forward_batch, "encoder_swa_row_floor_cpu", None)
+        tail_view.encoder_swa_row_floor_cpu = [
+            max(
+                0,
+                (
+                    s - t - SWA_WINDOW
+                    if whole_extend is not None and whole_extend[i]
+                    else s - SWA_WINDOW
+                ),
+                0 if parent_floor_cpu is None else parent_floor_cpu[i],
+            )
+            for i, (s, t) in enumerate(zip(seq_lens_cpu, tail_lens_cpu))
+        ]
         # Compress-row indices address the full folded extend; remap them onto
         # the tail rows, or the ratio metadata gathers out of bounds.
         tail_view.encoder_swa_compress_rows = self._tail_compress_rows(
             forward_batch.encoder_swa_compress_rows,
             token_indices,
             num_rows=int(forward_batch.input_ids.shape[0]),
+            extend_lens_cpu=extend_lens_cpu,
+            replay_lens_cpu=getattr(forward_batch, "encoder_swa_replay_lens_cpu", None),
+            tail_lens_cpu=tail_lens_cpu,
         )
         saved = self.forward_metadata
         try:
@@ -5825,11 +5843,29 @@ class DeepseekV4AscendAttnBackend(
         return scatter
 
     @staticmethod
-    def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):
+    def _tail_compress_rows(
+        compress_rows,
+        token_indices,
+        *,
+        num_rows: int,
+        extend_lens_cpu=None,
+        replay_lens_cpu=None,
+        tail_lens_cpu=None,
+    ):
         """Remap the extend's keep rows onto the tail's rows; both address the
         folded extend, so its row count bounds the mask (no device max())."""
         if compress_rows is None:
             return None
+        if replay_lens_cpu is not None:
+            # Folded requests replay a leading run and keep the suffix. The
+            # host lengths determine exactly which tail rows are original;
+            # avoid a device NonZero (and its stream synchronization).
+            kept = []
+            off = 0
+            for n, r, tail in zip(extend_lens_cpu, replay_lens_cpu, tail_lens_cpu):
+                kept.extend(range(off + max(0, tail - (n - r)), off + tail))
+                off += tail
+            return async_h2d(kept, dtype=torch.int64, device=token_indices.device)
         rows = token_indices.to(torch.int64)
         if rows.numel() == 0:
             return rows

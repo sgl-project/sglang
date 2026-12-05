@@ -81,7 +81,10 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool, dsv41_flashmla_kv
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+    NPUDSV4KVLayout,
+    use_dsv41_mqsmla_kv_layout,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     DSV41NPUSingleKVPool,
@@ -400,6 +403,33 @@ class TestPoolFactory(unittest.TestCase):
                 NPUDSV4KVLayout.V4_BF16,
             )
 
+    def test_mqsmla_override_and_graph_select_matching_pool_formats(self):
+        # Pure-prefill's override must choose both packed formats before any
+        # KV allocation, even with prefill graphs disabled.
+        for override, graph, widths in (
+            ("1", False, (544, 320)),
+            ("0", False, (528, 288)),
+            ("0", True, (544, 320)),
+        ):
+            with (
+                self.subTest(override=override, graph=graph),
+                patch.dict("os.environ", {"SGLANG_NPU_DSV41_MQSMLA": override}),
+                patch(
+                    "sglang.srt.model_executor.cuda_graph_config.check_cuda_graph_backend",
+                    return_value=graph,
+                ),
+            ):
+                pool = self._pool(
+                    (0, 1, 2), _v41_mqsmla_kv=use_dsv41_mqsmla_kv_layout()
+                )
+                self.assertEqual(
+                    pool._window_kv_layout().kv_info(448, 64)[0], widths[0]
+                )
+                for ratio in (1, 2):
+                    self.assertEqual(
+                        pool.compressed_kv_layout(ratio).kv_info(448, 64)[0], widths[1]
+                    )
+
     def test_breakable_layout_uses_bf16_scales_and_distinct_pd_tags(self):
         pool = self._pool(
             (0, 1, 2),
@@ -668,6 +698,140 @@ class TestCompact1d(unittest.TestCase):
 
 
 class TestWindowIndices(unittest.TestCase):
+    @staticmethod
+    def _request_window(dtype=torch.bfloat16):
+        spec = NPURequestWindowSpec.create(
+            num_slots=4,
+            layers=1,
+            page_size=4,
+            capacity=16,
+            workspace_rows=128,
+            row_dim=4,
+            row_dtype=dtype,
+        )
+        return NPURequestWindow(
+            spec,
+            state=torch.zeros((1, spec.state_rows, 4), dtype=dtype),
+            workspace=torch.zeros((spec.workspace_rows, 4), dtype=dtype),
+            tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
+        )
+
+    def test_request_window_commit_uses_fixed_indices(self):
+        # Reject boolean indexing: on NPU this invokes synchronizing NonZero.
+        getitem = torch.Tensor.__getitem__
+
+        def no_boolean_index(tensor, key):
+            if isinstance(key, torch.Tensor) and key.dtype == torch.bool:
+                raise AssertionError("request-window metadata used boolean indexing")
+            return getitem(tensor, key)
+
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            window = self._request_window(dtype)
+            positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))
+            with patch.object(torch.Tensor, "__getitem__", no_boolean_index):
+                layout = window.build_layout(
+                    torch.tensor([1, 2, 3]),
+                    positions,
+                    extend_lens_cpu=[2, 20, 0],
+                    window=8,
+                )
+            expected_rows = torch.tensor([0, 1, *range(6, 22)])
+            expected_positions = positions[expected_rows]
+            expected_requests = torch.tensor([1, 1, *([2] * 16)])
+            self.assertTrue(torch.equal(layout.commit_tags, expected_positions))
+            self.assertTrue(
+                torch.equal(
+                    layout.commit_dst,
+                    window.row_loc(expected_requests, expected_positions),
+                )
+            )
+            self.assertTrue(
+                torch.equal(layout.commit_src, layout.write_loc[expected_rows].long())
+            )
+
+    def test_request_window_eager_dead_rows_commit_only_to_sink(self):
+        window = self._request_window()
+        live = torch.tensor([True, True, False, False])
+        layout = window.build_layout(
+            torch.tensor([1, 0]),
+            torch.tensor([20, 21, 0, 0]),
+            extend_lens_cpu=[2, 2],
+            window=8,
+            live=live,
+        )
+        self.assertEqual(layout.commit_dst[:2].tolist(), [20, 21])
+        self.assertTrue((layout.commit_dst[2:] == window.sink_row).all())
+        self.assertEqual(layout.commit_mask.tolist(), live.tolist())
+
+    def test_folded_window_skips_invalid_only_history_gather(self):
+        window = self._request_window()
+        controller = NPURequestWindowController(
+            window=window,
+            page_size=4,
+            sliding_window=8,
+            device=torch.device("cpu"),
+            graph_metadata=lambda: {},
+            graph_tokens_per_req=1,
+        )
+        fb = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            batch_size=1,
+            extend_seq_lens_cpu=[12],
+            extend_prefix_lens_cpu=[30],
+            encoder_swa_row_floor=torch.full((12,), 30),
+            encoder_swa_row_floor_cpu=[30],
+            req_pool_indices_cpu=torch.tensor([1]),
+            positions=torch.arange(30, 42),
+            seq_lens_cpu=torch.tensor([42]),
+        )
+        controller.init_forward(SimpleNamespace(), fb)
+        self.assertFalse(window.layout.has_history)
+        self.assertFalse(window.layout.history_valid.any())
+        with patch(
+            "sglang.srt.hardware_backend.npu.dsv4.npu_request_window._row_view",
+            side_effect=AssertionError("unexpected history gather"),
+        ):
+            self.assertIs(window.buffer(0), window.workspace)
+        # A continuation must still stage its valid preceding rows.
+        fb.encoder_swa_row_floor.zero_()
+        fb.encoder_swa_row_floor_cpu = [0]
+        controller.init_forward(SimpleNamespace(), fb)
+        self.assertTrue(window.layout.has_history)
+        # Without a host floor, stay conservative rather than reading device data.
+        fb.encoder_swa_row_floor_cpu = None
+        controller.init_forward(SimpleNamespace(), fb)
+        self.assertTrue(window.layout.has_history)
+
+    def test_tail_compress_rows_host_plan_matches_device_mask(self):
+        for extends, replays, tails in (
+            ([4224], [128], [128]),
+            ([8, 4, 5], [3, 4, 0], [4, 4, 2]),
+            ([0, 6, 3], [0, 2, 2], [0, 6, 3]),
+        ):
+            kept, tail_rows = [], []
+            off = 0
+            for n, r, tail in zip(extends, replays, tails):
+                kept.extend(range(off + r, off + n))
+                tail_rows.extend(range(off + n - tail, off + n))
+                off += n
+            kept = torch.tensor(kept, dtype=torch.int64)
+            tail_rows = torch.tensor(tail_rows, dtype=torch.int64)
+            expected = DeepseekV4AscendAttnBackend._tail_compress_rows(
+                kept, tail_rows, num_rows=off
+            )
+            with patch.object(
+                torch, "nonzero", side_effect=AssertionError("unexpected NonZero")
+            ):
+                actual = DeepseekV4AscendAttnBackend._tail_compress_rows(
+                    kept,
+                    tail_rows,
+                    num_rows=off,
+                    extend_lens_cpu=extends,
+                    replay_lens_cpu=replays,
+                    tail_lens_cpu=tails,
+                )
+            self.assertTrue(torch.equal(actual, expected))
+
     def test_request_window_prefill_layout_checks_counts_and_floors(self):
         slots = torch.tensor([1, 2, 3])
         positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))

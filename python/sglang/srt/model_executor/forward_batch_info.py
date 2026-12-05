@@ -774,6 +774,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # int64 (the request's replay start, 0 for other requests).
     encoder_swa_row_floor: Optional[torch.Tensor] = None
     encoder_swa_compress_rows: Optional[torch.Tensor] = None  # non-replay rows, int64
+    # Host metadata avoids device mask compaction and history checks on NPU.
+    encoder_swa_replay_lens_cpu: Optional[List[int]] = None
+    encoder_swa_row_floor_cpu: Optional[List[int]] = None
 
     # DeepSeek-V4.1 engram, extend only: the n - 1 tokens before each request's
     # first extend token, oldest first, [bs, n - 1] int32 (see EngramHasher).

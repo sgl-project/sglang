@@ -81,7 +81,10 @@ def _parse_profile_activities(raw: list[str] | tuple[str, ...] | str) -> list[st
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="SGLang V4.1 benchmark driver over `python -m sglang.benchmark.offline_throughput`"
+        description="SGLang V4.1 benchmark driver over `python -m sglang.benchmark.offline_throughput`",
+        allow_abbrev=False,
+        epilog="Additional SGLang options can be appended directly and are "
+        "forwarded unchanged to offline_throughput.",
     )
 
     parser.add_argument(
@@ -186,6 +189,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_total_tokens", "--max-total-tokens", dest="max_total_tokens", default=None, type=int)
 
     parser.add_argument("--yoco_clip", nargs="?", const=140, default=140, type=int)
+    parser.add_argument(
+        "--enable-encoder-swa-bounded-replay",
+        "--enable_encoder_swa_bounded_replay",
+        dest="enable_encoder_swa_bounded_replay",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable encoder SWA bounded replay independently of --yoco_clip "
+        "(default: False)",
+    )
 
     parser.add_argument(
         "--moe_provider",
@@ -298,7 +310,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--result_jsonl", "--result-jsonl", dest="result_jsonl", default=None, type=Path, metavar="FILE")
     parser.add_argument("--bench_seed", "--bench-seed", dest="bench_seed", default=42, type=int)
     parser.add_argument("--check", action="store_true", help="Dry-run command & config resolution without starting NPU workers")
-    parser.add_argument("extra_argv", nargs=argparse.REMAINDER)
     return parser
 
 
@@ -340,6 +351,7 @@ def _print_summary(
         prefill_batch_size=chunksize,
         mem_fraction_static=mem_fraction_static,
         yoco_clip=yoco_clip,
+        enable_encoder_swa_bounded_replay=meta["enable_encoder_swa_bounded_replay"],
         moe_provider=moe_provider,
         moe_prefill_mode=meta["moe_prefill_mode"],
         enable_deepmegamoe=meta["effective_deepmegamoe"],
@@ -363,7 +375,8 @@ def _print_summary(
         f"redundant_experts={num_extra_experts}, force_lb={force_load_balance}",
         f" Memory & Chunk : mem_fraction_static={mem_fraction_static}, "
         f"engram_offload={meta['effective_engram_offload']} "
-        f"| chunksize={chunksize} tokens/step/DP (yoco_clip={yoco_clip})",
+        f"| chunksize={chunksize} tokens/step/DP (yoco_clip={yoco_clip}, "
+        f"encoder_replay={meta['enable_encoder_swa_bounded_replay']})",
         f" Sequence Shape : total={total_len} ({total_len // 1024}K) = "
         f"hit {cached_tokens} ({cached_tokens // 1024}K) + miss {non_cached_tokens} ({non_cached_tokens // 1024}K)",
     ]
@@ -428,8 +441,9 @@ def _print_summary(
 
 
 def main() -> None:
-    args = build_parser().parse_args()
-    extra_argv = args.extra_argv[1:] if args.extra_argv[:1] == ["--"] else args.extra_argv
+    args, extra_argv = build_parser().parse_known_args()
+    if "--" in extra_argv:
+        extra_argv.remove("--")
     profiling_enabled = args.profile or _env_bool("PROFILE", False) or bool(args.profile_steps)
 
     raw_pr = args.profile_ranks.strip().lower()
@@ -561,6 +575,7 @@ def main() -> None:
             max_total_tokens=args.max_total_tokens,
             max_model_len=args.max_model_len,
             yoco_clip=args.yoco_clip,
+            enable_encoder_swa_bounded_replay=args.enable_encoder_swa_bounded_replay,
             moe_provider=effective_moe_provider,
             enable_deepmegamoe=args.enable_deepmegamoe,
             num_extra_experts=args.num_redundant_experts,
@@ -583,6 +598,12 @@ def main() -> None:
                     {
                         "sglang_file": meta["sglang_file"],
                         "mode": mode,
+                        "enable_encoder_swa_bounded_replay": meta[
+                            "enable_encoder_swa_bounded_replay"
+                        ],
+                        "env": {
+                            "SGLANG_NPU_DSV41_MQSMLA": os.environ["SGLANG_NPU_DSV41_MQSMLA"]
+                        },
                         "command": format_offline_cmd(offline_argv),
                         "offline_argv": offline_argv,
                     },
@@ -599,11 +620,13 @@ def main() -> None:
         print(
             f"sglang offline_throughput ({mode}, sglang={meta['sglang_file']}): "
             f"ep={ep_size}, attn_dp={dp_size}, cp={cp_size}, "
+            f"mqsmla_override={_env_bool('SGLANG_NPU_DSV41_MQSMLA')}, "
             f"moe={effective_moe_provider}({meta['moe_prefill_mode']}, deepmegamoe={meta['effective_deepmegamoe']}), "
             f"eplb={meta['effective_eplb']}(redundant={args.num_redundant_experts}), "
             f"engram_offload={meta['effective_engram_offload']}, mem_frac={args.mem_fraction_static}, "
             f"seq={args.context_length}(hit={cached_tokens}, miss={args.non_cached_tokens}), "
             f"overlap={meta['effective_overlap']}, yoco_clip={args.yoco_clip}, "
+            f"encoder_replay={meta['enable_encoder_swa_bounded_replay']}, "
             f"force_lb={args.force_load_balance}, profile={prof_desc}",
             flush=True,
         )

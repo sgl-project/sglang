@@ -76,7 +76,8 @@ setup_cann93_env() {
         export CPLUS_INCLUDE_PATH="/usr/include/c++/11:/usr/include/aarch64-linux-gnu/c++/11"
     fi
     local site
-    site=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+    # Ignore inherited PYTHONPATH hooks before regenerating this run's hook.
+    site=$(python3 -I -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
     export LD_LIBRARY_PATH="$ASCEND_HOME_PATH/lib64:$ASCEND_HOME_PATH/aarch64-linux/lib64:$driver/driver:$driver/common:$ASCEND_HOME_PATH/tools/hcc/aarch64-target-linux-gnu/lib64:${ELFUTILS_LIBDIR:+$ELFUTILS_LIBDIR:}$site/torch/lib:$site/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
     export DG_JIT_CACHE_DIR="${DG_JIT_CACHE_DIR:-$WORK_DIR/deepgemm-jit}"
@@ -106,7 +107,6 @@ setup_cann93_env() {
         mkdir -p "$hook_dir"
         cat > "$hook_dir/sitecustomize.py" <<'PY'
 import importlib.machinery, importlib.util, json, os, sys
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _sgl_py := os.environ.get("SGLANG_PYTHON_ROOT"):
     while _sgl_py in sys.path:
         sys.path.remove(_sgl_py)
@@ -118,11 +118,22 @@ if _raw_env := os.environ.get("BENCH_BISHENG_ENV_JSON"):
             os.environ[_k] = _v
         else:
             os.environ.pop(_k, None)
-_rest = [p for p in sys.path if p and os.path.abspath(p) != _THIS_DIR]
-_spec = importlib.machinery.PathFinder.find_spec("sitecustomize", _rest)
-if _spec is not None and _spec.loader is not None:
+# Track real files across hooks inherited from multiple benchmark checkouts.
+_seen = sys.__dict__.setdefault("_sglang_bench_sitecustomize_seen", set())
+_seen.add(os.path.normcase(os.path.realpath(__file__)))
+for _path in sys.path.copy():
+    if not _path:
+        continue
+    _spec = importlib.machinery.PathFinder.find_spec("sitecustomize", [_path])
+    if _spec is None or _spec.loader is None or _spec.origin is None:
+        continue
+    _origin = os.path.normcase(os.path.realpath(_spec.origin))
+    if _origin in _seen:
+        continue
+    _seen.add(_origin)
     _mod = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_mod)
+    break
 PY
         export SGLANG_PYTHON_ROOT="$sgl_py"
         export PYTHONPATH="$hook_dir:$sgl_py${PYTHONPATH:+:$PYTHONPATH}"
@@ -131,6 +142,8 @@ PY
     export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}" ASCEND_USE_FIA="${ASCEND_USE_FIA:-1}"
     export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-lo}" GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
     export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-300}" HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-900}"
+    # PR #123: also select MQSMLA for native launches after `source ... env`.
+    export SGLANG_NPU_DSV41_MQSMLA="${SGLANG_NPU_DSV41_MQSMLA:-1}"
 }
 
 prepare_cann93() {
