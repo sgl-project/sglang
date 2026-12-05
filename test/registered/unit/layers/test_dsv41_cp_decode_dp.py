@@ -6,14 +6,17 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import (
+    DeepseekV4AttnBackend,
     DSV4DecodeDPMetadata,
     DSV4Metadata,
 )
 from sglang.srt.layers.cp.cp_decode_attn_dp import CPDecodeQueryLayout
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4 import MQALayer
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,6 +55,128 @@ class _AttentionForwardHarness(MQALayer):
 
 
 class TestCPDecodeDP(CustomTestCase):
+    def test_projected_index_queries_follow_page_and_output_row_ownership(self):
+        """Hoisted queries must not score another rank's pages or overwrite its IDs."""
+        with get_context().override_server_args(
+            device="cuda",
+            tp_size=4,
+            attn_cp_size=4,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            _model_config=SimpleNamespace(
+                attention_arch=AttentionArch.MLA,
+                hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+            ),
+        ):
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                for rows, shards in (
+                    (1, ([0], [], [], [])),
+                    (
+                        17,
+                        (
+                            list(range(5)),
+                            list(range(5, 10)),
+                            list(range(10, 15)),
+                            [15, 16],
+                        ),
+                    ),
+                ):
+                    for rank, owned in enumerate(shards):
+                        for dp in (False, True):
+                            with self.subTest(mode=mode, rows=rows, rank=rank, dp=dp):
+                                pos = torch.arange(rows)
+                                output = torch.full((rows, 1), -1, dtype=torch.int32)
+                                pages = SimpleNamespace(
+                                    page_table=(pos + 200)[:, None],
+                                    compressed_seq_lens=pos + 300,
+                                )
+                                backend = object.__new__(DeepseekV4AttnBackend)
+                                backend.use_cp_decode_attn_dp = dp
+                                backend.tail_source_kv_layer_id = None
+                                backend.low_ratios = (1,)
+                                backend.prefill_candidates = None
+                                backend.forward_metadata = SimpleNamespace(
+                                    low_ratio_req_indices=pos + 1000,
+                                    low_ratio_pos_i64=pos,
+                                    c1_indexer_metadata=pages,
+                                    core_metadata=SimpleNamespace(
+                                        sparse_page_indices=lambda _: output
+                                    ),
+                                    candidate_metadata=None,
+                                )
+
+                                def score(inputs):
+                                    self.assertGreater(inputs.x.shape[0], 0)
+                                    q, sf, weights = inputs.index_q
+                                    p = inputs.positions
+                                    torch.testing.assert_close(
+                                        q[:, 0, 0].long(), p + 10
+                                    )
+                                    torch.testing.assert_close(sf[:, 0], p + 20)
+                                    torch.testing.assert_close(
+                                        weights[:, 0], (p + 30).float()
+                                    )
+                                    torch.testing.assert_close(
+                                        inputs.req_rows, p + 1000
+                                    )
+                                    torch.testing.assert_close(
+                                        inputs.paged_metadata.page_table[:, 0], p + 200
+                                    )
+                                    torch.testing.assert_close(
+                                        inputs.paged_metadata.compressed_seq_lens,
+                                        p + 300,
+                                    )
+                                    inputs.out_page_indices.copy_(
+                                        q[:, 0, :1].int() + sf.int() + weights.int()
+                                    )
+
+                                # Substitute the GPU scoring boundary; the backend's
+                                # dispatch, metadata slicing and writeback views are real.
+                                backend.full_topk_indexer = SimpleNamespace(
+                                    topk_decode=score
+                                )
+                                layer = SimpleNamespace(
+                                    layer_id=0,
+                                    compress_ratio=1,
+                                    compressor=None,
+                                    indexer=SimpleNamespace(
+                                        is_candidate_source=False, uses_candidates=False
+                                    ),
+                                    freqs_cis=torch.empty(0),
+                                )
+                                index_q = (
+                                    (pos + 10)[:, None, None]
+                                    .expand(-1, 1, 64)
+                                    .to(torch.int8),
+                                    (pos + 20)[:, None],
+                                    (pos + 30)[:, None].float(),
+                                )
+                                with get_parallel().override(
+                                    attn_cp_size=4,
+                                    attn_cp_rank=rank,
+                                    cp_decode_attn_mode="dp",
+                                ):
+                                    backend.forward_low_ratio_sources(
+                                        layer=layer,
+                                        x=pos[:, None].float(),
+                                        q_lora=pos[:, None].float(),
+                                        positions=pos,
+                                        forward_batch=SimpleNamespace(
+                                            forward_mode=mode,
+                                            encoder_swa_replay=False,
+                                            attn_cp_metadata=None,
+                                        ),
+                                        index_q=index_q,
+                                    )
+                                expected = torch.full_like(output, -1)
+                                selected = owned if dp else list(range(rows))
+                                expected[selected, 0] = (pos[selected] * 3 + 60).int()
+                                torch.testing.assert_close(output, expected)
+                                self.assertEqual(pages.page_table.shape[0], rows)
+                                self.assertEqual(
+                                    pages.compressed_seq_lens.shape[0], rows
+                                )
+
     def _forward_with_backend(self, x, backend, mode, *, is_dsv41=True, layout=None):
         layer = _AttentionForwardHarness(
             is_dsv41=is_dsv41, decode_dp=layout is not None
