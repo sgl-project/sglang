@@ -1012,11 +1012,13 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 start_send_idx=0,
                 pending_bootstrap=False,
                 early_send_prefix_end=None,
+                pp_linker_verdict_pending=False,
             )
             batch = SimpleNamespace(
                 reqs=[req],
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
+                pp_linker_load=False,
                 extend_num_tokens=32,
                 forward_mode=SimpleNamespace(
                     is_prebuilt=lambda: False, is_extend=lambda: True
