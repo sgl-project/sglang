@@ -189,9 +189,16 @@ class TestZmqRoundTrip(CustomTestCase):
                 writer.write(
                     LoadSnapshot(dp_rank=0, num_running_reqs=i, timestamp=float(i))
                 )
+            latest = LoadSnapshot(dp_rank=0, num_running_reqs=9, timestamp=9.0)
+
+            def read_resending_latest():
+                # A CONFLATE send can sit in libzmq's back buffer until the next
+                # send (dbuffer_t::write publishes only when try_lock succeeds).
+                writer.write(latest)
+                return reader.read(0)
 
             load = _read_until(
-                lambda: reader.read(0),
+                read_resending_latest,
                 lambda snap: snap is not None and snap.num_running_reqs == 9,
             )
             self.assertIsNotNone(load)
