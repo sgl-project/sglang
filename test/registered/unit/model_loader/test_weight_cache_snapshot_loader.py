@@ -532,12 +532,12 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertTrue(transport.closed)
 
     def test_every_rank_mints_the_version_from_all_attestations(self):
-        def ballot(attestation_hash, nonce=b""):
-            payload = (1, True, bytes([attestation_hash]) * 32, nonce)
+        def ballot(attestation_hash, nonce=b"", tag="t"):
+            payload = (1, True, bytes([attestation_hash]) * 32, nonce, tag)
             return Ballot(payload=msgspec.msgpack.encode(payload))
 
-        gathered = [ballot(0, bytes(16)), ballot(1)]
-        changed = [ballot(0, bytes(16)), ballot(2)]
+        gathered = [ballot(0, bytes(16), "t0"), ballot(1, tag="t1")]
+        changed = [ballot(0, bytes(16), "t0"), ballot(2, tag="t1")]
         versions = []
         for rank, attestation, ballots in (
             (0, b"a0", gathered),
@@ -571,7 +571,7 @@ class TestSnapshotLoader(CustomTestCase):
         def private(*, model, constructed, spec):
             return {"buf": torch.zeros(4, dtype=torch.uint8)}, b"tables"
 
-        peer = msgspec.msgpack.encode((1, True, bytes(32), b""))
+        peer = msgspec.msgpack.encode((1, True, bytes(32), b"", "peer-tag"))
         with self._owner_parts(export=private, vote=_vote_failing_at(None, peer)):
             self._publish(source, _MemoryTransport())
         self.assertEqual(seen, [True])
@@ -884,12 +884,12 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_a_publish_ballot_needs_a_full_hash_and_the_leaders_nonce(self):
         for name, payload in (
-            ("short hash", (1, True, b"h", bytes(16))),
-            ("no leader nonce", (1, True, bytes(32), b"")),
+            ("short hash", (1, True, b"h", bytes(16), "t0")),
+            ("no leader nonce", (1, True, bytes(32), b"", "t0")),
         ):
             with self.subTest(name):
                 source = _Source(LoadConfig(), owner=True)
-                peer = msgspec.msgpack.encode((1, False, bytes(32), b""))
+                peer = msgspec.msgpack.encode((1, False, bytes(32), b"", "t1"))
                 vote = _vote_failing_at(None, peer)
 
                 def leader_ballots(*, group, ballot, vote=vote, payload=payload):
@@ -1119,11 +1119,15 @@ class TestSnapshotLoader(CustomTestCase):
     def test_snapshot_support_reads_the_spec(self):
         spec, settings = _spec(), snapshot_loader.SnapshotSettings()
         self.assertIsNone(snapshot_loader.snapshot_support(spec, settings=settings))
+        self.assertIsNone(
+            snapshot_loader.snapshot_support(
+                msgspec.structs.replace(spec, role="draft"), settings=settings
+            )
+        )
         for unverified in (
             msgspec.structs.replace(spec, quant_method="modelopt_fp4"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
-            msgspec.structs.replace(spec, role="draft"),
         ):
             self.assertIsNotNone(
                 snapshot_loader.snapshot_support(unverified, settings=settings)
@@ -1140,6 +1144,7 @@ class TestSnapshotLoader(CustomTestCase):
             "kt_cpu_experts",
             "nvfp4_phase_layout",
             "fuse_swiglu_interleaved",
+            "spec_unsupported",
         ):
             with self.subTest(name):
                 self.assertIsNotNone(

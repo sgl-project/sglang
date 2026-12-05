@@ -270,8 +270,10 @@ class StoreSnapshotLoader(SnapshotLoader):
         write_manifest(self._store, tag, manifest)
 
     def _announce(self, *, tag: str, version: str) -> None:
-        # Every rank staged its manifest (they voted): the commit names them all.
-        commit_version(self._store, tag, version, self._ranks)
+        # Every rank staged its manifest (they voted): the commit names each
+        # distinct shard tag (replicated drafts share one tag across ranks).
+        expected = getattr(self, "_published_tags", None) or self._ranks
+        commit_version(self._store, tag, version, expected)
 
     def _retract(self, *, tag: str, version: str) -> None:
         revoke(self._store, tag, version)

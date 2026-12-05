@@ -275,16 +275,19 @@ def handle_load_format(server_args: Any):
             "that selects IPC loading automatically."
         )
 
-    # Speculative decoding loads an extra draft model whose weights the
-    # daemon does not export, so refuse the combination up front instead of
-    # failing deep inside draft-worker load (draft-model daemon TBD).
+    # Speculative decoding: serve EAGLE, EAGLE3, NEXTN (MTP), STANDALONE, and
+    # draft-less NGRAM; refuse algorithms and layouts weight snapshots cannot
+    # serve up front instead of failing inside draft-worker load.
     if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--weight-cache-mode is not supported together with speculative "
-            "decoding (--speculative-algorithm): the weight cache daemon does "
-            "not export the draft model's weights. Disable one of them "
-            "(--weight-cache-mode off) for this configuration."
-        )
+        from sglang.srt.weight_cache.draft import unsupported_reason
+
+        reason = unsupported_reason(server_args)
+        if reason is not None:
+            raise ValueError(
+                f"--weight-cache-mode is not supported together with {reason}. "
+                "Disable the weight cache (--weight-cache-mode off) for this "
+                "configuration."
+            )
 
     # Elastic EP moves a rank's expert shard when it recovers or joins (an
     # expert-rank offset the daemon of its GPU does not hold) and rearms EPLB
@@ -338,10 +341,15 @@ def handle_load_format(server_args: Any):
                 "--load-format snapshot_store and --weight-cache-mode name two "
                 "snapshot sources for one load: use one of them."
             )
+        from sglang.srt.weight_cache.draft import unsupported_reason
+
+        spec_reason = (
+            unsupported_reason(server_args)
+            if cfg.speculative_algorithm is not None
+            else None
+        )
         refused = {
-            "speculative decoding (--speculative-algorithm)": (
-                cfg.speculative_algorithm is not None
-            ),
+            f"speculative decoding ({spec_reason})": spec_reason is not None,
             "elastic EP (--elastic-ep-backend)": cfg.elastic_ep_backend is not None,
             "--enable-eplb": cfg.enable_eplb,
             "--dwdp-size": cfg.dwdp_size > 1,

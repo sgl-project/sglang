@@ -99,11 +99,13 @@ class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
     nvfp4_phase_layout: bool = False
     fuse_swiglu_interleaved: bool = False
     fp8_per_tensor: bool = False
+    spec_unsupported: bool = False
 
 
 def snapshot_settings(model_config: Optional[ModelConfig] = None) -> SnapshotSettings:
     """The SnapshotSettings of the current launch, from the runtime context and
     the model's quantization config."""
+    from .draft import unsupported_reason_from_context
     from .protocol import is_ipc_quant_supported, resolve_cache_quantization
 
     moe = get_exec().moe
@@ -122,6 +124,7 @@ def snapshot_settings(model_config: Optional[ModelConfig] = None) -> SnapshotSet
         kt_cpu_experts=moe.kt_weight_path is not None,
         nvfp4_phase_layout=envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
         fuse_swiglu_interleaved=envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
+        spec_unsupported=unsupported_reason_from_context() is not None,
     )
 
 
@@ -145,6 +148,10 @@ _RAW_ONLY_SETTINGS = (
         # (weight_block_size set) has a parity record.
         "FP8 is supported block-wise only",
     ),
+    (
+        "spec_unsupported",
+        "this speculative decoding setup is not served by weight snapshots",
+    ),
 )
 
 # Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
@@ -154,26 +161,37 @@ _RAW_ONLY_SETTINGS = (
 # tokens, torch_ipc and vmm_fd, two engine starts each), Nov 2026.
 _SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
     {
+        "sglang.srt.models.deepseek_nextn.DeepseekV3ForCausalLMNextN",
         "sglang.srt.models.deepseek_v2.DeepseekV2ForCausalLM",
         "sglang.srt.models.deepseek_v2.DeepseekV3ForCausalLM",
         "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM",
+        "sglang.srt.models.deepseek_v4_nextn.DeepseekV4ForCausalLMNextN",
         "sglang.srt.models.gemma.GemmaForCausalLM",
         "sglang.srt.models.gemma4_mm.Gemma4ForConditionalGeneration",
         "sglang.srt.models.gemma4_unified.Gemma4UnifiedForConditionalGeneration",
         "sglang.srt.models.glm4_moe.GlmMoeDsaForCausalLM",
+        "sglang.srt.models.glm4_moe.GlmMoeDsaForCausalLMNextN",
+        "sglang.srt.models.glm4_moe_nextn.Glm4MoeForCausalLMNextN",
         "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration",
+        "sglang.srt.models.glm5_next_nextn.Glm5NextForConditionalGenerationNextN",
         "sglang.srt.models.kimi_linear.KimiLinearForCausalLM",
         "sglang.srt.models.llama.LlamaForCausalLM",
+        "sglang.srt.models.llama_eagle.LlamaForCausalLMEagle",
+        "sglang.srt.models.llama_eagle3.LlamaForCausalLMEagle3",
         "sglang.srt.models.mimo.MiMoForCausalLM",
         "sglang.srt.models.minimax_m2.MiniMaxM2ForCausalLM",
         "sglang.srt.models.mistral.MistralForCausalLM",
+        "sglang.srt.models.mistral_eagle.MistralForCausalLMEagle",
         "sglang.srt.models.mixtral.MixtralForCausalLM",
         "sglang.srt.models.nemotron_h.NemotronHForCausalLM",
         "sglang.srt.models.qwen2.Qwen2ForCausalLM",
+        "sglang.srt.models.qwen2_eagle.Qwen2ForCausalLMEagle",
         "sglang.srt.models.qwen3.Qwen3ForCausalLM",
         "sglang.srt.models.qwen3_5.Qwen3_5ForConditionalGeneration",
         "sglang.srt.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
+        "sglang.srt.models.qwen3_5_mtp.Qwen3_5ForCausalLMMTP",
         "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM",
+        "sglang.srt.models.qwen3_moe_mtp.Qwen3MoeForCausalLMMTP",
         "sglang.srt.models.qwen3_vl_moe.Qwen3VLMoeForConditionalGeneration",
     }
 )
@@ -183,11 +201,10 @@ _SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
 # a rule changes its meaning, and list every rule.
 _SNAPSHOT_POLICY = (
     "sglang-snapshot-policy",
-    1,
+    2,
     (
         "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
         "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
-        "no-draft",
         "no-eplb",
         *(f"no-{name}" for name, _ in _RAW_ONLY_SETTINGS),
     ),
@@ -201,8 +218,6 @@ def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[
     """None if this load may use a snapshot, else why every rank loads raw."""
     if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
         return f"no snapshot support record for model class {spec.model_class!r}"
-    if spec.role == "draft":
-        return "a draft loads raw: LoadSpec records the target's MoE backends"
     if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
     if spec.enable_eplb:
@@ -521,9 +536,9 @@ class SnapshotLoader(BaseModelLoader):
     does after a raw load, before graph capture: a STANDALONE draft borrows
     nothing, an EAGLE draft may take the target's LM head and a token map.
     Wiring is never published, and a wiring failure must stop the whole
-    startup, not only the draft's ranks. Drafts stay on raw loads for now: the
-    launcher refuses the weight cache with speculative decoding, and LoadSpec
-    records the target's MoE backends, not the draft's.
+    startup, not only the draft's ranks. EAGLE, EAGLE3, NEXTN (MTP), and
+    STANDALONE drafts use snapshots under the same contract; other speculative
+    algorithms stay on raw loads (weight_cache/draft.py).
     """
 
     def __init__(
@@ -707,9 +722,14 @@ class SnapshotLoader(BaseModelLoader):
             storages, payload = load_diff.export(
                 model=model, constructed=diff_record, spec=self._prepared_spec
             )
-            attestation = validator.attest(
-                model=model, storages=storages, constructed=check_record
+            attest_kwargs: dict[str, Any] = dict(
+                model=model,
+                storages=storages,
+                constructed=check_record,
             )
+            if self._prepared_spec.role == "draft":
+                attest_kwargs["include_expert_map"] = False
+            attestation = validator.attest(**attest_kwargs)
             params = {p.untyped_storage().data_ptr() for p in model.parameters()}
             return Exported(
                 storages=storages,
@@ -769,6 +789,7 @@ class SnapshotLoader(BaseModelLoader):
                         # concurrent publications of identical weights.
                         hashlib.sha256(exported.attestation).digest(),
                         uuid.uuid4().bytes if leader else b"",
+                        tag,
                     )
                 )
                 # A transport may consume these storages even if it fails partway.
@@ -803,12 +824,13 @@ class SnapshotLoader(BaseModelLoader):
             )
             # Read-only on every owner rank before any version can be visible, and
             # for good, even if publication fails: readers may already map it.
-            values = _ballot_values(ballots, bool, bytes, bytes)
+            values = _ballot_values(ballots, bool, bytes, bytes, str)
             # The leader's nonce (rank 0) keeps two publications of the same
             # bytes apart, so the version must not be minted without it.
-            if any(len(h) != 32 for _, h, _ in values) or len(values[0][2]) != 16:
+            if any(len(h) != 32 for _, h, _, _ in values) or len(values[0][2]) != 16:
                 raise RuntimeError("A publish ballot has a malformed version input")
-            shared = [s for s, _, _ in values]
+            shared = [s for s, _, _, _ in values]
+            self._published_tags = len({t for _, _, _, t in values})
             self.has_shared_weights = any(shared)
             error = None
             try:
@@ -962,7 +984,12 @@ class SnapshotLoader(BaseModelLoader):
         validator.preflight(attestation=manifest.attestation)
         with _PreflightDeviceGuard():
             skeleton = self._build_skeleton(model_config)
-            load_diff.preflight(skeleton=skeleton, manifest=manifest)
+            preflight_kwargs: dict[str, Any] = dict(
+                skeleton=skeleton, manifest=manifest
+            )
+            if getattr(model_config, "is_draft_model", False):
+                preflight_kwargs["include_expert_map"] = False
+            load_diff.preflight(**preflight_kwargs)
             constructed = validator.record_construction(skeleton)
         self._prepared_snapshot = (skeleton, constructed)
 
@@ -984,15 +1011,21 @@ class SnapshotLoader(BaseModelLoader):
         origin = (
             WeightsOrigin.ZERO_COPY if transport.zero_copy else WeightsOrigin.SNAPSHOT
         )
-        model = load_diff.install(
+        install_kwargs: dict[str, Any] = dict(
             skeleton=skeleton, manifest=manifest, storages=storages
-        ).eval()
-        validator.validate(
+        )
+        if self._prepared_spec is not None and self._prepared_spec.role == "draft":
+            install_kwargs["include_expert_map"] = False
+        model = load_diff.install(**install_kwargs).eval()
+        validate_kwargs: dict[str, Any] = dict(
             model=model,
             storages=storages,
             attestation=manifest.attestation,
             constructed=constructed,
         )
+        if self._prepared_spec is not None and self._prepared_spec.role == "draft":
+            validate_kwargs["include_expert_map"] = False
+        validator.validate(**validate_kwargs)
         return model, origin
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:

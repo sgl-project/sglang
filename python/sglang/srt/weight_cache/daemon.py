@@ -42,6 +42,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import gc
@@ -66,6 +67,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_spec,
     publish,
     spawn_world_rank,
 )
@@ -270,14 +272,19 @@ class WeightCacheDaemon:
         self.ready_path = get_ready_path(device_uuid)
 
         self.model = None
-        self.config: Optional[Dict[str, Any]] = None  # this rank's LoadSpec, as a dict
+        self._models: list = []
+        self.config: Optional[Dict[str, Any]] = None  # target LoadSpec, as a dict
+        self._configs_by_role: Dict[str, Dict[str, Any]] = {}
         self.preloaded_weights_bytes = 0
+        self._preloaded_bytes_by_tag: Dict[str, int] = {}
         self.transport_backend = None
+        self._transport_backends: list = []
         # What this daemon published (snapshot loader's owner flow): its staged
         # manifests and the transports serving them, and how its kernels re-laid
         # weights out, which an engine compares with its own.
         self.registry = None
         self.packings: Dict[str, str] = {}
+        self._packings_by_tag: Dict[str, Dict[str, str]] = {}
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -364,6 +371,9 @@ class WeightCacheDaemon:
         self.transport_name, self.transport_backend = create_daemon_transport_backend(
             self.transport_name, self.gpu_id, requested=self.transport_requested
         )
+        self._transport_backends = (
+            [self.transport_backend] if self.transport_backend is not None else []
+        )
         if self.transport_name == TORCH_IPC_BACKEND:
             self._assert_ipc_compatible_allocator()
 
@@ -387,21 +397,20 @@ class WeightCacheDaemon:
         )
 
         from sglang.srt.layers.moe import initialize_moe_config
+        from sglang.srt.layers.moe.utils import has_moe_layers
         from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
         from sglang.srt.model_executor.model_runner_components.load_model_utils import (
             prepare_model_config_for_construction,
+            reserve_rope_cache_for_long_sequences,
         )
 
         from .config import build_load_spec, path_checkpoint_id
+        from .draft import plan_draft
 
-        # Resolve the kernel backends as the engine's scheduler does: they decide
-        # post-processing, and LoadSpec compares them.
-        initialize_moe_config()
-        initialize_fp8_gemm_config()
-        initialize_fp4_gemm_config()
-        initialize_bf16_gemm_config()
+        # Validate speculative decoding setup before loading any weights.
+        draft_plan = plan_draft(server_args)
 
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
@@ -417,6 +426,15 @@ class WeightCacheDaemon:
 
             maybe_downgrade_dtype_for_legacy_gpu(model_config=model_config)
 
+        # Resolve the kernel backends as the engine's scheduler does: MoE flags
+        # are initialized only when the target model has MoE layers, and GEMM
+        # backends decide post-processing and LoadSpec.
+        if has_moe_layers(model_config.hf_text_config):
+            initialize_moe_config()
+        initialize_fp8_gemm_config()
+        initialize_fp4_gemm_config()
+        initialize_bf16_gemm_config()
+
         quant_method, quant_config = resolve_cache_quantization(model_config)
 
         # Refuse unsupported quant methods before creating distributed groups
@@ -431,6 +449,9 @@ class WeightCacheDaemon:
                 "serves another expert shard than this daemon holds."
             )
         check_daemon_load_format(self.load_format)
+        draft_load_format = get_spec().speculative_draft_load_format
+        if draft_plan is not None and draft_load_format is not None:
+            check_daemon_load_format(draft_load_format)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
@@ -453,10 +474,11 @@ class WeightCacheDaemon:
         device_config = DeviceConfig(current_platform.device_type, self.gpu_id)
         self.load_spec = build_load_spec(
             model_config,
-            checkpoint_id=path_checkpoint_id(),
+            checkpoint_id=path_checkpoint_id(role="target"),
             device=device_config.device,
         )
         self.config = msgspec.to_builtins(self.load_spec)
+        self._configs_by_role["target"] = self.config
 
         from .daemon_loader import CacheDaemonLoader, DaemonRegistry
         from .snapshot_loader import (
@@ -473,6 +495,54 @@ class WeightCacheDaemon:
         )
         if refusal is not None:
             raise ValueError(f"[WeightCacheDaemon] Cannot serve this load: {refusal}")
+
+        # Prepare and validate the draft model configuration up front too, so
+        # an unsupported draft fails before reading the target checkpoint.
+        draft_layout = None
+        draft_model_config = None
+        draft_load_spec = None
+        if draft_plan is not None:
+            draft_layout = draft_plan.layout(server_args, model_config)
+            draft_fmt_ctx = (
+                get_model().override(load_format=draft_load_format)
+                if draft_load_format is not None
+                else contextlib.nullcontext()
+            )
+            with draft_plan.scope(draft_layout), draft_fmt_ctx:
+                draft_model_config = ModelConfig.from_server_args(
+                    server_args,
+                    model_path=get_spec().speculative_draft_model_path,
+                    model_revision=get_spec().speculative_draft_model_revision,
+                    is_draft_model=True,
+                    context_length=model_config.context_len,
+                )
+                if current_platform.device_type == "cuda":
+                    maybe_downgrade_dtype_for_legacy_gpu(
+                        model_config=draft_model_config
+                    )
+                draft_qmethod, draft_qcfg = resolve_cache_quantization(
+                    draft_model_config
+                )
+                check_ipc_quant_support(draft_qmethod, draft_qcfg, where="daemon")
+                prepare_model_config_for_construction(
+                    draft_model_config,
+                    is_draft_worker=True,
+                    device=current_platform.device_type,
+                )
+                draft_load_spec = build_load_spec(
+                    draft_model_config,
+                    checkpoint_id=path_checkpoint_id(role="draft"),
+                    device=device_config.device,
+                )
+                draft_refusal = snapshot_support(
+                    draft_load_spec,
+                    settings=snapshot_settings(draft_model_config),
+                )
+                if draft_refusal is not None:
+                    raise ValueError(
+                        f"[WeightCacheDaemon] Cannot serve draft model: {draft_refusal}"
+                    )
+                self._configs_by_role["draft"] = msgspec.to_builtins(draft_load_spec)
 
         current_platform.empty_cache()
         memory_before_load = torch.cuda.memory_reserved(self.gpu_id)
@@ -500,13 +570,14 @@ class WeightCacheDaemon:
         pre_load_check(
             loader=owner,
             model_config=model_config,
-            checkpoint_id=path_checkpoint_id(),
+            checkpoint_id=path_checkpoint_id(role="target"),
             device_config=device_config,
             group=group,
         )
         self.model = owner.load_model(
             model_config=model_config, device_config=device_config
         )
+        self._models = [self.model]
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
             f"Model loaded from disk in {time.perf_counter() - tic:.2f}s"
@@ -515,33 +586,144 @@ class WeightCacheDaemon:
         # Every post-processing kernel retires before readers map the memory.
         current_platform.synchronize()
         current_platform.empty_cache()
+        target_tag = (
+            owner._prepared_spec.digest()
+            if owner._prepared_spec is not None
+            else self.load_spec.digest()
+        )
         self.preloaded_weights_bytes = max(
             0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_load
         )
+        self._preloaded_bytes_by_tag[target_tag] = self.preloaded_weights_bytes
         self.packings = post_load_packings(self.model)
+        self._packings_by_tag[target_tag] = self.packings
         owner.answer_fields_bytes = len(
-            pickle.dumps(self._answer_fields(), pickle.HIGHEST_PROTOCOL)
+            pickle.dumps(self._answer_fields(target_tag), pickle.HIGHEST_PROTOCOL)
         )
         exported = owner.export_snapshot(model=self.model)
+
+        # Optional draft load: mirror the engine's post-target RoPE expansion so
+        # shared rotary caches in _ROPE_DICT match what the engine's draft
+        # skeleton sees when it constructs after the target.
+        draft_owner = None
+        draft_exported = None
+        draft_tag = None
+        draft_mem_delta = 0
+        if draft_plan is not None:
+            assert draft_model_config is not None and draft_load_spec is not None
+            reserve_rope_cache_for_long_sequences(self.model, model_config)
+            draft_fmt = draft_load_format or self.load_format
+            draft_fmt_ctx = (
+                get_model().override(load_format=draft_load_format)
+                if draft_load_format is not None
+                else contextlib.nullcontext()
+            )
+            current_platform.empty_cache()
+            memory_before_draft = torch.cuda.memory_reserved(self.gpu_id)
+            with draft_plan.scope(draft_layout), draft_fmt_ctx:
+                draft_load_config = LoadConfig(
+                    load_format=draft_fmt,
+                    fallback_load_format=draft_fmt,
+                    download_dir=get_model().download_dir,
+                    model_loader_extra_config=self.model_loader_extra_config,
+                    tp_rank=get_parallel().tp_rank,
+                )
+                draft_owner = CacheDaemonLoader(
+                    draft_load_config, owner=True, registry=self.registry
+                )
+                logger.info(
+                    f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
+                    f"Loading draft model from disk: {draft_model_config.model_path}"
+                )
+                tic_draft = time.perf_counter()
+                pre_load_check(
+                    loader=draft_owner,
+                    model_config=draft_model_config,
+                    checkpoint_id=path_checkpoint_id(role="draft"),
+                    device_config=device_config,
+                    group=group,
+                )
+                draft_model = draft_owner.load_model(
+                    model_config=draft_model_config, device_config=device_config
+                )
+                self._models.append(draft_model)
+                logger.info(
+                    f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
+                    f"Draft model loaded from disk in {time.perf_counter() - tic_draft:.2f}s"
+                )
+                current_platform.synchronize()
+                current_platform.empty_cache()
+                draft_tag = (
+                    draft_owner._prepared_spec.digest()
+                    if draft_owner._prepared_spec is not None
+                    else draft_load_spec.digest()
+                )
+                draft_mem_delta = max(
+                    0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_draft
+                )
+                self._preloaded_bytes_by_tag[draft_tag] = draft_mem_delta
+                self._packings_by_tag[draft_tag] = post_load_packings(draft_model)
+                draft_owner.answer_fields_bytes = len(
+                    pickle.dumps(
+                        self._answer_fields(draft_tag), pickle.HIGHEST_PROTOCOL
+                    )
+                )
+                draft_exported = draft_owner.export_snapshot(model=draft_model)
+                # Drop the local reference before _release_model() so vmm_fd
+                # packing does not keep a second copy of the draft weights live.
+                del draft_model
+
+        draft_transport_backend = None
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes the exported storages: nothing else may keep
             # the originals alive next to their packed copies.
             self._release_model()
             transport = VmmFdTransport(backend=self.transport_backend)
+            if draft_owner is not None:
+                _, draft_transport_backend = create_daemon_transport_backend(
+                    self.transport_name, self.gpu_id, requested=self.transport_requested
+                )
+                self._transport_backends.append(draft_transport_backend)
+                draft_transport = VmmFdTransport(backend=draft_transport_backend)
+            else:
+                draft_transport = None
         else:
             transport = TorchIpcTransport()
+            draft_transport = TorchIpcTransport() if draft_owner is not None else None
+
         manifest = owner.publish_snapshot(
             exported=exported, transport=transport, group=group
         )
         del exported
+        if draft_owner is not None and draft_exported is not None:
+            assert draft_transport is not None and draft_tag is not None
+            draft_manifest = draft_owner.publish_snapshot(
+                exported=draft_exported, transport=draft_transport, group=group
+            )
+            del draft_exported
+            if self.transport_name == VMM_FD_BACKEND:
+                assert draft_transport_backend is not None
+                current_platform.empty_cache()
+                self._preloaded_bytes_by_tag[draft_tag] = (
+                    draft_transport_backend.exported_bytes
+                )
+            logger.info(
+                f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
+                f"Published draft version {draft_manifest.version[:12]}: "
+                f"{len(draft_manifest.storages)} storages "
+                f"(transport={self.transport_name}, "
+                f"preloaded_weights_bytes={self._preloaded_bytes_by_tag[draft_tag]})."
+            )
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
-            # caching allocator does not count.
+            # caching allocator does not count. Measure residual allocator
+            # memory once both publications have consumed their raw storages.
             current_platform.empty_cache()
             self.preloaded_weights_bytes = (
                 max(0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_load)
                 + self.transport_backend.exported_bytes
             )
+            self._preloaded_bytes_by_tag[target_tag] = self.preloaded_weights_bytes
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
             f"Published version {manifest.version[:12]}: {len(manifest.storages)} "
@@ -550,9 +732,12 @@ class WeightCacheDaemon:
         )
 
     def _release_model(self) -> None:
-        """Drop the daemon's model and the process-wide caches holding its
-        tensors. The daemon never runs the model."""
+        """Drop the daemon's models and the process-wide caches holding their
+        tensors. The daemon never runs the models."""
         self.model = None
+        models = getattr(self, "_models", None)
+        if models is not None:
+            models.clear()
         from sglang.srt.layers.rotary_embedding.factory import _ROPE_DICT
         from sglang.srt.models.transformers import _TRANSFORMERS_MOE_LAYERS
 
@@ -563,10 +748,22 @@ class WeightCacheDaemon:
         _TRANSFORMERS_MOE_LAYERS.clear()
         _collect_garbage()
 
-    def _answer_fields(self) -> Dict[str, Any]:
+    def _answer_fields(self, tag: Optional[str] = None) -> Dict[str, Any]:
         """A lookup answer, the manifest aside."""
         from .daemon_loader import _pid_namespace
 
+        packings_by_tag = getattr(self, "_packings_by_tag", None) or {}
+        preloaded_by_tag = getattr(self, "_preloaded_bytes_by_tag", None) or {}
+        packings = (
+            packings_by_tag.get(tag, self.packings)
+            if tag is not None
+            else self.packings
+        )
+        preloaded = (
+            preloaded_by_tag.get(tag, self.preloaded_weights_bytes)
+            if tag is not None
+            else self.preloaded_weights_bytes
+        )
         return {
             "status": "found",
             "protocol_version": PROTOCOL_VERSION,
@@ -576,12 +773,15 @@ class WeightCacheDaemon:
             # only in this PID namespace.
             "pid": os.getpid(),
             "pid_namespace": _pid_namespace(),
-            "packings": self.packings,
-            "preloaded_weights_bytes": self.preloaded_weights_bytes,
+            "packings": packings,
+            "preloaded_weights_bytes": preloaded,
         }
 
     def _lookup_answer(self, manifest) -> Dict[str, Any]:
-        return {**self._answer_fields(), "manifest": msgspec.msgpack.encode(manifest)}
+        return {
+            **self._answer_fields(manifest.spec_digest),
+            "manifest": msgspec.msgpack.encode(manifest),
+        }
 
     @staticmethod
     def _assert_ipc_compatible_allocator() -> None:
@@ -732,12 +932,19 @@ class WeightCacheDaemon:
                 req.get("tag"), req.get("group_tag")
             )
             if manifest is None:
+                role = req.get("role")
+                configs_by_role = getattr(self, "_configs_by_role", None) or {}
+                cfg = (
+                    configs_by_role.get(role, self.config)
+                    if isinstance(role, str)
+                    else self.config
+                )
                 send_msg(
                     conn,
                     {
                         "status": "mismatch",
                         "protocol_version": PROTOCOL_VERSION,
-                        "config": self.config,
+                        "config": cfg,
                     },
                 )
             else:
@@ -780,11 +987,21 @@ class WeightCacheDaemon:
         if self.model is not None:
             del self.model
             self.model = None
+        models = getattr(self, "_models", None)
+        if models is not None:
+            models.clear()
         self.registry = None  # its transports hold the published storages
-        if self.transport_backend is not None:
-            # Release any model references before closing transport resources.
-            self.transport_backend.close()
-            self.transport_backend = None
+        backends = list(getattr(self, "_transport_backends", None) or ())
+        if (
+            self.transport_backend is not None
+            and self.transport_backend not in backends
+        ):
+            backends.append(self.transport_backend)
+        if hasattr(self, "_transport_backends"):
+            self._transport_backends.clear()
+        self.transport_backend = None
+        for backend in backends:
+            backend.close()
         current_platform.empty_cache()
         self._running = False
 

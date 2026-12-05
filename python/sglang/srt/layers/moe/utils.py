@@ -1077,6 +1077,23 @@ def speculative_moe_a2a_backend_context():
         moe.speculative_context = original_speculative_context
 
 
+# Different MoE architectures expose the per-token expert count under different
+# attribute names (e.g. Gemma4 uses ``top_k_experts``, LongCat-2.0 uses
+# ``moe_topk``).
+_MOE_TOPK_ATTRS = (
+    "num_experts_per_tok",
+    "num_experts_per_token",
+    "top_k_experts",
+    "moe_top_k",
+    "moe_topk",
+)
+
+
+def has_moe_layers(hf_text_config) -> bool:
+    """Whether ``hf_text_config`` names an architecture with MoE layers."""
+    return any(hasattr(hf_text_config, attr) for attr in _MOE_TOPK_ATTRS)
+
+
 # The type of method in top-K routing, for use in torch custom op
 # Please keep this in sync with the counterpart defined in https://github.com/flashinfer-ai/flashinfer/blob/main/include/flashinfer/trtllm/fused_moe/runner.h
 class RoutingMethodType(IntEnum):

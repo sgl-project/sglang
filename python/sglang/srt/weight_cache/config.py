@@ -18,7 +18,13 @@ from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
 from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.model_loader.utils import get_model_architecture
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_flags,
+    get_model,
+    get_parallel,
+    get_spec,
+)
 
 from .protocol import compute_env_stamp, hash_quant_config, resolve_cache_quantization
 from .schema import LoadSpec
@@ -30,7 +36,9 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 
-def _hf_config_hash(hf_config: PretrainedConfig) -> str:
+def _hf_config_hash(
+    hf_config: PretrainedConfig, *, is_draft_model: bool = False
+) -> str:
     # Composite HF models can have their own locator on each nested config.
     def omit_local_paths(fields):
         fields.pop("_name_or_path", None)
@@ -40,6 +48,20 @@ def _hf_config_hash(hf_config: PretrainedConfig) -> str:
     fields = json.loads(
         hf_config.to_json_string(use_diff=False), object_hook=omit_local_paths
     )
+    if is_draft_model:
+        # reserve_rope_cache_for_long_sequences expands shared RoPE caches in
+        # _ROPE_DICT after the target loads by steps * draft_tokens; include
+        # them in a draft's identity so a restart with different spec decode
+        # step counts never reuses a draft snapshot with a different RoPE shape.
+        try:
+            spec_cfg = get_spec()
+        except ValueError:
+            spec_cfg = None
+        if spec_cfg is not None:
+            steps = getattr(spec_cfg, "speculative_num_steps", None)
+            draft_tokens = getattr(spec_cfg, "speculative_num_draft_tokens", None)
+            if steps is not None or draft_tokens is not None:
+                fields["_sglang_draft_rope_spec"] = [steps, draft_tokens]
     encoded = json.dumps(fields, sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -185,9 +207,24 @@ def build_load_spec(
     parallel = get_parallel()
     execution = get_exec()
     pp_partition = get_pp_layer_partition(parallel.pp_size)
-    # From the published config: a dense model's process never sets the MoE flags.
-    moe_runner = resolve_moe_runner_backend(execution.moe.moe_runner_backend)
-    a2a_backend = MoeA2ABackend(execution.moe.moe_a2a_backend)
+    # A draft built inside speculative_moe_backend_context /
+    # speculative_moe_a2a_backend_context runs with those overrides, while a
+    # target (or standalone draft) uses the published execution config.
+    flags_moe = get_flags().moe
+    if model_config.is_draft_model and flags_moe.speculative_context:
+        moe_runner = (
+            flags_moe.runner_backend
+            if flags_moe.runner_backend is not None
+            else resolve_moe_runner_backend(execution.moe.moe_runner_backend)
+        )
+        a2a_backend = (
+            flags_moe.a2a_backend
+            if flags_moe.a2a_backend is not None
+            else MoeA2ABackend(execution.moe.moe_a2a_backend)
+        )
+    else:
+        moe_runner = resolve_moe_runner_backend(execution.moe.moe_runner_backend)
+        a2a_backend = MoeA2ABackend(execution.moe.moe_a2a_backend)
     swap_ab = None
     if moe_runner.is_flashinfer_cutedsl() and (
         a2a_backend.is_none() or a2a_backend.is_flashinfer()
@@ -199,7 +236,9 @@ def build_load_spec(
         checkpoint_id=checkpoint_id,
         model_arch=architectures[0] if architectures else "",
         model_class=_model_class(model_config),
-        hf_config_hash=_hf_config_hash(model_config.hf_config),
+        hf_config_hash=_hf_config_hash(
+            model_config.hf_config, is_draft_model=bool(model_config.is_draft_model)
+        ),
         dtype=str(model_config.dtype),
         role="draft" if model_config.is_draft_model else "target",
         draft_model_idx=draft_model_idx,
@@ -228,15 +267,15 @@ def build_load_spec(
         pp_rank=parallel.pp_rank,
         moe_dp_rank=parallel.moe_dp_rank,
         moe_ep_rank=parallel.moe_ep_rank,
-        # Expert placement config.
+        # Expert placement config: only the target carries the expert map.
         ep_num_redundant_experts=execution.moe.ep_num_redundant_experts,
         enable_eplb=execution.moe.enable_eplb,
         init_expert_location=PreshardedModelLoader._normalize_init_expert_location(
             execution.moe.init_expert_location
         ),
-        expert_placement=_expert_placement(),
+        expert_placement="" if model_config.is_draft_model else _expert_placement(),
         # Kernel config.
-        moe_a2a_backend=execution.moe.moe_a2a_backend,
+        moe_a2a_backend=a2a_backend.value,
         moe_runner_backend=moe_runner.value,
         fp4_gemm_runner_backend=get_fp4_gemm_runner_backend().value,
         fp8_gemm_runner_backend=get_fp8_gemm_runner_backend().value,

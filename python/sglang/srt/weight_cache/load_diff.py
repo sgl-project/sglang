@@ -231,7 +231,12 @@ def exported_digests(*, load_diff: bytes) -> dict[str, str]:
     }
 
 
-def preflight(*, skeleton: nn.Module, manifest: SnapshotManifest) -> None:
+def preflight(
+    *,
+    skeleton: nn.Module,
+    manifest: SnapshotManifest,
+    include_expert_map: bool = True,
+) -> None:
     """Check whether this manifest installs on the skeleton without moving bytes.
 
     The install refuses a ``load_diff`` whose format it does not read.
@@ -241,7 +246,15 @@ def preflight(*, skeleton: nn.Module, manifest: SnapshotManifest) -> None:
         for name, meta in manifest.storages.items()
     }
     with torch.device("meta"):
-        install(skeleton=skeleton, manifest=manifest, storages=storages, dry_run=True)
+        kwargs: Dict[str, Any] = dict(
+            skeleton=skeleton,
+            manifest=manifest,
+            storages=storages,
+            dry_run=True,
+        )
+        if not include_expert_map:
+            kwargs["include_expert_map"] = False
+        install(**kwargs)
 
 
 def install(
@@ -250,6 +263,7 @@ def install(
     manifest: SnapshotManifest,
     storages: dict[str, torch.Tensor],
     dry_run: bool = False,
+    include_expert_map: bool = True,
 ) -> nn.Module:
     """Reader: attach ``storages`` to the meta-built ``skeleton`` and set the values
     loading changed on the owner. Never post-processes.
@@ -277,7 +291,7 @@ def install(
     attached; one that differs from this process's own replaces it once the
     result is checked (expert_map.py)."""
     m = decode_manifest(manifest.load_diff)
-    owner_expert_map = check_expert_map(m.expert_map)
+    owner_expert_map = check_expert_map(m.expert_map) if include_expert_map else None
     if dry_run:
         _dry_run(skeleton, m, manifest.storages, storages)
         return skeleton

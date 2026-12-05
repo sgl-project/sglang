@@ -280,10 +280,38 @@ def build_load_config(
         quantize_and_serve=get_model().quantize_and_serve,
     )
 
+    effective_load_format = load_format or get_model().load_format
+    extra_config = get_model().model_loader_extra_config
+    # A draft overriding --load-format snapshot_store with a raw format must
+    # not inherit snapshot_store-only keys that raw checkpoint loaders reject.
+    if (
+        load_format is not None
+        and str(getattr(load_format, "value", load_format)).lower() != "snapshot_store"
+        and str(getattr(get_model().load_format, "value", get_model().load_format)).lower()
+        == "snapshot_store"
+        and extra_config
+    ):
+        import json
+
+        raw_extra = (
+            json.loads(extra_config)
+            if isinstance(extra_config, str)
+            else dict(extra_config)
+        )
+        for key in (
+            "store",
+            "publish",
+            "fallback_load_format",
+            "store_threads",
+            "store_wait_s",
+        ):
+            raw_extra.pop(key, None)
+        extra_config = raw_extra or None
+
     return LoadConfig(
-        load_format=load_format or get_model().load_format,
+        load_format=effective_load_format,
         download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+        model_loader_extra_config=extra_config,
         tp_rank=tp_rank,
         remote_instance_weight_loader_seed_instance_ip=get_model().remote_instance_weight_loader_seed_instance_ip,
         remote_instance_weight_loader_seed_instance_service_port=get_model().remote_instance_weight_loader_seed_instance_service_port,
@@ -527,10 +555,14 @@ def _prepare_snapshot_load(loader, load_config, model_config, device_config) -> 
     # enter no vote: it decides alone, as it does after its load
     # (vote_load_outcome), and its group is not asked for either.
     alone = get_exec().moe.is_ep_joiner
+    is_draft = bool(getattr(model_config, "is_draft_model", False))
+    checkpoint_id = (
+        path_checkpoint_id(role="draft") if is_draft else path_checkpoint_id()
+    )
     pre_load_check(
         loader=loader,
         model_config=model_config,
-        checkpoint_id=path_checkpoint_id(),
+        checkpoint_id=checkpoint_id,
         device_config=device_config,
         group=None if alone else resolve_load_group(load_config.load_group),
     )

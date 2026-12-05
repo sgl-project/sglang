@@ -103,6 +103,10 @@ def _daemon_alive(pid: int) -> bool:
     return not fields or fields[0] not in (b"Z", b"X")
 
 
+_WATCHED_DAEMONS: set[tuple[int, bool]] = set()
+_WATCHED_DAEMONS_LOCK = threading.Lock()
+
+
 def _watch_daemon(pid: int, *, fatal: bool) -> None:
     """Watch the daemon whose memory this engine maps.
 
@@ -111,24 +115,33 @@ def _watch_daemon(pid: int, *, fatal: bool) -> None:
     so this process stops instead of serving from freed memory. vmm_fd
     mappings keep the memory alive: its exit is only logged.
     """
+    key = (pid, fatal)
+    with _WATCHED_DAEMONS_LOCK:
+        if key in _WATCHED_DAEMONS:
+            return
+        _WATCHED_DAEMONS.add(key)
 
     def watch() -> None:
-        while _daemon_alive(pid):
-            time.sleep(_LIVENESS_POLL_INTERVAL)
-        if not fatal:
-            logger.warning(
-                "[weight_cache] The daemon (pid=%d) exited. This engine's own VMM "
-                "mappings keep its weights valid; serving continues.",
+        try:
+            while _daemon_alive(pid):
+                time.sleep(_LIVENESS_POLL_INTERVAL)
+            if not fatal:
+                logger.warning(
+                    "[weight_cache] The daemon (pid=%d) exited. This engine's own VMM "
+                    "mappings keep its weights valid; serving continues.",
+                    pid,
+                )
+                return
+            logger.critical(
+                "[weight_cache] The daemon (pid=%d) exited while this engine maps its "
+                "weights through CUDA IPC: they now point to freed memory. Stopping "
+                "this process.",
                 pid,
             )
-            return
-        logger.critical(
-            "[weight_cache] The daemon (pid=%d) exited while this engine maps its "
-            "weights through CUDA IPC: they now point to freed memory. Stopping "
-            "this process.",
-            pid,
-        )
-        os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(os.getpid(), signal.SIGKILL)
+        finally:
+            with _WATCHED_DAEMONS_LOCK:
+                _WATCHED_DAEMONS.discard(key)
 
     threading.Thread(
         target=watch, name="weight-cache-daemon-watch", daemon=True
@@ -307,7 +320,11 @@ class CacheDaemonLoader(SnapshotLoader):
         if self._owner:
             return None  # a daemon loads its weights from the checkpoint
         path = self._socket_path(device_config)
-        reply = self._ask(path, {"type": "lookup", "tag": tag, "group_tag": group_tag})
+        req: Dict[str, Any] = {"type": "lookup", "tag": tag, "group_tag": group_tag}
+        role = getattr(self._spec, "role", None)
+        if role is not None:
+            req["role"] = role
+        reply = self._ask(path, req)
         if reply is None:
             if self.load_config.weight_cache_mode == "daemon":
                 raise RuntimeError(

@@ -297,12 +297,19 @@ def record_construction(model: nn.Module) -> Any:
 
 
 def attest(
-    *, model: nn.Module, storages: dict[str, torch.Tensor], constructed: Any
+    *,
+    model: nn.Module,
+    storages: dict[str, torch.Tensor],
+    constructed: Any,
+    include_expert_map: bool = True,
 ) -> bytes:
     """Owner: describe the raw-loaded model and the storages it publishes."""
     with _refusing("This model cannot be described"):
         described, _ = _describe(
-            model=model, storages=storages, constructed=constructed
+            model=model,
+            storages=storages,
+            constructed=constructed,
+            include_expert_map=include_expert_map,
         )
         packed = msgspec.msgpack.encode(described)
         return bytes([_VERSION]) + zlib.compress(packed, 1)
@@ -325,6 +332,7 @@ def validate(
     storages: dict[str, torch.Tensor],
     attestation: bytes,
     constructed: Any,
+    include_expert_map: bool = True,
 ) -> None:
     """Reader: raise unless the installed model matches the owner's attestation.
 
@@ -334,7 +342,12 @@ def validate(
     """
     theirs = _read(attestation)
     with _refusing("This model cannot be compared with the owner's"):
-        mine, walk = _describe(model=model, storages=storages, constructed=constructed)
+        mine, walk = _describe(
+            model=model,
+            storages=storages,
+            constructed=constructed,
+            include_expert_map=include_expert_map,
+        )
         lines = _differences(theirs, mine, walk)
     if lines.count:
         raise ValidationError(
@@ -1321,7 +1334,11 @@ def _fold_local_references(walk: _Walk) -> None:
 
 
 def _describe(
-    *, model: nn.Module, storages: dict[str, torch.Tensor], constructed: Any
+    *,
+    model: nn.Module,
+    storages: dict[str, torch.Tensor],
+    constructed: Any,
+    include_expert_map: bool = True,
 ) -> tuple[_Attestation, _Walk]:
     """The model as an attestation, and the walk that made it."""
     if _isa(constructed, _Unrecorded):
@@ -1367,7 +1384,7 @@ def _describe(
             path: blake3.blake3(value).digest(8) for path, value in sorted(held.items())
         },
         changed={path: _shown(held.get(path)) for path in changed},
-        expert_map=_expert_map(),
+        expert_map=_expert_map() if include_expert_map else None,
     )
     return described, walk
 
