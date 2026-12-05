@@ -56,6 +56,7 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
     handle_platform_kv_cache_dtype_compatibility,
+    handle_prefill_only_disable_kv_cache,
     validate_prefill_only_disable_kv_cache_args,
 )
 from sglang.srt.arg_groups.kv_shard_hook import (
@@ -4028,6 +4029,25 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
         _register_platform_kv_cache_dtype(self)
         with self.assertRaisesRegex(ValueError, "platform-registered"):
             self._validate_prefill_only_args(kv_cache_dtype=_PLATFORM_KV_CACHE_DTYPE)
+
+    @override_platform(is_npu=True, is_cuda=False, is_hip=False, is_xpu=False)
+    def test_rejects_fp8_kv_cache_on_ascend(self):
+        for kv_cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype):
+                with self.assertRaisesRegex(ValueError, "FP8 KV cache on Ascend"):
+                    self._validate_prefill_only_args(kv_cache_dtype=kv_cache_dtype)
+
+    def test_accepts_ascend_attention_backend(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            attention_backend="ascend",
+            prefill_only_disable_kv_cache=True,
+        )
+        with patch(
+            "sglang.srt.arg_groups.kv_cache_hook.attention_backends_of",
+            return_value=("ascend", "ascend"),
+        ):
+            handle_prefill_only_disable_kv_cache(server_args)
 
 
 class TestPipelineParallelCompat(CustomTestCase):
