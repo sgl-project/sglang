@@ -47,7 +47,7 @@ from sglang.test.test_utils import (
     published_topology,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 LAUNCH_TIMESTAMPS = (0.0, 0.125, 1.0, 1.125)
 # Prefill busy time is charged launch -> result, so the result clock matters too.
@@ -550,7 +550,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.request_receiver = SimpleNamespace(wait_for_progress=Mock())
         scheduler.enable_unified_memory = False
         scheduler.invariant_checker = Mock()
-        scheduler.gc_freezer = Mock()
+        scheduler.gc_controller = Mock()
         scheduler.forward_ct = 0
         scheduler.kv_events_publisher = Mock()
         scheduler.new_token_ratio_tracker = Mock()
@@ -712,6 +712,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def make_scheduler(self, schedule):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_unified_cache_external_linker = False
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.tp_size = get_parallel().tp_size
