@@ -2202,6 +2202,7 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     }
@@ -2706,6 +2707,7 @@ fn insert_priority_floor_applies_along_the_path() {
     tc.insert(&InsertParams {
         rotation_base: None,
         priority: 5,
+        priority_boost: 0,
         ..insert_params(&vec![1, 2], &[20, 21])
     });
     assert_eq!(
@@ -2713,6 +2715,67 @@ fn insert_priority_floor_applies_along_the_path() {
             .node(tc.arena.resolve(a).expect("live test node"))
             .priority,
         5
+    );
+}
+
+#[test]
+fn insert_priority_boost_maxes_along_the_path() {
+    let mut tc = core();
+    tc.insert(&InsertParams {
+        priority: 5,
+        priority_boost: 1,
+        ..insert_params(&vec![1, 2], &[10, 11])
+    });
+    let a = tc
+        .match_prefix(&match_params(&vec![1, 2]))
+        .best_match_node_id;
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(a).expect("live test node"))
+            .priority_boost,
+        1
+    );
+    // A later boost-free insert never lowers the historical boost.
+    tc.insert(&InsertParams {
+        priority: 5,
+        priority_boost: 0,
+        ..insert_params(&vec![1, 2], &[20, 21])
+    });
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(a).expect("live test node"))
+            .priority_boost,
+        1
+    );
+}
+
+#[test]
+fn split_node_inherits_priority_boost_and_the_suffix_keeps_its_own() {
+    let mut tc = core();
+    // The prompt-split flow: the full-path insert carries no boost, the
+    // shorter re-insert splits the leaf and raises the prefix's boost.
+    tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
+    tc.insert(&InsertParams {
+        priority_boost: 1,
+        ..insert_params(&vec![1], &[30])
+    });
+    let head = tc
+        .match_prefix(&match_params(&vec![1]))
+        .best_match_node_id;
+    let tail = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(head).expect("live test node"))
+            .priority_boost,
+        1
+    );
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(tail).expect("live test node"))
+            .priority_boost,
+        0
     );
 }
 
@@ -4139,6 +4202,7 @@ fn bigram_insert_events_carry_pair_token_payloads() {
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     });
@@ -6024,6 +6088,7 @@ fn insert_empty_key_still_touches_the_existing_root() {
     tc.insert(&InsertParams {
         rotation_base: None,
         priority: 7,
+        priority_boost: 0,
         ..insert_params(&vec![], &[])
     });
     assert_eq!(tc.arena.node(tc.arena.root()).priority, 7);
@@ -6032,6 +6097,7 @@ fn insert_empty_key_still_touches_the_existing_root() {
         rotation_base: None,
         namespace: KeyNamespaceRef::new(Some("chat"), None),
         priority: 9,
+        priority_boost: 0,
         ..insert_params(&vec![], &[])
     });
     assert_eq!(tc.arena.node(tc.arena.root()).priority, 9);
@@ -7300,7 +7366,7 @@ fn new_resolves_the_eviction_policy() {
     tc.arena.node_mut(a).creation_counter = 7;
     assert_eq!(
         tc.eviction_strategy.get_priority(tc.arena.node(a)),
-        crate::unified_lru_list::PriorityKey(7, 0)
+        crate::unified_lru_list::PriorityKey(7, 0, 0)
     );
 }
 
@@ -9246,6 +9312,7 @@ fn check_insert_query_snapshot<K: ChildKeyType>(with_media: bool) {
                 allow_missing_mamba: false,
                 inserted_len: 0,
                 priority: 0,
+                priority_boost: 0,
                 track_adopted_ranges: true,
             })
         };
@@ -9343,6 +9410,7 @@ fn check_cold_insert_moves_key_allocation<K: ChildKeyType>(
                 allow_missing_mamba: false,
                 inserted_len: 0,
                 priority: 0,
+                priority_boost: 0,
                 track_adopted_ranges: true,
             })
         };
@@ -9999,6 +10067,7 @@ fn sequence_insert_params<'k>(
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     }

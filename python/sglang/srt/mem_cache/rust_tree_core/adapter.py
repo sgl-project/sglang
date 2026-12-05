@@ -1045,6 +1045,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 swa_branching_seqlen=params.swa_branching_seqlen,
                 inserted_len=params.inserted_len,
                 priority=0 if params.priority is None else params.priority,
+                priority_boost=params.priority_boost,
                 track_adopted_ranges=params.track_adopted_ranges,
                 rotation_base=params.rotation_base,
             )

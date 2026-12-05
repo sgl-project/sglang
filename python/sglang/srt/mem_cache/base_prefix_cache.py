@@ -125,6 +125,12 @@ class InsertParams:
     # only the nodes past it count a hit, so a request counts each node once.
     inserted_len: int = 0
     priority: int = 0
+    # Within-tier eviction rank: the prompt-split re-insert passes 1 so the
+    # prompt outranks the same request's output tail under equal priority,
+    # without inflating the sort key across tiers (a +1 key boost would
+    # saturate at INT64_MAX and collide the two most urgent tiers under
+    # --schedule-low-priority-values-first). Max-propagated like priority.
+    priority_boost: int = 0
     session_id: Optional[str] = None
     track_adopted_ranges: bool = False
 

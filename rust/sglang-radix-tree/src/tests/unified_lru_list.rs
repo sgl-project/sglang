@@ -610,12 +610,12 @@ fn arena_with_node() -> (NodeArena<Vec<i64>>, NodeIdx_) {
 fn each_strategy_maps_its_node_fields_into_the_key() {
     let (arena, a) = arena_with_node();
     let node = arena.node(NodeIdx_(a.0));
-    assert_eq!(LruStrategy.get_priority(node), PriorityKey(5, 0));
-    assert_eq!(LfuStrategy.get_priority(node), PriorityKey(3, 5));
-    assert_eq!(FifoStrategy.get_priority(node), PriorityKey(7, 0));
-    assert_eq!(MruStrategy.get_priority(node), PriorityKey(-5, 0));
-    assert_eq!(FiloStrategy.get_priority(node), PriorityKey(-7, 0));
-    assert_eq!(PriorityStrategy.get_priority(node), PriorityKey(9, 5));
+    assert_eq!(LruStrategy.get_priority(node), PriorityKey(5, 0, 0));
+    assert_eq!(LfuStrategy.get_priority(node), PriorityKey(3, 0, 5));
+    assert_eq!(FifoStrategy.get_priority(node), PriorityKey(7, 0, 0));
+    assert_eq!(MruStrategy.get_priority(node), PriorityKey(-5, 0, 0));
+    assert_eq!(FiloStrategy.get_priority(node), PriorityKey(-7, 0, 0));
+    assert_eq!(PriorityStrategy.get_priority(node), PriorityKey(9, 0, 5));
 }
 
 #[test]
@@ -627,18 +627,18 @@ fn slru_segments_on_the_protected_threshold() {
     // 3 hits >= threshold 2: protected segment.
     assert_eq!(
         slru.get_priority(arena.node(NodeIdx_(a.0))),
-        PriorityKey(1, 5)
+        PriorityKey(1, 0, 5)
     );
     // Exactly at the threshold counts as protected.
     arena.node_mut(NodeIdx_(a.0)).hit_count = 2;
     assert_eq!(
         slru.get_priority(arena.node(NodeIdx_(a.0))),
-        PriorityKey(1, 5)
+        PriorityKey(1, 0, 5)
     );
     arena.node_mut(NodeIdx_(a.0)).hit_count = 1;
     assert_eq!(
         slru.get_priority(arena.node(NodeIdx_(a.0))),
-        PriorityKey(0, 5)
+        PriorityKey(0, 0, 5)
     );
 }
 
@@ -657,7 +657,7 @@ fn tlru_evicts_a_whole_node_only_when_its_uncached_history_fits_the_budget() {
                 float_config: None,
             }
             .get_priority(node),
-            PriorityKey(expected_class, 5),
+            PriorityKey(expected_class, 0, 5),
             "tail budget {tail_budget}"
         );
     }
@@ -709,7 +709,7 @@ fn tlru_handles_full_usize_depths_and_budgets_without_overflow() {
                 float_config: None,
             }
             .get_priority(node),
-            PriorityKey(expected_class, 5),
+            PriorityKey(expected_class, 0, 5),
             "prefix {prefix}, budget {budget}"
         );
     }
@@ -736,9 +736,9 @@ fn tlru_float_counts_preserve_fractional_eviction_boundaries() {
     // Python's budget is 8 + 0.25 - 2 == 6.25: six cached tokens are
     // insufficient, while seven suffice. Truncating the budget changes this.
     node.tlru_cached_prefix_len = 7;
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
     node.tlru_cached_prefix_len = 8;
-    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
 }
 
 #[test]
@@ -749,10 +749,10 @@ fn tlru_float_counts_add_history_before_subtracting_threshold() {
     let strategy = tlru_float_strategy(boundary, TlruPromptEstimate::Float(boundary));
     // Python rounds 1 + 2**53 down to 2**53, then subtracts the threshold.
     // Folding threshold - estimate first would classify this leaf as unsafe.
-    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
     node.tlru_history_len = 2;
     node.tlru_cached_prefix_len = 2;
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
 }
 
 #[test]
@@ -763,12 +763,12 @@ fn tlru_mixed_counts_add_integer_history_exactly_before_float_conversion() {
     let strategy = tlru_float_strategy(boundary, TlruPromptEstimate::Integer((1_i128 << 53) + 1));
     // (1 + (2**53 + 1)) - float(2**53) == 2. Converting the estimate
     // before the integer sum would round twice and incorrectly produce zero.
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
     let strategy = tlru_float_strategy(
         -boundary,
         TlruPromptEstimate::Integer(-((1_i128 << 53) + 1)),
     );
-    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
 
     // A midpoint much wider than usize still changes its rounded value when
     // integer history crosses the tie; casting the estimate first loses it.
@@ -776,7 +776,7 @@ fn tlru_mixed_counts_add_integer_history_exactly_before_float_conversion() {
         2.0_f64.powi(100),
         TlruPromptEstimate::Integer((1_i128 << 100) + (1_i128 << 47)),
     );
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
 }
 
 #[test]
@@ -790,7 +790,7 @@ fn tlru_mixed_counts_cover_both_ends_of_the_exact_i128_sum_range() {
             (estimate + usize::MAX as i128) as f64,
             TlruPromptEstimate::Integer(estimate),
         );
-        assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+        assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
     }
     // A large estimate remains valid while this node's actual history fits;
     // it need not reserve space for every possible native history length.
@@ -798,7 +798,7 @@ fn tlru_mixed_counts_cover_both_ends_of_the_exact_i128_sum_range() {
     node.tlru_cached_prefix_len = 1;
     let strategy =
         tlru_float_strategy(i128::MAX as f64, TlruPromptEstimate::Integer(i128::MAX - 1));
-    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
 }
 
 #[test]
@@ -822,7 +822,7 @@ fn tlru_float_counts_preserve_nan_infinity_and_zero_behavior() {
         let strategy = tlru_float_strategy(threshold, TlruPromptEstimate::Float(estimate));
         assert_eq!(
             strategy.get_priority(node),
-            PriorityKey(expected_class, 5),
+            PriorityKey(expected_class, 0, 5),
             "threshold {threshold}, estimate {estimate}"
         );
     }
@@ -838,12 +838,12 @@ fn tlru_float_budget_compares_cached_integer_lengths_without_rounding_them() {
     // Cached length 2**53 + 3 rounds upward to the budget 2**53 + 4 as
     // f64, but the exact Python integer/float comparison must remain false.
     let strategy = tlru_float_strategy(0.0, TlruPromptEstimate::Float(0.0));
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
     let strategy = tlru_float_strategy(2.0, TlruPromptEstimate::Float(0.0));
     node.tlru_cached_prefix_len = node.tlru_history_len - 2;
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
     node.tlru_cached_prefix_len += 1;
-    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
 
     // At the unsigned limit, converting history produces 2**64, which
     // cannot be met by any usize cached length. Saturating that conversion
@@ -851,7 +851,7 @@ fn tlru_float_budget_compares_cached_integer_lengths_without_rounding_them() {
     node.tlru_history_len = usize::MAX;
     node.tlru_cached_prefix_len = usize::MAX;
     let strategy = tlru_float_strategy(0.0, TlruPromptEstimate::Float(0.0));
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
     assert!(
         !strategy
             .float_config
@@ -861,9 +861,9 @@ fn tlru_float_budget_compares_cached_integer_lengths_without_rounding_them() {
     );
     let strategy = tlru_float_strategy(2048.0, TlruPromptEstimate::Float(0.0));
     node.tlru_cached_prefix_len = usize::MAX - 2047;
-    assert_eq!(strategy.get_priority(node), PriorityKey(0, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(0, 0, 5));
     node.tlru_cached_prefix_len += 1;
-    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(node), PriorityKey(-1, 0, 5));
 }
 
 #[test]
@@ -886,7 +886,7 @@ fn tlru_factory_forwards_float_config_instead_of_the_integer_budget() {
             next_prompt_estimate: TlruPromptEstimate::Float(0.5),
         }),
     );
-    assert_eq!(strategy.get_priority(arena.node(a)), PriorityKey(-1, 5));
+    assert_eq!(strategy.get_priority(arena.node(a)), PriorityKey(-1, 0, 5));
 }
 
 #[test]
@@ -895,14 +895,14 @@ fn get_eviction_strategy_resolves_each_policy_name() {
     let node = arena.node(NodeIdx_(a.0));
     // Distinct node fields make each policy's key identify its strategy.
     let cases = [
-        ("lru", PriorityKey(5, 0)),
-        ("LFU", PriorityKey(3, 5)),
-        ("fifo", PriorityKey(7, 0)),
-        ("mru", PriorityKey(-5, 0)),
-        ("filo", PriorityKey(-7, 0)),
-        ("priority", PriorityKey(9, 5)),
-        ("slru", PriorityKey(1, 5)),
-        ("tlru", PriorityKey(0, 5)),
+        ("lru", PriorityKey(5, 0, 0)),
+        ("LFU", PriorityKey(3, 0, 5)),
+        ("fifo", PriorityKey(7, 0, 0)),
+        ("mru", PriorityKey(-5, 0, 0)),
+        ("filo", PriorityKey(-7, 0, 0)),
+        ("priority", PriorityKey(9, 0, 5)),
+        ("slru", PriorityKey(1, 0, 5)),
+        ("tlru", PriorityKey(0, 0, 5)),
     ];
     for (policy, expected) in cases {
         assert_eq!(
@@ -920,11 +920,11 @@ fn eviction_policy_names_are_case_insensitive() {
     // Mixed-case names resolve to the same strategies as their lowercase forms.
     assert_eq!(
         get_eviction_strategy::<Vec<i64>>("LRU", 2, 0, None).get_priority(node),
-        PriorityKey(5, 0)
+        PriorityKey(5, 0, 0)
     );
     assert_eq!(
         get_eviction_strategy::<Vec<i64>>("Priority", 2, 0, None).get_priority(node),
-        PriorityKey(9, 5)
+        PriorityKey(9, 0, 5)
     );
 }
 
@@ -936,12 +936,12 @@ fn get_eviction_strategy_slru_default_threshold_is_two() {
     arena.node_mut(NodeIdx_(a.0)).hit_count = 2;
     assert_eq!(
         slru.get_priority(arena.node(NodeIdx_(a.0))),
-        PriorityKey(1, 5)
+        PriorityKey(1, 0, 5)
     );
     arena.node_mut(NodeIdx_(a.0)).hit_count = 1;
     assert_eq!(
         slru.get_priority(arena.node(NodeIdx_(a.0))),
-        PriorityKey(0, 5)
+        PriorityKey(0, 0, 5)
     );
 }
 
@@ -951,11 +951,11 @@ fn tlru_factory_uses_the_tail_budget_and_accepts_mixed_case_names() {
     let node = arena.node(a);
     assert_eq!(
         get_eviction_strategy::<Vec<i64>>("TLrU", 999, 0, None).get_priority(node),
-        PriorityKey(0, 5)
+        PriorityKey(0, 0, 5)
     );
     assert_eq!(
         get_eviction_strategy::<Vec<i64>>("TLrU", 999, 1, None).get_priority(node),
-        PriorityKey(-1, 5)
+        PriorityKey(-1, 0, 5)
     );
 }
 
@@ -967,6 +967,19 @@ fn get_eviction_strategy_panics_on_an_unknown_policy() {
 
 #[test]
 fn priority_keys_order_lexicographically() {
-    assert!(PriorityKey(0, 9) < PriorityKey(1, 0));
-    assert!(PriorityKey(1, 2) < PriorityKey(1, 3));
+    assert!(PriorityKey(0, 0, 9) < PriorityKey(1, 0, 0));
+    assert!(PriorityKey(1, 0, 2) < PriorityKey(1, 0, 3));
+}
+
+#[test]
+fn priority_keys_rank_boost_within_a_tier_only() {
+    // The within-tier rank keeps a prompt above the same request's tail
+    // under equal priority ...
+    assert!(PriorityKey(5, 1, 9) > PriorityKey(5, 0, 1));
+    // ... but never above the next tier up, and never saturating.
+    assert!(PriorityKey(5, 1, 9) < PriorityKey(6, 0, 1));
+    assert!(PriorityKey(i64::MAX, 1, 9) > PriorityKey(i64::MAX, 0, i64::MAX));
+    assert!(PriorityKey(i64::MIN, 1, 9) < PriorityKey(i64::MIN + 1, 0, 0));
+    // LRU still breaks exact ties.
+    assert!(PriorityKey(5, 1, 2) < PriorityKey(5, 1, 3));
 }

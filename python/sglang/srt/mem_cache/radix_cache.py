@@ -330,7 +330,9 @@ def _hash_radix_key(key, prior_digest, page_size=None):
 class TreeNode:
     counter = 0
 
-    def __init__(self, id: Optional[int] = None, priority: int = 0):
+    def __init__(
+        self, id: Optional[int] = None, priority: int = 0, priority_boost: int = 0
+    ):
         self.children = defaultdict(TreeNode)
         self.parent: TreeNode = None
         self.key: RadixKey = None
@@ -346,6 +348,10 @@ class TreeNode:
         self.event_hash_value: Optional[List[str]] = None
         # priority for priority-aware eviction
         self.priority = priority
+        # Within-tier eviction rank (see PriorityStrategy): prompts carry 1
+        # so they outlive the same request's output tail under equal
+        # priority, without inflating the sort key across tiers.
+        self.priority_boost = priority_boost
 
         self.id = TreeNode.counter if id is None else id
         TreeNode.counter += 1
@@ -520,6 +526,7 @@ class RadixCache(BasePrefixCache):
         key = params.key
         value = params.value
         priority = params.priority
+        priority_boost = params.priority_boost
         inserted_len = params.inserted_len
 
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
@@ -531,7 +538,7 @@ class RadixCache(BasePrefixCache):
             value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
 
         prefix_len, last_node = self._insert_helper(
-            self.root_node, key, value, priority, inserted_len
+            self.root_node, key, value, priority, inserted_len, priority_boost
         )
         return InsertResult(prefix_len=prefix_len, last_device_node=last_node)
 
@@ -580,6 +587,10 @@ class RadixCache(BasePrefixCache):
         if split_prompt:
             # Split the leaf at the prompt boundary so eviction can drop the
             # output KV without the prompt; a prefix re-insert only changes topology.
+            # The prompt preference is a within-tier rank: boosting the sort key
+            # by +1 would rank the prompt above the next tier up and, saturating
+            # at INT64_MAX, collide the two most urgent tiers under
+            # --schedule-low-priority-values-first.
             prompt_key = RadixKey.from_req(
                 req,
                 token_ids[: len(req.origin_input_ids)],
@@ -591,7 +602,8 @@ class RadixCache(BasePrefixCache):
                         key=prompt_key,
                         value=values[: len(prompt_key)],
                         inserted_len=len(prompt_key),
-                        priority=min(priority + 1, torch.iinfo(torch.int64).max),
+                        priority=priority,
+                        priority_boost=1,
                     )
                 )
 
@@ -773,7 +785,9 @@ class RadixCache(BasePrefixCache):
     def _split_node(self, key: RadixKey, child: TreeNode, split_len: int):
         # new_node -> child
         # New node inherits child's priority (represents shared prefix)
-        new_node = TreeNode(priority=child.priority)
+        new_node = TreeNode(
+            priority=child.priority, priority_boost=child.priority_boost
+        )
         new_node.hit_count = child.hit_count
         new_node.children = {key[split_len:].child_key(self.page_size): child}
         new_node.parent = child.parent
@@ -805,6 +819,7 @@ class RadixCache(BasePrefixCache):
         value,
         priority: int = 0,
         inserted_len: int = 0,
+        priority_boost: int = 0,
     ):
         # Convert None priority to 0
         if priority is None:
@@ -813,6 +828,7 @@ class RadixCache(BasePrefixCache):
         node.last_access_time = access_time
         # Update priority along the path (take max to propagate higher priority)
         node.priority = max(node.priority, priority)
+        node.priority_boost = max(node.priority_boost, priority_boost)
         if len(key) == 0:
             return 0, node
 
@@ -830,9 +846,11 @@ class RadixCache(BasePrefixCache):
             if prefix_len < len(node.key):
                 new_node = self._split_node(node.key, node, prefix_len)
                 new_node.priority = max(new_node.priority, priority)
+                new_node.priority_boost = max(new_node.priority_boost, priority_boost)
                 node = new_node
             else:
                 node.priority = max(node.priority, priority)
+                node.priority_boost = max(node.priority_boost, priority_boost)
             # Nodes this request already inserted were counted back then.
             if total_prefix_length > inserted_len:
                 self._inc_hit_count(node)
@@ -840,7 +858,7 @@ class RadixCache(BasePrefixCache):
                 child_key = key.child_key(self.page_size)
 
         if len(key):
-            new_node = TreeNode(priority=priority)
+            new_node = TreeNode(priority=priority, priority_boost=priority_boost)
             new_node.parent = node
             new_node.key = key
             new_node.value = value.clone()

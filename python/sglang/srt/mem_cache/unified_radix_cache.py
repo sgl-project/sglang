@@ -1919,7 +1919,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
-        # from being freed as duplicates.
+        # from being freed as duplicates. The prompt preference is a within-tier
+        # rank: boosting the sort key by +1 would rank the prompt above the
+        # next tier up and, saturating at INT64_MAX, collide the two most
+        # urgent tiers under --schedule-low-priority-values-first.
         prompt_key = RadixKey.from_req(
             req,
             req.origin_input_ids,
@@ -1937,9 +1940,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     value=values[: len(prompt_key)],
                     prev_prefix_len=len(prompt_key),
                     inserted_len=len(prompt_key),
-                    priority=min(
-                        insert_params.priority + 1, torch.iinfo(torch.int64).max
-                    ),
+                    priority=insert_params.priority,
+                    priority_boost=1,
                 )
             )
 

@@ -247,6 +247,108 @@ class TestPriorityEvictionDirection(CustomTestCase):
                 self.assertTrue(self._present(cache, [1, 2, 3]))
 
 
+class TestPromptSplitWithinTier(CustomTestCase):
+    """The prompt/tail preference must stay within a request-priority tier:
+    the prompt-split re-insert ranks the prompt above the same request's
+    output tail under equal priority, but never above the next tier up,
+    and never through a +1 sort-key boost that saturates at INT64_MAX."""
+
+    @staticmethod
+    def _make_cache(low_first: bool) -> RadixCache:
+        return TestPriorityEvictionDirection._make_cache(low_first)
+
+    @staticmethod
+    def _present(cache, tokens) -> bool:
+        return TestPriorityEvictionDirection._present(cache, tokens)
+
+    def _insert_req_with_prompt(
+        self, cache: RadixCache, prompt, output, priority
+    ) -> None:
+        """Insert through _insert_cache with split_prompt=True: the prompt
+        boundary re-insert runs, as it does for every chunked checkpoint."""
+        req = SimpleNamespace(
+            priority=priority,
+            extra_key=None,
+            cache_salt=None,
+            _user_cache_salt=None,
+            media_prefix_identity=None,
+            origin_input_ids=list(prompt),
+            kv=SimpleNamespace(
+                req_pool_idx=0,
+                cache_inserted_len=0,
+                cache_protected_len=0,
+                record_insert=lambda n: None,
+            ),
+        )
+        cache._insert_cache(
+            req, array("q", list(prompt) + list(output)), split_prompt=True
+        )
+
+    def test_prompt_outranks_tail_within_request_tier(self):
+        for low_first in (False, True):
+            with self.subTest(low_first=low_first):
+                cache = self._make_cache(low_first)
+                self._insert_req_with_prompt(
+                    cache, prompt=[1, 2], output=[3, 4], priority=10
+                )
+                # The prompt keeps the request's own sort key — the old
+                # min(key + 1, INT64_MAX) boost is gone.
+                prompt_node = cache.root_node.children[1]
+                self.assertEqual(prompt_node.priority, ~10 if low_first else 10)
+                self.assertEqual(prompt_node.priority_boost, 1)
+                self.assertEqual(prompt_node.children[3].priority_boost, 0)
+
+                cache.evict(EvictParams(num_tokens=2))
+                self.assertFalse(self._present(cache, [1, 2, 3, 4]))
+                self.assertTrue(self._present(cache, [1, 2]))
+
+    def test_prompt_preference_stays_within_tier(self):
+        """Under the old +1 boost, request A's prompt (priority 5) ranked
+        like priority 6 and tied with request B's whole tier; the LRU
+        tiebreak then evicted the older B first. The within-tier rank
+        keeps A's prompt below every priority-6 node."""
+        cache = self._make_cache(low_first=False)
+        self._insert_req_with_prompt(cache, prompt=[5, 6], output=[7, 8], priority=6)
+        self._insert_req_with_prompt(cache, prompt=[1, 2], output=[3, 4], priority=5)
+
+        cache.evict(EvictParams(num_tokens=4))
+        # A's tail, then A's prompt; B survives in full.
+        self.assertFalse(self._present(cache, [1, 2]))
+        self.assertTrue(self._present(cache, [5, 6, 7, 8]))
+
+    def test_prompt_split_keeps_extreme_tiers_distinct(self):
+        """Review scenario: under low values first the two most urgent
+        priorities (INT64_MIN and INT64_MIN + 1) have distinct keys, but
+        the +1 prompt boost saturated both at INT64_MAX, so once the
+        tails were gone the LRU tiebreak evicted the older — the more
+        urgent — prompt first. The within-tier rank keeps the keys
+        distinct and the more urgent prompt last."""
+        int64_min = -(1 << 63)
+        cache = self._make_cache(low_first=True)
+        # The more urgent request is inserted first, so any key collision
+        # makes the LRU tiebreak evict its prompt first.
+        self._insert_req_with_prompt(
+            cache, prompt=[1, 2], output=[3, 4], priority=int64_min
+        )
+        self._insert_req_with_prompt(
+            cache, prompt=[5, 6], output=[7, 8], priority=int64_min + 1
+        )
+
+        prompt_a = cache.root_node.children[1]
+        prompt_b = cache.root_node.children[5]
+        self.assertEqual(prompt_a.priority, (1 << 63) - 1)
+        self.assertEqual(prompt_b.priority, (1 << 63) - 2)
+        self.assertNotEqual(prompt_a.priority, prompt_b.priority)
+
+        cache.evict(EvictParams(num_tokens=6))
+        self.assertFalse(self._present(cache, [5, 6]))
+        self.assertFalse(self._present(cache, [1, 2, 3, 4]))
+        self.assertTrue(
+            self._present(cache, [1, 2]),
+            "the most urgent priority's prompt must survive the eviction",
+        )
+
+
 class TestHiCacheRestoredPriority(CustomTestCase):
     @staticmethod
     def _make_cache(low_first, eviction_policy="priority"):
@@ -302,9 +404,7 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                             cache.checkpoint_into_tree(req, up_to=2)
                             cache.checkpoint_into_tree(req, up_to=4)
                             cache.advance_unpublished_req(req)
-                            self.assertEqual(
-                                convert.call_count, 3 if converts else 0
-                            )
+                            self.assertEqual(convert.call_count, 3 if converts else 0)
                         node = cache.tree_core.node_by_id(req.last_node)
                         expected = priority or 0
                         if converts:
@@ -525,6 +625,78 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                     core.node_by_id(inherited.inserted_host_node).priority, high_key
                 )
 
+    def test_boosted_prefix_survives_unboosted_within_tier(self):
+        """The python tree core ranks the within-tier boost below the sort
+        key: two same-priority prefixes evict tail-first, prompt-last."""
+        for low_first in (False, True):
+            with self.subTest(low_first=low_first):
+                cache, allocator = self._make_cache(low_first)
+                key = cache._priority_sort_key(10)
+                cache.insert(
+                    InsertParams(
+                        key=self._key([1, 2]),
+                        value=allocator.alloc(2),
+                        priority=key,
+                        priority_boost=1,
+                    )
+                )
+                cache.insert(
+                    InsertParams(
+                        key=self._key([3, 4]),
+                        value=allocator.alloc(2),
+                        priority=key,
+                    )
+                )
+                cache.evict(EvictParams(num_tokens=2))
+                self.assertFalse(TestPriorityEvictionDirection._present(cache, [3, 4]))
+                self.assertTrue(TestPriorityEvictionDirection._present(cache, [1, 2]))
+
+    def test_reinsert_maxes_boost_and_split_inherits_it(self):
+        """The prompt-split flow through the python tree core: the full-path
+        insert carries no boost, the prompt re-insert raises the matched
+        prefix's boost, and the split prefix inherits while the unvisited
+        tail keeps its historical (zero) boost."""
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+
+        cache, allocator = self._make_cache(low_first=False)
+        cache.insert(
+            InsertParams(
+                key=self._key([1, 2, 3, 4]),
+                value=allocator.alloc(4),
+                priority=7,
+            )
+        )
+        cache.insert(
+            InsertParams(
+                key=self._key([1, 2]),
+                value=allocator.alloc(2),
+                priority=7,
+                priority_boost=1,
+            )
+        )
+        root = cache.tree_core.root_node_handle()
+        parent = cache.tree_core.node_by_id(cache.tree_core.get_child_node_ids(root)[0])
+        self.assertEqual(parent.priority, 7)
+        self.assertEqual(parent.priority_boost, 1)
+        match = cache.match_prefix(MatchPrefixParams(key=self._key([1, 2, 3, 4])))
+        tail = cache.tree_core.node_by_id(match.last_device_node)
+        self.assertEqual(tail.priority, 7)
+        self.assertEqual(tail.priority_boost, 0)
+        # A later boost-free insert never lowers the historical boost.
+        cache.insert(
+            InsertParams(
+                key=self._key([1, 2]),
+                value=allocator.alloc(2),
+                priority=7,
+            )
+        )
+        self.assertEqual(
+            cache.tree_core.node_by_id(
+                cache.tree_core.get_child_node_ids(root)[0]
+            ).priority_boost,
+            1,
+        )
+
 
 class TestFlexKVRestoredPriority(CustomTestCase):
     """Both FlexKV load paths must stamp the restored suffix with the
@@ -565,7 +737,7 @@ class TestFlexKVRestoredPriority(CustomTestCase):
         return TestPriorityEvictionDirection._present(cache, tokens)
 
     @staticmethod
-    def _as_flexkv(cache: RadixCache, FlexKVRadixCache) -> "FlexKVRadixCache":
+    def _as_flexkv(cache: RadixCache, FlexKVRadixCache):
         """A FlexKVRadixCache view over the RadixCache's state: the restore
         methods resolve through the FlexKV class while sharing the tree."""
         flexkv = FlexKVRadixCache.__new__(FlexKVRadixCache)
@@ -661,11 +833,6 @@ class TestFlexKVRestoredPriority(CustomTestCase):
                             key=RadixKey(array("q", [1, 2, 3, 4])), req=req
                         )
                     )
-                self.assertEqual(result.device_prefix_len, 4)
-                suffix = anchor.children[3]
-                expected = ~100 if low_first else 100
-                self.assertEqual(suffix.priority, expected)
-                self.assertEqual(result.last_device_node, suffix)
                 self.assertEqual(result.device_prefix_len, 4)
                 suffix = anchor.children[3]
                 expected = ~100 if low_first else 100

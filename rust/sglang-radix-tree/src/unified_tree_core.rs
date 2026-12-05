@@ -208,6 +208,11 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub inserted_len: usize,
     /// Eviction priority floor applied along the walked path.
     pub priority: i64,
+    /// Within-tier eviction rank applied along the walked path: the
+    /// prompt-split re-insert passes 1 so the prompt outranks the same
+    /// request's output tail under equal priority, without inflating the
+    /// sort key across tiers.
+    pub priority_boost: i64,
     /// Whether the result should report which incoming ranges the tree retained.
     pub track_adopted_ranges: bool,
 }
@@ -320,6 +325,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     allow_missing_mamba: bool,
     inserted_len: usize,
     priority: i64,
+    priority_boost: i64,
     track_adopted_ranges: bool,
     pub(crate) total_prefix_length: usize,
     is_new_leaf: bool,
@@ -1974,6 +1980,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             {
                 let node = self.arena.node_mut(root_id);
                 node.priority = node.priority.max(params.priority);
+                node.priority_boost = node.priority_boost.max(params.priority_boost);
             }
             return InsertWalkStart::Complete(InsertResult {
                 prefix_len: 0,
@@ -1993,6 +2000,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         {
             let node = self.arena.node_mut(root_id);
             node.priority = node.priority.max(params.priority);
+            node.priority_boost = node.priority_boost.max(params.priority_boost);
         }
         if let Some(rotation_base) = params.rotation_base
             && let Some((prefix_len, node_id)) =
@@ -2026,6 +2034,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             allow_missing_mamba: params.allow_missing_mamba,
             inserted_len: params.inserted_len,
             priority: params.priority,
+            priority_boost: params.priority_boost,
             track_adopted_ranges: params.track_adopted_ranges,
             total_prefix_length: 0,
             is_new_leaf: false,
@@ -2181,6 +2190,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         {
             let node = self.arena.node_mut(node_id);
             node.priority = node.priority.max(state.priority);
+            node.priority_boost = node.priority_boost.max(state.priority_boost);
         }
 
         if !self.arena.node(node_id).evicted() {
@@ -2203,6 +2213,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             allow_missing_mamba: state.allow_missing_mamba,
             inserted_len: state.inserted_len,
             priority: state.priority,
+            priority_boost: state.priority_boost,
             track_adopted_ranges: state.track_adopted_ranges,
         };
         self.unevict_node_on_insert_(
@@ -2261,6 +2272,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             allow_missing_mamba: state.allow_missing_mamba,
             inserted_len: state.inserted_len,
             priority: state.priority,
+            priority_boost: state.priority_boost,
             track_adopted_ranges: state.track_adopted_ranges,
         };
         let value_slice = state.value.narrow(0, cursor as i64, prefix_len as i64);
@@ -2374,6 +2386,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 state.session_id.as_deref(),
             );
             self.arena.node_mut(new_node_id).rotation_base = state.rotation_base;
+            self.arena.node_mut(new_node_id).priority_boost = state.priority_boost;
             new_node_id
         } else {
             state.node_id
@@ -2485,6 +2498,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let child_external_cache_stored = child.external_cache_stored;
         let child_rotation_base = child.rotation_base;
         let child_tlru_history_len = child.tlru_history_len;
+        let child_priority_boost = child.priority_boost;
         let (key_head, key_tail) = child.key.split_at(split_len);
         // key_head keeps the original key's first page, which keys the parent's child map.
         let parent_map_key = key_head.child_key(page_size);
@@ -2502,6 +2516,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         self.arena.node_mut(new_node_id).external_cache_stored = child_external_cache_stored;
         self.arena.node_mut(new_node_id).rotation_base = child_rotation_base;
+        // The split prefix keeps the child's within-tier rank along with its
+        // priority; the unvisited suffix keeps its own historical boost.
+        self.arena.node_mut(new_node_id).priority_boost = child_priority_boost;
         if self.tlru_bookkeeping {
             // Splitting preserves the suffix's depth and branch history.
             let prefix_len = self

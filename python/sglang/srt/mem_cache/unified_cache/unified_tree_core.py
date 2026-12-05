@@ -118,7 +118,12 @@ class StorageBackupSpec(NamedTuple):
 class UnifiedTreeNode:
     counter = 0
 
-    def __init__(self, tree_components: tuple[ComponentType, ...], priority: int = 0):
+    def __init__(
+        self,
+        tree_components: tuple[ComponentType, ...],
+        priority: int = 0,
+        priority_boost: int = 0,
+    ):
         # Plain dict (not defaultdict): a missing-key read must raise, never
         # silently mint an unregistered node outside the TreeCore arena.
         self.children: dict[Any, UnifiedTreeNode] = {}
@@ -142,6 +147,10 @@ class UnifiedTreeNode:
         self._tlru_history_len = 0
         self.external_cache_stored = False
         self.priority = priority
+        # Within-tier eviction rank (see PriorityStrategy): prompts carry 1
+        # so they outlive the same request's output tail under equal
+        # priority, without inflating the sort key across tiers.
+        self.priority_boost = priority_boost
         # A device and a host LRU pointer per tree component (`lru_pointer_slot`).
         self.lru_prev: list[UnifiedTreeNode | None] = [None] * (
             2 * len(tree_components)
@@ -817,9 +826,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             paths.append(tuple(path))
         return tuple(paths)
 
-    def _new_node(self, priority: int = 0) -> UnifiedTreeNode:
+    def _new_node(self, priority: int = 0, priority_boost: int = 0) -> UnifiedTreeNode:
         """Create and register a tree node in the arena."""
-        node = UnifiedTreeNode(self.component_types, priority=priority)
+        node = UnifiedTreeNode(
+            self.component_types, priority=priority, priority_boost=priority_boost
+        )
         self._register_node(node)
         return node
 
@@ -1325,6 +1336,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             priority = 0
         self._touch_node(self.root_node)
         self.root_node.priority = max(self.root_node.priority, priority)
+        self.root_node.priority_boost = max(
+            self.root_node.priority_boost, params.priority_boost
+        )
         if len(key) == 0:
             return InsertStepResult(
                 actions=[],
@@ -1480,6 +1494,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if action is not None:
                 step_actions.append(action)
         node.priority = max(node.priority, state.priority)
+        node.priority_boost = max(node.priority_boost, state.params.priority_boost)
 
         if node.evicted:
             self._unevict_node_on_insert(
@@ -1591,6 +1606,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 state.key,
                 state.value,
                 priority=state.priority,
+                priority_boost=state.params.priority_boost,
                 session_id=state.params.session_id,
                 rotation_base=state.params.rotation_base,
             )
@@ -1659,7 +1675,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _split_node(
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> tuple[UnifiedTreeNode, Optional[CacheAction | ComponentAction]]:
-        new_node = self._new_node(priority=child.priority)
+        new_node = self._new_node(
+            priority=child.priority, priority_boost=child.priority_boost
+        )
         new_node.children = {key[split_len:].child_key(self.page_size): child}
         new_node.parent = child.parent
         new_node.key = child.key[:split_len]
@@ -1734,10 +1752,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key: RadixKey,
         value: torch.Tensor,
         priority: int = 0,
+        priority_boost: int = 0,
         session_id: Optional[str] = None,
         rotation_base: Optional[int] = None,
     ) -> UnifiedTreeNode:
-        new_node = self._new_node(priority=priority)
+        new_node = self._new_node(priority=priority, priority_boost=priority_boost)
         new_node.parent = parent
         new_node.key = key
         if self.tlru_bookkeeping:

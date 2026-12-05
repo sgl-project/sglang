@@ -2194,8 +2194,7 @@ class BufferModePipeline:
                 # the max() propagation would keep that wrong key forever.
                 priority=(
                     cache._priority_sort_key(req.priority)
-                    if cache.eviction_policy == "priority"
-                    and cache.priority_sign < 0
+                    if cache.eviction_policy == "priority" and cache.priority_sign < 0
                     else req.priority or 0
                 ),
                 component_evicted_seqlens={
