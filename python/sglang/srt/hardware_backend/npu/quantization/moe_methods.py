@@ -704,7 +704,7 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         if (
             k != hidden_states.shape[1]
             or not 0 < k < (20000 if w4a8 else 65536)
-            or k % 16 != 0
+            or k % (64 if w4a8 else 16) != 0
             or not 0 < n <= 10240
             or n % (64 if w4a8 else 32) != 0
             or not 0 < expert_tokens.numel() <= experts
@@ -714,13 +714,13 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         if torch.ops.npu.get_npu_format(weight) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
             return None
 
-        bias = quant_info.w13_scale_bias
-        if bias is None:
-            bias = quant_info.w13_weight_bias
+        if quant_info.w13_weight_bias is not None:
+            return None
+        compensation = quant_info.w13_scale_bias
         fused_kwargs = {}
         if w4a8:
             if (
-                bias is None
+                compensation is None
                 or weight_scale.dtype != torch.int64
                 or weight_scale.ndim not in (2, 3)
                 or weight_scale.shape[0] != experts
@@ -730,15 +730,15 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
             num_scale_groups = weight_scale.shape[1] if weight_scale.ndim == 3 else 1
             if (
                 num_scale_groups == 0
-                or k % (16 * num_scale_groups) != 0
-                or bias.shape != (experts, n)
-                or bias.dtype != torch.float32
-                or bias.device != device
+                or k % (64 * num_scale_groups) != 0
+                or compensation.shape != (experts, n)
+                or compensation.dtype != torch.float32
+                or compensation.device != device
             ):
                 return None
-            fused_kwargs["weight_assist_matrix"] = bias
+            fused_kwargs["weight_assist_matrix"] = compensation
         elif (
-            bias is not None
+            compensation is not None
             or weight_scale.shape != (experts, n)
             or weight_scale.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         ):
