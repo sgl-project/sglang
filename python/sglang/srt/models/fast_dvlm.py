@@ -19,6 +19,8 @@ from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
 
 class Fast_dVLMForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
+    hierarchy_block_causal_passes = True
+
     def __init__(
         self,
         config: Qwen2_5_VLConfig,

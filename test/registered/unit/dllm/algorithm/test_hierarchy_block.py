@@ -26,7 +26,10 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
-from sglang.srt.models.fast_dvlm import _flatten_weight_name
+from sglang.srt.models.fast_dvlm import (
+    Fast_dVLMForConditionalGeneration,
+    _flatten_weight_name,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -62,6 +65,10 @@ def _batch(rows, prompt_mask=None):
 
 
 class _Model:
+    hierarchy_block_causal_passes = (
+        Fast_dVLMForConditionalGeneration.hierarchy_block_causal_passes
+    )
+
     def __init__(self):
         self.causal = False
 
@@ -260,6 +267,89 @@ class TestHierarchyBlockRun(unittest.TestCase):
         _, next_ids, _, states, _ = _algorithm().run(runner, batch, [])
 
         self.assertEqual((next_ids, states), ([], []))
+
+    def test_plain_model_uses_shared_batching_without_causal_passes(self):
+        targets = [
+            [10, 11, 12, 13, 14, 15, 16, 17, 18],
+            [1, 2, 20, 21, 22, 23, 24, 25, 26],
+        ]
+        runner = _OracleRunner(targets, HIGH)
+        # No opt-in flag or attention-switch method on a plain model.
+        runner.model = SimpleNamespace(causal=False)
+        batch = _batch([[MASK] * 8, [1, 2] + [MASK] * 6])
+
+        _, next_ids, _, states, _ = _algorithm().run(runner, batch, [10, None])
+
+        self.assertEqual(
+            [ids.tolist() for ids in next_ids], [targets[0][:8], targets[1][2:8]]
+        )
+        self.assertEqual(states, [18, 26])
+        self.assertEqual([causal for causal, _ in runner.forwards], [False] * 3)
+        self.assertEqual(runner.eager, [False] * 3)
+
+    def test_plain_prompt_only_block_returns_inherited_tokens(self):
+        runner = _OracleRunner([[1, 2, 3, 4, 5, 6, 7, 8, 42]], HIGH)
+        runner.model = SimpleNamespace(causal=False)
+        batch = _batch([[1, 2, 3, 4, 5, 6, 7, 8]])
+
+        _, next_ids, _, states, _ = _algorithm().run(runner, batch, [None])
+
+        self.assertEqual(next_ids, [])
+        self.assertEqual(states, [42])
+        self.assertEqual([causal for causal, _ in runner.forwards], [False])
+
+    def test_prompt_tail_is_seeded_only_once_per_run(self):
+        runner = _OracleRunner([[1, 2, 12, 13, 14, 15, 16, 17, 18]], LOW)
+        batch = _batch(
+            [[1, 2] + [MASK] * 6],
+            prompt_mask=torch.tensor([[True, True] + [False] * 6]),
+        )
+
+        _, next_ids, _, states, _ = _algorithm().run(runner, batch, [None])
+
+        self.assertEqual(next_ids[0].tolist(), [12, 13, 14, 15, 16, 17])
+        self.assertEqual(states, [18])
+        self.assertEqual(
+            [causal for causal, _ in runner.forwards], [True] + [False] * 5 + [True]
+        )
+
+    def test_carried_tokens_are_prepared_again_for_the_next_run(self):
+        algorithm = _algorithm()
+        runner = _OracleRunner([[10, 11, 12, 13, 14, 15, 16, 17, 18]], HIGH)
+        _, _, _, states, _ = algorithm.run(runner, _batch([[MASK] * 8]), [10])
+        next_runner = _OracleRunner([[18, 21, 22, 23, 24, 25, 26, 27, 28]], HIGH)
+
+        _, next_ids, _, next_states, _ = algorithm.run(
+            next_runner, _batch([[MASK] * 8]), states
+        )
+
+        self.assertEqual(next_runner.forwards[0][1][0].item(), 18)
+        self.assertEqual(next_ids[0].tolist(), [18, 21, 22, 23, 24, 25, 26, 27])
+        self.assertEqual(next_states, [28])
+
+    def test_failed_prompt_seed_restores_attention_and_graph_mode(self):
+        runner = _OracleRunner(
+            [[1, 2, 12, 13, 14, 15, 16, 17, 18]], HIGH, fail_on_forward=0
+        )
+        batch = _batch([[1, 2] + [MASK] * 6])
+
+        with self.assertRaisesRegex(RuntimeError, "forward failed"):
+            _algorithm().run(runner, batch, [None])
+
+        self.assertFalse(runner.model.causal)
+        self.assertFalse(batch.dllm_eager)
+
+    def test_fdfo_config_is_rejected_before_execution(self):
+        config = DllmConfig(
+            algorithm="HierarchyBlock",
+            algorithm_config={},
+            block_size=8,
+            mask_id=MASK,
+            max_running_requests=4,
+            first_done_first_out_mode=True,
+        )
+        with self.assertRaisesRegex(ValueError, "synchronous scheduling"):
+            HierarchyBlock(config)
 
 
 class TestFastDVLMWeightNames(unittest.TestCase):

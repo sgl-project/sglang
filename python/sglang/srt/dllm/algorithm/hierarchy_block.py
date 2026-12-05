@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional
 
 import torch
@@ -16,6 +17,12 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 
+@dataclass
+class _BlockState:
+    inherited_token: Optional[int]
+    prepared: bool = False
+
+
 class HierarchyBlock(DllmAlgorithm):
     """Fast-dLLM v2 hierarchical block decoding with token inheritance.
 
@@ -24,10 +31,10 @@ class HierarchyBlock(DllmAlgorithm):
     with a mask takes its first token from the last-position prediction of the
     request's previous block, carried per request in ``dllm_algo_state``.
 
-    Fast-dVLM denoises with bidirectional attention inside the block, which is
-    the model's default and what its CUDA graphs capture, and writes a resolved
-    block's KV with one eager causal forward. That forward also predicts the
-    inherited token. The first token after a prompt tail is predicted causally.
+    The base synchronous loop owns execution. Models can opt into causal
+    seeding and finalization with ``hierarchy_block_causal_passes`` and
+    ``set_block_attention_causal``. Fast-dVLM uses these passes to write the
+    retained KV causally and seed the first token after a prompt tail.
     """
 
     supported_architectures = ("Fast_dVLMForConditionalGeneration",)
@@ -63,6 +70,8 @@ class HierarchyBlock(DllmAlgorithm):
 
     def __init__(self, config: DllmConfig):
         super().__init__(config)
+        if self.fdfo:
+            raise ValueError("HierarchyBlock requires synchronous scheduling")
         algorithm_config = config.algorithm_config
         self.threshold = algorithm_config.get("threshold", 0.9)
         self.sub_block_size = algorithm_config.get("sub_block_size", 8)
@@ -86,50 +95,62 @@ class HierarchyBlock(DllmAlgorithm):
         algo_states: Optional[List[Optional[int]]] = None,
     ) -> DllmRunOutput:
         batch_size = forward_batch.batch_size
-        if batch_size == 0:
-            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
-            return out.logits_output, [], None, [], out.can_run_graph
-        start_list = self._block_start_list(forward_batch)
-        self._inherit_first_token(forward_batch, algo_states)
-        self._seed_after_prompt_tail(model_runner, forward_batch, start_list)
+        states = [_BlockState(token) for token in (algo_states or [None] * batch_size)]
+        causal_passes = _uses_causal_passes(model_runner)
+        try:
+            logits_output, next_token_ids, _, _, can_run_graph = self._run_sync(
+                model_runner, forward_batch, states=states
+            )
+        finally:
+            if causal_passes:
+                forward_batch.dllm_eager = False
+                model_runner.model.set_block_attention_causal(False)
 
-        out = self._forward(model_runner, forward_batch)
-        has_masks = any(start < self.block_size for start in start_list)
-        if has_masks:
-            for _ in range(self.max_steps(self.block_size)):
-                done = self.step(forward_batch, out.logits_output.full_logits, None)
-                if all(done):
-                    break
-                out = self._forward(model_runner, forward_batch)
+        if batch_size == 0:
+            return logits_output, [], None, [], can_run_graph
 
         # The last forward saw every block fully resolved, so its final row
         # predicts the first token of each request's next block.
-        full_logits = out.logits_output.full_logits
+        full_logits = logits_output.full_logits
         next_states = (
             full_logits.view(batch_size, self.block_size, -1)[:, -1]
             .argmax(dim=-1)
             .tolist()
         )
 
-        next_token_ids_list = []
-        if has_masks:
-            next_token_ids = forward_batch.input_ids.view(batch_size, self.block_size)
-            next_token_ids_list = [
-                next_token_ids[i, start_list[i] :] for i in range(batch_size)
-            ]
         return (
-            out.logits_output,
-            next_token_ids_list,
+            logits_output,
+            next_token_ids,
             None,
             next_states,
-            out.can_run_graph,
+            can_run_graph,
         )
 
-    def _forward(self, model_runner: ModelRunner, forward_batch: ForwardBatch):
-        # A forward over fully resolved blocks writes the KV that stays cached.
-        if self._denoise_mask(forward_batch).any():
-            return model_runner.forward(forward_batch, pp_proxy_tensors=None)
-        return _causal_forward(model_runner, forward_batch)
+    def prepare_inputs(
+        self,
+        model_runner: ModelRunner,
+        forward_batch: ForwardBatch,
+        states: List[_BlockState],
+    ) -> None:
+        if not states:
+            return
+        causal_passes = _uses_causal_passes(model_runner)
+        if not states[0].prepared:
+            start_list = self._block_start_list(forward_batch)
+            self._inherit_first_token(
+                forward_batch, [state.inherited_token for state in states]
+            )
+            if causal_passes:
+                self._seed_after_prompt_tail(model_runner, forward_batch, start_list)
+            for state in states:
+                state.prepared = True
+
+        if causal_passes:
+            # The base loop's next forward writes the KV that stays cached
+            # once every row has resolved. Denoising uses the captured mode.
+            causal = not self._denoise_mask(forward_batch).any().item()
+            model_runner.model.set_block_attention_causal(causal)
+            forward_batch.dllm_eager = causal
 
     def _denoise_mask(self, forward_batch: ForwardBatch) -> torch.Tensor:
         input_ids = forward_batch.input_ids.view(-1, self.block_size)
@@ -226,6 +247,10 @@ class HierarchyBlock(DllmAlgorithm):
         forward_batch.input_ids.copy_(new_input_ids.view(-1))
 
         return done.tolist()
+
+
+def _uses_causal_passes(model_runner: ModelRunner) -> bool:
+    return getattr(model_runner.model, "hierarchy_block_causal_passes", False)
 
 
 def _causal_forward(model_runner: ModelRunner, forward_batch: ForwardBatch):

@@ -120,11 +120,15 @@ class DllmAlgorithm:
         return input_ids != self.mask_id
 
     def _run_sync(
-        self, model_runner: ModelRunner, forward_batch: ForwardBatch
+        self,
+        model_runner: ModelRunner,
+        forward_batch: ForwardBatch,
+        states: Optional[List[Any]] = None,
     ) -> DllmRunOutput:
         batch_size = forward_batch.batch_size
         start_list = self._block_start_list(forward_batch)
-        states = self.init_step_state(forward_batch)
+        if states is None:
+            states = self.init_step_state(forward_batch)
         self.prepare_inputs(model_runner, forward_batch, states)
 
         out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
