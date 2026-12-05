@@ -68,6 +68,9 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
+        /// Python's content format (`detect_jinja_template_content_format`):
+        /// `Some(false)` takes strings, so text parts are joined with spaces.
+        content_parts: Option<bool>,
     },
     KimiK25 {
         formatter: PromptFormatter,
@@ -129,12 +132,28 @@ impl ChatFormatter {
             ChatFormatter::HuggingFace {
                 formatter,
                 developer_errors,
+                content_parts,
                 ..
             } => match developer_errors.for_request(request) {
                 Some(message) => Err(TemplateError::Renderer {
                     message: message.to_owned(),
                 }),
-                None => render_oai(formatter, request),
+                None => match content_parts
+                    .filter(|parts| !parts)
+                    .and_then(|_| space_joined_text_parts(request))
+                {
+                    Some(messages) => render_oai(
+                        formatter,
+                        &TemplateArgsRequest {
+                            request,
+                            args: request.chat_template_args().cloned().unwrap_or_default(),
+                            messages: None,
+                            tools: None,
+                            messages_json: Some(messages),
+                        },
+                    ),
+                    None => render_oai(formatter, request),
+                },
             },
             // Requests `render_request` declines, media ones among them, land here.
             ChatFormatter::Qwen38 { .. } if has_developer_turn(request) => {
@@ -168,6 +187,7 @@ impl ChatFormatter {
                         args,
                         messages: None,
                         tools: None,
+                        messages_json: None,
                     },
                 )
             }
@@ -441,6 +461,59 @@ fn render_oai(
         })
 }
 
+/// Python's `process_content_for_template_format` for a template that takes
+/// strings: each content-parts list becomes its text parts joined with
+/// spaces, where Dynamo joins them with newlines. `None` when no message has
+/// a parts list, so other requests render untouched.
+fn space_joined_text_parts(request: &dyn OAIChatLikeRequest) -> Option<Value> {
+    let mut messages = match request.template_messages_json_override() {
+        Some(messages) => messages,
+        None => match request.typed_messages() {
+            Some(typed) => {
+                dynamo_protocols::types::chat_messages_for_function_template(typed).ok()?
+            }
+            None => serde_json::to_value(request.messages()).ok()?,
+        },
+    };
+    let messages_list = messages.as_array_mut()?;
+    if !messages_list
+        .iter()
+        .any(|message| message["content"].is_array())
+    {
+        return None;
+    }
+    join_text_parts_with_spaces(messages_list);
+    Some(messages)
+}
+
+/// Whether `template` takes strings in Python's content-format detection
+/// (`detect_jinja_template_content_format`); `false` for a parts-list
+/// template or one minijinja cannot inspect.
+pub fn template_takes_strings(template: &str) -> bool {
+    content_format::takes_content_parts(template) == Some(false)
+}
+
+/// Python's flattening for a string-format template, in place: each
+/// message's content-parts list becomes its text parts joined with spaces.
+pub fn join_text_parts_with_spaces(messages: &mut [Value]) {
+    for message in messages {
+        if let Some(Value::Array(parts)) = message.get("content") {
+            message["content"] = Value::String(space_joined_text(parts));
+        }
+    }
+}
+
+/// A content-parts list as a string-format template gets it in Python: the
+/// text parts joined with spaces, other parts dropped.
+fn space_joined_text(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter(|part| matches!(part["type"].as_str(), Some("text" | "input_text")))
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Formatter-facing request view over adapted template arguments.
 /// Native effort access and template arguments share the adapted value without
 /// changing the original request; `messages` and `tools` replace its own when set.
@@ -449,6 +522,9 @@ struct TemplateArgsRequest<'a> {
     args: HashMap<String, Value>,
     messages: Option<minijinja::Value>,
     tools: Option<Option<Value>>,
+    /// Messages the formatter renders as given, while the typed messages stay
+    /// available for media collection.
+    messages_json: Option<Value>,
 }
 
 impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
@@ -468,6 +544,10 @@ impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
             Some(_) => None,
             None => self.request.typed_messages(),
         }
+    }
+
+    fn template_messages_json_override(&self) -> Option<Value> {
+        self.messages_json.clone()
     }
 
     fn tools(&self) -> Option<minijinja::Value> {

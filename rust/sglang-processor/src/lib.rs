@@ -52,7 +52,8 @@ pub use parser::{
 pub use render::{
     ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,
     TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
-    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    join_text_parts_with_spaces, load_chat_formatter, requested_effort, requested_thinking,
+    select_chat_formatter, template_takes_strings,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::ReasoningOptions;
