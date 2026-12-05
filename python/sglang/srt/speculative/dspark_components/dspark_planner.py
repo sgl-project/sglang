@@ -64,6 +64,9 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
+    # Optional (input_ids_2d, positions, out_cache_loc, seq_lens, req_pool_indices)
+    # written directly into draft_runner's static graph buffers.
+    direct_draft_bufs: Optional[tuple] = None
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
@@ -886,6 +889,7 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
+    direct_draft: Optional[tuple] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
@@ -897,6 +901,18 @@ def alloc_verify_window(
         positions_2d = torch.empty(
             (bs, verify_w), dtype=torch.int64, device=prefix_lens.device
         )
+    direct_kw = (
+        {
+            "draft_q_len": direct_draft[0].shape[1],
+            "draft_positions_out": direct_draft[1],
+            "draft_cache_loc_out": direct_draft[2],
+            "draft_seq_lens_out": direct_draft[3],
+            "draft_req_pool_out": direct_draft[4],
+            "draft_mask_token_id": direct_draft[5],
+        }
+        if direct_draft is not None
+        else {}
+    )
     plan = model_runner.runner_ids.plan_uniform_extend(
         req_pool_indices=batch.req_pool_indices,
         seq_lens=prefix_lens,
@@ -905,6 +921,7 @@ def alloc_verify_window(
         positions_out=positions_2d,
         anchor_src=bonus,
         anchor_out=anchor_ids,
+        **direct_kw,
     )
     if positions_2d is None:
         positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
@@ -914,6 +931,7 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
+        direct_draft_bufs=direct_draft[:5] if direct_draft is not None else None,
     )
 
 
