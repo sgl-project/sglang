@@ -668,9 +668,29 @@ class TestParallelReads(FastFileTestBase):
 
 class TestParallelPrefixLookup(FastFileTestBase):
     def test_prefix_retries_when_another_caller_cancels_a_queued_probe(self):
+        for lookup_name in ("batch_exists", "batch_exists_v2"):
+            with self.subTest(lookup=lookup_name):
+                self._check_queued_probe_cancellation(lookup_name)
+
+    def _check_queued_probe_cancellation(self, lookup_name):
         backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
         self.assertTrue(backend.set("first", _t(32, fill=1)))
         self.assertTrue(backend.set("second", _t(32, fill=2)))
+        if lookup_name == "batch_exists":
+
+            def lookup():
+                return backend.batch_exists(["first", "second"])
+
+            expected_hits = 2
+            probe_args = ("second",)
+        else:
+
+            def lookup():
+                return backend.batch_exists_v2(["second"]).kv_hit_pages
+
+            expected_hits = 1
+            probe_args = (f"{backend._get_suffixed_key('second')}.bin",)
+
         executor = backend._read_executor
         start = threading.Thread.start
         submit = executor.submit
@@ -696,7 +716,7 @@ class TestParallelPrefixLookup(FastFileTestBase):
 
         def track_submit(fn, *args, **kwargs):
             result = submit(fn, *args, **kwargs)
-            if args == ("second",):
+            if args == probe_args:
                 result.add_done_callback(
                     lambda completed: cancelled.set() if completed.cancelled() else None
                 )
@@ -708,7 +728,7 @@ class TestParallelPrefixLookup(FastFileTestBase):
             mock.patch.object(executor, "submit", side_effect=track_submit),
             ThreadPoolExecutor(max_workers=2) as callers,
         ):
-            prefix = callers.submit(backend.batch_exists, ["first", "second"])
+            prefix = callers.submit(lookup)
             try:
                 self.assertTrue(queued.wait(timeout=5))
                 read = callers.submit(backend.batch_get, ["first"], [_t(32)])
@@ -718,11 +738,10 @@ class TestParallelPrefixLookup(FastFileTestBase):
 
             with self.assertRaisesRegex(RuntimeError, "second worker startup failure"):
                 read.result(timeout=5)
-            self.assertEqual(prefix.result(timeout=5), 2)
+            self.assertEqual(prefix.result(timeout=5), expected_hits)
 
         self.assertIsNone(backend._read_executor)
-        self.assertEqual(backend.batch_exists(["first", "second"]), 2)
-
+        self.assertEqual(lookup(), expected_hits)
 
     def test_prefix_queries_retry_serially_when_worker_cannot_start(self):
         keys = ["first", "second", "gap", "tail"]
