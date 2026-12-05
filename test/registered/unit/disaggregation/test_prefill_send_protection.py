@@ -32,7 +32,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingAllocator(SWATokenToKVPoolAllocator):
@@ -63,9 +63,6 @@ class _Sender:
     def __init__(self):
         self.in_flight = set()
         self.sends = []
-
-    def get_max_transfer_tokens(self):
-        return None
 
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()

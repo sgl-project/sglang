@@ -7,7 +7,7 @@ RadixCache.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -28,6 +28,7 @@ class _StubReq:
         self.output_ids = array("q")
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = None
         self._user_cache_salt = None
         self.prefix_len = 0
         self.last_node = None
