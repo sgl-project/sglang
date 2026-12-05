@@ -70,7 +70,7 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -540,6 +540,8 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # Prefix end restorable from the external store, looked up once for ranking.
+        self.external_hit_end: Optional[int] = None
         # gamma-Ada step clock when a sort pass first saw it (tp or pp > 1); kept on retraction.
         self.uniboost_first_seen_step: Optional[int] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
@@ -889,6 +891,12 @@ class Req(ReqDllmMixin):
         # Report only the prompt prefix so thinking + answer fall into the
         # overallocated range and are reclaimed by release_kv_cache. #22373.
         if get_serving().strip_thinking_cache and self.reasoning_tokens > 0:
+            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+        # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
+        # KV decode computed for output tokens (e.g. written by a verify step with
+        # its own quantization scales) is freed as overallocated, so a later turn
+        # gets prefill's KV for those tokens, as without the decode radix cache.
+        if get_disagg().disaggregation_decode_radix_cache_prompt_only:
             return min(self.kv.kv_committed_len, len(self.origin_input_ids))
         if self.finished_len is None:
             return self.kv.kv_committed_len
@@ -1494,6 +1502,7 @@ class Req(ReqDllmMixin):
         self.last_node = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.external_hit_end = None
         self.lock = None
         self.swa_branching_seqlen = None
         self.swa_recompute_hit_length = 0

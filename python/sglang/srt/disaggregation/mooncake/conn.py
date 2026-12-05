@@ -3709,8 +3709,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     )
                                     break
 
-                            # Only the last chunk we need to send the aux data;
-                            # a non-peer sends KV pages only.
+                            # Only the last chunk we need to send the aux data,
+                            # and from one rank per decode slot: the others
+                            # send KV pages (and their state) only.
                             ret = (
                                 self.send_aux(
                                     req,
@@ -3718,7 +3719,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     target_rank_registration_info.dst_aux_ptrs,
                                     target_rank_registration_info.dst_aux_item_lens,
                                 )
-                                if is_request_peer
+                                if self._is_aux_writer(
+                                    dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                )
                                 else 0
                             )
                             if ret != 0:

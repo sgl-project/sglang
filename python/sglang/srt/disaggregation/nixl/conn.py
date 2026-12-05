@@ -2002,15 +2002,20 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             for state_xfer_handle in state_xfer_handles:
                                 handles.append(state_xfer_handle)
 
-                        handles.extend(
-                            self.send_aux(
-                                req.agent_name,
-                                kv_chunk.prefill_aux_index,
-                                dst_info.dst_aux_ptrs,
-                                dst_info.dst_aux_item_lens,
-                                req.dst_aux_index,
+                        # One rank per decode slot writes the aux row.
+                        if self._is_aux_writer(
+                            dst_tp_rank=dst_info.decode_tp_rank,
+                            dst_attn_tp_size=dst_info.decode_tp_size,
+                        ):
+                            handles.extend(
+                                self.send_aux(
+                                    req.agent_name,
+                                    kv_chunk.prefill_aux_index,
+                                    dst_info.dst_aux_ptrs,
+                                    dst_info.dst_aux_item_lens,
+                                    req.dst_aux_index,
+                                )
                             )
-                        )
 
                 if dcp_reqs and not staging_deferred:
                     if not self._send_kvcache_dcp_windows(
