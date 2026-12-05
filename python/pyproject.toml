@@ -178,6 +178,11 @@ foundry = [
   "foundry-core>=0.1.0rc5,<0.2 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
+# Native pending-queue tree for --schedule-policy peek-lpm.
+peek = [
+  "peek-kv>=0.2.0",
+]
+
 test = [
   "accelerate",
   "addict",
@@ -198,6 +203,8 @@ test = [
   "antlr4-python3-runtime==4.9.3",
   "pandas",
   "parameterized",
+  # For the peek-lpm tests; wheels are Linux x86_64 only.
+  "peek-kv>=0.2.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "peft>=0.18.0",
   "polars",
   "pytest",
