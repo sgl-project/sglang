@@ -12,12 +12,9 @@ import pytest
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import (
-    DisaggregationMode,
-    MetadataBuffers,
-    TransferBackend,
-)
+from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
