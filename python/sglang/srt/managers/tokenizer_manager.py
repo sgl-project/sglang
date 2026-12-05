@@ -2818,6 +2818,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 continue
 
+            # Poll client disconnects before draining outputs so tokens arriving
+            # during the is_disconnected() await are coalesced into the drained
+            # snapshot instead of mutating an already-selected cumulative frame.
+            # is_disconnected() costs an event-loop pass, so poll at most once
+            # per wait timeout; StreamingResponse cancels a disconnected stream
+            # without polling.
+            if (
+                not state.finished
+                and request is not None
+                and not obj.background
+                and (now := time.monotonic()) >= next_disconnect_poll
+            ):
+                next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
+                if await request.is_disconnected():
+                    # Abort the request for disconnected requests (running)
+                    self.abort_request(obj.rid)
+                    # Use exception to kill the whole call stack and asyncio task
+                    raise ValueError(
+                        f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
+                    )
+
             # Drain all pending outputs atomically.
             out_list = state.out_list
             state.out_list = []
@@ -2893,23 +2914,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
                 yield out
                 break
-
-            # is_disconnected() costs an event-loop pass, so poll at most once per wait
-            # timeout; StreamingResponse cancels a disconnected stream without polling.
-            now = time.monotonic()
-            if (
-                request is not None
-                and not obj.background
-                and now >= next_disconnect_poll
-            ):
-                next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
-                if await request.is_disconnected():
-                    # Abort the request for disconnected requests (running)
-                    self.abort_request(obj.rid)
-                    # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
-                        f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
-                    )
 
             if is_stream:
                 # Record response sent time right before we send response.
@@ -3095,7 +3099,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def _stream_batch_responses(self, generators, rids):
         rid_to_index = {rid: i for i, rid in enumerate(rids)}
-        task_map = {asyncio.create_task(gen.__anext__()): gen for gen in generators}
+
+        async def _next_response(gen):
+            out = await gen.__anext__()
+            # Each lane runs in its own Task; freeze an aliased cumulative
+            # output_ids list synchronously on yield before another lane's
+            # await lets _handle_batch_output extend state.output_ids in place.
+            if (
+                not self.incremental_streaming_output
+                and isinstance(out, dict)
+                and (meta_info := out.get("meta_info")) is not None
+                and (rid := meta_info.get("id")) is not None
+                and (state := self.rid_to_state.get(rid)) is not None
+                and out.get("output_ids") is state.output_ids
+            ):
+                out["output_ids"] = state.output_ids.copy()
+            return out
+
+        task_map = {asyncio.create_task(_next_response(gen)): gen for gen in generators}
         try:
             while task_map:
                 done, _ = await asyncio.wait(
@@ -3108,7 +3129,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         result = task.result()
                         result["index"] = rid_to_index[result["meta_info"]["id"]]
                         yield result
-                        new_task = asyncio.create_task(gen.__anext__())
+                        new_task = asyncio.create_task(_next_response(gen))
                         task_map[new_task] = gen
                     except StopAsyncIteration:
                         pass
