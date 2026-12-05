@@ -1275,9 +1275,12 @@ class LoRAPipeline(ComposedPipelineBase):
     def get_active_adapter_metadata(
         self, module_name: str = "transformer"
     ) -> list[dict[str, str]]:
-        """Short safetensors metadata of each adapter active on `module_name`, in order."""
+        """Short safetensors metadata of each adapter active on `module_name`, in order.
+
+        Returns copies, so callers can modify them without touching the cache.
+        """
         nicknames, _ = self.cur_adapter_config.get(module_name, ([], []))
-        return [self.loaded_adapter_metadata.get(n, {}) for n in nicknames]
+        return [dict(self.loaded_adapter_metadata.get(n, {})) for n in nicknames]
 
     def _invalidate_lora_conditioning(self):
         # LoRA targets DiTs; unrelated text and VAE weights remain unchanged

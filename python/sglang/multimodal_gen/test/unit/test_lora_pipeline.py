@@ -946,3 +946,19 @@ def test_active_adapter_metadata_follows_active_adapters():
         {},
     ]
     assert pipeline.get_active_adapter_metadata("transformer_2") == []
+
+
+def test_active_adapter_metadata_returns_copies():
+    pipeline = _make_pipeline(_make_layer())
+    pipeline.loaded_adapter_metadata = {"ic": {"reference_downscale_factor": "2"}}
+    pipeline.cur_adapter_config = {"transformer": (["ic", "other"], [1.0, 0.5])}
+    for entry in pipeline.get_active_adapter_metadata():
+        entry.pop("reference_downscale_factor", None)
+        entry["changed"] = "1"
+    assert pipeline.loaded_adapter_metadata == {
+        "ic": {"reference_downscale_factor": "2"}
+    }
+    assert pipeline.get_active_adapter_metadata() == [
+        {"reference_downscale_factor": "2"},
+        {},
+    ]
