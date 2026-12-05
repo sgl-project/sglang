@@ -1242,6 +1242,10 @@ class MqaAttentionBase(nn.Module):
         if self.attn_tp_size == 1:
             return self.n_local_heads
 
+        if get_platform().device_sm == 80:
+            # The SM80 Triton sparse MLA takes the per-rank query width.
+            return self.n_local_heads
+
         if _is_npu and self.is_dsv41:
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
@@ -5559,6 +5563,13 @@ class DeepseekV4ForCausalLM(
             return
         self._mhc_prewarmed_at_load = True
         if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+            return
+        if (
+            get_platform().device_sm == 80
+            and getattr(self.config, "model_type", None) == "deepseek_v41"
+        ):
+            # The V4 mhc_pre kernel rejects V4.1's 20480-wide stream on SM80, and
+            # V4.1 never calls it there.
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),

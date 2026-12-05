@@ -284,7 +284,12 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        elif self.n_local_heads < _PAD_NUM_HEADS and not self._is_npu_arch22:
+        elif (
+            self.n_local_heads < _PAD_NUM_HEADS
+            and not self._is_npu_arch22
+            # The SM80 Triton sparse MLA takes the per-rank query width.
+            and get_platform().device_sm != 80
+        ):
             q_padded = hidden_states.new_empty(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )

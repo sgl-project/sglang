@@ -506,6 +506,10 @@ def handle_model_specific_adjustments(server_args: Any):
                 envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
             if not envs.SGLANG_OPT_USE_TILELANG_INDEXER.is_set():
                 envs.SGLANG_OPT_USE_TILELANG_INDEXER.set(True)
+        elif get_platform().device_sm == 80:
+            # DeepGEMM has no SM80 build: the indexer's paged MQA logits run in torch.
+            if not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.is_set():
+                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
         elif get_platform().is_hip:
             _configure_rocm_fp8_wo_a_gemm(model_config, cfg.download_dir)
             if not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.is_set():

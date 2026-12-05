@@ -213,8 +213,8 @@ def resolve_compressed_kv_layout(
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
-    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
-    AITER attention."""
+    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA, gfx950
+    AITER attention and the SM80 Triton sparse MLA (block-split only)."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
     if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
@@ -224,6 +224,15 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
             "trtllm uses uniform FP8 pools, not the packed V4.1 KV layouts"
         )
         return KVLayout.V4, None
+    if current_arch().is_sm(8, 0):
+        # SM80 has no FlashMLA; its Triton sparse MLA reads V41 / V41_FP4 only.
+        # The env default is "v4", so only an explicit other layout is an error.
+        explicit = envs.SGLANG_DSV4_KV_LAYOUT.is_set()
+        if explicit and mode not in ("auto", "v41"):
+            raise ValueError(
+                f"SGLANG_DSV4_KV_LAYOUT={mode} is not supported on SM80; use auto or v41"
+            )
+        return KVLayout.V41, option
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
