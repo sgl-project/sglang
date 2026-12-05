@@ -154,6 +154,9 @@ class FakePolicy:
         self.graph_flags = []
         self.sp = False
 
+    # The real method: it returns PREFIX unchanged, as for any prefix it cannot compact.
+    _compact_action_prefix = Pi05PolicyModel._compact_action_prefix
+
     def _offload_action_expert_between_requests(self):
         return False
 
@@ -183,7 +186,11 @@ class StaticBufferPolicy(FakePolicy):
         return self.static_output
 
 
-PREFIX = SimpleNamespace(layout={}, prefix_pad_masks=torch.ones(1, 4, dtype=torch.bool))
+PREFIX = SimpleNamespace(
+    layout={},
+    past_key_values=None,
+    prefix_pad_masks=torch.ones(1, 4, dtype=torch.bool),
+)
 
 
 def sample(policy, noise, steps=10, **kwargs):
