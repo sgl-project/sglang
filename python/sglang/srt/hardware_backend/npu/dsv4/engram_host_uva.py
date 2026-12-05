@@ -79,14 +79,22 @@ class _HostAllocation:
         return torch.tensor(bases, dtype=torch.int64, device=self.device)
 
     def unregister(self):
-        if self.registered:
-            with torch.npu.device(self.device):
-                torch.npu.synchronize()
-                while self.registered:
-                    rc = self.lib.aclrtHostUnregister(self.registered[-1])
-                    if rc:
-                        raise RuntimeError(f"aclrtHostUnregister(Engram) failed: {rc}")
-                    self.registered.pop()
+        if not self.registered:
+            return
+        failures = []
+        with torch.npu.device(self.device):
+            torch.npu.synchronize()
+            for index in reversed(range(len(self.registered))):
+                host = self.registered[index]
+                rc = self.lib.aclrtHostUnregister(host)
+                if rc:
+                    failures.append(f"{host:#x} (rc={rc})")
+                else:
+                    del self.registered[index]
+        if failures:
+            raise RuntimeError(
+                f"aclrtHostUnregister(Engram) failed: {', '.join(failures)}"
+            )
 
     def _free(self, pointer):
         self.unregister()
@@ -96,10 +104,11 @@ class _HostAllocation:
             raise RuntimeError(f"aclrtFreeHost(Engram) failed: {rc}")
 
 
-class NpuHostInt8Engram:
+class NpuHostInt8Engram(torch.nn.Module):
     """Registered CPU storage for a TP rank's weights and scales."""
 
     def __init__(self, rows: int, width: int):
+        super().__init__()
         if width < 32 or width & (width - 1) or width > _REGISTER_BYTES:
             raise ValueError(f"Unsupported NPU Engram row width: {width}")
         self.width = width
@@ -121,10 +130,23 @@ class NpuHostInt8Engram:
             rows, scale_width
         )
         try:
-            self.weight_bases = self._allocation.map_table(self.weight, self.chunk_rows)
-            self.scale_bases = self._allocation.map_table(self.scale, self.chunk_rows)
-        except BaseException:
-            self.close()
+            # Memory saver restores named buffers in place. Mapped addresses are
+            # local to this process and must stay out of checkpoints.
+            self.register_buffer(
+                "weight_bases",
+                self._allocation.map_table(self.weight, self.chunk_rows),
+                persistent=False,
+            )
+            self.register_buffer(
+                "scale_bases",
+                self._allocation.map_table(self.scale, self.chunk_rows),
+                persistent=False,
+            )
+        except BaseException as init_error:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                init_error.add_note(f"Engram rollback failed: {cleanup_error}")
             raise
 
     def lookup(self, indices: torch.Tensor, row_start: int) -> torch.Tensor:
