@@ -94,10 +94,12 @@ impl Default for InflightLoadConfig {
     }
 }
 
+/// Worker selection path. `Reorg` is the bucket engine ARCHITECTURE.md
+/// describes; `Legacy` keeps the pre-bucket policies for one more release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ChatRoutingKind {
-    #[default]
     Legacy,
+    #[default]
     Reorg,
 }
 
