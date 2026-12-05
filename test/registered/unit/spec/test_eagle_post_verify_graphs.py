@@ -60,6 +60,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 

@@ -3,7 +3,9 @@
 import threading
 import time
 import unittest
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -401,6 +403,27 @@ class TestLoadFence(CustomTestCase):
                     self.assertEqual(events, ["indices"] + ["build"] * 3)
                     self.assertEqual(store.calls, [])
                     self.assertEqual(linker.layer_done_counter.order, [])
+
+
+class TestPPLookup(CustomTestCase):
+    def test_later_stage_lookup_queries_only_its_own_keys(self):
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.pp_rank = 1
+        linker.pp_stage_suffixes = [{}, {}]
+        linker.stats = defaultdict(int)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers: transfers
+        )
+        queried = []
+
+        def batch_exists_v2(keys, transfers):
+            queried.append(list(keys))
+            return SimpleNamespace(restorable_prefix_pages=[1, 2])
+
+        linker.storage = SimpleNamespace(batch_exists_v2=batch_exists_v2)
+        kv = transfer(PoolName.KV, ["k0", "k1"])
+        self.assertEqual(linker.lookup("rid", [kv]), [1, 2])
+        self.assertEqual(queried, [["k0", "k1"]])
 
 
 if __name__ == "__main__":
