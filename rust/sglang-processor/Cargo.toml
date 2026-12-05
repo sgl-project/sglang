@@ -18,6 +18,7 @@ render = [
     "dep:deepseek-recipe",
     "dep:deepseek-recipe-core",
     "dep:deepseek-recipe-encoding",
+    "dep:sha2",
     "dep:tokenizers",
 ]
 tokenizer = ["dep:dynamo-tokenizers"]
@@ -32,6 +33,7 @@ serde = { workspace = true }
 # Prompt parity: SGLang serializes tool schemas in their request order, and
 # parses floats correctly rounded, as Python's `json.loads` does.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2 = { version = "0.10", optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

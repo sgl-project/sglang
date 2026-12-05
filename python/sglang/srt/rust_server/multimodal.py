@@ -122,6 +122,13 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
             spec["video_sampling"] = self.video.sampling
         return msgspec.json.encode(spec).decode()
 
+    def render_config_json(self) -> str:
+        """The effective worker and drain settings for the render fingerprint.
+        Feature transport only changes how the same tensor reaches the scheduler."""
+        fields = msgspec.structs.asdict(self)
+        del fields["feature_shm"]
+        return msgspec.json.encode(fields).decode()
+
 
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     """The Python half of one Rust MM family (an arm of
