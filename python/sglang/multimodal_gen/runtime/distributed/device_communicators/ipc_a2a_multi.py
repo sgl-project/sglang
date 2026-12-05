@@ -48,6 +48,9 @@ _AUTO_PIPELINE_GROUPS = (7, 5, 4, 3, 2)
 # overlaps the next: MiniMax-H3 at Ulysses 4 runs 7 two-head groups (3.5 waves
 # at 1280x704, 3.9 at 1344x768) faster than 2, under FA4 and cuDNN alike.
 _MIN_GROUP_WAVES = 3
+# Over PCIe, hiding the slower exchange pays for a heavier attention tail;
+# measured on RTX PRO 6000 PCIe, where splits below one wave regress.
+_PCIE_MIN_GROUP_WAVES = 1
 # plain exchange, bytes per rank from which the copy engine is no slower than
 # NCCL on B300 (0.77x of its time at 3 ranks; even at 4, 0.85x by twice that):
 # below, 30 us per peer loses to NCCL's one kernel. Pairs have ipc_a2a; larger
@@ -174,10 +177,12 @@ class _PipelinePlan:
         return self.batch * self.out_rows * self.group_heads(0) * self.head_dim
 
 
-def _auto_pipeline_groups(plan: _PipelinePlan) -> int:
+def _auto_pipeline_groups(
+    plan: _PipelinePlan, min_waves: int = _MIN_GROUP_WAVES
+) -> int:
     """The most head groups whose calls still fill the GPU, or 0 for none."""
     tiles = plan.batch * -(-plan.rows(0) // 128)
-    floor = _MIN_GROUP_WAVES * _sm_count(torch.cuda.current_device())
+    floor = min_waves * _sm_count(torch.cuda.current_device())
     for n in _AUTO_PIPELINE_GROUPS:
         split = plan.world * n
         if (
@@ -425,6 +430,7 @@ class IpcA2AMultiState:
         self.group = None
         self.failed = False
         self.inited = False
+        self.min_waves = _MIN_GROUP_WAVES
         self.memops = None
         self.pipe_in = None
         self.pipe_group_streams = []
@@ -504,6 +510,11 @@ class IpcA2AMultiState:
     def init(self, group) -> None:
         import ctypes
 
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            device_id_to_physical_device_id,
+        )
+
         self.rank = dist.get_rank(group=group)
         self.world = dist.get_world_size(group=group)
         self.group = group
@@ -552,6 +563,12 @@ class IpcA2AMultiState:
             raise RuntimeError(
                 f"sharing the signal flags over CUDA IPC failed: {e}"
             ) from e
+        physical_devices = sorted(device_id_to_physical_device_id(d) for d in devices)
+        self.min_waves = (
+            _MIN_GROUP_WAVES
+            if current_platform.is_full_nvlink(physical_devices)
+            else _PCIE_MIN_GROUP_WAVES
+        )
         self.inited = True
 
     def get_staging(self, chunk: int, dtype: torch.dtype) -> list[torch.Tensor] | None:
@@ -1104,7 +1121,9 @@ class IpcA2AMultiState:
         )
         self._prebuild_group_copies(plan, q.dtype)
         if groups < 0:
-            plan = dataclasses.replace(plan, groups=_auto_pipeline_groups(plan))
+            plan = dataclasses.replace(
+                plan, groups=_auto_pipeline_groups(plan, min_waves=self.min_waves)
+            )
         if not plan.groups or any(h % (world * plan.groups) for h in plan.heads):
             return None
         return plan
@@ -1239,13 +1258,17 @@ def ipc_a2a_multi_ready(group, enabled: bool) -> bool:
         logger.debug("IPC all-to-all (multi-rank) initialization failed", exc_info=True)
         logger.warning("IPC all-to-all (multi-rank) unavailable (%s); using NCCL", e)
         ok = False
-    # every member must take the same path, or an IPC rank waits on an NCCL one
-    agreed = torch.tensor([int(ok)], dtype=torch.int32, device="cuda")
+    # every member must take the same path and wave floor
+    agreed = torch.tensor(
+        [int(ok), IPC_A2A_MULTI.min_waves], dtype=torch.int32, device="cuda"
+    )
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-    if agreed.item() == 0:
+    all_ok, min_waves = agreed.tolist()
+    if not all_ok:
         IPC_A2A_MULTI.reset()
         IPC_A2A_MULTI.failed = True
         return False
+    IPC_A2A_MULTI.min_waves = min_waves
     return True
 
 
