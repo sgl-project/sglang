@@ -1187,8 +1187,9 @@ class HiCacheController:
                 "The unified key scheme does not support decode context "
                 "parallelism: storage objects must contain full pages."
             )
-        plan = plan_unified_kv(
-            model_id=model_name or "",
+        # Packed draft layers must key exactly like a draft sidecar pool.
+        plan_pool_kv = partial(
+            plan_unified_kv,
             # Logical KV dtype, not the storage view: fp8 variants all store as
             # uint8 but must land in distinct keyspaces.
             dtype=normalize_dtype(device_pool.dtype),
@@ -1198,30 +1199,25 @@ class HiCacheController:
             attn_tp_rank=parallel.attn_tp_rank,
             attn_tp_size=parallel.attn_tp_size,
             attn_cp_size=attn_cp_size,
+            head_group=memory.hicache_storage_head_partition,
+            layer_partition=memory.hicache_storage_layer_partition,
+        )
+        plan = plan_pool_kv(
+            model_id=model_name or "",
             start_layer=start_layer,
             end_layer=end_layer,
             is_final_stage=parallel.pp_rank == parallel.pp_size - 1,
-            head_group=memory.hicache_storage_head_partition,
-            layer_partition=memory.hicache_storage_layer_partition,
             object_tag=object_tag,
         )
         draft_layer_num = host_pool.layer_num - host_pool.target_layer_num
         if draft_layer_num:
             plan = _append_packed_draft_chunks(
                 plan,
-                draft_plan=plan_unified_kv(
+                draft_plan=plan_pool_kv(
                     model_id=_draft_model_id(model_name),
-                    dtype=normalize_dtype(device_pool.dtype),
-                    page_size=self.page_size,
-                    rank_replicated=isinstance(device_pool, MLAKVView),
-                    local_kv_heads=getattr(host_pool, "head_num", 0),
-                    attn_tp_rank=parallel.attn_tp_rank,
-                    attn_tp_size=parallel.attn_tp_size,
-                    attn_cp_size=attn_cp_size,
                     start_layer=0,
                     end_layer=draft_layer_num,
                     is_final_stage=True,
-                    head_group=memory.hicache_storage_head_partition,
                     object_tag=(
                         f"{object_tag}_{PoolName.DRAFT}"
                         if object_tag

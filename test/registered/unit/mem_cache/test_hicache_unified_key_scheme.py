@@ -442,11 +442,11 @@ class TestControllerUnifiedKeys(CustomTestCase):
         controller.mem_pool_host.entries.append(sidecar)
         return controller
 
-    def _hybrid_patches(self, *, pp_size=1):
+    def _hybrid_patches(self, *, pp_size=1, layer_partition=None):
         memory = SimpleNamespace(
             hicache_storage_key_scheme="unified",
             hicache_storage_head_partition=4,
-            hicache_storage_layer_partition=None,
+            hicache_storage_layer_partition=layer_partition,
         )
         parallel = SimpleNamespace(
             attn_tp_rank=1, attn_tp_size=2, pp_rank=0, pp_size=pp_size
@@ -485,6 +485,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
             rank_replicated=False,
             total_kv_heads=8,
             head_group=4,
+            layer_partition=4,
         )
         self.assertEqual(
             plan.suffixes[-1], f"{namespace_digest(draft_namespace)}_draft_L0-1_H1"
@@ -492,6 +493,54 @@ class TestControllerUnifiedKeys(CustomTestCase):
         self.assertEqual(
             plan.chunk_spans(host_pool.page_unified_layout),
             [(0, 65536), (65536, 16384)],
+        )
+
+    def test_packed_and_sidecar_drafts_share_partitioned_keys(self):
+        packed = self._controller(grouped=False)
+        packed.storage_host_pool.layer_num = 7
+        packed.storage_host_pool.page_unified_layout = PageUnifiedLayout(
+            page_size=16,
+            layer_num=7,
+            head_num=4,
+            head_group_num=1,
+            head_dim=128,
+            itemsize=1,
+        )
+        sidecar = self._hybrid_controller(PoolName.DRAFT)
+        draft_entry = sidecar.mem_pool_host.entries[-1]
+        draft_entry.host_pool.layer_num = 3
+        draft_entry.host_pool.target_layer_num = 3
+        draft_entry.host_pool.page_unified_layout = PageUnifiedLayout(
+            page_size=16,
+            layer_num=3,
+            head_num=4,
+            head_group_num=1,
+            head_dim=128,
+            itemsize=1,
+        )
+        spec = SimpleNamespace(
+            speculative_draft_model_path="org/draft",
+            speculative_draft_model_revision=None,
+        )
+        memory_patch, parallel_patch = self._hybrid_patches(layer_partition=2)
+        with (
+            memory_patch,
+            parallel_patch,
+            patch("sglang.srt.managers.cache_controller.get_spec", return_value=spec),
+        ):
+            packed_suffixes = packed._build_unified_plan(
+                "org/model", attn_cp_size=1
+            ).suffixes
+            sidecar_suffixes, _ = sidecar._unified_sidecar_chunks(
+                draft_entry, model_name="org/model", attn_cp_size=1
+            )
+        self.assertEqual(
+            [suffix for suffix in packed_suffixes if "_draft_" in suffix],
+            sidecar_suffixes,
+        )
+        self.assertEqual(
+            [suffix.split("_draft_")[1] for suffix in sidecar_suffixes],
+            ["L0-2_H1", "L2-3_H1"],
         )
 
     def test_draft_sidecar_is_keyed_by_the_draft_model(self):
