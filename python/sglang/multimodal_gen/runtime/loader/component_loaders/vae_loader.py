@@ -626,12 +626,16 @@ class VAELoader(WeightOverrideComponentLoader):
         component_name: str,
         vae_precision: str,
     ) -> list[str]:
-        return server_args.pipeline_config.select_vae_weight_files(
+        selected = server_args.pipeline_config.select_vae_weight_files(
             safetensors_list=safetensors_list,
             component_model_path=component_model_path,
             component_name=self.structural_component_type(component_name),
             vae_precision=vae_precision,
         )
+        self._last_selected_weight_files = list(
+            filter_duplicate_precision_variant_safetensors(selected)
+        )
+        return selected
 
     def component_load_precision(
         self, server_args: ServerArgs, component_name: str
@@ -794,6 +798,7 @@ class VAELoader(WeightOverrideComponentLoader):
         assert len(safetensors_list) >= 1, (
             f"Found no safetensors files in {component_weights_path}"
         )
+        self._last_selected_weight_files = list(safetensors_list)
         # Load from ModelRegistry (standard VAE classes)
         vae_cls, _ = ModelRegistry.resolve_model_cls(class_name)
         # A model hook may validate a serialized checkpoint and return a

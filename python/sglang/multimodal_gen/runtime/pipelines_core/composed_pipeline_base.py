@@ -490,6 +490,9 @@ class ComposedPipelineBase(ABC):
         else:
             component_model_path = os.path.join(self.model_path, load_module_name)
 
+        self.__dict__.setdefault("_resolved_component_paths", {})[module_name] = (
+            component_model_path
+        )
         logger.debug("Resolved component path: %s", component_model_path)
         return component_model_path
 

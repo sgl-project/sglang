@@ -6,6 +6,7 @@
 import bisect
 import contextlib
 import glob
+import hashlib
 import json
 import os
 import re
@@ -618,6 +619,105 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     return True
 
 
+_LEROBOT_PROCESSOR_CONFIGS = (
+    "policy_preprocessor.json",
+    "policy_postprocessor.json",
+)
+_LEROBOT_PROCESSOR_PREFIXES = (
+    "policy_preprocessor_step_",
+    "policy_postprocessor_step_",
+)
+_FINGERPRINT_EDGE_BYTES = 65536
+
+
+def _compute_shard_stats(
+    safetensors_files: Iterable[str],
+) -> tuple[tuple[str, int, int, int, int], ...]:
+    stats: list[tuple[str, int, int, int, int]] = []
+    for st_file in safetensors_files:
+        real_path = os.path.realpath(st_file)
+        st = os.stat(real_path)
+        stats.append(
+            (
+                real_path,
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+            )
+        )
+    return tuple(stats)
+
+
+def _compute_shard_fingerprints(
+    safetensors_files: Iterable[str],
+) -> tuple[tuple[str, int, int, int, int, str], ...]:
+    fingerprints: list[tuple[str, int, int, int, int, str]] = []
+    for st_file in safetensors_files:
+        real_path = os.path.realpath(st_file)
+        st = os.stat(real_path)
+        hasher = hashlib.blake2b(digest_size=16)
+        with open(real_path, "rb") as f:
+            hasher.update(f.read(_FINGERPRINT_EDGE_BYTES))
+            if st.st_size > _FINGERPRINT_EDGE_BYTES:
+                tail_offset = max(
+                    _FINGERPRINT_EDGE_BYTES,
+                    st.st_size - _FINGERPRINT_EDGE_BYTES,
+                )
+                f.seek(tail_offset)
+                hasher.update(f.read(_FINGERPRINT_EDGE_BYTES))
+        fingerprints.append(
+            (
+                real_path,
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                hasher.hexdigest(),
+            )
+        )
+    return tuple(fingerprints)
+
+
+def _exclude_lerobot_processor_safetensors(
+    model_path: str, found: list[str]
+) -> list[str]:
+    if len(found) <= 1:
+        return found
+    root_abs = os.path.normpath(os.path.abspath(str(model_path)))
+    processor_paths: set[str] = {
+        os.path.normpath(os.path.abspath(p))
+        for p in found
+        if os.path.dirname(os.path.normpath(os.path.abspath(p))) == root_abs
+        and os.path.basename(p).startswith(_LEROBOT_PROCESSOR_PREFIXES)
+    }
+    for config_name in _LEROBOT_PROCESSOR_CONFIGS:
+        config_path = os.path.join(str(model_path), config_name)
+        if not os.path.isfile(config_path):
+            continue
+        try:
+            with open(config_path) as f:
+                doc = json.load(f)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
+            continue
+        for step in doc["steps"]:
+            if not isinstance(step, dict):
+                continue
+            state_file = step.get("state_file")
+            if isinstance(state_file, str) and state_file.endswith(".safetensors"):
+                processor_paths.add(
+                    os.path.normpath(os.path.join(root_abs, state_file))
+                )
+    if not processor_paths:
+        return found
+    non_processor = [
+        p for p in found if os.path.normpath(os.path.abspath(p)) not in processor_paths
+    ]
+    return non_processor if non_processor else found
+
+
 def _select_safetensors_index_file(model_path: str, preferred_name: str) -> str | None:
     preferred_path = os.path.join(str(model_path), preferred_name)
     if os.path.exists(preferred_path):
@@ -651,7 +751,23 @@ def _list_safetensors_files(
     if index_path is not None:
         with open(index_path) as f:
             index = json.load(f)
-        weight_map = index.get("weight_map", {})
+        if not isinstance(index, dict):
+            raise ValueError(
+                f"Invalid safetensors index in {index_path}: expected JSON object"
+            )
+        weight_map = index.get("weight_map")
+        if (
+            not isinstance(weight_map, dict)
+            or not weight_map
+            or not all(
+                isinstance(k, str) and isinstance(v, str) and bool(v)
+                for k, v in weight_map.items()
+            )
+        ):
+            raise ValueError(
+                f"Invalid weight_map in safetensors index {index_path}: "
+                "expected non-empty mapping of string keys to string shard filenames"
+            )
         expected_shards = sorted(set(weight_map.values()))
         found_basenames = {os.path.basename(p) for p in found}
         missing = [s for s in expected_shards if s not in found_basenames]
@@ -682,6 +798,7 @@ def _list_safetensors_files(
 
     if raw_candidates:
         return found
+    found = _exclude_lerobot_processor_safetensors(model_path, found)
     return filter_duplicate_precision_variant_safetensors(found)
 
 

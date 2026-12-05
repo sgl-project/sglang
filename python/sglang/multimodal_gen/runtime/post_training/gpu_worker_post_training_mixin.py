@@ -51,8 +51,17 @@ class GPUWorkerPostTrainingMixin:
             target_modules=target_modules,
         )
         if success:
-            self.server_args.model_path = model_path
-            self.pipeline.model_path = model_path
+            updatable_modules = get_updatable_modules(self.pipeline)
+            if updatable_modules and (
+                target_modules is None or set(target_modules) >= set(updatable_modules)
+            ):
+                provenance = updater._module_provenance
+                if all(
+                    provenance.get(name, {}).get("complete") is True
+                    for name in updatable_modules
+                ):
+                    self.server_args.model_path = model_path
+                    self.pipeline.model_path = model_path
         return success, message
 
     def update_weights_from_tensor(
