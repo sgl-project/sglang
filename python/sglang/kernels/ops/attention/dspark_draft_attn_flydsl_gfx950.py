@@ -108,12 +108,6 @@ def _sel_i64x2(cond, a, b):
     )
 
 
-def num_splits(window: int, max_rows: int, tiles_per_cta: int) -> int:
-    """Splits that cover the keys of ``max_rows`` rows at any alignment."""
-    max_tiles = (window - 1 + max_rows + TILE - 1) // TILE + 1
-    return (max_tiles + tiles_per_cta - 1) // tiles_per_cta
-
-
 def build_dspark_draft_attn_module(
     *,
     qg: int,

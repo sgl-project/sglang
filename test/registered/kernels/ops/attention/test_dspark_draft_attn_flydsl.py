@@ -11,6 +11,7 @@ import sys
 import pytest
 import torch
 
+from sglang.kernels.ops.attention import dspark_draft_attn_flydsl as F
 from sglang.kernels.ops.attention.dspark_draft_attn_flydsl import (
     verify_gqa_draft_fwd_flydsl,
 )
@@ -18,7 +19,8 @@ from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
+# backend-specific: the kernel is gfx950 only (MI35x runners)
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not (is_hip() and is_gfx95_supported()), reason="ROCm gfx950 kernel"
@@ -99,23 +101,104 @@ def test_index_dtypes(idx_dtype):
     torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
 
 
+def _capture(run):
+    """Warm up (eager) and capture ``run`` on one side stream, as SGLang's graph
+    runner does: the capture uses the partials its warmup reserved there."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=stream):
+        run()
+    return g, stream
+
+
+def _fused_qkv(p):
+    """q / k / v as strided slices of one [tokens, (12 + 2 + 2) x 64] qkv tensor,
+    as the backend passes them when the grouped-head verify is enabled."""
+    qkv = torch.cat([p[n].flatten(1) for n in ("q", "ke", "ve")], dim=1)
+    hq = H_Q * D
+    return dict(
+        p,
+        q=qkv[:, :hq].view(-1, H_Q, D),
+        ke=qkv[:, hq : hq + H_KV * D].view(-1, H_KV, D),
+        ve=qkv[:, hq + H_KV * D :].view(-1, H_KV, D),
+    )
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_strided_draft_kv_matches_triton(fp8):
+    p = _problem([0, 17, 2047, 600], 7, fp8=fp8)
+    s = _fused_qkv(p)
+    assert not s["ke"].is_contiguous() and not s["ve"].is_contiguous()
+    ref = torch.empty_like(p["q"])
+    got = torch.full_like(p["q"], float("nan"))
+    _triton(p, ref)
+    assert _flydsl(s, got, max_bs=8)
+    torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+
+
 def test_graph_replay_matches_eager():
     """Captured with 1-key rails (as at graph capture), replayed on full windows."""
     p = _problem([2047] * 8, 7, fp8=True)
     full_kvp = p["kvp"].clone()
     p["kvp"].copy_(torch.arange(9, device="cuda", dtype=full_kvp.dtype))
     o = torch.empty_like(p["q"])
-    assert _flydsl(p, o, max_bs=16)  # eager warmup compiles the config
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+
+    def run():
         assert _flydsl(p, o, max_bs=16)
+
+    g, _ = _capture(run)
     p["kvp"].copy_(full_kvp)
     g.replay()
     ref = torch.empty_like(p["q"])
     _triton(p, ref)
     torch.cuda.synchronize()
     torch.testing.assert_close(o, ref, atol=2e-2, rtol=2e-2)
+
+
+def test_graph_replay_after_partials_growth(monkeypatch):
+    """A graph captured before the partials grow (more rows per request) keeps
+    writing its own pair on replay: nothing allocated after the growth is hit."""
+    for name, empty in (
+        ("_PARTIALS", {}),
+        ("_PARTIALS_CAPTURED", set()),
+        ("_RETIRED_PARTIALS", []),
+    ):
+        monkeypatch.setattr(F, name, empty)
+    p = _problem([2047] * 4, 4, fp8=True)
+    o = torch.empty_like(p["q"])
+
+    def run():
+        assert _flydsl(p, o, max_bs=4)
+
+    g, stream = _capture(run)
+    ws = (p["q"].device, stream.cuda_stream)
+    old_pair = F._PARTIALS[ws]
+    old = [t.numel() for t in old_pair]
+    old_ptrs = [t.data_ptr() for t in old_pair]
+    del old_pair
+    p7 = _problem([2047] * 4, 7, fp8=True, seed=1)
+    with torch.cuda.stream(stream):  # grows the pair the graph was captured on
+        assert _flydsl(p7, torch.empty_like(p7["q"]), max_bs=4)
+    torch.cuda.synchronize()
+    assert F._PARTIALS[ws][0].numel() > old[0] and len(F._RETIRED_PARTIALS) == 1
+    # Same-size blocks: a freed old pair would be handed out here.
+    # The captured pointers stay owned by the module ...
+    assert [[t.data_ptr() for t in r] for r in F._RETIRED_PARTIALS] == [old_ptrs]
+    # ... and same-size blocks on the capture stream (where a freed old pair would
+    # be handed out again) are not the graph's.
+    with torch.cuda.stream(stream):
+        canaries = [torch.full((n,), float("nan"), device="cuda") for n in old]
+    torch.cuda.synchronize()
+    g.replay()
+    ref = torch.empty_like(p["q"])
+    _triton(p, ref)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, ref, atol=2e-2, rtol=2e-2)
+    assert all(c.isnan().all() for c in canaries)
 
 
 def _bench(rail, bs_list, rows, fp8, layers=5, iters=200):
@@ -125,13 +208,12 @@ def _bench(rail, bs_list, rows, fp8, layers=5, iters=200):
         times = {}
         for name, fn in (("triton", _triton), ("flydsl", _flydsl)):
             outs = [torch.empty_like(p["q"]) for _ in range(layers)]
-            for o in outs:
-                fn(p, o)
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+
+            def run(fn=fn, outs=outs):
                 for o in outs:
-                    fn(p, o)
+                    assert fn(p, o) is not False, f"{name} refused bs={bs}"
+
+            g, _ = _capture(run)
             for _ in range(10):
                 g.replay()
             s, e = (

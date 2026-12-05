@@ -64,11 +64,10 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
 
 
 def _init_dspark_draft_flydsl_attn(backend: TritonAttnBackend) -> None:
-    """Route a GQA DSpark draft's verify attention to the FlyDSL split kernel;
-    calls outside its slice fall back to extend_attention_fwd."""
-    if not is_gfx95_supported():
-        logger.warning("SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN ignored: not a gfx950 GPU.")
-        return
+    """Route a GQA DSpark draft's verify attention to the FlyDSL split kernel (gfx950:
+    init_draft_backend runs only there). A call outside its slice takes the verify
+    kernel the backend would run without it (grouped-head or split-KV), else
+    extend_attention_fwd."""
     from sglang.kernels.ops.attention.dspark_draft_attn_flydsl import (
         flydsl_import_error,
         verify_gqa_draft_fwd_flydsl,
@@ -81,7 +80,19 @@ def _init_dspark_draft_flydsl_attn(backend: TritonAttnBackend) -> None:
             err,
         )
         return
-    backend.verify_mla_draft_fwd = torch.compiler.disable(verify_gqa_draft_fwd_flydsl)
+    if backend.use_verify_shared_kv:
+        then = backend.verify_shared_kv_fwd
+    elif backend.use_verify_splitkv:
+        then = backend.verify_splitkv_fwd
+    else:
+        then = None
+
+    def verify_fwd(*args, bf16_dot: bool = False, **kwargs) -> bool:
+        if verify_gqa_draft_fwd_flydsl(*args, bf16_dot=bf16_dot, **kwargs):
+            return True
+        return then is not None and then(*args, **kwargs)
+
+    backend.verify_mla_draft_fwd = torch.compiler.disable(verify_fwd)
     logger.info(
         "DSpark draft attention on the FlyDSL sliding-window GQA kernel "
         "(SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN), window_left=%s.",

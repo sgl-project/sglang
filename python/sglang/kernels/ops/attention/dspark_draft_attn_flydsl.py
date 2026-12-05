@@ -5,15 +5,20 @@
 
 ``verify_gqa_draft_fwd_flydsl`` has the signature of the Triton backend's
 ``verify_mla_draft_fwd`` hook: it returns False for any call outside its slice
-(the backend then runs ``extend_attention_fwd``) and True once ``o_extend`` is
+(the backend then runs its other verify kernels) and True once ``o_extend`` is
 written. Slice: head_dim 64, GQA group 6, causal, a sliding window, 1-16 query
 rows per request at a fixed width, BF16 q / draft K/V, a bf16 or fp8 e4m3 cache
 with unit scales, BF16 dots. A split kernel (FlyDSL) writes fp32 partials and a
 Triton kernel combines them.
 
-CUDA graphs: the grid depends only on (requests, rows); the partials are one
-buffer per device, sized from ``max_bs`` at the first (eager warmup) call; no host
-value is read back; a config not compiled before capture is refused in it.
+CUDA graphs: the grid depends only on (requests, rows); no host value is read
+back; a config not compiled before capture is refused in it. The partials are one
+buffer pair per (device, stream), shared by every draft layer on that stream:
+reserved outside capture for min(``max_bs``, 256) requests (a larger batch is
+refused), so a capture uses the pair its eager warmup reserved on the capture
+stream, and replays and eager calls on other streams never share it. A pair a
+graph was captured on is never freed (about 0.8 MB a request at 7 rows and 2 KV
+heads).
 """
 
 from __future__ import annotations
@@ -35,7 +40,8 @@ LOG2E = 1.4426950408889634
 # from this many requests on; 1-2 and 6-8 rows stay faster with 4.
 TPC8_MIN_REQS = 5
 _INT32_MAX = 2**31 - 1
-# Arbitrary cap on the partials reservation (about 0.8 MB a request at 7 rows).
+# Cap on the partials reservation (about 0.8 MB a request at 7 rows); larger
+# batches fall back.
 MAX_RESERVED_REQS = 256
 _FP8 = torch.float8_e4m3fn
 
@@ -110,27 +116,63 @@ def _run_compiled(key: tuple, *args) -> None:
         return
     import flydsl.compiler as flyc
 
-    _COMPILED[key] = flyc.compile(_launcher(*key), *args)
+    compiled = flyc.compile(_launcher(*key), *args)
+    # Only a returned launcher may run in a capture; without one the next call compiles.
+    if compiled is not None:
+        _COMPILED[key] = compiled
 
 
-# One partials buffer per device shared by every draft layer (same stream, in order).
-_PARTIALS: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+# One partials buffer pair per (device, stream) shared by every draft layer.
+_PARTIALS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+# Workspaces whose current pair a CUDA graph was captured on.
+_PARTIALS_CAPTURED: set[tuple] = set()
+# Pairs replaced by larger ones after a graph was captured on them: kept for the
+# process, since that graph writes them on every replay.
+_RETIRED_PARTIALS: list[tuple[torch.Tensor, torch.Tensor]] = []
 
 
-def _reserve_partials(device, *, cap_bs, num_kv_heads, window, max_rows):
+def _workspace(device: torch.device) -> tuple:
+    """The partials' key: the device and its current stream."""
+    if device.type != "cuda":
+        return (device, 0)
+    return (device, torch.cuda.current_stream(device).cuda_stream)
+
+
+def _reserved_requests(bs: int, max_bs: int | None) -> int:
+    """Requests the partials are sized for: the request pool (this batch without
+    one), capped; a larger batch falls back instead of growing the buffer."""
+    return min(max_bs or bs, MAX_RESERVED_REQS)
+
+
+def _reserve_partials(ws, *, cap_bs, num_kv_heads, window, max_rows):
     need = [
         _partial_numel(n, num_kv_heads, window, max_rows)
         for n in {cap_bs, min(cap_bs, TPC8_MIN_REQS - 1)}
     ]
     po_n = max(p for p, _ in need)
     pml_n = max(m for _, m in need)
-    cur = _PARTIALS.get(device)
+    cur = _PARTIALS.get(ws)
     if cur is not None and cur[0].numel() >= po_n and cur[1].numel() >= pml_n:
         return
-    _PARTIALS[device] = (
-        torch.empty(po_n, dtype=torch.float32, device=device),
-        torch.empty(pml_n, dtype=torch.float32, device=device),
+    if cur is not None:
+        # More rows per request than before: grow, keeping the old pair alive if a
+        # captured graph holds its pointers.
+        if ws in _PARTIALS_CAPTURED:
+            _RETIRED_PARTIALS.append(cur)
+            _PARTIALS_CAPTURED.discard(ws)
+        po_n, pml_n = max(po_n, cur[0].numel()), max(pml_n, cur[1].numel())
+    _PARTIALS[ws] = (
+        torch.empty(po_n, dtype=torch.float32, device=ws[0]),
+        torch.empty(pml_n, dtype=torch.float32, device=ws[0]),
     )
+
+
+def _vec16_ok(t: torch.Tensor) -> bool:
+    """The kernel loads q / K / V rows as 16-byte vectors from element offsets
+    halved (bf16) or byte offsets quartered (cache): the base and the token and
+    head strides must be 16-byte multiples."""
+    es = t.element_size()
+    return t.data_ptr() % 16 == 0 and all(st * es % 16 == 0 for st in t.stride()[:2])
 
 
 def _byte_span_ok(t: torch.Tensor) -> bool:
@@ -175,17 +217,19 @@ def can_handle_dspark_draft_attn_flydsl(
     for t in (q_extend, k_extend, v_extend, k_buffer, v_buffer):
         if t.dim() != 3 or t.shape[2] != HEAD_DIM or t.stride(2) != 1:
             return "a q/k/v tensor is not [*, heads, 64] with unit last stride"
+        if not _vec16_ok(t):
+            return "a q/k/v base or token/head stride is not 16-byte aligned"
         if not _byte_span_ok(t):
             return "a q/k/v tensor spans 2 GiB or more"
     h_q, h_kv = q_extend.shape[1], k_extend.shape[1]
     if h_q != h_kv * QUERY_GROUP or v_extend.shape[1] != h_kv:
-        return f"{h_q} q heads over {h_kv} kv heads, not a group of {QUERY_GROUP}"
+        return f"q heads are not {QUERY_GROUP} per kv head"
     if k_buffer.shape[1] != h_kv or v_buffer.shape[1] != h_kv:
         return "cache kv heads differ"
     if not all(t.dtype == torch.bfloat16 for t in (q_extend, k_extend, v_extend)):
         return "q / draft k / v not bf16"
     if k_buffer.dtype != v_buffer.dtype or k_buffer.dtype not in (torch.bfloat16, _FP8):
-        return f"cache dtype {k_buffer.dtype} is neither bf16 nor fp8 e4m3fn"
+        return "cache dtype is neither bf16 nor fp8 e4m3fn"
     for t in (qo_indptr, kv_indptr, kv_indices):
         if (
             t.dtype not in (torch.int32, torch.int64)
@@ -201,9 +245,7 @@ def can_handle_dspark_draft_attn_flydsl(
     except (TypeError, ValueError):
         return "max_len_extend is not a host int"
     if bs < 1 or not 1 <= rows <= MAX_ROWS or q_extend.shape[0] != bs * rows:
-        return (
-            f"{rows} rows x {bs} requests is not a fixed-width block of <= {MAX_ROWS}"
-        )
+        return f"not a fixed-width block of 1-{MAX_ROWS} rows per request"
     return None
 
 
@@ -417,24 +459,30 @@ def verify_gqa_draft_fwd_flydsl(
             kv_indices.dtype == torch.int64,
         ),
     )
-    device = q_extend.device
+    po_n, pml_n = _partial_numel(bs, h_kv, window, rows)
+    # The kernel and the combine address the partials with 32-bit offsets.
+    if po_n * 4 > _INT32_MAX:
+        _log_refusal("partials span 2 GiB or more")
+        return False
+    ws = _workspace(q_extend.device)
     capturing = torch.cuda.is_current_stream_capturing()
     if not capturing:
         _reserve_partials(
-            device,
-            cap_bs=max(bs, min(max_bs or 0, MAX_RESERVED_REQS)),
+            ws,
+            cap_bs=_reserved_requests(bs, max_bs),
             num_kv_heads=h_kv,
             window=window,
             max_rows=rows,
         )
-    parts = _PARTIALS.get(device)
-    po_n, pml_n = _partial_numel(bs, h_kv, window, rows)
+    parts = _PARTIALS.get(ws)
     if parts is None or po_n > parts[0].numel() or pml_n > parts[1].numel():
-        _log_refusal(f"{bs} requests x {rows} rows exceed the reserved partials")
+        _log_refusal("batch exceeds the partials reserved on this stream")
         return False
-    if capturing and key not in _COMPILED:
-        _log_refusal(f"config {key} not compiled before CUDA-graph capture")
-        return False
+    if capturing:
+        if key not in _COMPILED:
+            _log_refusal("config not compiled before CUDA-graph capture")
+            return False
+        _PARTIALS_CAPTURED.add(ws)
     _launch(
         q=q_extend,
         k_extend=k_extend,
@@ -457,4 +505,5 @@ def verify_gqa_draft_fwd_flydsl(
 
 @functools.cache
 def _log_refusal(reason: str) -> None:
+    """Logs each reason once (reasons are fixed strings)."""
     logger.info("FlyDSL DSpark draft attention fell back to Triton: %s", reason)

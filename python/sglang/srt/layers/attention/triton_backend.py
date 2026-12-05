@@ -202,7 +202,8 @@ class TritonAttnBackend(AttentionBackend):
 
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
-    # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
+    # Draft verify hook set by triton_draft_hip.init_draft_backend: the monokernel's
+    # DFLASH MLA draft, or the FlyDSL GQA DSpark draft (opt-in).
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
