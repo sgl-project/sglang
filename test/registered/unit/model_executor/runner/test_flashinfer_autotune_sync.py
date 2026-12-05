@@ -92,5 +92,65 @@ class TestAutotuneCachePhases(CustomTestCase):
                     self.assertNotIn("draft_decode", tuner._file_configs)
 
 
+class TestAutotuneDecodeProfileReplays(CustomTestCase):
+    """SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS applies to decode passes only."""
+
+    def test_replays_passed_for_decode_and_skipped_for_prefill(self):
+        import contextlib
+
+        import flashinfer.autotuner as fi_autotuner
+
+        seen = []
+
+        @contextlib.contextmanager
+        def fake_autotune(*args, **kwargs):
+            if "cuda_graph_profile_replays" in kwargs:
+                seen.append(kwargs["cuda_graph_profile_replays"])
+            yield
+
+        runner = SimpleNamespace(
+            device="cuda",
+            forward_stream=torch.cuda.Stream(),
+            is_draft_worker=False,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "tactics.json"
+            with (
+                patch.object(
+                    autotune,
+                    "uses_flashinfer_managed_autotune_cache",
+                    return_value=False,
+                ),
+                patch.object(
+                    autotune,
+                    "flashinfer_autotune_cache_path",
+                    return_value=cache_path,
+                ),
+                patch.object(
+                    autotune, "get_flashinfer_autotune_skip_ops", return_value=set()
+                ),
+                patch.object(
+                    autotune,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(moe_runner_backend="flashinfer_cutedsl")
+                    ),
+                ),
+                patch.object(fi_autotuner, "autotune", side_effect=fake_autotune),
+                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
+                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(20),
+                get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
+            ):
+                with autotune.flashinfer_autotune_context(
+                    runner, run_lm_head=False, prefill_shapes=False
+                ):
+                    pass
+                with autotune.flashinfer_autotune_context(
+                    runner, run_lm_head=False, prefill_shapes=True
+                ):
+                    pass
+        self.assertEqual(seen, [20, None])
+
+
 if __name__ == "__main__":
     unittest.main()
