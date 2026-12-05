@@ -1220,6 +1220,83 @@ def test_qsa_extend_rows_take_the_host_lens_without_a_sync():
     assert torch.equal(short, want)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_qsa_speculative_row_to_request_uses_host_lens_without_a_sync():
+    lens = [4, 0, 7, 1]
+    device_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    req_pool_indices = torch.arange(len(lens), dtype=torch.int32, device="cuda")
+    real_rows = sum(lens)
+    padded_rows = real_rows + 3
+
+    fallback_batch = SimpleNamespace(
+        req_pool_indices=req_pool_indices,
+        extend_seq_lens=device_lens,
+        extend_seq_lens_cpu=None,
+    )
+    want_exact = QwenSparseAttnBackend._speculative_row_to_request(
+        fallback_batch, real_rows
+    )
+    want_padded = QwenSparseAttnBackend._speculative_row_to_request(
+        fallback_batch, padded_rows
+    )
+
+    host_batch = SimpleNamespace(
+        req_pool_indices=req_pool_indices,
+        extend_seq_lens=device_lens,
+        extend_seq_lens_cpu=lens,
+    )
+    zero_batch = SimpleNamespace(
+        req_pool_indices=torch.arange(2, dtype=torch.int32, device="cuda"),
+        extend_seq_lens=torch.zeros(2, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=[0, 0],
+    )
+    sliced_batch = SimpleNamespace(
+        req_pool_indices=req_pool_indices[:2],
+        extend_seq_lens=device_lens,
+        extend_seq_lens_cpu=lens,
+    )
+
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got_exact = QwenSparseAttnBackend._speculative_row_to_request(
+            host_batch, real_rows
+        )
+        got_padded = QwenSparseAttnBackend._speculative_row_to_request(
+            host_batch, padded_rows
+        )
+        got_zero_padded = QwenSparseAttnBackend._speculative_row_to_request(
+            zero_batch, 2
+        )
+        got_zero_empty = QwenSparseAttnBackend._speculative_row_to_request(
+            zero_batch, 0
+        )
+        got_sliced = QwenSparseAttnBackend._speculative_row_to_request(sliced_batch, 4)
+        with pytest.raises(ValueError, match="fewer than the extend mapping"):
+            QwenSparseAttnBackend._speculative_row_to_request(host_batch, real_rows - 1)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+    assert torch.equal(got_exact, want_exact)
+    assert got_exact.tolist() == [0] * 4 + [2] * 7 + [3]
+    assert torch.equal(got_padded, want_padded)
+    assert got_padded.tolist() == [0] * 4 + [2] * 7 + [3] + [0] * 3
+    assert got_zero_padded.tolist() == [0, 0]
+    assert got_zero_empty.tolist() == []
+    assert got_sliced.tolist() == [0] * 4
+
+    # Host lens that do not line up with the device tensor fall back to device sum.
+    short_batch = SimpleNamespace(
+        req_pool_indices=req_pool_indices,
+        extend_seq_lens=device_lens,
+        extend_seq_lens_cpu=lens[:2],
+    )
+    got_short = QwenSparseAttnBackend._speculative_row_to_request(
+        short_batch, padded_rows
+    )
+    assert torch.equal(got_short, want_padded)
+
+
 def test_qsa_mtp_extend_capture_seeds_last_rows_without_a_sync():
     from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
         QSAMTPSharedSparseIndices,
