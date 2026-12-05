@@ -144,10 +144,8 @@ class GenerationBatchResult:
     # The unified pool's record of this forward; processing the result retires
     # it, so page moves stop treating its pages as in flight.
     unified_forward_done: Optional[torch.cuda.Event] = None
-    delay_sample_func: Optional[callable] = None
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
-    future_indices: Optional[torch.Tensor] = None
     speculative_num_draft_tokens: Optional[int] = None
     # Padded row width in flattened speculative output. Existing algorithms
     # default to speculative_num_draft_tokens; linear UNO emits F + 1 columns.
@@ -156,12 +154,11 @@ class GenerationBatchResult:
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
 
-    # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
-    # these once — eagerly via the scheduler's grammar barrier inside verify(), or
-    # lazily in _resolve_spec_v2_tokens — and the latter consumes
-    # grammar_retained_tokens instead of re-advancing the FSM.
-    grammar_advanced: bool = False
-    grammar_retained_tokens: Optional[list] = None
+    # Per batch row, set together by SchedulerBatchResultProcessor.resolve_output_ids:
+    # what this result adds to req.output_ids, grammar rejection, spec accept lens.
+    output_ids: Optional[List[List[int]]] = None
+    grammar_rejected_rows: Optional[List[bool]] = None
+    accept_lens_cpu: Optional[List[int]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
