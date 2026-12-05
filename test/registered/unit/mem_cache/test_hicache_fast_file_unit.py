@@ -362,6 +362,48 @@ class TestNamespaces(FastFileTestBase):
         with mock.patch.object(b._evictor, "clear_storage", return_value=False):
             self.assertFalse(b.clear())
 
+    def test_partial_clear_keeps_charge_when_survivor_stat_fails(self):
+        for removed_by_peer in (False, True):
+            with self.subTest(removed_by_peer=removed_by_peer):
+                backend = self.make_backend(max_size=80)
+                self.assertTrue(backend.set("retained", _t(80)))
+                path = backend._page_path(backend._get_suffixed_key("retained"))
+                scandir, remove = os.scandir, os.remove
+
+                def remove_page(name, *args, **kwargs):
+                    if name == path:
+                        raise PermissionError("injected unlink failure")
+                    return remove(name, *args, **kwargs)
+
+                def stat_page(*args, **kwargs):
+                    if removed_by_peer:
+                        remove(path)
+                        raise FileNotFoundError(path)
+                    raise OSError("injected stat failure")
+
+                def scan(directory):
+                    with scandir(directory) as entries:
+                        copied = list(entries)
+                    for entry in copied:
+                        if entry.path == path:
+                            wrapped = mock.Mock()
+                            wrapped.name = entry.name
+                            wrapped.path = entry.path
+                            wrapped.is_file.side_effect = entry.is_file
+                            wrapped.stat.side_effect = stat_page
+                            yield wrapped
+                        else:
+                            yield entry
+
+                with mock.patch.object(os, "remove", side_effect=remove_page):
+                    with mock.patch.object(os, "scandir", side_effect=scan):
+                        self.assertFalse(backend.clear())
+                    charge = backend._evictor.snapshot()["total_bytes"]
+                    admitted = backend.set("new", _t(80))
+                self.assertEqual(os.path.isfile(path), not removed_by_peer)
+                expected = (0, True) if removed_by_peer else (80, False)
+                self.assertEqual((charge, admitted), expected)
+
     def test_startup_removes_only_stale_temp_files_for_this_namespace(self):
         directory = os.path.join(self.tmpdir, "crash-recovery")
         config = _make_config(extra_config={"stale_temp_age_s": 10})
