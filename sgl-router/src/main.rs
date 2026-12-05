@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{ensure, Context, Result};
+use axum_server::tls_rustls::RustlsConfig;
 use sgl_kv_indexer::{GrpcPrefixIndex, PrefixIndex, PrefixIndexConfig};
 use sgl_router::{
     config::{
@@ -26,7 +27,7 @@ use sgl_router::{
     tokenizer::TokenizerRegistry,
     workers::{
         control::{ExternalWorkerSource, WorkerControlService},
-        introspect::worker_client,
+        introspect::worker_client_with_tls,
         manager, WorkerRegistry,
     },
 };
@@ -67,6 +68,23 @@ async fn main() -> Result<()> {
         .into_config()
         .context("resolve configuration from CLI flags")?;
 
+    // Load certificate material before discovery or readiness can expose a
+    // listener that is configured for HTTPS but cannot serve it.
+    let inbound_tls = match &config.server.inbound_tls {
+        Some(tls) => Some(
+            RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
+                .await
+                .context("load router HTTPS certificate and key")?,
+        ),
+        None => None,
+    };
+    let worker_http_client = worker_client_with_tls(
+        Duration::from_secs(2),
+        config.server.worker_auth.clone(),
+        &config.server.worker_tls,
+    )
+    .context("build worker HTTP client")?;
+
     // Buffer termination signals before tokenizer loading or discovery can block startup.
     let (sigterm, sigint) = install_signal_handlers()?;
     log_startup(&config);
@@ -79,7 +97,11 @@ async fn main() -> Result<()> {
     let external_kv_indexer_client = create_external_kv_indexer_client(&config)?;
 
     // Monitor engine-reported KV-cache events and load statistics for routing.
-    let engine_state = start_engine_state_monitor(&config, external_kv_indexer_client.is_some());
+    let engine_state = start_engine_state_monitor(
+        &config,
+        external_kv_indexer_client.is_some(),
+        worker_http_client.clone(),
+    );
 
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
@@ -147,7 +169,7 @@ async fn main() -> Result<()> {
     )?;
     app_context.chat_routing = chat_routing;
     app_context.worker_control = Some(Arc::clone(&worker_control));
-    let worker_manager_handle = tokio::spawn(manager::run_with_config_and_control(
+    let worker_manager_handle = tokio::spawn(manager::run_with_config_and_control_with_client(
         worker_events,
         control_rx,
         worker_control,
@@ -155,6 +177,7 @@ async fn main() -> Result<()> {
         Some(Arc::clone(&engine_state)),
         Some(local_inflight_requests),
         Some(Arc::clone(&app_context.metrics)),
+        worker_http_client,
     ));
     let app_context = Arc::new(app_context);
     app_context.mark_ready();
@@ -164,7 +187,12 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&listen_addr)
         .await
         .with_context(|| format!("bind {listen_addr}"))?;
-    tracing::info!("listening on {listen_addr}");
+    let scheme = if inbound_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    tracing::info!(scheme, "listening on {listen_addr}");
     let grpc_listener = match config.server.grpc_port {
         Some(port) => {
             let grpc_addr = format!("{}:{port}", config.server.host);
@@ -176,7 +204,15 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
-    let outcome = serve(listener, grpc_listener, app_context, sigterm, sigint).await;
+    let outcome = serve(
+        listener,
+        grpc_listener,
+        inbound_tls,
+        app_context,
+        sigterm,
+        sigint,
+    )
+    .await;
 
     // Stop background tasks once the HTTP server has finished draining.
     discovery_handle.abort();
@@ -296,8 +332,11 @@ fn prefix_index_config(indexer: &KvIndexerEndpointConfig) -> PrefixIndexConfig {
     }
 }
 
-fn start_engine_state_monitor(config: &Config, use_external_indexer: bool) -> Arc<KvEventIndex> {
-    let http = worker_client(Duration::from_secs(2), config.server.worker_auth.clone());
+fn start_engine_state_monitor(
+    config: &Config,
+    use_external_indexer: bool,
+    http: reqwest::Client,
+) -> Arc<KvEventIndex> {
     if use_external_indexer {
         // External indexing still needs worker hash metadata and engine load, but no local KV tree.
         return KvEventIndex::new_metadata_only_with_http_and_oracle(http, BlockSizeOracle::new());
@@ -379,9 +418,12 @@ fn build_app_context(
 ) -> Result<AppContext> {
     let block_size_oracle = engine_state.block_size_oracle();
     let proxy = Arc::new(
-        Proxy::new(Duration::from_secs(config.proxy.request_timeout_secs))
-            .context("build proxy client")?
-            .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs)),
+        Proxy::new_with_worker_tls(
+            Duration::from_secs(config.proxy.request_timeout_secs),
+            &config.server.worker_tls,
+        )
+        .context("build proxy client")?
+        .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs)),
     );
 
     let mut app_context = AppContext::with_router_inflight_load(
@@ -456,9 +498,50 @@ struct ServeOutcome {
     inflight_drain_secs: Option<u64>,
 }
 
+/// Serve HTTP either in cleartext (retaining Axum's current h2c behavior) or
+/// with TLS. The TLS branch uses an indefinite graceful drain, matching Axum's
+/// existing drain semantics for long-lived inference streams.
+async fn serve_http<S>(
+    listener: TcpListener,
+    app: axum::Router,
+    tls: Option<RustlsConfig>,
+    shutdown: S,
+) -> Result<()>
+where
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
+    match tls {
+        Some(tls) => {
+            let listener = listener
+                .into_std()
+                .context("convert router TCP listener for HTTPS")?;
+            let handle = axum_server::Handle::new();
+            let server = axum_server::from_tcp_rustls(listener, tls)
+                .context("configure router HTTPS listener")?
+                .handle(handle.clone());
+            let shutdown_handle = handle.clone();
+            let shutdown_task = tokio::spawn(async move {
+                shutdown.await;
+                shutdown_handle.graceful_shutdown(None);
+            });
+            let result = server
+                .serve(app.into_make_service())
+                .await
+                .context("axum TLS serve");
+            shutdown_task.abort();
+            result
+        }
+        None => axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .context("axum serve"),
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     grpc_listener: Option<TcpListener>,
+    inbound_tls: Option<RustlsConfig>,
     app_context: Arc<AppContext>,
     sigterm: Signal,
     sigint: Signal,
@@ -485,14 +568,12 @@ async fn serve(
         })
     });
     let stop = grpc_stop.clone();
-    let mut result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal(sigterm, sigint, app_context, drain).await;
-            let _ = drain_tx.send(Some(Instant::now()));
-            stop.cancel();
-        })
-        .await
-        .context("axum serve");
+    let mut result = serve_http(listener, app, inbound_tls, async move {
+        shutdown_signal(sigterm, sigint, app_context, drain).await;
+        let _ = drain_tx.send(Some(Instant::now()));
+        stop.cancel();
+    })
+    .await;
     grpc_stop.cancel();
     if let Some(grpc) = grpc {
         let grpc_result = grpc
@@ -644,7 +725,152 @@ fn handle_further_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{extract::State, routing::get, Router};
     use clap::Parser;
+    use std::path::PathBuf;
+
+    #[derive(Clone)]
+    struct StreamGate {
+        started: Arc<tokio::sync::Mutex<Option<oneshot::Sender<()>>>>,
+        release: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    async fn gated_stream(State(gate): State<StreamGate>) -> axum::body::Body {
+        let started = gate
+            .started
+            .lock()
+            .await
+            .take()
+            .expect("single test request");
+        let release = gate
+            .release
+            .lock()
+            .await
+            .take()
+            .expect("single test request");
+        axum::body::Body::from_stream(futures::stream::once(async move {
+            let _ = started.send(());
+            let _ = release.await;
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"complete"))
+        }))
+    }
+
+    fn tls_fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tls")
+            .join(name)
+    }
+
+    #[tokio::test]
+    async fn https_listener_verifies_trust_and_drains_an_active_stream() {
+        let tls = RustlsConfig::from_pem_file(
+            tls_fixture("server-cert.pem"),
+            tls_fixture("server-key.pem"),
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gate = StreamGate {
+            started: Arc::new(tokio::sync::Mutex::new(Some(started_tx))),
+            release: Arc::new(tokio::sync::Mutex::new(Some(release_rx))),
+        };
+        let app = Router::new()
+            .route("/stream", get(gated_stream))
+            .with_state(gate);
+        let server = tokio::spawn(serve_http(listener, app, Some(tls), async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let url = format!("https://localhost:{}/stream", address.port());
+        let untrusted = reqwest::Client::new();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), untrusted.get(&url).send())
+                .await
+                .expect("untrusted TLS handshake must fail promptly")
+                .is_err(),
+            "a private test CA must not be trusted implicitly"
+        );
+
+        let ca =
+            reqwest::Certificate::from_pem(&std::fs::read(tls_fixture("ca.pem")).unwrap()).unwrap();
+        let trusted = reqwest::Client::builder()
+            .add_root_certificate(ca)
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), trusted.get(&url).send())
+            .await
+            .expect("trusted HTTPS request should connect")
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.version(), axum::http::Version::HTTP_2);
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let _ = shutdown_tx.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !server.is_finished(),
+            "shutdown must wait for the open response stream"
+        );
+        let _ = release_tx.send(());
+        let body = tokio::time::timeout(Duration::from_secs(2), response.bytes())
+            .await
+            .expect("active HTTPS stream should finish after release")
+            .unwrap();
+        assert_eq!(body.as_ref(), b"complete");
+        drop(trusted);
+        drop(untrusted);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("graceful HTTPS drain should finish after the stream closes")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plaintext_listener_path_remains_available_without_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let app = Router::new().route("/ready", get(|| async { "ready" }));
+        let server = tokio::spawn(serve_http(listener, app, None, async move {
+            let _ = shutdown_rx.await;
+        }));
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            reqwest::get(format!("http://{address}/ready")),
+        )
+        .await
+        .expect("plaintext listener should accept HTTP/1.1")
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ready");
+
+        let h2c_client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let h2c_response = h2c_client.get(format!("http://{address}/ready")).send();
+        let h2c_response = tokio::time::timeout(Duration::from_secs(2), h2c_response)
+            .await
+            .expect("plaintext listener should accept h2c prior knowledge")
+            .unwrap();
+        assert_eq!(h2c_response.status(), reqwest::StatusCode::OK);
+        assert_eq!(h2c_response.version(), axum::http::Version::HTTP_2);
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn prefix_index_config_preserves_router_limits() {
@@ -677,7 +903,16 @@ mod tests {
             Default::default(),
             Default::default(),
             start_local_inflight_tracker(&config).0,
-            &start_engine_state_monitor(&config, false),
+            &start_engine_state_monitor(
+                &config,
+                false,
+                worker_client_with_tls(
+                    Duration::from_secs(2),
+                    config.server.worker_auth.clone(),
+                    &config.server.worker_tls,
+                )
+                .unwrap(),
+            ),
             None,
         )
         .unwrap();
