@@ -507,6 +507,42 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime(
         assert expected in ldflags.split()
 
 
+def test_hip_pure_cpp_module_needs_no_gpu_probe(monkeypatch):
+    """On HIP, a module hipcc never compiles (`ngram_corpus`) must still key and
+    generate its build when the GPU architecture cannot be detected."""
+
+    def probe_fails():
+        raise RuntimeError("Cannot detect the ROCm architecture")
+
+    for module in (arch, toolchain, cache):
+        monkeypatch.setattr(module, "is_hip_runtime", lambda: True)
+        monkeypatch.setattr(module, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(arch, "rocm_gcn_arch_name", probe_fails)
+    monkeypatch.setattr(toolchain, "gpu_arch_name", probe_fails)
+    monkeypatch.setattr(
+        toolchain, "device_compiler_path", lambda: "/opt/rocm/bin/hipcc"
+    )
+    # Undecorated, so the HIP answers stay out of the process-wide caches.
+    for name in ("_target_tag", "_environment_fingerprint"):
+        monkeypatch.setattr(cache, name, getattr(cache, name).__wrapped__)
+
+    spec = _spec(
+        cpp_files=("/tmp/a.cpp",),
+        cpp_wrappers=(),
+        header_only=False,
+        cuda_cflags=tuple(arch.get_default_target_flags(with_device=False)),
+    )
+    assert not spec.has_device_code
+    build_file = ninja.generate(spec)
+    assert "--offload-arch" not in build_file
+    scope = cache.build_key_dir(
+        module_name=spec.module_name,
+        build_key=cache.compute_build_key(spec, build_file=build_file),
+        with_device=False,
+    )
+    assert scope.parent.parent.name == "hip_host"
+
+
 def test_generated_ninja_is_deterministic():
     spec = _spec(cuda_wrappers=(("run", "K::run"),))
     assert ninja.generate(spec) == ninja.generate(spec)
