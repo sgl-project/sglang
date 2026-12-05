@@ -70,6 +70,18 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         payload["dsv41_preprocess_backend"] = self.preprocess_backend
         return payload
 
+    def _patchify_images(self, images: list) -> list:
+        return [self._patchify_image(image) for image in images]
+
+    def _patchify_image(self, image):
+        if self.preprocess_backend == "gpu":
+            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
+            h = plan["height"] // plan["patch_size"]
+            w = plan["width"] // plan["patch_size"]
+            return patches, plan, h, w, lh, lw
+        patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        return patches, None, h, w, lh, lw
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
@@ -91,24 +103,18 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             )
         if ids.count(self.image_token_id) != len(base.images):
             raise ValueError("Image placeholders and images must match")
-        images = iter(base.images)
+        # One worker call per request; each await resumes after every ready request.
+        patchified = iter(
+            await asyncio.to_thread(self._patchify_images, base.images)
+            if base.images
+            else []
+        )
         tokens, items = [], []
         for token in ids:
             if token != self.image_token_id:
                 tokens.append(token)
                 continue
-            image = next(images)
-            plan = None
-            if self.preprocess_backend == "gpu":
-                patches, plan, lh, lw = await asyncio.to_thread(
-                    prepare_image_gpu, image, self.hf_config
-                )
-                h = plan["height"] // plan["patch_size"]
-                w = plan["width"] // plan["patch_size"]
-            else:
-                patches, h, w, lh, lw = await asyncio.to_thread(
-                    self.cpu_patchify, image, self.hf_config
-                )
+            patches, plan, h, w, lh, lw = next(patchified)
             if self.keep_mm_features_on_device:
                 patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
             metadata = {"n_vit_h": h, "n_vit_w": w}
