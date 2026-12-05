@@ -880,7 +880,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         """A prefetch hit the backend refused or the tree evicted must still load layer-wise at admission."""
         for unavailable in ("refused", "evicted"):
             with self.subTest(unavailable=unavailable):
-                cache, backend, req, allocator = self._fixture()
+                cache, backend, req, allocator = self._fixture(async_lookup=False)
                 if unavailable == "refused":
                     with patch.object(backend, "prefetch", return_value=None):
                         self._enqueue(cache, req)
