@@ -188,8 +188,9 @@ class TestGrpcSend(CustomTestCase):
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
-    def test_direct_embedding_reuses_combined_identity(self):
-        """A prefix-cache hit returns the embedding without re-encoding or rebuilding its key."""
+    def test_a_cached_image_is_not_encoded_again_beside_new_images(self):
+        """The embedding cache is keyed per image: an image seen before is not
+        re-encoded when it comes back in a different part, beside a new image."""
 
         async def run():
             encoder = MMEncoder.__new__(MMEncoder)
@@ -199,40 +200,43 @@ class TestEncoderCacheIdentity(CustomTestCase):
             encoder.preprocessor.model_type = encoder.model_type
             encoder.mm_cache = MultiModalStaticCache(4096)
             encoder.mm_cache_lock = asyncio.Lock()
-            features = torch.arange(32, dtype=torch.float32).reshape(16, 2)
             grids = torch.tensor([[1, 2, 4], [1, 4, 2]])
-            expected = torch.arange(8, dtype=torch.float32).reshape(4, 2)
-            forward = Mock(return_value=expected)
-            ctx = EncodeContext(
-                req_id="cache-key-test",
-                modality=Modality.IMAGE,
-                preprocess_result=EncoderPreprocessResult(
-                    mm_inputs={"pixel_values": features, "image_grid_thw": grids},
-                    grid_thw=grids,
-                    token_counts=[2, 2],
-                ),
-                get_feature_fn=forward,
-                mm_feature=features,
-                num_items=2,
-                items_per_req=[2],
-                aux_data={},
-                str_mm_hashes=None,
-                use_global_cache=False,
-                is_health_check=False,
+            # Two rows per image: every fourth patch of its eight.
+            forward = Mock(
+                side_effect=lambda items: torch.cat([i.feature[::4] for i in items])
             )
-            with patch.object(
-                MultiModalStaticCache,
-                "combine_hashes",
-                wraps=MultiModalStaticCache.combine_hashes,
-            ) as combine:
-                for _ in range(2):
-                    actual = await encoder._compute_direct_embedding(
-                        ctx, keep_on_gpu=False
-                    )
-                    torch.testing.assert_close(actual, expected)
-                self.assertEqual(combine.call_count, 2)
-            forward.assert_called_once()
-            self.assertEqual(len(encoder.mm_cache), 1)
+
+            def ctx(features):
+                return EncodeContext(
+                    req_id="cache-key-test",
+                    modality=Modality.IMAGE,
+                    preprocess_result=EncoderPreprocessResult(
+                        mm_inputs={"pixel_values": features, "image_grid_thw": grids},
+                        grid_thw=grids,
+                        token_counts=[2, 2],
+                    ),
+                    get_feature_fn=forward,
+                    mm_feature=features,
+                    num_items=2,
+                    items_per_req=[2],
+                    aux_data={},
+                    str_mm_hashes=None,
+                    use_global_cache=False,
+                    is_health_check=False,
+                )
+
+            first = torch.arange(32, dtype=torch.float32).reshape(16, 2)
+            second = torch.cat([first[:8], first[8:] + 100])
+            for features in (first, second):
+                actual = await encoder._compute_direct_embedding(
+                    ctx(features), keep_on_gpu=False
+                )
+                torch.testing.assert_close(actual, features[::4])
+            self.assertEqual(forward.call_count, 2)
+            self.assertEqual(
+                forward.call_args.args[0][0].feature.tolist(), second[8:].tolist()
+            )
+            self.assertEqual(len(encoder.mm_cache), 3)
 
         from sglang.srt.runtime_context import get_context
 

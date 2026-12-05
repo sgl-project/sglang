@@ -1733,37 +1733,22 @@ class MMEncoder:
         modality = ctx.modality
         modality_str = modality.name.lower()
         try:
-            mm_embedding = None
-            mm_hash = None
-
-            mm_items = self._build_model_mm_items(
-                ctx.mm_feature,
-                ctx.preprocess_result,
-                list(range(ctx.num_items)),
-                modality,
-            )
-
-            cache_hit = False
-            # The prefix cache hashes the whole request; a fused multi-request
-            # batch has no per-request key, so only N=1 contexts use it.
+            # Keys are per image, so an image is reused whichever part or
+            # fused batch it arrives in.
             use_mm_cache = (
                 get_mm().enable_prefix_mm_cache
                 and not ctx.is_health_check
                 and not keep_on_gpu
-                and len(ctx.items_per_req) == 1
             )
             if use_mm_cache:
-                for mm_item in mm_items:
-                    mm_item.set_pad_value()
-                mm_hashes = [mm_item.cache_key for mm_item in mm_items]
-                mm_hash = MultiModalStaticCache.combine_hashes(mm_hashes)
-                async with self.mm_cache_lock:
-                    mm_cache = self.mm_cache.get(mm_hashes, combined_hash=mm_hash)
-                    if mm_cache is not None:
-                        mm_embedding = mm_cache.embedding
-                        cache_hit = True
-
-            if mm_embedding is None:
+                mm_embedding = await self._encode_through_item_cache(ctx)
+            else:
+                mm_items = self._build_model_mm_items(
+                    ctx.mm_feature,
+                    ctx.preprocess_result,
+                    list(range(ctx.num_items)),
+                    modality,
+                )
                 forward_start = time.perf_counter()
                 with torch.inference_mode():
                     mm_embedding = _feature_rows(ctx.get_feature_fn(mm_items))
@@ -1773,49 +1758,7 @@ class MMEncoder:
                     encoder_metrics_collector.observe_model_forward(
                         time.perf_counter() - forward_start, modality=modality_str
                     )
-
-            try:
                 self._validate_embedding_token_count(ctx, mm_embedding)
-            except InternalError:
-                # Old releases could cache a malformed result before the
-                # outer validation ran. Do not make that entry permanently
-                # poison every request for the same media.
-                if cache_hit:
-                    async with self.mm_cache_lock:
-                        self.mm_cache.free(mm_hash, None)
-                raise
-
-            # Per-request cache hit metrics: tokens = embedding rows.
-            if use_mm_cache and encoder_metrics_collector is not None:
-                total_tokens = int(mm_embedding.shape[0])
-                hit_tokens = total_tokens if cache_hit else 0
-                encoder_metrics_collector.record_cache_tokens(
-                    hit_tokens, total_tokens, modality=modality_str
-                )
-                encoder_metrics_collector.record_cache_files(
-                    len(mm_items) if cache_hit else 0,
-                    len(mm_items),
-                    modality=modality_str,
-                )
-
-            if use_mm_cache:
-                async with self.mm_cache_lock:
-                    entries_before = len(self.mm_cache)
-                    already_present = self.mm_cache.has(mm_hash)
-                    inserted = self.mm_cache.set(
-                        mm_hash, EmbeddingResult(embedding=mm_embedding)
-                    )
-                    entries_after = len(self.mm_cache)
-                    if encoder_metrics_collector is not None:
-                        added = 0 if already_present else (1 if inserted else 0)
-                        evictions = max(0, added - (entries_after - entries_before))
-                        if evictions > 0:
-                            encoder_metrics_collector.inc_cache_evictions(
-                                modality=modality_str, count=evictions
-                            )
-                        encoder_metrics_collector.set_cache_state(
-                            self.mm_cache.current_size, entries_after
-                        )
 
             if (
                 not keep_on_gpu
@@ -1851,6 +1794,62 @@ class MMEncoder:
             raise BadRequestError(f"Bad request error: {str(e)}")
         except Exception as e:
             raise InternalError(f"Internal encoding error: {str(e)}")
+
+    async def _encode_through_item_cache(self, ctx: EncodeContext) -> torch.Tensor:
+        """Run the ViT only on the images missing from the per-image cache and
+        return every image's embedding, in order, on the CPU."""
+        modality_str = ctx.modality.name.lower()
+        hashes = self._calculate_hashes_from_features(
+            ctx.mm_feature, ctx.preprocess_result, ctx.modality
+        )
+        async with self.mm_cache_lock:
+            cached = [self.mm_cache.get_single(mm_hash) for mm_hash in hashes]
+        rows = [None if entry is None else entry.embedding for entry in cached]
+        missing = [index for index, row in enumerate(rows) if row is None]
+        if missing:
+            new_rows = self._encode_missing(
+                ctx.mm_feature,
+                ctx.preprocess_result,
+                missing,
+                ctx.modality,
+                ctx.get_feature_fn,
+            )
+            for index, row in zip(missing, new_rows):
+                rows[index] = row.cpu()
+        mm_embedding = torch.cat(rows)
+        self._validate_embedding_token_count(ctx, mm_embedding)
+
+        async with self.mm_cache_lock:
+            entries_before = len(self.mm_cache)
+            added = sum(
+                not self.mm_cache.has(hashes[index])
+                and self.mm_cache.set(
+                    hashes[index], EmbeddingResult(embedding=rows[index])
+                )
+                for index in missing
+            )
+            entries_after = len(self.mm_cache)
+        if encoder_metrics_collector is not None:
+            hit_rows = sum(
+                rows[index].shape[0]
+                for index in range(len(rows))
+                if index not in missing
+            )
+            encoder_metrics_collector.record_cache_tokens(
+                hit_rows, int(mm_embedding.shape[0]), modality=modality_str
+            )
+            encoder_metrics_collector.record_cache_files(
+                len(rows) - len(missing), len(rows), modality=modality_str
+            )
+            evictions = added - (entries_after - entries_before)
+            if evictions > 0:
+                encoder_metrics_collector.inc_cache_evictions(
+                    modality=modality_str, count=evictions
+                )
+            encoder_metrics_collector.set_cache_state(
+                self.mm_cache.current_size, entries_after
+            )
+        return mm_embedding
 
     async def _compute_embedding(
         self,
