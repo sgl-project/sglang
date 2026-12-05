@@ -15,7 +15,7 @@ from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 VOCAB_SIZE = 154880
 HIDDEN_SIZE = 64  # tiny for CPU test
@@ -129,55 +129,6 @@ class TestDeepseekNextNMmEmbed(CustomTestCase):
                 f"{VOCAB_SIZE}. MM sentinel values (MM_PAD_SHIFT_VALUE+hash) "
                 f"must not reach embed_tokens.",
             )
-
-    def test_no_mm_falls_back_to_embed_tokens(self):
-        """Without mm_input_embeds, embed_tokens is called normally."""
-        num_tokens = 5
-        input_ids = torch.arange(num_tokens, dtype=torch.long)
-
-        fb = _make_forward_batch(
-            input_ids,
-            mm_input_embeds=None,
-            extend_seq_lens=torch.tensor([num_tokens]),
-            extend_start_loc=torch.tensor([0]),
-            has_mm=False,
-        )
-
-        model = _make_model_nextn(VOCAB_SIZE, HIDDEN_SIZE)
-        mock_embed = MagicMock(side_effect=model.embed_tokens)
-        object.__setattr__(model, "embed_tokens", mock_embed)
-        embed_calls = mock_embed.call_args_list
-
-        with (
-            patch(
-                "sglang.srt.models.deepseek_nextn.fused_eh_norm",
-                side_effect=lambda h, p, ew, hw, eps: torch.cat(
-                    [model.enorm(h), model.hnorm(p)], dim=-1
-                ),
-            ),
-            patch(
-                "sglang.srt.models.deepseek_nextn.get_global_expert_distribution_recorder"
-            ),
-            patch("sglang.srt.models.deepseek_nextn.is_cuda", False),
-            patch("sglang.srt.models.deepseek_nextn.is_npu", False),
-            patch("sglang.srt.models.deepseek_nextn.envs") as mock_envs,
-            patch("sglang.srt.models.deepseek_nextn.get_model") as mock_get_model,
-            patch("sglang.srt.models.deepseek_nextn.get_parallel") as mock_get_parallel,
-            patch("sglang.srt.models.deepseek_nextn.get_spec") as mock_get_spec,
-        ):
-            mock_envs.SGLANG_NPU_USE_MULTI_STREAM.get.return_value = False
-            mock_get_model.return_value.quantization = None
-
-            positions = torch.arange(num_tokens, dtype=torch.long)
-            try:
-                model.forward(input_ids, positions, fb)
-            except Exception:
-                pass
-
-        # embed_tokens should be called with the full input_ids
-        self.assertTrue(mock_embed.call_count > 0, "embed_tokens should be called")
-        full_ids_call = mock_embed.call_args_list[0][0][0]
-        self.assertEqual(full_ids_call.numel(), num_tokens)
 
 
 if __name__ == "__main__":

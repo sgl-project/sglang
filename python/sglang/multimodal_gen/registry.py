@@ -37,6 +37,13 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
     FLUX3_IMAGE_NAME_PATTERNS,
     is_flux3_image_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
+    is_lingbot_vla2_package,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
+    PRAXIS_HF_PATHS,
+    is_praxis_package,
+)
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_MODEL_IDS,
     is_sensenova_u1_adapter_only_model,
@@ -187,16 +194,22 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "sana-video2": "SanaVideo2Pipeline",
     "sana_video2": "SanaVideo2Pipeline",
     "ming-image-0.1-design": "MingImagePipeline",
+    "ming-image-0.2-design-layer": "MingImagePipeline",
     "minimaxai/minimax-h3": "MiniMaxH3Pipeline",
     "minimax/minimax-h3": "MiniMaxH3Pipeline",
     "fastvideo/fastvideo-fasth3-8-step-v2": "FastH3Pipeline",
     "fastvideo/fastvideo-fasth3-omni-8-step-v1": "FastH3Pipeline",
     "openvdn/vdn-minimax-h3": "VDNH3Pipeline",
     "pika-labs/pika-h3-flex": "PikaH3FlexPipeline",
+    "lakonik/pi-h3": "PiH3Pipeline",
+    "sand-ai/magi-2-preview": "Magi2Pipeline",
+    "magi-2-preview": "Magi2Pipeline",
     "lerobot/pi05": "Pi05Pipeline",
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",
     "flux-3-action": "Flux3ActionPipeline",
+    "praxis-1-droid": "PraxisPipeline",
+    "praxis-1-yam": "PraxisPipeline",
     "herzogenhorn/f3-image-small": "Flux3ImagePipeline",
     **{pattern: "Flux3ImagePipeline" for pattern in FLUX3_IMAGE_NAME_PATTERNS},
     "hunyuan3d": "Hunyuan3D2Pipeline",
@@ -428,7 +441,8 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
 
 
 def has_registered_diffusion_model_path(model_path: str) -> bool:
-    _ensure_registry_initialized()
+    # Built-in model paths are registered by the configs, not the pipelines.
+    load_external_model_package()
     return (
         is_sensenova_u1_model(model_path)
         or _match_registered_hf_path(model_path) is not None
@@ -442,21 +456,28 @@ def _get_config_info(
     """
     Gets the ConfigInfo for a given model path using mappings and detectors.
     """
-    _ensure_registry_initialized()
+    load_external_model_package()
     all_model_hf_paths = sorted(_MODEL_HF_PATH_TO_NAME.keys(), key=len, reverse=True)
 
-    # 0. Explicit model_id override: match by short name
+    # 0. Explicit model_id override: match a complete repo ID or its short name
     if model_id is not None:
         model_id_lower = model_id.lower()
-        for registered_hf_id in all_model_hf_paths:
-            if get_model_short_name(registered_hf_id).lower() == model_id_lower:
-                logger.debug(
-                    f"Resolved model via explicit --model-id '{model_id}' → '{registered_hf_id}'."
-                )
-                return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[registered_hf_id])
+        matches = {
+            repo: config_id
+            for repo, config_id in _MODEL_HF_PATH_TO_NAME.items()
+            if model_id_lower in (repo.lower(), get_model_short_name(repo).lower())
+        }
+        # Mirrors can share a short name without making the config ambiguous.
+        config_ids = set(matches.values())
+        if len(config_ids) == 1:
+            return _CONFIG_REGISTRY[config_ids.pop()]
+        reason = (
+            f"is ambiguous (use one of: {', '.join(sorted(matches))})"
+            if matches
+            else "did not match any registered model"
+        )
         logger.warning(
-            f"--model-id '{model_id}' did not match any registered model; "
-            "falling back to automatic detection."
+            "--model-id '%s' %s; falling back to automatic detection.", model_id, reason
         )
 
     # SenseNova Hub IDs require an exact match, while local checkpoints are
@@ -469,6 +490,8 @@ def _get_config_info(
     # Local FLUX 3 Action exports are identified by their manifest, not their name.
     if is_flux3_action_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_ACTION_HF_PATHS[0]])
+    if is_praxis_package(model_path):
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[PRAXIS_HF_PATHS[0]])
     if is_flux3_image_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_IMAGE_HF_PATHS[0]])
 
@@ -629,9 +652,8 @@ def get_model_info(
         )
         return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
 
-    # For AUTO or SGLANG backend, try native implementation first
-    # 1. Discover all available pipeline classes and cache them
-    _ensure_registry_initialized()
+    # External packages can map checkpoints without a model_index.json.
+    load_external_model_package()
 
     # Detect quantized models and fallback to diffusers
     is_quantized = any(q in model_path.lower() for q in ["-4bit", "-awq", "-gptq"])
@@ -676,7 +698,7 @@ def get_model_info(
                 )
             return None
 
-    pipeline_cls = _PIPELINE_REGISTRY.get(pipeline_class_name)
+    pipeline_cls = get_pipeline_class(pipeline_class_name)
     if not pipeline_cls:
         if backend == Backend.AUTO:
             logger.warning(
@@ -731,8 +753,12 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "SenseNovaU1Pipeline"
     if is_flux3_action_package(model_path):
         return "Flux3ActionPipeline"
+    if is_praxis_package(model_path):
+        return "PraxisPipeline"
     if is_flux3_image_package(model_path):
         return "Flux3ImagePipeline"
+    if is_lingbot_vla2_package(model_path):
+        return "LingBotVLA2Pipeline"
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)

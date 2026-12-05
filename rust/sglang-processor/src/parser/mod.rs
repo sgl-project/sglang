@@ -25,7 +25,9 @@ use crate::think::ReasoningOptions;
 mod reasoning;
 mod tools;
 
-pub use self::reasoning::{ReasoningStreamSplitter, split_reasoning};
+pub use self::reasoning::{
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
+};
 pub use self::tools::{
     ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
     parse_tool_calls, tool_call_stream, tool_constraint,
@@ -706,7 +708,7 @@ mod tests {
     #[test]
     fn qwen_tool_calls_drop_split_terminal_special_tokens() {
         let events = futures::executor::block_on(
-            processor(Some("qwen25"), None, 1)
+            processor(Some("qwen"), None, 1)
                 .process_stream(stream::iter(vec![
                     chunk(
                         0,
@@ -730,7 +732,7 @@ mod tests {
     #[test]
     fn glm_tool_calls_drop_post_call_special_tokens() {
         let events = futures::executor::block_on(
-            processor(Some("glm45"), None, 1)
+            processor(Some("glm"), None, 1)
                 .process_stream(stream::iter(vec![
                     chunk(
                         0,

@@ -98,6 +98,7 @@ pub mod test_support {
             CoreConfig {
                 response_capacity: 1,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -107,6 +108,7 @@ pub mod test_support {
                 request_log: None,
                 peer_endpoints: Vec::new(),
                 generate_validator: None,
+                abort_hook: None,
             },
         );
         let app = app.layer(Extension(PreGenerateCore(core.clone())));
@@ -174,6 +176,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -183,6 +186,7 @@ mod tests {
                 request_log: None,
                 peer_endpoints: Vec::new(),
                 generate_validator: None,
+                abort_hook: None,
             },
         );
         let state = Arc::new(AppState {

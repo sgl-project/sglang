@@ -23,7 +23,9 @@ use crate::HttpLayer;
 use crate::message::config::RuntimeConfig;
 use crate::message::detok::DetokMsg;
 
-use super::threads::{frontend_cpu_set, join_all_with_timeout, pin_current, spawn_pool};
+use super::threads::{
+    ThreadPanics, frontend_cpu_set, join_all_with_timeout, pin_current, spawn_pool,
+};
 use crate::tokenizer_manager::channel::{
     FromSchedulerRx, FromSchedulerTx, ToSchedulerRx, ToSchedulerTx, from_scheduler, to_scheduler,
 };
@@ -36,8 +38,16 @@ use crate::{
 /// A pipeline stage that owns its channel handles + config and runs a blocking
 /// loop until its inbox closes.
 pub trait Runnable: Send + 'static {
+    /// Whether a panic ending this stage leaves the server unable to serve
+    /// any request, so that it is reported as a fatal failure (see
+    /// [`Runtime::wait_fatal_failure`]) rather than only failing health.
+    const FATAL_ON_PANIC: bool = false;
+
     fn run(self);
 }
+
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 /// Live runtime. Held by the pyo3 bridge; the Python boundary reads the `to_scheduler_rx` channel,
 /// and write to `from_scheduler_tx` channel. `request_shutdown` (also run on `Drop`) stops every stage.
@@ -50,12 +60,15 @@ pub struct Runtime {
     core: crate::api_server::handlers::CoreHandle,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Where the workers' panics are recorded, for health to read.
+    thread_panics: Arc<ThreadPanics>,
     /// The single shutdown sender.
     shutdown_tx: Mutex<Option<flume::Sender<()>>>,
-    /// Disconnects with `shutdown_tx`, ending a [`Runtime::wait_startup_failure`].
+    /// Disconnects with `shutdown_tx`, ending a [`Runtime::wait_fatal_failure`].
     shutdown_rx: flume::Receiver<()>,
-    /// The error of a failed startup warmup, sent at most once.
-    startup_failure_rx: flume::Receiver<String>,
+    /// A fatal failure (see [`Runtime::wait_fatal_failure`]); the first one
+    /// is kept.
+    fatal_failure_rx: flume::Receiver<String>,
     /// Set once the API listeners have closed and the drain's end is no
     /// longer held (see [`Runtime::hold_drain_end`]).
     listeners_closed: Arc<AtomicBool>,
@@ -131,7 +144,7 @@ impl Runtime {
         workers: usize,
     ) -> Result<(), String> {
         let ctx = Arc::new(
-            crate::multi_modality::worker::MmContext::new(spec)?
+            crate::multi_modality::worker::MmContext::new(spec, self.mm_wiring.tokenizer.clone())?
                 .with_limits(self.mm_wiring.limits.clone()),
         );
         self.spawn_mm_pool(workers, ctx);
@@ -154,27 +167,70 @@ impl Runtime {
         self.spawn_mm_pool(workers, ctx);
     }
 
+    /// The workers, and the processor's feature publishers
+    /// (`mm-publisher-{i}`, see `MmProcessor::feature_publishers`), likewise
+    /// unpinned.
     fn spawn_mm_pool(&self, workers: usize, ctx: Arc<crate::multi_modality::worker::MmContext>) {
+        use crate::multi_modality::worker::{
+            MM_PUBLISHER_POOL, MM_WORKER_POOL, MmPublisher, MmWorker,
+        };
         if !self.core.set_mm_processor(ctx.processor.clone()) {
             tracing::warn!("MM workers started again; admission keeps the first processor");
         }
+        let workers = workers.max(1);
         let mut threads = self.threads.lock().unwrap();
-        spawn_pool("mm-worker", None, workers.max(1), &mut threads, |_| {
-            crate::multi_modality::worker::MmWorker::new(
-                self.mm_wiring.mm_rx.clone(),
-                self.mm_wiring.tm_tx.clone(),
-                ctx.clone(),
-            )
+        let publishers = ctx.processor.feature_publishers();
+        let publish_tx = (publishers > 0).then(|| {
+            // A worker hands a request on without waiting unless each
+            // worker's last one still waits for a publisher.
+            let (publish_tx, publish_rx) = flume::bounded(workers);
+            spawn_pool(
+                MM_PUBLISHER_POOL,
+                None,
+                publishers,
+                &self.thread_panics,
+                &mut threads,
+                |_| {
+                    MmPublisher::new(
+                        publish_rx.clone(),
+                        self.mm_wiring.tm_tx.clone(),
+                        ctx.clone(),
+                        self.thread_panics.clone(),
+                    )
+                },
+            );
+            publish_tx
         });
+        spawn_pool(
+            MM_WORKER_POOL,
+            None,
+            workers,
+            &self.thread_panics,
+            &mut threads,
+            |_| {
+                let worker = MmWorker::new(
+                    self.mm_wiring.mm_rx.clone(),
+                    self.mm_wiring.tm_tx.clone(),
+                    ctx.clone(),
+                    self.thread_panics.clone(),
+                );
+                match &publish_tx {
+                    Some(publish_tx) => worker.publishing_to(publish_tx.clone()),
+                    None => worker,
+                }
+            },
+        );
     }
 
-    /// Block until the startup warmup fails, returning its error, or until
-    /// the runtime shuts down (`None`, whether the warmup succeeded, was
-    /// skipped, or never finished). The launching process takes the server
-    /// down on a failure, as Python's server does.
-    pub fn wait_startup_failure(&self) -> Option<String> {
+    /// Block until the server fails fatally, returning the error, or until
+    /// the runtime shuts down (`None`). A failure is a failed startup warmup,
+    /// or the panic of a stage the server cannot serve without (see
+    /// [`Runnable::FATAL_ON_PANIC`]). The launching process takes the server
+    /// down on a failure, as Python's server does after a failed warmup or a
+    /// crashed scheduler.
+    pub fn wait_fatal_failure(&self) -> Option<String> {
         flume::Selector::new()
-            .recv(&self.startup_failure_rx, |failure| failure.ok())
+            .recv(&self.fatal_failure_rx, |failure| failure.ok())
             .recv(&self.shutdown_rx, |_| None)
             .wait()
     }
@@ -184,6 +240,11 @@ impl Runtime {
     /// none is left in flight. `force` closes them without waiting.
     pub fn begin_drain(&self, force: bool) {
         self.core.begin_drain(force);
+    }
+
+    /// Python's `--warmups` finished (see [`CoreHandle::finish_custom_warmups`]).
+    pub fn finish_custom_warmups(&self) {
+        self.core.finish_custom_warmups();
     }
 
     /// Whether a drain has begun and every listener has since closed, its
@@ -332,8 +393,12 @@ fn notify_drained(name: &str) {
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
-    let (startup_failure_tx, startup_failure_rx) = flume::bounded::<String>(1);
+    let (fatal_failure_tx, fatal_failure_rx) = flume::bounded::<String>(1);
     let mut threads = Vec::new();
+    let panics = Arc::new(ThreadPanics::new(
+        cfg.server_args.metrics.as_ref(),
+        Some(fatal_failure_tx.clone()),
+    ));
     let cpus = frontend_cpu_set(&cfg);
     // Validated before anything is spawned, so a bad bucket list fails startup
     // cleanly.
@@ -348,6 +413,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
         to_scheduler(cfg.rust_server_args.to_scheduler_cap);
+    // Intake's generation push count, which `/v1/loads` reports against the
+    // scheduler's snapshot.
+    let pushed = to_scheduler_tx.pushed();
     let (from_scheduler_tx, from_scheduler_rx): (FromSchedulerTx, FromSchedulerRx) =
         from_scheduler(cfg.rust_server_args.from_scheduler_cap);
 
@@ -367,6 +435,16 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let (tx, rx) = flume::bounded::<DetokMsg>(cfg.rust_server_args.stage_channel_cap);
         detokenizer_tx.push(tx);
         detokenizer_rx.push(rx);
+    }
+
+    if let Some(metrics) = &metrics {
+        use crate::api_server::core::queue_len;
+        metrics.watch_queues(vec![
+            ("intake", queue_len(tok_manager_tx.downgrade())),
+            ("tokenizer", queue_len(tokenizer_tx.downgrade())),
+            ("mm", queue_len(mm_worker_tx.downgrade())),
+            ("scheduler", queue_len(to_scheduler_tx.downgrade())),
+        ]);
     }
 
     // Aborts get their own UNBOUNDED lane: on the bounded inbox they are dropped
@@ -395,6 +473,21 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     )?
     .map(Arc::new);
     let dyn_tokenizer = tokenizer.as_ref().map(|t| t.tokenizer().clone());
+    // Default: a real tokenizer decodes to text, with byte tables when they pass
+    // their startup check, which is slow too, so it also runs before the ports
+    // are bound. `None` (→ `Skip`, raw `output_ids`) only happens under
+    // `skip_tokenizer_init` — `load_tokenizer` rejects a non-skip server with no
+    // tokenizer.
+    let detokenizer_backend = match &dyn_tokenizer {
+        Some(t) => detokenizer::DetokenizerBackend::for_tokenizer(
+            t.clone(),
+            &cfg.server_args.tokenizer_path,
+            cfg.server_args.revision.as_deref(),
+            crate::tokenizer_manager::byte_tables::enabled(),
+        ),
+        None => detokenizer::DetokenizerBackend::Skip,
+    };
+    let mm_tokenizer = tokenizer.clone();
 
     // The potentially slow/fallible tokenizer load above happens before the
     // ports become visible. Own both sockets before starting any worker or
@@ -414,18 +507,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
-        // Default: a real tokenizer decodes to text. `None` (→ `Skip`, raw
-        // `output_ids`) only happens under `skip_tokenizer_init` —
-        // `load_tokenizer` rejects a non-skip server with no tokenizer.
-        let backend = match &dyn_tokenizer {
-            Some(t) => detokenizer::DetokenizerBackend::Dynamo(t.clone()),
-            None => detokenizer::DetokenizerBackend::Skip,
-        };
+        let backend = detokenizer_backend;
         // Each shard owns its receiver outright (one consumer per shard), so the
         // owned `detok_rx` Vec is moved out element-by-element via the iterator.
         let count = detokenizer_rx.len();
         let mut detokenizer_rxs = detokenizer_rx.into_iter();
-        spawn_pool("detokenizer", cpus, count, &mut threads, |i| {
+        spawn_pool("detokenizer", cpus, count, &panics, &mut threads, |i| {
             detokenizer::DetokenizerWorker::new(
                 i,
                 detokenizer_rxs.next().unwrap(),
@@ -444,15 +531,17 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // Workers share the MPMC inbox (`tok_rx`) and the read-only backend, so
         // each gets a cheap clone of both.
         spawn_pool(
-            "tokenizer",
+            tokenizer::TOKENIZER_POOL,
             cpus,
             cfg.server_args.tokenizer_worker_num,
+            &panics,
             &mut threads,
             |_i| {
                 tokenizer::TokenizerWorker::new(
                     tokenizer_rx.clone(),
                     tok_manager_tx.clone(),
                     tokenizer.clone(),
+                    panics.clone(),
                 )
             },
         );
@@ -470,7 +559,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let mut from_scheduler_rx = Some(from_scheduler_rx); // moved into the single worker
         let activity = response_activity.clone();
         let shutdown_rx = shutdown_rx.clone();
-        spawn_pool("from-scheduler", cpus, 1, &mut threads, |_| {
+        spawn_pool("from-scheduler", cpus, 1, &panics, &mut threads, |_| {
             tokenizer_manager::from_scheduler::Dispatcher::new(
                 from_scheduler_rx.take().unwrap(),
                 senders.clone(),
@@ -479,6 +568,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             )
         });
     }
+
+    let local_mm =
+        cfg.server_args.model_is_multimodal() && !cfg.server_args.external_encoder_handoff;
 
     // --- TokenizerManager to_scheduler loop ---
     {
@@ -492,12 +584,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // tokenizer/detok pools — lifts that ceiling.
         let limits = tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args);
         let mm = tokenizer_manager::to_scheduler::MmDispatch {
-            enabled: cfg.server_args.model_is_multimodal(),
+            enabled: local_mm,
             tx: mm_worker_tx,
         };
         let mut parts = Some((tok_manager_rx, to_scheduler_tx)); // moved into the single worker
         let shutdown_rx = shutdown_rx.clone();
-        spawn_pool("to-scheduler", cpus, 1, &mut threads, |_| {
+        spawn_pool("to-scheduler", cpus, 1, &panics, &mut threads, |_| {
             let (tok_manager_rx, to_scheduler_tx) = parts.take().unwrap();
             tokenizer_manager::to_scheduler::Intake::new(
                 tok_manager_rx,
@@ -519,10 +611,11 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         crate::api_server::handlers::CoreConfig {
             response_capacity: cfg.rust_server_args.stage_channel_cap,
             response_activity: response_activity.clone(),
+            thread_panics: panics.clone(),
             startup_ready: cfg.server_args.skip_server_warmup,
             is_disaggregation: cfg.server_args.is_disaggregation(),
             mm_limits: cfg.server_args.limit_mm_data_per_request.clone(),
-            multimodal: cfg.server_args.model_is_multimodal(),
+            multimodal: local_mm,
             peer_endpoints: crate::api_server::core::peer_endpoints(
                 &cfg.server_args.deployment_info,
                 cfg.server_args.deployment_info.dp_rank.unwrap_or(0),
@@ -533,9 +626,14 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             metrics,
             request_log: crate::api_server::core::RequestLog::from_server_args(&cfg.server_args)?,
             generate_validator: cfg.generate_validator.clone(),
+            abort_hook: cfg.abort_hook.clone(),
         },
     );
     core.set_graceful_close_timeout(cfg.rust_server_args.graceful_close_timeout);
+    core.set_pushed_counters(pushed);
+    if cfg.server_args.custom_warmups_pending {
+        core.hold_for_custom_warmups();
+    }
 
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
     let listeners_closed = Arc::new(AtomicBool::new(false));
@@ -560,7 +658,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let grpc_server = grpc_listener.map(|listener| {
             let service = api_server::grpc::service::GrpcService::new(
                 core.clone(),
-                &cfg.server_args,
+                cfg.server_args.clone(),
                 hicache_manager.clone(),
             );
             (listener, service)
@@ -586,7 +684,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         http_layer,
                         cfg.generate_hook.clone(),
                         shutdown_rx.clone(),
-                        startup_failure_tx,
+                        fatal_failure_tx,
                         hicache_manager,
                         tokenizer.clone(),
                     );
@@ -640,12 +738,14 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             mm_rx: mm_worker_rx,
             tm_tx: tok_manager_tx,
             limits: tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args),
+            tokenizer: mm_tokenizer,
         },
         core,
         threads: Mutex::new(threads),
+        thread_panics: panics,
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         shutdown_rx,
-        startup_failure_rx,
+        fatal_failure_rx,
         listeners_closed,
         own_listeners_closed,
         drain_end_gate,
@@ -685,6 +785,7 @@ mod tests {
             server_args: Arc::new(test_server_args()),
             generate_hook: None,
             generate_validator: None,
+            abort_hook: None,
             server_info_state_keys: Vec::new(),
         }
     }
@@ -1223,6 +1324,7 @@ mod tests {
             server_args: Arc::new(server_args),
             generate_hook: None,
             generate_validator: None,
+            abort_hook: None,
             server_info_state_keys: Vec::new(),
         };
         // Bind is synchronous in `start`, so the port is already accepting.
@@ -1373,6 +1475,7 @@ mod tests {
             server_args: Arc::new(server_args),
             generate_hook: None,
             generate_validator: None,
+            abort_hook: None,
             server_info_state_keys: Vec::new(),
         };
         let rt = start(cfg, None).expect("start runtime");
@@ -1450,6 +1553,7 @@ mod tests {
             server_args: Arc::new(server_args),
             generate_hook: None,
             generate_validator: None,
+            abort_hook: None,
             server_info_state_keys: Vec::new(),
         };
         let rt = start(cfg, None).expect("start runtime");
@@ -1559,6 +1663,183 @@ mod tests {
                     "{response}"
                 );
             }
+            rt.request_shutdown();
+        }
+    }
+
+    /// A panic the only MM worker catches around one request fails only that
+    /// request: it is answered with a 500 at once, counted in the pool's
+    /// `request` series, and health stays 200. The worker goes on, so the
+    /// next request through it reaches the scheduler and completes, and a
+    /// drain is not held open.
+    #[test]
+    fn mm_request_panic_fails_only_that_request() {
+        use crate::multi_modality::encoded::MmEncodedEntry;
+        use crate::multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        /// Panics on its first request; an empty result after that.
+        #[derive(Default)]
+        struct PanicsOnce(AtomicBool);
+        impl MmProcessor for PanicsOnce {
+            fn process(
+                &self,
+                input_ids: crate::message::types::TokenIds,
+                _mm: crate::message::request::MmData,
+            ) -> Result<MmProcessOutput, MediaError> {
+                if !self.0.swap(true, Ordering::SeqCst) {
+                    panic!("injected MM worker panic");
+                }
+                Ok(MmProcessOutput {
+                    input_ids,
+                    result: MmEncodedEntry {
+                        items: Vec::new(),
+                        token_ids: None,
+                        mrope: None,
+                    },
+                    extension: None,
+                })
+            }
+        }
+        let panics = crate::api_server::core::ExtensionCounter::register(
+            "sglang:frontend_thread_panics_total",
+            "",
+        );
+        let series = |kind| [("thread_pool", "mm-worker"), ("kind", kind)];
+
+        let (addr, _) = free_loopback_addrs();
+        let mut cfg = test_config(addr, None);
+        let mut server_args = test_server_args();
+        server_args.model_config.is_multimodal = true;
+        cfg.server_args = Arc::new(server_args);
+        let rt = start(cfg, None).expect("start runtime");
+        rt.start_mm_workers_with_processor(Arc::new(PanicsOnce::default()), 1, false);
+        let before = panics
+            .value(&series("request"))
+            .expect("series created at zero");
+        let deaths_before = panics.value(&series("thread_death"));
+        let stop = &AtomicBool::new(false);
+        let ring = &rt.from_scheduler_tx;
+        std::thread::scope(|scope| {
+            // Scheduler output keeps moving, so the deep probe passes unless
+            // health is failed. Bounded, so a failed assertion cannot hang.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            scope.spawn(move || {
+                while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    ring.push(crate::message::response::frame_health_ack());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let health = read_response(send_http(addr, "GET", "/health", ""));
+            assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+            let generate = |rid: &str| {
+                format!(
+                    r#"{{"rid":"{rid}","input_ids":[1,2,3],"image_data":"data:image/png;base64,AAAA"}}"#
+                )
+            };
+            let started = Instant::now();
+            let response = read_response(send_http(addr, "POST", "/generate", &generate("bad")));
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert!(response.contains("panicked"), "{response}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            // Recorded before the 500 is sent.
+            assert_eq!(panics.value(&series("request")), Some(before + 1));
+            assert_eq!(panics.value(&series("thread_death")), deaths_before);
+
+            // The same worker serves the next request: it reaches the
+            // scheduler ring (behind the startup GC freeze and the probe).
+            let good = send_http(addr, "POST", "/generate", &generate("good"));
+            let rid = loop {
+                assert!(
+                    rt.to_scheduler_rx.wait(Duration::from_secs(5)),
+                    "the request after the panic never reached the scheduler"
+                );
+                let found = rt
+                    .to_scheduler_rx
+                    .drain(16)
+                    .into_iter()
+                    .find_map(|request| {
+                        let header = rmpv::decode::read_value(&mut &request.header[..]).ok()?;
+                        let rid = header.as_array()?.get(1)?.as_str()?;
+                        rid.starts_with("good").then(|| rid.to_owned())
+                    });
+                if let Some(rid) = found {
+                    break rid;
+                }
+            };
+            assert!(rt.from_scheduler_tx.push(terminal_token_frame(rid, &[7])));
+            let response = read_response(good);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+            assert!(
+                rt.fatal_failure_rx.is_empty(),
+                "a request panic is not fatal"
+            );
+            for path in ["/health", "/health_generate"] {
+                let response = read_response(send_http(addr, "GET", path, ""));
+                assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+
+        rt.begin_drain(false);
+        wait_drain_complete(&rt);
+        assert_eq!(
+            rt.core.drain_force_reason(),
+            None,
+            "the drain was not forced"
+        );
+        rt.request_shutdown();
+    }
+
+    /// A panic in a stage the server cannot serve without (intake, or the
+    /// scheduler-output dispatcher) is also a fatal failure naming the thread,
+    /// for the launching process to take the server down at once.
+    #[test]
+    fn singleton_stage_panic_is_a_fatal_failure() {
+        use crate::tokenizer_manager::from_scheduler::DISPATCH_TAG_TEST_PANIC;
+        use crate::tokenizer_manager::to_scheduler::TEST_PANIC_RID;
+        use std::time::{Duration, Instant};
+
+        let panics = crate::api_server::core::ExtensionCounter::register(
+            "sglang:frontend_thread_panics_total",
+            "",
+        );
+        for stage in ["to-scheduler", "from-scheduler"] {
+            let (addr, _) = free_loopback_addrs();
+            let rt = start(test_config(addr, None), None).expect("start runtime");
+            let series = [("thread_pool", stage), ("kind", "thread_death")];
+            let before = panics.value(&series).expect("series created at zero");
+            let _request = if stage == "to-scheduler" {
+                let body = format!(r#"{{"rid":"{TEST_PANIC_RID}","input_ids":[1]}}"#);
+                Some(send_http(addr, "POST", "/generate", &body))
+            } else {
+                let frame = bytes::Bytes::from_static(&[DISPATCH_TAG_TEST_PANIC]);
+                assert!(rt.from_scheduler_tx.push(frame));
+                None
+            };
+            let failure = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| rt.wait_fatal_failure());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !waiter.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !waiter.is_finished() {
+                    // Unblocks the wait: nothing was reported.
+                    rt.request_shutdown();
+                }
+                waiter.join().unwrap()
+            });
+            let failure = failure.unwrap_or_else(|| panic!("{stage}: no fatal failure"));
+            assert!(
+                failure.starts_with(&format!("frontend thread {stage}-0 panicked: injected")),
+                "{failure}"
+            );
+            assert_eq!(panics.value(&series), Some(before + 1), "{stage}");
+            let health = read_response(send_http(addr, "GET", "/health_generate", ""));
+            assert!(health.starts_with("HTTP/1.1 503"), "{stage}: {health}");
             rt.request_shutdown();
         }
     }
@@ -1858,6 +2139,7 @@ mod tests {
             server_args: Arc::new(server_args),
             generate_hook: None,
             generate_validator: None,
+            abort_hook: None,
             server_info_state_keys: Vec::new(),
         };
         let err = match start(cfg, None) {
@@ -1906,7 +2188,7 @@ mod tests {
         );
     }
 
-    /// A startup warmup the scheduler fails reaches `wait_startup_failure`,
+    /// A startup warmup the scheduler fails reaches `wait_fatal_failure`,
     /// which the launching process turns into Python's teardown; the health
     /// endpoint never reports the server ready.
     #[test]
@@ -1920,7 +2202,7 @@ mod tests {
         let rt = start(cfg, None).expect("start runtime");
         fail_warmup(&rt);
         let failure = std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| rt.wait_startup_failure());
+            let waiter = scope.spawn(|| rt.wait_fatal_failure());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !waiter.is_finished() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1954,7 +2236,32 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         rt.request_shutdown();
-        assert_eq!(rt.wait_startup_failure(), None);
+        assert_eq!(rt.wait_fatal_failure(), None);
+    }
+
+    /// With `custom_warmups_pending`, the server is not serving and freezes no
+    /// garbage collector until Python reports its `--warmups` finished, as
+    /// Python freezes only after them, with or without a startup warmup.
+    #[test]
+    fn custom_warmups_hold_health_and_the_gc_freeze() {
+        let (http_addr, _) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, None);
+        cfg.server_args = Arc::new(ServerArgs {
+            custom_warmups_pending: true,
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime");
+        assert!(rt.core.is_ready(), "the startup warmup is skipped");
+        assert!(!rt.core.is_serving());
+        assert!(
+            !rt.to_scheduler_rx
+                .wait(std::time::Duration::from_millis(200)),
+            "froze GC before the custom warmups finished"
+        );
+        rt.finish_custom_warmups();
+        assert!(rt.core.is_serving());
+        take_startup_freeze_gc(&rt);
+        rt.request_shutdown();
     }
 
     /// End to end over the configured socket: the generated api.v1 client
@@ -2180,5 +2487,360 @@ mod tests {
         );
         assert!(std::net::TcpStream::connect(http_addr).is_err());
         assert!(std::net::TcpStream::connect(grpc_addr).is_err());
+    }
+
+    /// With metrics on, the runtime exports each stage queue's depth from the
+    /// start.
+    #[test]
+    fn runtime_exports_its_queue_depths() {
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("runtime-queues-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (addr, _) = free_loopback_addrs();
+        let mut cfg = test_config(addr, None);
+        cfg.server_args = Arc::new(ServerArgs {
+            metrics: Some(crate::message::config::MetricsConfig::for_dir(&dir)),
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        let metrics = Arc::clone(rt.core.metrics().unwrap());
+        let depths = || {
+            ["intake", "tokenizer", "mm", "scheduler"].map(|stage| {
+                metrics.exported(&format!(
+                    r#"sglang:frontend_queue_depth{{stage="{stage}"}}"#
+                ))
+            })
+        };
+        assert_eq!(depths(), [Some(0.0); 4]);
+        // No scheduler drains the ring here, so the request stays queued.
+        let _waiting = send_http(addr, "POST", "/generate", r#"{"input_ids":[1,2,3]}"#);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while depths()[3] != Some(1.0) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(depths(), [Some(0.0), Some(0.0), Some(0.0), Some(1.0)]);
+        rt.request_shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every abort by rid reaches the package's abort hook, from each entry:
+    /// `/abort_request`, an abort another DP rank's listener relays
+    /// (`/internal/peer`), and the gRPC `Abort`. An `abort_all` or an empty
+    /// rid names no request, and does not.
+    #[test]
+    fn every_abort_by_rid_reaches_the_abort_hook() {
+        use crate::message::ids::Rid;
+        use crate::message::io_struct::{AbortReq, ControlRequest};
+        use std::io::Write;
+
+        #[derive(Debug, Default)]
+        struct Named(Mutex<Vec<String>>);
+        impl crate::AbortHook for Named {
+            fn named_abort(&self, rid: &str) {
+                self.0.lock().unwrap().push(rid.to_owned());
+            }
+        }
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let named = Arc::new(Named::default());
+        let mut server_args = test_server_args();
+        // The listener table names this listener, so its relay route serves
+        // the requests that present its token.
+        server_args.deployment_info.rust_server_endpoints =
+            vec![crate::message::config::RustServerEndpoint {
+                dp_rank: 0,
+                endpoint: format!("http://{http_addr}"),
+                peer_token: Some("own-token".into()),
+            }];
+        let cfg = RuntimeConfig {
+            abort_hook: Some(named.clone()),
+            server_args: Arc::new(server_args),
+            ..test_config(http_addr, Some(grpc_addr))
+        };
+        let rt = start(cfg, None).expect("start runtime");
+        for body in [
+            r#"{"rid":"http"}"#,
+            r#"{"rid":""}"#,
+            r#"{"rid":"all","abort_all":true}"#,
+        ] {
+            let response = read_response(send_http(http_addr, "POST", "/abort_request", body));
+            assert!(response.starts_with("HTTP/1.1 200"), "{body}: {response}");
+        }
+        for abort in [
+            AbortReq::new("relayed".into(), false),
+            AbortReq::new(Rid::new().to_string(), true),
+        ] {
+            let body = ControlRequest::AbortReq(abort).encode().unwrap();
+            let mut conn = std::net::TcpStream::connect(http_addr).unwrap();
+            write!(
+                conn,
+                "POST /internal/peer HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\
+                 x-sglang-peer-token: own-token\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            conn.write_all(&body).unwrap();
+            // The reply body is msgpack.
+            let mut response = Vec::new();
+            std::io::Read::read_to_end(&mut conn, &mut response).unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+        }
+        let client_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        client_runtime.block_on(async {
+            let mut client = connect_grpc(grpc_addr).await;
+            for (rid, abort_all) in [("grpc", false), ("", true)] {
+                let request = proto::AbortRequest {
+                    rid: rid.into(),
+                    abort_all,
+                };
+                client.abort(request).await.expect("Abort RPC");
+            }
+        });
+        assert_eq!(*named.0.lock().unwrap(), ["http", "relayed", "grpc"]);
+        rt.request_shutdown();
+    }
+
+    /// The connection window `h2c_config` sets: not hyper's default (1 MiB),
+    /// and under the server's 1 MiB stream window, so a client sees it.
+    const H2C_CONNECTION_WINDOW: usize = 512 * 1024;
+
+    /// The test runtime config with `--enable-http2`, a stream limit of 7 and
+    /// a connection window of `H2C_CONNECTION_WINDOW`, and with
+    /// `--incremental-streaming-output`, so a stream sends every scheduler
+    /// output as its own event rather than merging a backlog into one.
+    fn h2c_config(http_addr: std::net::SocketAddr) -> RuntimeConfig {
+        RuntimeConfig {
+            server_args: Arc::new(ServerArgs {
+                http2: Some(crate::message::config::Http2Config {
+                    max_concurrent_streams: 7,
+                    initial_connection_window_size: H2C_CONNECTION_WINDOW as u32,
+                }),
+                incremental_streaming_output: true,
+                ..test_server_args()
+            }),
+            ..test_config(http_addr, None)
+        }
+    }
+
+    /// An h2c (prior knowledge) client on a fresh connection, driven by
+    /// `client_rt`. Its send buffer is past the server's windows, so the
+    /// capacity it sees is what the server granted.
+    fn h2c_client(
+        client_rt: &tokio::runtime::Runtime,
+        addr: std::net::SocketAddr,
+    ) -> h2::client::SendRequest<bytes::Bytes> {
+        client_rt.block_on(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let (client, connection) = h2::client::Builder::new()
+                .max_send_buffer_size(4 * 1024 * 1024)
+                .handshake(tcp)
+                .await
+                .expect("h2 handshake");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client.ready().await.expect("h2 client ready")
+        })
+    }
+
+    /// POST `body` to `/generate` on a new stream: the response and the
+    /// request's send half, whose reset cancels the stream.
+    fn h2c_generate(
+        client: &mut h2::client::SendRequest<bytes::Bytes>,
+        body: &str,
+    ) -> (h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>) {
+        let request = http::Request::post("http://t/generate")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let (response, mut stream) = client.send_request(request, false).expect("send request");
+        stream
+            .send_data(bytes::Bytes::copy_from_slice(body.as_bytes()), true)
+            .expect("send body");
+        (response, stream)
+    }
+
+    /// A response's status and whole body.
+    async fn h2c_read(response: h2::client::ResponseFuture) -> (u16, String) {
+        let response = response.await.expect("h2 response");
+        let status = response.status().as_u16();
+        let mut body = response.into_body();
+        let mut text = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.expect("h2 body");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            text.extend_from_slice(&chunk);
+        }
+        (status, String::from_utf8(text).unwrap())
+    }
+
+    /// With `--enable-http2` the listener serves h2c beside HTTP/1.1 on the
+    /// same port, as Python's Granian server does: it advertises the
+    /// configured stream limit and connection window, and a unary generation
+    /// and a stream of many small events (one DATA frame each) complete over
+    /// HTTP/2.
+    #[test]
+    fn h2c_serves_generation_beside_http1() {
+        let (addr, _) = free_loopback_addrs();
+        let rt = start(h2c_config(addr), None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        let client_rt = tokio::runtime::Runtime::new().unwrap();
+        let mut client = h2c_client(&client_rt, addr);
+
+        let (response, _stream) = h2c_generate(
+            &mut client,
+            r#"{"input_ids":[1,2,3],"sampling_params":{"max_new_tokens":8}}"#,
+        );
+        let response = client_rt.spawn(h2c_read(response));
+        let rid = next_scheduler_rid(&rt);
+        assert!(rt.from_scheduler_tx.push(terminal_token_frame(rid, &[9])));
+        let (status, body) = client_rt.block_on(response).unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("[9]"), "{body}");
+        assert_eq!(client.current_max_send_streams(), 7);
+
+        let (response, _stream) = h2c_generate(
+            &mut client,
+            r#"{"input_ids":[1,2,3],"stream":true,"sampling_params":{"max_new_tokens":512}}"#,
+        );
+        let response = client_rt.spawn(h2c_read(response));
+        let rid = next_scheduler_rid(&rt);
+        for token in 0..300 {
+            assert!(
+                rt.from_scheduler_tx
+                    .push(token_frame(rid.clone(), &[token], false))
+            );
+        }
+        assert!(rt.from_scheduler_tx.push(terminal_token_frame(rid, &[300])));
+        let (status, body) = client_rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), response).await
+            })
+            .expect("the stream never ended")
+            .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let events = body
+            .strip_suffix("data: [DONE]\n\n")
+            .unwrap_or_else(|| panic!("stream cut: {body}"))
+            .split_terminator("\n\n")
+            .map(|event| {
+                let data = event.strip_prefix("data: ").expect("a data event");
+                serde_json::from_str::<serde_json::Value>(data).unwrap()["output_ids"].clone()
+            })
+            .collect::<Vec<_>>();
+        // One event per output, each with its one token.
+        let expected = (0..=300).map(|token| serde_json::json!([token]));
+        assert!(events.into_iter().eq(expected), "{body}");
+
+        // A request body may take the whole connection window, no more. A
+        // fresh connection, so no earlier body holds part of it.
+        let mut client = h2c_client(&client_rt, addr);
+        let request = http::Request::post("http://t/generate")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let (_response, mut stream) = client.send_request(request, false).unwrap();
+        stream.reserve_capacity(2 * H2C_CONNECTION_WINDOW);
+        client_rt.block_on(async {
+            let granted = async {
+                while stream.capacity() < H2C_CONNECTION_WINDOW {
+                    std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                        .await
+                        .expect("capacity")
+                        .expect("h2 capacity");
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), granted)
+                .await
+                .expect("the connection window was never granted");
+            // Anything past the window would have come with it.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+        assert_eq!(stream.capacity(), H2C_CONNECTION_WINDOW);
+        stream.send_reset(h2::Reason::CANCEL);
+
+        let response = read_response(send_http(addr, "GET", "/model_info", ""));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        rt.request_shutdown();
+    }
+
+    /// A client's RST_STREAM aborts its request, as a hang-up does over
+    /// HTTP/1.1: mid-stream, and before a unary request has its response.
+    #[test]
+    fn h2c_stream_reset_aborts_the_request() {
+        let (addr, _) = free_loopback_addrs();
+        let rt = start(h2c_config(addr), None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        let client_rt = tokio::runtime::Runtime::new().unwrap();
+        let mut client = h2c_client(&client_rt, addr);
+        for streaming in [true, false] {
+            let (response, mut stream) = h2c_generate(
+                &mut client,
+                &format!(
+                    r#"{{"input_ids":[1,2,3],"stream":{streaming},"sampling_params":{{"max_new_tokens":8}}}}"#
+                ),
+            );
+            let rid = next_scheduler_rid(&rt);
+            // Held until the reset, so the stream stays open.
+            let _body = streaming.then(|| {
+                assert!(
+                    rt.from_scheduler_tx
+                        .push(token_frame(rid.clone(), &[7], false))
+                );
+                client_rt.block_on(async {
+                    let response = response.await.expect("h2 response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    let mut body = response.into_body();
+                    body.data().await.expect("first event").expect("h2 body");
+                    body
+                })
+            });
+            stream.send_reset(h2::Reason::CANCEL);
+            assert!(
+                rt.to_scheduler_rx.wait(std::time::Duration::from_secs(5)),
+                "streaming={streaming}: no abort after the stream reset"
+            );
+            let abort = rt.to_scheduler_rx.drain(1);
+            let header = rmpv::decode::read_value(&mut &abort[0].header[..]).unwrap();
+            assert_eq!(
+                header[0].as_str(),
+                Some("AbortReq"),
+                "streaming={streaming}"
+            );
+            assert_eq!(
+                header[1].as_str(),
+                Some(rid.as_str()),
+                "streaming={streaming}"
+            );
+        }
+        rt.request_shutdown();
+    }
+
+    /// Without `--enable-http2` the listener speaks HTTP/1.1 only, as
+    /// Python's uvicorn server does: an h2c client gets no response.
+    #[test]
+    fn http2_is_refused_without_the_flag() {
+        let (addr, _) = free_loopback_addrs();
+        let rt = start(test_config(addr, None), None).expect("start runtime");
+        let client_rt = tokio::runtime::Runtime::new().unwrap();
+        // The server may close the connection at any step past the preface.
+        let response = client_rt.block_on(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let (client, connection) = h2::client::handshake(tcp).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let mut client = client.ready().await?;
+            let request = http::Request::get("http://t/model_info").body(()).unwrap();
+            let (response, _stream) = client.send_request(request, true)?;
+            response.await
+        });
+        assert!(response.is_err(), "{response:?}");
+        rt.request_shutdown();
     }
 }

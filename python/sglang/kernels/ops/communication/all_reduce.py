@@ -9,7 +9,6 @@ from tvm_ffi import Module
 
 from sglang.kernels.jit.utils import (
     cache_once,
-    cuda_stubs_dir,
     empty_sentinel,
     is_arch_support_pdl,
     lazy_register_class,
@@ -24,16 +23,9 @@ class AllReduceAlgo(enum.Enum):
     TWO_SHOT_PUSH = enum.auto()
     ONE_SHOT_PULL = enum.auto()
     TWO_SHOT_PULL = enum.auto()
-    # ROCm gfx1250 DPX only: pair reduce-scatter, cross-SoC 2shot_push, pair
-    # all-gather; run by CustomAllReduceV2 over its pair and cross planes
-    HIER_2SHOT_PUSH = enum.auto()
 
     def is_push(self) -> bool:
-        return self in (
-            AllReduceAlgo.ONE_SHOT_PUSH,
-            AllReduceAlgo.TWO_SHOT_PUSH,
-            AllReduceAlgo.HIER_2SHOT_PUSH,
-        )
+        return self in (AllReduceAlgo.ONE_SHOT_PUSH, AllReduceAlgo.TWO_SHOT_PUSH)
 
     @property
     def algo_name(self) -> str:
@@ -45,7 +37,6 @@ _ALGO_NAMES = {
     AllReduceAlgo.TWO_SHOT_PUSH: "2shot_push",
     AllReduceAlgo.ONE_SHOT_PULL: "1shot_pull",
     AllReduceAlgo.TWO_SHOT_PULL: "2shot_pull",
-    AllReduceAlgo.HIER_2SHOT_PUSH: "hier_2shot_push",
 }
 
 if TYPE_CHECKING:
@@ -213,7 +204,6 @@ class Communicator(tvm_ffi.Object):
 def _init_ipc_manager() -> None:
     module = load_jit(
         "cuda_ipc",
-        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
         cuda_files=["distributed/ipc.cuh"],
         cuda_wrappers=[("register_once", "register_ipc_manager")],
     )
@@ -241,11 +231,24 @@ SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 @cache_once
 def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
+    flags = []
+    if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
+        "gfx1250"
+    ):
+        wrappers.append(("all_reduce_inbox", f"AllReduceKernel<{args}>::run_inbox"))
+        wrappers.append(
+            ("all_gather_inbox", f"AllReduceKernel<{args}>::run_all_gather_inbox")
+        )
+        # Applies to the whole module: the inbox kernels' scalar arguments go to
+        # SGPRs; kernels whose first argument is a struct compile as before.
+        flags = ["-mllvm", "--amdgpu-kernarg-preload-count=32"]
     return load_jit(
         "custom_all_reduce",
         *args,
         cuda_files=["distributed/custom_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"AllReduceKernel<{args}>::run")],
+        cuda_wrappers=wrappers,
+        extra_cuda_cflags=flags,
     )
 
 
@@ -262,25 +265,6 @@ def custom_all_reduce(
     result = module.all_reduce(comm, input, algo.algo_name, graph_params, use_multicast)
     # Already a torch.Tensor once tvm-ffi loads torch's DLPack exchange API;
     # re-wrapping it is a pure round trip (~15 us per call on GB300).
-    if isinstance(result, torch.Tensor):
-        return result
-    return torch.from_dlpack(result)
-
-
-@debug_kernel_api
-def custom_pair_stage(
-    comm: Communicator, input: torch.Tensor, *, all_gather: bool
-) -> torch.Tensor:
-    """One half of a 2-rank 2shot_push over a pair plane (ROCm only).
-
-    Reduce-scatter takes the full tensor and returns this rank's reduced half
-    (half ``comm.rank``); all-gather takes that half and returns the full
-    tensor, flattened.
-    """
-    assert comm.world_size == 2, comm.world_size
-    module = get_all_reduce_module(input.dtype, 2)
-    algo = "pair_all_gather" if all_gather else "pair_reduce_scatter"
-    result = module.all_reduce(comm, input, algo, None, False)
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)

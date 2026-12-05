@@ -23,11 +23,18 @@ if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 2
+MEGAKERNEL_API_VERSION = 4
 
 # the sglang.srt.plugins entry point that registers the specs
 ENTRY_POINT = "nvidia_megakernel"
 FLAG = "--enable-nvidia-megakernel"
+# The EAGLE draft graph runners run a draft model's capture check (Step); a draft
+# spec that serves steps can require it
+EAGLE_DRAFT_CAPTURE_CHECK = True
+# The variables of Requirements.env that the flag sets to the spec's value when they
+# are unset, at argument resolution: SGLang reads each only when a model is built, in
+# the model processes started after it. A value the user set is kept and checked.
+FLAG_SETS_ENV = frozenset({"SGLANG_ENABLE_EMBED_REPLICATION"})
 
 
 class Feature(enum.Enum):
@@ -69,7 +76,8 @@ class Requirements(msgspec.Struct, frozen=True):
     server_args: Mapping[str, frozenset] = {}
     # an HF config field -> the value the kernels are built for
     hf_config: Mapping[str, Any] = {}
-    # an SGLang environment variable in envs -> its required value
+    # an SGLang environment variable in envs -> its required value (the flag sets one
+    # in FLAG_SETS_ENV that is unset)
     env: Mapping[str, Any] = {}
 
 
@@ -103,7 +111,14 @@ class Step(msgspec.Struct, frozen=True):
     mode is one of:
       "decode"        – autoregressive single-token decode; runs in a CUDA graph.
       "target_verify" – speculative-decoding target verify; runs in a CUDA graph.
-      "prefill"       – context prefill; runs eagerly (never captured in a graph).
+      "prefill"       – context prefill; runs eagerly. With prefill_graph its
+                        transformer body may be captured (SupportsPrefillBody).
+      "draft_decode", "draft_extend" – a draft spec's EAGLE draft steps.
+
+    A draft spec's steps may be off its width grid (an EAGLE draft decode step has
+    one row a request); the dispatch does not check rows against the widths. The
+    capture check of a draft model runs once, when the first of its EAGLE draft
+    graph runners has captured every batch size.
     """
 
     mode: str
@@ -163,211 +178,11 @@ class ShardedLogitsView(msgspec.Struct, frozen=True):
 LocalKeysFn = Callable[[ShardedLogitsView], Optional[torch.Tensor]]
 
 
-class VerifyLogitsView(Protocol):
-    """The mutable logits fields consumed by the stock verifier.
-
-    If verification gathers a full vocabulary, it writes the full tensor back to
-    ``next_token_logits`` and clears ``next_token_logits_vocab_shard`` in place.
-    """
-
-    next_token_logits: torch.Tensor
-    next_token_logits_vocab_shard: Optional[VocabShardView]
-
-
-class GrammarMaskView(Protocol):
-    def apply(self, logits: torch.Tensor) -> None:
-        """Mask ``logits`` in place."""
-
-
-class VerifyTreeView(msgspec.Struct, frozen=True):
-    """Borrowed tree topology and proposal tensors for one verify."""
-
-    draft_tokens: torch.Tensor
-    draft_probabilities: Optional[torch.Tensor]
-    retrieve_index: torch.Tensor
-    next_child: torch.Tensor
-    next_sibling: torch.Tensor
-    custom_mask: Optional[torch.Tensor]
-    positions: Optional[torch.Tensor]
-    tokens_per_request: int
-    max_depth: int
-    topk: int
-
-    # Compatibility names used by the stock verifier. They are properties rather
-    # than stored fields, so the frozen public view stays exact.
-    @property
-    def draft_token(self) -> torch.Tensor:
-        return self.draft_tokens
-
-    @property
-    def draft_probs(self) -> Optional[torch.Tensor]:
-        return self.draft_probabilities
-
-    @property
-    def retrieve_next_token(self) -> torch.Tensor:
-        return self.next_child
-
-    @property
-    def retrieve_next_sibling(self) -> torch.Tensor:
-        return self.next_sibling
-
-    @property
-    def draft_token_num(self) -> int:
-        return self.tokens_per_request
-
-    @property
-    def max_tree_depth(self) -> int:
-        return self.max_depth
-
-    @property
-    def tree_topk(self) -> int:
-        return self.topk
-
-
-class VerifySamplingView(msgspec.Struct, frozen=True):
-    """Borrowed model-independent sampling tensors and resolved host flags."""
-
-    sequence_lengths: torch.Tensor
-    temperatures: torch.Tensor
-    top_ks: torch.Tensor
-    top_ps: torch.Tensor
-    min_ps: torch.Tensor
-    additive_penalties: Optional[torch.Tensor]
-    scaling_penalties: Optional[torch.Tensor]
-    logit_bias: Optional[torch.Tensor]
-    sampling_seed: Optional[torch.Tensor]
-    is_all_greedy: bool
-    need_top_k_sampling: bool
-    need_top_p_sampling: bool
-    need_min_p_sampling: bool
-    watermark_keys: Optional[torch.Tensor]
-    watermark_context_windows: Optional[torch.Tensor]
-    watermark_enabled: Optional[torch.Tensor]
-    has_watermark_candidates: bool
-    max_top_k: Optional[int]
-    device: torch.device
-
-    @property
-    def acc_additive_penalties(self) -> Optional[torch.Tensor]:
-        return self.additive_penalties
-
-    @property
-    def acc_scaling_penalties(self) -> Optional[torch.Tensor]:
-        return self.scaling_penalties
-
-
-class WatermarkStateView(Protocol):
-    """The watermark operations used during speculative verification."""
-
-    def context_windows(self, sampling: VerifySamplingView) -> torch.Tensor: ...
-
-    def speculative_contexts(
-        self,
-        req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        custom_mask: torch.Tensor,
-        positions: torch.Tensor,
-        draft_token_num: int,
-        full_mask: bool,
-        context_windows: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-    def force_speculative(
-        self,
-        logits: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        contexts: torch.Tensor,
-        context_lengths: torch.Tensor,
-        sampling_info: VerifySamplingView,
-        draft_token_num: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-    def force_speculative_from_tree(
-        self,
-        logits: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        custom_mask: torch.Tensor,
-        positions: torch.Tensor,
-        sampling_info: VerifySamplingView,
-        draft_token_num: int,
-        full_mask: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-    def record_speculative(
-        self,
-        req_pool_indices: torch.Tensor,
-        context_hashes: torch.Tensor,
-        selected: torch.Tensor,
-        accept_index: torch.Tensor,
-        accept_lens: torch.Tensor,
-    ) -> None: ...
-
-
-class PostVerifyIO(msgspec.Struct, frozen=True):
-    """Borrowed inputs for target-side speculative acceptance and sampling.
-
-    The runtime owns every object in this view. A hook may use them for the current
-    call but must not retain references after it returns.
-    """
-
-    logits: VerifyLogitsView
-    verify_tree: VerifyTreeView
-    sampling: VerifySamplingView
-    grammar_mask: Optional[GrammarMaskView]
-    watermark: Optional[WatermarkStateView]
-    watermark_full_mask: bool
-    request_pool_indices: torch.Tensor
-    return_logprob: bool
-    is_idle: bool
-    simulated_accept_length: Optional[torch.Tensor]
-    simulated_accept_length_rng: Optional[torch.Generator]
-    sparse_target_max_top_k: Optional[int]
-    sparse_bonus_argmax: bool
-
-    # Compatibility names used by the stock verifier.
-    @property
-    def seq_lens(self) -> torch.Tensor:
-        return self.sampling.sequence_lengths
-
-    @property
-    def sampling_info(self) -> VerifySamplingView:
-        return self.sampling
-
-    @property
-    def req_pool_indices(self) -> torch.Tensor:
-        return self.request_pool_indices
-
-    @property
-    def device(self) -> torch.device:
-        return self.sampling.device
-
-
-class PostVerifyOutput(msgspec.Struct, frozen=True):
-    """Runtime-consumed results valid until this round's graph slot is reused."""
-
-    token_ids: torch.Tensor
-    accepted_lengths: torch.Tensor
-    accepted_indices: torch.Tensor
-
-
-VerifyRunner = Callable[[PostVerifyIO, LocalKeysFn], PostVerifyOutput]
-
-
-class PostVerifyStrategy(msgspec.Struct, frozen=True):
-    """Runtime verifier plus the provider-replaceable local key builder."""
-
-    run: VerifyRunner
-    local_keys: LocalKeysFn
-
-    def __call__(self, io: PostVerifyIO) -> PostVerifyOutput:
-        return self.run(io, self.local_keys)
-
-
 class SpeculativeRuntimeHooks(msgspec.Struct, frozen=True):
-    """The provider-adjustable strategy around speculative verification."""
+    """The provider-adjustable policy of speculative verification: the local key
+    builder the target verify reduces vocabulary shards with."""
 
-    post_verify: PostVerifyStrategy
+    local_keys: LocalKeysFn
 
 
 HooksFactory = Callable[[SpeculativeRuntimeHooks], SpeculativeRuntimeHooks]
@@ -396,6 +211,11 @@ class BuiltMegakernel(Protocol):
     SGLang component calls once with its own buffers: like draft_sampler, they return
     bs -> None (SGLang's code at that batch size) or the step to run there, and every
     rank must serve the same sizes. A draft's begin_draft_round is called as it is.
+    A draft's optional draft_step_fold(*, batch_size, num_steps) runs before each
+    topk-1 EAGLE draft graph is captured and returns None or a fold whose
+    finalize(logits, positions, draft_tokens, column, mrope_positions) replaces the
+    greedy chain's top-1 postprocess and M-RoPE + 1, returning (topk_p, topk_index);
+    the round's draft forwards see it as ForwardBatch.draft_step_fold.
     The entries a built object offers must agree on every rank.
 
     A built object may also offer graph_variants: None, or a mapping from a
@@ -412,8 +232,7 @@ class BuiltMegakernel(Protocol):
     when it provides no factory. A target's factory receives SGLang's stock bundle
     and returns a bundle. SGLang selects it only under the independent
     runtime-optimization master switch and otherwise keeps the caller's stock
-    strategies unchanged. A provider may replace only the local key builder within
-    post-verify; the runtime runner remains authoritative.
+    hooks unchanged.
     """
 
     widths: tuple[int, ...]  # the rows it built, possibly fewer than requested
@@ -447,6 +266,7 @@ ENTRIES = (
     "draft_loop",
     "draft_extend",
     "begin_draft_round",
+    "draft_step_fold",
 )
 # The graph runners a built object's graph_variants may key: the target's verify
 # graphs, the EAGLE draft graphs and the EAGLE draft-extend graphs
@@ -454,100 +274,93 @@ GRAPH_VARIANT_RUNNERS = ("target_verify", "draft_loop", "draft_extend")
 
 
 @runtime_checkable
-class SupportsDraftAux(Protocol):
-    """A DFlash draft spec that writes the target's context into the draft KV cache.
-
-    draft_aux issues collectives: every TP rank calls it in program order.
+class SupportsPrefillBody(Protocol):
+    """A build running a prefill's transformer body (the layer module's forward),
+    which breakable prefill graphs capture per token bucket. plan_body is host-only
+    like plan; forward_body takes and returns what the layer module's forward does.
     """
 
-    draft_aux_rows: tuple[int, ...]
+    def plan_body(
+        self, input_ids: Any, forward_batch: Any, *args: Any, **kwargs: Any
+    ) -> Optional[Step]: ...
 
-    def draft_aux(self, **kwargs: Any) -> None: ...
+    def forward_body(
+        self, step: Step, original: Callable, *args: Any, **kwargs: Any
+    ) -> Any: ...
+
+    def linear_prefill_graph_seqs(self, backend: Any) -> Optional[int]:
+        """Asked by a linear backend whose own chain cannot be captured: the most
+        sequences a bucket holds when this body runs the extend core in the graph on
+        tables of its own, or None to keep the layers' graph breaks."""
+
+    def refill_prefill_graph(self, metadata: Any, forward_batch: Any) -> None:
+        """Before a bucket's capture and each replay, after the backend filled its
+        per-bucket metadata: refill this body's own tables for that bucket."""
+
+
+class RecurrentCommitIO(msgspec.Struct, frozen=True):
+    """One chain verify's accepted recurrent state, per request ([bs] tensors). The
+    slots are the verify's resolved ones: the request table may name others."""
+
+    state_slots: torch.Tensor
+    track_slots: Optional[torch.Tensor]
+    request_rows: torch.Tensor
+    accept_lens: torch.Tensor  # including the bonus token
+    last_step: torch.Tensor
+    track_steps: Optional[torch.Tensor]
+    draft_token_num: int
+    src_indices_raw: Optional[torch.Tensor]
 
 
 @runtime_checkable
-class SupportsDraftSelectorHead(Protocol):
-    """A DFlash selector draft spec whose forward also proposes the draft block.
+class SupportsStateSlotReset(Protocol):
+    """A target build keeping recurrent state of its own beside the state pool,
+    allocated in its prepare and charged to the pool's budget per slot and per
+    request-table row. reset_state_slots(slots, request_rows) runs on the forward
+    stream before each target extend and when a slot is newly bound. False flags
+    drop the per-draft SSM scratch, decode-time checkpoints and host backups."""
 
-    attach_draft_head runs once on every TP rank, before any draft forward or capture.
-    """
+    state_bytes_per_slot: int
+    state_bytes_per_request_row: int
+    keeps_draft_ssm: bool
+    tracks_decode_state: bool
+    backs_up_state: bool
 
-    draft_head_requests: tuple[int, ...]
-    draft_head_sampling: bool
-
-    def attach_draft_head(self, **kwargs: Any) -> tuple: ...
-
-    def stage_draft_head_sampling(self, **kwargs: Any) -> None: ...
-
-
-@runtime_checkable
-class SupportsDraftEmbed(Protocol):
-    """A DFlash draft spec that embeds the draft block from its token ids itself.
-
-    attach_draft_embed runs once on every TP rank, before any draft forward or capture.
-    """
-
-    draft_embed_requests: tuple[int, ...]
-
-    def attach_draft_embed(self, **kwargs: Any) -> None: ...
+    def reset_state_slots(
+        self, slots: torch.Tensor, request_rows: torch.Tensor
+    ) -> None: ...
 
 
 @runtime_checkable
-class SupportsKdaCommit(Protocol):
-    """A target spec that commits the KDA state after a chain verify in one launch.
+class SupportsRecurrentCommit(Protocol):
+    """A target build committing a chain verify's recurrent state on the current
+    stream. True: SGLang commits only its per-request side states (PLE); False:
+    SGLang commits as without it. Capturable: no collective or host sync."""
 
-    kda_commit returns False, launching nothing, when off; SGLang then commits itself.
-    """
-
-    def kda_commit(self, **kwargs: Any) -> bool: ...
-
-
-@runtime_checkable
-class SupportsDraftAccept(Protocol):
-    """A DFlash draft spec that runs the greedy verify accept itself.
-
-    draft_accept issues a collective: every TP rank calls it in program order.
-    """
-
-    draft_accept_requests: tuple[int, ...]
-
-    def attach_draft_accept(self, **kwargs: Any) -> None: ...
-
-    def draft_accept(self, **kwargs: Any) -> None: ...
+    def commit_recurrent_state(self, io: RecurrentCommitIO) -> bool: ...
 
 
 @runtime_checkable
-class SupportsRank0Broadcast(Protocol):
-    """A target spec that broadcasts rank 0's DFLASH sampled-accept result on device.
+class SupportsDFlashRuntime(Protocol):
+    """A target build that runs the DFLASH decode round itself.
 
-    rank0_broadcast overwrites its args in place, or returns False when off; it is a
-    collective, so every rank calls it in the same order.
+    dflash_runtime is the "module:attribute" path of its runtime class, which SGLang
+    imports only when every TP rank names the same and binds to the DFLASH worker
+    (sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding); "" keeps SGLang's
+    round.
     """
 
-    def rank0_broadcast(self, accept_len: Any, bonus: Any) -> bool: ...
+    dflash_runtime: str
 
 
 @runtime_checkable
-class SupportsSampledAccept(Protocol):
-    """A target spec that runs the DFLASH sampled accept on vocab-sharded verify logits.
+class SupportsDecodeTensorEntry(Protocol):
+    """A build whose decode steps SGLang runs through a tensor entry.
 
-    sampled_accept returns rank 0's decision on every rank; these are collectives, so
-    every rank calls them in the same order.
+    tensor_binding_kind names the host adapter (binding.TENSOR_ENTRY_KINDS); 0 is none.
     """
 
-    def prepare_sampled_accept(
-        self,
-        *,
-        vocab_size: int,
-        softcap: Any,
-        shard_width: int,
-        seed: int,
-        topk: int = 16,
-    ) -> bool: ...
-
-    def sampled_accept_fits(self, requests: int, logits: Any = None) -> bool: ...
-
-    def sampled_accept(self, **kwargs: Any) -> Any: ...
+    tensor_binding_kind: int
 
 
 class MegakernelSpec(msgspec.Struct, frozen=True):
@@ -579,6 +392,10 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     tensor_verify_build: Optional[Callable[[Any, float], BuiltMegakernel]] = None
     # Pool preparation after allocation and before any forward or graph capture.
     prepare: Optional[Callable[[BuiltMegakernel, PreparationView], None]] = None
+    # A key of binding.BINDING_KINDS; empty picks the binding by architecture.
+    binding: str = ""
+    # The build offers SupportsPrefillBody.
+    prefill_graph: bool = False
 
 
 # HF architecture -> the "module:attribute" path of its spec

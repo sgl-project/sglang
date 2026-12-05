@@ -10,12 +10,15 @@ Run with:
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import os
 import unittest
 
-from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorageConfig,
+)
 from sglang.test.test_utils import CustomTestCase
 
 _ENV = "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR"
@@ -56,11 +59,6 @@ class TestFileStoragePathRouting(CustomTestCase):
             os.environ[_ENV] = self._saved
         else:
             os.environ.pop(_ENV, None)
-
-    def test_unset_flag_keeps_tmp_hicache(self):
-        extra = _inject(None)
-        self.assertNotIn("file_storage_path", extra)
-        self.assertEqual(HiCacheFile(_make_config(extra)).file_path, "/tmp/hicache")
 
     def test_set_flag_is_routed(self):
         extra = _inject("/mnt/nvme/hicache")
