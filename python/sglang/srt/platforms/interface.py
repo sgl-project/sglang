@@ -12,6 +12,7 @@ Out-of-tree platforms register via setuptools entry_points under the
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Type
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
+    from sglang.srt.managers import schedule_batch
     from sglang.srt.managers.io_struct import ProfileReq
     from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
         BaseBreakableGraphBackend,
@@ -259,6 +261,39 @@ class SRTPlatform(DeviceMixin):
     ) -> Optional[Callable[..., torch.Tensor]]:
         """Return a platform implementation for speculative KV-cache locations."""
         return None
+
+    def get_spec_decode_alloc_fn(self) -> Optional[Callable[..., bool]]:
+        """Return a speculative decode KV allocation function, or None for core.
+
+        The function receives ``tree_cache`` and ``req_to_token_pool`` as
+        positional arguments and the remaining ``alloc_for_spec_decode`` arguments
+        as keywords. Called only when tokens are needed. True means all requested
+        slots are allocated, host free lists are updated, and ``req_to_token`` will
+        be written before a forward reads it, eagerly or in the next forward.
+
+        None from this getter or False from the function uses core allocation and
+        its out-of-memory handling. Before declining, the platform may evict tree
+        cache entries or compact and sort free lists as core allocation would.
+        It must not reserve or consume slots for this step, write this step's
+        ``req_to_token`` entries, or defer slot reservations or row writes. Cleanup
+        must leave host accounting and surviving cache entries valid for core.
+
+        A handled call bypasses HiSparse logical-only allocation. The function
+        must decline when ``batch.hisparse_coordinator`` is set. Core always
+        updates each request's allocated length.
+        """
+        return None
+
+    def swa_eviction_scope(
+        self, batch: schedule_batch.ScheduleBatch
+    ) -> contextlib.AbstractContextManager:
+        """Return a scope around ``ScheduleBatch.maybe_evict_swa``'s free group.
+
+        A platform can mark these frees for execution in the batch's next forward.
+        Host page accounting must stay exact. Deferred device work must run in
+        issue order before any later reader or writer of those pages.
+        """
+        return contextlib.nullcontext()
 
     def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:
         """Return a worker class replacing the built-in one, or None to keep it.

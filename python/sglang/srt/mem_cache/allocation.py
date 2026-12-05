@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.common import (
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
 from sglang.srt.utils import (
     is_cpu,
@@ -963,7 +964,22 @@ def alloc_for_spec_decode(
             "(get_decode_ahead) and its page rounding."
         )
 
-    if num_needed_tokens > 0:
+    platform_alloc = (
+        current_platform.get_spec_decode_alloc_fn() if num_needed_tokens > 0 else None
+    )
+    handled = platform_alloc is not None and platform_alloc(
+        tree_cache,
+        req_to_token_pool,
+        reqs=reqs,
+        req_pool_indices=req_pool_indices,
+        cur_kv_lens=cur_kv_lens,
+        cur_kv_lens_cpu=cur_kv_lens_cpu,
+        nxt_kv_lens=nxt_kv_lens,
+        nxt_kv_lens_cpu=nxt_kv_lens_cpu,
+        num_needed_tokens=num_needed_tokens,
+        batch=batch,
+    )
+    if num_needed_tokens > 0 and not handled:
         if tree_cache.token_to_kv_pool_allocator.page_size == 1:
             out_cache_loc = alloc_token_slots(tree_cache, num_needed_tokens)
         else:

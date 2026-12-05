@@ -91,6 +91,7 @@ from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_t
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
@@ -2042,66 +2043,67 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             window_evict_due, window_interval = self._window_eviction_trigger(
                 eviction_interval
             )
-            self.token_to_kv_pool_allocator.free_group_begin()
-            for idx, req in enumerate(self.reqs):
-                if self.forward_mode.is_decode():
-                    # In overlap scheduler, we cannot evict swa when
-                    # req.decode_batch_idx == 0 since the prev extend batch is
-                    # still running. `_window_eviction_trigger` owns the rest.
-                    if (
-                        req.decode_batch_idx >= 1
-                        and req.kv.holds_kv
-                        and window_evict_due(req)
-                    ):
-                        # Each window rechecks its own cursor against
-                        # ``window_interval``.
-                        self._evict_swa(
-                            req, req.seqlen - 1, eviction_interval=window_interval
-                        )
-
-                    # Past the retain window the request no longer reads its prefill's
-                    # SWA; release that part of the tree lock so SWA LRU can reclaim it.
-                    if release_leaf_lock and (
-                        several_windows or req.decode_batch_idx >= retain_window
-                    ):
-                        self.tree_cache.release_swa_prefix_lock(req)
-                elif (
-                    self.forward_mode.is_extend()
-                    and not self.tree_cache.supports_prefix_sharing()
-                ):
-                    pre_len = self.prefix_lens[idx]
-                    if get_schedule().launches_before_result:
-                        # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
-                        if req.extend_batch_idx < 2:
-                            continue
-                        else:
-                            pre_len = (
-                                pre_len - get_schedule().chunked_prefill_size
-                                if get_schedule().chunked_prefill_size > 0
-                                else pre_len
+            with current_platform.swa_eviction_scope(self):
+                self.token_to_kv_pool_allocator.free_group_begin()
+                for idx, req in enumerate(self.reqs):
+                    if self.forward_mode.is_decode():
+                        # In overlap scheduler, we cannot evict swa when
+                        # req.decode_batch_idx == 0 since the prev extend batch is
+                        # still running. `_window_eviction_trigger` owns the rest.
+                        if (
+                            req.decode_batch_idx >= 1
+                            and req.kv.holds_kv
+                            and window_evict_due(req)
+                        ):
+                            # Each window rechecks its own cursor against
+                            # ``window_interval``.
+                            self._evict_swa(
+                                req, req.seqlen - 1, eviction_interval=window_interval
                             )
+
+                        # Past the retain window the request no longer reads its prefill's
+                        # SWA; release that part of the tree lock so SWA LRU can reclaim it.
+                        if release_leaf_lock and (
+                            several_windows or req.decode_batch_idx >= retain_window
+                        ):
+                            self.tree_cache.release_swa_prefix_lock(req)
+                    elif (
+                        self.forward_mode.is_extend()
+                        and not self.tree_cache.supports_prefix_sharing()
+                    ):
+                        pre_len = self.prefix_lens[idx]
+                        if get_schedule().launches_before_result:
+                            # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
+                            if req.extend_batch_idx < 2:
+                                continue
+                            else:
+                                pre_len = (
+                                    pre_len - get_schedule().chunked_prefill_size
+                                    if get_schedule().chunked_prefill_size > 0
+                                    else pre_len
+                                )
+                                self._evict_swa(req, pre_len)
+                        else:
                             self._evict_swa(req, pre_len)
-                    else:
+                    elif (
+                        self.forward_mode.is_extend()
+                        and req.kv.holds_kv
+                        and req.session is not None
+                        and req.session.streaming
+                    ):
+                        # A streaming session chunk extends the session's own row on a
+                        # prefix-sharing cache; it retires SWA behind the window as decode
+                        # does, otherwise a long session holds every SWA row it wrote and
+                        # concurrent sessions exhaust the SWA pool. Later chunks of a plain
+                        # chunked prefill also hold their row but keep their SWA until
+                        # decode. Under overlap the previous extend of this row may still
+                        # be in flight.
+                        pre_len = self.prefix_lens[idx]
+                        chunk = get_schedule().chunked_prefill_size
+                        if get_schedule().launches_before_result and chunk > 0:
+                            pre_len -= chunk
                         self._evict_swa(req, pre_len)
-                elif (
-                    self.forward_mode.is_extend()
-                    and req.kv.holds_kv
-                    and req.session is not None
-                    and req.session.streaming
-                ):
-                    # A streaming session chunk extends the session's own row on a
-                    # prefix-sharing cache; it retires SWA behind the window as decode
-                    # does, otherwise a long session holds every SWA row it wrote and
-                    # concurrent sessions exhaust the SWA pool. Later chunks of a plain
-                    # chunked prefill also hold their row but keep their SWA until
-                    # decode. Under overlap the previous extend of this row may still
-                    # be in flight.
-                    pre_len = self.prefix_lens[idx]
-                    chunk = get_schedule().chunked_prefill_size
-                    if get_schedule().launches_before_result and chunk > 0:
-                        pre_len -= chunk
-                    self._evict_swa(req, pre_len)
-            self.token_to_kv_pool_allocator.free_group_end()
+                self.token_to_kv_pool_allocator.free_group_end()
 
     def _evict_swa(self, req: Req, pre_len: int, *, eviction_interval: int = 1):
         assert self.tree_cache.supports_swa(), "prefix cache must support swa"
