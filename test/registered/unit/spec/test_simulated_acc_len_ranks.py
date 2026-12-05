@@ -40,6 +40,7 @@ def _dflash_draw(monkeypatch):
         _selector_sample=None,
         _tp_sync=SimpleNamespace(sync=lambda site, tensor: None),
         _use_triton_accept_bonus=False,
+        _verify_argmax=lambda logits: torch.argmax(logits, dim=-1),
         _simulated_acc_len_rng=simulated_acc_len_generator(17),
         block_size=4,
     )
