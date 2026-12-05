@@ -7,6 +7,7 @@ import copy
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.fields.schedule import DEFAULT_MAX_PREFILL_TOKENS
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -27,14 +28,43 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
 
 
+def default_unset_max_prefill_tokens(server_args: Any) -> None:
+    """Record whether ``max_prefill_tokens`` was set, and fill in the default if not.
+
+    Runs before any step reads the budget, so every reader sees a number.
+    """
+    cfg = resolving_view(server_args)
+    if cfg._max_prefill_tokens_explicitly_set is not None:
+        return
+    # The record, not the view: only the caller's own value is kept as given.
+    requested = server_args.max_prefill_tokens
+    if requested is not None and requested <= 0:
+        raise ValueError(f"--max-prefill-tokens must be at least 1, got {requested}.")
+    declared = {"_max_prefill_tokens_explicitly_set": requested is not None}
+    if requested is None:
+        declared["max_prefill_tokens"] = DEFAULT_MAX_PREFILL_TOKENS
+    declare_resolution(server_args, "default_unset_max_prefill_tokens", **declared)
+
+
 def finalize_prefill_token_budget(server_args: Any) -> None:
     """Raise ``max_prefill_tokens`` to the resolved chunk size when it is smaller.
 
-    Compares with the raw input rather than an earlier resolution, so a caller
-    that later changes the chunk size can run it again to refit the budget.
+    A value the caller set is kept: it bounds how many requests one prefill
+    batch admits, while one request still takes a whole chunk. PP dynamic
+    chunking and dLLM also cap one request's chunk by it, so there it is raised
+    as well. Compares with the input rather than an earlier resolution, so a
+    caller that later changes the chunk size can run it again to refit.
     """
     cfg = resolving_view(server_args)
-    requested = server_args.max_prefill_tokens
+    explicit = cfg._max_prefill_tokens_explicitly_set
+    caps_a_request = (
+        cfg.pp_size > 1 and cfg.enable_dynamic_chunking
+    ) or cfg.dllm_algorithm is not None
+    if explicit and not caps_a_request:
+        return
+    requested = (
+        server_args.max_prefill_tokens if explicit else DEFAULT_MAX_PREFILL_TOKENS
+    )
     chunk = cfg.chunked_prefill_size
     target = requested if chunk is None or chunk <= 0 else max(chunk, requested)
     if target == cfg.max_prefill_tokens:
