@@ -13,7 +13,7 @@ import hashlib
 import itertools
 import json
 import logging
-import math
+import mmap
 import os
 import re
 import struct
@@ -22,6 +22,7 @@ import threading
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    BinaryIO,
     Callable,
     Dict,
     Generator,
@@ -1348,62 +1349,45 @@ _SAFETENSORS_DTYPES = {
 }
 
 
-def _unread_safetensors_views(
-    st_file: str, names: List[str]
+def _unread_views_of_open_file(
+    file: BinaryIO, names: List[str]
 ) -> Dict[str, torch.Tensor]:
-    """Views of the named tensors over a private mapping of the file, which
-    read nothing until used. A tensor at an offset its dtype cannot address, or
-    of an unlisted dtype, gets no view."""
-    with open(st_file, "rb") as f:
-        header_size = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(header_size))
-    storage = torch.UntypedStorage.from_file(
-        st_file, shared=False, nbytes=os.path.getsize(st_file)
-    )
-    views = {}
-    for name in names:
-        info = header[name]
-        dtype = _SAFETENSORS_DTYPES.get(info["dtype"])
-        if dtype is None:
-            continue
-        begin, end = info["data_offsets"]
-        offset = 8 + header_size + begin
-        if (
-            offset % dtype.itemsize
-            or math.prod(info["shape"]) * dtype.itemsize != end - begin
-        ):
-            continue
-        views[name] = torch.empty(0, dtype=dtype, device="cpu").set_(
-            storage, offset // dtype.itemsize, info["shape"]
-        )
-    return views
-
-
-def _file_identity(path: str) -> Optional[Tuple[int, int, int, int]]:
+    """Views of the named tensors over a private mapping of the open file,
+    which read nothing until used, or none if the file cannot be mapped. A
+    tensor at an offset its dtype cannot address, or of an unlisted dtype, gets
+    no view."""
     try:
-        stat = os.stat(path)
-    except OSError:
-        return None
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-
-def _unread_views_of_opened_file(
-    st_file: str, names: List[str], identity: Optional[Tuple[int, int, int, int]]
-) -> Dict[str, torch.Tensor]:
-    """``_unread_safetensors_views``, or none if the file cannot be mapped again
-    or the path no longer names the file that ``identity`` describes."""
-    try:
-        views = _unread_safetensors_views(st_file, names)
-    except (OSError, RuntimeError, ValueError, KeyError, struct.error) as e:
+        mapping = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY)
+    except (OSError, ValueError) as e:
         print_warning_once(
             f"Reading checkpoint shards whole: mapping one for unread views "
             f"failed ({type(e).__name__})."
         )
         return {}
-    if identity is None or _file_identity(st_file) != identity:
-        logger.warning("%s changed while it was opened; reading it whole.", st_file)
-        return {}
+    header_size = struct.unpack("<Q", mapping[:8])[0]
+    header = json.loads(mapping[8 : 8 + header_size])
+    data = torch.frombuffer(mapping, dtype=torch.uint8)
+    views = {}
+    for name in names:
+        info = header[name]
+        dtype = _SAFETENSORS_DTYPES.get(info["dtype"])
+        begin, end = (8 + header_size + offset for offset in info["data_offsets"])
+        if dtype is None or begin % dtype.itemsize:
+            continue
+        views[name] = data[begin:end].view(dtype).reshape(info["shape"])
     return views
+
+
+def _items_with_unread_views(
+    file: BinaryIO, path: str, defer_read: Callable[[str], bool]
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+        names = list(f.keys())
+        deferred = [name for name in names if defer_read(name)]
+        views = _unread_views_of_open_file(file, deferred) if deferred else {}
+        for name in names:
+            view = views.get(name)
+            yield name, view if view is not None else f.get_tensor(name)
 
 
 def _safetensors_items(
@@ -1411,22 +1395,18 @@ def _safetensors_items(
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Yield every tensor of a safetensors file. The ones ``defer_read``
     selects are views of the mapped file, so their bytes come off the disk
-    only if the caller uses them. A shard that cannot be mapped again, or that
-    is replaced while it is opened, is read whole from the ``safe_open`` file."""
-    identity = _file_identity(st_file)
+    only if the caller uses them."""
+    if defer_read is not None:
+        with open(st_file, "rb") as file:
+            # safe_open takes a path. /dev/fd/N names the file opened here even
+            # if st_file is replaced, so the views and get_tensor read one file.
+            opened = f"/dev/fd/{file.fileno()}"
+            if os.path.exists(opened):
+                yield from _items_with_unread_views(file, opened, defer_read)
+                return
     with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-        names = list(f.keys())
-        deferred = [
-            name for name in names if defer_read is not None and defer_read(name)
-        ]
-        views = (
-            _unread_views_of_opened_file(st_file, deferred, identity)
-            if deferred
-            else {}
-        )
-        for name in names:
-            view = views.get(name)
-            yield name, view if view is not None else f.get_tensor(name)
+        for name in f.keys():
+            yield name, f.get_tensor(name)
 
 
 def safetensors_weights_iterator(

@@ -73,9 +73,16 @@ def _iterators(path: str, defer_read, disable_mmap: bool = False):
 
 
 def _is_view_of_file(tensor: torch.Tensor, path: str) -> bool:
-    # A tensor read from the file owns a copy of its own bytes; an unread one
-    # is a view into storage that maps the whole file.
+    # safe_open gives each tensor storage of its own size; the shard reader
+    # gives views into storage that maps the whole file.
     return tensor.untyped_storage().nbytes() == os.path.getsize(path)
+
+
+def _write_safetensors(path: str, header: dict, data: bytes) -> None:
+    header_bytes = json.dumps(header).encode()
+    header_bytes += b" " * (-len(header_bytes) % 8)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)) + header_bytes + data)
 
 
 class _Moe(nn.Module):
@@ -112,6 +119,10 @@ class OtherRankExpertsTest(CustomTestCase):
                 torch.equal(_as_bytes(tensor), _as_bytes(self.tensors[name])), name
             )
 
+    def _assert_read_whole(self, loaded: dict) -> None:
+        self._assert_every_tensor_arrives(loaded)
+        self.assertFalse(any(_is_view_of_file(t, self.path) for t in loaded.values()))
+
     def test_other_rank_experts_arrive_unread_with_their_values(self):
         for kind, weights in _iterators(self.path, _GUESS):
             with self.subTest(iterator=kind):
@@ -123,6 +134,12 @@ class OtherRankExpertsTest(CustomTestCase):
                         name.startswith(_OTHER_RANK_EXPERT_PREFIXES),
                         name,
                     )
+
+    def test_shard_without_other_rank_experts_is_read_whole(self):
+        guess = OtherRankExperts({5: frozenset({0})})
+        for kind, weights in _iterators(self.path, guess):
+            with self.subTest(iterator=kind):
+                self._assert_read_whole(dict(weights))
 
     def test_tensor_without_a_view_dtype_is_read(self):
         dtypes = {
@@ -136,6 +153,46 @@ class OtherRankExpertsTest(CustomTestCase):
                     name = "model.layers.1.mlp.experts.3.gate_proj.weight"
                     self.assertFalse(_is_view_of_file(loaded[name], self.path))
 
+    def test_shard_that_cannot_be_mapped_is_read_whole(self):
+        error = OSError(12, "Cannot allocate memory")
+        with patch.object(weight_utils.mmap, "mmap", side_effect=error):
+            for kind, weights in _iterators(self.path, _GUESS):
+                with self.subTest(iterator=kind):
+                    self._assert_read_whole(dict(weights))
+
+    def test_without_dev_fd_the_shard_is_read_whole(self):
+        exists = os.path.exists
+
+        def no_dev_fd(path):
+            return not str(path).startswith("/dev/fd/") and exists(path)
+
+        with patch.object(weight_utils.os.path, "exists", side_effect=no_dev_fd):
+            for kind, weights in _iterators(self.path, _GUESS):
+                with self.subTest(iterator=kind):
+                    self._assert_read_whole(dict(weights))
+
+    def test_path_replaced_after_the_shard_is_opened_changes_no_tensor(self):
+        real_safe_open = safetensors.safe_open
+        replacement = os.path.join(self._dir.name, "replacement.safetensors")
+
+        def replace_path_then_open(*args, **kwargs):
+            safetensors.torch.save_file(
+                {k: torch.zeros_like(v) for k, v in self.tensors.items()}, replacement
+            )
+            os.replace(replacement, self.path)
+            return real_safe_open(*args, **kwargs)
+
+        for kind, weights in _iterators(self.path, _GUESS):
+            with self.subTest(iterator=kind):
+                safetensors.torch.save_file(self.tensors, self.path)
+                with patch.object(
+                    weight_utils.safetensors,
+                    "safe_open",
+                    side_effect=replace_path_then_open,
+                ):
+                    loaded = dict(weights)
+                self._assert_every_tensor_arrives(loaded)
+
     def test_misaligned_tensor_is_read(self):
         header = {
             "pad": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]},
@@ -145,55 +202,15 @@ class OtherRankExpertsTest(CustomTestCase):
                 "data_offsets": [1, 9],
             },
         }
-        header_bytes = json.dumps(header).encode()
-        header_bytes += b" " * (-len(header_bytes) % 8)
         expert = torch.tensor([1.5, -2.0])
         path = os.path.join(self._dir.name, "misaligned.safetensors")
-        with open(path, "wb") as f:
-            f.write(struct.pack("<Q", len(header_bytes)) + header_bytes)
-            f.write(b"\x07" + expert.numpy().tobytes())
+        _write_safetensors(path, header, b"\x07" + expert.numpy().tobytes())
         for kind, weights in _iterators(path, _GUESS):
             with self.subTest(iterator=kind):
                 loaded = dict(weights)
                 tensor = loaded["model.layers.1.mlp.experts.3.w2.weight"]
                 self.assertTrue(torch.equal(tensor, expert))
                 self.assertFalse(_is_view_of_file(tensor, path))
-
-    def test_shard_replaced_while_opened_is_read_from_the_opened_file(self):
-        build_views = weight_utils._unread_safetensors_views
-        replacement = os.path.join(self._dir.name, "replacement.safetensors")
-
-        def replace_then_build_views(st_file, names):
-            safetensors.torch.save_file(
-                {k: torch.zeros_like(v) for k, v in self.tensors.items()}, replacement
-            )
-            os.replace(replacement, st_file)
-            return build_views(st_file, names)
-
-        for kind, weights in _iterators(self.path, _GUESS):
-            with self.subTest(iterator=kind):
-                safetensors.torch.save_file(self.tensors, self.path)
-                with patch.object(
-                    weight_utils,
-                    "_unread_safetensors_views",
-                    side_effect=replace_then_build_views,
-                ):
-                    loaded = dict(weights)
-                self._assert_every_tensor_arrives(loaded)
-                self.assertFalse(
-                    any(_is_view_of_file(t, self.path) for t in loaded.values())
-                )
-
-    def test_shard_that_cannot_be_mapped_again_is_read(self):
-        error = RuntimeError("unable to mmap: Cannot allocate memory (12)")
-        with patch.object(weight_utils, "_unread_safetensors_views", side_effect=error):
-            for kind, weights in _iterators(self.path, _GUESS):
-                with self.subTest(iterator=kind):
-                    loaded = dict(weights)
-                    self._assert_every_tensor_arrives(loaded)
-                    self.assertFalse(
-                        any(_is_view_of_file(t, self.path) for t in loaded.values())
-                    )
 
     def test_disable_mmap_reads_every_tensor(self):
         for kind, weights in _iterators(self.path, _GUESS, disable_mmap=True):
