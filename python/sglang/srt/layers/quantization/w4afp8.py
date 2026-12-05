@@ -80,6 +80,15 @@ class W4AFp8Config(QuantizationConfig):
     def get_config_filenames(cls) -> List[str]:
         return []
 
+    @property
+    def derived_weight_cache_error(self) -> Optional[str]:
+        """Why the model this config builds rejects online weight updates."""
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        if get_moe_runner_backend().is_flashinfer_cutlass():
+            return _FLASHINFER_WEIGHT_UPDATE_ERROR
+        return None
+
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> W4AFp8Config:
         quant_method = cls.get_from_keys(config, ["quant_method"])
@@ -103,13 +112,6 @@ class W4AFp8Config(QuantizationConfig):
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        from sglang.srt.layers.moe.utils import get_moe_runner_backend
-
-        if get_moe_runner_backend().is_flashinfer_cutlass():
-            # Mark every layer this config builds, not only the MoE layers, so a
-            # pipeline stage holding only dense layers rejects online updates too,
-            # while a draft model built from another config does not.
-            layer._derived_weight_cache_error = _FLASHINFER_WEIGHT_UPDATE_ERROR
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(prefix, self.ignored_layers):

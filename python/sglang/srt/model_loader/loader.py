@@ -368,6 +368,11 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    # Mark the model the config built, not its layers: another model, such as a
+    # draft, may register some of those layers as its own.
+    reason = getattr(quant_config, "derived_weight_cache_error", None)
+    if reason is not None:
+        model._derived_weight_cache_error = reason
     return model
 
 
