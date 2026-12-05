@@ -305,7 +305,8 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     for (uint32_t k = 1; k < K; ++k) {
       sum += __shfl_sync(0xffffffffu, w, k);
     }
-    w *= ptx::div_full(p.scale, sum + p.renorm_eps);
+    const float denom = sum + p.renorm_eps;
+    w = denom > 0.0f ? w * ptx::div_full(p.scale, denom) : 0.0f;
     if (lane_id < K && p.expert_map != nullptr) expert = static_cast<uint32_t>(p.expert_map[expert]);
   } else if constexpr (kSoftmax) {
     const auto mx = key_to_float(top_key);
@@ -333,7 +334,9 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     out_w[lane_id] = w;
     out_i[lane_id] = static_cast<int32_t>(expert);
     if (p.out_packed != nullptr) {
-      const auto w_bits = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(w)));
+      const auto w_bits = static_cast<int32_t>(expert) < 0
+                              ? 0u
+                              : static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(w)));
       p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>((expert << 16) | w_bits);
     }
   }
