@@ -104,6 +104,9 @@ pub struct OpenAiSettings {
     pub tokenizer_metrics_custom_labels_header: Option<String>,
     pub tokenizer_metrics_allowed_custom_labels: Option<Vec<String>>,
     pub tool_call_parser: Option<String>,
+    /// `SGLANG_TOOL_STRICT_LEVEL` (0 `OFF`, 1 `FUNCTION`, 2 `PARAMETER`), which
+    /// `/server_info` reports as `tool_strict_level`; `None` when it does not.
+    pub tool_strict_level: Option<i64>,
 }
 
 /// The routing-key request header; must equal `ROUTING_KEY_HEADER` in
