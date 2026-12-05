@@ -3767,9 +3767,9 @@ class KVCacheConfigurator:
         The tuple replay is bit-identical to the snapshot verify, so it is used
         wherever it is supported: a GDN hybrid model verifying a linear draft
         chain with the Triton verify kernel on CUDA or ROCm. Everything else
-        (tree verify, KDA, ReplaySSM, unified memory, ragged verify, FlashInfer
-        verify, the AMD monokernel, other platforms) keeps the full-state
-        snapshots.
+        (tree verify, KDA, ReplaySSM, stochastic rounding, unified memory, ragged
+        verify, FlashInfer verify, the AMD monokernel, other platforms) keeps the
+        full-state snapshots.
         """
         if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
             return False
@@ -3785,6 +3785,9 @@ class KVCacheConfigurator:
             get_spec().speculative_eagle_topk == 1
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
+            # Stochastic rounding covers the snapshot verify store; the tuple
+            # replay's state commit is not SR-covered, so keep the snapshots.
+            and not mamba.enable_mamba_cache_stochastic_rounding
             # Triton writes tuples only when explicitly chosen; a substituted
             # verify keeps the snapshots.
             and (

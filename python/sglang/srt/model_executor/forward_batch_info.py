@@ -1191,6 +1191,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             batch.sampling_info.bootstrap_room_ids_int = bootstrap_room_ids
             ret.rids_int = hashed
             ret.bootstrap_room_ids_int = bootstrap_room_ids
+        elif get_exec().mamba.enable_mamba_cache_stochastic_rounding:
+            # Per-row request key for the GDN state's stochastic rounding.
+            ret.rids_int = _sr_keys_to_tensor(batch.reqs, device)
 
         if envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get():
             ret.req_all_ids_flat, ret.req_all_ids_lens = compute_req_all_ids_info(
@@ -2577,6 +2580,38 @@ def compute_position_torch(
     extend_start_loc = torch.zeros_like(extend_seq_lens)
     extend_start_loc[1:] = torch.cumsum(extend_seq_lens[:-1], dim=0)
     return positions.to(torch.int64), extend_start_loc
+
+
+def sr_request_key_str(req) -> str:
+    """Identity of a request for the GDN state's stochastic-rounding key: the
+    sampling seed when the request is seeded (so a seeded request reproduces
+    across rids), else the request id."""
+    params = getattr(req, "sampling_params", None)
+    seed = getattr(params, "sampling_seed", None)
+    if seed is not None:
+        return f"seed:{seed}"
+    return f"rid:{req.rid}"
+
+
+def _sr_request_key_i64(req) -> int:
+    """The request's stochastic-rounding key, hashed once and cached on the Req
+    (its rid and sampling seed do not change)."""
+    key = getattr(req, "_sr_key_i64", None)
+    if key is None:
+        key = _stable_hash_str_to_i64(sr_request_key_str(req))
+        req._sr_key_i64 = key
+    return key
+
+
+def _sr_keys_to_tensor(reqs, device) -> torch.Tensor:
+    """Per-row SR keys on ``device``, built every ForwardBatch (prefill, draft and
+    verify), so without a pageable host-to-device copy."""
+    keys = [_sr_request_key_i64(req) for req in reqs]
+    if _kernel_writes_metadata(device):
+        return _host_ints_to_device(keys, torch.int64, device)
+    return torch.tensor(
+        keys, dtype=torch.int64, pin_memory=is_pin_memory_available(device)
+    ).to(device, non_blocking=True)
 
 
 def _hash_rids_to_tensor(*, rids: List[str], device: torch.device) -> torch.Tensor:

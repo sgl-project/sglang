@@ -192,7 +192,10 @@ def _allocate_decode_buffers(
             else None
         )
 
-        if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
+        if (
+            envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get()
+            or get_exec().mamba.enable_mamba_cache_stochastic_rounding
+        ):
             rids_int = torch.zeros((max_bs,), dtype=torch.int64)
             bootstrap_room_ids_int = torch.full((max_bs,), -1, dtype=torch.int64)
         else:

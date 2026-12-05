@@ -34,6 +34,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
+from sglang.srt.runtime_context import get_exec
 
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
 
@@ -233,7 +234,10 @@ class DecodeInputBuffers(ForwardInputBuffers):
                 else None
             )
 
-            if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
+            if (
+                envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get()
+                or get_exec().mamba.enable_mamba_cache_stochastic_rounding
+            ):
                 rids_int = torch.zeros((max_bs,), dtype=torch.int64)
                 bootstrap_room_ids_int = torch.full((max_bs,), -1, dtype=torch.int64)
             else:
