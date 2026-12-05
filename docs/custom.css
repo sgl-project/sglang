@@ -178,6 +178,99 @@ html.dark table tbody tr:nth-child(even) td,
   }
 }
 
+/* Cookbook browse pages: <ModelsByTag> cards (/src/snippets/_models_by_tag.jsx). */
+.sgc-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
+  gap: 12px;
+  margin: 16px 0 32px;
+}
+
+.sgc-model-grid--compact {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 10.5rem), 1fr));
+  gap: 8px;
+}
+
+.sgc-model-grid--compact .sgc-model-card {
+  gap: 2px;
+  padding: 10px 12px;
+}
+
+.sgc-model-item {
+  display: flex;
+  min-width: 0;
+}
+
+.sgc-model-card {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 12px;
+  color: inherit;
+  text-decoration: none;
+  transition: border-color 0.15s ease;
+}
+
+.sgc-model-card:hover,
+.sgc-model-card:focus-visible {
+  border-color: rgb(213, 88, 22);
+}
+
+.sgc-model-card-vendor {
+  color: rgb(100, 116, 139);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.sgc-model-card-title {
+  color: rgb(15, 23, 42);
+  font-size: 0.95rem;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sgc-model-card-description {
+  display: -webkit-box;
+  overflow: hidden;
+  color: rgb(71, 85, 105);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.sgc-model-card-tags {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-width: 0;
+  margin-top: auto;
+  padding-top: 8px;
+  overflow: hidden;
+}
+
+.sgc-model-tag {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 999px;
+  color: rgb(100, 116, 139);
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.55;
+}
+
+.sgc-model-tag[data-current="true"] {
+  border-color: rgba(213, 88, 22, 0.45);
+  color: rgb(194, 65, 12);
+}
+
 .sgd-chip {
   display: inline-flex;
   align-items: center;
@@ -907,6 +1000,45 @@ html.dark .sgd-model-entry-note,
 
 html.dark .sgd-model-entry-link,
 [data-theme="dark"] .sgd-model-entry-link {
+  color: rgb(251, 146, 60);
+}
+
+html.dark .sgc-model-card,
+[data-theme="dark"] .sgc-model-card {
+  border-color: rgba(148, 163, 184, 0.2);
+}
+
+html.dark .sgc-model-card:hover,
+[data-theme="dark"] .sgc-model-card:hover,
+html.dark .sgc-model-card:focus-visible,
+[data-theme="dark"] .sgc-model-card:focus-visible {
+  border-color: rgb(251, 146, 60);
+}
+
+html.dark .sgc-model-card-vendor,
+[data-theme="dark"] .sgc-model-card-vendor {
+  color: rgb(148, 163, 184);
+}
+
+html.dark .sgc-model-card-title,
+[data-theme="dark"] .sgc-model-card-title {
+  color: rgb(241, 245, 249);
+}
+
+html.dark .sgc-model-card-description,
+[data-theme="dark"] .sgc-model-card-description {
+  color: rgb(203, 213, 225);
+}
+
+html.dark .sgc-model-tag,
+[data-theme="dark"] .sgc-model-tag {
+  border-color: rgba(148, 163, 184, 0.28);
+  color: rgb(148, 163, 184);
+}
+
+html.dark .sgc-model-tag[data-current="true"],
+[data-theme="dark"] .sgc-model-tag[data-current="true"] {
+  border-color: rgba(251, 146, 60, 0.5);
   color: rgb(251, 146, 60);
 }
 
