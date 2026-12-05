@@ -9,16 +9,22 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.utils import route_dropped_experts_to_local
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.utils import is_xpu
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CompressedTensorsW4A16Mxfp4MoE"]
+__all__ = [
+    "CompressedTensorsW4A16Mxfp4MoE",
+    "XPUCompressedTensorsW4A4Mxfp4MoE",
+]
 
 MXFP4_GROUP_SIZE = 32
+_is_xpu = is_xpu()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -28,8 +34,7 @@ if TYPE_CHECKING:
 
 
 class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
-    """Weight-only MXFP4 MoE via the FP4 Marlin runner: fp4 experts, bf16
-    activations.
+    """Split-expert MXFP4 MoE with BF16 activations on CUDA and Intel XPU.
 
     Serves a compressed-tensors ``mxfp4-pack-quantized`` checkpoint whose experts
     are stored **split per expert** (``experts.{e}.{gate,up,down}_proj.*``), which
@@ -37,11 +42,9 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     and ``Mxfp4MarlinMoEMethod`` handle -- those register ``w13/w2_weight``, so a
     split-expert checkpoint dies on ``KeyError: ...experts.w2_weight_packed``.
 
-    Serves mxfp4a16 (no ``input_activations``) and mxfp4 w4a4, whose activation
-    quantization is dropped: the Marlin MoE kernel is weight-only. A w4a4
-    checkpoint still ships the input global scales, and the split-expert loader
-    raises KeyError on a tensor with no registered destination, so they must be
-    registered first and only then dropped.
+    Serves mxfp4a16 and mxfp4 w4a4. Both backends keep activations unquantized.
+    If the checkpoint stores static activation scales, they are loaded and
+    dropped; dynamic activation quantization has no serialized scale.
 
     Unlike NVFP4 there is no ``weight_global_scale``: MXFP4's E8M0 scales are
     absolute powers of two, so no outer scale is stored and none is passed to the
@@ -75,6 +78,15 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
+        if (
+            hidden_size % self.group_size != 0
+            or intermediate_size_per_partition % self.group_size != 0
+        ):
+            raise ValueError(
+                f"MXFP4 experts require hidden_size and intermediate_size_per_partition "
+                f"to be divisible by {self.group_size}, got {hidden_size} and "
+                f"{intermediate_size_per_partition}."
+            )
         layer.params_dtype = params_dtype
         layer.intermediate_size_per_partition = intermediate_size_per_partition
         layer.hidden_size = hidden_size
@@ -158,17 +170,20 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
+        if _is_xpu:
+            logger.info_once("Using Intel XPU grouped GEMM for weight-only MXFP4 MoE")
+        else:
+            self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self._drop_input_global_scales(layer)
+
+        if _is_xpu:
+            return
+
         from sglang.srt.layers.quantization.marlin_utils_fp4 import (
             prepare_moe_mxfp4_layer_for_marlin,
         )
-
-        # The activation scales are meaningless for a weight-only kernel.
-        if self.has_input_global_scale:
-            delattr(layer, "w13_input_global_scale")
-            delattr(layer, "w2_input_global_scale")
 
         # prepare_moe_mxfp4_layer_for_marlin reads `w13/w2_weight`;
         # compressed-tensors uses the `_packed` names.
@@ -204,15 +219,110 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
 
         prepare_moe_mxfp4_layer_for_marlin(layer)
 
+    def _drop_input_global_scales(self, layer: torch.nn.Module) -> None:
+        if self.has_input_global_scale:
+            delattr(layer, "w13_input_global_scale")
+            delattr(layer, "w2_input_global_scale")
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if _is_xpu:
+            from sgl_kernel import fused_experts, is_xe3_arch
+
+            from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights, topk_ids=topk_ids
+            )
+            gate_up = layer.w13_weight_packed
+            down = layer.w2_weight_packed
+            if is_xe3_arch():
+                gate_up = gate_up.view(torch.int8)
+                down = down.view(torch.int8)
+            return StandardCombineInput(
+                hidden_states=fused_experts(
+                    dispatch_output.hidden_states,
+                    gate_up,
+                    down,
+                    topk_weights,
+                    topk_ids,
+                    use_mxfp4_w4a16=True,
+                    w1_scale=layer.w13_weight_scale,
+                    w2_scale=layer.w2_weight_scale,
+                    activation=self.moe_runner_config.activation,
+                    routed_scaling_factor=self.moe_runner_config.routed_scaling_factor,
+                    swiglu_limit=self.moe_runner_config.swiglu_limit,
+                )
+            )
+
         from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
             build_marlin_moe_quant_info,
         )
 
-        # MXFP4 passes no global scales; build_marlin_moe_quant_info leaves them
-        # None, which is what the fused mxfp4 Marlin path does too.
         return self.runner.run(dispatch_output, build_marlin_moe_quant_info(layer))
+
+
+class XPUCompressedTensorsW4A4Mxfp4MoE(CompressedTensorsW4A16Mxfp4MoE):
+    """Split-expert MXFP4 using the existing Xe3P W4A4 grouped GEMM."""
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 35
+
+    def create_moe_runner(
+        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+    ) -> None:
+        if not hasattr(torch.ops.sgl_kernel, "mxfp4_blockwise_scaled_grouped_mm"):
+            raise RuntimeError(
+                "Intel XPU MXFP4 W4A4 MoE requires a CRI-enabled "
+                "sglang-kernel-xpu build with the MXFP4 grouped GEMM."
+            )
+        if (
+            not moe_runner_config.is_gated
+            or moe_runner_config.activation != "silu"
+            or moe_runner_config.swiglu_limit is not None
+            or moe_runner_config.gemm1_alpha is not None
+            or moe_runner_config.gemm1_beta is not None
+            or moe_runner_config.gemm1_clamp_limit is not None
+            or moe_runner_config.apply_router_weight_on_input
+            or moe_runner_config.no_combine
+        ):
+            raise ValueError(
+                "Intel XPU MXFP4 W4A4 requires standard gated SiLU, "
+                "with routing weights applied to the combined expert outputs."
+            )
+        self.moe_runner_config = moe_runner_config
+        logger.info_once("Using Intel XPU grouped GEMM for native MXFP4 W4A4 MoE")
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        from sgl_kernel import cutlass_fused_experts_mxfp4
+
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        hidden_states = dispatch_output.hidden_states
+        if hidden_states.shape[0] == 0:
+            return StandardCombineInput(hidden_states=hidden_states)
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        topk_weights, topk_ids = route_dropped_experts_to_local(
+            topk_weights=topk_weights, topk_ids=topk_ids
+        )
+        output = cutlass_fused_experts_mxfp4(
+            hidden_states.contiguous(),
+            layer.w13_weight_packed,
+            layer.w2_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+        )
+        if self.moe_runner_config.routed_scaling_factor is not None:
+            output.mul_(self.moe_runner_config.routed_scaling_factor)
+        return StandardCombineInput(hidden_states=output)
