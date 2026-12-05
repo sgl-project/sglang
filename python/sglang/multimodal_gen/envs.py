@@ -73,13 +73,19 @@ if TYPE_CHECKING:
     # picks it where it measured faster than NCCL (see plain_exchange_ready),
     # 1 forces it for every exchange, 0 keeps NCCL
     SGLANG_DIFFUSION_IPC_A2A_MULTI: bool | None = None
+    # Ulysses Q/K/V exchange in the attention backend's own operand format when
+    # the backend offers one (UlyssesQKVFormat): the same output bytes, fewer
+    # bytes on the wire. Set 0 to exchange BF16.
+    SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT: bool = True
     # Ordinary unquantized FlashInfer Ulysses; overrides the IPC pipeline.
     # Set identically on every rank. Uneven sequence shards retain their transport.
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool = False
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND: str = "auto"
     # head groups for pipelining the Ulysses exchange against dense attention
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
-    # or over the collective one for MiniMax-H3 on aiter:
+    # or over the collective one for MiniMax-H3 on aiter, and for USPAttention's
+    # dense path on ROCm, where only N >= 2 enables it (-1 keeps the sequential
+    # exchange):
     # -1 picks the most groups that divide the heads per rank while each group's
     # call still fills the GPU (two on the collective path), and steps aside when
     # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 forces
@@ -472,6 +478,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Ulysses / IPC all-to-all ==================
     # CUDA-IPC transport for 2-rank Ulysses all-to-all (NVLink same-node)
     "SGLANG_DIFFUSION_IPC_A2A": _lazy_bool("SGLANG_DIFFUSION_IPC_A2A", "true"),
+    "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT": _lazy_bool(
+        "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", "true"
+    ),
     "SGLANG_DIFFUSION_FLASHINFER_ULYSSES": _lazy_bool(
         "SGLANG_DIFFUSION_FLASHINFER_ULYSSES", "false"
     ),
