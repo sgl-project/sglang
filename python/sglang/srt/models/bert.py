@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 from typing import Iterable, Optional, Set, Tuple
 
 import torch
 from torch import nn
+from transformers.utils import cached_file
 
+from sglang.srt.configs.sentence_transformers import (
+    load_sentence_transformer_modules,
+    sentence_transformer_projection,
+)
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -20,6 +26,92 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_model, get_parallel
 
 BertConfig = None
+
+
+def get_sentence_transformer_pooling_type(
+    model_path: str, revision: Optional[str], modules=None
+) -> PoolingType:
+    if modules is None:
+        modules = load_sentence_transformer_modules(model_path, revision)
+    for module in modules:
+        if module["type"] not in {
+            "sentence_transformers.models.Pooling",
+            "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+        }:
+            continue
+        config_path = cached_file(
+            model_path, "config.json", subfolder=module["path"], revision=revision
+        )
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+        modes = config.get("pooling_mode")
+        if modes is None:
+            modes = [
+                key.removeprefix("pooling_mode_")
+                for key, value in config.items()
+                if key.startswith("pooling_mode_") and value
+            ] or ["mean"]
+        if isinstance(modes, str):
+            modes = [modes]
+        supported = {
+            "cls": PoolingType.CLS,
+            "cls_token": PoolingType.CLS,
+            "mean": PoolingType.MEAN,
+            "mean_tokens": PoolingType.MEAN,
+            "lasttoken": PoolingType.LAST,
+        }
+        if len(modes) == 1 and modes[0] in supported:
+            return supported[modes[0]]
+        raise ValueError(f"Unsupported sentence-transformers pooling: {modes}")
+    return PoolingType.CLS
+
+
+def _build_sentence_embedding_pooler(model, config):
+    modules = getattr(config, "_sglang_sentence_transformer_modules", None)
+    if modules is None:
+        modules = load_sentence_transformer_modules(model.model_path, model.revision)
+    pooling = get_sentence_transformer_pooling_type(
+        model.model_path, model.revision, modules
+    )
+    projections, normalize = sentence_transformer_projection(modules)
+    pooler = Pooler(pooling_type=pooling, normalize=normalize)
+    if not projections:
+        return pooler, ()
+
+    hidden_size = config.hidden_size
+    layers, sources = [], []
+    for spec in projections:
+        path = spec["path"]
+        config_path = cached_file(
+            model.model_path, "config.json", subfolder=path, revision=model.revision
+        )
+        with open(config_path, encoding="utf-8") as f:
+            options = json.load(f)
+        name = options.get("activation_function", "torch.nn.modules.activation.Tanh")
+        activations = {
+            None: nn.Identity,
+            "torch.nn.modules.linear.Identity": nn.Identity,
+            "torch.nn.modules.activation.Tanh": nn.Tanh,
+        }
+        if name not in activations:
+            raise ValueError(
+                f"Unsupported Sentence Transformers Dense activation: {name}"
+            )
+        if options["in_features"] != hidden_size:
+            raise ValueError(
+                f"Sentence Transformers Dense input width must be {hidden_size}"
+            )
+        linear = nn.Linear(
+            hidden_size, options["out_features"], bias=options.get("bias", True)
+        )
+        layer = nn.Sequential()
+        layer.add_module("linear", linear)
+        layer.add_module("activation", activations[name]())
+        sources.append((path, f"pooler.projector.{len(layers)}."))
+        layers.append(layer)
+        hidden_size = linear.out_features
+    pooler.projector = nn.Sequential(*layers)
+    return pooler, tuple(sources)
 
 
 class BertEmbedding(nn.Module):
@@ -355,12 +447,20 @@ class BertModel(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("encoder", prefix),
         )
-        pooling_type = PoolingType.CLS if get_model().is_embedding else PoolingType.LAST
-        self.pooler = (
-            BertPooler(config)
-            if self.use_bert_pooler
-            else Pooler(pooling_type=pooling_type, normalize=True)
-        )
+        if self.use_bert_pooler:
+            self.pooler = BertPooler(config)
+        else:
+            pooling_type = self._pooling_type()
+            if pooling_type is None:
+                self.pooler, self.weight_subfolders = _build_sentence_embedding_pooler(
+                    get_model(), config
+                )
+            else:
+                self.pooler = Pooler(pooling_type=pooling_type, normalize=True)
+
+    def _pooling_type(self) -> PoolingType | None:
+        # Embedding checkpoints can declare their own pooling and learned head.
+        return None if get_model().is_embedding else PoolingType.LAST
 
     @torch.no_grad()
     def forward(
@@ -398,7 +498,11 @@ class BertModel(nn.Module):
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
             name = name.replace("self", "self_attn")
-            if not self.use_bert_pooler and "pooler" in name:
+            if (
+                not self.use_bert_pooler
+                and "pooler" in name
+                and not name.startswith("pooler.projector.")
+            ):
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:

@@ -251,8 +251,8 @@ class WeightUpdater:
             return False, message
 
         def get_weight_iter(config):
-            iter = loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(config, self.get_model())
+            iter = loader._get_all_weights(
+                config, self.get_model(), include_secondary=False
             )
             if weight_name_filter is not None:
                 iter = (

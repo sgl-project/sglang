@@ -38,6 +38,18 @@ sglang serve --model-path nvidia/Nemotron-3-Embed-1B-BF16
 
 It is not supported on ROCm. SGLang disables radix cache and chunked prefill for this model, and skips the KV cache allocation when the prefill attention backend is FA3 or FA4. Prepend the task prefix to each input text as described in the model card, for example `query: ...` or `passage: ...`.
 
+### Sentence Transformers pooling for BERT and XLM-R
+
+Native BERT and XLM-R dense embedding models read the Sentence Transformers pooling module from the checkpoint. `sentence-transformers/all-MiniLM-L6-v2` and `intfloat/multilingual-e5-base` use mean pooling. `BAAI/bge-m3` uses CLS. Single CLS, mean and last-token pooling are supported. For E5 retrieval, prefix queries with `query: ` and documents with `passage: `, including for non-English text.
+
+Native BERT also applies trained Sentence Transformers Dense layers saved in the module subfolders as `model.safetensors`. Each layer can use Identity or Tanh. A final Normalize module enables L2 normalization. For example, `TencentBAC/Conan-embedding-v1` returns 1792-dimensional unnormalized embeddings, and `sentence-transformers/LaBSE` returns 768-dimensional normalized embeddings.
+
+Use `--disable-radix-cache --chunked-prefill-size -1` to process each complete input with bidirectional attention.
+
+```bash
+sglang serve --model-path intfloat/multilingual-e5-base --attention-backend torch_native --disable-radix-cache --chunked-prefill-size -1
+```
+
 ### Client Request
 
 ```python
