@@ -276,6 +276,22 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 self.assertEqual(batch.full_prefill_cuda_graph_capture, expected)
                 self.assertEqual(batch.batch_size, 2 if expected else 1)
 
+    def test_trim_diffusion_logits_to_unpadded_token_count(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
+        )
+        runner.raw_bs = 2
+        runner.raw_num_tokens = 6
+        logits = torch.arange(32).reshape(8, 4)
+        output = LogitsProcessorOutput(next_token_logits=None, full_logits=logits)
+        for full_backend in (False, True):
+            with self.subTest(full_backend=full_backend):
+                runner._is_full_backend = full_backend
+                trimmed = runner._trim_logits_output(output)
+                torch.testing.assert_close(trimmed.full_logits, logits[:6])
+                self.assertIsNone(trimmed.next_token_logits)
+
     def test_trim_logits_output_preserves_input_logprobs(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner.model_runner = SimpleNamespace(
@@ -297,6 +313,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
         output = runner._trim_logits_output(untrimmed)
 
+        self.assertIsNone(output.full_logits)
         self.assertIs(output.input_token_logprobs, untrimmed.input_token_logprobs)
         self.assertIs(output.input_top_logprobs_val, untrimmed.input_top_logprobs_val)
         self.assertIs(output.input_top_logprobs_idx, untrimmed.input_top_logprobs_idx)
