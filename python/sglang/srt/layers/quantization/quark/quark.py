@@ -426,7 +426,7 @@ class QuarkConfig(QuantizationConfig):
                     expanded.append(entry)
                 expanded.extend(
                     _exclude_glob_to_regex(name)
-                    for name in hf_to_sglang_mapper.apply_list([glob])
+                    for name in hf_to_sglang_mapper.map_fnmatch_glob(glob)
                 )
                 continue
             for name in hf_to_sglang_mapper.apply_list([entry]):
@@ -438,7 +438,13 @@ class QuarkConfig(QuantizationConfig):
 
         layer_quant_config = self.quant_config.get("layer_quant_config")
         if layer_quant_config:
-            layer_quant_config = hf_to_sglang_mapper.apply_dict(layer_quant_config)
+            # keys are fnmatch globs, tried in order: a key the mapper expands
+            # puts each of its names where the key stood
+            mapped_layer_quant_config = {}
+            for pattern, spec in layer_quant_config.items():
+                for name in hf_to_sglang_mapper.map_fnmatch_glob(pattern):
+                    mapped_layer_quant_config[name] = spec
+            layer_quant_config = mapped_layer_quant_config
             # DeepSeek-V4 fuses wq_a + wkv into one wqkv_a module that has no spec
             # of its own; both halves share one, so mirror it.
             for name in list(layer_quant_config):

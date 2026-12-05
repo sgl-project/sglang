@@ -142,6 +142,15 @@ class WeightsMapper:
             if (out_name := self._map_name(name)) is not None
         ]
 
+    def map_fnmatch_glob(self, glob: str) -> list[str]:
+        """SGLang-name globs that select, under fnmatch, what `glob` selected
+        among the checkpoint's module names.
+
+        Only for fields matched with fnmatch: a mapper may expand one glob into
+        several, which a matcher with other glob rules would read differently.
+        """
+        return self.apply_list([glob])
+
     def keeps_unmapped_glob(self, glob: str) -> bool:
         """Whether an ignore glob, as written, may stay next to its mapped form.
 

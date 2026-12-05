@@ -17,6 +17,10 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.qwen3_omni import (
+    Qwen3OmniMoeAudioEncoderConfig,
+    Qwen3OmniMoeVisionEncoderConfig,
+)
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
@@ -26,7 +30,14 @@ from sglang.srt.layers.quantization.quark.quark import (
     _parse_nvfp4_excludes,
 )
 from sglang.srt.layers.quantization.quark.utils import should_ignore_layer
-from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
+from sglang.srt.models.qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoder,
+    Qwen3OmniMoeForConditionalGeneration,
+    Qwen3OmniMoeVisionEncoder,
+)
+from sglang.srt.runtime_context import SpawnRanks, reset_context
+from sglang.srt.server_args import ServerArgs
+from sglang.test.parallel_groups import parallel_scope, publish
 from sglang.test.test_utils import CustomTestCase
 
 # Excerpt of cyankiwi/Qwen3-Omni-30B-A3B-Instruct-AWQ-4bit's ignore list: the
@@ -181,34 +192,46 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             with self.subTest(name=orig):
                 self.assertEqual(mapper.apply_list([orig]), [expected])
 
-    def test_vision_qkv_globs_reach_only_vision_blocks(self):
+    def test_vision_qkv_fnmatch_globs_reach_only_vision_blocks(self):
         """A wildcard before `attn.qkv` could cover the text model's `self_`, so
-        such a glob is pinned to the vision blocks it named in the checkpoint."""
+        for an fnmatch field such a glob is pinned to the vision blocks it named
+        in the checkpoint."""
         mapper = _omni_mapper()
         cases = {
-            "*attn.qkv": "visual.blocks.*.attn.qkv_proj",
-            "*.attn.qkv": "visual.blocks.*.attn.qkv_proj",
-            "*attn.qkv*": "visual.blocks.*.attn.qkv_proj",
-            "*.0.attn.qkv": "visual.blocks.0.attn.qkv_proj",
+            "*attn.qkv": ["visual.blocks.*.attn.qkv_proj"],
+            "*.attn.qkv": ["visual.blocks.*.attn.qkv_proj"],
+            "*attn.qkv*": ["visual.blocks.*.attn.qkv_proj"],
+            "*.0.attn.qkv": ["visual.blocks.0.attn.qkv_proj"],
+            "*.[01].attn.qkv": [
+                "visual.blocks.0.attn.qkv_proj",
+                "visual.blocks.1.attn.qkv_proj",
+            ],
+            "*s.1?.attn.qkv": [
+                f"visual.blocks.{i}.attn.qkv_proj" for i in range(10, 20)
+            ],
+            # names no checkpoint module (the text model spells q/k/v_proj),
+            # so it selects nothing rather than the text model's fused QKV
+            "thinker.model.*attn.qkv*": [],
             # already confined to vision: renamed as written
-            "*blocks.*.attn.qkv": "*blocks.*.attn.qkv_proj",
-            "*blocks.1?.attn.qkv": "*blocks.1?.attn.qkv_proj",
-            "thinker.visual.*attn.qkv": "visual.*attn.qkv_proj",
+            "*blocks.*.attn.qkv": ["*blocks.*.attn.qkv_proj"],
+            "*blocks.1?.attn.qkv": ["*blocks.1?.attn.qkv_proj"],
+            "thinker.visual.*attn.qkv": ["visual.*attn.qkv_proj"],
         }
         for orig, expected in cases.items():
             with self.subTest(name=orig):
-                self.assertEqual(mapper.apply_list([orig]), [expected])
+                self.assertEqual(mapper.map_fnmatch_glob(orig), expected)
 
-    def test_partial_vision_qkv_glob_names_each_block(self):
-        """A narrowed glob that names some vision blocks maps to each of them."""
+    def test_generic_mapping_keeps_narrowed_globs_as_written(self):
+        """Outside fnmatch fields a narrowed glob is neither expanded nor dropped:
+        other matchers read `*` and `[...]` differently (compressed-tensors
+        literally), so it reaches them as it would without this mapper."""
         mapper = _omni_mapper()
+        narrowed = ["*attn.qkv", "*.[01].attn.qkv", "thinker.model.*attn.qkv*"]
+        self.assertEqual(mapper.apply_list(narrowed), narrowed)
+        specs = {glob: {"scheme": i} for i, glob in enumerate(narrowed)}
+        self.assertEqual(mapper.apply_dict(specs), specs)
         self.assertEqual(
-            mapper.apply_list(["*.[01].attn.qkv"]),
-            ["visual.blocks.0.attn.qkv_proj", "visual.blocks.1.attn.qkv_proj"],
-        )
-        self.assertEqual(
-            mapper.apply_list(["*s.1?.attn.qkv"]),
-            [f"visual.blocks.{i}.attn.qkv_proj" for i in range(10, 20)],
+            mapper.apply_list(["*blocks.*.attn.qkv"]), ["*blocks.*.attn.qkv_proj"]
         )
 
     def test_regex_entries_pass_through_unchanged(self):
@@ -338,6 +361,69 @@ class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
             with self.subTest(name=name):
                 self.assertFalse(should_ignore_layer(name, ignore=excludes))
 
+    def test_partial_qkv_glob_is_a_literal_name_in_compressed_tensors(self):
+        """The same entry through compressed-tensors' `ignore`, which reads `*`
+        and `[01]` literally, selects no block: both stay quantized."""
+        with mock.patch.object(
+            CompressedTensorsConfig, "_check_scheme_supported", return_value=True
+        ):
+            scheme = _omni_scheme(ignore=["*.[01].attn.qkv"])
+            for name in (
+                "visual.blocks.0.attn.qkv_proj",
+                "visual.blocks.1.attn.qkv_proj",
+                "visual.blocks.2.attn.qkv_proj",
+                "audio_tower.layers.0.attn.qkv_proj",
+            ):
+                with self.subTest(name=name):
+                    self.assertIsNotNone(scheme(name))
+
+    def test_glob_naming_no_checkpoint_module_keeps_text_qkv_quantized(self):
+        """`thinker.model.*attn.qkv*` names nothing in the checkpoint (the text
+        model stores q/k/v_proj), so neither its rename nor its spelling may
+        reach the text model's fused `self_attn.qkv_proj`."""
+        glob = "thinker.model.*attn.qkv*"
+        excludes = self._excludes([glob])
+        self.assertNotIn("re:" + fnmatch.translate(glob), excludes)
+        for name in (
+            "model.language_model.layers.0.self_attn.qkv_proj",
+            "visual.blocks.0.attn.qkv_proj",
+            "audio_tower.layers.0.attn.qkv_proj",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_layer_quant_config_glob_keys_keep_their_order(self):
+        """A `layer_quant_config` key is an fnmatch glob tried in order: a
+        multi-block key gives each block its scheme ahead of a later, broader key."""
+        two_blocks = {"weight": {"dtype": "fp8_e4m3"}}
+        all_blocks = {"weight": {"dtype": "int8"}}
+        quant_config = QuarkConfig(
+            quant_config=QuarkConfig._create_online_mxfp4_config(
+                model_type="qwen3_omni_moe",
+                layer_quant_config={
+                    "*.[01].attn.qkv": two_blocks,
+                    "*attn.qkv": all_blocks,
+                },
+            ),
+            hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
+        )
+        quant_config.apply_weight_name_mapper(_omni_mapper())
+
+        def spec(name):
+            return quant_config._find_matched_config(name, torch.nn.Module())
+
+        for name in ("visual.blocks.0.attn.qkv_proj", "visual.blocks.1.attn.qkv_proj"):
+            with self.subTest(name=name):
+                self.assertIs(spec(name), two_blocks)
+        self.assertIs(spec("visual.blocks.2.attn.qkv_proj"), all_blocks)
+        default = quant_config.quant_config["global_quant_config"]
+        for name in (
+            "model.language_model.layers.0.self_attn.qkv_proj",
+            "audio_tower.layers.0.attn.qkv_proj",
+        ):
+            with self.subTest(name=name):
+                self.assertIs(spec(name), default)
+
     def test_globs_not_narrowed_keep_their_spelling(self):
         """A glob the mapper only renames stays next to its renamed form."""
         excludes = self._excludes(["*mlp.gate"])
@@ -352,6 +438,110 @@ class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
         excludes = self._excludes([r"re:visual\..*"])
         self.assertIn(r"re:visual\..*", excludes)
         self.assertIn("re:.*lm_head", excludes)
+
+
+class TestQwen3OmniTowerPrefixes(CustomTestCase):
+    """Build the towers and record the prefix each layer hands to quantization,
+    so a dropped `prefix=`, merger index or projection name fails here."""
+
+    VISION_DEPTH = 3
+    VISION_IGNORE = [
+        f"thinker.visual.blocks.{i}.{name}"
+        for i in range(VISION_DEPTH)
+        for name in ("attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2")
+    ] + [
+        f"thinker.visual.{merger}.mlp.{i}"
+        for merger in ("merger", "merger_list.0", "merger_list.1")
+        for i in (0, 2)
+    ]
+    AUDIO_IGNORE = [
+        "thinker.audio_tower.conv_out",
+        "thinker.audio_tower.proj1",
+        "thinker.audio_tower.proj2",
+    ]
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        patcher = mock.patch.object(
+            CompressedTensorsConfig, "_check_scheme_supported", return_value=True
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _build(self, tower_cls, tower_config, prefix, tp_size):
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                device="cpu",
+                tp_size=tp_size,
+                mm_attention_backend="sdpa",
+            ),
+            role="test",
+            ranks=SpawnRanks(world_rank=0),
+        )
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "config_groups": {"group_0": WNA16_GROUP},
+                "ignore": self.VISION_IGNORE + self.AUDIO_IGNORE,
+            }
+        )
+        quant_config.apply_weight_name_mapper(_omni_mapper())
+        methods = {}
+        get_quant_method = quant_config.get_quant_method
+
+        def record(layer, prefix):
+            method = get_quant_method(layer, prefix)
+            if method is not None:
+                methods[prefix] = type(method).__name__
+            return method
+
+        with (
+            parallel_scope(
+                pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True)
+            ),
+            mock.patch.object(quant_config, "get_quant_method", side_effect=record),
+        ):
+            tower = tower_cls(tower_config, quant_config=quant_config, prefix=prefix)
+        return tower, methods
+
+    def test_vision_tower_at_tp8_builds_listed_layers_bf16(self):
+        """At TP8 a quantized merger `linear_fc2` (576 inputs per partition)
+        fails Marlin's 128 min_thread_k check, so Qwen3-VL's mergers must not be built
+        before Omni's."""
+        tower, methods = self._build(
+            Qwen3OmniMoeVisionEncoder,
+            Qwen3OmniMoeVisionEncoderConfig(
+                depth=self.VISION_DEPTH, deepstack_visual_indexes=[0, 1]
+            ),
+            prefix="visual",
+            tp_size=8,
+        )
+        expected = {
+            name.removeprefix("thinker.").replace("attn.qkv", "attn.qkv_proj")
+            for name in self.VISION_IGNORE
+        }
+        self.assertEqual(set(methods), expected)
+        self.assertEqual(set(methods.values()), {"UnquantizedLinearMethod"})
+        self.assertIs(tower.graph_runners._deepstack_merger_list, tower.merger_list)
+
+    def test_audio_projections_build_bf16(self):
+        # the audio encoder's 20 heads do not divide by 8
+        _, methods = self._build(
+            Qwen3OmniMoeAudioEncoder,
+            Qwen3OmniMoeAudioEncoderConfig(encoder_layers=1),
+            prefix="audio_tower",
+            tp_size=4,
+        )
+        self.assertEqual(
+            methods,
+            dict.fromkeys(
+                ["audio_tower.conv_out", "audio_tower.proj1", "audio_tower.proj2"],
+                "UnquantizedLinearMethod",
+            ),
+        )
 
 
 if __name__ == "__main__":

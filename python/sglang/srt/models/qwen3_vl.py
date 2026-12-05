@@ -449,6 +449,28 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 for layer_idx in range(vision_config.depth)
             ]
         )
+        self._init_mergers(
+            vision_config,
+            norm_layer=norm_layer,
+            head_dim=head_dim,
+            quant_config=quant_config,
+            prefix=prefix,
+            use_data_parallel=use_data_parallel,
+        )
+
+        self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
+        self.graph_runners = graph_runners_dict[self.device.type](self)
+
+    def _init_mergers(
+        self,
+        vision_config: Qwen3VLVisionConfig,
+        norm_layer: Callable[[int], nn.Module],
+        head_dim: int,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+        use_data_parallel: bool,
+    ) -> None:
+        """Builds `merger` and `deepstack_merger_list`."""
         self.merger = Qwen3VLMoeVisionPatchMerger(
             dim=vision_config.out_hidden_size,
             context_dim=self.hidden_size,
@@ -478,9 +500,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 for layer_idx in range(len(self.deepstack_visual_indexes))
             ]
         )
-
-        self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
-        self.graph_runners = graph_runners_dict[self.device.type](self)
 
     @property
     def dtype(self) -> torch.dtype:

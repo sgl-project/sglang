@@ -426,10 +426,15 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
             prefix=prefix,
         )
 
+    def _init_mergers(self, vision_config, quant_config, prefix, **kwargs) -> None:
+        # Built in place of Qwen3-VL's mergers rather than after them: those
+        # would be built under names the checkpoint does not exclude
+        # (`linear_fc2`, not `mlp.2`), and quantized at TP8 their 576-wide input
+        # per partition fails Marlin's 128 min_thread_k check.
         self.merger = Qwen3OmniMoeVisionPatchMerger(
-            dim=config.out_hidden_size,
-            context_dim=config.hidden_size,
-            spatial_merge_size=config.spatial_merge_size,
+            dim=vision_config.out_hidden_size,
+            context_dim=vision_config.hidden_size,
+            spatial_merge_size=vision_config.spatial_merge_size,
             quant_config=quant_config,
             use_postshuffle_norm=False,
             prefix=add_prefix("merger", prefix),
@@ -437,17 +442,16 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
         self.merger_list = nn.ModuleList(
             [
                 Qwen3OmniMoeVisionPatchMerger(
-                    dim=config.out_hidden_size,
-                    context_dim=config.hidden_size,
-                    spatial_merge_size=config.spatial_merge_size,
+                    dim=vision_config.out_hidden_size,
+                    context_dim=vision_config.hidden_size,
+                    spatial_merge_size=vision_config.spatial_merge_size,
                     use_postshuffle_norm=True,
                     quant_config=quant_config,
                     prefix=add_prefix(f"merger_list.{layer_idx}", prefix),
                 )
-                for layer_idx in range(len(config.deepstack_visual_indexes))
+                for layer_idx in range(len(vision_config.deepstack_visual_indexes))
             ]
         )
-        del self.deepstack_merger_list
 
     @property
     def deepstack_merger_list(self):
@@ -546,41 +550,36 @@ class _Qwen3OmniQuantNameMapper(WeightsMapper):
             fnmatch.fnmatchcase(name, renamed) for name in self.non_vision_qkv_names
         )
 
-    def _map_names(self, key: str) -> List[str]:
+    def _map_name(self, key: str) -> Optional[str]:
         # A `re:` entry is matched against SGLang's module names as is, as it
         # was before this mapper existed: rewriting an arbitrary pattern cannot
         # be done safely (lookarounds, named groups, exclusions), and no
         # published Qwen3-Omni checkpoint writes one against `attn.qkv`.
         if key.startswith("re:"):
-            return [key]
-        if not self._narrows(key):
-            renamed = self._renamed(key)
-            return [] if renamed is None else [renamed]
+            return key
+        # A narrowed glob has no one-name form that is safe under every
+        # matcher: its rename reaches text or audio QKV, compressed-tensors
+        # reads `*` literally, and ModelOpt reads `[!0]` unlike fnmatch. It is
+        # kept as written, as without this mapper, so a dict keyed by it keeps
+        # its entry; Quark's fnmatch fields resolve it in map_fnmatch_glob.
+        if self._narrows(key):
+            return key
+        return self._renamed(key)
+
+    def map_fnmatch_glob(self, glob: str) -> List[str]:
+        if not self._narrows(glob):
+            return self.apply_list([glob])
         # name the vision blocks the glob matched in the checkpoint
         blocks = [
             i
             for i in range(self.vision_depth)
-            if fnmatch.fnmatchcase(f"thinker.visual.blocks.{i}.attn.qkv", key)
+            if fnmatch.fnmatchcase(f"thinker.visual.blocks.{i}.attn.qkv", glob)
         ]
         if blocks and len(blocks) == self.vision_depth:
             return ["visual.blocks.*.attn.qkv_proj"]
-        if blocks:
-            return [f"visual.blocks.{i}.attn.qkv_proj" for i in blocks]
-        # it named no vision block: keep the checkpoint spelling, which reaches
-        # no fused layer
-        mapped = super()._map_name(key)
-        return [] if mapped is None else [mapped]
-
-    def _map_name(self, key: str) -> Optional[str]:
-        names = self._map_names(key)
-        if len(names) == 1:
-            return names[0]
-        # a glob that names several vision blocks has no single-name form (ignore
-        # lists go through apply_list); the checkpoint spelling reaches no fused layer
-        return super()._map_name(key) if names else None
-
-    def apply_list(self, values: List[str]) -> List[str]:
-        return [name for value in values for name in self._map_names(value)]
+        # With no vision block the glob named no checkpoint module (only the
+        # vision tower spells `attn.qkv`), so it selects nothing here either.
+        return [f"visual.blocks.{i}.attn.qkv_proj" for i in blocks]
 
     def keeps_unmapped_glob(self, glob: str) -> bool:
         # a narrowed glob as written would reach text or audio QKV
