@@ -61,17 +61,23 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
             "disable --enable-torch-compile or prefill graph"
         )
         # AllToAllV sizes its buffers from live per-expert counts read on the
-        # host, which a captured segment cannot do.  Reject at construction so
-        # the failure lands at startup, before any capture.
+        # host, which a captured segment cannot do.  The DeepGEMM MegaMoE
+        # prefill path instead stages its routing rows into the symmetric
+        # buffer with device copies, so it captures.  Reject the rest at
+        # construction so the failure lands at startup, before any capture.
         if get_moe_a2a_backend().is_ascend_ops():
             config = get_moe_ascend_ops_config(
                 is_draft=getattr(
                     cuda_graph_runner.model_runner, "is_draft_worker", False
                 )
             )
-            if config.prefill != "allgather":
+            deepgemm_prefill = (
+                config.prefill == "fused_op" and config.fused_op_provider == "deepgemm"
+            )
+            if config.prefill != "allgather" and not deepgemm_prefill:
                 raise ValueError(
-                    "breakable NPU prefill graph requires ascend_ops prefill=allgather; "
-                    "alltoallv reads live expert counts from the host, which capture "
-                    "cannot do"
+                    "breakable NPU prefill graph requires ascend_ops "
+                    "prefill=allgather or prefill=fused_op with the DeepGEMM "
+                    "provider; alltoallv and the CANN MegaMoE provider read live "
+                    "expert counts on the host, which capture cannot do"
                 )

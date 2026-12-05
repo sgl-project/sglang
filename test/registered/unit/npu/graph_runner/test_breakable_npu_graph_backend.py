@@ -71,46 +71,45 @@ class TestBreakableNPUGraphBackend(CustomTestCase):
             with self.assertRaisesRegex(AssertionError, "torch.compile"):
                 mod.BreakableNPUGraphBackend(runner)
 
+    def _build_with_ascend_ops(self, *, prefill, provider="cann"):
+        runner = _make_runner()
+        with (
+            get_parallel().override(tp_group=SimpleNamespace(barrier=mock.Mock())),
+            mock.patch.object(mod, "get_flags", return_value=_flags()),
+            mock.patch.object(
+                mod,
+                "get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_ascend_ops=lambda: True),
+            ),
+            mock.patch.object(
+                mod,
+                "get_moe_ascend_ops_config",
+                return_value=SimpleNamespace(
+                    prefill=prefill, fused_op_provider=provider
+                ),
+            ),
+        ):
+            return mod.BreakableNPUGraphBackend(runner)
+
     # Guards the default ascend_ops config: alltoallv sizes its buffers from
     # live expert counts read on the host, which capture cannot do.  Reject it
     # when the graph backend is built, before any capture starts.
     def test_ascend_ops_alltoallv_capture_is_rejected(self):
-        runner = _make_runner()
-        with (
-            get_parallel().override(tp_group=SimpleNamespace(barrier=mock.Mock())),
-            mock.patch.object(mod, "get_flags", return_value=_flags()),
-            mock.patch.object(
-                mod,
-                "get_moe_a2a_backend",
-                return_value=SimpleNamespace(is_ascend_ops=lambda: True),
-            ),
-            mock.patch.object(
-                mod,
-                "get_moe_ascend_ops_config",
-                return_value=SimpleNamespace(prefill="alltoallv"),
-            ),
-        ):
-            with self.assertRaisesRegex(ValueError, "prefill=allgather"):
-                mod.BreakableNPUGraphBackend(runner)
+        with self.assertRaisesRegex(ValueError, "prefill=allgather"):
+            self._build_with_ascend_ops(prefill="alltoallv")
+
+    # The CANN MegaMoE provider keeps the pre-capture rejection; only the
+    # DeepGEMM provider stages its routing rows with device copies.
+    def test_ascend_ops_cann_fused_op_capture_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "DeepGEMM provider"):
+            self._build_with_ascend_ops(prefill="fused_op", provider="cann")
 
     def test_ascend_ops_allgather_capture_is_allowed(self):
-        runner = _make_runner()
-        with (
-            get_parallel().override(tp_group=SimpleNamespace(barrier=mock.Mock())),
-            mock.patch.object(mod, "get_flags", return_value=_flags()),
-            mock.patch.object(
-                mod,
-                "get_moe_a2a_backend",
-                return_value=SimpleNamespace(is_ascend_ops=lambda: True),
-            ),
-            mock.patch.object(
-                mod,
-                "get_moe_ascend_ops_config",
-                return_value=SimpleNamespace(prefill="allgather"),
-            ),
-        ):
-            backend = mod.BreakableNPUGraphBackend(runner)
+        backend = self._build_with_ascend_ops(prefill="allgather")
+        self.assertIsInstance(backend, BreakableCudaGraphBackend)
 
+    def test_ascend_ops_deepgemm_prefill_capture_is_allowed(self):
+        backend = self._build_with_ascend_ops(prefill="fused_op", provider="deepgemm")
         self.assertIsInstance(backend, BreakableCudaGraphBackend)
 
 

@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -22,6 +23,16 @@ from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.row_bucket_graph_runner import (
+    RowBucketGraphRunner,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    use_breakable_capture_recorder,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+    set_tc_piecewise_forward_context,
+)
+from sglang.srt.models import deepseek_v4, deepseek_v4_replay_tail
 from sglang.srt.models.deepseek_common import decoder_swa_bounded_replay
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     late_layer_dp_counts,
@@ -316,6 +327,222 @@ class TestPrefillGraphReplayContext(CustomTestCase):
                     _prefill_graph_replay(ratios=ratios, seq_len=seq_len),
                     {"limit": None, "full": width, "tail": width},
                 )
+
+
+class TestNPUDecoderTailGraph(CustomTestCase):
+    def test_disabling_inner_graph_keeps_the_outer_tail_break(self):
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"),
+            tail_writes_source_kv=True,
+            late_layer_start=20,
+            end_layer=40,
+        )
+        with (
+            patch.object(deepseek_v4_replay_tail, "is_npu", return_value=True),
+            patch.object(
+                deepseek_v4_replay_tail, "check_cuda_graph_backend", return_value=True
+            ),
+            envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False),
+        ):
+            for limit, expected in ((2048, SWA_WINDOW), (0, 0)):
+                with (
+                    self.subTest(limit=limit),
+                    envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.override(limit),
+                ):
+                    tail = deepseek_v4_replay_tail.DecoderReplayTail.maybe_create(model)
+                    self.assertIsNotNone(tail)
+                    self.assertEqual(tail.runner.max_rows, expected)
+
+    def test_short_peer_keeps_every_rank_on_the_eager_tail(self):
+        for counts, expected in (([128, 128], 1), ([128, 64], 2)):
+            for rank, num_rows in enumerate(counts):
+                with self.subTest(counts=counts, rank=rank):
+                    self.assertEqual(
+                        self._tail_result(rank, num_rows, counts), expected
+                    )
+
+    def _tail_result(self, rank, num_rows, counts):
+        forward_batch = SimpleNamespace(
+            input_ids=torch.zeros(num_rows, dtype=torch.int64),
+            global_late_layer_num_tokens_cpu=counts,
+        )
+        tail = SimpleNamespace(positions=forward_batch.input_ids, rows=lambda t: t)
+        backend = SimpleNamespace(
+            forward_metadata=SimpleNamespace(late_layer_tail=tail),
+            prefill_graph_replay_batch=forward_batch,
+            can_capture_prefill_tail_attention=lambda **kwargs: False,
+            exit_late_layer_tail=lambda *args: None,
+        )
+        runner = RowBucketGraphRunner(row_step=128, max_rows=128, label="test")
+        runner._warm = True
+        dp = SimpleNamespace(
+            capturing_prefill_graph=False, every_rank_reaches_rank_barrier=True
+        )
+        published = []
+        tail_layers = SimpleNamespace(
+            runner=runner,
+            _can_capture_moe_bound=lambda batch: True,
+            run=lambda **kwargs: (1, None, []),
+            _run_layers_eagerly=lambda **kwargs: (2, None, []),
+            _write_bridge=lambda *args, outputs: published.extend(outputs),
+        )
+        with (
+            patch.object(deepseek_v4_replay_tail, "is_npu", return_value=True),
+            patch.object(
+                deepseek_v4_replay_tail,
+                "get_flags",
+                return_value=SimpleNamespace(dp=dp),
+            ),
+            patch.object(
+                deepseek_v4_replay_tail,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_rank=rank, tp_rank=rank),
+            ),
+            patch.object(
+                deepseek_v4_replay_tail, "get_attn_backend", return_value=backend
+            ),
+            patch.object(
+                deepseek_v4_replay_tail,
+                "_enter_eager_tail_in_prefill_graph",
+                return_value=((), forward_batch),
+            ),
+            patch.object(
+                deepseek_v4_replay_tail,
+                "get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_none=lambda: False),
+            ),
+            set_tc_piecewise_forward_context(forward_batch, [], None, [], []),
+            envs.SGLANG_LOG_FORWARD_ITERS.override(False),
+        ):
+            deepseek_v4_replay_tail._tail_layers_in_prefill_graph(
+                tail_layers=tail_layers,
+                rebuild=list,
+                capture_dspark=False,
+                block_rows=SWA_WINDOW,
+                source_kv_layer_id=20,
+                dp=True,
+                bridge_key=(False, False),
+                bridge=None,
+                leaves=[],
+                positions=tail.positions,
+                input_ids=forward_batch.input_ids,
+                input_ids_global=forward_batch.input_ids,
+            )
+        return published[0]
+
+    def test_kv_break_writes_each_replays_slots(self):
+        cache = torch.zeros(6, dtype=torch.int64)
+        kv = torch.tensor([1, 2])
+        calls = []
+
+        def store_cache(*, layer_id, swa_k, forward_batch):
+            cache.index_copy_(0, forward_batch.out_cache_loc, swa_k)
+
+        recorder = SimpleNamespace(
+            end_current_segment=lambda: None,
+            begin_next_segment=lambda: None,
+            retain_for_replay=lambda value: value,
+            register_eager_call=calls.append,
+        )
+        with use_breakable_capture_recorder(recorder):
+            deepseek_v4_replay_tail.bcg_tail_npu_kv_store(20, kv)
+        self.assertEqual(cache.tolist(), [0, 0, 0, 0, 0, 0])
+        with patch.object(
+            deepseek_v4_replay_tail,
+            "get_attn_backend",
+            return_value=SimpleNamespace(store_cache=store_cache),
+        ):
+            for slots, values in (((0, 2), (1, 2)), ((3, 5), (7, 9))):
+                kv.copy_(torch.tensor(values))
+                batch = SimpleNamespace(
+                    global_num_token_non_padded_cpu=2, out_cache_loc=torch.tensor(slots)
+                )
+                with set_tc_piecewise_forward_context(batch, [], None, [], []):
+                    calls[0]()
+        self.assertEqual(cache.tolist(), [1, 0, 2, 7, 0, 9])
+
+    def test_tail_attention_uses_one_break_and_reads_current_kv(self):
+        """Omit the empty device segments between the live tail operations."""
+        cache = torch.zeros(6, dtype=torch.int64)
+        kv = torch.empty(2, dtype=torch.int64)
+        query = torch.zeros_like(kv)
+        output = torch.empty_like(kv)
+        calls = []
+        breaks = []
+        layer = SimpleNamespace(
+            attn_mqa=SimpleNamespace(layer_id=0),
+            layer_id=0,
+            compress_ratio=1,
+            compressor=None,
+            indexer=object(),
+        )
+
+        def store_cache(*, layer_id, swa_k, forward_batch):
+            cache.index_copy_(0, forward_batch.out_cache_loc, swa_k)
+
+        def index_kv(*, layer, x, q_lora, positions, forward_batch):
+            slots = forward_batch.out_cache_loc
+            forward_batch.indexed_from = cache[slots].clone()
+
+        def attention(*, forward_batch, **kwargs):
+            # The Indexer break must have observed the KV this call's break wrote.
+            self.assertEqual(
+                forward_batch.indexed_from.tolist(),
+                cache[forward_batch.out_cache_loc].tolist(),
+            )
+            return forward_batch.indexed_from
+
+        last_batch = None
+
+        def add_output(q, k, out, layer_id, ratio, sink, *, save_kv_cache):
+            out.copy_(attention(forward_batch=last_batch))
+
+        backend = SimpleNamespace(
+            store_cache=store_cache,
+            forward_low_ratio_sources=index_kv,
+            forward=attention,
+        )
+        recorder = SimpleNamespace(
+            end_current_segment=lambda: breaks.append("end"),
+            begin_next_segment=lambda: breaks.append("begin"),
+            retain_for_replay=lambda value: value,
+            register_eager_call=calls.append,
+        )
+        with use_breakable_capture_recorder(recorder):
+            deepseek_v4.bcg_dsv41_npu_tail_attention(
+                layer,
+                query,
+                kv,
+                query,
+                query,
+                query,
+                output,
+                query,
+                add_output,
+            )
+        self.assertEqual(breaks, ["end", "begin"])
+        self.assertEqual(len(calls), 1)
+        with (
+            patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
+            patch.object(deepseek_v4_replay_tail, "get_attn_backend", return_value=backend),
+            patch.object(
+                deepseek_v4,
+                "deepseek_v4_attention_with_output",
+                add_output,
+            ),
+        ):
+            for slots, values in (((0, 2), (1, 2)), ((5, 3), (9, 7))):
+                kv.copy_(torch.tensor(values))
+                batch = SimpleNamespace(
+                    global_num_token_non_padded_cpu=2,
+                    out_cache_loc=torch.tensor(slots),
+                )
+                last_batch = batch
+                with set_tc_piecewise_forward_context(
+                    batch, [layer.attn_mqa], None, [], []
+                ):
+                    calls[0]()
+                self.assertEqual(sorted(output.tolist()), sorted(values))
 
 
 class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):

@@ -204,6 +204,7 @@ from sglang.srt.models.deepseek_v4_platform_stage import (
 from sglang.srt.models.deepseek_v4_replay_tail import (
     DecoderReplayTail,
     bcg_tail_kv_store,
+    bcg_tail_npu_kv_store,
     in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
@@ -931,6 +932,42 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
 
 
 bcg_deepseek_v4_low_ratio_sources = eager_on_graph(deepseek_v4_low_ratio_sources)
+
+
+class _NPUTailAttentionInputs(NamedTuple):
+    swa_k: torch.Tensor
+    q_lora: torch.Tensor
+
+
+def _npu_tail_attention(
+    layer,
+    query,
+    swa_k,
+    x,
+    q_lora,
+    positions,
+    output,
+    attn_sink,
+    add_attn_output: Callable[..., None],
+) -> None:
+    # All three operations use the same live KV layout and Indexer output.
+    bcg_tail_npu_kv_store.run_eager(layer.layer_id, swa_k)
+    if layer.compress_ratio in (1, 2) and (
+        layer.compressor is not None or layer.indexer is not None
+    ):
+        deepseek_v4_low_ratio_sources(layer, x, q_lora, positions)
+    add_attn_output(
+        query,
+        query,
+        output,
+        layer.attn_mqa.layer_id,
+        layer.compress_ratio,
+        attn_sink,
+        save_kv_cache=False,
+    )
+
+
+bcg_dsv41_npu_tail_attention = eager_on_graph(_npu_tail_attention)
 
 
 def _low_ratio_sources_break(attn_backend, forward_batch) -> bool:
@@ -1790,6 +1827,12 @@ class MQALayer(MqaAttentionBase):
             return
         if not envs.SGLANG_NPU_V41F_QKV_LORA.get():
             return
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+            use_dsv41_mqsmla_kv_layout,
+        )
+
+        if use_dsv41_mqsmla_kv_layout():
+            return
         if self.attn_tp_size != 1 or self.n_local_heads != 64:
             return
         if self.qk_rope_head_dim != 64 or self.head_dim != 512:
@@ -2454,6 +2497,7 @@ class MQALayer(MqaAttentionBase):
         x_linear = x_quant if x_quant is not None else x
         if (
             self.use_v41f_qkv_lora
+            and getattr(attn_backend, "use_dsv41_flashmla", False)
             and isinstance(x_linear, torch.Tensor)
             and x_linear.shape[0] > 0
         ):
@@ -2669,10 +2713,12 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_NPUTailAttentionInputs]]:
+        tail_attention = None
         x_linear = x_quant if x_quant is not None else x
         if (
             self.use_v41f_qkv_lora
+            and getattr(attn_backend, "use_dsv41_flashmla", False)
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
@@ -2684,6 +2730,7 @@ class MQALayer(MqaAttentionBase):
                 self._forward_prepare_v41f_qkv_lora(
                     x, positions, forward_batch, attn_backend, q_out
                 ),
+                None,
                 None,
             )
         if self.fuse_wqa_wkv:
@@ -2913,11 +2960,17 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
+            if in_replay_tail_graph():
+                if self.is_dsv41 and not unified:
+                    tail_attention = _NPUTailAttentionInputs(kv_for_cache, q_lora)
+                else:
+                    bcg_tail_npu_kv_store(self.layer_id, kv_for_cache)
+            else:
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
             kv = None
             if q_out is not None:
                 q_out.copy_(q)
@@ -2997,6 +3050,9 @@ class MQALayer(MqaAttentionBase):
 
         del qkv_a
 
+        if tail_attention is not None:
+            return q, kv, tail_attention
+
         if self.compress_ratio in (1, 2) and (
             self.compressor is not None or self.indexer is not None
         ):
@@ -3053,7 +3109,7 @@ class MQALayer(MqaAttentionBase):
                         self.compressor,
                     )
 
-        return q, kv
+        return q, kv, None
 
     def _forward_real_rows(
         self,
@@ -3245,12 +3301,14 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        tail_attention = None
         # The fused FlashMLA decode returns (fp8, sf) and skips the model-side
         # Q/O RoPE and output quant, but only when the fused WV+O projection
         # will consume that pair. Bind the decision before prepare so prepare,
         # attention and projection all agree on this call.
         self.attn_mqa._v41f_fused_flashmla_call = (
-            self._use_fused_flashmla_decode(forward_batch)
+            getattr(attn_backend, "use_dsv41_flashmla", False)
+            and self._use_fused_flashmla_decode(forward_batch)
             and not defer_all_reduce
         )
         # The fused kernel must rope with the same positions the model would
@@ -3300,7 +3358,7 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
-            q, kv = self._forward_prepare(
+            q, kv, tail_attention = self._forward_prepare(
                 x,
                 positions,
                 forward_batch,
@@ -3324,13 +3382,9 @@ class MQALayer(MqaAttentionBase):
             )
             return self._project_wo_b(o, defer_all_reduce)
 
-        # save_kv_cache = kv is not None selects who writes the ring. When kv is
-        # None the store was already fused into _forward_prepare* (decode) or
-        # done inline, so the backend skips its own store_cache; pass `q` as a
-        # sentinel for the `k is v` assert (attention won't read it once
-        # save_kv_cache=False). When kv is not None (target-verify, or DSA-CP),
-        # _forward_prepare* deliberately left the store off and the backend does
-        # its normal causally-indexed store from attn_k = kv.
+        # When kv is None the store is handled by the prepare path or the tail
+        # callback. Pass q as the k/v sentinel when the backend skips the store.
+        # Verify and DSA-CP can return kv for a backend-managed store.
         attn_k = kv if kv is not None else q
 
         # HIP: the attention kernel may apply the inverse RoPE itself; the else-branch below keeps it
@@ -3375,19 +3429,41 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            if tail_attention is not None:
+                o = attn_q.new_empty(
+                    (*attn_q.shape[:-1], self.attn_mqa.v_head_dim), dtype=x.dtype
+                )
+                run_tail_attention = (
+                    _npu_tail_attention
+                    if attn_backend.tail_attention_uses_fixed_metadata
+                    else bcg_dsv41_npu_tail_attention
+                )
+                run_tail_attention(
+                    self,
+                    attn_q,
+                    tail_attention.swa_k,
+                    x,
+                    tail_attention.q_lora,
+                    positions,
+                    o,
+                    attn_sink,
+                    deepseek_v4_attention_with_output,
+                )
+            elif (
+                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+            ):
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
                     # TRT-LLM returns BF16 even with FP8 queries.
                     dtype=x.dtype,
                 )
-                # NPU backends refresh capacity-sized metadata before each
-                # replay, so the attention can stay inside the captured
-                # segment.  Every other platform keeps ending the segment.
+                # Tail Indexer outputs are produced at eager breaks and read
+                # through live metadata. A captured reader would keep an old address.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
                     if _is_npu
                     and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and not in_replay_tail_graph()
                     else bcg_deepseek_v4_attention_with_output
                 )
                 attention_with_output(
@@ -4891,6 +4967,11 @@ class DeepseekV4Model(nn.Module):
                             tail, num_tokens=input_ids.shape[0]
                         )
                     ):
+                        block_rows = tail.token_indices.shape[0]
+                        if _is_npu:
+                            # The captured scatter consumes the whole bucket-sized
+                            # bridge; the live tail fills its prefix.
+                            block_rows = max(block_rows, input_ids.shape[0])
                         residual, pre, aux = (
                             self.decoder_replay_tail.run_in_prefill_graph(
                                 state=state,
@@ -4898,7 +4979,7 @@ class DeepseekV4Model(nn.Module):
                                 input_ids=input_ids,
                                 input_ids_global=input_ids_global,
                                 capture_dspark=capture_dspark,
-                                block_rows=tail.token_indices.shape[0],
+                                block_rows=block_rows,
                                 source_kv_layer_id=(
                                     self.late_layer_start
                                     if self.tail_writes_source_kv

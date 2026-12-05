@@ -29,12 +29,16 @@ class NPUDSV4KVLayout(str, enum.Enum):
     V41_BF16 = "v41_bf16"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
+    V41_MQSMLA_SWA_FP8 = "v41_mqsmla_fp8"
+    V41_MQSMLA_CMP_FP4 = "v41_mqsmla_fp4"
+
+    @property
+    def is_mqsmla(self) -> bool:
+        return self in (self.V41_MQSMLA_SWA_FP8, self.V41_MQSMLA_CMP_FP4)
 
     @property
     def is_compressed(self) -> bool:
-        # A property of the pool role, not of the layer's compress ratio -- a
-        # ratio-1 aggregate is still read as cmp_kv by the ds41 attention op.
-        return self is NPUDSV4KVLayout.V41_CMP_FP4
+        return self in (self.V41_CMP_FP4, self.V41_MQSMLA_CMP_FP4)
 
     @property
     def quant_group(self) -> int:
@@ -45,24 +49,21 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
             NPUDSV4KVLayout.V41_CMP_FP4: 16,
+            NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8: 32,
+            NPUDSV4KVLayout.V41_MQSMLA_CMP_FP4: 16,
         }[self]
 
     @property
     def quant_mode(self):
-        """Descriptive label of the V4.1 row encoding; None = not quantized.
-
-        The V4.1 rows have native writers (``_write_dsv41_e8m0_kv`` for the
-        window, the vendored FlashMLA store for the compressed side), so the
-        label documents the byte semantics rather than an op argument. The V4
-        rows go through ``kv_compress_epilog``, whose encoding comes from the
-        runtime quant path and changes with the CANN release.
-        """
+        """Scale encoding for the writer paired with this row layout."""
         return {
             NPUDSV4KVLayout.V4_BF16: None,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_e8m0",
             NPUDSV4KVLayout.V41_CMP_FP4: "mxfp4_e8m3",
+            NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8: "mxfp8_bf16",
+            NPUDSV4KVLayout.V41_MQSMLA_CMP_FP4: "mxfp4_bf16",
         }[self]
 
     @property
@@ -79,6 +80,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 16,
             NPUDSV4KVLayout.V41_CMP_FP4: 32,
+            NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8: 32,
+            NPUDSV4KVLayout.V41_MQSMLA_CMP_FP4: 32,
         }[self]
 
     def kv_info(self, nope_dim: int, rope_dim: int) -> tuple:
@@ -88,7 +91,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
         The arch35 V4 encoding belongs to the runtime quant path (608B on CANN
         9.2, 640B on 9.1), so its width is not derived here. V4.1 rows are fully
         quantized (no bf16 tail): dataCol = head_dim (mxfp8) or head_dim // 2
-        (packed mxfp4, two e2m1 per byte), scales are one byte per group.
+        (packed mxfp4, two e2m1 per byte). MQSMLA uses two-byte scales, while
+        FlashMLA uses one-byte scales.
         """
         if self in (NPUDSV4KVLayout.V4_BF16, NPUDSV4KVLayout.V41_BF16):
             return nope_dim + rope_dim, torch.bfloat16
@@ -101,17 +105,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
             )
         head = nope_dim + rope_dim
         assert head > 0, head
-        data = head // 2 if self is NPUDSV4KVLayout.V41_CMP_FP4 else head
-        # One scale byte per group: the A5 window row stores one ue8m0 byte
-        # per 32 values (528 B, written by ``_write_dsv41_e8m0_kv``); the
-        # compressed fp4 row stores one e4m3 byte per 16 values (288 B,
-        # written by the vendored FlashMLA store kernel).
-        scale_bytes = -(-head // self.quant_group)
-        raw = data + scale_bytes
+        data = head // 2 if self.is_compressed else head
+        scale_size = 2 if self.is_mqsmla else 1
+        raw = data + scale_size * -(-head // self.quant_group)
         align = self.row_alignment
-        dtype = (
-            torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
-        )
+        dtype = torch.uint8 if self.is_compressed else torch.float8_e4m3fn
         return -(-raw // align) * align, dtype
 
     def indexer_kv_info(self, head_dim: int) -> tuple:
@@ -124,7 +122,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """
         if self is NPUDSV4KVLayout.V41_BF16:
             return head_dim, 0, torch.bfloat16, torch.float32
-        if self in (NPUDSV4KVLayout.V41_SWA_FP8, NPUDSV4KVLayout.V41_CMP_FP4):
+        if self.quant_group is not None:
             assert head_dim % 32 == 0, head_dim
             return head_dim // 2, head_dim // 32, torch.uint8, torch.uint8
         if self is NPUDSV4KVLayout.V4_FP8:
@@ -136,3 +134,14 @@ class NPUDSV4KVLayout(str, enum.Enum):
 # outside the class body — a tuple there would be unpacked into str.__new__
 # during member creation.
 NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
+
+
+def use_dsv41_mqsmla_kv_layout() -> bool:
+    """Choose the capture-safe layout before allocating a V4.1 A5 pool."""
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        Phase,
+        check_cuda_graph_backend,
+    )
+
+    return check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)

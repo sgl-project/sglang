@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC
+from contextlib import nullcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Iterable, Optional
 
@@ -365,6 +366,9 @@ class AttentionBackend(ABC):
         metadata object.
         """
         raise NotImplementedError()
+
+    def breakable_prefill_replay_scope(self):
+        return nullcontext()
 
     def get_cuda_graph_seq_len_fill_value(self):
         """Get the fill value for padded seq lens. Typically, it is 0 or 1."""

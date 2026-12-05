@@ -30,6 +30,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
+    use_dsv41_mqsmla_kv_layout,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
@@ -148,6 +149,8 @@ class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
             NPUDSV4KVLayout.V41_BF16,
             NPUDSV4KVLayout.V41_SWA_FP8,
             NPUDSV4KVLayout.V41_CMP_FP4,
+            NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8,
+            NPUDSV4KVLayout.V41_MQSMLA_CMP_FP4,
         ), layout
         super().__init__(
             *args, layout=layout, kernel_page_size=kernel_page_size, **kwargs
@@ -454,6 +457,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{npu_window_generation!r}"
             )
         self._npu_window_generation = npu_window_generation
+        self._v41_mqsmla_kv = use_dsv41_mqsmla_kv_layout()
         # The shared base sets this only for a draft ring; default it so the
         # SWA sink selection can tell a ring from a paged pool.
         self.swa_req_ring_size = None
@@ -468,8 +472,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
     def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios use BF16 on A3 and FlashMLA FP4 rows on A5."""
+        """V4.1 low ratios use the compressed format of the window reader."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
+            if self._window_kv_layout().is_mqsmla:
+                return NPUDSV4KVLayout.V41_MQSMLA_CMP_FP4
             return (
                 NPUDSV4KVLayout.V41_CMP_FP4
                 if is_npu_arch35()
@@ -482,7 +488,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         row_dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
         return f"{layout.value}:{row_dim * dtype.itemsize}B"
 
-    @property
     def pd_kv_layout(self) -> str:
         """NPU row contract for PD peers: generation plus row bytes.
 
@@ -493,7 +498,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         byte width instead.
         """
         if self.uniform_fp8:
-            return super().pd_kv_layout
+            return super().pd_kv_layout()
         compressed = [
             f"c{ratio}:{self._npu_layout_tag(self.compressed_kv_layout(ratio))}"
             for ratio in sorted(set(self.compression_ratios) - {0})
@@ -501,6 +506,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return ",".join(
             [self._npu_layout_tag(self._window_kv_layout()), *compressed]
         )
+
+    @property
+    def v41_uses_mqsmla(self) -> bool:
+        return self._window_kv_layout().is_mqsmla
 
     def _window_kv_layout(self):
         """Row format of the non-compressed (full/swa/window) pools.
@@ -510,11 +519,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         pins that through ``npu_window_generation``.
         """
         if self._is_v41_model():
-            return (
-                NPUDSV4KVLayout.V41_SWA_FP8
-                if is_npu_arch35()
-                else NPUDSV4KVLayout.V41_BF16
-            )
+            if not is_npu_arch35():
+                return NPUDSV4KVLayout.V41_BF16
+            if self._v41_mqsmla_kv:
+                return NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8
+            return NPUDSV4KVLayout.V41_SWA_FP8
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
 
     def _build_request_window(
@@ -596,6 +605,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             NPUDSV4KVLayout.V41_BF16,
             NPUDSV4KVLayout.V41_SWA_FP8,
             NPUDSV4KVLayout.V41_CMP_FP4,
+            NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8,
+            NPUDSV4KVLayout.V41_MQSMLA_CMP_FP4,
         ):
             # A V4.1 window page is the global page; a compressed page
             # holds global // ratio rows. Both keep their own page as
@@ -1025,9 +1036,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             if not all_valid:
                 cache, loc = self._dead_rows_to_sink(cache, loc, sink)
             layout = self._window_kv_layout()
-            if layout is NPUDSV4KVLayout.V41_SWA_FP8:
-                # Packed V4.1 window rows (FP8 + BF16 scales) need the epilog
-                # writer, not a plain bf16 copy.
+            if layout is NPUDSV4KVLayout.V41_SWA_FP8 or layout.is_mqsmla:
                 self._write_dsv41_packed_kv(
                     buf=buf, loc=loc, cache=cache, layout=layout
                 )
@@ -1119,6 +1128,18 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{cache_2d.shape[0]} rows and {slot_mapping.shape[0]} slots."
             )
         if cache_2d.shape[0] == 0:
+            return
+        if layout.is_mqsmla:
+            quant_mode, quant_group_size = layout.quant
+            kv_compress_epilog_v2(
+                buf.view(-1, buf.shape[-1]),
+                cache_2d,
+                slot_mapping,
+                quant_group_size=quant_group_size,
+                quant_mode=quant_mode,
+                round_scale=True,
+                x_scale=1.0,
+            )
             return
         if layout is NPUDSV4KVLayout.V41_SWA_FP8:
             self._write_dsv41_e8m0_kv(

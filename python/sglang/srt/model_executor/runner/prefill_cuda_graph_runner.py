@@ -2625,6 +2625,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         with (
             self.model_context(),
             self.backend.replay_session(),
+            (
+                self.model_runner.attn_backend.breakable_prefill_replay_scope()
+                if self.use_captured_attn_metadata
+                else nullcontext()
+            ),
             self._rank_barrier_scope(
                 self._every_rank_reaches_rank_barrier(forward_batch)
             ),
