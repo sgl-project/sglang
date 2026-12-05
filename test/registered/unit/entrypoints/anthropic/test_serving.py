@@ -109,12 +109,15 @@ def _chunk(choices=None, usage=None):
     return f"data: {json.dumps(data)}\n\n"
 
 
-def _choice(delta, finish_reason=None):
-    return {
+def _choice(delta, finish_reason=None, matched_stop=None):
+    choice = {
         "index": 0,
         "delta": delta,
         "finish_reason": finish_reason,
     }
+    if matched_stop is not None:
+        choice["matched_stop"] = matched_stop
+    return choice
 
 
 async def _collect_anthropic_events(serving, anthropic_request):
@@ -840,6 +843,85 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(anthropic_response.content[0].thinking, "2 + 2 = 4")
         self.assertEqual(anthropic_response.content[1].type, "text")
         self.assertEqual(anthropic_response.content[1].text, "the answer is 4")
+
+    # --- stop_sequence: a user stop hit must not look like a natural end_turn ---
+    def _non_streaming_response(self, *, finish_reason, matched_stop):
+        response = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-test",
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "the answer is"},
+                        "finish_reason": finish_reason,
+                        "matched_stop": matched_stop,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 3,
+                    "total_tokens": 6,
+                },
+            }
+        )
+        return self._serving()._convert_response(response)
+
+    def test_non_streaming_user_stop_reports_stop_sequence(self):
+        """A matched ``stop_sequences`` entry is reported as stop_sequence, not end_turn."""
+        r = self._non_streaming_response(finish_reason="stop", matched_stop="FENCE")
+        self.assertEqual(r.stop_reason, "stop_sequence")
+        self.assertEqual(r.stop_sequence, "FENCE")
+
+    def test_non_streaming_eos_reports_end_turn(self):
+        # matched_stop is the eos token id (int): a natural end, no stop_sequence.
+        r = self._non_streaming_response(finish_reason="stop", matched_stop=151643)
+        self.assertEqual(r.stop_reason, "end_turn")
+        self.assertIsNone(r.stop_sequence)
+
+    def test_non_streaming_no_matched_stop_reports_end_turn(self):
+        r = self._non_streaming_response(finish_reason="stop", matched_stop=None)
+        self.assertEqual(r.stop_reason, "end_turn")
+        self.assertIsNone(r.stop_sequence)
+
+    def test_non_streaming_length_outranks_matched_stop_string(self):
+        # The tail of a length-capped output can contain anything; finish_reason wins.
+        r = self._non_streaming_response(finish_reason="length", matched_stop="FENCE")
+        self.assertEqual(r.stop_reason, "max_tokens")
+        self.assertIsNone(r.stop_sequence)
+
+    def test_stream_user_stop_reports_stop_sequence_in_message_delta(self):
+        serving = self._serving(
+            [
+                _chunk([_choice({"role": "assistant", "content": ""})]),
+                _chunk([_choice({"content": "the answer is"})]),
+                _chunk([_choice({}, finish_reason="stop", matched_stop="FENCE")]),
+                "data: [DONE]\n\n",
+            ]
+        )
+
+        events = asyncio.run(
+            _collect_anthropic_events(serving, self._anthropic_request())
+        )
+        message_delta = [e for e in events if e["type"] == "message_delta"][0]
+        self.assertEqual(message_delta["delta"]["stop_reason"], "stop_sequence")
+        self.assertEqual(message_delta["delta"]["stop_sequence"], "FENCE")
+
+    def test_stream_eos_reports_end_turn(self):
+        serving = self._serving(
+            [
+                _chunk([_choice({"role": "assistant", "content": ""})]),
+                _chunk([_choice({"content": "hi"})]),
+                _chunk([_choice({}, finish_reason="stop")]),
+                "data: [DONE]\n\n",
+            ]
+        )
+        events = asyncio.run(
+            _collect_anthropic_events(serving, self._anthropic_request())
+        )
+        message_delta = [e for e in events if e["type"] == "message_delta"][0]
+        self.assertEqual(message_delta["delta"]["stop_reason"], "end_turn")
+        self.assertIsNone(message_delta["delta"].get("stop_sequence"))
 
     def test_request_thinking_disabled_invokes_apply_reasoning_enabled(self):
         """``thinking={"type": "disabled"}`` must flip the reasoning toggle off."""
