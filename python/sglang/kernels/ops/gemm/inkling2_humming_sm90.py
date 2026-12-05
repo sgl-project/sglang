@@ -19,6 +19,7 @@ from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 COMPUTE_CONFIG = json.dumps({"use_f16_accum": False, "gemm_type": "indexed"})
 # Undoes the 128 folded into the Marlin scale bytes.
 SCALE_2 = 2.0**-7
+# With num_warps=8 the swap runs at 54% to 70% of H200 DRAM peak (ncu); not tuned.
 SWAP_BLOCK = 4096
 # Per device, a buffer as large as the largest scale tensor packed so far. Expert
 # layers run one at a time on the forward stream, so they share it.
@@ -103,7 +104,7 @@ def pack(marlin, n, k):
         *_kernels(n, k, weight.shape[0], weight.device),
         weight=weight,
         scale=scale,
-        scratch=scratch[: scale.numel()].view(scale.shape),
+        scratch=scratch[: scale.numel()].view_as(scale),
         scale_2=weight.new_full((weight.shape[0],), SCALE_2, dtype=torch.float32),
     )
 
@@ -117,12 +118,12 @@ def _tile(weights, valid_m):
     )
 
 
-def route(weights, counts, offsets, rows, dst2src, valid_m):
-    """{block M: marlin_sm90.route()} for the kernels the given HummingWeights run at
-    valid_m rows; GEMMs with the same tile share one routing."""
+def route(packs, counts, offsets, rows, dst2src, valid_m):
+    """{block M: marlin_sm90.route()} for the kernels the given packs run at valid_m
+    rows; GEMMs with the same tile share one routing."""
     return {
         tile: marlin_sm90.route(counts, offsets, rows, rows, dst2src, block_size=tile)
-        for tile in {_tile(w, valid_m) for w in weights}
+        for tile in {_tile(w, valid_m) for w in packs}
     }
 
 
