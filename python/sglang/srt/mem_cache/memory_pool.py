@@ -2175,6 +2175,25 @@ class KVCache(abc.ABC):
         translates: by the pool's own id, keyed by sub-pool name."""
         return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
 
+    def reset_request_rows(self, rows: List[int]) -> None:
+        """Request rows ``rows`` were handed out to new requests: reset what the
+        pool keeps per request row. A static pool's storage calls this at the
+        next forward, on the forward stream, outside every CUDA graph: after
+        the previous owners' last forward, which may still be in flight when the
+        rows change hands, and before the new owners' first.
+
+        The default does nothing, and no pool overrides the call yet. A pool
+        made of other pools forwards it when a member pool overrides it."""
+
+    def prepare_backup(self, reqs: List[Req]) -> None:
+        """A retraction backup is about to copy the KV pages of ``reqs``: write
+        into the pages what the pool keeps per request row and a request resumed
+        from the copy must find there. Called outside every CUDA graph, before
+        the copy is submitted.
+
+        The default does nothing, and no pool overrides the call yet. A pool
+        made of other pools forwards it when a member pool overrides it."""
+
     @cached_property
     def layer_router(self) -> KVLayerRouter:
         """Routes each layer this pool serves to the sub-pool view holding it."""

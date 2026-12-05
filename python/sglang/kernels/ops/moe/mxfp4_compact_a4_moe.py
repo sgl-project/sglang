@@ -47,19 +47,13 @@ def _route_quant_a4(
     NBB: tl.constexpr,
     QUANT: tl.constexpr,
 ):
-    # One launch for both: programs [0, E) place the local experts' routes (_scatter_a4), programs E.. quantize the
-    # input rows (_prepare_a4, four 1024-column tiles a row).
+    # One launch for both: programs [0, E) place the local experts' routes (_scatter_body), programs E.. quantize the
+    # input rows (_prepare_body, four 1024-column tiles a row).
     pid = tl.program_id(0)
     if pid < E:
         _scatter_body(IDS, SORTED, EXPERT, pid, M, START, E, S, PER_E, BM, NB, NBB)
     elif QUANT:
         _prepare_body(X, Q, QS, pid - E)
-
-
-@triton.jit
-def _prepare_a4(X, Q, QS):
-    # Per-row MXFP4 quantization of the input on its own (the router / pooler tests' reference).
-    _prepare_body(X, Q, QS, tl.program_id(0))
 
 
 @triton.jit

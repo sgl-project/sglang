@@ -189,6 +189,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -2340,8 +2341,6 @@ async def vertex_generate(
         return ORJSONResponse({"predictions": orjson.loads(ret.body)})
     return ret
 
-    return ORJSONResponse({"predictions": ret})
-
 
 def _create_error_response(e):
     return ORJSONResponse(
@@ -3306,6 +3305,7 @@ def _setup_and_run_http_server(
         if get_serving().tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
+            unlink_pushed_counts(port_args.instance_id)
             if _global_state is not None:
                 _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
 
