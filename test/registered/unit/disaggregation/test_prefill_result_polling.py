@@ -1128,7 +1128,11 @@ def _launched(reqs, forward_iter, chunked_req=None):
 def _sampled(*token_ids, customized_info=None):
     return SimpleNamespace(
         next_token_ids=torch.tensor(token_ids),
-        logits_output=SimpleNamespace(customized_info=customized_info),
+        logits_output=SimpleNamespace(
+            customized_info=customized_info, auxiliary_device_output=None
+        ),
+        forward_auxiliary_output=None,
+        auxiliary_host_output=None,
     )
 
 
@@ -1182,6 +1186,31 @@ class TestPPPrefillEarlySend(CustomTestCase):
         last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
         self.assertEqual([s[0] for s in last.sent], ["done"])
         self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
+
+    def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
+        self.enterContext(published_topology(pp_size=2))
+        batch = _launched([_early_req("done", 1)], 5)
+        for field in (
+            "forward_auxiliary_output",
+            "auxiliary_host_output",
+            "auxiliary_device_output",
+        ):
+            with self.subTest(field=field):
+                last = _PPEarlySendScheduler(is_last_rank=True)
+                result = _sampled(7)
+                output = (
+                    result.logits_output
+                    if field == "auxiliary_device_output"
+                    else result
+                )
+                setattr(output, field, object())
+
+                last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
+
+                self.assertFalse(last.disagg_prefill_early_send_pending)
+                last._pp_pd_flush_early_sends(block_upto_forward_iter=5)
+                self.assertEqual(last.sent, [])
+                self.assertEqual(last.disagg_prefill_early_sent_rids, set())
 
     def test_eagle_last_stage_keeps_the_result_path_for_its_aux(self):
         self.enterContext(published_topology(pp_size=2))

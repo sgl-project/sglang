@@ -2152,7 +2152,20 @@ class SchedulerDisaggregationPrefillMixin:
         if self.spec_algorithm.is_eagle():
             return  # The aux holds the draft hidden states, which only the result has.
         logits_output = result.logits_output
-        if logits_output is not None and logits_output.customized_info is not None:
+        # Auxiliary output can add customized_info only when the result is
+        # consumed, so its aux write must stay on that path. Earlier stages
+        # can still send KV without aux.
+        if (
+            result.forward_auxiliary_output is not None
+            or result.auxiliary_host_output is not None
+            or (
+                logits_output is not None
+                and (
+                    logits_output.customized_info is not None
+                    or logits_output.auxiliary_device_output is not None
+                )
+            )
+        ):
             return
         with self.forward_stream_ctx:
             first_tokens = async_d2h(result.next_token_ids)
