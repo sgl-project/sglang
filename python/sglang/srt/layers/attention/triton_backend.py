@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import msgspec
 import torch
@@ -1317,49 +1317,62 @@ class TritonAttnBackend(AttentionBackend):
         max_num_tokens: int,
         kv_indices_buf: Optional[torch.Tensor] = None,
         cuda_graph_num_kv_splits_buf: Optional[torch.Tensor] = None,
+        decode_scratch_bufs: Optional[Dict[str, Any]] = None,
     ):
         if self.dllm_attention is not None:
             self.dllm_attention.init_graph_state(max_bs, max_num_tokens)
         # forward_decode's split-KV partials; a backend that never decodes keeps none.
-        decode_tokens = max_num_tokens if self.runs_decode else 0
-        self.cuda_graph_attn_logits = torch.zeros(
-            (decode_tokens, self.num_head, self.max_kv_splits, self.v_head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_extra_attn_logits = {
-            width: torch.zeros(
-                (decode_tokens, self.num_head, self.max_kv_splits, width),
+        if decode_scratch_bufs is None:
+            decode_tokens = max_num_tokens if self.runs_decode else 0
+            self.cuda_graph_attn_logits = torch.zeros(
+                (decode_tokens, self.num_head, self.max_kv_splits, self.v_head_dim),
                 dtype=torch.float32,
                 device=self.device,
             )
-            for width in self.extra_v_head_dims
-        }
-        self.cuda_graph_attn_lse = torch.zeros(
-            (decode_tokens, self.num_head, self.max_kv_splits),
-            dtype=torch.float32,
-            device=self.device,
-        )
+            self.cuda_graph_extra_attn_logits = {
+                width: torch.zeros(
+                    (decode_tokens, self.num_head, self.max_kv_splits, width),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                for width in self.extra_v_head_dims
+            }
+            self.cuda_graph_attn_lse = torch.zeros(
+                (decode_tokens, self.num_head, self.max_kv_splits),
+                dtype=torch.float32,
+                device=self.device,
+            )
 
-        # Lean decode persistent-grid partial-result buffers (shared across all layers).
-        self.cuda_graph_lean_Mp = torch.zeros(
-            (self.lean_total_programs, self.lean_block_m),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_lean_Lp = torch.zeros(
-            (self.lean_total_programs, self.lean_block_m),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_lean_Op = torch.zeros(
-            (self.lean_total_programs, self.lean_block_m, self.lean_v_head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_lean_locks = torch.zeros(
-            (self.lean_total_programs,), dtype=torch.int32, device=self.device
-        )
+            # Lean decode persistent-grid partial-result buffers (shared across
+            # all layers).
+            self.cuda_graph_lean_Mp = torch.zeros(
+                (self.lean_total_programs, self.lean_block_m),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self.cuda_graph_lean_Lp = torch.zeros(
+                (self.lean_total_programs, self.lean_block_m),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self.cuda_graph_lean_Op = torch.zeros(
+                (self.lean_total_programs, self.lean_block_m, self.lean_v_head_dim),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self.cuda_graph_lean_locks = torch.zeros(
+                (self.lean_total_programs,), dtype=torch.int32, device=self.device
+            )
+        else:
+            self.cuda_graph_attn_logits = decode_scratch_bufs["attn_logits"]
+            self.cuda_graph_extra_attn_logits = dict(
+                decode_scratch_bufs["extra_attn_logits"]
+            )
+            self.cuda_graph_attn_lse = decode_scratch_bufs["attn_lse"]
+            self.cuda_graph_lean_Mp = decode_scratch_bufs["lean_Mp"]
+            self.cuda_graph_lean_Lp = decode_scratch_bufs["lean_Lp"]
+            self.cuda_graph_lean_Op = decode_scratch_bufs["lean_Op"]
+            self.cuda_graph_lean_locks = decode_scratch_bufs["lean_locks"]
 
         if cuda_graph_num_kv_splits_buf is None:
             self.cuda_graph_num_kv_splits = torch.full(
@@ -3069,13 +3082,51 @@ class TritonMultiStepDraftBackend:
                 device=self.device,
             )
 
+        ref = self.attn_backends[0]
+        ref_sig = (
+            ref.runs_decode,
+            ref.num_head,
+            ref.max_kv_splits,
+            ref.v_head_dim,
+            ref.extra_v_head_dims,
+            ref.lean_total_programs,
+            ref.lean_block_m,
+            ref.lean_v_head_dim,
+        )
+        for b in self.attn_backends[1:]:
+            b_sig = (
+                b.runs_decode,
+                b.num_head,
+                b.max_kv_splits,
+                b.v_head_dim,
+                b.extra_v_head_dims,
+                b.lean_total_programs,
+                b.lean_block_m,
+                b.lean_v_head_dim,
+            )
+            assert b_sig == ref_sig, (
+                f"TritonMultiStepDraftBackend decode scratch mismatch: {b_sig} != {ref_sig}"
+            )
+
+        decode_scratch_bufs = None
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_cuda_graph_state(
                 max_bs,
                 max_num_tokens,
                 kv_indices_buf=self.cuda_graph_kv_indices[i],
                 cuda_graph_num_kv_splits_buf=self.cuda_graph_num_kv_splits,
+                decode_scratch_bufs=decode_scratch_bufs,
             )
+            if i == 0:
+                decode_scratch_bufs = {
+                    "attn_logits": ref.cuda_graph_attn_logits,
+                    "extra_attn_logits": ref.cuda_graph_extra_attn_logits,
+                    "attn_lse": ref.cuda_graph_attn_lse,
+                    "lean_Mp": ref.cuda_graph_lean_Mp,
+                    "lean_Lp": ref.cuda_graph_lean_Lp,
+                    "lean_Op": ref.cuda_graph_lean_Op,
+                    "lean_locks": ref.cuda_graph_lean_locks,
+                }
 
     def init_forward_metadata_out_graph(
         self,
