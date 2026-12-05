@@ -193,6 +193,20 @@ class TestSamplingParamsVerify(CustomTestCase):
             ):
                 self._make(custom_params=value).verify(self.VOCAB_SIZE)
 
+    def test_custom_params_non_finite_float_rejected(self):
+        """NaN/inf pass msgspec.convert but are not valid JSON values."""
+        for value in (
+            {"a": float("nan")},
+            {"a": float("inf")},
+            {"a": [1, float("nan")]},
+            {"a": {"b": float("inf")}},
+        ):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "custom_params"),
+            ):
+                self._make(custom_params=value).verify(self.VOCAB_SIZE)
+
     def test_negative_temperature_raises(self):
         """Test that verify() rejects negative temperature (must be >= 0)."""
         sp = self._make(temperature=-0.5)
