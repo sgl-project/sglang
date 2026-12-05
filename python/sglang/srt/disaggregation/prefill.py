@@ -130,6 +130,9 @@ from sglang.srt.utils.rank_consensus_checker import rank_consensus
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.request_retirer import (
+        RequestRetirer,
+    )
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import KVCache
@@ -298,6 +301,7 @@ class PrefillBootstrapQueue:
         bootstrap_port: int,
         max_total_num_tokens: int,
         scheduler: Scheduler,
+        request_retirer: RequestRetirer,
         scheduler_stage_metrics: SchedulerStageMetricsRecorder,
         transfer_backend: TransferBackend,
         draft_kv_ring: Optional[DFlashDraftKVRing],
@@ -320,6 +324,7 @@ class PrefillBootstrapQueue:
         self.bootstrap_port = bootstrap_port
         self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
         self.scheduler = scheduler
+        self.request_retirer = request_retirer
         self.scheduler_stage_metrics = scheduler_stage_metrics
         # Each rank owns a subset of logical KV pages, so capacity widens by N.
         self.max_total_num_tokens = (
@@ -627,7 +632,7 @@ class PrefillBootstrapQueue:
         # for a one-token stub. Bootstrapping it costs a handshake, a metadata
         # buffer and a forward pass before anything unwinds it.
         if is_unadmitted_reject(req):
-            self.scheduler.request_retirer.retire_unadmitted(req)
+            self.request_retirer.retire_unadmitted(req)
             return
         if (
             self.kv_manager.deferred_bootstrap is not None
@@ -676,9 +681,7 @@ class PrefillBootstrapQueue:
         # Waiters have no sender yet and hold no KV.
         for req in [r for r in self.room_waiters if recv_req.matches(r.rid)]:
             logger.debug(f"Abort room-waiting request. {req.rid=}")
-            self.scheduler.request_retirer.abort(
-                req, finished_reason=recv_req.finished_reason
-            )
+            self.request_retirer.abort(req, finished_reason=recv_req.finished_reason)
 
     def _abort(self, recv_req: AbortReq) -> None:
         for req in self.queue:
@@ -694,7 +697,7 @@ class PrefillBootstrapQueue:
             message = f"Request {req.rid} exceeds the maximum number of tokens: {len(req.origin_input_ids)} > {self.max_input_len}"
             logger.error(message)
             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-            self.scheduler.request_retirer.retire_unadmitted(req)
+            self.request_retirer.retire_unadmitted(req)
             return True
         return False
 
@@ -1912,43 +1915,47 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler,
         last_batch: Optional[ScheduleBatch],
         running_batch: ScheduleBatch,
+        hold_chunk: bool = False,
     ) -> None:
+        """``hold_chunk``: the chunk's KV still awaits a PP linker load verdict,
+        so it is neither cached nor transferred yet; the next call does both."""
         reqs_to_exclude = set()
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
-            # A parked chunk (add_chunked_req found no budget) leaves extend_end
-            # at prefix_len: it computed no new KV to checkpoint or send.
-            computed = req.extend_end > req.prefix_len
-            if computed:
-                self.checkpoint_disagg_prefill(req)
+            if not hold_chunk:
+                # A parked chunk (add_chunked_req found no budget) leaves extend_end
+                # at prefix_len: it computed no new KV to checkpoint or send.
+                computed = req.extend_end > req.prefix_len
+                if computed:
+                    self.checkpoint_disagg_prefill(req)
 
-            if not self.check_bootstrap(req):
-                # A failed bootstrap released the request, emptying the slot.
-                if (
-                    not is_aborted(req)
-                    and get_disagg().disaggregation_decode_allocation_policy
-                    != "prefill_complete"
-                    and self.has_bootstrapped_waiting_req()
-                ):
-                    # optimistic request yields to waiting requests; with a step
-                    # in flight, it is requeued once its last step is processed.
-                    move([req], self.prefill_launched_reqs)
-                    if req.inflight_steps == 0:
-                        self.optimistic_release_and_requeue(req)
-                # else: still bootstrapping, keep computing without sending
-            elif computed and get_schedule().launches_before_result:
-                # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
-                req.end_send_idx = min(
-                    req.extend_end,
-                    len(req.origin_input_ids),
-                )
-            elif computed:
-                if get_parallel().pp_size > 1:
-                    # The loop processes this chunk's microbatch result later,
-                    # so its forward may still be writing the KV: the transfer
-                    # worker waits on the loop's event for its newest launch.
-                    req.disagg_kv_sender._next_send_wait_event = self.launch_event
-                self.send_kv(req)
+                if not self.check_bootstrap(req):
+                    # A failed bootstrap released the request, emptying the slot.
+                    if (
+                        not is_aborted(req)
+                        and get_disagg().disaggregation_decode_allocation_policy
+                        != "prefill_complete"
+                        and self.has_bootstrapped_waiting_req()
+                    ):
+                        # optimistic request yields to waiting requests; with a step
+                        # in flight, it is requeued once its last step is processed.
+                        move([req], self.prefill_launched_reqs)
+                        if req.inflight_steps == 0:
+                            self.optimistic_release_and_requeue(req)
+                    # else: still bootstrapping, keep computing without sending
+                elif computed and get_schedule().launches_before_result:
+                    # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
+                    req.end_send_idx = min(
+                        req.extend_end,
+                        len(req.origin_input_ids),
+                    )
+                elif computed:
+                    if get_parallel().pp_size > 1:
+                        # The loop processes this chunk's microbatch result later,
+                        # so its forward may still be writing the KV: the transfer
+                        # worker waits on the loop's event for its newest launch.
+                        req.disagg_kv_sender._next_send_wait_event = self.launch_event
+                    self.send_kv(req)
 
             if self.chunked_req is not None:
                 running_batch.batch_is_full = False
@@ -1978,7 +1985,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         # allow_send=False: a HiCache load-back from this build may still be writing
         # pages matched as device prefix; the post-forward send covers them (#44070).
-        if req.pending_bootstrap or not allow_send:
+        # A held chunk's KV may still be failed by its PP linker load verdict.
+        if req.pending_bootstrap or not allow_send or req.pp_linker_verdict_pending:
             return
 
         # Device-resident prefix only; page-aligned so start_send_idx stays exact.
