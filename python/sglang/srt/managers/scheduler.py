@@ -6111,6 +6111,9 @@ class Scheduler(
         self.metrics_reporter.record_scheduler_idle()
 
     def _record_scheduler_state_for_paused_engine(self) -> None:
+        # HiCache backups and load-backs in flight at the pause are reaped only
+        # here; flush_cache and weight updates need them drained.
+        self._process_hicache_events(should_retry_storage_prefetch=False)
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
             time.sleep(0)
