@@ -662,8 +662,8 @@ def compute_num_reserved_tokens() -> int:
     if not algorithm.is_eagle():
         return 0
     return max(
-        spec.speculative_eagle_topk * spec.speculative_num_steps,
-        max_speculative_num_draft_tokens(),
+        (spec.speculative_eagle_topk or 0) * (spec.speculative_num_steps or 0),
+        max_speculative_num_draft_tokens() or 0,
     )
 
 
