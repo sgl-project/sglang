@@ -6,6 +6,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
 #include <sgl_kernel/ptx/barrier.cuh>
@@ -80,8 +81,10 @@ struct Layout {
   static constexpr int ex = coef + kS * 8 * 4;   // f32 [4] decays, [4] betas, [4] total decay, [4] gates
   static constexpr int tables = 1024;            // table buffer stride; both buffers reuse aux after the key products
   static constexpr int b = aux + 4 * kColPlane;  // operand columns [2 K halves][16][128 B]
-  static constexpr int a = b + 2 * kColPlane;    // checkpoint [2 K halves][128 rows][128 B]
-  static constexpr int bar = a + 2 * kPlane;     // mbarriers: checkpoint in, product done, small products done
+  // checkpoint [2 K halves][128 rows][128 B], past the 64 rows the M = 64 products read from aux and b, so they never
+  // read the tile its TMA copy is writing
+  static constexpr int a = b + kColPlane + 64 * 128;
+  static constexpr int bar = a + 2 * kPlane;  // mbarriers: checkpoint in, product done, small products done
   static constexpr int tmem = bar + 24;
   static constexpr int bytes = tmem + 8;
 };
@@ -276,17 +279,12 @@ unit_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
       const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
       const float gate = live ? -expf(gate_value(in.rate, p.alog16)) * sp : 0.f;
       const float beta = live ? 1.f / (1.f + expf(-bf_lo(in.b))) : 0.f;
-      const float G0 = __shfl_sync(kFull, gate, 0);
-      const float G1 = G0 + __shfl_sync(kFull, gate, 1);
-      const float G2 = G1 + __shfl_sync(kFull, gate, 2);
-      const float G3 = G2 + __shfl_sync(kFull, gate, 3);
-      float before = in.g;
-#pragma unroll
-      for (int step = 1; step < kL; step *= 2) {
-        const float up = __shfl_up_sync(kFull, before, step);
-        if (lane >= step) before += up;
-      }
-      const float total = __shfl_sync(kFull, before, kL - 1);
+      const float G0 = device::warp::broadcast(gate, 0);
+      const float G1 = G0 + device::warp::broadcast(gate, 1);
+      const float G2 = G1 + device::warp::broadcast(gate, 2);
+      const float G3 = G2 + device::warp::broadcast(gate, 3);
+      const float before = device::warp::inclusive_sum<32, 1, kL>(in.g, lane);
+      const float total = device::warp::broadcast(before, kL - 1);
       float arg = total;
       if (lane < kL) {
         arg = total - before;
@@ -298,14 +296,14 @@ unit_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
         arg = pick(G0, G1, G2, G3, pi) - pick(G0, G1, G2, G3, pj);
       }
       const float e = expf(arg);
-      const float eG = __shfl_sync(kFull, e, kL + s);
-      const float decay = __shfl_sync(kFull, e, kL + 10);
+      const float eG = device::warp::broadcast(e, kL + s);
+      const float decay = device::warp::broadcast(e, kL + 10);
       float pe[kS];
 #pragma unroll
       for (int m = 0; m < kS; ++m) {
         const int hi = max(s, m);
         const int lo = min(s, m);
-        pe[m] = __shfl_sync(kFull, e, kL + 4 + hi * (hi - 1) / 2 + lo);
+        pe[m] = device::warp::broadcast(e, kL + 4 + hi * (hi - 1) / 2 + lo);
       }
       if (j == 0) {
         device::ptx::mbar_wait_parity(s_small, 0);
@@ -658,17 +656,12 @@ sets_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
       const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
       const float gate = live ? -expf(gate_value(in.rate, p.alog16)) * sp : 0.f;
       const float beta = live ? 1.f / (1.f + expf(-bf_lo(in.b))) : 0.f;
-      const float G0 = __shfl_sync(kFull, gate, 0);
-      const float G1 = G0 + __shfl_sync(kFull, gate, 1);
-      const float G2 = G1 + __shfl_sync(kFull, gate, 2);
-      const float G3 = G2 + __shfl_sync(kFull, gate, 3);
-      float before = in.g;
-#pragma unroll
-      for (int step = 1; step < kL; step *= 2) {
-        const float up = __shfl_up_sync(kFull, before, step);
-        if (lane >= step) before += up;
-      }
-      const float total = __shfl_sync(kFull, before, kL - 1);
+      const float G0 = device::warp::broadcast(gate, 0);
+      const float G1 = G0 + device::warp::broadcast(gate, 1);
+      const float G2 = G1 + device::warp::broadcast(gate, 2);
+      const float G3 = G2 + device::warp::broadcast(gate, 3);
+      const float before = device::warp::inclusive_sum<32, 1, kL>(in.g, lane);
+      const float total = device::warp::broadcast(before, kL - 1);
       float arg = total;
       if (lane < kL) {
         arg = total - before;
@@ -680,14 +673,14 @@ sets_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
         arg = pick(G0, G1, G2, G3, pi) - pick(G0, G1, G2, G3, pj);
       }
       const float e = expf(arg);
-      const float eG = __shfl_sync(kFull, e, kL + s);
-      const float decay = __shfl_sync(kFull, e, kL + 10);
+      const float eG = device::warp::broadcast(e, kL + s);
+      const float decay = device::warp::broadcast(e, kL + 10);
       float pe[kS];
 #pragma unroll
       for (int m = 0; m < kS; ++m) {
         const int hi = max(s, m);
         const int lo = min(s, m);
-        pe[m] = __shfl_sync(kFull, e, kL + 4 + hi * (hi - 1) / 2 + lo);
+        pe[m] = device::warp::broadcast(e, kL + 4 + hi * (hi - 1) / 2 + lo);
       }
       if (j == 0) {
         device::ptx::mbar_wait_parity(s_small, 0);

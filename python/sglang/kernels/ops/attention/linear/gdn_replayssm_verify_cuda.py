@@ -71,7 +71,7 @@ def gdn_replayssm_verify_cuda_supported(
     is_flush: torch.Tensor,
     max_spec_len: int,
 ) -> bool:
-    """Whether the kernel implements this layout; the caller checks for SM100."""
+    """Whether the kernel implements this layout; the caller checks for SM100 or SM103."""
     if d_residual_cache is None or k_residual_cache is None or beta_cache is not None:
         return False
     half = (
