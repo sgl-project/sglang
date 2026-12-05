@@ -1,17 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Centralized NPU stream management for SGLang hardware backend."""
+"""Centralized NPU stream management for SGLang hardware backend.
+
+Streams are stored on ``RuntimeContext.resources.streams`` (named slots),
+not module-level globals.
+"""
 
 from __future__ import annotations
 
 import torch
 
-cmo_stream = None
-share_stream = None
-indexer_weight_stream = None
+from sglang.srt.runtime_context import get_context
+
+_STREAM_CMO = "npu_cmo"
+_STREAM_SHARE = "npu_share"
+_STREAM_INDEXER_WEIGHT = "npu_indexer_weight"
 
 
 def _device_module():
     return torch.get_device_module()
+
+
+def _streams() -> dict:
+    return get_context().resources.streams
 
 
 # --- CMO (cache management / weight prefetch) streams ---
@@ -19,12 +29,11 @@ def _device_module():
 
 def get_cmo_stream():
     """Return the CMO prefetch stream, or None if not initialized."""
-    return cmo_stream
+    return _streams().get(_STREAM_CMO)
 
 
 def set_cmo_stream(stream):
-    global cmo_stream
-    cmo_stream = stream
+    return get_context().set_stream(_STREAM_CMO, stream)
 
 
 def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
@@ -70,12 +79,11 @@ def wait_cmo_stream():
 
 
 def get_share_stream():
-    return share_stream
+    return _streams().get(_STREAM_SHARE)
 
 
 def set_share_stream(stream):
-    global share_stream
-    share_stream = stream
+    return get_context().set_stream(_STREAM_SHARE, stream)
 
 
 def wait_share_stream():
@@ -103,7 +111,15 @@ shared_expert_on_independent_stream = process_shared_expert
 
 
 def get_indexer_weight_stream():
-    global indexer_weight_stream
-    if indexer_weight_stream is None:
-        indexer_weight_stream = torch.npu.Stream()
-    return indexer_weight_stream
+    stream = _streams().get(_STREAM_INDEXER_WEIGHT)
+    if stream is None:
+        stream = torch.npu.Stream()
+        get_context().set_stream(_STREAM_INDEXER_WEIGHT, stream)
+    return stream
+
+
+def clear_npu_streams_for_test() -> None:
+    """Drop NPU named streams from RuntimeContext (unit tests only)."""
+    streams = _streams()
+    for name in (_STREAM_CMO, _STREAM_SHARE, _STREAM_INDEXER_WEIGHT):
+        streams.pop(name, None)
