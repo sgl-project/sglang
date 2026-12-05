@@ -852,7 +852,9 @@ class TestMetadataCacheIntegration(FastFileTestBase):
                         if stem == page_stem:
                             reached_add.set()
                             if not resume.wait(timeout=5):
-                                raise TimeoutError("test did not resume metadata update")
+                                raise TimeoutError(
+                                    "test did not resume metadata update"
+                                )
                         add(stem, **kwargs)
 
                     def lookup():
@@ -872,13 +874,17 @@ class TestMetadataCacheIntegration(FastFileTestBase):
                             self.assertTrue(reached_add.wait(timeout=5))
                             self.assertTrue(backend.set("incoming", _t(80)))
                             victim_stem = backend._get_suffixed_key(victim)
-                            self.assertFalse(os.path.exists(backend._page_path(victim_stem)))
+                            self.assertFalse(
+                                os.path.exists(backend._page_path(victim_stem))
+                            )
                         finally:
                             resume.set()
                         self.assertTrue(result.result(timeout=5))
 
                     self.assertEqual(metadata.contains(page_stem), not evict_page)
-                    self.assertEqual(backend.batch_exists(["page"]), int(not evict_page))
+                    self.assertEqual(
+                        backend.batch_exists(["page"]), int(not evict_page)
+                    )
                     self.assertTrue(backend.exists("incoming"))
 
                     if evict_page:
