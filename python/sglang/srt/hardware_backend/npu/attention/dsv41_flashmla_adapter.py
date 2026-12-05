@@ -72,9 +72,9 @@ def dsv41_flashmla_decode(
     k_cache: torch.Tensor,
     indices: torch.Tensor,
     topk_length: torch.Tensor,
-    extra_k_cache: Optional[torch.Tensor],
-    extra_indices: Optional[torch.Tensor],
-    extra_topk_length: Optional[torch.Tensor],
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor],
     softmax_scale: float,
     live_rows: Optional[torch.Tensor],
@@ -206,11 +206,94 @@ def dedup_slots(
     ``scratch`` is a persistent int32 zeroed buffer sized to the pool, and is
     returned zeroed.
     """
-    valid = indices >= 0
-    flat = indices[valid]
-    scratch[flat] = 1
-    unique_slots = torch.nonzero(scratch, as_tuple=False).flatten()
-    scratch[unique_slots] = 0
-    remapped = torch.full_like(indices, -1)
-    remapped[valid] = torch.searchsorted(unique_slots, flat).to(torch.int32)
-    return unique_slots, remapped
+    flat = indices.reshape(-1).to(torch.int64)
+    sentinel = scratch.numel()
+    # A large boolean index (indices[valid]) lowers to aclnnNonzeroV2, which
+    # faults on aicore at prefill batch sizes. Sort-dedup instead, and clamp
+    # any out-of-range physical slot to the sentinel so a bad index cannot
+    # fault the scatter.
+    safe = torch.where(flat >= 0, flat, torch.full_like(flat, sentinel))
+    safe = torch.where(safe < sentinel, safe, torch.full_like(safe, sentinel))
+    uniq = torch.unique(safe)
+    keep = uniq != sentinel
+    unique_slots = uniq[keep].to(torch.int32)
+    query = safe.clamp_max(sentinel - 1)
+    remapped = torch.searchsorted(unique_slots.to(torch.int64), query).to(torch.int32)
+    remapped = torch.where(
+        safe == sentinel, torch.full_like(remapped, -1), remapped
+    )
+    return unique_slots, remapped.reshape(indices.shape)
+
+
+def dsv41_flashmla_mega_decode(
+    q: torch.Tensor,
+    *,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    sinks: Optional[torch.Tensor],
+    softmax_scale: float,
+    live_rows: Optional[torch.Tensor],
+    head_dim_v: int = 512,
+    n_wv_group: int = 8,
+    enable_q_norm: bool = False,
+    rms_norm_eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q-norm + Q-RoPE + decode attention + O-RoPE + O FP8 cast.
+
+    Returns the per-32 quantized attention output ``(out_fp8, out_sf)`` in the
+    Ascend DeepGEMM layout (two ue8m0 bytes per int16), ready for
+    ``deep_gemm.experimental.v41f_wv_o_proj``. ``q`` is the raw q_b output; on
+    Ascend FlashMLA does not require the CUDA ``permute_q_b_proj`` layout.
+
+    Args mirror :func:`dsv41_flashmla_decode`; ``indices`` / ``extra_indices``
+    may carry the paged API's singleton head axis and are flattened here.
+    """
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
+
+    t = int(q.shape[0])
+    out_fp8, out_sf, _ = _mega.decode(
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        token_positions=positions.reshape(-1).to(torch.int32),
+        is_rope_neox_style=False,
+        rope_dim=64,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=n_wv_group,
+        num_per_channels=32,
+        use_tma_aligned_col_major_sf=True,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        q=q,
+        k_cache=k_cache,
+        indices_in_kvcache=indices.reshape(t, -1),
+        sm_scale=softmax_scale,
+        d_v=head_dim_v,
+        attn_sink=sinks,
+        topk_length=topk_length.reshape(-1),
+        extra_k_cache=extra_k_cache,
+        extra_indices_in_kvcache=(
+            None if extra_indices is None else extra_indices.reshape(t, -1)
+        ),
+        extra_topk_length=(
+            None if extra_topk_length is None else extra_topk_length.reshape(-1)
+        ),
+    )
+    dead = topk_length.reshape(-1) == 0
+    if extra_topk_length is not None:
+        dead = dead & (extra_topk_length.reshape(-1) == 0)
+    if live_rows is not None:
+        dead = dead | ~live_rows.reshape(-1)
+    # Device-only mask kept unconditional: no host sync under graph capture.
+    # The fused kernel already zeroes out_fp8 for empty rows, but the scale
+    # factor must be zeroed too or the projection reads a stale scale.
+    # aclnn masked_fill has no fp8 kernel, so zero the fp8 payload through an
+    # int8 view of the same storage (bit pattern 0 is +0.0 either way).
+    out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
+    out_sf.masked_fill_(dead[:, None, None], 0)
+    return out_fp8, out_sf
