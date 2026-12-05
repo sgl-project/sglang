@@ -1656,6 +1656,9 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
+            # Likewise for the arrival order of peek's fairness lane.
+            peek_rank_invariant=get_parallel().tp_size > 1
+            or get_parallel().pp_size > 1,
             shortest_prefill_load_scaling=ShortestPrefillLoadScaling.resolve(
                 chunked_prefill_size=self.chunked_prefill_size,
                 halving_chunks=get_schedule().shortest_prefill_boundary_halving_chunks,
