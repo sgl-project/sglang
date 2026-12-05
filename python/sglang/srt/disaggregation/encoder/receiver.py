@@ -1887,6 +1887,12 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
     }
 
 
+def queue_group(parallel):
+    """Scheduler ranks that see the same requests and must agree on each one:
+    under DP attention a DP rank's attention-TP group, else the TP group."""
+    return parallel.attn_tp_group if parallel.attn_dp_enabled else parallel.tp_group
+
+
 class MMReceiverBase(ABC):
     def __init__(
         self,
@@ -1912,12 +1918,11 @@ class MMReceiverBase(ABC):
         )
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
         self.host = get_local_ip_auto(get_serving().host)
-        # A scheduler-side receiver works across its TP group; the tokenizer
-        # side has no placement.
-        parallel = get_parallel()
-        self.tp_rank = parallel.tp_rank if scheduler is not None else None
-        self.tp_size = parallel.tp_size
-        self.tp_group = parallel.tp_group if scheduler is not None else None
+        # A scheduler-side receiver works across the ranks that share its
+        # waiting queue; the tokenizer side has no placement.
+        self.tp_group = queue_group(get_parallel()) if scheduler is not None else None
+        self.tp_rank = None if self.tp_group is None else self.tp_group.rank_in_group
+        self.tp_size = 1 if self.tp_group is None else self.tp_group.world_size
         self.hostname = get_local_ip_auto()
         self.waiting_list: List[WaitingMMRequestBase] = []
         self.waiting_by_rid: Dict[str, WaitingMMRequestBase] = {}
