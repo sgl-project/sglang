@@ -89,10 +89,12 @@ Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a
 --hicache-host-memory-mode cache \
 --hicache-storage-backend file \
 --hicache-storage-key-scheme unified \
---hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH"}'
+--hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH","max_size":0,"min_free_space":0}'
 ```
 
-KV-sharded File storage requires the `unified` key scheme, which selects the `page_unified` host layout and kernel I/O. Leave `max_size` and `min_free_space` disabled in both the extra config and environment on every worker sharing these files.
+KV-sharded File storage requires the `unified` key scheme, which selects the `page_unified` host layout and kernel I/O. A sharded File worker refuses to attach if its effective `max_size` or `min_free_space` is positive. The explicit zeros in the example override inherited `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` and `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE` values.
+
+Keep both limits disabled on unsharded workers that share the same unified keys. An unsharded worker can attach with eviction enabled and remove shared chunks while scanning existing files at startup.
 
 Unified keys identify layer and head chunks by their position in the model, so a page's new owner can read the same files. Sharded and unsharded workers using unified keys can share those files when their model identity, page size, KV dtype, and layer and head chunk boundaries match.
 
