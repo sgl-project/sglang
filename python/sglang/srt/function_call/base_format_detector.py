@@ -167,6 +167,21 @@ class BaseFormatDetector(ABC):
                 # Might be partial bot_token, keep buffering
                 return StreamingParseResult()
 
+        leading_text = ""
+        if self.current_tool_id == -1:
+            tool_call_pos = current_text.find(self.bot_token)
+            if tool_call_pos > 0:
+                leading_text = current_text[:tool_call_pos]
+                current_text = current_text[tool_call_pos:]
+                self._buffer = current_text
+
+        def _attach_leading_text(result: StreamingParseResult) -> StreamingParseResult:
+            nonlocal leading_text
+            if leading_text:
+                result.normal_text = leading_text + (result.normal_text or "")
+                leading_text = ""
+            return result
+
         # Build tool indices if not already built
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
@@ -194,7 +209,7 @@ class BaseFormatDetector(ABC):
                         start_idx = 0
 
                 if start_idx >= len(current_text):
-                    return StreamingParseResult()
+                    return _attach_leading_text(StreamingParseResult())
 
                 try:
                     obj, end_idx = _partial_json_loads(current_text[start_idx:], flags)
@@ -207,7 +222,7 @@ class BaseFormatDetector(ABC):
                             self.bot_token
                         )
                         if start_idx >= len(current_text):
-                            return StreamingParseResult()
+                            return _attach_leading_text(StreamingParseResult())
                         obj, end_idx = _partial_json_loads(
                             current_text[start_idx:], flags
                         )
@@ -226,7 +241,7 @@ class BaseFormatDetector(ABC):
                     self.current_tool_name_sent = False
                     if self.streamed_args_for_tool:
                         self.streamed_args_for_tool.pop()
-                    return StreamingParseResult()
+                    return _attach_leading_text(StreamingParseResult())
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
@@ -239,10 +254,10 @@ class BaseFormatDetector(ABC):
                 current_tool_call = obj
 
             except (MalformedJSON, json.JSONDecodeError):
-                return StreamingParseResult()
+                return _attach_leading_text(StreamingParseResult())
 
             if not current_tool_call:
-                return StreamingParseResult()
+                return _attach_leading_text(StreamingParseResult())
 
             # Case 1: Handle tool name streaming
             # This happens when we encounter a tool but haven't sent its name yet
@@ -340,11 +355,11 @@ class BaseFormatDetector(ABC):
                         )
                         self.streamed_args_for_tool[tool_index_to_use] += argument_diff
 
-            return res
+            return _attach_leading_text(res)
 
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}")
-            return StreamingParseResult()
+            return _attach_leading_text(StreamingParseResult())
 
     def parse_streaming_segments(
         self, new_text: str, tools: List[Tool]
