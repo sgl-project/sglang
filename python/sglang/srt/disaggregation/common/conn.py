@@ -2191,11 +2191,12 @@ class CommonKVManager(BaseKVManager):
             sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
             sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 5)
             sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, 3)
+            # Reconnect is disabled, so a failed first connect needs a fresh socket.
+            # Subscribe before connecting to catch an immediate connection refusal.
+            monitor = sock.get_monitor_socket(zmq.EVENT_DISCONNECTED | zmq.EVENT_CLOSED)
             sock.connect(endpoint)
             self._socket_cache[endpoint] = sock
-            self._monitor_cache[endpoint] = sock.get_monitor_socket(
-                zmq.EVENT_DISCONNECTED
-            )
+            self._monitor_cache[endpoint] = monitor
             self._socket_send_locks.setdefault(endpoint, threading.Lock())
             return sock
 
