@@ -89,7 +89,47 @@ class _Processor(MediaArtifactCacheMixin):
         self.io_executor.shutdown()
 
 
+class _BatchedTensorProcessor(_Processor):
+    """Preprocesses a batch into one tensor and hands each image a slice of it."""
+
+    image_numel = 1 << 14
+
+    def __init__(self):
+        super().__init__()
+        self.mm_preprocess_cache = MultimodalPreprocessCache(16 << 20)
+
+    def prepare_artifact_batch(self, entries):
+        import torch
+
+        batch = torch.zeros(len(entries), self.image_numel)
+        return [
+            replace(artifact, feature=row)
+            for artifact, row in zip(super().prepare_artifact_batch(entries), batch)
+        ]
+
+
 class TestMediaArtifactProcessor(CustomTestCase):
+    def test_batched_misses_are_charged_and_freed_per_image(self):
+        """Images preprocessed in one batch must each own their bytes in the cache.
+
+        A slice of the batch was charged the whole batch per image, and evicting
+        it freed nothing while another image of the batch was still cached.
+        """
+        processor = _BatchedTensorProcessor()
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"\x01first", b"\x02second"])
+            )
+        finally:
+            processor.close()
+
+        image_bytes = processor.image_numel * 4
+        for artifact in artifacts:
+            self.assertEqual(artifact.feature.untyped_storage().nbytes(), image_bytes)
+        self.assertLess(
+            processor.mm_preprocess_cache.current_size_bytes, 3 * image_bytes
+        )
+
     def test_kimi_k3_decoder_preserves_alpha_for_background_compositing(self):
         """Cache misses must keep alpha for K3's post-resize background fill."""
         import torch
