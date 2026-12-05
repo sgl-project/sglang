@@ -210,6 +210,7 @@ for _mod, _fn in [
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
     ("dsa.transform_index", "transform_index_page_table_dcp"),
     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
+    ("dsa.shard_q_layout", "swap_leading_dims"),
 ]:
     register_kernel(
         KernelSpec(
@@ -359,6 +360,41 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_kpool_ragged_v2",
         capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_sparse_attention",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_sparse_attention:step5_dsa_sparse_attention",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_indexer_norm_rope",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_indexer_norm_rope",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_append_ring",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_append_ring",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_select_blocks",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_select_blocks",
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
+        ),
     )
 )
 register_kernel(
@@ -669,6 +705,24 @@ for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
     )
 del _fn
 
+# Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
+# QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).
+for _mod, _fn in (
+    ("muse_spark_verify_sm90", "verify_attention"),
+    ("muse_spark_extend_sm90", "extend_attention"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.muse_spark_{_fn}_sm90",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.{_mod}:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _mod, _fn
+
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
 # Triton attention backends dispatch to by shape; registered for inventory.
 _MUSE_SPARK_GFX950_KERNELS = [
@@ -799,3 +853,14 @@ for _op, _module in (
         )
     )
 del _op, _module
+
+register_kernel(
+    KernelSpec(
+        op="attention.inkling2_rel_verify_mxfp8_partials_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120:rel_verify_mxfp8_partials_sm120",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+        ),
+    )
+)

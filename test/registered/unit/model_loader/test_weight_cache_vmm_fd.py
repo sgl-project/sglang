@@ -41,7 +41,12 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.weight_cache import ipc_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
-from sglang.srt.weight_cache.protocol import CacheConfig, recv_msg, send_msg
+from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION,
+    CacheConfig,
+    recv_msg,
+    send_msg,
+)
 from sglang.srt.weight_cache.transport import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
@@ -58,7 +63,7 @@ from sglang.srt.weight_cache.vmm_layout import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 GRANULARITY = 4096
@@ -848,7 +853,11 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                     raise AssertionError("the client did not close its socket")
             send_fd(sock, fd, index)
 
-        request = {"type": "fetch_state", "config": _cache_config().to_dict()}
+        request = {
+            "type": "fetch_state",
+            "protocol_version": PROTOCOL_VERSION,
+            "config": _cache_config().to_dict(),
+        }
         send_msg(client_sock, request)
         if break_off == "after_request":
             client_sock.close()

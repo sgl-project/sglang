@@ -108,6 +108,9 @@ class AttnBankState:
     # A read on this rank's attention-TP slice first tries the bank's kernels
     # that also run the collective around it.
     fuses_slice_collectives: bool = False
+    # The FFN read on every row first tries the bank's kernel that also runs
+    # the attention output's all-reduce.
+    fuses_all_reduce: bool = False
     # The bank stays on each rank's attention-TP slice across layers;
     # otherwise every rank writes every row and the attention reads them all.
     reads_slices: bool = False
@@ -157,6 +160,17 @@ class AttnBankState:
             score_proj=self.ffn_score_proj,
             score_norm=self.ffn_score_norm,
             write=False,
+        )
+
+    def all_reduce_and_read_ffn_input(
+        self, hidden_states, residual, forward_batch, norm
+    ):
+        return self.bank.require().forward_all_reduce(
+            hidden_states,
+            residual,
+            self.ffn_score_proj,
+            self.ffn_score_norm,
+            norm,
         )
 
     def reduce_scatter_and_read_ffn_input(
@@ -291,6 +305,11 @@ class _FfnReadout(_BankReadout):
         state = self.state
         if _is_gfx95 and state.ffn_row_shard is not None:
             return (attn_bank_hip.row_sharded_ffn_read(state), *state.ffn_input_fusions)
+        if state.fuses_all_reduce:
+            reads = ReadoutFusion(
+                SumGroup.ATTN_TP, state.all_reduce_and_read_ffn_input, reads=True
+            )
+            return (reads, *state.ffn_input_fusions)
         if not state.fuses_slice_collectives:
             return state.ffn_input_fusions
         reads = ReadoutFusion(
