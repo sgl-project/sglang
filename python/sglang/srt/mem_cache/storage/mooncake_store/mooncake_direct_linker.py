@@ -158,17 +158,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
-        self.device = device_module.current_device()
-        # Whole-object reads into this device buffer, then one scatter launch:
-        # per-layer range reads cost a fixed few us each, which dominates for
-        # pooled-HBM peers that otherwise deliver hundreds of GB/s.
-        staging_mb = int(extra_config.get("linker_load_staging_mb", 0))
-        self.staging = None
-        if staging_mb > 0:
-            self.staging = torch.empty(
-                staging_mb << 20, dtype=torch.uint8, device=self.device
-            )
-            self.load_stream = device_module.Stream(device=self.device)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -193,6 +182,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage = MooncakeStore(storage_config, mem_pool=None)
         else:
             self.storage = storage
+        self.device = device_module.current_device()
+        # Whole-object reads into this device buffer, then one scatter launch:
+        # NVLink range reads cost a fixed few us each, which dominates for
+        # peer-HBM segments that otherwise deliver hundreds of GB/s.
+        staging_mb = int(extra_config.get("linker_load_staging_mb", 0))
+        self.staging = None
+        if staging_mb > 0:
+            if self.storage.config.protocol != "nvlink":
+                raise ValueError(
+                    "linker_load_staging_mb requires protocol 'nvlink', "
+                    f"got {self.storage.config.protocol!r}."
+                )
+            self.staging = torch.empty(
+                staging_mb << 20, dtype=torch.uint8, device=self.device
+            )
+            self.load_stream = device_module.Stream(device=self.device)
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
         storage_suffix = _storage_suffix(
