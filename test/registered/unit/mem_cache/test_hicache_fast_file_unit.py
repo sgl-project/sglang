@@ -801,6 +801,41 @@ class TestMetadataCacheIntegration(FastFileTestBase):
         self.assertEqual(backend._evictor.snapshot()["total_bytes"], 128)
         self.assertEqual(backend._evictor.snapshot()["pending_writes"], 0)
 
+    def test_refused_rewrite_drops_confirmed_stale_metadata(self):
+        backend = self.make_backend(
+            max_size=128,
+            evict_high_watermark=1.0,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(backend.set("keep", _t(64, fill=9)))
+        self.assertTrue(backend.set("retry", _t(64, fill=7)))
+        stem = backend._get_suffixed_key("retry")
+        path = backend._page_path(stem)
+        os.remove(path)
+        self.assertTrue(backend.exists("retry"))
+
+        self.assertFalse(backend.set("retry", _t(192)))
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(
+            (
+                backend.exists("retry"),
+                backend.batch_exists(["keep", "retry"]),
+                backend.batch_exists_v2(["keep", "retry"]).kv_hit_pages,
+            ),
+            (False, 1, 1),
+        )
+        snapshot = backend._evictor.snapshot()
+        self.assertEqual(snapshot["total_bytes"], 64)
+        self.assertEqual(snapshot["pending_writes"], 0)
+        torch.testing.assert_close(backend.get("keep", _t(64)), _t(64, fill=9))
+
+        self.assertTrue(backend.set("retry", _t(64, fill=5)))
+        self.assertTrue(backend.exists("retry"))
+        self.assertEqual(backend.batch_exists_v2(["keep", "retry"]).kv_hit_pages, 2)
+        torch.testing.assert_close(backend.get("retry", _t(64)), _t(64, fill=5))
+        self.assertEqual(backend._evictor.snapshot()["total_bytes"], 128)
+
     def test_metadata_is_published_before_the_write_becomes_evictable(self):
         b = self.make_backend(
             max_size="200", metadata_ttl=-1.0, enable_metadata_cache=True

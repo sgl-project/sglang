@@ -461,6 +461,8 @@ class HiCacheFastFile(HiCacheFile):
             except FileNotFoundError:
                 # Free the stale charge before choosing any eviction victims.
                 self._evictor.forget(suffixed)
+                if self.metadata_cache is not None:
+                    self.metadata_cache.remove(suffixed)
                 actual_bytes = None
             except OSError as exc:
                 logger.error("Failed to stat HiCacheFastFile page %s: %s", key, exc)
