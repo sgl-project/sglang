@@ -1308,6 +1308,28 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
+        # The last-token MTP body is selected only for eager draft prefill.
+        if (
+            _is_npu
+            and envs.SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL.get()
+            and self.draft_runner.prefill_cuda_graph_runner is None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and len(forward_batch.input_ids) >= 512
+            and self.draft_runner.lora_manager is None
+            and not forward_batch.contains_mm_inputs()
+            and forward_batch.input_embeds is None
+            and forward_batch.replace_embeds is None
+            and mm_input_embeds is None
+            and all(length > 0 for length in forward_batch.extend_seq_lens_cpu)
+        ):
+            supports = getattr(
+                self.draft_runner.model, "supports_npu_last_token_prefill", None
+            )
+            if callable(supports) and supports(
+                kv_cache_dtype=self.draft_runner.kv_cache_dtype
+            ):
+                forward_batch._qwen_mtp_last_token_only = True
+
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).
         seed_from_extend = (

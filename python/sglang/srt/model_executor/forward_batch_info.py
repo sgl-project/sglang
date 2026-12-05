@@ -747,6 +747,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mrope_positions: torch.Tensor = None
 
     # For two-batch overlap
+    # Preserve draft MTP selection through registry dataclasses.replace.
+    _qwen_mtp_last_token_only: bool = False
+
     tbo_parent_token_range: Optional[Tuple[int, int]] = None
     # This DP rank's first row in the parent's gathered layout; non-EP DP TBO only.
     tbo_parent_dp_offset: Optional[int] = None

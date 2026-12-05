@@ -217,6 +217,94 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
         self.lm_head = target_lm_head
 
+    def supports_npu_last_token_prefill(self, *, kv_cache_dtype: torch.dtype) -> bool:
+        from sglang.srt.runtime_context import get_memory
+
+        return (
+            is_npu()
+            and self.quant_config is None
+            and self.config.model_type == "qwen3_5_text"
+            and len(self.model.layers) == 1
+            and kv_cache_dtype in (torch.float16, torch.bfloat16)
+            and not get_memory().enable_unified_memory
+            and get_parallel().tp_size == 1
+            and get_parallel().pp_size == 1
+            and not get_parallel().attn_dp_enabled
+            and not get_parallel().enable_prefill_cp
+            and not get_parallel().dcp_enabled
+        )
+
+    def _npu_last_token_prefill(
+        self, input_ids, positions, forward_batch, hidden_states
+    ):
+        from sglang.srt.model_executor.forward_context import (
+            forward_context,
+            get_attn_backend,
+            get_forward_context,
+            get_token_to_kv_pool,
+        )
+        from sglang.srt.runtime_context import get_forward
+
+        logger.info_once(
+            "NPU MTP prefill uses full-shape KV projections and last-token attention/FFN"
+        )
+        layer = self.model.layers[0]
+        normalized = layer.input_layernorm(hidden_states)
+        qkv = layer._prepare_qkv_gate(positions, normalized, forward_batch)
+        _, k, v, _ = qkv
+        pool = get_token_to_kv_pool()
+        pool.set_kv_buffer(
+            layer.attn,
+            forward_batch.out_cache_loc,
+            k.reshape(-1, layer.num_kv_heads, layer.head_dim),
+            v.reshape(-1, layer.num_kv_heads, layer.head_dim),
+            layer.attn.k_scale,
+            layer.attn.v_scale,
+        )
+
+        # Projection shapes stay identical to the full prefill. In particular,
+        # do not change BF16 FC/QKV GEMMs from L rows to L-1 plus one row.
+        last = (
+            forward_batch.extend_start_loc + forward_batch.extend_seq_lens - 1
+        ).long()
+        fb = copy.copy(forward_batch)
+        bs = forward_batch.batch_size
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        # KV already includes the last position: no speculative draft offset.
+        fb.forward_mode = ForwardMode.DECODE
+        fb.spec_info = None
+        fb.input_ids = input_ids[last]
+        fb.positions = positions[last]
+        if forward_batch.mrope_positions is not None:
+            fb.mrope_positions = forward_batch.mrope_positions[:, last]
+        fb.out_cache_loc = forward_batch.out_cache_loc[last]
+        fb.extend_num_tokens = bs
+        fb.extend_seq_lens = torch.ones(bs, dtype=torch.int32, device=input_ids.device)
+        fb.extend_prefix_lens = forward_batch.seq_lens - 1
+        fb.extend_seq_lens_cpu = [1] * bs
+        fb.extend_prefix_lens_cpu = (forward_batch.seq_lens_cpu - 1).tolist()
+        fb.extend_start_loc = torch.arange(
+            bs, dtype=torch.int32, device=input_ids.device
+        )
+        fb.global_num_token_non_padded_cpu = bs
+        if fb.global_num_token_non_padded is not None:
+            fb.global_num_token_non_padded = torch.full_like(
+                fb.global_num_token_non_padded, bs
+            )
+        if fb.num_token_non_padded is not None:
+            fb.num_token_non_padded = torch.full_like(fb.num_token_non_padded, bs)
+        fb._qwen_mtp_qkv = tuple(
+            value[last] if value is not None else None for value in qkv
+        )
+        get_attn_backend().init_forward_metadata(fb)
+        with (
+            get_forward().scoped(forward_batch=fb),
+            forward_context(get_forward_context(), forward_batch=fb),
+        ):
+            result = self.model(fb.input_ids, fb.positions, fb, hidden_states[last])
+            return self.logits_processor(fb.input_ids, result, self.lm_head, fb)
+
     @torch.no_grad()
     def forward(
         self,
@@ -280,6 +368,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 )
             else:
                 hidden_states, _ = self.fc(hidden_states)
+
+            if forward_batch._qwen_mtp_last_token_only:
+                return self._npu_last_token_prefill(
+                    input_ids, positions, forward_batch, hidden_states
+                )
 
             with get_global_expert_distribution_recorder().disable_this_region():
                 hidden_states = self.model(
