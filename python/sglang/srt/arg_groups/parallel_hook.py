@@ -146,13 +146,16 @@ def handle_context_parallelism(server_args: Any):
             "Aiter allreduce fusion is not supported with context parallelism"
         )
 
+    # Checked for every moe_dp_size: rank derivation divides by ep_size and
+    # by tp_size // moe_dp_size // ep_size.
+    assert 1 <= view.ep_size * cfg.moe_dp_size <= cfg.tp_size, (
+        "ep_size * moe_dp_size must be between 1 and tp_size"
+    )
+
     if cfg.moe_dp_size > 1:
         # The tp_size is the world size, not the real tensor parallel size
         assert cfg.tp_size % cfg.moe_dp_size == 0, (
             "tp_size must be divisible by moe_dp_size"
-        )
-        assert view.ep_size * cfg.moe_dp_size <= cfg.tp_size, (
-            "ep_size * moe_dp_size must be less than or equal to tp_size"
         )
         assert cfg.pp_size == 1, "PP is not supported with context parallelism"
 
