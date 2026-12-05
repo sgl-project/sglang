@@ -561,6 +561,7 @@ class LogitsProcessor(nn.Module):
         self.logit_scale = logit_scale
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
+        self.use_token_parallel_sampling = get_parallel().enable_token_parallel_sampling
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
             config, "enable_lm_head_fp32", False
         )
@@ -593,6 +594,7 @@ class LogitsProcessor(nn.Module):
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
+            and not self.use_token_parallel_sampling
             and not return_full_logits
         )
         # A speculative worker must explicitly opt in after establishing that
@@ -1275,54 +1277,64 @@ class LogitsProcessor(nn.Module):
 
         apply_logit_scale(logits, self.logit_scale)
 
-        if self._can_gather_softcap_fused(
-            logits, local_hidden_states, lm_head, logits_metadata
-        ):
+        token_parallel_decode = (
+            self.use_token_parallel_sampling
+            and self.do_tensor_parallel_all_gather
+            and logits_metadata.forward_mode.is_decode()
+        )
+        if token_parallel_decode and not self.final_logit_softcapping:
+            # Return the native-dtype shard so the all-to-all exchanges BF16/FP16
+            # bytes and casts only this rank's rows to fp32 afterwards.
+            return logits
+        if not token_parallel_decode:
+            if self._can_gather_softcap_fused(
+                logits, local_hidden_states, lm_head, logits_metadata
+            ):
+                if (
+                    self.defer_verify_gather
+                    and logits_metadata.forward_mode.is_target_verify()
+                ):
+                    return logits
+                return self._gather_softcap_fused(
+                    logits, logits_metadata, use_logits_buffer
+                )
             if (
                 self.defer_verify_gather
                 and logits_metadata.forward_mode.is_target_verify()
+                and self._can_defer_plain_gather(
+                    logits, local_hidden_states, lm_head, logits_metadata
+                )
             ):
                 return logits
-            return self._gather_softcap_fused(
-                logits, logits_metadata, use_logits_buffer
-            )
-        if (
-            self.defer_verify_gather
-            and logits_metadata.forward_mode.is_target_verify()
-            and self._can_defer_plain_gather(
-                logits, local_hidden_states, lm_head, logits_metadata
-            )
-        ):
-            return logits
 
-        used_tp_lm_head_all_to_all = False
-        if self.do_tensor_parallel_all_gather:
-            _trace_e2e_logits(
-                "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
-            )
-            if self.use_attn_tp_group:
-                logits = self._gather_attn_tp_logits(logits)
-            elif self._can_use_tp_lm_head_all_to_all(
-                logits, local_hidden_states, lm_head, logits_metadata
-            ):
-                logits = self._tp_lm_head_all_to_all(logits)
-                used_tp_lm_head_all_to_all = True
-            else:
-                logits = self._logits_gatherer(logits)
-            _trace_e2e_logits(
-                "tp_logits_gather_returned", logits_shape=tuple(logits.shape)
-            )
+            used_tp_lm_head_all_to_all = False
+            if self.do_tensor_parallel_all_gather:
+                _trace_e2e_logits(
+                    "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
+                )
+                if self.use_attn_tp_group:
+                    logits = self._gather_attn_tp_logits(logits)
+                elif self._can_use_tp_lm_head_all_to_all(
+                    logits, local_hidden_states, lm_head, logits_metadata
+                ):
+                    logits = self._tp_lm_head_all_to_all(logits)
+                    used_tp_lm_head_all_to_all = True
+                else:
+                    logits = self._logits_gatherer(logits)
+                _trace_e2e_logits(
+                    "tp_logits_gather_returned", logits_shape=tuple(logits.shape)
+                )
 
-        if not used_tp_lm_head_all_to_all:
-            _trace_e2e_logits(
-                "dp_logits_scatter_enter", logits_shape=tuple(logits.shape)
-            )
-            logits = self._scatter_dp_attn_logits(
-                logits, local_hidden_states, logits_metadata
-            )
-            _trace_e2e_logits(
-                "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
-            )
+            if not used_tp_lm_head_all_to_all:
+                _trace_e2e_logits(
+                    "dp_logits_scatter_enter", logits_shape=tuple(logits.shape)
+                )
+                logits = self._scatter_dp_attn_logits(
+                    logits, local_hidden_states, logits_metadata
+                )
+                _trace_e2e_logits(
+                    "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
+                )
 
         fuse_cast_softcap = (
             self.final_logit_softcapping

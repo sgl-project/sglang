@@ -137,6 +137,10 @@ class SamplingBatchInfo:
     # The facts over the rows and the stages' inputs, built last.
     facts: SamplingFacts = SamplingFacts()
 
+    # True when this info describes one TP rank's row slice under
+    # --enable-token-parallel-sampling (each rank samples disjoint rows).
+    is_token_parallel: bool = False
+
     # Hashed request ids for the KV canary's token oracle; ForwardBatch.init_new
     # sets them, and its padding extends them.
     rids_int: Optional[torch.Tensor] = None

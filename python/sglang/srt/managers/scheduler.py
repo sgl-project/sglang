@@ -3929,6 +3929,13 @@ class Scheduler(
                 )
                 self._reject_bad_request(req, error_msg)
                 return
+            if get_parallel().enable_token_parallel_sampling:
+                self._reject_bad_request(
+                    req,
+                    "return_sampling_mask is not supported with "
+                    "--enable-token-parallel-sampling.",
+                )
+                return
 
         if req.return_sampling_mask and not self.spec_algorithm.is_none():
             error_msg = validate_spec_sampling_mask_request(req, self.spec_algorithm)
