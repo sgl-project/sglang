@@ -33,7 +33,8 @@ pub fn resolve_media_work(
     input_ids: TokenIds,
     mm: MmData,
 ) -> Result<ResolvedMediaWork, MediaError> {
-    resolve_media_work_with_budget(input_ids, mm, sglang_mm::driver::MAX_REQUEST_BYTES)
+    let max_request_bytes = sglang_mm::driver::max_request_bytes().map_err(MediaError::Server)?;
+    resolve_media_work_with_budget(input_ids, mm, max_request_bytes)
 }
 
 fn resolve_media_work_with_budget(
