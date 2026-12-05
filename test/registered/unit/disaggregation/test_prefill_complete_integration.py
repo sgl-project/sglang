@@ -8,8 +8,6 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait as wait_fu
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
-import zmq
-
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -147,10 +145,11 @@ class TestAllocationIntegration(CustomTestCase):
     def flush(self):
         while True:
             futures = list(getattr(self.prefill, "_bootstrap_notify_futures", ()))
-            if not futures:
+            if futures:
+                wait_futures(futures, timeout=5)
+                continue
+            if not self.wire:
                 break
-            wait_futures(futures, timeout=5)
-        while self.wire:
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
@@ -451,6 +450,8 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(ctx.exception.status_code, 400)
 
     def test_bootstrap_replay_retries_timeout_without_marking_notified(self):
+        import zmq
+
         for recover in (True, False):
             with self.subTest(recover=recover):
                 room = 206 + int(recover)
@@ -491,6 +492,35 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertEqual(
                     receiver.poll(), KVPoll.Failed if recover else KVPoll.Bootstrapping
                 )
+
+    def test_late_bootstrap_retries_failed_encoder_wakeup_on_timeout(self):
+        import zmq
+
+        room = 208
+        self.prefill.fail_before_sender(room, status_code=400)
+        attempts = 0
+        original_send = self.prefill._send_multipart_locked
+
+        def send(endpoint, parts, **kwargs):
+            nonlocal attempts
+            if endpoint == "tcp://decode:2":
+                attempts += 1
+                if attempts == 1:
+                    raise zmq.Again()
+            original_send(endpoint, parts, **kwargs)
+
+        with patch.object(self.prefill, "_send_multipart_locked", side_effect=send):
+            receiver = self.receiver(room=room)
+            self.flush()
+
+        self.assertEqual(attempts, 2)
+        self.assertIn(
+            DECODE, self.prefill.deferred_bootstrap.rooms[room].failed_notified
+        )
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError) as ctx:
+            receiver.failure_exception()
+        self.assertEqual(ctx.exception.status_code, 400)
 
     def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
         self,

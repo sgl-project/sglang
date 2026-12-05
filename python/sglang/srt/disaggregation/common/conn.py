@@ -1260,12 +1260,13 @@ class CommonKVManager(BaseKVManager):
             notification = self.deferred_bootstrap.register(
                 room, endpoint, fan_in=fan_in
             )
-            status_code = (
-                self.deferred_bootstrap.failure_status_code_for(room)
-                if notification is not None and notification[1]
-                else None
-            )
-            self._notify_bootstrap(room, notification, status_code=status_code)
+            if notification is not None and notification[1]:
+                status_code = self.deferred_bootstrap.failure_status_code_for(room)
+                self._enqueue_bootstrap_notification(
+                    room, notification, status_code=status_code
+                )
+            else:
+                self._notify_bootstrap(room, notification)
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
