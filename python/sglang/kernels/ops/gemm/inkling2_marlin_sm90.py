@@ -158,7 +158,7 @@ def _marlin_route(
 def route(counts, offsets, rows, tokens, dst2src=None, block_size=None):
     """Marlin block routing for the local experts' rows in [offsets[0], offsets[-1])
     of the expert-sorted order; with dst2src, the routed ids are source positions.
-    block_size may be any size (Humming's tiles are multiples of 8)."""
+    block_size may be any size, not only a power of 2."""
     experts = counts.numel()
     block_size = block_size or _block_size(min(tokens, rows) / experts)
     block_pow2 = triton.next_power_of_2(block_size)
@@ -168,7 +168,7 @@ def route(counts, offsets, rows, tokens, dst2src=None, block_size=None):
     )
     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=counts.device)
     num_padded = torch.empty(1, dtype=torch.int32, device=counts.device)
-    # At most ROUTE_BLOCKS x 64 slots per program.
+    # Blocks above 64 rows keep a program at the 64-row block's ROUTE_BLOCKS x 64 slots.
     blocks = min(
         ROUTE_BLOCKS,
         ROUTE_BLOCKS * 64 // block_pow2,

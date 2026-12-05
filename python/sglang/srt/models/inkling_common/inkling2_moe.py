@@ -816,8 +816,8 @@ class Inkling2Experts(nn.Module):
         return exchange.combine(src2dst, top_k)
 
     def _forward_source(self, x, weights, ids, combine):
-        """Marlin experts on rows in source (token, top-k) order: Marlin
-        gathers token rows itself, so tokens are quantized once and never reordered."""
+        """Marlin or Humming experts on rows in source (token, top-k) order: the GEMMs
+        gather token rows themselves, so tokens are quantized once and never reordered."""
         tokens, top_k = ids.shape
         num_local = self.w13_weight.shape[0]
         nvfp4 = self._marlin["w13"][2] is not None
@@ -837,7 +837,7 @@ class Inkling2Experts(nn.Module):
             offsets = offsets[start : start + num_local + 1]
             dst2src = permutation.to(torch.int32)
         w13, w2 = self._marlin["w13"], self._marlin["w2"]
-        if marlin_sm90.uses_gemv(self._marlin["w13"], tokens, num_local):
+        if marlin_sm90.uses_gemv(w13, tokens, num_local):
             matmul = partial(
                 marlin_sm90.gemv,
                 metadata=(counts, offsets, dst2src),

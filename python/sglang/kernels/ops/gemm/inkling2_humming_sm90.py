@@ -20,8 +20,8 @@ COMPUTE_CONFIG = json.dumps({"use_f16_accum": False, "gemm_type": "indexed"})
 # Undoes the 128 folded into the Marlin scale bytes.
 SCALE_2 = 2.0**-7
 SWAP_BLOCK = 4096
-# Per device, the largest scale tensor packed so far. Sized at load, before any graph
-# capture; expert layers run one at a time on the forward stream.
+# Per device, a buffer as large as the largest scale tensor packed so far. Expert
+# layers run one at a time on the forward stream, so they share it.
 _scratch = {}
 
 
@@ -32,11 +32,13 @@ class HummingWeights(NamedTuple):
     tiles: tuple
     weight: torch.Tensor
     scale: torch.Tensor
+    # A view of the buffer the scales were packed with, which stays allocated for
+    # CUDA graphs that captured it even if a later, larger pack replaces it.
+    scratch: torch.Tensor
     scale_2: torch.Tensor
 
 
 def available(device):
-    """Whether Humming runs on this device: an SM90 GPU and the humming package."""
     if torch.cuda.get_device_capability(device)[0] != 9:
         return False
     try:
@@ -94,14 +96,15 @@ def pack(marlin, n, k):
     """Humming's view of an NVFP4 marlin_sm90.repack() result of n x k experts."""
     weight, scale, _ = marlin
     scale = scale.view(torch.uint8)
-    buffer = _scratch.get(weight.device)
-    if buffer is None or buffer.numel() < scale.numel():
-        _scratch[weight.device] = scale.new_empty(scale.numel())
-    scale_2 = torch.full(
-        (weight.shape[0],), SCALE_2, dtype=torch.float32, device=weight.device
-    )
+    scratch = _scratch.get(weight.device)
+    if scratch is None or scratch.numel() < scale.numel():
+        scratch = _scratch[weight.device] = scale.new_empty(scale.numel())
     return HummingWeights(
-        *_kernels(n, k, weight.shape[0], weight.device), weight, scale, scale_2
+        *_kernels(n, k, weight.shape[0], weight.device),
+        weight=weight,
+        scale=scale,
+        scratch=scratch[: scale.numel()].view(scale.shape),
+        scale_2=weight.new_full((weight.shape[0],), SCALE_2, dtype=torch.float32),
     )
 
 
@@ -110,17 +113,16 @@ def _tile(weights, valid_m):
     return next(
         block_m
         for lo, hi, block_m in weights.tiles
-        if lo < valid_m <= (hi if hi > 0 else 1 << 30)
+        if lo < valid_m and (hi <= 0 or valid_m <= hi)
     )
 
 
 def route(weights, counts, offsets, rows, dst2src, valid_m):
     """{block M: marlin_sm90.route()} for the kernels the given HummingWeights run at
     valid_m rows; GEMMs with the same tile share one routing."""
-    tiles = {_tile(w, valid_m) for w in weights}
     return {
         tile: marlin_sm90.route(counts, offsets, rows, rows, dst2src, block_size=tile)
-        for tile in tiles
+        for tile in {_tile(w, valid_m) for w in weights}
     }
 
 
@@ -134,13 +136,12 @@ def _swap_middle_bytes(Src, Dst, n, BLOCK: tl.constexpr):
     tl.store(Dst + offs, word, mask)
 
 
-def _swapped_scales(scale):
-    out = _scratch[scale.device][: scale.numel()].view(scale.shape)
-    src, dst = scale.view(torch.int32), out.view(torch.int32)
+def _swapped_scales(weights):
+    src, dst = weights.scale.view(torch.int32), weights.scratch.view(torch.int32)
     _swap_middle_bytes[(triton.cdiv(src.numel(), SWAP_BLOCK),)](
         src, dst, src.numel(), BLOCK=SWAP_BLOCK, num_warps=8
     )
-    return out
+    return weights.scratch
 
 
 def gemm(xq, weights, out_size, routings, top_k, valid_m):
@@ -149,14 +150,12 @@ def gemm(xq, weights, out_size, routings, top_k, valid_m):
     from humming.ops import humming_gemm
 
     sorted_ids, expert_ids, num_padded, _ = routings[_tile(weights, valid_m)]
-    out = torch.empty(
-        (xq.shape[0] * top_k, out_size), dtype=torch.bfloat16, device=xq.device
-    )
+    out = xq.new_empty((xq.shape[0] * top_k, out_size), dtype=torch.bfloat16)
     humming_gemm(
         layer_config=weights.layer_config,
         inputs=xq,
         weight=weights.weight,
-        weight_scale=_swapped_scales(weights.scale),
+        weight_scale=_swapped_scales(weights),
         weight_scale_2=weights.scale_2,
         compute_config=COMPUTE_CONFIG,
         tuning_config=weights.tuning_config,

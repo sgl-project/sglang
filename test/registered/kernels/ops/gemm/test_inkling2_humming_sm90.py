@@ -8,7 +8,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 # One EP rank's experts [START, START + LOCAL) of GLOBAL.
 GLOBAL, LOCAL, START, N, K, TOP_K = 64, 16, 16, 512, 1024, 8
@@ -28,7 +28,8 @@ def _raw_weights(scale_bytes):
 
 
 def _metadata(tokens):
-    """_forward_source's metadata of a skewed route: four hot local experts, four empty."""
+    """_forward_source's metadata of a skewed route: four hot local experts and
+    four empty ones."""
     probs = torch.ones(GLOBAL)
     probs[START : START + 4] = 20
     probs[START + LOCAL - 4 : START + LOCAL] = 0
@@ -44,7 +45,8 @@ def _metadata(tokens):
 
 
 def _ordered_bits(x):
-    """BF16 bit patterns as integers ordered like their values (adjacent values differ by 1)."""
+    """BF16 bit patterns as integers ordered like their values, so adjacent values
+    differ by 1."""
     bits = x.contiguous().view(torch.int16).int()
     return torch.where(bits < 0, -(bits & 0x7FFF), bits)
 
@@ -52,8 +54,9 @@ def _ordered_bits(x):
 @unittest.skipIf(not _is_sm90(), "Humming's WGMMA GEMM requires an SM90 GPU")
 class TestInkling2HummingSm90(unittest.TestCase):
     def test_marlin_bytes_are_humming_layout(self):
-        """Humming reads the Marlin weight bytes as they are and the swapped Marlin scale
-        bytes as float8e5m3 of 128 x every E4M3 scale code (zero and subnormals included)."""
+        """Humming reads the Marlin weight bytes as they are and the swapped Marlin
+        scale bytes as float8e5m3 of 128 x every E4M3 scale code, zero and
+        subnormals included."""
         from humming.transform import transform_humming_tensors
         from humming.utils.weight import encode_e5m3_scale
 
@@ -77,7 +80,7 @@ class TestInkling2HummingSm90(unittest.TestCase):
         )
         for got, want in (
             (weights.weight, ref["weight"]),
-            (h._swapped_scales(weights.scale), ref["weight_scale"]),
+            (h._swapped_scales(weights), ref["weight_scale"]),
         ):
             self.assertTrue(
                 torch.equal(
@@ -86,9 +89,10 @@ class TestInkling2HummingSm90(unittest.TestCase):
             )
 
     def test_every_kernel_matches_marlin(self):
-        """Each interval's kernel, picked at its upper bound (the launcher's min_m < m <= max_m)
-        with routing at its tile M, gives the Marlin GEMM's result on both projections: at
-        most one BF16 ulp apart, almost never apart, whatever valid_m says about the rows."""
+        """Each interval's kernel, picked at its upper bound (the launcher takes
+        min_m < m <= max_m) with routing at its tile M, gives the Marlin GEMM's
+        result on both projections: at most one BF16 ulp apart and almost never
+        apart, whatever valid_m says about the actual rows."""
         from sglang.kernels.ops.gemm import inkling2_humming_sm90 as h
         from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
         from sglang.kernels.ops.moe.inkling2_experts_sm90 import fake_quantize
@@ -122,8 +126,9 @@ class TestInkling2HummingSm90(unittest.TestCase):
                 self.assertLessEqual(int((ulps > 0).sum()), 8, case)
 
     def test_route_any_block_size(self):
-        """Every local expert's rows (source positions, in order) fill whole blocks padded
-        with `rows`; the blocks past them are -1, for block sizes that are not powers of 2."""
+        """Every local expert's rows (source positions, in order) fill whole blocks
+        padded with `rows`, and the blocks past them are -1, also for block sizes
+        that are not powers of 2."""
         from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
 
         tokens = 300
