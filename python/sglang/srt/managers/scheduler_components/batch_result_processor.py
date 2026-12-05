@@ -1282,6 +1282,9 @@ class SchedulerBatchResultProcessor:
             if req.grammar is not None:
                 req.grammar.finished = req.finished()
 
+        if get_disagg().disaggregation_decode_enable_offload_kvcache:
+            self.decode_offload_manager.flush_offloads()
+
         if auxiliary_output is not None:
             # A consumer may defer_response a finished request: release first.
             self._run_pending_releases(pending_releases)
@@ -1615,7 +1618,7 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            self.decode_offload_manager.offload_kv_cache(req)
+            self.decode_offload_manager.offload_kv_cache(req, flush=False)
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):
@@ -1637,7 +1640,7 @@ class SchedulerBatchResultProcessor:
 
             if get_disagg().disaggregation_decode_enable_offload_kvcache:
                 # The release waits for every Device->Host copy of the request to land.
-                self.decode_offload_manager.offload_kv_cache(req)
+                self.decode_offload_manager.offload_kv_cache(req, flush=False)
                 self.decode_offload_manager.finalize_release_on_finish(req)
             else:
                 checkpoint = (
