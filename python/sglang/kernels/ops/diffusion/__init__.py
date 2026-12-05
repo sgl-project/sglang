@@ -1040,6 +1040,7 @@ _EXPORTS: dict[str, str] = {
     "LTX2_RMS_NORM_MODULATE": "sites.ltx2_rmsnorm_modulate_site",
     "fused_ltx2_rms_norm_modulate": "sites.ltx2_rmsnorm_modulate_site",
     "MINIMAX_H3_NORM_MODULATE": "sites.minimax_h3_norm_modulate_site",
+    "MINIMAX_H3_XPU_QKNORM_ROPE": "sites.minimax_h3_xpu_qknorm_rope_site",
     "NVFP4_BIAS_GELU": "sites.nvfp4_bias_gelu_site",
     "QWEN_IMAGE_ADDED_QKV": "sites.qwen_image_added_qkv_site",
     "SANA_VIDEO_LINEAR_ATTENTION": "sites.sana_video_linear_attention_site",

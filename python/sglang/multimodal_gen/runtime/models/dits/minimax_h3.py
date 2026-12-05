@@ -29,6 +29,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
 )
 from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
+    MINIMAX_H3_XPU_QKNORM_ROPE,
     BitExactFusionGate,
     aten_head_rmsnorm,
     can_use_aten_head_rmsnorm,
@@ -167,9 +168,8 @@ if current_platform.is_xpu():
     from sgl_kernel import fused_inplace_qknorm_rope as _sgl_fused_qknorm_rope
     from sgl_kernel import silu_and_mul as _xpu_silu_and_mul
 
-    # round_norm_before_rope reproduces the eager chain bit for bit with the cache in its
-    # own dtype (bf16 here, as on CUDA); it ships with sgl-project/sgl-kernel-xpu#582,
-    # older wheels keep the eager chain.
+    # round_norm_before_rope reproduces the eager chain bit for bit; it ships with
+    # sgl-project/sgl-kernel-xpu#582, older wheels keep the eager chain.
     if "round_norm_before_rope" in inspect.signature(_sgl_fused_qknorm_rope).parameters:
         _xpu_fused_qknorm_rope = _sgl_fused_qknorm_rope
 
@@ -567,8 +567,13 @@ def _modulate_rmsnorm_scale_shift(
         )
     ):
         eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
-        return _xpu_rmsnorm_indexed_scale_shift(
-            x, norm.weight, shift, scale, indices, eps
+        return _XPU_RMSNORM_ADALN.run(
+            lambda: _xpu_rmsnorm_indexed_scale_shift(
+                x, norm.weight, shift, scale, indices, eps
+            ),
+            lambda: _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype),
+            equal=tensors_equal,
+            logger=logger,
         )
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype)
 
@@ -679,6 +684,10 @@ def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
 
 # ROCm: replays aten's rms_norm reduction, so the first call checks it against eager
 _ATEN_HEAD_RMSNORM = BitExactFusionGate("MiniMax-H3 ROCm QK RMSNorm")
+# XPU: the sgl-kernel ops replay torch-xpu's nn.RMSNorm summation order, which a newer
+# torch-xpu may change under an older wheel; the first call checks them against eager
+_XPU_QKNORM_ROPE = BitExactFusionGate("MiniMax-H3 XPU QK RMSNorm + RoPE")
+_XPU_RMSNORM_ADALN = BitExactFusionGate("MiniMax-H3 XPU RMSNorm + AdaLN")
 
 
 def _apply_qk_norm(
@@ -1571,6 +1580,8 @@ class MiniMaxH3Attention(nn.Module):
             and self.head_dim in (64, 128)
             and rope_dim % (self.head_dim // 8) == 0
         )
+        if self._use_xpu_qknorm_rope:
+            MINIMAX_H3_XPU_QKNORM_ROPE.mark(self)
         self.out_proj = RowParallelLinear(
             self.inner_dim,
             arch.hidden_size,
@@ -1914,6 +1925,52 @@ class MiniMaxH3Attention(nn.Module):
         out, _ = self.out_proj(out)
         return out
 
+    def _xpu_qknorm_rope(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        def fused(in_place: bool) -> tuple[torch.Tensor, torch.Tensor]:
+            # the first-sight check runs the eager reference on q and k afterwards
+            q_out, k_out = (q, k) if in_place else (q.clone(), k.clone())
+            _xpu_fused_qknorm_rope(
+                q_out,
+                k_out,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                # the eager rotary (_apply_rotary_emb) multiplies in fp32 and rounds once,
+                # which the kernel reproduces for a float32 cache
+                cos_sin_cache.float(),
+                positions,
+                True,
+                eps=self.q_norm.eps,
+                head_dim=self.head_dim,
+                rope_dim=cos_sin_cache.shape[-1],
+                round_norm_before_rope=True,
+            )
+            return q_out, k_out
+
+        # lossless / high allow rounding differences, so they skip the first-sight check
+        if MINIMAX_H3_XPU_QKNORM_ROPE.is_enabled(self):
+            return fused(in_place=True)
+        return _XPU_QKNORM_ROPE.run(
+            lambda: fused(in_place=_XPU_QKNORM_ROPE.verified),
+            lambda: _apply_qk_norm_rope(
+                q,
+                k,
+                self.q_norm,
+                self.k_norm,
+                self.head_dim,
+                cos_sin_cache,
+                positions,
+                self.rotary_emb,
+            ),
+            equal=tensors_equal,
+            logger=logger,
+        )
+
     def _attend(
         self,
         x: torch.Tensor,
@@ -1969,19 +2026,7 @@ class MiniMaxH3Attention(nn.Module):
                     round_norm_before_rope=True,
                 )
             elif self._use_xpu_qknorm_rope and q.dtype == k.dtype == _BF16_DTYPE:
-                _xpu_fused_qknorm_rope(
-                    q,
-                    k,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    cos_sin_cache,
-                    positions,
-                    True,
-                    eps=self.q_norm.eps,
-                    head_dim=self.head_dim,
-                    rope_dim=cos_sin_cache.shape[-1],
-                    round_norm_before_rope=True,
-                )
+                q, k = self._xpu_qknorm_rope(q, k, cos_sin_cache, positions)
             else:
                 q, k = _apply_qk_norm_rope(
                     q,

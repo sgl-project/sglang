@@ -11,12 +11,20 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MiniMaxH3DiTArchConfig,
 )
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
 
 pytestmark = pytest.mark.usefixtures("single_process_model_parallel")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_gates(monkeypatch):
+    # the gates are module-level and remember the first verdict for the process
+    for name in ("_XPU_QKNORM_ROPE", "_XPU_RMSNORM_ADALN"):
+        monkeypatch.setattr(h3, name, BitExactFusionGate(name))
 
 
 class _XpuPlatform:
@@ -56,6 +64,15 @@ class _StopAfterQKNormRope(Exception):
     pass
 
 
+class _VerifiedGate:
+    """Steady state after the first-sight check: the fused kernel runs alone."""
+
+    verified = True
+
+    def run(self, fused, reference, **kwargs):
+        return fused()
+
+
 def _xpu_attention(monkeypatch, kernel):
     monkeypatch.setattr(h3, "current_platform", _XpuPlatform(h3.current_platform))
     monkeypatch.setattr(h3, "_xpu_fused_qknorm_rope", kernel)
@@ -77,6 +94,7 @@ def test_qknorm_rope_without_exact_kernel_keeps_eager_chain(monkeypatch):
 def test_qknorm_rope_attend_calls_kernel_with_round_norm_before_rope(monkeypatch):
     kernel = Mock(side_effect=_StopAfterQKNormRope)
     attention = _xpu_attention(monkeypatch, kernel)
+    monkeypatch.setattr(h3, "_XPU_QKNORM_ROPE", _VerifiedGate())
     shared_fused = Mock(side_effect=AssertionError("shared fused path used on XPU"))
     monkeypatch.setattr(h3, "fused_inplace_qknorm_rope", shared_fused)
 
@@ -105,11 +123,89 @@ def test_qknorm_rope_attend_calls_kernel_with_round_norm_before_rope(monkeypatch
     kernel.assert_called_once()
     args, kwargs = kernel.call_args
     assert args[0] is q and args[1] is k
-    assert args[4].dtype == torch.float32  # bf16 cache values passed as fp32
+    # eager RoPE computes in fp32; an fp32 cache makes the kernel round once, as it does
+    assert args[4].dtype == torch.float32 and torch.equal(
+        args[4], cos_sin_cache.float()
+    )
     assert args[6] is True  # NeoX
     assert kwargs["round_norm_before_rope"] is True
     assert kwargs["head_dim"] == head_dim and kwargs["rope_dim"] == rope_dim
     assert kwargs["eps"] == attention.q_norm.eps
+
+
+def _qknorm_rope_inputs(attention, tokens=4):
+    q, k = torch.randn(2, tokens, attention.num_heads, attention.head_dim).bfloat16()
+    rope_dim = 6 * MiniMaxH3DiTArchConfig().rope_inv_freq_len
+    cache = torch.randn(tokens, rope_dim).bfloat16()
+    return q, k, cache, torch.arange(tokens, dtype=torch.int32)
+
+
+@pytest.mark.parametrize("kernel_matches_eager", [True, False])
+def test_qknorm_rope_first_call_checks_kernel_against_eager(
+    monkeypatch, kernel_matches_eager
+):
+    # a newer torch-xpu may reorder nn.RMSNorm under an older sgl-kernel wheel
+    attention = _xpu_attention(monkeypatch, None)
+    q, k, cache, positions = _qknorm_rope_inputs(attention)
+    ref_q, ref_k = q + 1, k + 1
+    eager = Mock(return_value=(ref_q, ref_k))
+    monkeypatch.setattr(h3, "_apply_qk_norm_rope", eager)
+
+    def kernel(q_out, k_out, *args, **kwargs):
+        assert q_out is not q and k_out is not k  # the reference still needs q, k
+        q_out.copy_(ref_q if kernel_matches_eager else ref_q + 1)
+        k_out.copy_(ref_k)
+
+    monkeypatch.setattr(h3, "_xpu_fused_qknorm_rope", Mock(side_effect=kernel))
+    q_before, k_before = q.clone(), k.clone()
+
+    out_q, out_k = attention._xpu_qknorm_rope(q, k, cache, positions)
+
+    assert torch.equal(out_q, ref_q) and torch.equal(out_k, ref_k)
+    assert torch.equal(q, q_before) and torch.equal(k, k_before)
+    assert eager.call_args.args[:2] == (q, k)
+    assert h3._XPU_QKNORM_ROPE.verified is kernel_matches_eager
+    assert h3._XPU_QKNORM_ROPE.disabled is not kernel_matches_eager
+
+
+def test_qknorm_rope_kernel_mismatch_keeps_eager_for_later_calls(monkeypatch):
+    attention = _xpu_attention(monkeypatch, None)
+    q, k, cache, positions = _qknorm_rope_inputs(attention)
+    monkeypatch.setattr(h3, "_apply_qk_norm_rope", Mock(return_value=(q + 1, k + 1)))
+    kernel = Mock()  # leaves q, k unchanged: never equal to the eager result
+    monkeypatch.setattr(h3, "_xpu_fused_qknorm_rope", kernel)
+
+    for _ in range(3):
+        attention._xpu_qknorm_rope(q, k, cache, positions)
+
+    kernel.assert_called_once()  # only the first-sight check
+    assert h3._XPU_QKNORM_ROPE.disabled
+
+
+def test_qknorm_rope_lossless_runs_kernel_without_the_exact_check(monkeypatch):
+    # lossless / high allow rounding differences: keep the kernel even after exact fell back
+    kernel = Mock()
+    attention = _xpu_attention(monkeypatch, kernel)
+    assert h3.MINIMAX_H3_XPU_QKNORM_ROPE.mount(attention)
+    h3._XPU_QKNORM_ROPE.disable()
+    q, k, cache, positions = _qknorm_rope_inputs(attention)
+    eager = Mock(side_effect=AssertionError("lossless must not run the eager check"))
+    monkeypatch.setattr(h3, "_apply_qk_norm_rope", eager)
+
+    out_q, out_k = attention._xpu_qknorm_rope(q, k, cache, positions)
+
+    assert out_q is q and out_k is k  # in place
+    kernel.assert_called_once()
+    assert kernel.call_args.args[0] is q
+    eager.assert_not_called()
+
+
+def test_qknorm_rope_site_is_marked_only_when_the_xpu_kernel_is_used(monkeypatch):
+    assert h3.MINIMAX_H3_XPU_QKNORM_ROPE.metadata(_xpu_attention(monkeypatch, Mock()))
+    assert (
+        h3.MINIMAX_H3_XPU_QKNORM_ROPE.metadata(_xpu_attention(monkeypatch, None))
+        is None
+    )
 
 
 # RMSNorm + indexed AdaLN: sgl_kernel.rmsnorm_indexed_scale_shift
@@ -127,6 +223,7 @@ def _adaln_inputs(rows=6, hidden=16, tables=3):
 
 
 def test_rmsnorm_adaln_exact_quality_uses_kernel(monkeypatch):
+    h3._XPU_RMSNORM_ADALN.mark_verified()
     x, norm, shift, scale, indices = _adaln_inputs()
     result = x.clone()
     kernel = Mock(return_value=result)
@@ -162,6 +259,7 @@ def test_rmsnorm_adaln_fused_quality_keeps_faster_triton_kernel(monkeypatch):
 
 def test_rmsnorm_adaln_kernel_gets_dtype_epsilon_when_norm_has_none(monkeypatch):
     # the kernel rejects eps <= 0, and nn.RMSNorm(eps=None) means the dtype's epsilon
+    h3._XPU_RMSNORM_ADALN.mark_verified()
     x, norm, shift, scale, indices = _adaln_inputs()
     norm.eps = None
     kernel = Mock(return_value=x.clone())
@@ -192,3 +290,23 @@ def test_rmsnorm_adaln_unsupported_input_keeps_chain(monkeypatch, case):
 
     kernel.assert_not_called()
     chain.assert_called_once()
+
+
+@pytest.mark.parametrize("kernel_matches_eager", [True, False])
+def test_rmsnorm_adaln_first_call_checks_kernel_against_eager(
+    monkeypatch, kernel_matches_eager
+):
+    x, norm, shift, scale, indices = _adaln_inputs()
+    eager = _xpu(torch.randn_like(x))
+    monkeypatch.setattr(h3, "_modulate_scale_shift", Mock(return_value=eager))
+    kernel_out = eager.clone() if kernel_matches_eager else eager + 1
+    kernel = Mock(return_value=kernel_out)
+    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+
+    out = h3._modulate_rmsnorm_scale_shift(
+        x, norm, shift, scale, indices, dtype=torch.bfloat16
+    )
+
+    kernel.assert_called_once()
+    assert out is (kernel_out if kernel_matches_eager else eager)
+    assert h3._XPU_RMSNORM_ADALN.disabled is not kernel_matches_eager
