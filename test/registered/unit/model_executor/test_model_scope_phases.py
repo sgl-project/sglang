@@ -35,6 +35,7 @@ class TestModelScopePhases(CustomTestCase):
         self.runner.spec_aux_config = mock.MagicMock()
         self.runner.model_config = SimpleNamespace(is_layer_types_hybrid_swa=False)
         self.runner.decode_cuda_graph_runner = None
+        self.runner.prefill_cuda_graph_runner = None
         self.runner.eager_runner = None
         self.seen = []
 

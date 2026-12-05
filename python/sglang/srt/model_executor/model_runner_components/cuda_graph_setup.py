@@ -425,6 +425,23 @@ def release_decode_cuda_graph(
         current_platform.synchronize()
 
 
+def release_prefill_cuda_graph(
+    *, prefill_runner: Optional[BaseRunner], eager_runner: EagerRunner
+) -> None:
+    """Free a prefill runner's captured graphs before it is replaced; the runner
+    and its backend reference each other, so dropping it alone leaves them to
+    the cyclic GC, which never frees them once the heap is frozen. Runners
+    without a graph backend (eager, CPU graph) have nothing to release."""
+    if prefill_runner is None or prefill_runner is eager_runner:
+        return
+    backend = getattr(prefill_runner, "backend", None)
+    if backend is None:
+        return
+    current_platform.synchronize()
+    backend.cleanup()
+    current_platform.synchronize()
+
+
 def drop_elastic_cuda_graph_state(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
