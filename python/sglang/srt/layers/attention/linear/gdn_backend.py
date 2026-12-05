@@ -923,9 +923,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def _maybe_populate_query_start_loc_i64(self, forward_batch: ForwardBatch) -> None:
+        extend_kernel = self.kernel_dispatcher.extend_kernel
         if (
-            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
-            and forward_batch.forward_mode.is_extend_without_speculative()
+            extend_kernel is not None
+            and extend_kernel.wants_int64_query_start_loc
+            and forward_batch.logical_forward_mode.is_extend_without_speculative()
         ):
             self.forward_metadata.query_start_loc_i64 = (
                 self.forward_metadata.query_start_loc.to(torch.int64)

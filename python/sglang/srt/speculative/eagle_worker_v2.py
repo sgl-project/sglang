@@ -931,8 +931,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and fold is None
             and (_is_cuda or _is_hip)
         )
-        if keep_bf16_logits:
-            self.draft_runner.model.logits_processor.keep_decode_logits_dtype = True
+        draft_logits_processor = (
+            self.draft_runner.model._modules.get("logits_processor")
+            if keep_bf16_logits
+            else None
+        )
+        if draft_logits_processor is not None:
+            draft_logits_processor.keep_decode_logits_dtype = True
         try:
             with IndexTopKShareState.mtp_iteration(
                 forward_batch,
@@ -1036,10 +1041,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         topk_index = self.hot_token_id[topk_index]
                     hidden_states = logits_output.hidden_states
         finally:
-            if keep_bf16_logits:
-                self.draft_runner.model.logits_processor.keep_decode_logits_dtype = (
-                    False
-                )
+            if draft_logits_processor is not None:
+                draft_logits_processor.keep_decode_logits_dtype = False
         forward_batch.draft_step_fold = captured_fold
 
         # Organize the results
