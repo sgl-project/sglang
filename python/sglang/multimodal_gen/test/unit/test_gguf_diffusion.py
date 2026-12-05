@@ -50,6 +50,7 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
     QwenImage21Transformer2DModel,
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import (
+    WanI2VCrossAttention,
     WanTransformer3DModel,
     WanTransformerBlock,
 )
@@ -1222,14 +1223,129 @@ class TestWanVideoGGUF(unittest.TestCase):
         self.assertEqual(meta["head.head.weight"].param_name, "proj_out.qweight")
         self.assertEqual(meta["head.modulation"].param_name, "scale_shift_table")
 
-        map_fn = get_param_names_mapping(
-            arch_config.param_names_mapping,
-            valid_target_names={"patch_embedding.proj.weight"},
-        )
+        map_fn = get_param_names_mapping(arch_config.param_names_mapping)
         self.assertEqual(
             map_fn("patch_embedding.proj.weight"),
             ("patch_embedding.proj.weight", None, None),
         )
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch(
+                "sglang.multimodal_gen.runtime.loader.transformer_load_utils.current_platform"
+            ) as platform,
+        ):
+            normalized_path = str(Path(tmp) / "wan_normalized.gguf")
+            _write_gguf(
+                Path(normalized_path),
+                [("patch_embedding.proj.weight", [4], _F32, vec_payload)],
+            )
+            platform.is_cuda.return_value = False
+            platform.is_mps.return_value = True
+            platform.device_type = "mps"
+            normalized_spec = _resolve_gguf_quant_load_spec(
+                gguf_file=normalized_path,
+                server_args=server_args,
+                model_cls=WanTransformer3DModel,
+                arch_config=arch_config,
+            )
+
+        self.assertEqual(
+            normalized_spec.quant_config.tensor_meta[
+                "patch_embedding.proj.weight"
+            ].param_name,
+            "patch_embedding.proj.weight",
+        )
+
+    def test_i2v_block_construction_forwards_cross_attn_prefix(self):
+        row_bytes = 256 // _Q4_K_BLOCK * _Q4_K_TYPE_SIZE
+        q_payload = bytes(256 * row_bytes)
+        f32_payload = np.zeros((256, 256), dtype=np.float32).tobytes()
+        server_args = Mock(
+            tp_size=1,
+            use_fsdp_inference=False,
+            lora_path=None,
+            minimax_h3_adaln_online=False,
+            minimax_h3_adaln_cache_path=None,
+            quantization=None,
+            nunchaku_config=None,
+        )
+        arch_config = WanVideoArchConfig()
+        mps_platform = SimpleNamespace(
+            is_cuda=lambda: False,
+            is_mps=lambda: True,
+            is_cpu=lambda: False,
+            device_type="mps",
+            device_name="mps",
+        )
+        group = SimpleNamespace(world_size=1, rank_in_group=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "wan_i2v.gguf")
+            _write_gguf(
+                Path(path),
+                [
+                    ("blocks.0.self_attn.q.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.self_attn.k.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.self_attn.v.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.self_attn.o.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.cross_attn.q.weight", [256, 256], _F32, f32_payload),
+                    ("blocks.0.cross_attn.k.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.cross_attn.v.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.cross_attn.o.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.cross_attn.k_img.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.cross_attn.v_img.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.ffn.0.weight", [256, 256], _Q4_K, q_payload),
+                    ("blocks.0.ffn.2.weight", [256, 256], _Q4_K, q_payload),
+                ],
+            )
+            with (
+                patch(
+                    "sglang.multimodal_gen.runtime.loader.transformer_load_utils.current_platform",
+                    mps_platform,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.quantization.gguf.current_platform",
+                    mps_platform,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.models.dits.wanvideo.get_tp_world_size",
+                    return_value=1,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
+                    return_value=group,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.models.dits.wanvideo.USPAttention",
+                    side_effect=lambda *args, **kwargs: torch.nn.Identity(),
+                ),
+            ):
+                spec = _resolve_gguf_quant_load_spec(
+                    gguf_file=path,
+                    server_args=server_args,
+                    model_cls=WanTransformer3DModel,
+                    arch_config=arch_config,
+                )
+                with torch.device("meta"):
+                    block = WanTransformerBlock(
+                        dim=256,
+                        ffn_dim=256,
+                        num_heads=4,
+                        cross_attn_norm=True,
+                        added_kv_proj_dim=256,
+                        supported_attention_backends=set(),
+                        prefix="blocks.0",
+                        quant_config=spec.quant_config,
+                    )
+
+        self.assertIsInstance(block.attn2, WanI2VCrossAttention)
+        self.assertEqual(block.attn2.to_q.prefix, "blocks.0.attn2.to_q")
+        self.assertIsInstance(block.attn2.to_q.quant_method, UnquantizedLinearMethod)
+        for attr in ("to_k", "to_v", "to_out", "add_k_proj", "add_v_proj"):
+            layer = getattr(block.attn2, attr)
+            self.assertEqual(layer.prefix, f"blocks.0.attn2.{attr}")
+            self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
 
     def test_post_load_weights_skips_gguf_qkv_fusion(self):
         meta = GGUFTensorMeta(

@@ -293,6 +293,58 @@ class TestGGMLDequantizeTorch(unittest.TestCase):
                     prefix="w",
                 )
 
+    @unittest.skipUnless(torch.backends.mps.is_available(), "requires Apple MPS")
+    def test_mps_linear_method_matches_reference_all_supported_types(self):
+        rows, cols = 8, 256
+        gen = torch.Generator().manual_seed(42)
+        x_cpu = torch.randn(3, cols, generator=gen, dtype=torch.bfloat16)
+        bias_cpu = torch.randn(rows, generator=gen, dtype=torch.bfloat16)
+        x_mps = x_cpu.to("mps")
+        mps_platform = SimpleNamespace(
+            is_cuda=lambda: False,
+            is_mps=lambda: True,
+            is_cpu=lambda: False,
+            device_type="mps",
+            device_name="mps",
+        )
+
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.gguf.current_platform",
+            mps_platform,
+        ):
+            for weight_type in sorted(TORCH_DEQUANT_TYPES, key=int):
+                with self.subTest(weight_type=weight_type.name):
+                    packed_cpu = _make_packed_blocks(weight_type, rows, cols, seed=99)
+                    ref_w = torch.from_numpy(
+                        gguf.dequantize(packed_cpu.numpy(), weight_type).copy()
+                    ).to(torch.bfloat16)
+                    ref_out = F.linear(x_cpu, ref_w, bias_cpu)
+
+                    meta = GGUFTensorMeta(
+                        ggml_type=int(weight_type),
+                        logical_shape=(rows, cols),
+                        stored_shape=tuple(packed_cpu.shape),
+                        stored_dtype=torch.uint8,
+                        param_name="w.qweight",
+                    )
+                    config = GGUFConfig("/dev/null", {"w.weight": meta})
+                    layer = ReplicatedLinear(
+                        cols,
+                        rows,
+                        bias=True,
+                        params_dtype=torch.bfloat16,
+                        quant_config=config,
+                        prefix="w",
+                    ).to("mps")
+                    self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+                    layer.qweight.data.copy_(packed_cpu.to("mps"))
+                    layer.bias.data.copy_(bias_cpu.to("mps"))
+                    actual_out, _ = layer(x_mps)
+                    self.assertEqual(actual_out.device.type, "mps")
+                    torch.testing.assert_close(
+                        actual_out.cpu(), ref_out, rtol=1e-2, atol=1e-2
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

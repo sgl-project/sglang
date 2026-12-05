@@ -666,7 +666,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     f"{quant_config.get_name()!r} "
                     f"does not support activation dtype {param_dtype}"
                 )
-            if current_platform.is_mps():
+            if current_platform.is_mps() and not isinstance(quant_config, GGUFConfig):
                 raise ValueError(
                     f"{component_name!r} quantization method "
                     f"{quant_config.get_name()!r} is not supported on MPS"
