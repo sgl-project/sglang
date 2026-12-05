@@ -140,6 +140,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.

@@ -70,13 +70,25 @@ class KVDemand(msgspec.Struct, frozen=True):
 
 
 def retained_window_tokens(
-    sliding_window_size: int, page_size: int, *, supports_prefix_sharing: bool = True
+    sliding_window_size: int,
+    page_size: int,
+    *,
+    supports_prefix_sharing: bool = True,
+    reprefill_tail_tokens: int = 0,
 ) -> int:
     """Rows behind a request's frontier that `retire_window_rows` keeps: for a
-    prefix-sharing cache, max(window, page) rounded up to whole pages."""
+    prefix-sharing cache, max(window, page) rounded up to whole pages, plus
+    any replay-tail window kept behind the trimmed match boundary."""
     if not supports_prefix_sharing:
         return sliding_window_size
-    return ceil_align(max(sliding_window_size, page_size), page_size)
+    retained = ceil_align(max(sliding_window_size, page_size), page_size)
+    if reprefill_tail_tokens > 0:
+        retained = max(
+            retained,
+            ceil_align(sliding_window_size, page_size)
+            + ceil_align(reprefill_tail_tokens, page_size),
+        )
+    return retained
 
 
 def request_demand(
@@ -89,6 +101,7 @@ def request_demand(
     eviction_interval: int,
     checkpoint_interval: int = 0,
     decode_retire_lag: int = 0,
+    reprefill_tail_tokens: int = 0,
     chunk_size: Optional[int] = None,
     state_slots: int = 0,
     request_rows: int = 0,
@@ -118,11 +131,12 @@ def request_demand(
         or decode_retire_lag < 0
         or eviction_interval < 1
         or checkpoint_interval < 0
+        or reprefill_tail_tokens < 0
     ):
         raise ValueError(
             f"retirement lags {prefill_retire_lag} and {decode_retire_lag}, "
-            f"interval {eviction_interval} and checkpoint interval "
-            f"{checkpoint_interval}"
+            f"interval {eviction_interval}, checkpoint interval "
+            f"{checkpoint_interval} and reprefill tail {reprefill_tail_tokens}"
         )
     decodes = max_new_tokens > 0
     # Rows a decode keeps past the window, and rows a decode step allocates
@@ -152,8 +166,11 @@ def request_demand(
             # the grid by `mamba_prefill_chunk_grid`.) Admission over this bound
             # is an estimate: it does not guarantee an admitted request finishes
             # when a checkpoint stalls.
-            retained = retained_window_tokens(window, page_size)
-            in_prefix = min(retained, cached_tokens)
+            base_retained = retained_window_tokens(window, page_size)
+            retained = retained_window_tokens(
+                window, page_size, reprefill_tail_tokens=reprefill_tail_tokens
+            )
+            in_prefix = min(base_retained, cached_tokens)
             # Past its latest checkpoint a chunk keeps up to an interval less a
             # row, or the whole chunk when it takes a branch early in it: a state
             # branch (`branch_checkpoint`) or a window-only cache's branch window.
@@ -316,6 +333,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
     host_hit_lengths: Mapping[str, int]
     extra_tokens: int
     cached_tokens: int
+    reprefill_tail_tokens: int = 0
 
     @property
     def rule(self) -> DemandRule:
@@ -331,6 +349,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
             eviction_interval=self.eviction_interval,
             checkpoint_interval=self.checkpoint_interval,
             decode_retire_lag=self.decode_retire_lag,
+            reprefill_tail_tokens=self.reprefill_tail_tokens,
             chunk_size=self.chunk_size,
             state_slots=self.state_slots,
             request_rows=self.request_rows,
@@ -352,6 +371,7 @@ def demand_inputs(
     eviction_interval: int,
     checkpoint_interval: int = 0,
     decode_retire_lag: int = 0,
+    reprefill_tail_tokens: int = 0,
     state_slots: int = 0,
     request_rows: int = 0,
     cached_tokens: int = 0,
@@ -377,6 +397,7 @@ def demand_inputs(
         eviction_interval=eviction_interval,
         checkpoint_interval=checkpoint_interval,
         decode_retire_lag=decode_retire_lag,
+        reprefill_tail_tokens=reprefill_tail_tokens,
         chunk_size=chunk_limit,
         state_slots=state_slots,
         request_rows=request_rows,
