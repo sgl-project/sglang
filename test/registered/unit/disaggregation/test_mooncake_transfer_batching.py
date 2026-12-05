@@ -12,7 +12,12 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.common.utils import (
+    TransferKVChunk,
+    contiguous_units,
+    group_concurrent_contiguous,
+)
+from sglang.srt.disaggregation.mooncake.buffers import group_units
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -610,6 +615,25 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                 )
                 for base in (5000000, 6000000):
                     np.testing.assert_array_equal(dst_buffers[base], expected)
+
+
+class TestDcpVectorizedDescriptors(CustomTestCase):
+    def test_units_match_python_groups_on_random_layouts(self):
+        rng = np.random.default_rng(7)
+        for n in (0, 1, 2, 63, 64, 65, 1000):
+            for _ in range(5):
+                # Runs of random length with random jumps, as page-mapped rows are.
+                src = np.cumsum(rng.choice([1, 1, 1, 5, -40], size=n)) + 10**6
+                dst = np.cumsum(rng.choice([1, 1, 1, 1, 9], size=n)) + 10**5
+                with self.subTest(n=n):
+                    expected = group_units(*group_concurrent_contiguous(src, dst))
+                    actual = contiguous_units(src, dst)
+                    np.testing.assert_array_equal(actual, expected)
+                    self.assertEqual(actual.dtype, np.dtype(np.uint64))
+                    if n == 0:
+                        self.assertEqual(actual.shape, (0, 3))
+        with self.assertRaisesRegex(ValueError, "equal-length"):
+            contiguous_units(np.arange(3), np.arange(4))
 
 
 class TestDcpPackLifetime(CustomTestCase):

@@ -162,6 +162,28 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
+def contiguous_units(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> npt.NDArray[np.uint64]:
+    """Rows of (src start, dst start, length), without one Python list per run."""
+    src = np.asarray(src_indices, dtype=np.int64)
+    dst = np.asarray(dst_indices, dtype=np.int64)
+    if src.size == 0 or dst.size == 0:
+        return np.empty((0, 3), dtype=np.uint64)
+    if src.size != dst.size:
+        raise ValueError(
+            "contiguous_units requires equal-length src/dst index arrays, "
+            f"got {src.size} and {dst.size}"
+        )
+    brk = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1)) + 1
+    starts = np.concatenate(([0], brk))
+    units = np.empty((starts.size, 3), dtype=np.uint64)
+    units[:, 0] = src[starts]
+    units[:, 1] = dst[starts]
+    units[:, 2] = np.diff(np.concatenate((starts, [src.size])))
+    return units
+
+
 @dataclasses.dataclass(frozen=True)
 class DCPTokenTransferPlan:
     target_src_token_indices: npt.NDArray[np.int64]

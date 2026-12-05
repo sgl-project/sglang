@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
+    contiguous_units,
     dcp_pack_windows,
     group_concurrent_contiguous,
     pack_int_lists,
@@ -298,7 +299,7 @@ class _DcpEntryCopy(msgspec.Struct, frozen=True):
     dst: MooncakeBufferKey
     dst_offset: int
     token_bytes: int
-    # group_units() rows of (first src token, first dst token, token count).
+    # contiguous_units() rows of (first src token, first dst token, token count).
     units: np.ndarray
 
     def to_copy(self) -> Copy:
@@ -1779,7 +1780,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     packed_ptrs, src_units = packed
                     sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
                     pack_offset_bytes += src_rows.size * width * len(index_k.src_ptrs)
-            units = group_units(*group_concurrent_contiguous(src_units, dst_units))
+            units = contiguous_units(src_units, dst_units)
             copies += [
                 _DcpEntryCopy(
                     src=src,
@@ -2045,11 +2046,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
                 sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-        units = group_units(
-            *group_concurrent_contiguous(
-                src_token_indices, plan.target_dst_token_indices
-            )
-        )
+        units = contiguous_units(src_token_indices, plan.target_dst_token_indices)
         return [
             _DcpEntryCopy(
                 src=src,
@@ -2086,10 +2083,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
-        units = group_units(
-            *group_concurrent_contiguous(
-                plan.draft_src_token_indices, plan.draft_dst_token_indices
-            )
+        units = contiguous_units(
+            plan.draft_src_token_indices, plan.draft_dst_token_indices
         )
         copies, slices = [], []
         for entry in draft_entries:
@@ -2181,9 +2176,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if packed is None:
             return None
         packed_ptrs, packed_indices = packed
-        units = group_units(
-            *group_concurrent_contiguous(packed_indices, plan.draft_dst_token_indices)
-        )
+        units = contiguous_units(packed_indices, plan.draft_dst_token_indices)
         return [
             _DcpEntryCopy(
                 src=src,
