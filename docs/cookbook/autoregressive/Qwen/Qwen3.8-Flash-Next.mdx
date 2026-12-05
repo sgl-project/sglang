@@ -86,7 +86,7 @@ import { agentx } from "/src/snippets/agentx/Qwen/qwen3.8-flash-next.jsx";
 
 AMD's Quark MXFP4 checkpoint (the **MXFP4** option of the Deployment panel above, MI355X, with the low-latency and balanced strategies matching the concurrency 1–2 and 12–24 commands below) with NEXTN MTP on one MI355X (TP1), with GPU-resident KV up to concurrency 24 and HiCache offload above it, benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) ([InferenceX #4680](https://github.com/SemiAnalysisAI/InferenceX/pull/4680), [#4542](https://github.com/SemiAnalysisAI/InferenceX/pull/4542), [#4779](https://github.com/SemiAnalysisAI/InferenceX/pull/4779), [#5000](https://github.com/SemiAnalysisAI/InferenceX/pull/5000), [#5206](https://github.com/SemiAnalysisAI/InferenceX/pull/5206)) at concurrency 1, 2, 12, 24, 48 and 80. Concurrency 1 and 2 run the FlyDSL monokernel; concurrency 12 and 24 run the default path with an FP8 KV cache; concurrency 48 and 80 add HiCache host-memory offload.
 
-- **Container image.** `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261202` (`sha256:9e8f3e796f74a82df24565fd7ae7a85219664a2fd06ed397fa02d96f8d6de674`, the image tested in InferenceX, run without patches). This dated nightly is built from SGLang `main` at [`00112d6981`](https://github.com/sgl-project/sglang/commit/00112d6981e1494a7256324de789ad630c23eb04) with AITER [`581579ab`](https://github.com/ROCm/aiter/commit/581579ab51ca26ddd4a08a6aa6aa983a78aaf276) and the monokernel package [`sgl-amd-mono`](https://github.com/sgl-project/sgl-amd-mono) at [`48b650ef`](https://github.com/sgl-project/sgl-amd-mono/commit/48b650ef3c794c4872a83048d5158932e9ac0356). The image sets `SGLANG_USE_AITER=1`, which the commands below rely on: it also turns on the FlyDSL QSA sparse decode ([#45196](https://github.com/sgl-project/sglang/pull/45196)) and the FlyDSL causal conv1d prefill ([#41879](https://github.com/sgl-project/sglang/pull/41879)) on gfx950.
+- **Container image.** `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261202` (`sha256:9e8f3e796f74a82df24565fd7ae7a85219664a2fd06ed397fa02d96f8d6de674`, the image tested in InferenceX, run without patches). This dated nightly is built from SGLang `main` at [`00112d6981`](https://github.com/sgl-project/sglang/commit/00112d6981e1494a7256324de789ad630c23eb04) with AITER [`581579ab`](https://github.com/ROCm/aiter/commit/581579ab51ca26ddd4a08a6aa6aa983a78aaf276) and the monokernel package [`sgl-amd-mono`](https://github.com/sgl-project/sgl-amd-mono) at [`48b650ef`](https://github.com/sgl-project/sgl-amd-mono/commit/48b650ef3c794c4872a83048d5158932e9ac0356). The image already sets `SGLANG_USE_AITER=1`; the commands below set it too, so they also work on a native install. Besides the aiter backends, it turns on the FlyDSL QSA sparse decode ([#45196](https://github.com/sgl-project/sglang/pull/45196)) and the FlyDSL causal conv1d prefill ([#41879](https://github.com/sgl-project/sglang/pull/41879)) on gfx950.
 - **Checkpoint.** [`amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8`](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8) has MXFP4 MoE experts (the MTP head's included), FP8 attention and an FP8 N-gram table, 116 GiB in all.
 - **PLE offload.** At concurrency 12 to 80, `--ple-offload-embedding` keeps the 47.7 GiB FP8 N-gram table in pinned host memory, which leaves about 82 GB of weights on the GPU. On ROCm the server leaves it off unless you pass the flag. Offloading this checkpoint also needs the `--json-model-override-args` value, which declares the table's FP8 storage up front; without it the server stops at load with `fp8 PLE auto-switch is unsupported with ple_offload_embedding`. The monokernel reads the table on the GPU, so the concurrency 1–2 command leaves the offload off; it keeps the override value, as in InferenceX.
 - **Memory fraction.** For models with a context above 8,192 tokens, the aiter attention backend multiplies `--mem-fraction-static` by 0.85. `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` keeps the value as given: 0.9 at concurrency 1 and 2 and 0.88 at concurrency 12–80.
@@ -97,6 +97,7 @@ AMD's Quark MXFP4 checkpoint (the **MXFP4** option of the Deployment panel above
 - **Thinking.** The commands follow the InferenceX recipe, which leaves `--default-chat-template-kwargs` out, so the model's thinking-on default applies. Add `--default-chat-template-kwargs '{"enable_thinking": false}'` to make non-thinking the default: the chat template then opens each reply with an empty `<think></think>` block. A request switches either default with `"chat_template_kwargs": {"enable_thinking": true}` or `false`.
 
 ```bash Concurrency 1–2 (monokernel)
+SGLANG_USE_AITER=1 \
 SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
 AITER_GDR_FLYDSL=1 \
 sglang serve \
@@ -130,6 +131,7 @@ sglang serve \
 ```
 
 ```bash Concurrency 12–24
+SGLANG_USE_AITER=1 \
 SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
 AITER_GDR_FLYDSL=1 \
 SGLANG_USE_AITER_UNIFIED_ATTN=1 \
@@ -170,6 +172,7 @@ sglang serve \
 ```
 
 ```bash Concurrency 48
+SGLANG_USE_AITER=1 \
 SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
 AITER_GDR_FLYDSL=1 \
 SGLANG_USE_AITER_UNIFIED_ATTN=1 \
@@ -215,6 +218,7 @@ sglang serve \
 ```
 
 ```bash Concurrency 80
+SGLANG_USE_AITER=1 \
 SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
 AITER_GDR_FLYDSL=1 \
 SGLANG_USE_AITER_UNIFIED_ATTN=1 \

@@ -273,10 +273,15 @@ export const config = {
     // The in-checkpoint MTP head, trained with multiple steps. Spelled NEXTN
     // with the same 3/1/4 numbers the low-latency cells carry, so the chip
     // derives as already-on there instead of showing a phantom diff.
+    // The MI355X MXFP4 low-latency cell runs `--enable-amd-monokernel`, which
+    // only serves NEXTN 3/1/4, so greedy is disabled there instead of leaving
+    // a command that stops at startup.
     speculative: {
       options: [
         { id: "current", label: "Inherited from base" },
-        { id: "off",     label: "Off (greedy)" },
+        { id: "off",     label: "Off (greedy)",
+          disable: { hw: ["mi355x"], quant: ["mxfp4"], strategy: ["low-latency"] },
+          disableReason: "The MI355X MXFP4 Low Latency recipe runs the FlyDSL monokernel (--enable-amd-monokernel), which needs NEXTN 3/1/4; pick Balanced for a command without speculative decoding." },
         { id: "mtp",     label: "NEXTN / MTP",
           flags: ["--speculative-algorithm NEXTN", "--speculative-num-steps 3",
                   "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4"] },
@@ -1508,6 +1513,9 @@ export const config = {
     // `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` keeps `--mem-fraction-static` as
     // given instead of the aiter backend's 0.85 scaling for long-context models;
     // `AITER_GDR_FLYDSL=1` runs the GDN recurrence on the FlyDSL kernels.
+    // `SGLANG_USE_AITER=1` is the ROCm image's default, but a native install
+    // leaves it unset, and it gates the FlyDSL QSA sparse decode and causal conv1d
+    // prefill on gfx950.
     //
     // Low latency: concurrency 1-2 on the FlyDSL monokernel (`--enable-amd-monokernel`),
     // which runs MTP target verify and every draft step for up to 8 running requests.
@@ -1517,7 +1525,11 @@ export const config = {
     {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
-      env: ["SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1", "AITER_GDR_FLYDSL=1"],
+      env: [
+        "SGLANG_USE_AITER=1",
+        "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
+        "AITER_GDR_FLYDSL=1",
+      ],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
@@ -1561,6 +1573,7 @@ export const config = {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "balanced", nodes: "single" },
       verified: true,
       env: [
+        "SGLANG_USE_AITER=1",
         "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
         "AITER_GDR_FLYDSL=1",
         "SGLANG_USE_AITER_UNIFIED_ATTN=1",
