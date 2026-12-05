@@ -19,6 +19,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip, is_npu, is_sm100_supported
 
 _DECODE_NUM_WARPS = 4
+_SM100_103_CAPABILITIES = ((10, 0), (10, 3))
 # Below 96 rows, fused_kv_prepare's scratch fits in Blackwell's 126 MB L2 and
 # beats the multi-kernel Triton split-K path; at >= 96 rows (c >= 24 with MTP-4),
 # avoiding the HBM KV copy scratch wins by ~1.6x (+1.36 ms/step at c=64).
@@ -72,6 +73,8 @@ def is_qsa_fp8_decode_supported(
     if not (q.is_cuda and k_buffer.is_cuda and v_buffer.is_cuda):
         return False
     if not (q.device == k_buffer.device == v_buffer.device):
+        return False
+    if torch.cuda.get_device_capability(q.device) not in _SM100_103_CAPABILITIES:
         return False
     if q.ndim != 3 or k_buffer.ndim != 3 or v_buffer.ndim != 3:
         return False
