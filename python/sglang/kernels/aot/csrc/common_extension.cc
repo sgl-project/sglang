@@ -16,6 +16,7 @@ limitations under the License.
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include "rmsnorm_validation.h"
 #include "sgl_kernel_ops.h"
 
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
@@ -57,16 +58,16 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
    * From csrc/elementwise
    */
   m.def("rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps, bool enable_pdl) -> ()");
-  m.impl("rmsnorm", torch::kCUDA, &rmsnorm);
+  m.impl("rmsnorm", torch::kCUDA, &sgl_kernel::checked_rmsnorm<rmsnorm>);
 
   m.def("fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps, bool enable_pdl) -> ()");
   m.impl("fused_add_rmsnorm", torch::kCUDA, &sgl_fused_add_rmsnorm);
 
   m.def("gemma_rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps, bool enable_pdl) -> ()");
-  m.impl("gemma_rmsnorm", torch::kCUDA, &gemma_rmsnorm);
+  m.impl("gemma_rmsnorm", torch::kCUDA, &sgl_kernel::checked_rmsnorm<gemma_rmsnorm>);
 
   m.def("gemma_fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps, bool enable_pdl) -> ()");
-  m.impl("gemma_fused_add_rmsnorm", torch::kCUDA, &gemma_fused_add_rmsnorm);
+  m.impl("gemma_fused_add_rmsnorm", torch::kCUDA, &sgl_kernel::checked_rmsnorm<gemma_fused_add_rmsnorm, true>);
 
   m.def("silu_and_mul(Tensor! out, Tensor input) -> ()");
   m.impl("silu_and_mul", torch::kCUDA, &silu_and_mul);
