@@ -121,9 +121,8 @@ Alternatively, `--moe-runner-backend flashinfer_cutlass` runs on RTX Spark
 on SGLang `main` with `flashinfer_cutlass`; exact commit, OS/runtime, memory
 configuration, input/output lengths, and timing method were not provided), but
 note that `flashinfer_cutlass` quantizes `W4A16_NVFP4` MoE activations down to
-FP4 (SGLang emits a startup warning) and shares `w1`'s global scale with `w3`
-when they differ. The Docker selector uses the nightly `dev` fallback; that
-image was not the reported test environment.
+FP4 (SGLang emits a startup warning). The Docker selector uses the nightly `dev`
+fallback; that image was not the reported test environment.
 
 ### 3.2 Configuration Tips
 
