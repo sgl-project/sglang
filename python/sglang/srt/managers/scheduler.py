@@ -6551,9 +6551,12 @@ class Scheduler(
 
     def clear_hicache_storage_wrapped(self, recv_req: ClearHiCacheReqInput):
         if self.enable_hierarchical_cache or self.enable_lmcache:
-            self.tree_cache.clear_storage_backend()
-            logger.info("Hierarchical cache or LMCache cleared successfully!")
-            if_success = True
+            clear_result = self.tree_cache.clear_storage_backend()
+            if_success = clear_result is not False
+            if if_success:
+                logger.info("Hierarchical cache or LMCache cleared successfully!")
+            else:
+                logger.warning("Hierarchical cache or LMCache storage clear failed!")
         else:
             logging.warning("Hierarchical cache or LMCache is not enabled.")
             if_success = False
