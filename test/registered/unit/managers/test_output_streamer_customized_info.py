@@ -653,6 +653,63 @@ class TestOutputStreamerRequestStats(unittest.TestCase):
         )
 
 
+class TestOutputStreamerTensorEmbeddings(unittest.TestCase):
+    """Tensor embeddings go to the tokenizer manager stacked when every request
+    has one of the same shape and dtype, else per request with views cloned."""
+
+    def setUp(self):
+        _enter_streamer_scope(self)
+        observability = patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.get_observability",
+            return_value=SimpleNamespace(
+                enable_metrics=False, enable_request_time_stats_logging=False
+            ),
+        )
+        observability.start()
+        self.addCleanup(observability.stop)
+
+    def _stream(self, embeddings):
+        outputs = []
+        reqs = []
+        for embedding in embeddings:
+            req = _metered_req()
+            req.embedding = embedding
+            req.finished_reason = FINISH_LENGTH(length=1)
+            reqs.append(req)
+        _streamer(outputs, is_generation=False).stream_output(reqs, False)
+        return outputs[-1]
+
+    def test_same_shape_tensor_embeddings_are_stacked(self):
+        batch = torch.arange(6.0).view(3, 2)
+
+        output = self._stream(list(batch))
+
+        self.assertEqual(len(output.tensor_embeddings), 1)
+        self.assertEqual(output.tensor_embeddings[0].tolist(), batch.tolist())
+
+    def test_mixed_embeddings_keep_per_request_rows_with_own_storage(self):
+        batch = torch.arange(4.0).view(2, 2)
+
+        output = self._stream([batch[0], [9.0, 9.0], batch[1]])
+
+        rows = output.tensor_embeddings
+        self.assertEqual(len(rows), 3)
+        self.assertIsNone(rows[1])
+        self.assertEqual(output.embeddings[1], [9.0, 9.0])
+        for row, expected in ((rows[0], batch[0]), (rows[2], batch[1])):
+            self.assertEqual(row.tolist(), expected.tolist())
+            # A view of the batch would pickle the whole batch storage.
+            self.assertEqual(row.untyped_storage().nbytes(), row.nbytes)
+
+    def test_single_tensor_embedding_is_sent_as_is(self):
+        embedding = torch.tensor([1.0, 2.0])
+
+        output = self._stream([embedding])
+
+        self.assertEqual(len(output.tensor_embeddings), 1)
+        self.assertEqual(output.tensor_embeddings[0].tolist(), [1.0, 2.0])
+
+
 class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
     def setUp(self):
         for target, value in (
