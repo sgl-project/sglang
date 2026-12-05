@@ -2019,6 +2019,11 @@ class MoriKVManager(CommonKVManager):
                 and aux_index is not None
                 and info.dst_aux_index >= 0
                 and self.pp_group.is_last_rank
+                # One rank per decode slot writes the aux row.
+                and self._is_aux_writer(
+                    dst_tp_rank=peer_info.decode_tp_rank,
+                    dst_attn_tp_size=peer_info.decode_tp_size,
+                )
             ):
                 result_statuses.extend(
                     self.send_aux(

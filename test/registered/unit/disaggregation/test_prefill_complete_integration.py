@@ -1187,7 +1187,11 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_deferred_decode_kv_release = True
         mgr.decode_kv_args_table = {
             "session": SimpleNamespace(
-                requires_dcp_relayout=False, dst_aux_ptrs=[], dst_aux_item_lens=None
+                requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+                dst_aux_ptrs=[],
+                dst_aux_item_lens=None,
             )
         }
         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
@@ -1606,7 +1610,11 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_deferred_decode_kv_release = True
         mgr.decode_kv_args_table = {
             "session": SimpleNamespace(
-                requires_dcp_relayout=False, dst_aux_ptrs=[], dst_aux_item_lens=None
+                requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+                dst_aux_ptrs=[],
+                dst_aux_item_lens=None,
             )
         }
         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))

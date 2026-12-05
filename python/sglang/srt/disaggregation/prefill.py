@@ -1311,6 +1311,10 @@ class SchedulerDisaggregationPrefillMixin:
 
         logprob_pt = 0
         aborted_reqs: List[Req] = []
+        # A final send writes the request's customized_info into the metadata
+        # row decode reads. The consumer of the step's auxiliary output may add
+        # to it, so with such an output these sends wait until it is consumed.
+        held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1454,7 +1458,16 @@ class SchedulerDisaggregationPrefillMixin:
                         self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
-                    self.send_kv(req)
+                    # A request prefill answers by itself writes no metadata
+                    # row, so its send has nothing to wait for.
+                    if auxiliary_output is None or answered_by_prefill(
+                        req,
+                        disaggregation_mode=self.disaggregation_mode,
+                        transfer_backend=self.transfer_backend,
+                    ):
+                        self.send_kv(req)
+                    else:
+                        held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1510,6 +1523,8 @@ class SchedulerDisaggregationPrefillMixin:
                 auxiliary_output,
                 auxiliary_output_starts,
             )
+            for req in held_final_sends:
+                self.send_kv(req)
 
         if aborted_reqs:
             self.output_streamer.stream_output(
@@ -2106,7 +2121,14 @@ class SchedulerDisaggregationPrefillMixin:
         state_types = ()
         if last:
             try:
-                self.disagg_metadata_buffers.set_buf(req)
+                # No decode reads the row of a request prefill answers by
+                # itself, so its customized_info is only its client's.
+                if not answered_by_prefill(
+                    req,
+                    disaggregation_mode=self.disaggregation_mode,
+                    transfer_backend=self.transfer_backend,
+                ):
+                    self.disagg_metadata_buffers.set_buf(req)
             except CustomizedInfoError as exc:
                 # customized_info may be unserializable or exceed the transfer buffer.
                 req.customized_info = None
