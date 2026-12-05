@@ -61,6 +61,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     EMPTY_MEDIA_PREFIX,
     MediaPrefixIdentity,
 )
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -853,7 +854,7 @@ class RadixCache(BasePrefixCache):
             print(
                 " " * current_indent,
                 len(current_node.key),
-                current_node.key.token_ids[:10],
+                redact_content(current_node.key.token_ids[:10]),
                 f"r={current_node.lock_ref}",
             )
             for key, child in current_node.children.items():

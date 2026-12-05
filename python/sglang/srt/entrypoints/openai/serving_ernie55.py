@@ -19,6 +19,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import OPENAI_CHAT_WIRE
+from sglang.srt.observability.log_redaction import redact_content
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import ChatOutputHooks
@@ -128,8 +129,8 @@ class Ernie55ChatEncodingAdapter:
             if key not in self._warned_template_kwargs:
                 self._warned_template_kwargs.add(key)
                 logger.warning(
-                    "ignoring chat_template_kwargs[%r]: not accepted by %s render path",
-                    key,
+                    "ignoring chat_template_kwargs[%s]: not accepted by %s render path",
+                    redact_content(key),
                     type(self._tokenizer).__name__,
                 )
         return out

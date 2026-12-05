@@ -43,6 +43,7 @@ from sglang.srt.multimodal.processors.mimo_audio import (
     MiMoAudioPipeline,
 )
 from sglang.srt.multimodal.processors.qwen_vl import smart_nframes
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.runtime_context import get_device
 
 logger = logging.getLogger(__name__)
@@ -1650,7 +1651,9 @@ class MiMoV2Processor(BaseMultimodalProcessor):
         try:
             return _decode_frames_and_timestamps(vdw, ele)
         except Exception as e:
-            logger.error(f"Video decode failed in _preprocess_video_sync: {e}")
+            logger.error(
+                f"Video decode failed in _preprocess_video_sync: {redact_exception(e)}"
+            )
             raise HTTPException(
                 status_code=432, detail="Video file is corrupted or cannot be decoded"
             )
@@ -1797,7 +1800,9 @@ class MiMoV2Processor(BaseMultimodalProcessor):
                 lambda: self.mimo_processor.process(contents, verbose=False),
             )
         except RuntimeError as e:
-            logger.error(f"MiMo processor failed in process_mm_data_async: {e}")
+            logger.error(
+                f"MiMo processor failed in process_mm_data_async: {redact_exception(e)}"
+            )
             raise ValueError(f"Multimodal data is corrupted or cannot be decoded: {e}")
 
         input_ids = input_sample.input_ids.flatten()

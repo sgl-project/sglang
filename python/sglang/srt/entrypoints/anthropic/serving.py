@@ -59,6 +59,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -865,7 +866,7 @@ class AnthropicServing:
         if anthropic_request.betas:
             logger.info(
                 "Anthropic request opted into betas %s — no-op locally",
-                anthropic_request.betas,
+                redact_content(anthropic_request.betas),
             )
 
         # Convert tools. Deferred tools stay in the list with defer_loading=True;
@@ -881,9 +882,9 @@ class AnthropicServing:
                     # forward them to the OpenAI tools array (which requires a
                     # schema), so skip with a visible log.
                     logger.info(
-                        "Skipping built-in Anthropic server tool %r (type=%r): "
+                        "Skipping built-in Anthropic server tool %s (type=%r): "
                         "no native support in the OpenAI-compatible backend",
-                        tool.name,
+                        redact_content(tool.name),
                         tool.type,
                     )
                     continue
@@ -1045,7 +1046,9 @@ class AnthropicServing:
             )
         except HTTPException as e:
             logger.warning(
-                "Non-streaming request rejected: %s %s", e.status_code, e.detail
+                "Non-streaming request rejected: %s %s",
+                e.status_code,
+                redact_content(e.detail),
             )
             return self._error_response(
                 status_code=e.status_code,
@@ -1389,7 +1392,7 @@ class AnthropicServing:
                     logger.warning(
                         "Forwarding upstream stream error (%s): %s",
                         error_type,
-                        error_message,
+                        redact_content(error_message),
                     )
                     for frame in _flush_on_error(error_type, error_message):
                         yield frame

@@ -55,6 +55,10 @@ from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
     move_feature_to_cpu,
 )
+from sglang.srt.observability.log_redaction import (
+    configure_log_request_content_on_error,
+    log_request_content_on_error,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
@@ -221,12 +225,13 @@ def _forget_parent_executor_wakeups():
     concurrent.futures.process._threads_wakeups.clear()
 
 
-def _init_cpu_worker(media_url_policy: tuple) -> None:
+def _init_cpu_worker(media_url_policy: tuple, log_request_content: bool) -> None:
     kill_itself_when_parent_died()
     _forget_parent_executor_wakeups()
     clear_inherited_media_budget()
     # A spawned worker starts from the default media policy, not the server's.
     configure_media_url_security(*media_url_policy)
+    configure_log_request_content_on_error(log_request_content)
 
 
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
@@ -425,7 +430,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             mp_context=mp.get_context(start_method),
             max_workers=int(os.environ.get("SGLANG_CPU_WORKERS", os.cpu_count())),
             initializer=_init_cpu_worker,
-            initargs=(media_url_security_config(),),
+            initargs=(media_url_security_config(), log_request_content_on_error()),
         )
 
     def _replace_broken_cpu_executor(

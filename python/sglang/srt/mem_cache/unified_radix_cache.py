@@ -760,7 +760,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.host_pool_group.destroy()
 
     @rank_consensus(
-        same_params=["params"],
+        same_params=[
+            "params",
+            "None if params.req is None else (params.req.origin_input_ids, params.req.output_ids, params.req.sampling_params)",
+        ],
         same_results=[
             "result.full_kv_hit_length",
             "sorted(result.window_host_hit_lengths.items())",
