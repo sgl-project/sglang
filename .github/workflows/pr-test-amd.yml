@@ -280,9 +280,10 @@ jobs:
               - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/srt/observability/**"
               # shared_media of _pr-test-detect-changes.yml
+              - "python/sglang/media_input/**/!(*.md)"
+              - "python/sglang/kernels/ops/mm/**/!(*.md)"
               - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
-              - "python/sglang/kernels/ops/mm/**/!(*.md)"
               - "python/sglang/kernels/ops/diffusion/**"
               - "test/registered/kernels/ops/diffusion/**"
               - "test/registered/kernels/benchmark/diffusion/**"

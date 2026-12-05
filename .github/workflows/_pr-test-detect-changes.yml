@@ -115,11 +115,14 @@ jobs:
               # Base-tier text tests serve these architectures, so the processors load there.
               - "python/sglang/srt/multimodal/processors/{deepseek_v41,gemma4,gemma4_unified,kimi_vl}.py"
             # Media code multimodal_gen shares with srt; test_shared_media_imports.py keeps
-            # this list in step with what multimodal_gen imports.
+            # this list in step with what multimodal_gen imports. The text path imports all of it,
+            # so main_package also matches it.
             shared_media: &shared_media
+              - "python/sglang/media_input/**/!(*.md)"
+              - "python/sglang/kernels/ops/mm/**/!(*.md)"
+              # Shared media not yet moved into media_input; drop each entry with its move.
               - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
-              - "python/sglang/kernels/ops/mm/**/!(*.md)"
             main_package:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-*.yml"
