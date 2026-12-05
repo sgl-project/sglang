@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.utils import (
 if TYPE_CHECKING:
     from sglang.srt.lora.lora_registry import LoRARef
     from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -548,6 +549,7 @@ class KVCacheEventRecorder:
         last_hash: Optional[str],
         *,
         storage_keys: list[str],
+        media_identity: MediaPrefixIdentity | None = None,
     ) -> dict:
         """Describe the pages a prefetch of ``key`` may read.
 
@@ -569,7 +571,11 @@ class KVCacheEventRecorder:
                 _continuing_span(key, hash_value=storage_keys, parent_hash=last_hash)
             )
         span = verified_storage_span(
-            key, self.page_size, matched_prefix_tokens, last_hash
+            key,
+            self.page_size,
+            matched_prefix_tokens,
+            last_hash,
+            media_identity=media_identity,
         )
         if span is None:
             return {}

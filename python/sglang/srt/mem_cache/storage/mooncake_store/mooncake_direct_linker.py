@@ -4,6 +4,7 @@ import hashlib
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from queue import Empty, Queue
@@ -15,6 +16,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -121,7 +123,24 @@ def _storage_sharing(
     return suffixes, offload_pools, tp_shared
 
 
+def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
+    num_pages = len(page_exists)
+    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+        boundary = page_exists.index(False) if False in page_exists else num_pages
+        return list(range(1, boundary + 1))
+    if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+        window = max(1, len(transfer.keys))
+        return [
+            prefix
+            for prefix in range(1, num_pages + 1)
+            if all(page_exists[max(0, prefix - window) : prefix])
+        ]
+    raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
+    supports_batched_lookup = True
+
     def __init__(
         self,
         server_args,
@@ -161,6 +180,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -225,6 +245,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             sorted(tp_shared),
             sorted(self.offload_pools),
         )
+        self.pp_rank = params.pp_rank
+        local_suffixes = {
+            name: self.storage.pool_suffixes.get(name, storage_suffix)
+            for name in self.pools
+        }
+        # PP0 probes every stage's keys, so it records each stage's suffixes.
+        self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
+        if self.pp_stage_suffixes is not None:
+            self.uniform_attn_keys = self._attn_group_keys_are_uniform(
+                params, local_suffixes
+            )
+            logger.info(
+                "Mooncake direct linker attention-group keys uniform=%s",
+                self.uniform_attn_keys,
+            )
 
         self.register_buffers()
         self.mla_broadcaster = None
@@ -251,6 +286,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
+        self.lookup_queue: Queue[
+            tuple[Future[list[int]], str, list[PoolTransfer]] | None
+        ] = Queue()
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object]
             | tuple[Future[bool], list[PoolTransfer], object]
@@ -264,6 +302,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
+        self.lookup_thread: threading.Thread | None = None
+        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+            self.lookup_thread = threading.Thread(
+                target=self.lookup_thread_func,
+                daemon=True,
+                name=f"mooncake-lookup-tp{tp_rank}",
+            )
+            self.lookup_thread.start()
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
@@ -293,7 +339,83 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         f"error code: {result}."
                     )
 
+    def _gather_pp_stage_suffixes(
+        self, params: CacheInitParams, local_suffixes: dict
+    ) -> list[dict] | None:
+        if params.pp_size <= 1:
+            return None
+        gathered: list = [None] * params.pp_size
+        torch.distributed.all_gather_object(
+            gathered, local_suffixes, group=params.pp_cache_group
+        )
+        return gathered
+
+    def _attn_group_keys_are_uniform(
+        self, params: CacheInitParams, local_suffixes: dict
+    ) -> bool:
+        local = (local_suffixes, self.pp_stage_suffixes)
+        uniform = True
+        for group in (params.attn_cp_cache_group, params.attn_tp_cache_group):
+            if group is None or torch.distributed.get_world_size(group) <= 1:
+                continue
+            gathered: list = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(gathered, local, group=group)
+            uniform = uniform and all(peer == local for peer in gathered)
+        return uniform
+
+    def _record_lookup(self, rid: str, restorable: list[int]) -> None:
+        self.stats["lookup"] += 1
+        if restorable:
+            logger.info(
+                "Mooncake direct linker lookup hit: rid=%s pages=%d candidates=%d",
+                rid,
+                restorable[-1],
+                len(restorable),
+            )
+
+    def lookup_many(
+        self, requests: Sequence[tuple[str, list[PoolTransfer]]]
+    ) -> list[list[int]]:
+        # Under PP, one query probes every stage's keys of every request.
+        if self.pp_stage_suffixes is None or self.pp_rank != 0:
+            return super().lookup_many(requests)
+        keys: list[str] = []
+        plans = []
+        for index, (rid, transfers) in enumerate(requests):
+            expanded = self.pool_group.resolve_transfers(transfers)
+            kv = next(
+                transfer for transfer in transfers if transfer.name == PoolName.KV
+            )
+            page_keys = list(kv.keys)
+            if not expanded or not page_keys:
+                continue
+            rows = []
+            for stage_suffixes in self.pp_stage_suffixes:
+                for transfer in expanded:
+                    component_keys, _ = self.storage._get_hybrid_page_component_keys(
+                        page_keys, transfer, stage_suffixes[transfer.name]
+                    )
+                    rows.append((transfer, len(keys)))
+                    keys.extend(self.storage._tag_keys(component_keys))
+            plans.append((index, len(page_keys), rows))
+        exists = self.storage._batch_exist(keys) if keys else []
+        results: list[list[int]] = [[] for _ in requests]
+        for index, num_pages, rows in plans:
+            restorable = set(range(1, num_pages + 1))
+            for transfer, start in rows:
+                page_exists = [
+                    result == 1 for result in exists[start : start + num_pages]
+                ]
+                restorable.intersection_update(
+                    _restorable_prefixes(transfer, page_exists)
+                )
+            results[index] = sorted(restorable)
+            self._record_lookup(requests[index][0], results[index])
+        return results
+
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+        if self.pp_stage_suffixes is not None and self.pp_rank == 0:
+            return self.lookup_many([(rid, transfers)])[0]
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
             return []
@@ -303,15 +425,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return []
         result = self.storage.batch_exists_v2(page_keys, expanded)
         restorable = result.restorable_prefix_pages or []
-        self.stats["lookup"] += 1
-        if restorable:
-            logger.info(
-                "Mooncake direct linker lookup hit: rid=%s pages=%d candidates=%d",
-                rid,
-                restorable[-1],
-                len(restorable),
-            )
+        self._record_lookup(rid, restorable)
         return restorable
+
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer]
+    ) -> Future[list[int]] | None:
+        if self.lookup_thread is None or not self.lookup_thread.is_alive():
+            return None
+        future = Future()
+        self.lookup_queue.put((future, rid, list(transfers)))
+        return future
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;
@@ -466,6 +590,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     )
             finally:
                 self.load_queue.task_done()
+
+    def lookup_thread_func(self) -> None:
+        while True:
+            task = self.lookup_queue.get()
+            try:
+                if task is None:
+                    return
+                future, rid, transfers = task
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    future.set_result(self.lookup(rid, transfers))
+                except BaseException as error:
+                    future.set_exception(error)
+            finally:
+                self.lookup_queue.task_done()
 
     def load_layer_wise(
         self,
@@ -719,6 +859,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def reset(self) -> None:
         self.pending_loads.clear()
         # Both load modes must stop writing before any destination is recycled.
+        self.lookup_queue.join()
         self.load_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
@@ -731,8 +872,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def close(self) -> None:
         self.reset()
+        if self.lookup_thread is not None:
+            self.lookup_queue.put(None)
         self.load_queue.put(None)
         self.offload_queue.put(None)
+        if self.lookup_thread is not None:
+            self.lookup_thread.join()
         self.load_thread.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
