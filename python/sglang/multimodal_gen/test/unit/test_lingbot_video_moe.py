@@ -4,6 +4,7 @@ import json
 import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import PIL.Image
@@ -25,12 +26,20 @@ from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
     REFINER_PIPELINE_NAME,
     LingBotVideoMoESamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    resolve_sequence_shard,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.registry import get_model_info
 from sglang.multimodal_gen.runtime.distributed import sp_shard_utils as sps
 from sglang.multimodal_gen.runtime.layers.moe import (
     LingBotVideoGroupedExperts,
     LingBotVideoRouter,
+    MoeExpertParallelInfo,
+    resolve_moe_expert_parallel,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders import (
+    transformer_loader,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
@@ -44,6 +53,7 @@ from sglang.multimodal_gen.runtime.models.dits.lingbot_video_moe import (
     LingBotVideoRMSNorm,
     LingBotVideoTransformer3DModel,
     _joint_position_ids,
+    pack_expert_weights,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
@@ -144,7 +154,7 @@ def test_router_bias_shifts_selection_but_not_gate_weights():
     assert abs(picked[3] - float(raw[1])) < 1e-5
 
 
-def _sdpa(q, k, v, attn_mask=None, attn_mask_meta=None):
+def _sdpa(q, k, v, attn_mask=None, attn_mask_meta=None, **_sp_kwargs):
     q_, k_, v_ = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     if attn_mask is not None and attn_mask.dim() == 2:
         attn_mask = attn_mask[:, None, None, :]
@@ -206,7 +216,7 @@ def test_attention_forwards_2d_mask_and_varlen_metadata(monkeypatch):
     hidden = num_heads * head_dim
     captured = {}
 
-    def capture_attention(q, k, v, attn_mask=None, attn_mask_meta=None):
+    def capture_attention(q, k, v, attn_mask=None, attn_mask_meta=None, **_sp_kwargs):
         captured["mask"] = attn_mask
         captured["meta"] = attn_mask_meta
         return _sdpa(q, k, v, attn_mask=attn_mask)
@@ -577,11 +587,16 @@ def test_grouped_experts_store_packed_w13_weight():
 
 
 def test_preprocess_packs_w1_w3_into_w13_weight():
-    pack = LingBotVideoTransformer3DModel.preprocess_loaded_state_dict
-    E, I, H = 2, 3, 4
-    w1 = torch.arange(E * I * H, dtype=torch.float32).reshape(E, I, H)
-    w2 = torch.arange(E * H * I, dtype=torch.float32).reshape(E, H, I)
-    w3 = torch.arange(E * I * H, dtype=torch.float32).reshape(E, I, H) + 100.0
+    E, M, H = 2, 3, 4
+    ep_info = MoeExpertParallelInfo(
+        ep_size=1,
+        ep_rank=0,
+        num_local_experts=E,
+        local_expert_start=0,
+    )
+    w1 = torch.arange(E * M * H, dtype=torch.float32).reshape(E, M, H)
+    w2 = torch.arange(E * H * M, dtype=torch.float32).reshape(E, H, M)
+    w3 = torch.arange(E * M * H, dtype=torch.float32).reshape(E, M, H) + 100.0
     # block 0: w1 before w3; block 1: w3 before w1 (order-independence).
     src = [
         ("blocks.0.ffn.experts.w1", w1),
@@ -592,7 +607,7 @@ def test_preprocess_packs_w1_w3_into_w13_weight():
         ("blocks.1.ffn.experts.w2", w2.clone()),
         ("blocks.1.ffn.experts.w1", w1.clone()),
     ]
-    out = dict(pack(None, iter(src)))
+    out = dict(pack_expert_weights(iter(src), ep_info=ep_info))
     assert set(out.keys()) == {
         "blocks.0.ffn.experts.w13_weight",
         "blocks.0.ffn.experts.w2",
@@ -649,6 +664,221 @@ def test_joint_position_ids_match_reference_and_cover_padding():
         torch.testing.assert_close(
             vec_b[start : start + real], _one_prompt_position_ids(t, gt, gh, gw, dev)
         )
+
+
+def _ep_info(ep_size: int, ep_rank: int, num_experts: int) -> MoeExpertParallelInfo:
+    num_local = num_experts // ep_size
+    return MoeExpertParallelInfo(
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        num_local_experts=num_local,
+        local_expert_start=ep_rank * num_local,
+    )
+
+
+def test_expert_parallel_shards_tile_the_dense_checkpoint():
+    num_experts, intermediate_size, hidden_size, ep_size = 8, 3, 4, 4
+    w1 = torch.arange(
+        num_experts * intermediate_size * hidden_size, dtype=torch.float32
+    ).reshape(num_experts, intermediate_size, hidden_size)
+    w2 = torch.arange(
+        num_experts * hidden_size * intermediate_size, dtype=torch.float32
+    ).reshape(num_experts, hidden_size, intermediate_size)
+    w3 = w1 + 100.0
+    router = torch.randn(num_experts, hidden_size)
+    shared = torch.randn(intermediate_size, hidden_size)
+    src = [
+        ("blocks.0.ffn.experts.w1", w1),
+        ("blocks.0.ffn.experts.w2", w2),
+        ("blocks.0.ffn.experts.w3", w3),
+        ("blocks.0.ffn.router.weight", router),
+        ("blocks.0.ffn.shared_experts.up_proj.weight", shared),
+    ]
+
+    suffixes = (
+        LingBotVideoMoEPipelineConfig()
+        .get_model_deployment_config()
+        .expert_parallel_param_suffixes
+    )
+    assert [name for name, _ in src if name.endswith(suffixes)] == [
+        "blocks.0.ffn.experts.w1",
+        "blocks.0.ffn.experts.w2",
+        "blocks.0.ffn.experts.w3",
+    ]
+    assert "blocks.0.ffn.experts.w13_weight".endswith(suffixes)
+
+    shards = [
+        dict(
+            pack_expert_weights(iter(src), ep_info=_ep_info(ep_size, rank, num_experts))
+        )
+        for rank in range(ep_size)
+    ]
+
+    for shard in shards:
+        assert (
+            shard["blocks.0.ffn.experts.w13_weight"].shape[0] == num_experts // ep_size
+        )
+        assert shard["blocks.0.ffn.experts.w2"].shape[0] == num_experts // ep_size
+        for key in (
+            "blocks.0.ffn.experts.w13_weight",
+            "blocks.0.ffn.experts.w2",
+        ):
+            tensor = shard[key]
+            assert tensor.untyped_storage().nbytes() == (
+                tensor.numel() * tensor.element_size()
+            )
+        torch.testing.assert_close(shard["blocks.0.ffn.router.weight"], router)
+        torch.testing.assert_close(
+            shard["blocks.0.ffn.shared_experts.up_proj.weight"], shared
+        )
+
+    for key, dense in (
+        ("blocks.0.ffn.experts.w13_weight", torch.cat((w1, w3), dim=1)),
+        ("blocks.0.ffn.experts.w2", w2),
+    ):
+        torch.testing.assert_close(torch.cat([s[key] for s in shards]), dense)
+
+    for bad_experts in (num_experts - 1, num_experts + 1):
+        for bad_name, bad_shape in (
+            ("blocks.0.ffn.experts.w2", (bad_experts, hidden_size, intermediate_size)),
+            ("blocks.0.ffn.experts.w1", (bad_experts, intermediate_size, hidden_size)),
+            (
+                "blocks.0.ffn.experts.w13_weight",
+                (bad_experts, 2 * intermediate_size, hidden_size),
+            ),
+        ):
+            for rank in range(ep_size):
+                with pytest.raises(ValueError, match="global experts on axis 0"):
+                    list(
+                        pack_expert_weights(
+                            iter([(bad_name, torch.zeros(bad_shape))]),
+                            ep_info=_ep_info(ep_size, rank, num_experts),
+                        )
+                    )
+
+    sentinel_group = object()
+    with patch.object(
+        transformer_loader, "replicated_load_group", return_value=sentinel_group
+    ):
+        assert (
+            transformer_loader._transformer_replicated_load_group(
+                SimpleNamespace(ep_size=1),
+                use_fsdp=False,
+                gguf_file=None,
+                direct_gpu_weight_loading=False,
+                checkpoint_load_device=torch.device("cuda", 0),
+            )
+            is sentinel_group
+        )
+        assert (
+            transformer_loader._transformer_replicated_load_group(
+                SimpleNamespace(ep_size=2),
+                use_fsdp=False,
+                gguf_file=None,
+                direct_gpu_weight_loading=False,
+                checkpoint_load_device=torch.device("cuda", 0),
+            )
+            is None
+        )
+
+
+def test_lingbot_uses_model_level_sequence_sharding():
+    config = LingBotVideoMoEPipelineConfig()
+    assert resolve_sequence_shard(config, None)
+    warmup_req = SimpleNamespace(
+        enable_sequence_shard=None, num_frames=81, image_path=["/tmp/warmup.png"]
+    )
+    LingBotVideoMoESamplingParams().prepare_synthetic_warmup_request_for_queue(
+        warmup_req,
+        SimpleNamespace(
+            pipeline_config=config,
+            pipeline_class_name=None,
+            warmup_resolutions=None,
+            sp_degree=2,
+        ),
+    )
+    assert warmup_req.image_path is None
+
+    latents = torch.zeros(1, 16, 21, 4, 4)
+    with patch(
+        "sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe.get_sp_world_size",
+        return_value=2,
+    ):
+        sharded, did_shard = config.shard_latents_for_sp(
+            SimpleNamespace(enable_sequence_shard=True), latents
+        )
+        config.shard_latents_for_sp(warmup_req, latents)
+        with pytest.raises(ValueError, match="model-level sequence sharding"):
+            config.shard_latents_for_sp(
+                SimpleNamespace(enable_sequence_shard=False), latents
+            )
+
+    assert not did_shard
+    assert sharded is latents
+
+
+def test_lingbot_sp_admission_rejects_disabled_sequence_sharding():
+    config = LingBotVideoMoEPipelineConfig()
+    server_args = SimpleNamespace(
+        pipeline_config=config,
+        pipeline_class_name=None,
+        num_gpus=2,
+        sp_degree=2,
+        output_path=None,
+        comfyui_mode=True,
+    )
+    default_params = LingBotVideoMoESamplingParams(prompt="a caption")
+    default_params._adjust(server_args)
+    assert default_params.enable_sequence_shard
+    # Tail-padded joint sharding accepts non-divisible spatial grids under SP.
+    odd_params = LingBotVideoMoESamplingParams(
+        prompt="a caption", width=496, height=496
+    )
+    odd_params._adjust(server_args)
+    assert odd_params.enable_sequence_shard
+    with pytest.raises(ValueError, match="requires sequence sharding"):
+        LingBotVideoMoESamplingParams(
+            prompt="a caption", enable_sequence_shard=False
+        )._adjust(server_args)
+
+
+def test_expert_parallel_requires_experts_divisible_by_ep_size():
+    with pytest.raises(ValueError, match=r"num_experts \(20\) must be divisible"):
+        resolve_moe_expert_parallel(20, ep_size=8)
+
+
+def test_lingbot_sp_rejects_dynamic_batching():
+    config = LingBotVideoMoEPipelineConfig()
+    config.validate_server_args(
+        SimpleNamespace(
+            ep_size=2, sp_degree=2, ulysses_degree=2, ring_degree=1, batching_max_size=2
+        )
+    )
+    with pytest.raises(ValueError, match="dynamic batching"):
+        config.validate_server_args(
+            SimpleNamespace(
+                ep_size=1,
+                sp_degree=2,
+                ulysses_degree=1,
+                ring_degree=2,
+                batching_max_size=2,
+            )
+        )
+
+
+def test_expert_parallel_model_rejects_full_weight_updates():
+    model = SimpleNamespace(ep_info=_ep_info(2, 0, 8))
+    with pytest.raises(ValueError, match="expert parallelism"):
+        LingBotVideoTransformer3DModel.validate_weight_update_source(
+            model, weights_path=None
+        )
+
+
+def test_dense_model_accepts_full_weight_updates():
+    model = SimpleNamespace(ep_info=resolve_moe_expert_parallel(8, ep_size=1))
+    LingBotVideoTransformer3DModel.validate_weight_update_source(
+        model, weights_path="/weights"
+    )
 
 
 def test_image_requests_are_split_into_one_request_per_output():
@@ -812,6 +1042,7 @@ def _adjusted(num_frames, explicit_fields, pipeline_class_name=None, **kwargs):
             pipeline_config=LingBotVideoMoEPipelineConfig(),
             pipeline_class_name=pipeline_class_name,
             num_gpus=4,
+            sp_degree=1,
             output_path=None,
             comfyui_mode=False,
         )
@@ -880,17 +1111,27 @@ def test_refiner_warmup_runs_at_the_base_geometry_real_requests_get(
     pipeline_class_name, warmup_resolutions, num_frames, expected
 ):
     params = LingBotVideoMoESamplingParams()
-    req = SimpleNamespace(height=480, width=480, num_frames=num_frames)
+    req = SimpleNamespace(
+        height=480,
+        width=480,
+        num_frames=num_frames,
+        enable_sequence_shard=None,
+        image_path=["/tmp/warmup.png"],
+    )
 
     params.prepare_synthetic_warmup_request_for_queue(
         req,
         SimpleNamespace(
+            pipeline_config=LingBotVideoMoEPipelineConfig(),
             pipeline_class_name=pipeline_class_name,
             warmup_resolutions=warmup_resolutions,
+            sp_degree=1,
         ),
     )
 
     assert (req.height, req.width) == expected
+    assert req.enable_sequence_shard is True
+    assert req.image_path == ["/tmp/warmup.png"]
 
 
 def test_base_video_request_keeps_its_geometry_and_video_negative_prompt():
