@@ -144,6 +144,23 @@ def _record_token_values(
     values.extend(row if num_visible == len(row) else row[:num_visible])
 
 
+def _record_spec_verify(
+    req: Req,
+    num_correct_drafts: int,
+    block_accept_len: Optional[int],
+    cap_len: Optional[int],
+) -> None:
+    """Count one verify step in the per-request stats a response reports."""
+    req.spec_verify_ct += 1
+    req.spec_num_correct_drafts += num_correct_drafts
+    req.update_spec_correct_drafts_histogram(num_correct_drafts)
+    if block_accept_len is not None:
+        req.spec_num_block_accept_tokens += block_accept_len
+    if cap_len is not None:
+        req.spec_num_cap_tokens += cap_len
+        req.update_spec_cap_lens_histogram(cap_len)
+
+
 def _rows_to_lists(rows: List[Union[torch.Tensor, list]]) -> List[list]:
     # A PP first stage receives the rows as lists (pp_output_rows_to_lists).
     if not torch.is_tensor(rows[0]):
@@ -981,7 +998,8 @@ class SchedulerBatchResultProcessor:
         still_in_batch_rows: List[bool],
         output_ids: List[List[int]],
     ) -> None:
-        self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
+        if not result.output_emitted:
+            self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
 
         accept_lens = result.accept_lens_cpu
         num_non_draft = result.num_non_draft_tokens_per_req
@@ -1016,17 +1034,13 @@ class SchedulerBatchResultProcessor:
 
             # Commit the full accepted run (drafts + bonus).
             req.kv.commit_decode(len(output_ids[i]))
-            req.spec_verify_ct += 1
-
-            num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
-            req.spec_num_correct_drafts += num_correct_drafts
-            req.update_spec_correct_drafts_histogram(num_correct_drafts)
-
-            if block_accept_lens is not None:
-                req.spec_num_block_accept_tokens += block_accept_lens[i]
-            if cap_lens is not None:
-                req.spec_num_cap_tokens += cap_lens[i]
-                req.update_spec_cap_lens_histogram(cap_lens[i])
+            if not result.output_emitted:
+                _record_spec_verify(
+                    req,
+                    result.num_correct_drafts_per_req_cpu[i],
+                    None if block_accept_lens is None else block_accept_lens[i],
+                    None if cap_lens is None else cap_lens[i],
+                )
 
     def _accept_grammar_tokens(
         self, req: Req, tokens: Union[int, List[int]]
@@ -1119,6 +1133,164 @@ class SchedulerBatchResultProcessor:
         result.grammar_rejected_rows = grammar_rejected_rows
         return output_ids
 
+    def _can_emit_before_retire(
+        self, result: GenerationBatchResult, batch: ScheduleBatch
+    ) -> bool:
+        """Whether emit_decode_output may send this result ahead of its retire.
+
+        It takes a spec-v2 decode result whose grammar advance has already waited
+        for the tokens, and whose response is made of those tokens, the finish
+        state they produce, the step's typed customized info and its auxiliary
+        output. What only the retire attaches to a response keeps the result
+        whole: logprobs, hidden states, sampling masks, captured top-k, weight
+        versions and untyped customized info, which a caller may still add to.
+        So do a beam group, whose group decides its finish, the UOCR runtime,
+        whose forced tokens are read at stream time, and a custom logit
+        processor, whose next sample reads the pending output ids the barrier
+        returns on top of req.output_ids.
+        """
+        if not (
+            batch.forward_mode.is_decode()
+            and batch.has_grammar
+            and not batch.spec_algorithm.is_none()
+            and result.accept_lens is not None
+        ):
+            return False
+        if (
+            batch.return_logprob
+            or self.uocr_runtime is not None
+            or result.routed_experts_output is not None
+            or result.indexer_topk_output is not None
+            or result.kv_weight_version_record is not None
+            or get_global_indexer_capturer() is not None
+        ):
+            return False
+        logits_output = result.logits_output
+        if logits_output is not None and logits_output.customized_info:
+            if not all(
+                isinstance(value, (TokenCustomizedInfo, RequestCustomizedInfo))
+                for value in logits_output.customized_info.values()
+            ):
+                return False
+        return not any(
+            req.beam_group is not None
+            or req.custom_logit_processor is not None
+            or req.return_logprob
+            or req.return_hidden_states
+            or req.return_sampling_mask
+            or req.return_routed_experts
+            for req in batch.reqs
+        )
+
+    def emit_decode_output(
+        self, result: GenerationBatchResult, batch: ScheduleBatch
+    ) -> None:
+        """Commit a queued spec-v2 decode result's tokens to its requests and
+        stream them, ahead of the retire in process_batch_result_decode.
+
+        Only what a response is made of moves here: the accepted tokens, the
+        finish state they produce, the per-request verify counters, and the
+        step's customized info and auxiliary output. Everything that holds or
+        frees memory (the KV commit, mamba, the release) stays with the retire,
+        which skips this half through ``result.output_emitted``. Idempotent; a
+        result _can_emit_before_retire refuses is left whole.
+
+        The caller owns the claim that nothing it runs between this call and the
+        retire reads or withholds a request's finish state.
+        """
+        if result.output_emitted or not self._can_emit_before_retire(result, batch):
+            return
+        if result.copy_done is not None:
+            result.copy_done.synchronize()
+        still_in_batch_rows = self._rows_still_in_batch(batch)
+        auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
+        logits_output = result.logits_output
+        materialize_typed_customized_info(logits_output)
+        # Reads each request's length before this result's tokens extend it.
+        self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
+        output_ids = self.resolve_output_ids(result, batch)
+
+        accept_lens = result.accept_lens_cpu
+        block_accept_lens = (
+            result.block_accept_lens.tolist()
+            if result.block_accept_lens is not None
+            else None
+        )
+        cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
+        num_non_draft = result.num_non_draft_tokens_per_req
+
+        emitted_accept_tokens = [None] * len(batch.reqs)
+        for i, req in enumerate(batch.reqs):
+            if not still_in_batch_rows[i]:
+                continue
+            accept_tokens = output_ids[i]
+            num_accept_tokens = len(accept_tokens)
+            _record_spec_verify(
+                req,
+                accept_lens[i] - num_non_draft,
+                None if block_accept_lens is None else block_accept_lens[i],
+                None if cap_lens is None else cap_lens[i],
+            )
+            req.time_stats.set_last_decode_finish_time()
+            req.output_ids.extend(accept_tokens)
+            self._maybe_update_reasoning_tokens(req, accept_tokens)
+            req.update_finish_state(num_accept_tokens)
+            if req.finished():
+                self._check_early_finish_kv_len(req, num_accept_tokens)
+                req.time_stats.set_completion_time()
+            self._maybe_collect_customized_info(
+                i, req, logits_output, num_accept_tokens
+            )
+            emitted_accept_tokens[i] = accept_tokens
+        result.emitted_accept_tokens = emitted_accept_tokens
+        result.output_emitted = True
+
+        if result.auxiliary_host_output is not None:
+            self.consume_auxiliary_output(
+                batch, result.auxiliary_host_output, auxiliary_output_starts
+            )
+        self.output_streamer.stream_output(
+            self._reqs_still_in_batch(batch, still_in_batch_rows), batch.return_logprob
+        )
+
+    @staticmethod
+    def _check_early_finish_kv_len(req: Req, num_accept_tokens: int) -> None:
+        """Streaming sets finished_len to the whole output and the later release
+        caps the request's KV there, so the committed KV must not exceed the
+        prompt plus the output."""
+        if req.finished_len is not None:
+            return
+        committed_len = req.kv.kv_committed_len + num_accept_tokens
+        visible_len = len(req.origin_input_ids) + len(req.output_ids)
+        if committed_len > visible_len:
+            raise RuntimeError(
+                f"req {req.rid} finishes with {committed_len} committed KV tokens "
+                f"but {visible_len} prompt and output tokens; streaming it before "
+                "its release would shorten the KV it owns"
+            )
+
+    @staticmethod
+    def _check_emitted_output(
+        result: GenerationBatchResult,
+        output_ids: List[List[int]],
+        still_in_batch_rows: List[bool],
+    ) -> None:
+        """The retire settles exactly the rows and tokens emit_decode_output sent."""
+        for i, (emitted, resolved, row_still_in_batch) in enumerate(
+            zip(
+                result.emitted_accept_tokens,
+                output_ids,
+                still_in_batch_rows,
+                strict=True,
+            )
+        ):
+            expected = resolved if row_still_in_batch else None
+            if emitted != expected:
+                raise RuntimeError(
+                    f"decode result row {i} was emitted early as {emitted} but "
+                    f"retires as {expected}"
+                )
+
     def process_batch_result_idle(
         self,
         batch: ScheduleBatch,
@@ -1156,7 +1328,8 @@ class SchedulerBatchResultProcessor:
             result.can_run_cuda_graph,
         )
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
-        materialize_typed_customized_info(logits_output)
+        if not result.output_emitted:
+            materialize_typed_customized_info(logits_output)
 
         output_ids, next_token_logprobs = self._normalize_decode_outputs(
             batch=batch,
@@ -1164,6 +1337,8 @@ class SchedulerBatchResultProcessor:
             still_in_batch_rows=still_in_batch_rows,
             logits_output=logits_output,
         )
+        if result.output_emitted:
+            self._check_emitted_output(result, output_ids, still_in_batch_rows)
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
@@ -1197,6 +1372,22 @@ class SchedulerBatchResultProcessor:
             if not still_in_batch_rows[i]:
                 # Left the batch after launch; its over-allocated tokens are
                 # freed in `release_kv_cache`.
+                continue
+
+            if result.output_emitted:
+                # emit_decode_output committed this row's tokens, settled its
+                # finish state and streamed it; what holds memory settles here.
+                self._handle_finish_state_updated_req(
+                    req,
+                    batch,
+                    result,
+                    i,
+                    logits_output,
+                    len(output_ids[i]),
+                    output_emitted=True,
+                )
+                if req.grammar is not None:
+                    req.grammar.finished = req.finished()
                 continue
 
             if req.beam_group is not None:
@@ -1282,16 +1473,18 @@ class SchedulerBatchResultProcessor:
             if req.grammar is not None:
                 req.grammar.finished = req.finished()
 
-        if auxiliary_output is not None:
-            # A consumer may defer_response a finished request: release first.
-            self._run_pending_releases(pending_releases)
-            self.consume_auxiliary_output(
-                batch,
-                auxiliary_output,
-                auxiliary_output_starts,
+        if not result.output_emitted:
+            if auxiliary_output is not None:
+                # A consumer may defer_response a finished request: release first.
+                self._run_pending_releases(pending_releases)
+                self.consume_auxiliary_output(
+                    batch,
+                    auxiliary_output,
+                    auxiliary_output_starts,
+                )
+            self.output_streamer.stream_output(
+                reqs_still_in_batch, batch.return_logprob
             )
-
-        self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
         self._run_pending_releases(pending_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
@@ -1570,7 +1763,11 @@ class SchedulerBatchResultProcessor:
         num_new_tokens: int = 1,
         *,
         pending_releases: Optional[List[Tuple[Req, bool]]] = None,
+        output_emitted: bool = False,
     ):
+        """Settle a row whose finish state is up to date. ``output_emitted`` is
+        set for a row emit_decode_output already streamed: its completion time
+        and customized info were taken there."""
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
         completed_mamba_boundary = None
@@ -1652,9 +1849,11 @@ class SchedulerBatchResultProcessor:
                     self._prepare_kv_cache_release(req)
                     self.request_retirer.release(req, checkpoint=checkpoint)
 
-            req.time_stats.set_completion_time()
+            if not output_emitted:
+                req.time_stats.set_completion_time()
 
-        self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
+        if not output_emitted:
+            self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
 
     def _mamba_can_cache_finished_req(
         self, req: Req, result: GenerationBatchResult, i: int

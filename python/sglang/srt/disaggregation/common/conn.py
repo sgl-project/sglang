@@ -374,6 +374,10 @@ class CommonKVManager(BaseKVManager):
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
     kv_shard_state_peer_only: bool = False
+    # Several prefill ranks can send one decode rank a request, but only rank 0
+    # observes auxiliary output, so the aux row has one writer (_is_aux_writer).
+    # This rank's registered attention TP (size, rank), or None if it never is.
+    aux_writer_tp: Optional[Tuple[int, int]] = (1, 0)
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -479,6 +483,7 @@ class CommonKVManager(BaseKVManager):
             and cp_tp_group_sharing
             and StateType.QSA_COMPRESSED in args.state_types
         )
+        self.aux_writer_tp = self._resolve_aux_writer_tp()
 
         # bind zmq socket
         self._zmq_ctx = zmq.Context()
@@ -620,6 +625,35 @@ class CommonKVManager(BaseKVManager):
             and not get_parallel().enable_cp_tp_group_sharing
             and getattr(self, "kv_shard_size", 1) <= 1
         )
+
+    def _registered_attn_tp_cp(self) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        """The attention TP and CP ``(size, rank)`` this prefill rank registers
+        with the bootstrap server, which decode maps its own ranks onto."""
+        attn_tp = (self.attn_tp_size, self.attn_tp_rank)
+        attn_cp = (self.attn_cp_size, self.attn_cp_rank)
+        if get_parallel().enable_cp_tp_group_sharing:
+            # Decode pairs its TP rank r with this CP rank r (see __init__).
+            attn_tp, attn_cp = attn_cp, (1, 0)
+        return attn_tp, attn_cp
+
+    def _resolve_aux_writer_tp(self) -> Optional[Tuple[int, int]]:
+        attn_tp, (_, attn_cp_rank) = self._registered_attn_tp_cp()
+        # Decode always pulls from CP rank 0, alone or with the other CP ranks.
+        return attn_tp if attn_cp_rank == 0 else None
+
+    def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
+        """Whether this prefill rank writes a request's aux row into the slot of
+        decode TP rank ``dst_tp_rank``; the other ranks it pulls from send none."""
+        if self.kv_shard_state_peer_only:
+            # The aux travels with the per-request state, which has one sender.
+            return self._is_request_peer(dst_tp_rank)
+        if self.aux_writer_tp is None:
+            return False
+        tp_size, tp_rank = self.aux_writer_tp
+        # The first prefill TP rank the decode rank pulls from (see
+        # _resolve_rank_mapping), so decode rank 0 reads prefill rank 0's row.
+        dst_rank_in_group = dst_tp_rank % dst_attn_tp_size
+        return dst_rank_in_group * tp_size // dst_attn_tp_size == tp_rank
 
     def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):
         """Pair target/draft indexer pages before narrowing to this owner."""
@@ -2057,11 +2091,7 @@ class CommonKVManager(BaseKVManager):
 
         bootstrap_na = NetworkAddress(host, self.bootstrap_port)
         url = f"{bootstrap_na.to_url()}/route"
-        attn_tp = (self.attn_tp_size, self.attn_tp_rank)
-        attn_cp = (self.attn_cp_size, self.attn_cp_rank)
-        if get_parallel().enable_cp_tp_group_sharing:
-            # Decode pairs its TP rank r with this CP rank r (see __init__).
-            attn_tp, attn_cp = attn_cp, (1, 0)
+        attn_tp, attn_cp = self._registered_attn_tp_cp()
         payload = {
             "attn_tp_size": attn_tp[0],
             "attn_tp_rank": attn_tp[1],
