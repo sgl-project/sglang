@@ -43,32 +43,41 @@ __global__ void merge_attn_states_kernel(
   const uint pack_size = 16 / sizeof(scalar_t);
   const uint threads_per_head = head_size / pack_size;
 
-  const uint global_idx = blockIdx.x * NUM_THREADS + threadIdx.x;
-  const uint token_head_threads = num_tokens * num_heads * threads_per_head;
+  const int64_t global_idx = static_cast<int64_t>(blockIdx.x) * NUM_THREADS + threadIdx.x;
+  const int64_t token_head_threads = static_cast<int64_t>(num_tokens) * num_heads * threads_per_head;
 
   if (global_idx >= token_head_threads) return;
 
   // global_idx -> token_idx + head_idx + pack_idx
-  const uint token_head_idx = global_idx / threads_per_head;
-  const uint pack_idx = global_idx % threads_per_head;
+  const int64_t token_head_idx = global_idx / threads_per_head;
+  const uint pack_idx = static_cast<uint>(global_idx % threads_per_head);
 
-  const uint token_idx = token_head_idx / num_heads;
-  const uint head_idx = token_head_idx % num_heads;
+  const int64_t token_idx = token_head_idx / num_heads;
+  const int64_t head_idx = token_head_idx % num_heads;
 
   const uint pack_offset = pack_idx * pack_size;  // (0~15)*8, etc.
-  const uint head_offset = token_idx * num_heads * head_size + head_idx * head_size;
+  const int64_t head_offset = token_idx * num_heads * head_size + head_idx * head_size;
   const scalar_t* prefix_head_ptr = prefix_output + head_offset;
   const scalar_t* suffix_head_ptr = suffix_output + head_offset;
   scalar_t* output_head_ptr = output + head_offset;
 
   // float p_lse = prefix_lse[head_idx * num_tokens + token_idx];
   // float s_lse = suffix_lse[head_idx * num_tokens + token_idx];
-  float p_lse = prefix_lse[token_idx * num_heads + head_idx];
-  float s_lse = suffix_lse[token_idx * num_heads + head_idx];
+  float p_lse = prefix_lse[token_head_idx];
+  float s_lse = suffix_lse[token_head_idx];
   p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
   s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
 
   const float max_lse = fmaxf(p_lse, s_lse);
+  if (std::isinf(max_lse)) {
+    if (pack_offset < head_size) {
+      reinterpret_cast<pack_128b_t*>(output_head_ptr)[pack_offset / pack_size] = make_uint4(0, 0, 0, 0);
+    }
+    if (output_lse != nullptr && pack_idx == 0) {
+      output_lse[token_head_idx] = -std::numeric_limits<float>::infinity();
+    }
+    return;
+  }
   p_lse = p_lse - max_lse;
   s_lse = s_lse - max_lse;
   const float p_se = expf(p_lse);
@@ -101,7 +110,7 @@ __global__ void merge_attn_states_kernel(
   // We only need to write to output_lse once per head.
   if (output_lse != nullptr && pack_idx == 0) {
     float out_lse = logf(out_se) + max_lse;
-    output_lse[token_idx * num_heads + head_idx] = out_lse;
+    output_lse[token_head_idx] = out_lse;
   }
 }
 
@@ -165,10 +174,10 @@ void merge_attn_states_launcher(
   // Process one pack elements per thread. for float, the
   // pack_size is 4 for half/bf16, the pack_size is 8.
   const uint threads_per_head = head_size / pack_size;
-  const uint total_threads = num_tokens * num_heads * threads_per_head;
+  const int64_t total_threads = static_cast<int64_t>(num_tokens) * num_heads * threads_per_head;
 
   dim3 block(NUM_THREADS);
-  dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
+  dim3 grid(static_cast<unsigned int>((total_threads + NUM_THREADS - 1) / NUM_THREADS));
 
   const c10::cuda::OptionalCUDAGuard device_guard(prefix_output.device());
   auto stream = at::cuda::getCurrentCUDAStream();
