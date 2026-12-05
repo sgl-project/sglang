@@ -80,7 +80,6 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     filter_moe_weight_param_global_expert,
-    is_deepep_class_backend,
     sum_post_experts_output,
     uses_per_rank_fused_shared_slots,
 )
@@ -249,7 +248,7 @@ def _smallm_router_topk_output(block, hidden_states):
     gw, sw = block.gate.weight, block.shared_expert_gate.weight
     ok = getattr(block, "_smallm_router_ok", None)
     if ok is None:
-        cfg, backend = block.topk.topk_config, get_moe_runner_backend()
+        cfg, backend = block.topk.topk_config, block.moe_runner_backend
         ok = block._smallm_router_ok = (
             block.num_fused_shared_experts == 1
             and get_parallel().moe_ep_size == 1
@@ -295,6 +294,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         reduce_results: bool = True,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
+        self.moe_runner_backend = get_moe_runner_backend()
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
@@ -466,14 +467,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         shared_logits = shared_out[0] if isinstance(shared_out, tuple) else shared_out
         # Allreduce-EP path: the fused shared expert occupies a single global
         # slot loaded onto every EP rank (see FusedMoE.__init__: num_shared_slots
-        # == num_fused_shared_experts when not is_deepep_class_backend()). Every
+        # == num_fused_shared_experts for a non-DeepEP-class backend). Every
         # rank therefore computes the same full shared output, and the
         # post-experts all_reduce sums it ep_size times. Pre-scale the per-token
         # routing weight by 1/ep_size to cancel this, mirroring DeepSeek-V2's
         # fused_shared_experts_scaling_factor pattern.
         scale = 1.0
         moe_ep_size = get_parallel().moe_ep_size
-        if moe_ep_size > 1 and not is_deepep_class_backend():
+        if moe_ep_size > 1 and not self.moe_a2a_backend.is_deepep_class():
             scale = 1.0 / float(moe_ep_size)
         # Only AITER fuses sigmoid + cast in-kernel; on CUDA keep the legacy
         # eager activation so the NVIDIA path behavior is unchanged.
@@ -488,7 +489,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         method for the allreduce-EP rationale.
         """
         moe_ep_size = get_parallel().moe_ep_size
-        if moe_ep_size > 1 and not is_deepep_class_backend():
+        if moe_ep_size > 1 and not self.moe_a2a_backend.is_deepep_class():
             return 1.0 / float(moe_ep_size)
         return 1.0
 
@@ -841,11 +842,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return self._forward_mega_moe(hidden_states, forward_batch)
 
         if (
-            get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_ascend_ops()
-            or get_moe_a2a_backend().is_deepep_v2()
-            or get_moe_a2a_backend().is_mori()
-            or get_moe_a2a_backend().is_ascend_fuseep()
+            self.moe_a2a_backend.is_deepep()
+            or self.moe_a2a_backend.is_ascend_ops()
+            or self.moe_a2a_backend.is_deepep_v2()
+            or self.moe_a2a_backend.is_mori()
+            or self.moe_a2a_backend.is_ascend_fuseep()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 

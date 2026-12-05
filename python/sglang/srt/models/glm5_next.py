@@ -1429,19 +1429,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 return width, self.config.hidden_size
         return get_default_hidden_dim(module_name, self.config, layer_idx)
 
-    @classmethod
-    def register_modelslim_projection_aliases(
-        cls, quant_config: Optional[QuantizationConfig]
-    ) -> None:
-        if quant_config is None or quant_config.get_name() != "modelslim":
-            return
-        quant_config.update_packed_modules_mapping(
-            {
-                "f_a_proj": ["forget_gate.f_a_proj"],
-                "f_b_proj": ["forget_gate.f_b_proj"],
-            }
-        )
-
     def __init__(
         self,
         config: Glm5NextConfig,
@@ -1449,6 +1436,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
@@ -1463,7 +1451,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.config = text_config
         self.quant_config = quant_config
-        self.register_modelslim_projection_aliases(quant_config)
         self.use_dsa = is_deepseek_dsa(text_config)
         self.num_fused_shared_experts = 0
         self.model = None
@@ -1700,7 +1687,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         backend = get_moe_runner_backend()
         return (
             (backend.is_flashinfer_trtllm() or backend.is_flashinfer_trtllm_routed())
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and not is_dp_attention_enabled()
         )
 

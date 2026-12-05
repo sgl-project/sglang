@@ -10,8 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.swa import (
@@ -40,7 +39,7 @@ from sglang.test.unified_allocator_fixtures import (
 # test takes rows for one.
 _NO_ROW_REQ = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 # Window rows retire at once in these tests, which price chunks and
 # admission; the scheduler's window retirement is priced in
@@ -367,7 +366,6 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             sampling_params=SamplingParams(max_new_tokens=1, ignore_eos=ignore_eos),
         )
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.max_req_len = 16 * page_size
         scheduler.max_total_num_tokens = allocator.size_full
         scheduler.page_size = page_size
