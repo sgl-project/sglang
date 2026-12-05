@@ -1146,7 +1146,11 @@ class TestPPPrefillEarlySend(CustomTestCase):
             with self.subTest(field=field):
                 last = _PPEarlySendScheduler(is_last_rank=True)
                 result = _sampled(7)
-                owner = result.logits_output if field == "auxiliary_device_output" else result
+                owner = (
+                    result.logits_output
+                    if field == "auxiliary_device_output"
+                    else result
+                )
                 setattr(owner, field, object())
                 last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
                 last._pp_pd_flush_early_sends()
