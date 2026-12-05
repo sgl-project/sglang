@@ -395,6 +395,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None
+        obj._msa_v1_indexer_cp = None
         obj._msa_v1_cuda_graph_plans = {}
         obj._msa_v1_cuda_graph_attention_plans = {}
         obj.forward_metadata = SimpleNamespace()
@@ -458,6 +459,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None
+        obj._msa_v1_indexer_cp = None
         obj._msa_v1_cuda_graph_plans = {}
         obj._msa_v1_cuda_graph_attention_plans = {}
         obj.forward_metadata = SimpleNamespace()
@@ -474,6 +476,80 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
                 fb, use_cuda_graph=True, max_seq_len=(1 << 20) + 256
             )
         self.assertEqual(plan.max_pages, 8192)
+
+    def test_make_msa_v1_indexer_decode_cp_resolves_string_cuda_device(self):
+        from sglang.srt.layers.attention.minimax_sparse_ops import (
+            msa_indexer_decode_cp,
+        )
+
+        seen_devices = []
+        fake_group = SimpleNamespace(world_size=2, cpu_group=object())
+        fake_parallel = SimpleNamespace(attn_tp_group=fake_group)
+        sentinel = SimpleNamespace(cp_size=2)
+
+        with (
+            patch.object(
+                msa_indexer_decode_cp, "get_parallel", return_value=fake_parallel
+            ),
+            patch.object(msa_indexer_decode_cp, "_MSA_IMPORT_ERROR", None),
+            patch.object(torch.cuda, "current_device", return_value=1),
+            patch.object(
+                msa_indexer_decode_cp,
+                "in_one_nvlink_domain",
+                side_effect=lambda cpu_group, dev: seen_devices.append(dev) or True,
+            ),
+            patch.object(
+                msa_indexer_decode_cp,
+                "MSAV1IndexerDecodeCP",
+                side_effect=lambda **kw: seen_devices.append(kw["device"]) or sentinel,
+            ),
+        ):
+            # Non-CUDA device cleanly disables without touching NVLink checks.
+            self.assertIsNone(
+                msa_indexer_decode_cp.make_msa_v1_indexer_decode_cp(
+                    num_local_index_heads=2,
+                    max_rows=16,
+                    max_pages=64,
+                    qmul4_available=True,
+                    device="cpu",
+                )
+            )
+            self.assertEqual(seen_devices, [])
+
+            # Bare "cuda" string (as passed by ModelRunner.device) must resolve
+            # to an indexed torch.device("cuda", current_device).
+            cp = msa_indexer_decode_cp.make_msa_v1_indexer_decode_cp(
+                num_local_index_heads=2,
+                max_rows=16,
+                max_pages=64,
+                qmul4_available=True,
+                device="cuda",
+            )
+            self.assertIs(cp, sentinel)
+            self.assertEqual(
+                seen_devices,
+                [torch.device("cuda", 1), torch.device("cuda", 1)],
+            )
+
+
+class TestMsaIndexerDecodeCpBuckets(CustomTestCase):
+    def test_small_and_oversized_buckets_use_the_stock_indexer(self):
+        from sglang.srt.layers.attention.minimax_sparse_ops import (
+            msa_indexer_decode_cp,
+        )
+
+        cp = object.__new__(msa_indexer_decode_cp.MSAV1IndexerDecodeCP)
+        cp.max_pages, cp.max_rows = 64, 64
+        for batch_size, query_length in ((cp.min_batch_size - 1, 1), (16, 8)):
+            self.assertIsNone(
+                cp.new_plan(
+                    batch_size=batch_size,
+                    query_length=query_length,
+                    max_pages=64,
+                    num_valid_pages=None,
+                    full_scores=None,
+                )
+            )
 
 
 class _TilingGather:
