@@ -12,7 +12,12 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
-from sglang.srt.layers.nvlink_vocab_gather import vp_all_to_all_logits
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.nvlink_vocab_gather import (
+    vp_all_to_all_logits,
+    vp_group_verify_plan,
+)
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -60,6 +65,7 @@ from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
+    DraftBlockResult,
     make_next_draft_input,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
@@ -433,7 +439,31 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
-        self._lm_head_vp_group = get_lm_head_vp_group()
+        vp_group = get_lm_head_vp_group()
+        draft_lm_head = self.draft_model.lm_head
+        uses_vp_lm_head = (
+            vp_group is not None
+            and isinstance(draft_lm_head, VocabParallelEmbedding)
+            and draft_lm_head.tp_group is vp_group
+        )
+        self._lm_head_vp_group = vp_group if uses_vp_lm_head else None
+        parallel = get_parallel()
+        self._vp_spans_dp = (
+            self._lm_head_vp_group is not None
+            and parallel.attn_dp_size > 1
+            and self._lm_head_vp_group.world_size > parallel.attn_tp_size
+        )
+        if self._vp_spans_dp:
+            if parallel.attn_tp_size != 1:
+                raise ValueError(
+                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark "
+                    f"requires attn_tp_size == 1, got attn_tp_size={parallel.attn_tp_size}."
+                )
+            if not self._draft_is_moe:
+                raise ValueError(
+                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark "
+                    "requires an MoE draft model for DP idle participation."
+                )
         self._sharded_accept = (
             (is_hip() or self._lm_head_vp_group is not None)
             and not self._greedy_draft
@@ -602,6 +632,25 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
+        needs_full_target_logits_for_observers = bool(
+            envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+            or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+        )
+        if (
+            self._lm_head_vp_group is not None
+            and self._sharded_accept
+            and not self._verify_planner.is_compact_mode
+            and not self._verify_executor._block_verification
+            and not needs_full_target_logits_for_observers
+        ):
+            target_model = self.target_worker.model_runner.model
+            processors = [
+                module
+                for module in target_model.modules()
+                if isinstance(module, LogitsProcessor)
+            ]
+            if len(processors) == 1:
+                processors[0].enable_vp_sharded_verify()
 
         self._need_mamba_verify_commit = False
 
@@ -1079,17 +1128,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                     coordination_plan.apply(
                         batch, "target", rank, local_only=target_local_only
                     )
-                vp_sharded = (
-                    self._sharded_accept
-                    and self._lm_head_vp_group is not None
-                    and not self._verify_executor._block_verification
-                )
                 self._verify_executor.run_idle_participation(
                     batch=batch,
                     idle_layout=self._idle_verify_ragged_layout(batch),
-                    draft_sampler=self._draft_sampler if vp_sharded else None,
-                    markov_head=(self.draft_model.markov_head if vp_sharded else None),
-                    noise=self._proposer.noise if vp_sharded else None,
+                    draft_sampler=self._draft_sampler,
+                    markov_head=self.draft_model.markov_head,
+                    noise=self._proposer.noise,
+                    draft_bsg=self._proposer.last_vp_draft_bsg,
+                    greedy_draft=self._greedy_draft,
+                    sharded_accept=self._sharded_accept,
                 )
             return self._decode_idle_result(on_publish=on_publish)
 
@@ -1273,12 +1320,81 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
-        if (
-            self._lm_head_vp_group is not None
-            and logits_output.next_token_logits_vocab_shard is not None
-            and (
+        use_vp_sharded = False
+        if self._lm_head_vp_group is not None:
+            vp_group = self._lm_head_vp_group
+            shard = logits_output.next_token_logits_vocab_shard
+            if self._vp_spans_dp:
+                has_draft_vp = (
+                    draft_block.vp_stacked_bsg > 0
+                    and draft_block.corrected_logits is not None
+                )
+                if shard is not None or has_draft_vp:
+                    bsg = (
+                        logits_output.next_token_logits.shape[0]
+                        // (vp_group.world_size * self.verify_num_draft_tokens)
+                        if shard is not None
+                        else 0
+                    )
+                    local_can_vp_sharded = (
+                        shard is not None
+                        and self._sharded_accept
+                        and proposal.folded
+                        and draft_block.vp_stacked_bsg == bsg
+                        and not facts.edits_logits
+                        and not sampling_info.facts.all_greedy
+                        and not sampling_info.facts.any_greedy
+                        and not sampling_info.facts.truncates
+                        and not self._verify_executor._block_verification
+                        and not batch.return_logprob
+                        and sampling_info.sampling_mask_batch_indices is None
+                        and not run_compact
+                    )
+                    local_need_draft_fallback = (
+                        has_draft_vp and not sampling_info.facts.all_greedy
+                    )
+                    use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
+                        vp_group,
+                        can_vp_sharded=local_can_vp_sharded,
+                        need_draft_fallback=local_need_draft_fallback,
+                    )
+                    if not use_vp_sharded and shard is not None:
+                        logits_output.next_token_logits = vp_all_to_all_logits(
+                            vp_group,
+                            logits_output.next_token_logits,
+                            local_num_tokens=bs * self.verify_num_draft_tokens,
+                            max_num_tokens=bsg * self.verify_num_draft_tokens,
+                            vocab_size=shard.vocab_size,
+                        ).float()
+                        logits_output.next_token_logits_vocab_shard = None
+                    if gather_draft_fallback and has_draft_vp:
+                        draft_bsg = draft_block.vp_stacked_bsg
+                        draft_vocab = (
+                            shard.vocab_size
+                            if shard is not None
+                            else int(self.draft_model.lm_head.org_vocab_size)
+                        )
+                        draft_full = vp_all_to_all_logits(
+                            vp_group,
+                            draft_block.corrected_logits.reshape(
+                                vp_group.world_size * draft_bsg * self.gamma, -1
+                            ),
+                            local_num_tokens=bs * self.gamma,
+                            max_num_tokens=draft_bsg * self.gamma,
+                            vocab_size=draft_vocab,
+                        ).view(bs, self.gamma, draft_vocab)
+                        draft_block = DraftBlockResult(
+                            draft_tokens=draft_block.draft_tokens,
+                            corrected_logits=draft_full,
+                            greedy_mask=draft_block.greedy_mask,
+                            temperatures=draft_block.temperatures,
+                            greedy_draft=draft_block.greedy_draft,
+                            vocab_shard=None,
+                            noise=None,
+                            vp_stacked_bsg=0,
+                        )
+            elif shard is not None and (
                 not self._sharded_accept
-                or not proposal.folded
                 or facts.edits_logits
                 or sampling_info.facts.all_greedy
                 or sampling_info.facts.any_greedy
@@ -1286,21 +1402,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 or self._verify_executor._block_verification
                 or batch.return_logprob
                 or sampling_info.sampling_mask_batch_indices is not None
-            )
-        ):
-            shard = logits_output.next_token_logits_vocab_shard
-            vp_group = self._lm_head_vp_group
-            max_num_tokens = (
-                logits_output.next_token_logits.shape[0] // vp_group.world_size
-            )
-            logits_output.next_token_logits = vp_all_to_all_logits(
-                vp_group,
-                logits_output.next_token_logits,
-                local_num_tokens=bs * self.verify_num_draft_tokens,
-                max_num_tokens=max_num_tokens,
-                vocab_size=shard.vocab_size,
-            ).float()
-            logits_output.next_token_logits_vocab_shard = None
+                or run_compact
+            ):
+                logits_output.next_token_logits = vp_group.all_gather(
+                    logits_output.next_token_logits, dim=-1
+                )[:, : shard.vocab_size].float()
+                logits_output.next_token_logits_vocab_shard = None
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
@@ -1351,6 +1458,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
                 target_sharded=logits_output.next_token_logits_vocab_shard is not None,
+                vp_stacked_target=use_vp_sharded,
             )
         accept = verify.commit(accept, logits_output=logits_output)
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:

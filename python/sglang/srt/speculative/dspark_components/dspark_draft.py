@@ -19,7 +19,14 @@ from sglang.kernels.ops.speculative.dspark.markov_sample import (
 )
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.model_execution import in_draft_model_scope
+from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
+from sglang.srt.layers.nvlink_vocab_gather import (
+    pack_and_gather_draft_meta,
+    vp_all_to_all_logits,
+    vp_hidden_all_gather,
+)
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import (
@@ -27,6 +34,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -63,6 +71,8 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    # Non-zero when corrected_logits are rank-major VP-stacked [vp_size * bsg, gamma, Vs].
+    vp_stacked_bsg: int = 0
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -70,6 +80,7 @@ class DraftForwardResult(msgspec.Struct, frozen=True):
     raw_hidden: torch.Tensor
     draft_hidden_3d: torch.Tensor
     can_run_graph: bool
+    graph_bs: Optional[int] = None
 
 
 class DraftProposal(msgspec.Struct, frozen=True):
@@ -504,6 +515,26 @@ class DraftBlockProposer:
         self._dp_meta_device: Optional[torch.Tensor] = None
         self._dp_meta_copied: list = []
         self._dp_meta_slot = 0
+        self.last_vp_draft_bsg: int = 0
+
+    def _unfused_vp_group(self):
+        vp_group = get_lm_head_vp_group()
+        if vp_group is None:
+            return None
+        parallel = get_parallel()
+        if not (
+            parallel.attn_dp_size > 1 and vp_group.world_size > parallel.attn_tp_size
+        ):
+            return None
+        lm_head = self.draft_model.lm_head
+        if (
+            isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.tp_group is vp_group
+            and self.draft_model.markov_head is not None
+            and self.draft_model.markov_head.vocab_shard is not None
+        ):
+            return vp_group
+        return None
 
     @property
     def noise(self) -> DraftNoise:
@@ -558,14 +589,26 @@ class DraftBlockProposer:
             and fwd.can_run_graph
         ):
             folded = True
+            vp_stacked_bsg = (
+                int(fwd.graph_bs)
+                if (
+                    draft_sampler.vp_size > 1
+                    and not self._greedy_draft
+                    and fwd.graph_bs is not None
+                )
+                else 0
+            )
+            self.last_vp_draft_bsg = vp_stacked_bsg
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
                     None
                     if self._greedy_draft
                     else (
-                        draft_sampler.step_logits
-                        if draft_sampler.vp_size > 1
+                        draft_sampler.step_logits[
+                            : draft_sampler.vp_size * vp_stacked_bsg
+                        ]
+                        if vp_stacked_bsg > 0
                         else draft_sampler.step_logits[:bs]
                     )
                 ),
@@ -578,6 +621,7 @@ class DraftBlockProposer:
                     else None
                 ),
                 noise=self._noise if self._sharded_accept else None,
+                vp_stacked_bsg=vp_stacked_bsg,
             )
             if draft_sampler.acceptance_features_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
@@ -588,23 +632,35 @@ class DraftBlockProposer:
             if draft_sampler.verify_ids is not None:
                 verify_ids = draft_sampler.verify_ids[:bs]
         else:
-            with self._base_logits_context():
-                base_logits, confidence_features = self.draft_model.compute_base_logits(
-                    fwd.raw_hidden
+            self.last_vp_draft_bsg = 0
+            vp_group = self._unfused_vp_group()
+            if vp_group is not None:
+                draft_block, confidence_features = self._propose_unfused_vp(
+                    vp_group=vp_group,
+                    raw_hidden=fwd.raw_hidden,
+                    anchor_tokens=draft_block_ids[:, 0],
+                    sampling_info=sampling_info,
+                    bs=bs,
+                    device=device,
                 )
-                base_logits = base_logits.view(bs, self.gamma, -1)
-            draft_block = sample_draft_block(
-                base_logits=base_logits,
-                anchor_tokens=draft_block_ids[:, 0],
-                draft_hidden=fwd.draft_hidden_3d,
-                sampling_info=sampling_info,
-                markov_head=self.draft_model.markov_head,
-                noise=self._noise,
-                device=device,
-                tp_sync=self._tp_sync,
-                greedy_draft=self._greedy_draft,
-                sharded_accept=self._sharded_accept,
-            )
+            else:
+                with self._base_logits_context():
+                    base_logits, confidence_features = (
+                        self.draft_model.compute_base_logits(fwd.raw_hidden)
+                    )
+                    base_logits = base_logits.view(bs, self.gamma, -1)
+                draft_block = sample_draft_block(
+                    base_logits=base_logits,
+                    anchor_tokens=draft_block_ids[:, 0],
+                    draft_hidden=fwd.draft_hidden_3d,
+                    sampling_info=sampling_info,
+                    markov_head=self.draft_model.markov_head,
+                    noise=self._noise,
+                    device=device,
+                    tp_sync=self._tp_sync,
+                    greedy_draft=self._greedy_draft,
+                    sharded_accept=self._sharded_accept,
+                )
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(
                     logits=draft_block.corrected_logits,
@@ -633,7 +689,129 @@ class DraftBlockProposer:
             verify_ids=verify_ids,
         )
 
+    def _propose_unfused_vp(
+        self,
+        *,
+        vp_group,
+        raw_hidden: Optional[torch.Tensor],
+        anchor_tokens: Optional[torch.Tensor],
+        sampling_info,
+        bs: int,
+        device,
+    ) -> tuple[Optional[DraftBlockResult], Optional[torch.Tensor]]:
+        dev = raw_hidden.device if raw_hidden is not None else torch.device(device)
+        bs_t = torch.tensor([bs], dtype=torch.int64, device=dev)
+        max_bs = int(vp_group.all_gather(bs_t, dim=0).max().item())
+        if max_bs == 0:
+            return None, None
+        if raw_hidden is not None:
+            trailing_shape = raw_hidden.shape[1:]
+            hidden_dtype = raw_hidden.dtype
+        else:
+            hidden_size = int(self.draft_model.lm_head.weight.shape[1])
+            if (
+                hasattr(self.draft_model, "hc_pre_from_prev_sublayer")
+                and not self.draft_model.hc_pre_from_prev_sublayer
+            ):
+                trailing_shape = (int(self.draft_model.hc_mult), hidden_size)
+            else:
+                trailing_shape = (hidden_size,)
+            hidden_dtype = self.draft_model_runner.dtype
+        if bs < max_bs:
+            padded_hidden = torch.zeros(
+                (max_bs * self.gamma, *trailing_shape), dtype=hidden_dtype, device=dev
+            )
+            padded_anchors = torch.zeros((max_bs,), dtype=torch.int64, device=dev)
+            padded_step_temps = torch.zeros((max_bs,), dtype=torch.float32, device=dev)
+            params = None
+            if bs > 0:
+                assert raw_hidden is not None and anchor_tokens is not None
+                padded_hidden[: bs * self.gamma].copy_(raw_hidden)
+                padded_anchors[:bs].copy_(anchor_tokens)
+                params = resolve_draft_params(
+                    sampling_info=sampling_info, bs=bs, device=dev
+                )
+                padded_step_temps[:bs].copy_(params.step_temperatures)
+        else:
+            assert raw_hidden is not None and anchor_tokens is not None
+            padded_hidden = raw_hidden.contiguous()
+            padded_anchors = anchor_tokens
+            params = resolve_draft_params(
+                sampling_info=sampling_info, bs=bs, device=dev
+            )
+            padded_step_temps = params.step_temperatures
+
+        vp_size = vp_group.world_size
+        vp_rank = vp_group.rank_in_group
+        vp_bs = vp_size * max_bs
+        vp_hidden = vp_hidden_all_gather(vp_group, padded_hidden)
+        shard = self.draft_model.markov_head.vocab_shard
+        vp_anchors, vp_temps = pack_and_gather_draft_meta(
+            shard.gather.gather_stacked,
+            padded_anchors,
+            padded_step_temps,
+            max_bs,
+        )
+        with self._base_logits_context():
+            vp_base_logits, vp_conf = self.draft_model.compute_base_logits(vp_hidden)
+            vp_base_logits = vp_base_logits.view(vp_bs, self.gamma, -1)
+        vp_tokens, vp_step_logits = draft_markov_block(
+            markov_head=self.draft_model.markov_head,
+            base_logits=vp_base_logits,
+            anchor_tokens=vp_anchors,
+            draft_hidden=None,
+            step_temperatures=vp_temps,
+            noise=self._noise,
+            tp_sync=self._tp_sync,
+            greedy_draft=self._greedy_draft,
+            sharded_accept=self._sharded_accept,
+        )
+        corrected_logits: Optional[torch.Tensor] = None
+        if not self._greedy_draft and vp_step_logits is not None:
+            if self._sharded_accept:
+                vocab_size = int(self.draft_model.lm_head.org_vocab_size)
+                full_logits = vp_all_to_all_logits(
+                    vp_group,
+                    vp_step_logits.reshape(vp_bs * self.gamma, -1),
+                    local_num_tokens=bs * self.gamma,
+                    max_num_tokens=max_bs * self.gamma,
+                    vocab_size=vocab_size,
+                )
+                if bs > 0:
+                    corrected_logits = expect(
+                        _DRAFT_STEP_LOGITS,
+                        full_logits.view(bs, self.gamma, vocab_size),
+                    )
+            elif bs > 0:
+                start = vp_rank * max_bs
+                corrected_logits = expect(
+                    _DRAFT_STEP_LOGITS, vp_step_logits[start : start + bs]
+                )
+        if bs == 0:
+            return None, None
+        start = vp_rank * max_bs
+        draft_tokens = vp_tokens[start : start + bs]
+        conf_start = start * self.gamma
+        confidence_features = (
+            vp_conf[conf_start : conf_start + bs * self.gamma]
+            if vp_conf is not None
+            else None
+        )
+        return (
+            DraftBlockResult(
+                draft_tokens=draft_tokens,
+                corrected_logits=corrected_logits,
+                greedy_mask=params.greedy_mask,
+                temperatures=params.temperatures,
+                greedy_draft=self._greedy_draft,
+                vocab_shard=None,
+                noise=None,
+            ),
+            confidence_features,
+        )
+
     def run_idle_participation(self, batch: ScheduleBatch) -> None:
+        self.last_vp_draft_bsg = 0
         if not self._dp_moe_sync or batch.global_num_tokens is None:
             return
         if self._draft_sampler is not None and self._draft_sampler.vp_size > 1:
@@ -659,7 +837,35 @@ class DraftBlockProposer:
         self.draft_model_runner.runner_ids.bind_own_plan(idle_batch)
         self._fill_dp_moe_sync_metadata(idle_batch, batch)
         with torch.inference_mode():
-            self.draft_model_runner.forward(idle_batch)
+            draft_out = self.draft_model_runner.forward(idle_batch)
+        folded = (
+            envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
+            and self._draft_sampler is not None
+            and draft_out.can_run_graph
+        )
+        if folded:
+            if self._draft_sampler.vp_size > 1 and not self._greedy_draft:
+                graph_runner = self.draft_model_runner.decode_cuda_graph_runner
+                self.last_vp_draft_bsg = (
+                    int(graph_runner.bs) if graph_runner is not None else 0
+                )
+        else:
+            vp_group = self._unfused_vp_group()
+            if vp_group is not None:
+                idle_hidden = (
+                    draft_out.logits_output.hidden_states
+                    if draft_out.logits_output is not None
+                    else None
+                )
+                with torch.inference_mode():
+                    self._propose_unfused_vp(
+                        vp_group=vp_group,
+                        raw_hidden=idle_hidden,
+                        anchor_tokens=None,
+                        sampling_info=None,
+                        bs=0,
+                        device=device,
+                    )
 
     def draft_block_ids_view(self, *, bs: int, device) -> torch.Tensor:
         """The ``[bs, query_token_num]`` draft input ids: mask tokens past column 0."""
@@ -786,6 +992,11 @@ class DraftBlockProposer:
             raw_hidden=model_hidden,
             draft_hidden_3d=draft_hidden_3d,
             can_run_graph=draft_out.can_run_graph,
+            graph_bs=(
+                int(graph_runner.bs)
+                if draft_out.can_run_graph and graph_runner is not None
+                else None
+            ),
         )
 
     def _fill_dp_moe_sync_metadata(

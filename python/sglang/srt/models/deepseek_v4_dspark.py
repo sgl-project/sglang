@@ -541,7 +541,7 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             shard_group,
             local_width=per_partition,
             prefer_nvlink=self._is_dsv41
-            and (is_vp or envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get()),
+            and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             symm_rows=0 if is_vp else None,
         )
         if shard_group.rank == 0:
@@ -896,7 +896,29 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         if self.lm_head is not None:
+            self._validate_lm_head_vp_support(self.lm_head)
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
+
+    def _validate_lm_head_vp_support(self, lm_head: nn.Module) -> None:
+        vp_group = get_lm_head_vp_group()
+        if (
+            vp_group is None
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or lm_head.tp_group is not vp_group
+        ):
+            return
+        parallel = get_parallel()
+        if parallel.attn_dp_size > 1 and vp_group.world_size > parallel.attn_tp_size:
+            if parallel.attn_tp_size != 1:
+                raise ValueError(
+                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark "
+                    f"requires attn_tp_size == 1, got attn_tp_size={parallel.attn_tp_size}."
+                )
+            if not self._opt_markov_w2_tp_shard:
+                raise ValueError(
+                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark "
+                    "requires SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD=1."
+                )
 
     @property
     def enable_confidence_head(self) -> bool:
@@ -906,6 +928,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
+            self._validate_lm_head_vp_support(lm_head)
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)

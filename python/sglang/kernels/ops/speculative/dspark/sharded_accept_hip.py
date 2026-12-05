@@ -131,6 +131,7 @@ def _accept_kernel(
     WORLD_P2: tl.constexpr,
     HAS_CUTOFF: tl.constexpr,
     HAS_SIM: tl.constexpr,
+    SIM_LEN_PER_ROW: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """
@@ -171,7 +172,8 @@ def _accept_kernel(
     ok = (q_x > 0.0) & (tl.uint_to_uniform_float(u) * q_x < p_x)
     accepted = tl.min(tl.where((slot < SLOTS - 1) & ~ok, slot, SLOTS - 1), 0)
     if HAS_SIM:
-        accepted = tl.load(SIM_LEN).to(tl.int32)
+        sim_ptr = SIM_LEN + b if SIM_LEN_PER_ROW else SIM_LEN
+        accepted = tl.load(sim_ptr).to(tl.int32)
     capped = accepted
     if HAS_CUTOFF:
         capped = tl.minimum(accepted, tl.load(VERIFY_LENS + b).to(tl.int32) - 1)
@@ -275,6 +277,15 @@ def accept_sampling_sharded(
     stats = gather_stacked(stats)
     world = stats.shape[0] // (bs * slots)
 
+    sim_len_per_row = (
+        simulated_num_correct_drafts is not None
+        and simulated_num_correct_drafts.numel() > 1
+    )
+    if sim_len_per_row:
+        assert (
+            simulated_num_correct_drafts.is_contiguous()
+            and simulated_num_correct_drafts.shape[0] >= bs
+        )
     # Rows: (correct_len, cap_trim_lens, bonus token_id if capped else -1)
     lens = torch.empty((3, bs), dtype=torch.int32, device=device)
     # Per vocab block: (max key, token_id)
@@ -309,6 +320,7 @@ def accept_sampling_sharded(
         triton.next_power_of_2(world),
         verify_lens is not None,
         simulated_num_correct_drafts is not None,
+        sim_len_per_row,
         _BLOCK,
         num_warps=8,
     )

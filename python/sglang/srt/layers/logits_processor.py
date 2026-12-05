@@ -609,6 +609,7 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        self.vp_sharded_verify = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -663,6 +664,10 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_vp_sharded_verify(self) -> None:
+        """Opt in a verify consumer that handles LM-head VP vocab-shard outputs."""
+        self.vp_sharded_verify = self.lm_head_vp_group is not None
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -923,21 +928,29 @@ class LogitsProcessor(nn.Module):
         last_hidden_states_to_store: Optional[torch.Tensor],
     ) -> Optional[LogitsProcessorOutput]:
         if not (
-            self._is_lm_head_vp(lm_head)
+            self.vp_sharded_verify
+            and self._is_lm_head_vp(lm_head)
             and logits_metadata.forward_mode.is_target_verify()
             and self.final_logit_softcapping is None
             and lm_head.shard_indices.num_added_elements_padded == 0
-            and (
-                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-                or logits_metadata.global_num_tokens_for_logprob_cpu is None
-            )
         ):
             return None
         from sglang.srt.speculative.sharded_verify import VocabShard
 
-        gathered_hidden = vp_hidden_all_gather(self.lm_head_vp_group, pruned_states)
-        shard_logits = self._compute_lm_head(gathered_hidden, lm_head)
-        apply_logit_scale(shard_logits, self.logit_scale)
+        if self._vp_spans_dp_replicas():
+            if not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            ):
+                return None
+            from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+
+            if not require_mlp_tp_gather():
+                return None
+            lm_input = vp_hidden_all_gather(self.lm_head_vp_group, pruned_states)
+        else:
+            lm_input = pruned_states
+
+        shard_logits = self._get_shard_logits(lm_input, lm_head, logits_metadata)
         indices = lm_head.shard_indices
         return LogitsProcessorOutput(
             next_token_logits=shard_logits,

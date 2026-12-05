@@ -43,6 +43,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.nvlink_vocab_gather import (
     pack_and_gather_verify_meta,
     vp_all_to_all_logits,
+    vp_group_verify_plan,
 )
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
@@ -51,6 +52,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -196,6 +198,7 @@ class TargetVerifyExecutor:
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
         target_sharded: bool = False,
+        vp_stacked_target: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -219,6 +222,7 @@ class TargetVerifyExecutor:
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
             target_sharded=target_sharded,
+            vp_stacked_target=vp_stacked_target,
             simulated_num_correct_drafts=(
                 self._simulated_num_correct_drafts if target_sharded else None
             ),
@@ -270,6 +274,9 @@ class TargetVerifyExecutor:
         draft_sampler=None,
         markov_head=None,
         noise=None,
+        draft_bsg: int = 0,
+        greedy_draft: bool = False,
+        sharded_accept: bool = False,
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
@@ -316,27 +323,54 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
-        logits_output = target_out.logits_output if target_out is not None else None
-        if logits_output is None or logits_output.next_token_logits_vocab_shard is None:
-            return
         vp_group = get_lm_head_vp_group()
-        if vp_group is None:
+        parallel = get_parallel()
+        if vp_group is None or not (
+            parallel.attn_dp_size > 1 and vp_group.world_size > parallel.attn_tp_size
+        ):
             return
         vp_size = vp_group.world_size
-        target_logits = logits_output.next_token_logits
-        if draft_sampler is not None and markov_head is not None and noise is not None:
-            slots = self.verify_num_draft_tokens
-            bsg = target_logits.shape[0] // (vp_size * slots)
+        logits_output = target_out.logits_output if target_out is not None else None
+        shard_meta = (
+            logits_output.next_token_logits_vocab_shard
+            if logits_output is not None
+            else None
+        )
+        has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
+        if shard_meta is None and not has_draft_vp:
+            return
+        slots = self.verify_num_draft_tokens
+        bsg = (
+            logits_output.next_token_logits.shape[0] // (vp_size * slots)
+            if shard_meta is not None
+            else 0
+        )
+        local_can_vp_sharded = (
+            shard_meta is not None
+            and sharded_accept
+            and draft_sampler is not None
+            and markov_head is not None
+            and noise is not None
+            and not self._block_verification
+            and draft_bsg == bsg
+        )
+        use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
+            vp_group,
+            can_vp_sharded=local_can_vp_sharded,
+            need_draft_fallback=False,
+        )
+        if use_vp_sharded:
             shard = markov_head.vocab_shard
-            vp_cands, vp_temps = pack_and_gather_verify_meta(
+            vp_cands, vp_temps, vp_sim_lens = pack_and_gather_verify_meta(
                 shard.gather.gather_stacked,
                 bsg=bsg,
                 slots=slots,
                 device=device,
+                has_sim_len=self._simulated_num_correct_drafts is not None,
             )
             accept_sampling_sharded(
                 candidates=vp_cands,
-                target_logits=target_logits,
+                target_logits=logits_output.next_token_logits,
                 draft_logits=draft_sampler.step_logits[: vp_size * bsg],
                 temperatures=vp_temps,
                 vocab_start=shard.start,
@@ -345,15 +379,34 @@ class TargetVerifyExecutor:
                 key=noise.key,
                 offset=noise.offset,
                 target_sharded=True,
-                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+                simulated_num_correct_drafts=vp_sim_lens,
             )
-        else:
+            return
+        vocab_size: Optional[int] = (
+            shard_meta.vocab_size if shard_meta is not None else None
+        )
+        if shard_meta is not None:
             vp_all_to_all_logits(
                 vp_group,
-                target_logits,
+                logits_output.next_token_logits,
                 local_num_tokens=0,
-                max_num_tokens=target_logits.shape[0] // vp_size,
-                vocab_size=logits_output.next_token_logits_vocab_shard.vocab_size,
+                max_num_tokens=bsg * slots,
+                vocab_size=vocab_size,
+            )
+        if gather_draft_fallback and has_draft_vp:
+            draft_vocab = (
+                vocab_size
+                if vocab_size is not None
+                else int(draft_sampler.model.lm_head.org_vocab_size)
+            )
+            vp_all_to_all_logits(
+                vp_group,
+                draft_sampler.step_logits[: vp_size * draft_bsg].reshape(
+                    vp_size * draft_bsg * self.gamma, -1
+                ),
+                local_num_tokens=0,
+                max_num_tokens=draft_bsg * self.gamma,
+                vocab_size=draft_vocab,
             )
 
     def run_non_compact(
@@ -1395,6 +1448,7 @@ def accept_draft_tokens(
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     target_sharded: bool = False,
+    vp_stacked_target: bool = False,
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
@@ -1410,19 +1464,22 @@ def accept_draft_tokens(
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
-        vp_group = get_lm_head_vp_group() if target_sharded else None
+        vp_group = (
+            get_lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
+        )
         if vp_group is not None:
             vp_size = vp_group.world_size
             vp_rank = vp_group.rank_in_group
             bs, slots = candidates.shape
             bsg = target_logits.shape[0] // (vp_size * slots)
-            vp_cands, vp_temps = pack_and_gather_verify_meta(
+            vp_cands, vp_temps, vp_sim_lens = pack_and_gather_verify_meta(
                 shard.gather.gather_stacked,
                 bsg=bsg,
                 slots=slots,
                 device=candidates.device,
                 candidates=candidates,
                 temperatures=draft_block.temperatures,
+                simulated_num_correct_drafts=simulated_num_correct_drafts,
             )
             vp_len, vp_bonus, vp_trim = accept_sampling_sharded(
                 candidates=vp_cands,
@@ -1435,7 +1492,7 @@ def accept_draft_tokens(
                 key=draft_block.noise.key,
                 offset=draft_block.noise.offset,
                 target_sharded=True,
-                simulated_num_correct_drafts=simulated_num_correct_drafts,
+                simulated_num_correct_drafts=vp_sim_lens,
             )
             start = vp_rank * bsg
             local_len = vp_len[start : start + bs]
