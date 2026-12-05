@@ -1475,44 +1475,84 @@ def test_stage_exit_does_not_keep_unused_same_stage_expert(
     assert manager._use_key(uses["transformer_2"]) not in manager._prefetched_use_keys
 
 
+class _SimulatedDeviceModule(torch.nn.Module):
+    def __init__(self, device_type: str = "cpu") -> None:
+        super().__init__()
+        self.device_type = device_type
+
+    def parameters(self, recurse: bool = True):
+        yield SimpleNamespace(device=torch.device(self.device_type))
+
+
+class _SimulatedMpsOffloadStrategy:
+    def prepare_for_use(self, module, use, state) -> None:
+        module.device_type = "mps"
+
+    def wait_for_use(self, module, use, state) -> None:
+        pass
+
+    def prefetch_for_use(self, module, use, state) -> bool:
+        return False
+
+    def finish_use(self, module, use, state) -> None:
+        module.device_type = "cpu"
+
+    def finish_request(self, module, use, state, *, preferred: bool) -> None:
+        module.device_type = "cpu"
+
+
 def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
-    module = torch.nn.Linear(2, 2)
+    from sglang.multimodal_gen.runtime.managers.memory_managers import (
+        component_manager as component_manager_mod,
+    )
+    from sglang.multimodal_gen.runtime.platforms.mps import MpsPlatform
+
+    mps_platform = MpsPlatform()
+    monkeypatch.setattr(mps_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(mps_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(component_manager_mod, "current_platform", mps_platform)
+
+    module = _SimulatedDeviceModule("cpu")
     use = ComponentUse("decode", "vae", memory_intensive=True)
+    stage = _Stage(use)
+    strategy = _SimulatedMpsOffloadStrategy()
     pipeline = SimpleNamespace(
         modules={"vae": module},
-        _stage_name_mapping={},
-        component_residency_strategies={},
+        _stage_name_mapping={"decode": stage},
+        component_residency_strategies={"vae": strategy},
     )
-    manager = ComponentResidencyManager(pipeline, _server_args())
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.refresh_pipeline(pipeline)
 
     empty_calls = []
     mps_like_module = SimpleNamespace(
         is_available=lambda: True,
         empty_cache=lambda: empty_calls.append("mps"),
     )
-    monkeypatch.setattr(current_platform, "is_mps", lambda: True)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
-    monkeypatch.setattr(current_platform, "is_npu", lambda: False)
-    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
     monkeypatch.setattr(torch, "get_device_module", lambda: mps_like_module)
 
-    manager.finish_request()
+    batch = SimpleNamespace(is_warmup=False)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_use(use)
+    assert manager._module_on_supported_device(module)
+    assert empty_calls == []
+
+    manager.end_use(use)
+    assert not manager._module_on_supported_device(module)
     assert empty_calls == ["mps"]
 
-    monkeypatch.setattr(
-        current_platform, "is_device_type", lambda device_type: device_type == "cpu"
-    )
-    assert manager._module_on_supported_device(module)
-    monkeypatch.setattr(
-        current_platform, "is_device_type", lambda device_type: device_type == "mps"
-    )
-    manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
+    manager.finish_request()
     assert empty_calls == ["mps", "mps"]
 
     # CPU-only hosts return torch.cpu (is_available() is True, no empty_cache).
     monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_use(use)
+    assert manager._module_on_supported_device(module)
+    manager.end_use(use)
+    assert not manager._module_on_supported_device(module)
     manager.finish_request()
-    manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
     assert empty_calls == ["mps", "mps"]
