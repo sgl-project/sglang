@@ -16,7 +16,7 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestGetLocalSliceBackendBranch(CustomTestCase):
@@ -206,7 +206,9 @@ class TestOutputRankHostCache(CustomTestCase):
             mock.patch.object(
                 re_mod,
                 "get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=8),
+                return_value=SimpleNamespace(
+                    chunked_prefill_size=8, launches_before_result=False
+                ),
             ),
             mock.patch.object(
                 re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)

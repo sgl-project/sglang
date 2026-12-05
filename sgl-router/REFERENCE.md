@@ -552,6 +552,20 @@ well, and its response carries prefill's `meta_info.input_token_logprobs` ahead
 of decode's, since only prefill computed the prompt. A streamed, batch, or
 `n > 1` request returns decode's logprobs alone.
 
+For a buffered PD request with `return_routed_experts: true`, the router
+returns the prompt's expert IDs from prefill and the generated-token IDs from
+decode in `meta_info.routed_experts`. Each sample in a batch uses its own
+prompt length. `routed_experts_start_len` skips the same initial prompt
+positions as on a plain worker, and `-1` keeps the last prompt row only; a
+flag or start value the router cannot read as a bool or an integer is forwarded
+without a merge. A buffered `/v1/completions` or
+`/v1/chat/completions` with `n` of 1 gets the same merge in
+`sglext.routed_experts`; with `n > 1` the engine keeps one sample's tensor and
+the router returns decode's response as is. A chat request with
+`return_meta_info: true` gets the merge in `choices[0].meta_info.routed_experts`
+instead, whose raw `prompt_tokens` also pairs the rows of an adapter that
+under-reports `usage.prompt_tokens`.
+
 ## OpenAI over /generate
 
 `/v1/completions` and `/v1/chat/completions` behave as the engine's own routes,
@@ -580,6 +594,12 @@ The router reads the model's `config.json` and `generation_config.json` beside
 path should point into the model's directory. Engine env vars that change the
 layer (`SGLANG_TOOL_STRICT_LEVEL`, `SGLANG_FORWARD_UNKNOWN_TOOLS`) are taken as
 unset. `sgl_router_openai_route_total` counts each outcome.
+
+Use `--strict-openai-lowering` to send generation requests only to a worker's `/generate`.
+For a request the router cannot lower, it returns HTTP 400 with
+`openai_lowering_failed` and the lowering reason. It returns 503 while
+the workers have no common OpenAI settings. This also applies to
+`/v1/messages` and `/v1/responses`, which the router converts to chat.
 
 ## Embeddings
 

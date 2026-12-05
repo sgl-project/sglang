@@ -20,7 +20,7 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRT_DIR = _REPO_ROOT / "python" / "sglang" / "srt"
@@ -64,7 +64,7 @@ _UNO_DECODE = (
 )
 _RESOLVE = (
     "managers/scheduler_components/batch_result_processor.py",
-    "SchedulerBatchResultProcessor._resolve_spec_v2_tokens",
+    "SchedulerBatchResultProcessor._settle_spec_v2_verify",
 )
 _SS = "session/streaming_session.py"
 _OWNER_SITES = {
