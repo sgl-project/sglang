@@ -121,7 +121,16 @@ def apply_npu_image_preprocess_patches(processor) -> None:
 
 
 def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
-    """Per-image token counts from the HF processor's own helper."""
+    """Per-image token counts from the HF processor's own helper.
+
+    Raises:
+        NotImplementedError: if the processor does not implement the
+            transformers ``_get_num_multimodal_tokens`` convention (e.g. a
+            remote-code processor such as ``Qwen4VLProcessor``). Callers that
+            can fall back to the processor's own ``input_ids`` should catch
+            this and skip the retokenize-avoidance rebuild instead of
+            treating it as a failure.
+    """
     assert images is not None
     image_sizes = [
         (
@@ -131,7 +140,14 @@ def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
         )
         for image in images
     ]
-    num_image_tokens = processor._get_num_multimodal_tokens(
+    get_num_multimodal_tokens = getattr(processor, "_get_num_multimodal_tokens", None)
+    if get_num_multimodal_tokens is None:
+        raise NotImplementedError(
+            f"{type(processor).__name__} does not implement "
+            "'_get_num_multimodal_tokens', so image token counts cannot be "
+            "resolved without re-tokenizing"
+        )
+    num_image_tokens = get_num_multimodal_tokens(
         image_sizes=image_sizes
     ).num_image_tokens
     return [int(count) for count in num_image_tokens]

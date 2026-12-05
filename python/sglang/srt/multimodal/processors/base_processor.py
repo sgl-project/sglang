@@ -1332,6 +1332,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         VLM processors, e.g. Qwen-VL, Gemma3, GLM4V). Models whose processor
         does not implement it (e.g. Kimi) override this method.
 
+        Raises:
+            NotImplementedError: if the underlying processor does not
+                implement ``_get_num_multimodal_tokens`` (e.g. a remote-code
+                processor such as ``Qwen4VLProcessor``).
+
         """
         return resolve_hf_image_token_counts(self._processor, images)
 
@@ -1464,6 +1469,18 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                             image_placeholder_token_id,
                         ),
                         dtype=input_ids.dtype,
+                    )
+                except NotImplementedError:
+                    # The processor (e.g. a remote-code processor such as
+                    # Qwen4VLProcessor) does not implement the
+                    # `_get_num_multimodal_tokens` convention, so the
+                    # retokenize-avoidance rebuild is unavailable. Keep the
+                    # HF processor's own input_ids without logging a
+                    # fallback warning: there is no token drift to warn
+                    # about, only an unsupported optimization.
+                    logger.debug(
+                        "Skipping retokenize-avoidance rebuild: processor "
+                        "does not implement '_get_num_multimodal_tokens'."
                     )
                 except Exception as e:
                     logger.warning(
