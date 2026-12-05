@@ -306,7 +306,45 @@ def collect_model_override_declarations(
             declared = _invoke_provider(fn, server_args, hf_config)
             if declared:
                 declarations.append((fn.__qualname__, dict(declared)))
-    return declarations
+    return _drop_bf16_only_defaults_for_float16(declarations, server_args, hf_config)
+
+
+# Model-declared backend defaults whose kernels are BF16 (or FP8) only.
+_BF16_ONLY_BACKEND_DEFAULTS = {
+    "moe_runner_backend": "flashinfer_trtllm",
+    "attention_backend": "trtllm_mla",
+}
+
+
+def _drop_bf16_only_defaults_for_float16(
+    declarations: List[Tuple[str, Dict[str, Any]]], server_args: Any, hf_config: Any
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Keep a float16 model off the BF16-only backends a model override defaults to.
+
+    The defaults are tuned for BF16/FP8 checkpoints; under ``--dtype float16``
+    the TensorRT-LLM MoE and MLA kernels reject float16 activations at the
+    first forward, so the model keeps the generic backend selection instead.
+    """
+    if not any(
+        decl.get(key) == value
+        for _, decl in declarations
+        for key, value in _BF16_ONLY_BACKEND_DEFAULTS.items()
+    ) or not _serves_float16(hf_config, server_args):
+        return declarations
+    kept = []
+    for source, decl in declarations:
+        for key, value in _BF16_ONLY_BACKEND_DEFAULTS.items():
+            if decl.get(key) == value:
+                logger.info(
+                    "Skip the %s=%s default from %s: its kernels do not support float16.",
+                    key,
+                    value,
+                    source,
+                )
+                del decl[key]
+        if decl:
+            kept.append((source, decl))
+    return kept
 
 
 # Importing the package is what registers the per-model declarations.
@@ -924,6 +962,15 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
 )
 
 
+def _serves_float16(hf_config: Any, view: Any) -> bool:
+    """Whether the model loads in float16, the dtype ModelConfig resolves."""
+    import torch
+
+    from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+    return _get_and_verify_dtype(hf_config, view.dtype) == torch.float16
+
+
 @register_post_process
 def _deepseek_moe_quant_resolution(view: Any) -> dict:
     """Resolve DeepSeek MoE quantization after DSA has read the input quantization."""
@@ -985,6 +1032,8 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
                 or is_kimi_k2_k25_thinking_int4
                 or quantization is None
             )
+            # The trtllm MoE kernels take BF16 activations only.
+            and not _serves_float16(hf_config, view)
         ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             if is_kimi_k2_k25_thinking_int4:
@@ -1481,6 +1530,11 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
         if view.kv_cache_dtype not in ["fp8_e4m3", "bf16", "auto"]:
             raise ValueError(
                 "TensorRT-LLM MLA backend only supports kv-cache-dtype of fp8_e4m3, bf16, or auto."
+            )
+        if view.dtype in ("float16", "half"):
+            raise ValueError(
+                "TensorRT-LLM MLA backend does not support --dtype float16; use "
+                "--dtype bfloat16 or another attention backend."
             )
     return {}
 
