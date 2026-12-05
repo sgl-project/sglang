@@ -94,6 +94,11 @@ jobs:
               # SRT imports this operator in beam.py and models/utils.py.
               - "python/sglang/kernels/ops/diffusion/{__init__,rope/__init__,rope/qknorm_rope_jit}.py"
               - "python/sglang/kernels/jit/csrc/diffusion/qknorm_rope.cuh"
+            # python/sglang/cli/_commands/ is generated from the Cookbook and only read by a CPU
+            # test, so it is listed under server_args_docs instead.
+            cli_source: &cli_source
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
             main_package:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-*.yml"
@@ -101,7 +106,8 @@ jobs:
               - ".github/actions/**"
               - "python/pyproject.toml"
               - "python/setup.py"
-              - "python/sglang/!(multimodal_gen|kernels)/**/!(*.md)"
+              - "python/sglang/!(multimodal_gen|kernels|cli)/**/!(*.md)"
+              - *cli_source
               - "python/sglang/kernels/{,ops/,jit/,jit/csrc/}!(*.md)"
               - "python/sglang/kernels/!(aot|ops|jit)/**/!(*.md)"
               - "python/sglang/kernels/jit/!(csrc)/**/!(*.md)"
@@ -124,10 +130,12 @@ jobs:
               - "rust/sglang-processor/**"
               - "rust/Cargo.lock"
             server_args_docs:
-              # Only the CPU stage reads this: test_server_args_docs_coverage.py diffs these
-              # against the CLI, and main_package would gate every GPU stage.
+              # Files only CPU tests read; main_package would gate every GPU stage.
+              # test_server_args_docs_coverage.py diffs these against the CLI.
               - "docs/docs/advanced_features/server_arguments.mdx"
               - "docs/docs/advanced_features/server_arguments_undocumented.txt"
+              # test_serve_backends.py parses the generated Cookbook commands.
+              - "python/sglang/cli/_commands/**"
             simulator:
               - ".github/workflows/pr-test-extra.yml"
               - ".github/workflows/_pr-test-simulator-cpu.yml"
@@ -152,7 +160,7 @@ jobs:
               - *diffusion_kernel_paths
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
-              - "python/sglang/cli/**"
+              - *cli_source
             # the server suites do not import agent skills or the ComfyUI plugin
             multimodal_gen_server:
               - ".github/actions/**"
@@ -178,7 +186,7 @@ jobs:
               - *diffusion_kernel_paths
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
-              - "python/sglang/cli/**"
+              - *cli_source
             diffusion_sm103:
               - ".github/workflows/{pr-test*,_pr-test*,_diffusion*}.yml"
               - ".github/actions/**"
