@@ -1535,10 +1535,6 @@ class _NoStep:
         pass
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def _embedding_stub(cls, weight, method=None, tp_size=1):
     """A ``cls`` (VocabParallelEmbedding or ParallelLMHead) holding ``weight``, built without
     its constructor (which needs the parallel groups)."""
@@ -1931,6 +1927,35 @@ class TestHostEmbedding(CustomTestCase):
 class TestHostEmbeddingBudget(CustomTestCase):
     """The input embedding's share of the experts' host budget (disk-tier flags)."""
 
+    def test_embedding_reserve_leaves_enough_expert_rows_for_a_wave(self):
+        """Two layers need four bytes for two one-byte slots each. The table can
+        use only the fifth byte, even if its planned size exceeds the budget."""
+        for budget, table, reserved in ((4, 1, 0), (4, 9, 0), (5, 1, 1)):
+            ctx = disk_tier.ModelContext()
+            with (
+                self.subTest(budget=budget, table=table),
+                patch.object(disk_tier, "_MODEL", ctx),
+                patch(_PLANNED_TABLE, return_value=table),
+                patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(
+                            paged_experts_host_memory_gb=budget / (1 << 30)
+                        )
+                    ),
+                ),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(num_hidden_layers=2),
+                ),
+                patch.object(disk_tier.platform, "machine", return_value="x86_64"),
+                patch.object(disk_tier, "_check_replayable"),
+            ):
+                layout = {"w": ((1,), torch.uint8)}
+                self.assertEqual(disk_tier.host_rows(layout, 6, 2, True, 0), 2)
+                self.assertEqual(ctx.embedding_reserved, reserved)
+                self.assertEqual(ctx.budget_bytes, budget - reserved)
+
     def test_unset_budget_pins_every_expert_that_fits(self):
         """Unset, every expert is pinned while they fit what is available (as without the
         disk tier), and only experts that would not fit go to disk, with the reserve kept;
@@ -2008,3 +2033,7 @@ class TestHostEmbeddingBudget(CustomTestCase):
                     self.assertEqual(disk_tier.host_rows(large, E, K, True, 1), E)
                     self.assertTrue(model.embedding_stays)
                     self.assertEqual(model.embedding_reserved, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

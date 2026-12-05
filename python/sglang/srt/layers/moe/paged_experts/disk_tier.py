@@ -117,7 +117,9 @@ def host_memory_budget_bytes(need_bytes: int) -> Optional[int]:
                 "budget for the disk tier; set --paged-experts-host-memory-gb"
             ) from e
         slack = HICACHE_HOST_MEMORY_RESERVE_BYTES
-    if table and budget - table + slack < need_bytes <= budget + slack:
+    if table and (
+        table > budget or budget - table + slack < need_bytes <= budget + slack
+    ):
         current_model().embedding_stays = True
         table = 0
     budget -= table
@@ -203,9 +205,16 @@ def host_rows(
     if layer_id is not None and layer_id < model.token_routed:
         return num_experts
     shared = model.budget_bytes - model.token_routed * num_experts * per_expert
-    rows = min(
-        num_experts, shared // (num_layers - model.token_routed) // max(1, per_expert)
-    )
+    bytes_per_row = (num_layers - model.token_routed) * max(1, per_expert)
+    disk_supported = platform.machine() in ("x86_64", "AMD64")
+    min_rows = num_slots if enabled and disk_supported else num_experts
+    if shared < min_rows * bytes_per_row <= shared + model.embedding_reserved:
+        # Keep a working expert tier when its minimum rows need the table's reserve.
+        shared += model.embedding_reserved
+        model.budget_bytes += model.embedding_reserved
+        model.embedding_reserved = 0
+        model.embedding_stays = True
+    rows = min(num_experts, shared // bytes_per_row)
     if rows == num_experts:
         return rows
     budget = model.budget_bytes / _GIB
@@ -216,7 +225,7 @@ def host_rows(
             "--paged-experts-enable-disk to keep the rest on disk, or raise "
             "--paged-experts-host-memory-gb if the host has the memory"
         )
-    if platform.machine() not in ("x86_64", "AMD64"):
+    if not disk_supported:
         # The host answers a waiting step with plain stores (payload, then ticket) and reads
         # a published row after its flag the same way: ordered on x86, not on Arm.
         raise RuntimeError(
