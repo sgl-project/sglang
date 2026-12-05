@@ -23,7 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 SECOND_NS = 1_000_000_000
 
@@ -57,7 +57,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.teardown_disaggregation = teardown_patcher.start()
         self.addCleanup(teardown_patcher.stop)
         s.init_disaggregation = MagicMock()
-        s.gc_freezer = MagicMock()
+        s.gc_controller = MagicMock()
         s._event_loop_should_restart = False
         s._pd_role_switch_in_progress = False
         s._pd_role_switch_unhealthy = False
