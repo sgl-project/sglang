@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -127,6 +128,7 @@ class _BackendBuilder:
         preevict_interval_ms=100_000,
         evict_batch_size=None,
         read_workers=None,
+        parallel_prefix_lookup=None,
         metadata_ttl=None,
         enable_metadata_cache=None,
         stale_temp_age_s=None,
@@ -154,6 +156,7 @@ class _BackendBuilder:
                 "preevict_interval_ms": preevict_interval_ms,
                 "evict_batch_size": evict_batch_size,
                 "read_workers": read_workers,
+                "parallel_prefix_lookup": parallel_prefix_lookup,
                 "metadata_ttl": metadata_ttl,
                 "enable_metadata_cache": enable_metadata_cache,
                 "stale_temp_age_s": stale_temp_age_s,
@@ -502,6 +505,72 @@ class TestDirectIO(FastFileTestBase):
 
 
 class TestParallelReads(FastFileTestBase):
+    def test_parallel_read_drains_workers_when_starting_a_worker_fails(self):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        keys = ["first", "second"]
+        values = [_t(4096, fill=1), _t(4096, fill=2)]
+        targets = [_t(4096, fill=0), _t(4096, fill=0)]
+        self.assertTrue(backend.batch_set(keys, values))
+        reading_first = threading.Event()
+        release_first = threading.Event()
+        start_failed = threading.Event()
+        caller_done = threading.Event()
+        errors = []
+        read_workers_started = 0
+        start_thread = threading.Thread.start
+        get = backend.get
+
+        def read(key, target):
+            if key == keys[0]:
+                reading_first.set()
+                self.assertTrue(release_first.wait(timeout=5))
+            return get(key, target)
+
+        def start(thread):
+            nonlocal read_workers_started
+            if thread.name.startswith("HiCacheFastFileRead-"):
+                if read_workers_started == 0:
+                    read_workers_started += 1
+                    return start_thread(thread)
+                self.assertTrue(reading_first.wait(timeout=5))
+                start_failed.set()
+                raise RuntimeError("injected failure to start a read worker")
+            return start_thread(thread)
+
+        def batch():
+            try:
+                backend.batch_get(keys, targets)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                caller_done.set()
+
+        caller = threading.Thread(target=batch)
+        with (
+            mock.patch.object(backend, "get", side_effect=read),
+            mock.patch.object(threading.Thread, "start", new=start),
+        ):
+            caller.start()
+            try:
+                self.assertTrue(start_failed.wait(timeout=5))
+                self.assertFalse(caller_done.wait(timeout=0.1))
+            finally:
+                release_first.set()
+                caller.join(timeout=5)
+
+        self.assertFalse(caller.is_alive())
+        self.assertEqual(
+            [str(error) for error in errors],
+            ["injected failure to start a read worker"],
+        )
+        self.assertTrue(torch.equal(targets[0], values[0]))
+        self.assertTrue(torch.equal(targets[1], _t(4096, fill=0)))
+        self.assertIsNone(backend._read_executor)
+        self.assertEqual(backend.batch_exists(keys), 2)
+        result = backend.batch_get(keys, targets)
+        for actual, expected in zip(result, values):
+            self.assertTrue(torch.equal(actual, expected))
+
     def test_batch_get_runs_concurrently_and_preserves_order(self):
         serial = self.make_backend()
         self.assertIsNone(serial._read_executor)
@@ -595,6 +664,176 @@ class TestParallelReads(FastFileTestBase):
                             file_path=os.path.join(self.tmpdir, "invalid"),
                         )
                 start.assert_not_called()
+
+
+class TestParallelPrefixLookup(FastFileTestBase):
+    def test_prefix_retries_when_another_caller_cancels_a_queued_probe(self):
+        for lookup_name in ("batch_exists", "batch_exists_v2"):
+            with self.subTest(lookup=lookup_name):
+                self._check_queued_probe_cancellation(lookup_name)
+
+    def _check_queued_probe_cancellation(self, lookup_name):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        self.assertTrue(backend.set("first", _t(32, fill=1)))
+        self.assertTrue(backend.set("second", _t(32, fill=2)))
+        if lookup_name == "batch_exists":
+
+            def lookup():
+                return backend.batch_exists(["first", "second"])
+
+            expected_hits = 2
+            probe_args = ("second",)
+        else:
+
+            def lookup():
+                return backend.batch_exists_v2(["second"]).kv_hit_pages
+
+            expected_hits = 1
+            probe_args = (f"{backend._get_suffixed_key('second')}.bin",)
+
+        executor = backend._read_executor
+        start = threading.Thread.start
+        submit = executor.submit
+        queued = threading.Event()
+        cancelled = threading.Event()
+        release_worker = threading.Event()
+        started_worker = False
+
+        def start_worker(thread):
+            nonlocal started_worker
+            if thread.name.startswith("HiCacheFastFileRead-"):
+                if started_worker:
+                    raise RuntimeError("injected second worker startup failure")
+                started_worker = True
+                run = thread.run
+
+                def delayed_run():
+                    if release_worker.wait(timeout=5):
+                        run()
+
+                thread.run = delayed_run
+            return start(thread)
+
+        def track_submit(fn, *args, **kwargs):
+            result = submit(fn, *args, **kwargs)
+            if args == probe_args:
+                result.add_done_callback(
+                    lambda completed: cancelled.set() if completed.cancelled() else None
+                )
+                queued.set()
+            return result
+
+        with (
+            mock.patch.object(threading.Thread, "start", new=start_worker),
+            mock.patch.object(executor, "submit", side_effect=track_submit),
+            ThreadPoolExecutor(max_workers=2) as callers,
+        ):
+            prefix = callers.submit(lookup)
+            try:
+                self.assertTrue(queued.wait(timeout=5))
+                read = callers.submit(backend.batch_get, ["first"], [_t(32)])
+                self.assertTrue(cancelled.wait(timeout=5))
+            finally:
+                release_worker.set()
+
+            with self.assertRaisesRegex(RuntimeError, "second worker startup failure"):
+                read.result(timeout=5)
+            self.assertEqual(prefix.result(timeout=5), expected_hits)
+
+        self.assertIsNone(backend._read_executor)
+        self.assertEqual(lookup(), expected_hits)
+
+    def test_prefix_queries_retry_serially_when_worker_cannot_start(self):
+        keys = ["first", "second", "gap", "tail"]
+        for sidecar in (False, True):
+            with self.subTest(sidecar=sidecar):
+                backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+                for key in ("first", "second", "tail"):
+                    self.assertTrue(backend.set(key, _t(32)))
+                if sidecar:
+                    for key in ("first", "second", "tail"):
+                        self.assertTrue(
+                            backend.set(backend._log_key(PoolName.SWA, key), _t(16))
+                        )
+                with mock.patch.object(
+                    threading.Thread,
+                    "start",
+                    side_effect=RuntimeError("worker unavailable"),
+                ) as start:
+                    if sidecar:
+                        transfer = PoolTransfer(name=PoolName.SWA, keys=keys)
+                        result = backend.batch_exists_v2(keys, [transfer])
+                        self.assertEqual(result.kv_hit_pages, 2)
+                    else:
+                        self.assertEqual(backend.batch_exists(keys), 2)
+                    start.assert_called_once()
+                    self.assertIsNone(backend._read_executor)
+
+    def test_prefix_query_propagates_a_probe_failure(self):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        exists = backend.exists
+
+        def probe(key):
+            if key == "second":
+                raise RuntimeError("injected probe error")
+            return exists(key)
+
+        self.assertTrue(backend.set("first", _t(32)))
+        executor = backend._read_executor
+        with mock.patch.object(backend, "exists", side_effect=probe):
+            with self.assertRaisesRegex(RuntimeError, "injected probe error"):
+                backend.batch_exists(["first", "second"])
+        self.assertIs(backend._read_executor, executor)
+
+    def test_prefix_lookup_stops_after_first_incomplete_window(self):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        keys = [f"page-{index}" for index in range(8)]
+        for index, key in enumerate(keys):
+            if index != 3:
+                self.assertTrue(backend.set(key, _t(32)))
+
+        with mock.patch.object(backend, "exists", wraps=backend.exists) as exists:
+            self.assertEqual(backend.batch_exists([]), 0)
+            exists.assert_not_called()
+            self.assertEqual(backend.batch_exists(["missing", *keys]), 0)
+            exists.assert_called_once_with("missing")
+            exists.reset_mock()
+
+            self.assertEqual(backend.batch_exists(keys), 3)
+            self.assertCountEqual(
+                [call.args[0] for call in exists.call_args_list], keys[:5]
+            )
+
+        self.assertTrue(backend.set(keys[3], _t(32)))
+        self.assertEqual(backend.batch_exists(keys), len(keys))
+
+    def test_prefix_lookup_stays_serial_without_opt_in(self):
+        backend = self.make_backend(read_workers=2)
+        self.assertTrue(backend.set("first", _t(32)))
+        self.assertTrue(backend.set("tail", _t(32)))
+
+        with mock.patch.object(backend._read_executor, "submit") as submit:
+            self.assertEqual(backend.batch_exists(["first", "gap", "tail"]), 1)
+            submit.assert_not_called()
+
+    def test_prefix_lookup_keeps_metadata_cache_probe_order(self):
+        backend = self.make_backend(
+            read_workers=2, parallel_prefix_lookup=True, enable_metadata_cache=True
+        )
+        self.assertTrue(backend.set("first", _t(32)))
+        self.assertTrue(backend.set("tail", _t(32)))
+        backend.metadata_cache.clear()
+
+        with mock.patch.object(backend._read_executor, "submit") as submit:
+            self.assertEqual(backend.batch_exists(["first", "gap", "tail"]), 1)
+            submit.assert_not_called()
+
+        self.assertTrue(
+            backend.metadata_cache.contains(backend._get_suffixed_key("first"))
+        )
+        self.assertFalse(
+            backend.metadata_cache.contains(backend._get_suffixed_key("tail"))
+        )
 
 
 class TestCapEviction(FastFileTestBase):
