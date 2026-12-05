@@ -33,12 +33,12 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
-    KVArgsRegisterInfo,
     MooncakeKVManager,
     PeerBuffers,
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -1941,7 +1941,7 @@ class TestMooncakeTransferInfoIsDummy(unittest.TestCase):
         ]
 
     def test_dummy_parses_dummy_and_clears_payload_fields(self):
-        info = TransferInfo.from_zmq(self._frames(b"", b"", b"", b"0"))
+        info = mooncake_legacy.parse_transfer(self._frames(b"", b"", b"", b"0"))
 
         self.assertTrue(info.is_dummy)
         self.assertEqual(info.dst_kv_indices.size, 0)
@@ -2336,7 +2336,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
     def test_registration_carries_draft_entry_count(self):
         msg = self._manager(2).build_receiver_registration_message()
 
-        info = KVArgsRegisterInfo.from_zmq(msg)
+        info = mooncake_legacy.parse_register(msg)
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])

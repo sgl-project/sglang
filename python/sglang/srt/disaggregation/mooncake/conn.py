@@ -33,17 +33,12 @@ from sglang.srt.disaggregation.common.legacy import (
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
-    AuxData,
     ChunkReady,
-    Inbound,
     KvStatus,
-    Register,
     StagingReq,
     StagingRsp,
-    Transfer,
     Watermark,
     WireError,
-    int32_blob,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
@@ -52,7 +47,6 @@ from sglang.srt.disaggregation.common.staging_handler import (
     PrefillStagingContext,
     StagingManagerMixin,
     StagingRegisterInfo,
-    StagingTransferInfo,
     handle_staging_rsp,
     handle_watermark_msg,
 )
@@ -75,6 +69,10 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     copy_ranges,
     group_units,
 )
+from sglang.srt.disaggregation.mooncake.peer_info import (
+    KVArgsRegisterInfo,
+    TransferInfo,
+)
 from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeRemoteBuffers,
     MooncakeTransport,
@@ -86,8 +84,9 @@ from sglang.srt.disaggregation.mooncake.utils import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
-    MooncakeExport,
-    decode_export,
+    AuxData,
+    DecodeInbound,
+    PrefillInbound,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
@@ -150,148 +149,6 @@ class FailedSessionProbe:
     last_requested: float
     next_probe_at: float
     interval: float
-
-
-# decode
-class TransferInfo(msgspec.Struct):
-    room: int
-    endpoint: str
-    dst_port: int
-    mooncake_session_id: str
-    dst_kv_indices: npt.NDArray[np.int32]
-    dst_aux_index: int
-    dst_state_indices: List[List[int]]  # parallel to receiver's state_types
-    required_dst_info_num: int
-    is_dummy: bool
-    decode_prefix_len: Optional[int] = None
-    dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
-    # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
-    staging: Optional[StagingTransferInfo] = None
-
-    @classmethod
-    def from_message(cls, inbound: Inbound, *, session_id: str) -> TransferInfo:
-        transfer: Transfer = inbound.body
-        if transfer.is_dummy:
-            dst_kv_indices = np.array([], dtype=np.int32)
-            dst_state_indices = []
-        else:
-            if transfer.kv_indices is None or transfer.aux_index is None:
-                raise WireError(
-                    f"TRANSFER for bootstrap_room {transfer.room} is not dummy "
-                    "but has no KV indices or aux index"
-                )
-            dst_kv_indices = inbound.int32s(transfer.kv_indices)
-            dst_state_indices = [
-                inbound.int32s(ref).tolist() for ref in transfer.state_indices
-            ]
-        return cls(
-            room=transfer.room,
-            endpoint=transfer.host,
-            dst_port=transfer.port,
-            mooncake_session_id=session_id,
-            dst_kv_indices=dst_kv_indices,
-            dst_aux_index=None if transfer.is_dummy else transfer.aux_index,
-            dst_state_indices=dst_state_indices,
-            required_dst_info_num=transfer.required_dst_info_num,
-            is_dummy=transfer.is_dummy,
-            decode_prefix_len=transfer.decode_prefix_len,
-            dst_device_kv_indices=(
-                None
-                if transfer.device_kv_indices is None
-                else inbound.int32s(transfer.device_kv_indices)
-            ),
-        )
-
-    @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> TransferInfo:
-        inbound = mooncake_legacy.parse_transfer(msg)
-        return cls.from_message(
-            inbound, session_id=mooncake_legacy.transfer_session_id(inbound)
-        )
-
-
-# decode
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
-    endpoint: str
-    dst_port: int
-    mooncake_session_id: str
-    dst_kv_ptrs: list[int]
-    dst_aux_ptrs: list[int]
-    dst_state_data_ptrs: List[List[int]]  # parallel to state_types (same below)
-    dst_tp_rank: int
-    dst_attn_tp_size: int
-    dst_kv_item_len: int
-    # for mamba state different tp slice transfer
-    dst_state_item_lens: List[List[int]]
-    dst_state_dim_per_tensor: List[List[int]]
-    dst_kv_layer_ids: List[int]
-    dst_state_layer_ids: List[List[int]]
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
-    dst_draft_rows_dcp_collapsed: bool = False
-    dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
-    staging_base_ptr: int = 0
-    staging_total_size: int = 0
-    dst_aux_item_lens: Optional[List[int]] = None
-    staging: Optional[StagingRegisterInfo] = None
-    # The receiver's registered draft-entry count. None when the peer predates
-    # the field; a PP>1 sender stage without a draft runner cannot derive the
-    # host-backed/device-only boundary from its own registration.
-    num_draft_entries: Optional[int] = None
-    # Decode with a radix cache reuses draft KV beyond the sliding window;
-    # a decode that does not say otherwise gets every draft page.
-    dst_needs_full_draft_kv: bool = True
-
-    @classmethod
-    def from_message(
-        cls, register: Register, export: MooncakeExport
-    ) -> KVArgsRegisterInfo:
-        staging = None
-        if export.staging_base_ptr or register.staging_total_size:
-            staging = StagingRegisterInfo(
-                base_ptr=export.staging_base_ptr,
-                total_size=register.staging_total_size,
-                slot_layer_ids=list(register.staging_slot_layer_ids),
-            )
-        return cls(
-            endpoint=register.host,
-            dst_port=register.port,
-            mooncake_session_id=export.session_id,
-            dst_kv_ptrs=list(export.kv_ptrs),
-            dst_aux_ptrs=list(export.aux_ptrs),
-            dst_aux_item_lens=(
-                None if register.aux_item_lens is None else list(register.aux_item_lens)
-            ),
-            dst_state_data_ptrs=[list(ptrs) for ptrs in export.state_data_ptrs],
-            dst_tp_rank=register.tp_rank,
-            dst_attn_tp_size=register.attn_tp_size,
-            dst_kv_item_len=register.kv_item_len,
-            dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
-            dst_state_dim_per_tensor=[
-                list(dims) for dims in register.state_dim_per_tensor
-            ],
-            dst_kv_layer_ids=list(register.kv_layer_ids),
-            dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-            staging_base_ptr=export.staging_base_ptr,
-            staging_total_size=register.staging_total_size,
-            dst_dcp_size=register.dcp_size,
-            dst_dcp_rank=register.dcp_rank,
-            dst_kv_item_lens=list(register.kv_item_lens),
-            dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
-            num_draft_entries=register.num_draft_entries,
-            dst_needs_full_draft_kv=register.needs_full_draft_kv,
-            staging=staging,
-        )
-
-    @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> KVArgsRegisterInfo:
-        inbound = mooncake_legacy.parse_register(msg)
-        return cls.from_message(
-            inbound.body, decode_export(inbound.blob(inbound.body.export))
-        )
 
 
 class PeerBuffers(msgspec.Struct, frozen=True):
@@ -2628,18 +2485,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         data: bytes,
     ):
         na = NetworkAddress(remote, dst_port)
-        aux = AuxData(room=room, buffer_index=buffer_index, aux_index=aux_index, data=0)
-        frames = mooncake_legacy.encode_aux_data(aux, data)
+        aux = AuxData(
+            room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
+        )
+        frames = mooncake_legacy.encode_aux_data(aux)
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
-    def _on_aux_data(self, inbound: Inbound) -> None:
-        aux: AuxData = inbound.body
-        data = inbound.blob(aux.data)
+    def _on_aux_data(self, aux: AuxData) -> None:
         AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, aux.buffer_index, aux.aux_index, data
+            self.kv_args, aux.buffer_index, aux.aux_index, aux.data
         )
         logger.debug(
-            f"Received AUX_DATA for bootstrap_room {aux.room} with length:{len(data)}"
+            f"Received AUX_DATA for bootstrap_room {aux.room} "
+            f"with length:{len(aux.data)}"
         )
 
     def _get_dsa_cache_transfer_skip_flags(
@@ -3881,14 +3739,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
-    def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
-        """A message to this prefill rank; None, WireError or msgspec.DecodeError
-        when it is to be dropped."""
+    def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[PrefillInbound]:
+        """A message to this prefill rank; None or WireError when it is to be
+        dropped."""
         return mooncake_legacy.parse_to_prefill(msg)
 
-    def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
-        """A message to this decode rank; None, WireError or msgspec.DecodeError
-        when it is to be dropped."""
+    def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
+        """A message to this decode rank; None or WireError when it is to be
+        dropped."""
         return mooncake_legacy.parse_to_decode(
             msg,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
@@ -3902,17 +3760,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if msg is None:
                 continue
             try:
-                inbound = parse(msg)
-                if inbound is not None:
-                    handle(inbound)
-            except (WireError, msgspec.DecodeError) as e:
+                parsed = parse(msg)
+                if parsed is not None:
+                    handle(parsed)
+            except WireError as e:
                 logger.error("Dropping a PD control message: %s", e)
 
-    def _on_register(self, inbound: Inbound) -> None:
-        register: Register = inbound.body
-        decode_kv_args = KVArgsRegisterInfo.from_message(
-            register, decode_export(inbound.blob(register.export))
-        )
+    def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size,
@@ -3944,12 +3798,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         else:
             logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
 
-    def _on_transfer(self, inbound: Inbound) -> None:
-        transfer: Transfer = inbound.body
-        room = transfer.room
-        mooncake_session_id = mooncake_legacy.transfer_session_id(inbound)
-        info = TransferInfo.from_message(inbound, session_id=mooncake_session_id)
-        required_dst_info_num = transfer.required_dst_info_num
+    def _on_transfer(self, info: TransferInfo) -> None:
+        room = info.room
+        mooncake_session_id = info.mooncake_session_id
+        required_dst_info_num = info.required_dst_info_num
         if self.kv_shard_state_peer_only:
             self._reject_decode_without_fan_in(
                 mooncake_session_id, required_dst_info_num
@@ -3962,8 +3814,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if len(self.transfer_infos[room]) == required_dst_info_num:
             self._on_transfer_info_ready(room)
 
-    def _on_prefill_inbound(self, inbound: Inbound) -> None:
-        body = inbound.body
+    def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, Watermark):
             # Staging: decode reports consumption watermark back to prefill
             handle_watermark_msg(self._staging_ctx, body)
@@ -3972,19 +3823,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             handle_staging_rsp(body, self.transfer_infos)
         elif isinstance(body, AbortNotification):
             self._on_abort_notification(body)
-        elif isinstance(body, Register):
-            self._on_register(inbound)
-        elif isinstance(body, Transfer):
-            self._on_transfer(inbound)
+        elif isinstance(body, KVArgsRegisterInfo):
+            self._on_register(body)
+        elif isinstance(body, TransferInfo):
+            self._on_transfer(body)
         else:
             logger.error(
                 "Dropping unexpected %s on a prefill rank", type(body).__name__
             )
 
-    def _on_decode_inbound(self, inbound: Inbound) -> None:
-        body = inbound.body
+    def _on_decode_inbound(self, body: DecodeInbound) -> None:
         if isinstance(body, AuxData):
-            self._on_aux_data(inbound)
+            self._on_aux_data(body)
         elif isinstance(body, ChunkReady):
             # Staging: prefill notifies a chunk written to staging buffer
             self.on_chunk_ready(body)
@@ -4168,106 +4018,58 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             self._run_one_probe_pass()
 
-    def _registration(self) -> Tuple[Register, MooncakeExport]:
+    def _registration(self) -> KVArgsRegisterInfo:
+        """This decode rank as a prefill rank will see it."""
         if self.enable_staging and self._staging_ctx.allocator is not None:
             staging_base_ptr = self._staging_ctx.allocator.get_base_ptr()
             staging_total_size = self._staging_ctx.allocator.get_total_size()
         else:
             staging_base_ptr = staging_total_size = 0
         staging_slots = getattr(self, "kv_buffer_tensors", None) or {}
-        export = MooncakeExport(
-            session_id=self.get_session_id(),
-            kv_ptrs=list(self.kv_args.kv_data_ptrs),
-            aux_ptrs=list(self.kv_args.aux_data_ptrs),
-            state_data_ptrs=[list(ptrs) for ptrs in self.kv_args.state_data_ptrs],
-            staging_base_ptr=staging_base_ptr,
-        )
-        register = Register(
-            host=self.local_ip,
-            port=self.rank_port,
-            export=0,
-            # Note(shangming): No need to add pp rank here since decode pp size should be equal to prefill pp size or 1
-            tp_rank=self.kv_args.engine_rank,
-            attn_tp_size=self.attn_tp_size,
-            # Some pools have no full-token contiguous KV (kv_item_lens empty)
-            # and ship per-pool instead, so report 0.
-            kv_item_len=(
-                self.kv_args.kv_item_lens[0] if self.kv_args.kv_item_lens else 0
-            ),
-            kv_item_lens=list(self.kv_args.kv_item_lens),
-            aux_item_lens=(
+        return KVArgsRegisterInfo(
+            endpoint=self.local_ip,
+            dst_port=self.rank_port,
+            mooncake_session_id=self.get_session_id(),
+            dst_kv_ptrs=list(self.kv_args.kv_data_ptrs),
+            dst_aux_ptrs=list(self.kv_args.aux_data_ptrs),
+            dst_aux_item_lens=(
                 list(self.kv_args.aux_item_lens)
                 if self.exchange_aux_item_lens
                 else None
             ),
-            state_item_lens=[list(lens) for lens in self.kv_args.state_item_lens],
-            state_dim_per_tensor=[
+            dst_state_data_ptrs=[list(ptrs) for ptrs in self.kv_args.state_data_ptrs],
+            # Note(shangming): No need to add pp rank here since decode pp size should be equal to prefill pp size or 1
+            dst_tp_rank=self.kv_args.engine_rank,
+            dst_attn_tp_size=self.attn_tp_size,
+            # Some pools have no full-token contiguous KV (kv_item_lens empty)
+            # and ship per-pool instead, so report 0.
+            dst_kv_item_len=(
+                self.kv_args.kv_item_lens[0] if self.kv_args.kv_item_lens else 0
+            ),
+            dst_kv_item_lens=list(self.kv_args.kv_item_lens),
+            dst_state_item_lens=[list(lens) for lens in self.kv_args.state_item_lens],
+            dst_state_dim_per_tensor=[
                 list(dims)
                 for dims in getattr(self.kv_args, "state_dim_per_tensor", []) or []
             ],
-            kv_layer_ids=list(self.kv_args.kv_layer_ids),
-            state_layer_ids=[list(ids) for ids in self.kv_args.state_layer_ids],
-            dcp_size=self.dcp_size,
-            dcp_rank=self.dcp_rank,
-            draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
+            dst_kv_layer_ids=list(self.kv_args.kv_layer_ids),
+            dst_state_layer_ids=[list(ids) for ids in self.kv_args.state_layer_ids],
+            dst_dcp_size=self.dcp_size,
+            dst_dcp_rank=self.dcp_rank,
+            dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
             num_draft_entries=self.kv_args.num_draft_entries,
-            needs_full_draft_kv=self.decode_enable_radix_cache,
+            dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+            staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
-            staging_slot_layer_ids=list(staging_slots.get("slot_layer_ids") or []),
+            staging=StagingRegisterInfo(
+                base_ptr=staging_base_ptr,
+                total_size=staging_total_size,
+                slot_layer_ids=list(staging_slots.get("slot_layer_ids") or []),
+            ),
         )
-        return register, export
 
     def build_receiver_registration_message(self) -> List[bytes]:
-        return mooncake_legacy.encode_register(*self._registration())
-
-    def _transfer(
-        self,
-        *,
-        bootstrap_room: int,
-        required_dst_info_num: int,
-        kv_indices: npt.NDArray[np.int32],
-        aux_index: Optional[int],
-        state_indices: Optional[List],
-        decode_prefix_len: Optional[int],
-        is_dummy: bool,
-        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
-    ) -> Tuple[Transfer, List[bytes]]:
-        """The TRANSFER body and the blobs it references."""
-        prefix_len = decode_prefix_len or 0
-        if is_dummy:
-            return (
-                Transfer(
-                    room=bootstrap_room,
-                    host=self.local_ip,
-                    port=self.rank_port,
-                    required_dst_info_num=required_dst_info_num,
-                    is_dummy=True,
-                    decode_prefix_len=prefix_len,
-                ),
-                [],
-            )
-        blobs = [int32_blob(kv_indices)]
-        blobs.extend(int32_blob(indices) for indices in state_indices or [])
-        state_refs = list(range(1, len(blobs)))
-        device_ref = None
-        if device_kv_indices is not None:
-            device_ref = len(blobs)
-            blobs.append(int32_blob(device_kv_indices))
-        return (
-            Transfer(
-                room=bootstrap_room,
-                host=self.local_ip,
-                port=self.rank_port,
-                required_dst_info_num=required_dst_info_num,
-                is_dummy=False,
-                kv_indices=0,
-                aux_index=aux_index,
-                state_indices=state_refs,
-                decode_prefix_len=prefix_len,
-                device_kv_indices=device_ref,
-            ),
-            blobs,
-        )
+        return mooncake_legacy.encode_register(self._registration())
 
     def build_receiver_metadata_message(
         self,
@@ -4281,18 +4083,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         is_dummy: bool,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ) -> List[bytes]:
-        transfer, blobs = self._transfer(
-            bootstrap_room=bootstrap_room,
-            required_dst_info_num=required_dst_info_num,
+        return mooncake_legacy.encode_transfer(
+            room=bootstrap_room,
+            host=self.local_ip,
+            port=self.rank_port,
+            session_id=self.get_session_id(),
             kv_indices=kv_indices,
             aux_index=aux_index,
             state_indices=state_indices,
+            required_dst_info_num=required_dst_info_num,
             decode_prefix_len=decode_prefix_len,
             is_dummy=is_dummy,
             device_kv_indices=device_kv_indices,
-        )
-        return mooncake_legacy.encode_transfer(
-            transfer, blobs, session_id=self.get_session_id()
         )
 
 
