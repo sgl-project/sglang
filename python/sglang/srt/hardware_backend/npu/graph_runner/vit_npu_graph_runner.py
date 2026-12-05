@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Hashable, List, Optional, Tuple
+from typing import Dict, Hashable, List, Optional
 
 import torch
 import torch.nn as nn
@@ -25,7 +25,7 @@ import torch_npu
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
-from sglang.srt.layers.attention.vision import VisionAttention
+from sglang.srt.layers.attention.vision import VisionAttention, VisionRope
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 
 
@@ -51,7 +51,7 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
         self.cu_seq_lens: Dict[Hashable, torch.Tensor] = {}
 
         # rotary position buffers shared across graphs
-        self.sin_cos_ws: Dict[Hashable, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.sin_cos_ws: Dict[Hashable, VisionRope] = {}
 
     @property
     def device(self) -> torch.device:
@@ -83,22 +83,12 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
                         f"ViT NPU graph does not support attention backend: {backend}"
                     )
 
-                if layer_num == 0:
-                    y = blk(
-                        self.block_input[graph_key],
-                        cu_seqlens=cu_seq_lens,
-                        rotary_pos_emb_cos=self.sin_cos_ws[graph_key][0],
-                        rotary_pos_emb_sin=self.sin_cos_ws[graph_key][1],
-                        output_ws=self.block_ws[graph_key],
-                    )
-                else:
-                    y = blk(
-                        y,
-                        cu_seqlens=cu_seq_lens,
-                        rotary_pos_emb_cos=self.sin_cos_ws[graph_key][0],
-                        rotary_pos_emb_sin=self.sin_cos_ws[graph_key][1],
-                        output_ws=self.block_ws[graph_key],
-                    )
+                y = blk(
+                    self.block_input[graph_key] if layer_num == 0 else y,
+                    cu_seqlens=cu_seq_lens,
+                    rope=self.sin_cos_ws[graph_key],
+                    output_ws=self.block_ws[graph_key],
+                )
 
                 # Optional deepstack support (Qwen3-VL)
                 if (
@@ -130,8 +120,7 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
         self,
         x_3d: torch.Tensor,  # [S, 1, H]
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb_cos: Optional[torch.Tensor] = None,
-        rotary_pos_emb_sin: Optional[torch.Tensor] = None,
+        rope: Optional[VisionRope] = None,
         attention_layout_key: Optional[Hashable] = None,
     ) -> Hashable:
         vit = self.vit
@@ -170,15 +159,15 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
                 device=self.device,
                 dtype=self.dtype,
             )
-            if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
-                self.sin_cos_ws[graph_key] = (rotary_pos_emb_cos, rotary_pos_emb_sin)
+            if rope is not None:
+                self.sin_cos_ws[graph_key] = rope
 
         if graph_key not in self.cu_seq_lens:
             # TND fused attention expects cumulative seqlens (cu_seqlens[1:]),
             # not per-sequence lengths.
             self.cu_seq_lens[graph_key] = cu_seqlens[1:].to("cpu").to(torch.int32)
 
-        if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
+        if rope is not None:
             self._create_graph(
                 graph_key=graph_key,
             )
@@ -189,14 +178,13 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
         self,
         graph_key: Hashable,
         x_3d: torch.Tensor,
-        rotary_pos_emb_cos: Optional[torch.Tensor] = None,
-        rotary_pos_emb_sin: Optional[torch.Tensor] = None,
+        rope: Optional[VisionRope] = None,
         output_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
+        if rope is not None:
             # update rotary workspace content
-            self.sin_cos_ws[graph_key][0].copy_(rotary_pos_emb_cos)
-            self.sin_cos_ws[graph_key][1].copy_(rotary_pos_emb_sin)
+            for ws, src in zip(self.sin_cos_ws[graph_key], rope):
+                ws.copy_(src)
 
         # copy input
         self.block_input[graph_key].copy_(x_3d)
@@ -218,8 +206,7 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb_cos: Optional[torch.Tensor] = None,
-        rotary_pos_emb_sin: Optional[torch.Tensor] = None,
+        rope: Optional[VisionRope] = None,
         output_indices: Optional[torch.Tensor] = None,
         attention_layout_key: Optional[Hashable] = None,
     ) -> torch.Tensor:
@@ -235,15 +222,13 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
             self.create_graph(
                 x_3d=x_3d,
                 cu_seqlens=cu_seqlens,
-                rotary_pos_emb_cos=rotary_pos_emb_cos,
-                rotary_pos_emb_sin=rotary_pos_emb_sin,
+                rope=rope,
                 attention_layout_key=attention_layout_key,
             )
 
         return self.replay(
             graph_key=graph_key,
             x_3d=x_3d,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
+            rope=rope,
             output_indices=output_indices,
         )

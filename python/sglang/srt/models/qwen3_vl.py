@@ -36,7 +36,9 @@ from sglang.srt.layers.attention.vision import (
     FLASHINFER_WORKSPACE_SIZE_BYTES,
     VisionAttention,
     VisionAttentionMetadata,
+    VisionRope,
     prepare_vision_attention_metadata,
+    vision_rope_from_cos_sin,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv3dLayer
@@ -255,8 +257,7 @@ class Qwen3_VisionBlock(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb_cos: torch.Tensor,
-        rotary_pos_emb_sin: torch.Tensor,
+        rope: VisionRope,
         output_ws: Optional[torch.Tensor] = None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         max_seqlen: Optional[torch.Tensor] = None,
@@ -267,8 +268,7 @@ class Qwen3_VisionBlock(nn.Module):
         attn = self.attn(
             hidden_states,
             cu_seqlens=cu_seqlens,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
+            rope=rope,
             output_ws=output_ws,
             forward_metadata=forward_metadata,
             max_seqlen=max_seqlen,
@@ -919,7 +919,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
             pos_embeds = self.fast_pos_embed_interpolate_from_list(grid_thw_list)
         x += pos_embeds
 
-        rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
+        rope = vision_rope_from_cos_sin(*self.rot_pos_emb(grid_thw_list))
 
         # ---- build token indptr (B+1,) ----
         token_cu_seqlens = np.repeat(
@@ -988,8 +988,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
             x = blk(
                 x,
                 cu_seqlens=cu_seqlens,
-                rotary_pos_emb_cos=rotary_pos_emb_cos,
-                rotary_pos_emb_sin=rotary_pos_emb_sin,
+                rope=rope,
                 forward_metadata=forward_metadata,
             )
 
@@ -1010,19 +1009,13 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         x: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        (
-            x,
-            cu_seqlens,
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        ) = self._prepare_graph_inputs(x, grid_thw)
+        x, cu_seqlens, rope = self._prepare_graph_inputs(x, grid_thw)
 
         attention_layout_key = (tuple(cu_seqlens.tolist()), None)
         cu_seqlens = cu_seqlens.to("cpu")
         return self.graph_runners.run(
             x=x,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
+            rope=rope,
             cu_seqlens=cu_seqlens,
             output_indices=None,
             attention_layout_key=attention_layout_key,
@@ -1033,12 +1026,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         x: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        (
-            x,
-            cu_seqlens,
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        ) = self._prepare_graph_inputs(x, grid_thw)
+        x, cu_seqlens, rope = self._prepare_graph_inputs(x, grid_thw)
         attention_layout_key = (tuple(cu_seqlens.tolist()), None)
         if not isinstance(cu_seqlens, torch.Tensor):
             cu_seqlens = torch.tensor(cu_seqlens, device=x.device, dtype=torch.int32)
@@ -1049,8 +1037,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         return self.graph_runners.run(
             x=x,
             position_embeddings=None,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
+            rope=rope,
             cu_seqlens=cu_seqlens,
             cu_window_seqlens=None,
             output_indices=None,
@@ -1086,12 +1073,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
 
     def _prepare_graph_inputs(
         self, x: torch.Tensor, grid_thw: torch.Tensor
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> tuple[torch.Tensor, torch.Tensor, VisionRope]:
         # patchify
         x = x.to(device=self.device, dtype=self.dtype, non_blocking=True)
         x = self.patch_embed(x)
@@ -1112,12 +1094,9 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
             pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
         x += pos_embeds
 
-        # rotary embedding -> (cos, sin)
-        rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
-
-        # compute cu_seqlens
+        rope = vision_rope_from_cos_sin(*self.rot_pos_emb(grid_thw_list))
         cu_seqlens = compute_cu_seqlens_from_grid_numpy(grid_thw)
-        return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
+        return x, cu_seqlens, rope
 
 
 class Qwen3LLMModel(Qwen3Model):
