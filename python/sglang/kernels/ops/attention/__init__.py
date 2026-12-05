@@ -265,6 +265,12 @@ for _mod, _fn, _backend, _device in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, CapabilityRequirement.CUDA),
     ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, CapabilityRequirement.HIP),
     (
+        "verify_gqa_window_hip",
+        "verify_gqa_window_hip_fwd",
+        KernelBackend.TRITON,
+        CapabilityRequirement.HIP,
+    ),
+    (
         "kda_decode_mtp",
         "fused_kda_decode_mtp_dspark",
         KernelBackend.CUTE_DSL,

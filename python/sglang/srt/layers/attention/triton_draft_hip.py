@@ -10,7 +10,7 @@ import torch
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
@@ -55,33 +55,72 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
     _init_dspark_gqa_fastpath(backend, model_runner)
 
 
+def _is_gfx950_device(device_index: int) -> bool:
+    # TritonAttnBackend.__init__ gates draft init on homogeneous is_gfx95_supported();
+    # checking model_runner.gpu_id here prevents gfx950-only fastpaths from binding
+    # on a non-gfx950 rank without touching shared triton_backend.py.
+    if not is_hip():
+        return False
+    arch = torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
+    return arch == "gfx950"
+
+
 def _init_dspark_gqa_fastpath(
     backend: TritonAttnBackend, model_runner: ModelRunner
 ) -> None:
-    """Enable split-KV windowed verify and skip dead proposal KV writes for
-    non-M3.1 gfx950 GQA DSpark drafts."""
+    """Enable ROCm split-KV windowed verify and skip dead proposal KV writes for
+    non-M3.1 gfx950 GQA DSpark drafts without touching shared TritonAttnBackend."""
+    import contextvars
     import functools
 
-    from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
     from sglang.srt.layers.attention.triton_backend_hip import (
         is_minimax_m31_dspark_draft,
+        should_skip_proposal_kv_save,
     )
 
+    backend.skip_proposal_kv_save = False
     if (
         not model_runner.spec_algorithm.is_dspark()
         or backend.use_mla
         or not backend.use_verify_shared_kv
-        or not is_gfx95_supported()
+        or not _is_gfx950_device(model_runner.gpu_id)
         or is_minimax_m31_dspark_draft(model_runner.model_config.hf_config)
     ):
         return
-    backend.verify_shared_kv_fwd = torch.compiler.disable(
-        functools.partial(
-            verify_shared_kv_fwd,
-            allow_sliding_window=True,
-            bf16_dot=backend.draft_bf16_dot,
-        )
+
+    from sglang.kernels.ops.attention.verify_gqa_window_hip import (
+        verify_gqa_window_hip_fwd,
     )
+
+    runner_cache = {}
+    verify_kernel = functools.partial(
+        verify_gqa_window_hip_fwd,
+        allow_sliding_window=True,
+        bf16_dot=backend.draft_bf16_dot,
+        runner_cache=runner_cache,
+    )
+    base_verify_fwd = backend.verify_shared_kv_fwd
+    skip_verify_for_lse: contextvars.ContextVar[bool] = contextvars.ContextVar(
+        "dspark_gqa_skip_verify_for_lse", default=False
+    )
+
+    def _dspark_verify_fwd(*args, **kwargs):
+        if skip_verify_for_lse.get():
+            return False
+        # Keep non-windowed non-FP8 shapes on base_verify_fwd where it is faster;
+        # FP8 caches under draft_bf16_dot need verify_kernel's BF16 dot, and
+        # windowed or non-power-of-two GQA shapes decline in base_verify_fwd.
+        k_buffer = args[4] if len(args) > 4 else kwargs.get("k_buffer")
+        needs_bf16_dot_fp8 = (
+            backend.draft_bf16_dot
+            and isinstance(k_buffer, torch.Tensor)
+            and k_buffer.dtype == torch.float8_e4m3fn
+        )
+        if not needs_bf16_dot_fp8 and base_verify_fwd(*args, **kwargs):
+            return True
+        return verify_kernel(*args, **kwargs)
+
+    backend.verify_shared_kv_fwd = torch.compiler.disable(_dspark_verify_fwd)
     # Direct-KV Triton proposal attends to (k, v) in registers, and verify
     # reinjects every committed row from target hidden states before any
     # future read, so writing speculative proposal rows to the KV pool is dead.
@@ -90,6 +129,53 @@ def _init_dspark_gqa_fastpath(
         and get_parallel().attn_dcp_size == 1
         and not get_exec().deterministic.enable_deterministic_inference
     )
+
+    base_forward_extend = backend.forward_extend
+
+    @functools.wraps(base_forward_extend)
+    def _dspark_gqa_forward_extend(
+        q,
+        k,
+        v,
+        layer,
+        forward_batch,
+        save_kv_cache=True,
+        sinks=None,
+        score_mod=None,
+        aux_tensors=None,
+        rel_bias=None,
+        return_lse=False,
+        *args,
+        **kwargs,
+    ):
+        if (
+            save_kv_cache
+            and backend.skip_proposal_kv_save
+            and should_skip_proposal_kv_save(forward_batch)
+        ):
+            save_kv_cache = False
+        token = skip_verify_for_lse.set(True) if return_lse else None
+        try:
+            return base_forward_extend(
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                save_kv_cache,
+                sinks,
+                score_mod,
+                aux_tensors,
+                rel_bias,
+                return_lse,
+                *args,
+                **kwargs,
+            )
+        finally:
+            if token is not None:
+                skip_verify_for_lse.reset(token)
+
+    backend.forward_extend = _dspark_gqa_forward_extend
 
 
 def check_dcp_mla_draft(draft_hf_config) -> None:
