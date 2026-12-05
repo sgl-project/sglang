@@ -2,57 +2,75 @@
 speculative target verify:
 
     penalty -> grammar mask -> logit_bias -> watermark -> custom logit processor
-    -> sanitize (decode only) -> sampler or accept core -> commit
+    -> sanitize -> sampler or accept -> commit
 
 Two entries run it:
 
 - decode: `SamplingPipeline.sample`, which binds, applies, samples, and commits
   in one call;
-- verify: `SamplingPipeline.plan_verify` returns a `VerifyStep` before the
-  target forward launches; its route picks the verify's fast paths. After the
-  launch the verify worker calls `build_grammar_mask`, the stages
-  (`VerifyStep.adjust`, inside `eagle_sample` for a tree), its accept core, and
-  `commit`.
+- verify: `SamplingPipeline.bind_verify` returns a `VerifyStep` over the
+  verify's `VerifyRows` before the target forward launches; the batch's facts
+  pick the verify's fast paths. After the launch every verify worker calls
+  `VerifyStep.adjust` for the stages, runs its own accept on their output, and
+  hands the accept to `VerifyStep.commit`.
 
-Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
-builds at each launch (`set_rows`, `set_step_state`). A verify differs only in what each
+Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
+builds at each launch (`set_launch_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
-chain, and a grammar mask built over the draft tree. Penalty and watermark keep
+block, a grammar mask built over the draft tree, and custom logit processors
+that read each row's uncommitted output ids. Penalty and watermark keep
 per-request state, so each commits the sampled tokens or the verify's
 `VerifyAccept`. A `SamplingObserver` sees the decode logits between the penalty
 and the grammar mask.
+
+Each entry probes the model's logits for NaN before the stages, where no mask
+can hide a NaN yet. The sanitize (SGLANG_SANITIZE_NAN_LOGITS) ends the stages on
+every path; in that mode the `sanitize` fact turns off the fast paths that skip
+them.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import msgspec
 import torch
 
-from sglang.srt.layers.logprob_processor import compute_spec_logprobs
-from sglang.srt.sampling.custom_logit_processor import apply_custom_logit_processor
-from sglang.srt.sampling.grammar_mask import apply_grammar_mask
+from sglang.srt.sampling.custom_logit_processor import (
+    apply_custom_logit_processor,
+    first_row_only_batch_indices,
+)
+from sglang.srt.sampling.grammar_mask import (
+    apply_grammar_mask,
+    build_verify_grammar_mask,
+)
 from sglang.srt.sampling.logit_bias import apply_logit_bias
-from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
-from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
+from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.utils.async_probe import (
+    maybe_detect_inf,
+    maybe_detect_nan,
+    sanitize_nan_logits,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_observer import SamplingObserver
-    from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
     from sglang.srt.sampling.watermarking.interface import (
         VerifyWatermark,
         WatermarkEngine,
     )
-    from sglang.srt.speculative.eagle_info import EagleVerifyInput
-    from sglang.srt.speculative.spec_utils import GrammarTree
+
+_Accept = TypeVar("_Accept", bound=VerifyAccept)
 
 
 class SamplingPipeline(msgspec.Struct, frozen=True):
@@ -66,14 +84,18 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         *,
         observer: Optional[SamplingObserver],
         graph_token_ids: Optional[torch.Tensor],
+        uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
 
         `graph_token_ids`: tokens a CUDA graph already sampled from these
         logits; they replace the stages after the watermark.
+        `uncommitted_output_ids`: per row, the output ids the queued results have yet to
+        append, read by the custom logit processors.
         """
         sampling_info = forward_batch.sampling_info
+        maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
         observer_state = _adjust_before_watermark(
@@ -85,29 +107,31 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             if self.watermark is not None
             else None
         )
-        # The info the sampler reads; the watermark may replace it.
         sampler_info = sampling_info
         logprob_logits = None
         next_token_ids = None
         if watermark is not None:
-            step = watermark.apply(
+            next_token_ids = watermark.sample_if_fused(
                 logits_output.next_token_logits,
                 keep_logits=forward_batch.return_logprob,
             )
-            sampler_info = step.sampling_info
-            logprob_logits = step.logprob_logits
-            next_token_ids = step.token_ids
+            if next_token_ids is None:
+                logprob_logits = watermark.apply(
+                    logits_output.next_token_logits,
+                    keep_logits=forward_batch.return_logprob,
+                )
+                sampler_info = _without_request_filters(
+                    sampling_info, watermark.request_filtered_rows
+                )
         if next_token_ids is None:
             next_token_ids = graph_token_ids
 
         if next_token_ids is None:
-            maybe_detect_nan(
-                logits_output.next_token_logits, "sampler: next_token_logits"
-            )
             _adjust_after_watermark(
                 logits_output.next_token_logits,
                 sampler_info,
                 logprob_logits=logprob_logits,
+                uncommitted_output_ids=uncommitted_output_ids,
             )
             next_token_ids = self.sampler(
                 logits_output,
@@ -134,36 +158,9 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
 
         if watermark is not None:
             watermark.commit(next_token_ids)
-        if sampling_info.step_penalties is not None:
-            sampling_info.step_penalties.commit(next_token_ids)
+        if sampling_info.penalties is not None:
+            sampling_info.penalties.commit(next_token_ids)
         return next_token_ids
-
-    def plan_verify(
-        self, batch: ScheduleBatch, *, watermark_full_mask: bool
-    ) -> VerifyStep:
-        """Plan a target verify's sampling: derive its route and bind its watermark.
-        Call it before the target forward launches, so the route can pick the
-        forward's own fast paths.
-
-        `watermark_full_mask`: the verify's custom mask has the FULL_MASK layout,
-        prefix columns included.
-        """
-        info = batch.sampling_info
-        watermark = None
-        if self.watermark is not None:
-            watermark = self.watermark.bind_verify(
-                info.watermark, full_mask=watermark_full_mask
-            )
-        return VerifyStep(
-            batch=batch,
-            route=VerifyRoute.derive(
-                info,
-                has_grammar=batch.has_grammar,
-                has_watermark=info is not None and info.watermark is not None,
-            ),
-            watermark=watermark,
-            watermark_full_mask=watermark_full_mask,
-        )
 
     def compute_logprobs_only(
         self, logits_output: LogitsProcessorOutput, forward_batch: ForwardBatch
@@ -182,43 +179,167 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             preprocess_fn=partial(_adjust_after_watermark, sampling_info=sampling_info),
         )
 
+    def bind_verify(self, batch: ScheduleBatch, rows: VerifyRows) -> VerifyStep:
+        """Bind a target verify's sampling to its rows and its watermark. Call it
+        before the target forward launches, so the batch's facts can pick the
+        forward's own fast paths."""
+        watermark = None
+        if self.watermark is not None:
+            watermark = self.watermark.bind_verify(batch.sampling_info.watermark)
+        return VerifyStep(batch=batch, rows=rows, watermark=watermark)
+
+
+class VerifyStep(msgspec.Struct, frozen=True):
+    """One target verify's sampling state, from `SamplingPipeline.bind_verify`:
+    the batch, whose sampling info holds the facts its fast paths read, the
+    verify's rows, and the bound watermark."""
+
+    batch: ScheduleBatch
+    rows: VerifyRows
+    watermark: Optional[VerifyWatermark]
+
+    @property
+    def needs_host_tree(self) -> bool:
+        facts = self.batch.sampling_info.facts
+        return facts.grammar or facts.custom_logit_processor
+
+    def adjust(
+        self,
+        logits_output: LogitsProcessorOutput,
+        *,
+        host_tree: Optional[HostVerifyTree],
+        barrier: Optional[Callable[[], Dict[Req, List[int]]]],
+    ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
+        """The logits and sampling info for the worker's accept: the stages'
+        output when a stage edits the logits, else the model's logits (possibly
+        a vocab shard) and the batch's info. Call after the target forward
+        launches, so the host work on `host_tree` overlaps it.
+
+        Under overlap, `barrier` advances the grammar FSM over the queued results
+        and returns per request the output ids they have yet to append."""
+        maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
+        maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
+        batch = self.batch
+        facts = batch.sampling_info.facts
+        grammar_mask = uncommitted_output_ids = None
+        if host_tree is not None:
+            pending_output_ids = barrier() if barrier is not None else {}
+            if facts.grammar:
+                grammar_mask = build_verify_grammar_mask(
+                    grammars=batch.sampling_info.grammars,
+                    tree=host_tree,
+                    vocab_size=batch.sampling_info.vocab_size,
+                    device=logits_output.next_token_logits.device,
+                )
+            if facts.custom_logit_processor:
+                uncommitted_output_ids = host_tree.uncommitted_output_ids(
+                    [pending_output_ids.get(req, []) for req in batch.reqs]
+                )
+        logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
+        if facts.edits_logits and not batch.forward_mode.is_idle():
+            logits, sampling_info = self._run_stages(
+                logits_output.gather_vocab_shard(),
+                grammar_mask=grammar_mask,
+                uncommitted_output_ids=uncommitted_output_ids,
+            )
+        return logits, sampling_info
+
+    def commit(
+        self, accept: _Accept, *, logits_output: LogitsProcessorOutput
+    ) -> _Accept:
+        """Cut each request whose custom logit processor reads no uncommitted
+        output ids to its first token (into a new accept), commit the accept to
+        the penalty and watermark state, and write its logprobs; returns the
+        accept it committed."""
+        batch = self.batch
+        info = batch.sampling_info
+        if info.facts.custom_logit_processor:
+            batch_indices = first_row_only_batch_indices(info)
+            if batch_indices is not None:
+                accept = accept.first_row_only(batch_indices)
+        if info.penalties is not None:
+            info.penalties.commit(
+                accept.accept_tokens(), accept_mask=accept.accept_mask()
+            )
+        if self.watermark is not None:
+            self.watermark.commit(accept)
+        if batch.return_logprob and not batch.forward_mode.is_idle():
+            accept.compute_logprobs(batch, logits_output)
+        return accept
+
+    def _run_stages(
+        self,
+        logits: torch.Tensor,
+        *,
+        grammar_mask: Optional[GrammarMask],
+        uncommitted_output_ids: Optional[List[List[int]]],
+    ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
+        """The stages over a verify's logits, in sampling's order. The watermark
+        may return a watermarked copy and keep the unwatermarked logits for the
+        logprobs (the custom logit processor edits both); its request-filtered
+        rows accept with top_p=1 and min_p=0."""
+        batch = self.batch
+        sampling_info = batch.sampling_info
+        _adjust_before_watermark(
+            logits, sampling_info, rows=self.rows, grammar_mask=grammar_mask
+        )
+        verify_logits = logits
+        if self.watermark is not None:
+            verify_logits = self.watermark.apply(
+                logits,
+                sampling_info=sampling_info,
+                req_pool_indices=batch.req_pool_indices,
+                verify_rows=self.rows,
+                # commit's logprobs read the unwatermarked logits.
+                keep_logits=batch.return_logprob,
+            )
+            sampling_info = _without_request_filters(
+                sampling_info, self.watermark.request_filtered_rows
+            )
+        if sampling_info.facts.custom_logit_processor:
+            assert uncommitted_output_ids is not None, (
+                "verify needs the uncommitted output ids"
+            )
+        _adjust_after_watermark(
+            verify_logits,
+            sampling_info,
+            logprob_logits=None if verify_logits is logits else logits,
+            rows_per_request=self.rows.width,
+            uncommitted_output_ids=uncommitted_output_ids,
+        )
+        return verify_logits, sampling_info
+
 
 def _adjust_before_watermark(
     logits: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     *,
     observer: Optional[SamplingObserver] = None,
-    draft_tokens: Optional[torch.Tensor] = None,
-    next_child: Optional[torch.Tensor] = None,
-    next_sibling: Optional[torch.Tensor] = None,
+    rows: Optional[VerifyRows] = None,
     grammar_mask: Optional[GrammarMask] = None,
 ) -> Any:
     """Penalty, grammar mask, then logit_bias, in place; returns the observer's
     state.
 
-    Without ``draft_tokens``, one row per request, and the grammar mask is built
-    here from the step's grammars. A verify passes ``draft_tokens`` [bs, width]
-    (row ``i * width + j`` is request i's draft token j) and the mask it built
-    over the draft tree: the penalty follows the draft chain, or the tree
-    ``next_child`` / ``next_sibling`` give, and logit_bias gets ``width`` rows
-    per request.
+    Without ``rows``, one row per request, and the grammar mask is built here
+    from the step's grammars. A verify passes its ``rows`` and the mask it built
+    over the draft tree: the penalty follows the draft block or tree, and
+    logit_bias gets ``rows.width`` rows per request.
     """
-    penalties = sampling_info.step_penalties
+    penalties = sampling_info.penalties
     if penalties is not None:
-        if draft_tokens is None:
+        if rows is None:
             penalties.apply(logits)
         else:
-            penalties.apply_verify(
-                logits, draft_tokens, next_child=next_child, next_sibling=next_sibling
-            )
+            penalties.apply_verify(logits, rows)
     observer_state = (
         observer.before_grammar(logits, sampling_info) if observer is not None else None
     )
-    if draft_tokens is None:
+    if rows is None:
         apply_grammar_mask(logits, sampling_info)
     elif grammar_mask is not None:
         grammar_mask.apply(logits)
-    rows_per_request = 1 if draft_tokens is None else draft_tokens.shape[1]
+    rows_per_request = 1 if rows is None else rows.width
     apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
     return observer_state
 
@@ -228,12 +349,36 @@ def _adjust_after_watermark(
     sampling_info: SamplingBatchInfo,
     *,
     logprob_logits: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+    uncommitted_output_ids: Optional[List[List[int]]] = None,
 ) -> torch.Tensor:
-    _custom_logit_processor_stage(logits, sampling_info, logprob_logits=logprob_logits)
-    sanitize_nan_logits(logits, "sampler: next_token_logits")
-    if logprob_logits is not None:
-        sanitize_nan_logits(logprob_logits, "sampler: next_token_logits")
+    """Custom logit processor, then sanitize, in place. A verify passes its
+    width as ``rows_per_request``; a verify or an overlap decode passes each
+    row's uncommitted output ids."""
+    _custom_logit_processor_stage(
+        logits,
+        sampling_info,
+        logprob_logits=logprob_logits,
+        rows_per_request=rows_per_request,
+        uncommitted_output_ids=uncommitted_output_ids,
+    )
+    _sanitize_stage(logits, logprob_logits=logprob_logits)
     return logits
+
+
+def _without_request_filters(
+    sampling_info: SamplingBatchInfo, rows: Optional[torch.Tensor]
+) -> SamplingBatchInfo:
+    """The sampling info the sampler or the accept draws with when the watermark
+    already ran the request top-p and min-p of `rows` (None: no such rows). The
+    facts stay, so the other rows keep their sampling path."""
+    if rows is None:
+        return sampling_info
+    return dataclasses.replace(
+        sampling_info,
+        top_ps=sampling_info.top_ps.index_fill(0, rows, 1.0),
+        min_ps=sampling_info.min_ps.index_fill(0, rows, 0.0),
+    )
 
 
 def _custom_logit_processor_stage(
@@ -242,165 +387,27 @@ def _custom_logit_processor_stage(
     *,
     logprob_logits: Optional[torch.Tensor],
     rows_per_request: int = 1,
+    uncommitted_output_ids: Optional[List[List[int]]] = None,
 ) -> None:
-    """The custom logit processor stage, in place, on the logits the sampler or
-    accept core reads and on `logprob_logits`, the unwatermarked copy the
-    watermark keeps for the logprobs."""
+    """In place, on the logits and on `logprob_logits`, the unwatermarked copy."""
     apply_custom_logit_processor(
-        logits, sampling_info, rows_per_request=rows_per_request
+        logits,
+        sampling_info,
+        rows_per_request=rows_per_request,
+        uncommitted_output_ids=uncommitted_output_ids,
     )
     if logprob_logits is not None:
         apply_custom_logit_processor(
-            logprob_logits, sampling_info, rows_per_request=rows_per_request
-        )
-
-
-class VerifyRoute(msgspec.Struct, frozen=True):
-    """The sampling facts that pick a target verify's fast paths."""
-
-    # Some stage edits the logits before the accept reads them.
-    adjusts_logits: bool
-    # Some row truncates its distribution with top-k, top-p, or min-p.
-    need_truncated_sampling: bool
-
-    @classmethod
-    def derive(
-        cls,
-        info: Optional[SamplingBatchInfo],
-        *,
-        has_grammar: bool,
-        has_watermark: bool,
-    ) -> VerifyRoute:
-        """`has_grammar` and `has_watermark` come from the caller: verify builds
-        its grammar mask over the draft tree, and the provider's sampling view
-        carries neither stage's state."""
-        if info is None:
-            return cls(adjusts_logits=has_grammar, need_truncated_sampling=False)
-        return cls(
-            adjusts_logits=(
-                has_grammar
-                or has_watermark
-                or info.step_penalties is not None
-                or info.logit_bias is not None
-                or info.has_custom_logit_processor
-            ),
-            need_truncated_sampling=need_truncated_sampling(info),
-        )
-
-
-class VerifyStep(msgspec.Struct):
-    """One target verify's sampling state, from `SamplingPipeline.plan_verify`:
-    the route its fast paths read, the bound watermark, and the grammar mask,
-    built after the target forward launches."""
-
-    batch: ScheduleBatch
-    route: VerifyRoute
-    watermark: Optional[VerifyWatermark]
-    watermark_full_mask: bool
-    grammar_mask: Optional[GrammarMask] = None
-
-    def build_grammar_mask(
-        self,
-        tree: Optional[GrammarTree],
-        *,
-        logits_output: LogitsProcessorOutput,
-        barrier: Optional[Callable[[], None]],
-    ) -> None:
-        """Build the grammar mask over the verify tree. Call it after the target
-        verify launches, so the mask's host work overlaps the forward."""
-        if tree is None:
-            return
-        # Lazy: spec_utils imports the scheduler stack.
-        from sglang.srt.speculative.spec_utils import build_grammar_vocab_mask
-
-        self.grammar_mask = build_grammar_vocab_mask(
-            reqs=self.batch.reqs,
-            tree=tree,
-            sampling_info=self.batch.sampling_info,
-            device=logits_output.next_token_logits.device,
-            barrier=barrier,
-        )
-
-    def adjust(
-        self,
-        logits: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        *,
-        positions: Optional[torch.Tensor] = None,
-        tree: Optional[EagleVerifyInput] = None,
-    ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
-        """The stages over a verify's logits, in sampling's order (see
-        `_adjust_before_watermark` for the rows); returns the logits and the
-        sampling info to accept with. The watermark may replace both, and when
-        it keeps the unwatermarked logits for the logprobs, the custom logit
-        processor runs on both, as in sampling. `draft_tokens` is
-        [bs, width]. A chain verify passes `positions` [bs, width], read by the
-        watermark; a tree verify passes its verify input as `tree` instead: the
-        penalty walks its `retrieve_next_token` / `retrieve_next_sibling`, and
-        the watermark reads its flat draft tokens, positions, and custom mask."""
-        batch = self.batch
-        sampling_info = batch.sampling_info
-        _adjust_before_watermark(
-            logits,
+            logprob_logits,
             sampling_info,
-            draft_tokens=draft_tokens,
-            next_child=None if tree is None else tree.retrieve_next_token,
-            next_sibling=None if tree is None else tree.retrieve_next_sibling,
-            grammar_mask=self.grammar_mask,
+            rows_per_request=rows_per_request,
+            uncommitted_output_ids=uncommitted_output_ids,
         )
-        # Read before the watermark, which may replace the sampling info.
-        has_custom_logit_processor = sampling_info.has_custom_logit_processor
-        verify_logits = logits
-        if self.watermark is not None:
-            if tree is None:
-                geometry = dict(
-                    draft_tokens=draft_tokens, positions=positions, custom_mask=None
-                )
-            else:
-                geometry = dict(
-                    draft_tokens=tree.draft_token,
-                    positions=tree.positions,
-                    custom_mask=tree.custom_mask,
-                )
-            verify_logits, sampling_info = self.watermark.apply(
-                logits,
-                sampling_info=sampling_info,
-                req_pool_indices=batch.req_pool_indices,
-                draft_token_num=draft_tokens.shape[1],
-                # compute_spec_logprobs reads the unwatermarked logits after verify.
-                keep_logits=batch.return_logprob,
-                **geometry,
-            )
-        if has_custom_logit_processor:
-            _custom_logit_processor_stage(
-                verify_logits,
-                sampling_info,
-                logprob_logits=None if verify_logits is logits else logits,
-                rows_per_request=draft_tokens.shape[1],
-            )
-        return verify_logits, sampling_info
 
-    def commit(
-        self, accept: VerifyAccept, *, logits_output: LogitsProcessorOutput
-    ) -> None:
-        batch = self.batch
-        info = batch.sampling_info
-        if info.step_penalties is not None:
-            info.step_penalties.commit(
-                accept.accept_tokens(), accept_mask=accept.accept_mask()
-            )
-        if self.watermark is not None:
-            self.watermark.commit(accept)
-        if not batch.return_logprob or batch.forward_mode.is_idle():
-            return
-        if accept.accept_index is not None:
-            compute_spec_logprobs(
-                batch, logits_output, accept.tokens, accept_index=accept.accept_index
-            )
-        else:
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                accept.tokens.reshape(-1),
-                chain_stride=accept.tokens.shape[1],
-            )
+
+def _sanitize_stage(
+    logits: torch.Tensor, *, logprob_logits: Optional[torch.Tensor]
+) -> None:
+    sanitize_nan_logits(logits, "sampling: logits after the stages")
+    if logprob_logits is not None:
+        sanitize_nan_logits(logprob_logits, "sampling: logprob logits after the stages")

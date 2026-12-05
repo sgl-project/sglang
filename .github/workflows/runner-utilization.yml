@@ -64,8 +64,10 @@ jobs:
       - name: Generate Utilization Report
         # Full-coverage fetch (created-filtered listing + 12h lookback) is
         # ~2-3x the truncated 5000-run fetch this replaces; the old fetch
-        # took ~10 min, so give the full one comfortable headroom.
-        timeout-minutes: 55
+        # took ~10 min, so give the full one comfortable headroom. On top of
+        # that, the scan may pause up to 120 min (--quota-max-wait-minutes)
+        # for the hourly API quota to reset.
+        timeout-minutes: 180
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
