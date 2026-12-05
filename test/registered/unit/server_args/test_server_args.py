@@ -1915,6 +1915,45 @@ class TestKV4Compatibility(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "enable-unified-memory"):
             handle_kv4_compatibility(args)
 
+    @staticmethod
+    def _whole_pool_read_warnings(args):
+        with patch.object(kv_cache_hook.logger, "warning") as warning:
+            handle_kv4_compatibility(args)
+        return [
+            call.args[0]
+            for call in warning.call_args_list
+            if "dequantizes the whole KV pool" in call.args[0]
+        ]
+
+    @override_platform(is_cuda=True, is_sm100=False, is_sm120=False)
+    def test_whole_pool_read_warning_fires_for_fp4_mx_block16_on_mha(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_cache_dtype="fp4_mx_block16",
+            attention_backend="triton",
+        )
+        warnings = self._whole_pool_read_warnings(args)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("--kv-cache-dtype=fp4_mx_block16", warnings[0])
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_whole_pool_read_warning_fires_for_nvfp4_on_mla(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_cache_dtype="nvfp4",
+            attention_backend="trtllm_mla",
+        )
+        with patch(
+            "sglang.srt.arg_groups.kv_cache_hook.use_mla_backend", return_value=True
+        ):
+            warnings = self._whole_pool_read_warnings(args)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("--kv-cache-dtype=nvfp4", warnings[0])
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_whole_pool_read_warning_skips_nvfp4_on_mha(self):
+        self.assertEqual(self._whole_pool_read_warnings(self._make_nvfp4_args()), [])
+
 
 _PLATFORM_KV_CACHE_DTYPE = "example_platform_kv"
 

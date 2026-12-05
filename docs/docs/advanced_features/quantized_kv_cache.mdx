@@ -35,6 +35,8 @@ FP4 quantization is currently experimental.
 - **`nvfp4`**: NVIDIA FP4 with 16-value blocks, E4M3 block scales, and a per-tensor global scale.
 - **`fp4_mx_block16`**: An E2M1 block-size-16 compatibility recipe. It is distinct from the standard OCP MXFP4 block-size-32 format.
 
+Decode speed: `fp4_mx_block16` on MHA models, and both FP4 recipes on MLA models, dequantize the whole KV pool on every attention read, so decode time per token grows with the pool size. Measured on MHA with the triton backend on one H100, `fp4_mx_block16` decoded at about 2.5 tokens/s with an 880k token pool, against about 530 tokens/s for BF16 ([#55477](https://github.com/sgl-project/sglang/issues/55477)). MLA takes the same read path and has not been measured.
+
 ### INT8 Format (Ascend NPU)
 
 `int8` is an Ascend recipe for DSA (sparse MLA) models such as GLM-5.2 on
@@ -321,7 +323,7 @@ Evaluate FP4 accuracy on your specific model and workload. Large models on simpl
 ## Best Practices
 
 - **Use pre-quantized models**: Prefer models quantized offline with scaling factors included in the checkpoint.
-- **Choose the right format**: Use `fp8_e4m3` for better accuracy (recommended), `fp8_e5m2` for larger dynamic range, or `nvfp4` / `fp4_mx_block16` for maximum memory savings (experimental)
+- **Choose the right format**: Use `fp8_e4m3` for better accuracy (recommended), `fp8_e5m2` for larger dynamic range, or `nvfp4` / `fp4_mx_block16` for maximum memory savings (experimental; decode can be much slower, see [FP4 Format](#fp4-format))
 - **Check backend compatibility**: Verify that your chosen attention backend supports quantized KV cache
 
 <Note>
