@@ -14,6 +14,7 @@ from sglang.srt.distributed.vpp_policy import PipelineControlEnvelope
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata, SchedulerPPMixin
 from sglang.srt.managers.scheduler_vpp_core import SchedulingVPPCore
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import DynamicGradMode
@@ -496,6 +497,24 @@ class SchedulerVPPMixin(SchedulingVPPCore):
         self.last_mbs[slot_id] = batch
         self.mbs[slot_id] = None
         self.mb_metadata[slot_id] = None
+        self._pp_vpp_retire_completed_windows(batch)
         if release_slot:
             slot_batch_seqs[slot_id] = None
         return True
+
+    def _pp_vpp_retire_completed_windows(self, batch):
+        # The existing copy fence covers this batch's local forwards and source
+        # exports. P2PWorkGroup owns the exported copies, not the window pages;
+        # pending sends do not require another stream/device synchronization.
+        # Use the completed batch snapshot: result processing can advance the
+        # mutable request frontier before the next chunk is admitted.
+        for req in batch.reqs:
+            if (
+                req not in getattr(self, "chunked_reqs", ())
+                or not req.kv.holds_kv
+                or self._pp_vpp_req_retained(req)
+            ):
+                continue
+            retire_window(
+                req, batch.disagg_prefill_chunk_end_by_rid[req.rid], self.tree_cache
+            )
