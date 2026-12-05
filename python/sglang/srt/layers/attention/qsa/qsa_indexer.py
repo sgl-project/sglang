@@ -1013,9 +1013,14 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._forward_impl(
-            hidden_states, positions, forward_batch, indexer_metadata
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            selected_rows=selected_rows,
         )
 
     def forward_npu(
@@ -1024,9 +1029,14 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._forward_impl(
-            hidden_states, positions, forward_batch, indexer_metadata
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            selected_rows=selected_rows,
         )
 
 

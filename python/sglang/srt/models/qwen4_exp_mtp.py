@@ -271,11 +271,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         return LogitsProcessorOutput(next_token_logits=None)
 
     def _selected_layer_rows(self, forward_batch: ForwardBatch):
+        from sglang.srt.layers.dp_attention import require_gathered_buffer
+        from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
+
         if (
             forward_batch.forward_mode.is_idle()
             or self.model.end_layer - self.model.start_layer != 1
             or forward_batch.attn_cp_metadata is not None
             or get_parallel().attn_dp_enabled
+            or require_gathered_buffer()
+            or input_scattered_configured()
         ):
             return None
         from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
