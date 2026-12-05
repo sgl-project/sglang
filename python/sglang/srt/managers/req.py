@@ -1290,19 +1290,14 @@ class Req(ReqDllmMixin):
 
         return False
 
-    def _locate_str_stop_finished_len(
+    def _locate_regex_stop_finished_len(
         self,
         new_accepted_len: int,
         *,
-        stop_str: Optional[str] = None,
-        stop_regex: Optional[str] = None,
+        stop_regex: str,
         full_window_matched: bool = True,
     ) -> Optional[int]:
-        """Map a matched stop string/regex to output_ids length (stop included)."""
-
         def matched(text: str) -> bool:
-            if stop_str is not None:
-                return stop_str in text
             return re.search(stop_regex, text) is not None
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
@@ -1330,12 +1325,27 @@ class Req(ReqDllmMixin):
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
-                for stop_str in self.sampling_params.stop_strs:
-                    if stop_str in tail_str:
-                        self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
-                        self.finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_str=stop_str
-                        )
+                tail_len = self._stop_match_tail_len(new_accepted_len)
+                start = len(self.output_ids) - tail_len
+                token_window = self.output_ids[start:]
+                for token_count in range(
+                    max(1, len(token_window) - new_accepted_len + 1),
+                    len(token_window) + 1,
+                ):
+                    if token_count == len(token_window):
+                        prefix = tail_str
+                    else:
+                        prefix = self.tokenizer.decode(token_window[:token_count])
+                    matched_stop = None
+                    matched_pos = len(prefix) + 1
+                    for stop_str in self.sampling_params.stop_strs:
+                        pos = prefix.find(stop_str)
+                        if 0 <= pos < matched_pos:
+                            matched_stop = stop_str
+                            matched_pos = pos
+                    if matched_stop is not None:
+                        self.finished_reason = FINISH_MATCHED_STR(matched=matched_stop)
+                        self.finished_len = start + token_count
                         return True
 
             # Check stop regex
@@ -1363,13 +1373,13 @@ class Req(ReqDllmMixin):
                         )
                         break
                     if matched:
-                        finished_len = self._locate_str_stop_finished_len(
+                        finished_len = self._locate_regex_stop_finished_len(
                             new_accepted_len, stop_regex=stop_regex_str
                         )
                     elif new_accepted_len > 1:
                         # An end-anchored pattern can match after a token
                         # accepted mid-step but not after the last one.
-                        finished_len = self._locate_str_stop_finished_len(
+                        finished_len = self._locate_regex_stop_finished_len(
                             new_accepted_len,
                             stop_regex=stop_regex_str,
                             full_window_matched=False,
