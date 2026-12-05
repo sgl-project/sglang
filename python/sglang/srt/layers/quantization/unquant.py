@@ -90,10 +90,11 @@ _is_gfx115 = _is_hip and is_gfx115_supported()
 _skip_aiter_unquant = False
 
 
-def aiter_unquantized_moe_preshuffle_enabled() -> bool:
+def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
     if not _use_aiter or _skip_aiter_unquant:
         return False
-    runner_backend = get_moe_runner_backend()
+    if runner_backend is None:
+        runner_backend = get_moe_runner_backend()
     return runner_backend.is_auto() or runner_backend.is_aiter()
 
 

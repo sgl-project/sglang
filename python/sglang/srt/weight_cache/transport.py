@@ -590,7 +590,11 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
 
 
 def weight_cache_quant_hash(
-    quant_method: str, quant_config: Any, *, transport: Optional[str]
+    quant_method: str,
+    quant_config: Any,
+    *,
+    transport: Optional[str],
+    moe_runner_backend: str,
 ) -> str:
     """Fingerprint HIP VMM's same-shape unquantized expert weight layouts."""
     from sglang.srt.platforms import current_platform
@@ -599,14 +603,19 @@ def weight_cache_quant_hash(
     if transport != VMM_FD_BACKEND or quant_method or not current_platform.is_rocm():
         return config_hash
 
+    from sglang.srt.layers.moe.utils import resolve_moe_runner_backend
     from sglang.srt.layers.quantization.unquant import (
         aiter_unquantized_moe_preshuffle_enabled,
     )
 
     # AUTO can choose either layout. Per-layer CK eligibility is determined by
     # the model, but this packing switch can differ between the two processes.
+    # Use the configured runner: the scheduler skips MoE flag init for dense models.
+    runner = resolve_moe_runner_backend(moe_runner_backend)
     layout = (
-        "aiter_16x16" if aiter_unquantized_moe_preshuffle_enabled() else "row_major"
+        "aiter_16x16"
+        if aiter_unquantized_moe_preshuffle_enabled(runner)
+        else "row_major"
     )
     return hashlib.sha256(f"{config_hash}:{layout}".encode()).hexdigest()
 

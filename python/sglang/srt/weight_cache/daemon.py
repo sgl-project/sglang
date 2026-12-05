@@ -420,7 +420,10 @@ class WeightCacheDaemon:
             moe_runner_backend=get_exec().moe.moe_runner_backend,
             quant_method=quant_method,
             quant_config_hash=weight_cache_quant_hash(
-                quant_method, quant_config, transport=self.transport_name
+                quant_method,
+                quant_config,
+                transport=self.transport_name,
+                moe_runner_backend=get_exec().moe.moe_runner_backend,
             ),
             dtype=str(model_config.dtype),
             revision=self.revision or "",

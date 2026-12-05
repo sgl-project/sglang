@@ -273,16 +273,16 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
         def config_for(runner, use_aiter, deterministic=False):
             with mock.patch.multiple(
-                unquant,
-                _use_aiter=use_aiter,
-                _skip_aiter_unquant=deterministic,
-                get_moe_runner_backend=mock.Mock(return_value=runner),
+                unquant, _use_aiter=use_aiter, _skip_aiter_unquant=deterministic
             ):
                 return _make_cache_config(
                     dtype="torch.bfloat16",
                     moe_runner_backend=runner.value,
                     quant_config_hash=weight_cache_quant_hash(
-                        "", None, transport=VMM_FD_BACKEND
+                        "",
+                        None,
+                        transport=VMM_FD_BACKEND,
+                        moe_runner_backend=runner.value,
                     ),
                 )
 
@@ -313,6 +313,31 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     )
                     self.assertEqual(response["status"], "mismatch")
             self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
+
+    def test_rocm_dense_fingerprint_ignores_unset_moe_flags(self):
+        """The scheduler sets MoE flags only for MoE models, so a dense engine's
+        flags can differ from its daemon's; the fingerprints must still match."""
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.platforms import current_platform
+
+        hashes = set()
+        for runtime_flag in (MoeRunnerBackend.AUTO, MoeRunnerBackend.TRITON):
+            with (
+                mock.patch.object(current_platform, "is_rocm", return_value=True),
+                mock.patch.multiple(
+                    unquant,
+                    _use_aiter=True,
+                    _skip_aiter_unquant=False,
+                    get_moe_runner_backend=mock.Mock(return_value=runtime_flag),
+                ),
+            ):
+                hashes.add(
+                    weight_cache_quant_hash(
+                        "", None, transport=VMM_FD_BACKEND, moe_runner_backend="triton"
+                    )
+                )
+        self.assertEqual(len(hashes), 1)
 
     def _loader_fetch(self, handle_request=None, error=None):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -414,7 +439,10 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     expected_hash = hash_quant_config(None)
                     if rocm and announced == VMM_FD_BACKEND:
                         expected_hash = weight_cache_quant_hash(
-                            "", None, transport=VMM_FD_BACKEND
+                            "",
+                            None,
+                            transport=VMM_FD_BACKEND,
+                            moe_runner_backend=self.daemon.config.moe_runner_backend,
                         )
                         self.assertNotEqual(expected_hash, hash_quant_config(None))
 

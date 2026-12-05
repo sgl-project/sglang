@@ -630,7 +630,10 @@ class WeightCacheModelLoader(BaseModelLoader):
                 moe_runner_backend=get_exec().moe.moe_runner_backend,
                 quant_method=quant_method,
                 quant_config_hash=weight_cache_quant_hash(
-                    quant_method, quant_config, transport=announced_transport
+                    quant_method,
+                    quant_config,
+                    transport=announced_transport,
+                    moe_runner_backend=get_exec().moe.moe_runner_backend,
                 ),
                 dtype=str(model_config.dtype),
                 revision=model_config.revision or "",
