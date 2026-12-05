@@ -24,7 +24,7 @@ from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The Rust frontend decodes these headers and renders their `meta_info` keys
 # (rust/sglang-server/src/api_server/core/frame.rs); they must match Python.
@@ -743,7 +743,7 @@ def launch_context(server_cls, cores=(None, None), disagg=None):
         ),
         patch.object(server_cls, "_partition_cores", return_value=cores),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(server_cls, "_watch_startup_failure"),
+        patch.object(server_cls, "_watch_fatal_failure"),
         patch.object(
             server_module,
             "get_mm",
