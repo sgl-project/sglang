@@ -852,7 +852,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 inserted_len=len(key),
                 priority=(
                     self._priority_sort_key(req.priority)
-                    if self.eviction_policy == "priority"
+                    if self.eviction_policy == "priority" and self.priority_sign < 0
                     else req.priority or 0
                 ),
             )

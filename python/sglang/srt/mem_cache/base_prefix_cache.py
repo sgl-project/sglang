@@ -516,6 +516,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         INT64_MIN + 1 onto the same key, letting the LRU tiebreak evict the
         more urgent of the two first.
 
+        Callers gate the call on ``eviction_policy == "priority" and
+        priority_sign < 0``: under the normal direction the conversion is
+        the identity (``p or 0``), so the raw priority enters the tree
+        directly and the per-chunk-checkpoint hot path (priority eviction
+        is the default on profiled hardware, e.g. Qwen3-VL on an 80 GB
+        H100) skips the call entirely.
+
         The ``or 0`` fallback only covers priority scheduling being disabled
         (every key is equal and the policy reduces to LRU): with scheduling
         enabled the scheduler replaces None with a direction-aware sentinel

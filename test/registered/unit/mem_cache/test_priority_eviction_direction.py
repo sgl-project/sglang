@@ -125,6 +125,25 @@ class TestPriorityEvictionDirection(CustomTestCase):
                         node = cache.root_node.children[self.HIGH_TOKENS[0]]
                         self.assertEqual(node.priority, priority or 0)
 
+    def test_normal_direction_skips_conversion_under_priority_policy(self):
+        """Priority eviction is the default policy on profiled hardware
+        (e.g. Qwen3-VL on an 80 GB H100), so under the normal direction —
+        where the conversion is the identity — the per-checkpoint call is
+        skipped and the raw priority enters the tree unchanged."""
+        for priority in (None, -100, 100):
+            with self.subTest(priority=priority):
+                cache = self._make_cache(low_first=False, eviction_policy="priority")
+                with unittest.mock.patch.object(
+                    cache,
+                    "_priority_sort_key",
+                    side_effect=AssertionError(
+                        "normal-direction priority cache called conversion"
+                    ),
+                ):
+                    self._insert_req(cache, self.HIGH_TOKENS, priority)
+                node = cache.root_node.children[self.HIGH_TOKENS[0]]
+                self.assertEqual(node.priority, priority or 0)
+
     def test_low_first_direction_low_priority_evicted_first(self):
         """With --schedule-low-priority-values-first, 100 is the low priority
         and must be evicted before 0 despite being the larger value."""
@@ -270,23 +289,24 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                             cache, allocator, cache.req_to_token_pool, [1, 2, 3, 4]
                         )
                         req.priority = priority
+                        converts = policy.lower() == "priority" and low_first
                         with unittest.mock.patch.object(
                             cache, "_priority_sort_key", wraps=cache._priority_sort_key
                         ) as convert:
-                            if policy.lower() != "priority":
+                            if not converts:
                                 convert.side_effect = AssertionError(
-                                    "non-priority checkpoint called conversion"
+                                    "checkpoint called conversion outside the "
+                                    "reversed priority direction"
                                 )
                             cache.checkpoint_into_tree(req, up_to=2)
                             cache.checkpoint_into_tree(req, up_to=4)
                             cache.advance_unpublished_req(req)
                             self.assertEqual(
-                                convert.call_count,
-                                3 if policy.lower() == "priority" else 0,
+                                convert.call_count, 3 if converts else 0
                             )
                         node = cache.tree_core.node_by_id(req.last_node)
                         expected = priority or 0
-                        if policy.lower() == "priority" and low_first:
+                        if converts:
                             expected = ~expected
                         self.assertEqual(node.priority, expected)
 

@@ -1831,7 +1831,7 @@ class UnifiedRadixCache(BasePrefixCache):
             inserted_len=req.kv.cache_inserted_len,
             priority=(
                 self._priority_sort_key(req.priority)
-                if self.eviction_policy == "priority"
+                if self.eviction_policy == "priority" and self.priority_sign < 0
                 else req.priority or 0
             ),
             session_id=req.session_id,
@@ -2034,7 +2034,7 @@ class UnifiedRadixCache(BasePrefixCache):
             prev_prefix_len=req.kv.cache_protected_len,
             priority=(
                 self._priority_sort_key(req.priority)
-                if self.eviction_policy == "priority"
+                if self.eviction_policy == "priority" and self.priority_sign < 0
                 else req.priority or 0
             ),
             rotation_base=req.kv_rotation_base,
@@ -3137,7 +3137,7 @@ class UnifiedRadixCache(BasePrefixCache):
             comp_xfers,
             priority=(
                 self._priority_sort_key(priority)
-                if self.eviction_policy == "priority"
+                if self.eviction_policy == "priority" and self.priority_sign < 0
                 else priority or 0
             ),
         )

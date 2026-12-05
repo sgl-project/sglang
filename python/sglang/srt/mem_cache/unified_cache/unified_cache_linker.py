@@ -746,6 +746,7 @@ class UnifiedCacheLinkerWrapper:
             priority=(
                 self.cache._priority_sort_key(req.priority)
                 if self.cache.eviction_policy == "priority"
+                and self.cache.priority_sign < 0
                 else req.priority or 0
             ),
         )

@@ -559,9 +559,13 @@ class RadixCache(BasePrefixCache):
         values = kv_indices[:key_len].to(dtype=torch.int64, copy=True)
 
         # Radix Cache takes one ref in memory pool.
+        # Convert only under the reversed direction: with the normal
+        # direction the sort key is the raw priority, so skipping the call
+        # keeps the default priority policy on profiled hardware (e.g.
+        # Qwen3-VL on an 80 GB H100) off the per-chunk-checkpoint path.
         priority = (
             self._priority_sort_key(req.priority)
-            if self.eviction_policy == "priority"
+            if self.eviction_policy == "priority" and self.priority_sign < 0
             else req.priority or 0
         )
         result = self.insert(
