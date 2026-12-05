@@ -196,6 +196,10 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
 
 
 class TestPostVerifyGraphs(CustomTestCase):
+    def setUp(self):
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:
@@ -294,6 +298,32 @@ class TestPostVerifyGraphs(CustomTestCase):
                 for name, src in inputs.items():
                     self.assertTrue(torch.equal(staged[name], src), name)
                 self.assertEqual(int(staged["sim_accept_len"]), 3)
+
+
+class TestCompactVerifyDefault(CustomTestCase):
+    def test_aiter_rejection_sampling_takes_the_top_k_support_unless_switched_off(
+        self,
+    ):
+        """Rejection sampling verifies on the top-k support by default on the AITER
+        path, and keeps the dense branch off it or with the switch set off."""
+        reqs = [
+            SimpleNamespace(sampling_params=SimpleNamespace(top_k=k)) for k in (20, 64)
+        ]
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, reqs=reqs)
+        spec = SimpleNamespace(speculative_use_rejection_sampling=True)
+        limit = SimpleNamespace(_SPARSE_TOP_K_LIMIT=128)
+        with (
+            patch.dict("sys.modules", {"sglang.srt.speculative.uno_utils": limit}),
+            patch.object(eagle_utils, "get_spec", return_value=spec),
+            patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", False),
+            patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING_SET", False),
+        ):
+            with patch.object(eagle_utils, "_use_aiter", False):
+                self.assertIsNone(eagle_utils.compact_verify_max_top_k(batch))
+            with patch.object(eagle_utils, "_use_aiter", True):
+                self.assertEqual(eagle_utils.compact_verify_max_top_k(batch), 64)
+                with patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING_SET", True):
+                    self.assertIsNone(eagle_utils.compact_verify_max_top_k(batch))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
