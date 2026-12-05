@@ -700,6 +700,31 @@ class TestCapEviction(FastFileTestBase):
                 self.assertEqual(store.exists("page"), not fail)
                 self.assertEqual(evictor.snapshot()["total_bytes"], 80 if fail else 100)
 
+    def test_replacement_at_cap_preserves_page_on_failure(self):
+        store = self.make_backend(max_size=60)
+        self.assertTrue(store.set("page", _t(60, fill=7)))
+        with mock.patch.object(store, "_writev_exact", side_effect=OSError) as write:
+            self.assertFalse(store.set("page", _t(20)))
+        write.assert_called_once()
+        torch.testing.assert_close(store.get("page", _t(60)), _t(60, fill=7))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+        self.assertEqual(store._evictor.snapshot()["pending_writes"], 0)
+        self.assertTrue(store.set("page", _t(20)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 20)
+
+    def test_replacement_needs_free_space_for_the_whole_temporary_file(self):
+        store = self.make_backend(max_size=60, min_free=20)
+        self.assertTrue(store.set("page", _t(60, fill=7)))
+        with (
+            mock.patch.object(store._evictor, "_fs_stats", return_value=(100, 30)),
+            mock.patch.object(store, "_writev_exact") as write,
+        ):
+            self.assertFalse(store.set("page", _t(20)))
+        write.assert_not_called()
+        torch.testing.assert_close(store.get("page", _t(60)), _t(60, fill=7))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+        self.assertEqual(store._evictor.snapshot()["pending_writes"], 0)
+
     def test_abort_restores_charge_after_a_delayed_read(self):
         store = self.make_backend(max_size=80)
         self.assertTrue(store.set("page", _t(20)))

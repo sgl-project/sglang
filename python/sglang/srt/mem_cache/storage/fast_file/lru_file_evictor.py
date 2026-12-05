@@ -248,32 +248,43 @@ class LRUFileEvictor:
             return False
 
         with self._lock:
-            if (
-                self.max_size_bytes > 0
-                and self._total_bytes + value_bytes > self.max_size_bytes
-            ):
-                self._evict_to_fit_locked(value_bytes)
-                if self._total_bytes + value_bytes > self.max_size_bytes:
-                    logger.warning(
-                        f"HiCacheFastFile: no evictable space for {value_bytes} B "
-                        f"under cap {self.max_size_bytes} B; not caching {key}"
-                    )
+            # Keep its bytes charged, but exclude the file being replaced from
+            # both eviction passes until the new reservation has been admitted.
+            previous = self._lru.pop(suffixed_key, None)
+            old_bytes = previous or 0
+            additional_bytes = max(value_bytes - old_bytes, 0)
+            try:
+                if not self._admit_locked(additional_bytes, value_bytes, key):
                     return False
-            if self.min_free_bytes > 0 and not self._enforce_free_space_locked(
-                value_bytes
-            ):
+            finally:
+                if previous is not None:
+                    self._lru[suffixed_key] = previous
+            charge = old_bytes + additional_bytes
+            self._lru[suffixed_key] = charge
+            self._total_bytes += additional_bytes
+            self._pending_writes[suffixed_key] = (value_bytes, charge)
+        return True
+
+    def _admit_locked(self, additional_bytes: int, value_bytes: int, key: str) -> bool:
+        if (
+            self.max_size_bytes > 0
+            and self._total_bytes + additional_bytes > self.max_size_bytes
+        ):
+            self._evict_to_fit_locked(additional_bytes)
+            if self._total_bytes + additional_bytes > self.max_size_bytes:
                 logger.warning(
-                    f"HiCacheFastFile: filesystem hosting {self.file_path!r} would "
-                    f"fall below min_free={self.min_free_bytes} B after writing "
-                    f"{value_bytes} B; refusing {key}."
+                    f"HiCacheFastFile: no evictable space for {value_bytes} B "
+                    f"under cap {self.max_size_bytes} B; not caching {key}"
                 )
                 return False
-            previous = self._lru.pop(suffixed_key, 0)
-            # A smaller replacement only frees space when it is published.
-            charge = max(previous, value_bytes)
-            self._lru[suffixed_key] = charge
-            self._total_bytes += charge - previous
-            self._pending_writes[suffixed_key] = (value_bytes, charge)
+        # The temporary file needs its full size until the rename.
+        if self.min_free_bytes > 0 and not self._enforce_free_space_locked(value_bytes):
+            logger.warning(
+                f"HiCacheFastFile: filesystem hosting {self.file_path!r} would "
+                f"fall below min_free={self.min_free_bytes} B after writing "
+                f"{value_bytes} B; refusing {key}."
+            )
+            return False
         return True
 
     def commit(self, suffixed_key: str) -> None:
