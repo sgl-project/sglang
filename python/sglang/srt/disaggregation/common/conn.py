@@ -42,12 +42,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
-from sglang.srt.disaggregation.common.legacy import (
-    ABORT_ACK_TAG,
-    ABORT_TAG,
-    BOOTSTRAP_TAG,
-    CHUNK_READY_TAG,
-)
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
@@ -1063,16 +1058,8 @@ class CommonKVManager(BaseKVManager):
             parts.insert(0, self.kv_status_msg_tag)
         return parts
 
-    def parse_kv_status_message(
-        self, msg: List[bytes]
-    ) -> Optional[Tuple[int, int, int, Optional[str]]]:
-        """Decode a prefill status message, or None when it is not one."""
-        status = self.parse_legacy_kv_status(msg)
-        if status is None:
-            return None
-        return status.room, status.status, status.prefill_rank, status.failure_reason
-
     def parse_legacy_kv_status(self, msg: List[bytes]) -> Optional[KvStatus]:
+        """Decode a prefill status message, or None when it is not one."""
         if self.kv_status_msg_tag is not None:
             if not msg or msg[0] != self.kv_status_msg_tag:
                 return None
@@ -1154,14 +1141,6 @@ class CommonKVManager(BaseKVManager):
         for endpoint, port in targets:
             na = NetworkAddress(endpoint, port)
             self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
-
-    def handle_chunk_ready(self, msg: List[bytes]) -> bool:
-        if not msg or msg[0] != CHUNK_READY_TAG:
-            return False
-        chunk = legacy.parse_chunk_ready(msg)
-        if chunk is not None:
-            self.on_chunk_ready(chunk)
-        return True
 
     def on_chunk_ready(self, chunk: ChunkReady) -> None:
         if chunk.room not in self.request_status:
@@ -1331,18 +1310,8 @@ class CommonKVManager(BaseKVManager):
         if state is not None and state.generation == generation:
             state.prefill_ranks.add(prefill_rank)
 
-    def handle_abort_ack_message(self, msg: List[bytes]) -> bool:
-        """Consume an ABORT_ACK and record it for an armed decode room."""
-        if not msg or msg[0] != ABORT_ACK_TAG:
-            return False
-        if not self.enable_deferred_decode_kv_release:
-            return True
-        ack = legacy.parse_abort_ack(msg)
-        if ack is not None:
-            self.on_abort_ack(ack)
-        return True
-
     def on_abort_ack(self, ack: AbortAck) -> None:
+        """Record an ABORT_ACK for an armed decode room."""
         if not self.enable_deferred_decode_kv_release:
             return
         if ack.generation is None:

@@ -84,8 +84,8 @@ from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
 )
-from sglang.srt.disaggregation.mooncake.wire import v0 as mooncake_v0
-from sglang.srt.disaggregation.mooncake.wire.v0 import (
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
+from sglang.srt.disaggregation.mooncake.wire.legacy import (
     MooncakeExport,
     decode_export,
 )
@@ -204,8 +204,9 @@ class TransferInfo(msgspec.Struct):
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]) -> TransferInfo:
+        inbound = mooncake_legacy.parse_transfer(msg)
         return cls.from_message(
-            mooncake_v0.parse_transfer(msg), session_id=msg[3].decode("ascii")
+            inbound, session_id=mooncake_legacy.transfer_session_id(inbound)
         )
 
 
@@ -287,7 +288,7 @@ class KVArgsRegisterInfo:
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]) -> KVArgsRegisterInfo:
-        inbound = mooncake_v0.parse_register(msg)
+        inbound = mooncake_legacy.parse_register(msg)
         return cls.from_message(
             inbound.body, decode_export(inbound.blob(inbound.body.export))
         )
@@ -415,8 +416,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         # Prefill only: decode peers by mooncake session id.
         self._peers: Dict[str, PeerBuffers] = {}
-        # Prefill only: the session id each decode rank (host, port) registered.
-        self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.draft_kv_tensors = None
@@ -2630,7 +2629,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         na = NetworkAddress(remote, dst_port)
         aux = AuxData(room=room, buffer_index=buffer_index, aux_index=aux_index, data=0)
-        frames = mooncake_v0.encode_aux_data(aux, data)
+        frames = mooncake_legacy.encode_aux_data(aux, data)
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def _on_aux_data(self, inbound: Inbound) -> None:
@@ -3885,12 +3884,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this prefill rank; None, WireError or msgspec.DecodeError
         when it is to be dropped."""
-        return mooncake_v0.parse_to_prefill(msg)
+        return mooncake_legacy.parse_to_prefill(msg)
 
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[Inbound]:
         """A message to this decode rank; None, WireError or msgspec.DecodeError
         when it is to be dropped."""
-        return mooncake_v0.parse_to_decode(
+        return mooncake_legacy.parse_to_decode(
             msg,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
@@ -3936,7 +3935,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         layout_mismatch = self._publish_peer_registration(
             mooncake_session_id, decode_kv_args
         )
-        self._peer_sessions[(register.host, register.port)] = mooncake_session_id
         if layout_mismatch is not None:
             logger.error(
                 "Rejecting transfers to decode session %s: %s",
@@ -3949,33 +3947,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _on_transfer(self, inbound: Inbound) -> None:
         transfer: Transfer = inbound.body
         room = transfer.room
-        mooncake_session_id = self._peer_sessions.get((transfer.host, transfer.port))
-        if mooncake_session_id is None:
-            reason = (
-                f"Prefill has no registration from decode rank "
-                f"{transfer.host}:{transfer.port}"
-            )
-            logger.error("Failing room %s: %s", room, reason)
-            target = (transfer.host, transfer.port)
-            targets = self._room_notify_targets(room)
-            if target not in targets:
-                targets.append(target)
-            if (
-                self.conclude_failure(
-                    bootstrap_room=room,
-                    failure_reason=reason,
-                    targets=targets,
-                )
-                is None
-            ):
-                self.transfer_infos.pop(room, None)
-                self.send_kv_status_message(
-                    targets=targets,
-                    bootstrap_room=room,
-                    status=KVPoll.Failed,
-                    failure_reason=reason,
-                )
-            return
+        mooncake_session_id = mooncake_legacy.transfer_session_id(inbound)
         info = TransferInfo.from_message(inbound, session_id=mooncake_session_id)
         required_dst_info_num = transfer.required_dst_info_num
         if self.kv_shard_state_peer_only:
@@ -4246,7 +4218,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return register, export
 
     def build_receiver_registration_message(self) -> List[bytes]:
-        return mooncake_v0.encode_register(*self._registration())
+        return mooncake_legacy.encode_register(*self._registration())
 
     def _transfer(
         self,
@@ -4319,7 +4291,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             is_dummy=is_dummy,
             device_kv_indices=device_kv_indices,
         )
-        return mooncake_v0.encode_transfer(
+        return mooncake_legacy.encode_transfer(
             transfer, blobs, session_id=self.get_session_id()
         )
 

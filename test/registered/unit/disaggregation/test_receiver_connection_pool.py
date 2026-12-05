@@ -18,6 +18,7 @@ import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
@@ -334,9 +335,9 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy = registration_type.from_zmq(frames[:-2])
-                    self.assertIsNone(legacy.num_draft_entries)
-                    self.assertEqual(legacy.dst_kv_item_lens, [16])
+                    legacy_info = registration_type.from_zmq(frames[:-2])
+                    self.assertIsNone(legacy_info.num_draft_entries)
+                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
                     with_draft = registration_type.from_zmq(frames[:-2] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
@@ -468,7 +469,7 @@ class TestCommonReceiverLifecycle(CustomTestCase):
                 b"3",
             ],
         )
-        self.assertTrue(manager.handle_chunk_ready(frames))
+        manager.on_chunk_ready(legacy.parse_chunk_ready(frames))
         manager._staging_handler.handle_chunk_arrived.assert_called_once_with(
             17, 2, 8, 4, "peer_name_with_underscores"
         )

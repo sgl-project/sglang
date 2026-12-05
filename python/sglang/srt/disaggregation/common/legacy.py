@@ -1,9 +1,9 @@
-"""Legacy (version 0) frames of the control messages every backend shares.
+"""Legacy (pre-negotiation) frames of the control messages every backend shares.
 
 Frozen: build and parse them byte for byte as releases before the versioned
 wire format did. Each message is a tag frame followed by one decimal ASCII
 frame per field. Backend-specific legacy frames live in each backend's own
-``wire.v0`` module.
+``wire.legacy`` module.
 """
 
 from __future__ import annotations

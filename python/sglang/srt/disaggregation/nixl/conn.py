@@ -25,7 +25,11 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    CHUNK_READY_TAG,
+)
 from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
@@ -1137,23 +1141,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         def decode_listener_thread():
             while True:
                 msg = self.server_socket.recv_multipart()
-                if self.handle_chunk_ready(msg):
+                if msg[0] == CHUNK_READY_TAG:
+                    chunk = legacy.parse_chunk_ready(msg)
+                    if chunk is not None:
+                        self.on_chunk_ready(chunk)
                     continue
                 if msg[0] == b"STAGING_REQ":
                     if self.enable_staging:
                         self._handle_staging_req(legacy.parse_staging_req(msg))
                     continue
-                if self.handle_abort_ack_message(msg):
+                if msg[0] == ABORT_ACK_TAG:
+                    if self.enable_deferred_decode_kv_release:
+                        ack = legacy.parse_abort_ack(msg)
+                        if ack is not None:
+                            self.on_abort_ack(ack)
                     continue
-                parsed = self.parse_kv_status_message(msg)
-                if parsed is not None:
-                    room, status, prefill_rank, reason = parsed
-                    self.apply_prefill_status(
-                        bootstrap_room=room,
-                        status=status,
-                        prefill_rank=prefill_rank,
-                        failure_reason=reason,
-                    )
+                status = self.parse_legacy_kv_status(msg)
+                if status is not None:
+                    self.apply_kv_status(status)
                     continue
                 logger.warning(
                     "decode_listener_thread: unexpected message tag %s",

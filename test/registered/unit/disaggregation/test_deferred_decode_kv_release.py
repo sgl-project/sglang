@@ -242,14 +242,12 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         mgr.clear_deferred_abort_state(103)
         mgr.register_deferred_abort_room(103)
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"1"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"1"]))
 
-        self.assertTrue(claimed)
         self.assertFalse(mgr.is_abort_release_safe(103, required_acks=1))
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"2"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"2"]))
 
-        self.assertTrue(claimed)
         self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
 
     def _make_notifying_receiver(self, mgr, room, init_time):

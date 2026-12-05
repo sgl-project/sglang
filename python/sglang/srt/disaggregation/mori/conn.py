@@ -24,7 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
 from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
@@ -946,22 +946,20 @@ class MoriKVManager(CommonKVManager):
                     if msg and msg[0] == MoriKVManager.AUX_DATA_HEADER:
                         self._handle_aux_data(msg)
                         continue
-                    if self.handle_abort_ack_message(msg):
+                    if msg and msg[0] == ABORT_ACK_TAG:
+                        if self.enable_deferred_decode_kv_release:
+                            ack = legacy.parse_abort_ack(msg)
+                            if ack is not None:
+                                self.on_abort_ack(ack)
                         continue
 
-                    parsed = self.parse_kv_status_message(msg)
-                    if parsed is None:
+                    status = self.parse_legacy_kv_status(msg)
+                    if status is None:
                         logger.warning(
                             "Received malformed status message on decode worker"
                         )
                         continue
-                    room, status, prefill_rank, reason = parsed
-                    self.apply_prefill_status(
-                        bootstrap_room=room,
-                        status=status,
-                        prefill_rank=prefill_rank,
-                        failure_reason=reason,
-                    )
+                    self.apply_kv_status(status)
                 except Exception:
                     if self._stopped:
                         break

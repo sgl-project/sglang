@@ -1,4 +1,4 @@
-"""Mooncake's legacy (version 0) REGISTER, TRANSFER and AUX_DATA frames.
+"""Mooncake's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
 
 Frozen: build and parse them byte for byte as releases before the versioned
 wire format did. A legacy REGISTER's buffers are repacked into the Transport
@@ -204,7 +204,8 @@ def encode_transfer(
 
 
 def parse_transfer(msg: List[bytes]) -> Inbound:
-    """A legacy TRANSFER's rank is dummy iff it has neither KV nor aux index."""
+    """A legacy TRANSFER's rank is dummy iff it has neither KV nor aux index.
+    Its last blob is the sender's session id; read it with transfer_session_id."""
     room = int(msg[0].decode("ascii"))
     host = msg[1].decode("ascii")
     port = int(msg[2].decode("ascii"))
@@ -219,13 +220,14 @@ def parse_transfer(msg: List[bytes]) -> Inbound:
             is_dummy=True,
             decode_prefix_len=decode_prefix_len,
         )
-        return Inbound(version=LEGACY_WIRE, body=transfer)
+        return Inbound(version=LEGACY_WIRE, body=transfer, blobs=[msg[3]])
     state_blobs = unpack_list_of_buffers(msg[6])
     blobs = [msg[4], *state_blobs]
     device_kv_indices = None
     if len(msg) > 9 and msg[9]:
         device_kv_indices = len(blobs)
         blobs.append(msg[9])
+    blobs.append(msg[3])
     transfer = Transfer(
         room=room,
         host=host,
@@ -238,6 +240,11 @@ def parse_transfer(msg: List[bytes]) -> Inbound:
         device_kv_indices=device_kv_indices,
     )
     return Inbound(version=LEGACY_WIRE, body=transfer, blobs=blobs)
+
+
+def transfer_session_id(inbound: Inbound) -> str:
+    """The Mooncake session id a legacy TRANSFER carries for its sender."""
+    return inbound.blobs[-1].decode("ascii")
 
 
 # ======== AUX_DATA ========
