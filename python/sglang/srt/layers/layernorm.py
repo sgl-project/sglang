@@ -152,6 +152,9 @@ if _is_cuda:
     )
     from sglang.kernels.ops.layernorm.norm import rmsnorm as _jit_rmsnorm
     from sglang.kernels.ops.layernorm.norm import rmsnorm_quant as _jit_rmsnorm_quant
+    from sglang.kernels.ops.layernorm.rmsnorm_per_token_quant import (
+        rmsnorm_per_token_quant,
+    )
 
     # The JIT rmsnorm family is tuned on SM100 (B200 / B300); other archs keep flashinfer.
     _JIT_RMSNORM_DTYPES = (torch.bfloat16, torch.float16)
@@ -413,7 +416,7 @@ def _fp8_static_input_scale(linear) -> Optional[torch.Tensor]:
     quant_method = getattr(linear, "quant_method", None)
     if quant_method is None:
         return None
-    if not _is_static_per_tensor_fp8_linear(quant_method, linear):
+    if not _is_fusable_fp8_linear(quant_method, linear):
         return None
     input_scale = getattr(linear, "input_scale", None)
     if input_scale is None or input_scale.numel() != 1:
@@ -421,7 +424,20 @@ def _fp8_static_input_scale(linear) -> Optional[torch.Tensor]:
     return input_scale
 
 
-def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
+def _is_dynamic_per_token_fp8_linear(linear) -> bool:
+    """True if ``linear`` is an FP8 linear that quantizes its input per token at
+    runtime and can consume a pre-quantized input."""
+    quant_method = getattr(linear, "quant_method", None)
+    return (
+        quant_method is not None
+        and getattr(linear, "input_scale", None) is None
+        and _is_fusable_fp8_linear(quant_method, linear)
+    )
+
+
+def _is_fusable_fp8_linear(quant_method, linear) -> bool:
+    """Per-tensor or per-channel FP8 weights; ``input_scale`` tells a static
+    activation scale from a dynamic per-token one."""
     try:
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
     except ImportError:
@@ -443,8 +459,9 @@ def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
         return False
     if isinstance(quant_method, CompressedTensorsLinearMethod):
         scheme = getattr(linear, "scheme", None)
-        return isinstance(scheme, CompressedTensorsW8A8Fp8) and getattr(
-            scheme, "is_static_input_scheme", False
+        return (
+            isinstance(scheme, CompressedTensorsW8A8Fp8)
+            and scheme.weight_block_size is None
         )
     return False
 
@@ -596,6 +613,15 @@ class RMSNorm(BaseFusedOp):
                 return self.forward_with_per_tensor_quant_fusion(
                     x, scale, residual, post_residual_addition
                 )
+        if (
+            quant_linear is not None
+            and not self.cast_x_before_out_mul
+            and x.shape[-1] <= 16384
+            and _is_dynamic_per_token_fp8_linear(quant_linear)
+        ):
+            return self.forward_with_per_token_quant_fusion(
+                x, residual, post_residual_addition
+            )
 
         # CUDA RMSNorm kernels require 2D inputs. Flatten token dimensions for
         # the kernel call and restore each returned tensor to its input shape.
@@ -1167,6 +1193,31 @@ class RMSNorm(BaseFusedOp):
         if needs_reshape:
             out = out.reshape(original_shape)
         return out, scale, orig_dtype
+
+    def forward_with_per_token_quant_fusion(
+        self,
+        x: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        post_residual_addition: Optional[torch.Tensor] = None,
+    ) -> Union[
+        Tuple[torch.Tensor, torch.Tensor, torch.dtype],
+        Tuple[Tuple[torch.Tensor, torch.Tensor, torch.dtype], torch.Tensor],
+    ]:
+        """``forward_with_per_tensor_quant_fusion`` with a dynamic per-token
+        scale [tokens, 1], for an FP8 linear without a static input scale."""
+        orig_dtype, shape = x.dtype, x.shape
+        x = x.reshape(-1, shape[-1]).contiguous()
+        if residual is not None:
+            if post_residual_addition is not None:
+                residual = residual + post_residual_addition
+            residual = residual.reshape(-1, shape[-1]).contiguous()
+        out, scale = rmsnorm_per_token_quant(
+            x, self.weight.data, self.variance_epsilon, residual
+        )
+        out = out.view(shape)
+        if residual is None:
+            return out, scale, orig_dtype
+        return (out, scale, orig_dtype), residual.view(shape)
 
 
 def exact_rms_norm(x: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
