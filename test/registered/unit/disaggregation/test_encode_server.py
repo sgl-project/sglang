@@ -461,6 +461,54 @@ class TestEncoderPreprocessDevice(CustomTestCase):
                 self.assertFalse(preprocess_images_on_device(processor, None))
 
 
+class TestEncoderLoadBalancing(CustomTestCase):
+    def test_dp_dispatch_goes_to_the_rank_with_the_fewest_pixels(self):
+        """A rank busy with one large image is avoided even though another rank
+        runs more, smaller requests."""
+
+        async def run():
+            dispatcher = DPDispatcher(
+                dp_size=2,
+                dispatch_sockets=[object(), object()],
+                release_sockets=[object(), object()],
+                result_socket=object(),
+                worker_processes=[],
+            )
+            dispatcher.inflight_pixels = [4096 * 4096, 3 * 512 * 512]
+            dispatcher.pending_futures = [
+                {"big": None},
+                {"a": None, "b": None, "c": None},
+            ]
+            sent = []
+
+            async def send(socket, payload):
+                sent.append(socket)
+                dispatcher.pending_futures[dispatcher.dispatch_sockets.index(socket)][
+                    "small"
+                ].set_result({"content": None})
+
+            image = _png_data_url(64, 64)
+            with patch.object(encoder_runtime, "async_sock_send", side_effect=send):
+                await dispatcher.dispatch(
+                    {"req_id": "small", "modality": "image", "mm_items": [image]}
+                )
+            self.assertEqual(sent, [dispatcher.dispatch_sockets[1]])
+            self.assertEqual(dispatcher.inflight_pixels, [4096 * 4096, 3 * 512 * 512])
+
+        asyncio.run(run())
+
+
+def _png_data_url(width, height):
+    import base64
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height)).save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
 class TestEncoderDPAbandonedRequest(CustomTestCase):
     @staticmethod
     def _make_dispatcher():
@@ -484,7 +532,7 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
                 if message.get("_dp_type") == _DP_RELEASE_AFTER_ENCODE:
                     release_sent.set()
 
-            request = {"req_id": "timed-out", "modality": "image"}
+            request = {"req_id": "timed-out", "modality": "image", "mm_items": []}
             with (
                 patch(
                     "sglang.srt.disaggregation.encoder.runtime.async_sock_send",
@@ -532,7 +580,9 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
                 side_effect=send,
             ):
                 task = asyncio.create_task(
-                    dispatcher.dispatch({"req_id": "cancelled", "modality": "image"})
+                    dispatcher.dispatch(
+                        {"req_id": "cancelled", "modality": "image", "mm_items": []}
+                    )
                 )
                 await encode_sent.wait()
                 task.cancel()
