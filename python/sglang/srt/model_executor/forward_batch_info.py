@@ -1932,7 +1932,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 and self.spec_info is not None
                 and not self.spec_info.is_draft_input()
             ):
-                if self.forward_mode.is_idle():
+                # SUM_LEN can leave an idle rank with no rows. Keep it IDLE
+                # so eager execution skips attention planning; MAX_LEN ranks
+                # with padded rows still participate as TARGET_VERIFY.
+                if self.forward_mode.is_idle() and num_tokens > 0:
                     self._original_forward_mode = self.forward_mode
                     self.forward_mode = ForwardMode.TARGET_VERIFY
                 # Invert the spec_scale_global_num_tokens scaling.
