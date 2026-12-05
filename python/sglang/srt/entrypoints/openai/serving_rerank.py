@@ -1,3 +1,4 @@
+import asyncio
 import heapq
 import logging
 import math
@@ -7,6 +8,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Union
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
 
+from sglang.srt.configs.colbert import ColBERTConfig
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentImagePart,
     ChatCompletionMessageContentTextPart,
@@ -20,6 +22,14 @@ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 
 logger = logging.getLogger(__name__)
+
+
+def _colbert_scores(rows):
+    query = rows[0]["embedding"].float()
+    return [
+        (query @ row["embedding"].float().T).amax(dim=1).sum().item()
+        for row in rows[1:]
+    ]
 
 
 def _get_yes_no_token_ids(tokenizer) -> tuple[int, int]:
@@ -269,6 +279,15 @@ class OpenAIServingRerank(OpenAIServingBase):
 
     def __init__(self, tokenizer_manager, template_manager=None):
         super().__init__(tokenizer_manager)
+        model_config = tokenizer_manager.model_config
+        self.colbert = None
+        if (
+            getattr(getattr(model_config, "embedding_model_spec", None), "family", None)
+            == "colbert"
+        ):
+            self.colbert = ColBERTConfig.load(
+                model_config.model_path, model_config.revision
+            )
         # TemplateManager is optional; rerank uses tokenizer.chat_template today.
         # Keeping this explicit makes the dependency clear and supports future extensions.
         self.template_manager = template_manager
@@ -295,6 +314,11 @@ class OpenAIServingRerank(OpenAIServingBase):
 
         if not request.documents:
             return "Documents cannot be empty"
+        if self.colbert:
+            if request.instruct:
+                return "ColBERT does not accept reranking instructions."
+            if request.is_multimodal():
+                return "ColBERT requires a string query and string documents."
 
         for doc in request.documents:
             if not doc:
@@ -317,6 +341,11 @@ class OpenAIServingRerank(OpenAIServingBase):
           `tokenizer_manager.score_prompts(...)` in the handler.
         - For cross-encoder rerank models: adapt into `EmbeddingReqInput` pairs.
         """
+        if self.colbert:
+            ids = self.colbert.tokenize_query_and_documents(
+                self.tokenizer_manager.tokenizer, request.query, request.documents
+            )
+            return EmbeddingReqInput(input_ids=ids, encoding_format="tensor"), request
         chat_template = self.tokenizer_manager.tokenizer.chat_template
         model_path = getattr(self.tokenizer_manager.model_config, "model_path", "")
         backend = _detect_rerank_backend(
@@ -347,25 +376,26 @@ class OpenAIServingRerank(OpenAIServingBase):
         raw_request: Request,
     ) -> Union[List[RerankResponse], ErrorResponse, ORJSONResponse]:
         """Handle the rerank request"""
-        chat_template = getattr(self.tokenizer_manager.tokenizer, "chat_template", None)
-        model_path = getattr(self.tokenizer_manager.model_config, "model_path", "")
-        rerank_ret = await self._handle_rerank_paths(
-            request=request,
-            raw_request=raw_request,
-            chat_template=chat_template,
-            model_path=model_path,
-        )
-        if rerank_ret is not None:
-            return rerank_ret
+        if not isinstance(adapted_request, EmbeddingReqInput):
+            result = await self._handle_rerank_paths(
+                request=request,
+                raw_request=raw_request,
+                chat_template=getattr(
+                    self.tokenizer_manager.tokenizer, "chat_template", None
+                ),
+                model_path=getattr(
+                    self.tokenizer_manager.model_config, "model_path", ""
+                ),
+            )
+            if result is not None:
+                return result
+            return self.create_error_response(
+                "Invalid rerank request adaptation. "
+                "If you are serving a decoder-only reranker (e.g., Qwen3-Reranker), "
+                "please provide the corresponding --chat-template and launch without --is-embedding."
+            )
 
-        # Default cross-encoder rerank path (existing behavior).
         try:
-            if not isinstance(adapted_request, EmbeddingReqInput):
-                raise ValueError(
-                    "Invalid rerank request adaptation. "
-                    "If you are serving a decoder-only reranker (e.g., Qwen3-Reranker), "
-                    "please provide the corresponding --chat-template and launch without --is-embedding."
-                )
             ret = await self.tokenizer_manager.generate_request(
                 adapted_request, raw_request
             ).__anext__()
@@ -375,6 +405,8 @@ class OpenAIServingRerank(OpenAIServingBase):
         if not isinstance(ret, list):
             ret = [ret]
 
+        if self.colbert:
+            ret = await asyncio.to_thread(_colbert_scores, ret)
         responses = self._build_rerank_response(ret, request)
         return responses
 

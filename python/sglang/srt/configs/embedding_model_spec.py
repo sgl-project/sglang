@@ -6,7 +6,7 @@ without each reimplementing a partial list of embedding architectures.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -14,8 +14,14 @@ from typing import Any
 class EmbeddingTask(str, Enum):
     NONE = "none"
     EMBED = "embed"
+    RERANK = "rerank"
     CLASSIFY = "classify"
     TOKEN_CLASSIFY = "token_classify"
+
+
+def is_rerank_only_model(model_config) -> bool:
+    spec = getattr(model_config, "embedding_model_spec", None)
+    return getattr(spec, "task", None) == EmbeddingTask.RERANK
 
 
 class PoolingStrategy(str, Enum):
@@ -314,6 +320,16 @@ def resolved_embedding_plan(
     }
 
 
+def uses_colbert_reranker(architectures: Sequence[str] | None) -> bool:
+    if not architectures or "HF_ColBERT" not in architectures:
+        return False
+    if architectures[0] == "HF_ColBERT":
+        return True
+    from sglang.srt.models.registry import ModelRegistry
+
+    return ModelRegistry.resolve_model_cls(list(architectures))[1] == "HF_ColBERT"
+
+
 def resolve_embedding_model_spec(
     architectures: Sequence[str] | None,
     *,
@@ -328,6 +344,21 @@ def resolve_embedding_model_spec(
     """
 
     architecture_set = set(architectures or ())
+
+    if uses_colbert_reranker(architectures):
+        return replace(
+            _native_embedding_spec(
+                "colbert",
+                EmbeddingExecution.ENCODER_ONLY,
+                PoolingStrategy.MODEL_DEFINED,
+            ),
+            task=EmbeddingTask.RERANK,
+            postprocessor="maxsim",
+            supports_token_embeddings=True,
+            safe_disable_radix_cache=True,
+            safe_disable_chunked_prefill=True,
+            encoder_only_attention=True,
+        )
 
     if "EmbeddingGemma2Model" in architecture_set:
         return _embedding_gemma2_spec()

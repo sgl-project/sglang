@@ -32,7 +32,10 @@ from sglang.srt.configs.bailing_hybrid import (
     BailingHybridConfig,
     is_bailing_multi_gate_enabled,
 )
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    resolve_embedding_model_spec,
+    uses_colbert_reranker,
+)
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
     ERNIE5_5_MOE_ARCH,
@@ -2711,6 +2714,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or uses_colbert_reranker(model_architectures)
         or "ModernBertModel" in model_architectures
         or "ModernBertForMaskedLM" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures

@@ -7,6 +7,7 @@ creating a dependency back to ``overrides.py``.
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from sglang.srt.configs.embedding_model_spec import uses_colbert_reranker
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import is_mps
@@ -427,6 +428,17 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
 
     if get_platform().is_mlu:
         return current_platform.get_default_attention_backend()
+
+    if (
+        uses_colbert_reranker(model_config.hf_config.architectures)
+        and get_platform().is_cuda
+    ):
+        import torch
+
+        if model_config.dtype == torch.float32:
+            # The BERT encoder uses PyTorch attention. FlashInfer cannot
+            # initialize its unused prefill plan with FP32 Q/K/V.
+            return "torch_native"
 
     # Whisper requires flashinfer for cross-attention CUDA graph support.
     if "WhisperForConditionalGeneration" in (
