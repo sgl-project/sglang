@@ -1296,7 +1296,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
 
-    def __init__(self, kvc: KVCacheConfigurator):
+    def __init__(
+        self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
+    ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
@@ -1402,6 +1404,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             use_fp4_indexer=not self._npu_low_ratio_bf16,
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
+
+        if row_bytes is not None:
+            self.kv_bytes, self.indexer_bytes_per_token = row_bytes
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
@@ -1640,8 +1645,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            if self._npu_low_ratio_bf16 and compress_ratio in (0, 1, 2):
-                return self.attn_head_dim * torch.bfloat16.itemsize
             return self.kv_bytes
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             resolve_compressed_kv_layout,
@@ -1700,32 +1703,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            if self._npu_low_ratio_bf16:
-                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                    DSV41_INDEX_PAGE_SIZE,
-                )
-
-                # A3 physical NPU pools reserve one page beyond their `size`.
-                # Indexer size already includes the reserved FULL logical page.
-                # Include SWA's reserved page here as well (not in the token
-                # coefficient, regardless of whether SWA uses cap or ratio sizing).
-                padding = (
-                    self.page_size
-                    * self._get_paged_kv_bytes_per_token()
-                    * (self.num_layers_total + self._npu_dspark_draft_layers)
-                )
-                for ratio in (1, 2):
-                    page = self.page_size // ratio
-                    size = (full_tokens + self.page_size) // ratio
-                    index_slots = (
-                        (size + DSV41_INDEX_PAGE_SIZE + 1) // DSV41_INDEX_PAGE_SIZE
-                    ) * DSV41_INDEX_PAGE_SIZE
-                    padding += self.num_layers(ratio) * (
-                        page * self._get_paged_kv_bytes_per_token(ratio)
-                        + (index_slots - full_tokens // ratio)
-                        * self.low_ratio_index_bytes
-                    )
-                return padding
             return 0
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
@@ -2050,6 +2027,12 @@ def create_memory_pool_configurator(
             )
 
             return Ernie5_5PoolConfigurator(kvc)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator import (
+                DSV4NPUPoolConfigurator,
+            )
+
+            return DSV4NPUPoolConfigurator(kvc)
         return DSV4PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
