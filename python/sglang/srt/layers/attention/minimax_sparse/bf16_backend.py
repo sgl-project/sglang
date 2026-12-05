@@ -16,8 +16,10 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa import msa_available
 from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
     Sm90Fp8PrefillWorkspace,
     Sm90SparseAttnGate,
+    Sm90VerifyWorkspace,
     resolve_sm90_sparse_attn,
 )
+from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -141,6 +143,14 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         self.indexer_cp = make_indexer_cp(self, runner, self._sparse_cfg)
 
         self._sm90_gate = self._resolve_sm90_sparse_attn(runner)
+        self._sm90_verify_workspace = (
+            Sm90VerifyWorkspace(
+                row_width=self.max_kv_len,
+                device=self.req_to_token.device,
+            )
+            if self._sm90_gate.verify
+            else None
+        )
         self._sm90_prefill_workspace = (
             self._make_sm90_fp8_prefill_workspace() if self._sm90_gate.prefill else None
         )
@@ -152,10 +162,14 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         )
         precompile_s = time.perf_counter() - precompile_s
         logger.info(
-            "[MiniMaxSparse] SM90 union-tile prefill: %s; fp8 prefill workspace %s",
+            "[MiniMaxSparse] SM90 union-tile prefill: %s; SM90 grouped verify: %s; "
+            "fp8 prefill workspace %s",
             "on"
             if self._sm90_gate.prefill
             else f"off ({self._sm90_gate.prefill_reason})",
+            "on"
+            if self._sm90_gate.verify
+            else f"off ({self._sm90_gate.verify_reason})",
             (
                 f"{self._sm90_prefill_workspace.nbytes() / 2**20:.0f} MiB for "
                 f"{self._sm90_prefill_workspace.max_tokens} tokens x "
@@ -206,12 +220,18 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         device_capability = get_platform().device_capability
         if self.is_hip or tuple(device_capability) != (9, 0):
             # Off-target platforms never read the config the SM90 contract checks.
-            return Sm90SparseAttnGate(prefill=False, prefill_reason="cuda_sm90")
+            return Sm90SparseAttnGate(
+                prefill=False,
+                verify=False,
+                prefill_reason="cuda_sm90",
+                verify_reason="cuda_sm90",
+            )
         attn_tp_size = get_parallel().attn_tp_size
         total_idx_heads = self._sparse_cfg["sparse_num_index_heads"]
         index_k_pool = self.kv_pool.index_k_pool
         return resolve_sm90_sparse_attn(
             enable_prefill=envs.SGLANG_OPT_USE_MINIMAX_SM90_SPARSE_PREFILL.get(),
+            enable_verify=envs.SGLANG_OPT_USE_MINIMAX_SM90_SPARSE_VERIFY.get(),
             is_hip=self.is_hip,
             device_capability=device_capability,
             model_dtype=runner.model_config.dtype,
@@ -234,7 +254,18 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             <= self.disable_value_layer_ids,
             hisparse=self.hisparse_coordinator is not None,
             use_msa=self.use_msa,
+            msa_decode=self._use_msa_decode,
+            dense_sparse_decode=self.use_dense_sparse_decode,
+            indexer_cp=self.indexer_cp is not None,
+            linear_verify=self._linear_verify,
+            num_draft_tokens=self.speculative_num_draft_tokens,
+            two_batch_overlap=is_tbo_enabled(),
         )
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        if self._sm90_verify_workspace is not None:
+            self._sm90_verify_workspace.reserve(max_num_tokens)
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -707,6 +738,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             ),
             verify_num_draft=self._verify_num_draft(forward_batch),
             out_quant=out_quant,
+            sm90_verify_workspace=self._sm90_verify_workspace,
         )
         if not isinstance(o, tuple):
             o = o.reshape(q.shape[0], -1).contiguous()

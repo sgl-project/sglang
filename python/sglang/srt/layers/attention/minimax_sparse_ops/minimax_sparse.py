@@ -11,6 +11,9 @@ from sglang.kernels.ops.attention.minimax_sparse.common.utils import get_cu_seqb
 from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx import (
     flash_decode_with_topk_idx,
 )
+from sglang.kernels.ops.attention.minimax_sparse.decode.grouped_verify_fp8_sm90 import (
+    grouped_verify_sparse_decode_fp8_sm90,
+)
 from sglang.kernels.ops.attention.minimax_sparse.decode.topk_sparse import (
     flash_decode_with_gqa_share_sparse,
 )
@@ -29,7 +32,11 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 imp
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
+    NUM_DRAFT as SM90_VERIFY_NUM_DRAFT,
+)
+from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
     Sm90Fp8PrefillWorkspace,
+    Sm90VerifyWorkspace,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -135,6 +142,48 @@ def _sm90_prefill_route(
         batch=cu_seqlens.shape[0] - 1,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
+    )
+
+
+def _sm90_verify_call_ok(
+    *,
+    num_rows: int,
+    packed_queries: int,
+    cached_topk_idx: Optional[torch.Tensor],
+    topk_out: Optional[torch.Tensor],
+    dense_main_attn_fn: Optional[Callable],
+    hisparse_swap_in_fn: Optional[Callable],
+    indexer_cp,
+    verify_num_draft: Optional[int],
+    use_msa: bool,
+    disable_index_value: bool,
+    sink: Optional[torch.Tensor],
+    idx_sink: Optional[torch.Tensor],
+    scales: tuple,
+    q: torch.Tensor,
+    idx_q: torch.Tensor,
+    caches: tuple,
+    seq_lens: torch.Tensor,
+) -> bool:
+    # Shape, dtype and flag checks only (no tensor values): safe under CUDA-graph capture.
+    return (
+        _is_fp8_e4m3(*caches)
+        and _sm90_cache_layout_ok(*caches)
+        and _is_bf16(q, idx_q)
+        and seq_lens.is_contiguous()
+        and packed_queries == SM90_VERIFY_NUM_DRAFT
+        and num_rows % SM90_VERIFY_NUM_DRAFT == 0
+        and cached_topk_idx is None
+        and topk_out is None
+        and dense_main_attn_fn is None
+        and hisparse_swap_in_fn is None
+        and indexer_cp is None
+        and verify_num_draft is None
+        and not use_msa
+        and disable_index_value
+        and sink is None
+        and idx_sink is None
+        and _all_unit_scales(*scales)
     )
 
 
@@ -477,6 +526,8 @@ def minimax_sparse_decode(
     verify_num_draft: Optional[int] = None,  # rows = reqs x num_draft, one slot per req
     # The o_proj's fp8_input_quant_format: O may come back as (fp8, scale) for it.
     out_quant: str = "",
+    # Set by the backend when its config passed the SM90 grouped-verify gate.
+    sm90_verify_workspace: Optional[Sm90VerifyWorkspace] = None,
 ) -> Tuple[
     Optional[torch.Tensor], Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
 ]:
@@ -486,6 +537,46 @@ def minimax_sparse_decode(
     # (flash-index decode + top-k) and Step 2 (reduce) entirely, never reading
     # idx_k_cache. Only valid for disable_index_value layers on the
     # non-dense-main path (idx_o is None there). All-device: CUDA-graph safe.
+
+    use_sm90 = sm90_verify_workspace is not None and _sm90_verify_call_ok(
+        num_rows=q.shape[0],
+        packed_queries=packed_queries,
+        cached_topk_idx=cached_topk_idx,
+        topk_out=topk_out,
+        dense_main_attn_fn=dense_main_attn_fn,
+        hisparse_swap_in_fn=hisparse_swap_in_fn,
+        indexer_cp=indexer_cp,
+        verify_num_draft=verify_num_draft,
+        use_msa=use_msa,
+        disable_index_value=disable_index_value,
+        sink=sink,
+        idx_sink=idx_sink,
+        scales=(q_scale, k_scale, v_scale, idx_q_scale, idx_k_scale),
+        q=q,
+        idx_q=idx_q,
+        caches=(k_cache, v_cache, idx_k_cache),
+        seq_lens=seq_lens,
+    )
+    if use_sm90:
+        return None, _sm90_grouped_verify(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            idx_q=idx_q,
+            idx_k_cache=idx_k_cache,
+            req_to_token=req_to_token,
+            slot_ids=slot_ids,
+            seq_lens=seq_lens,
+            max_seqlen=max_seqlen,
+            block_size_k=block_size_k,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            sm_scale=sm_scale,
+            idx_sm_scale=idx_sm_scale,
+            page_size=page_size,
+            workspace=sm90_verify_workspace,
+        )
 
     # Without a head reduction the verify indexer's top-k is the published one.
     topk_direct_out = (
@@ -677,3 +768,39 @@ def minimax_sparse_decode(
                 out_quant=out_quant,
             )
     return idx_o, o
+
+
+def _sm90_grouped_verify(
+    *,
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_q: torch.Tensor,
+    idx_k_cache: torch.Tensor,
+    req_to_token: torch.Tensor,
+    slot_ids: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seqlen: int,
+    block_size_k: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    sm_scale: Optional[float],
+    idx_sm_scale: Optional[float],
+    page_size: int,
+    workspace: Sm90VerifyWorkspace,
+) -> torch.Tensor:
+    o, _ = grouped_verify_sparse_decode_fp8_sm90(
+        q=q,
+        idx_q=idx_q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        idx_k_cache=idx_k_cache,
+        req_to_token=req_to_token,
+        seq_lens=seq_lens,
+        slot_ids=slot_ids,
+        max_seqlen=max_seqlen,
+        sm_scale=sm_scale if sm_scale is not None else q.shape[-1] ** -0.5,
+        buffers=workspace.buffers(q.shape[0]),
+    )
+    return o

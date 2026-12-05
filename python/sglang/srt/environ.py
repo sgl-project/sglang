@@ -2701,9 +2701,10 @@ class Envs:
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
-    # SM90 MiniMax-M3.1 fused sparse prefill; only the TP8 configuration with fp8_e4m3
-    # KV admits it, others keep the Triton path.
+    # SM90 MiniMax-M3.1 sparse-attention kernels (fused prefill, grouped linear verify);
+    # only the TP8 configuration with fp8_e4m3 KV admits them, others keep the Triton path.
     SGLANG_OPT_USE_MINIMAX_SM90_SPARSE_PREFILL = EnvBool(True)
+    SGLANG_OPT_USE_MINIMAX_SM90_SPARSE_VERIFY = EnvBool(True)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
