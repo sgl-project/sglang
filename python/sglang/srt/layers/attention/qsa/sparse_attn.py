@@ -1,11 +1,13 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 _H20_CONFIGS = [
@@ -28,6 +30,34 @@ def _get_best_config(total_q: int):
         return (32, 4, 2)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
+
+
+@lru_cache(maxsize=1)
+def _triton_has_fp8_e4m3() -> bool:
+    # Triton's NVIDIA backend knows the fp8e4nv (e4m3fn) type only from SM89 up.
+    cuda = current_arch().cuda
+    return cuda is None or cuda.is_sm_at_least(8, 9)
+
+
+def _fp8_pool_views(src, dst):
+    """Views that let a pool gather run where Triton has no e4m3 type: an FP8 pool
+    is read as bytes, and copied as bytes into an FP8 destination. Returns
+    (src, dst, decode) where decode says the kernel must decode the bytes."""
+    if src.dtype != torch.float8_e4m3fn or _triton_has_fp8_e4m3():
+        return src, dst, False
+    if dst.dtype == torch.float8_e4m3fn:
+        return src.view(torch.uint8), dst.view(torch.uint8), False
+    return src.view(torch.uint8), dst, True
+
+
+@triton.jit
+def _e4m3_bytes_to_float(raw):
+    # e4m3fn bits shifted into an fp16 (s, 5-bit exponent, 10-bit mantissa) read as
+    # 2^-8 of the value, subnormals included; 0x7f / 0xff are NaN.
+    bits = raw.to(tl.int32)
+    half = (((bits & 0x80) << 8) | ((bits & 0x7F) << 7)).to(tl.uint16)
+    half = half.to(tl.float16, bitcast=True)
+    return tl.where((bits & 0x7F) == 0x7F, float("nan"), half.to(tl.float32) * 256.0)
 
 
 @triton.jit
@@ -201,6 +231,7 @@ def _sparse_gqa_chunk_prefill(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SLOT_INDICES: tl.constexpr,
+    FP8_BYTES: tl.constexpr = False,
 ):
     """One query row x one KV head group over its ``topk`` selected tokens.
 
@@ -252,13 +283,16 @@ def _sparse_gqa_chunk_prefill(
         keys = tl.load(
             k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
             mask=valid[None, :],
-            other=0.0,
+            other=0,
         )
         values = tl.load(
             v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
             mask=valid[:, None],
-            other=0.0,
+            other=0,
         )
+        if FP8_BYTES:
+            keys = _e4m3_bytes_to_float(keys)
+            values = _e4m3_bytes_to_float(values)
         # Direct callers and the KV pool can be FP8; packing uses Q's dtype.
         # QSA stores unscaled K/V, so a plain cast supports both callers.
         keys = keys.to(q_values.dtype)
@@ -307,6 +341,7 @@ def _pack_qsa_prefill_kv(
     TOTAL_K,
     BS,
     COMPACT: tl.constexpr,
+    FP8_BYTES: tl.constexpr = False,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     token = offsets // (HEADS * DIM)
@@ -336,10 +371,13 @@ def _pack_qsa_prefill_kv(
     head = offsets // DIM % HEADS
     dim = offsets % DIM
     slot = tl.load(req_to_token + req * SR0 + token * SR1, valid, 0).to(tl.int64)
-    keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0.0)
-    values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0.0)
-    tl.store(packed_k + dst, keys, valid)
-    tl.store(packed_v + dst, values, valid)
+    keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0)
+    values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0)
+    if FP8_BYTES:
+        keys = _e4m3_bytes_to_float(keys)
+        values = _e4m3_bytes_to_float(values)
+    tl.store(packed_k + dst, keys.to(packed_k.dtype.element_ty), valid)
+    tl.store(packed_v + dst, values.to(packed_v.dtype.element_ty), valid)
 
 
 def pack_qsa_prefill_kv(
@@ -362,11 +400,13 @@ def pack_qsa_prefill_kv(
         if compact
         else (blocks_per_request, batch_size)
     )
+    k_src, packed_k_dst, fp8_bytes = _fp8_pool_views(k, packed_k)
+    v_src, packed_v_dst, _ = _fp8_pool_views(v, packed_v)
     _pack_qsa_prefill_kv[grid](
-        k,
-        v,
-        packed_k,
-        packed_v,
+        k_src,
+        v_src,
+        packed_k_dst,
+        packed_v_dst,
         req_to_token,
         req_indices,
         cu_k,
@@ -379,6 +419,7 @@ def pack_qsa_prefill_kv(
         TOTAL_K=total_k,
         BS=batch_size,
         COMPACT=compact,
+        FP8_BYTES=fp8_bytes,
     )
     return packed_k, packed_v
 
@@ -387,6 +428,8 @@ def sparse_gqa_fwd_interface_triton_ck(
     q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
 ):
     k, v = k.contiguous(), v.contiguous()
+    k, _, fp8_bytes = _fp8_pool_views(k, q)
+    v, _, _ = _fp8_pool_views(v, q)
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -428,6 +471,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=False,
+        FP8_BYTES=fp8_bytes,
         num_warps=warps,
         num_stages=stages,
     )
@@ -443,6 +487,8 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
     """
 
     k, v = k.contiguous(), v.contiguous()
+    k, _, fp8_bytes = _fp8_pool_views(k, q)
+    v, _, _ = _fp8_pool_views(v, q)
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -481,6 +527,7 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=False,
+        FP8_BYTES=fp8_bytes,
         num_warps=warps,
         num_stages=stages,
     )
@@ -561,6 +608,8 @@ def sparse_gqa_paged_prefill_triton(
     )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
+    k_cache, _, fp8_bytes = _fp8_pool_views(k_cache, q)
+    v_cache, _, _ = _fp8_pool_views(v_cache, q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -593,6 +642,7 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=True,
+        FP8_BYTES=fp8_bytes,
         num_warps=warps,
         num_stages=stages,
     )
@@ -675,6 +725,7 @@ def _compact_kv(
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ZERO_FILL: tl.constexpr,
+    FP8_BYTES: tl.constexpr = False,
 ):
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
@@ -713,16 +764,13 @@ def _compact_kv(
     # without per-tensor k/v scales (see set_kv_buffer calls in
     # qwen_sparse_attn_backend.py), so no scale is applied here either.
     out_dtype = out_k.dtype.element_ty
-    tl.store(
-        out_k + dst,
-        tl.load(k + src, mask=load_mask, other=0.0).to(out_dtype),
-        mask=store_mask,
-    )
-    tl.store(
-        out_v + dst,
-        tl.load(v + src, mask=load_mask, other=0.0).to(out_dtype),
-        mask=store_mask,
-    )
+    keys = tl.load(k + src, mask=load_mask, other=0)
+    values = tl.load(v + src, mask=load_mask, other=0)
+    if FP8_BYTES:
+        keys = _e4m3_bytes_to_float(keys)
+        values = _e4m3_bytes_to_float(values)
+    tl.store(out_k + dst, keys.to(out_dtype), mask=store_mask)
+    tl.store(out_v + dst, values.to(out_dtype), mask=store_mask)
 
 
 def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
@@ -772,6 +820,8 @@ def qwen_sparse_kv_extraction_compact_triton(
     block_topk = 16
     zero_fill = zero_fill_cols > 0
     num_cols = zero_fill_cols if zero_fill else topk
+    k, out_k, fp8_bytes = _fp8_pool_views(k, out_k)
+    v, out_v, _ = _fp8_pool_views(v, out_v)
     _compact_kv[(batch, heads, triton.cdiv(num_cols, block_topk))](
         k,
         v,
@@ -791,6 +841,7 @@ def qwen_sparse_kv_extraction_compact_triton(
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
+        FP8_BYTES=fp8_bytes,
         num_warps=8,
     )
 
