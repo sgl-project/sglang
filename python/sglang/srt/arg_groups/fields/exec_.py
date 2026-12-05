@@ -873,6 +873,10 @@ class ExecComm(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    disable_cuda_perf_boost: A[
+        bool,
+        "Set CUDA_DISABLE_PERF_BOOST=1 before any CUDA context is created, so the NVIDIA driver lets idle SM clocks drop instead of holding them at boost for as long as a context exists (tens of watts per idle GPU). Needs an NVIDIA 580-series or newer driver; older drivers ignore it. An explicitly set CUDA_DISABLE_PERF_BOOST takes precedence. No effect on non-NVIDIA devices.",
+    ] = False
     enable_mscclpp: A[
         bool,
         "Enable MSCCL++ for tuned AllReduce and AllGather messages, with NCCL fallback.",
