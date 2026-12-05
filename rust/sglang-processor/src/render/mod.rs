@@ -35,7 +35,7 @@ use self::models::{
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
     deepseek_v4_continued_message, deepseek_v4_parse_start, deepseek_v4_special_tokens,
-    deepseek_v4_task, pydantic_bool,
+    deepseek_v4_task,
 };
 pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
@@ -218,14 +218,12 @@ impl ChatFormatter {
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
                 // SGLang rejects images on a text-only server.
-                render_deepseek_v4(v41, request, default_kwargs)
-                    .and_then(|(prompt, images)| {
-                        if !images.is_empty() {
-                            return Err("image input is not supported for this model".into());
-                        }
-                        Ok((prompt, String::new()))
-                    })
-                    .map_err(RenderError::Failed)
+                render_deepseek_v4(v41, request, default_kwargs).and_then(|(prompt, images)| {
+                    if !images.is_empty() {
+                        return Err("image input is not supported for this model".into());
+                    }
+                    Ok((prompt, String::new()))
+                })
             }
             ChatFormatter::Glm53(formatter) => {
                 render_glm53(formatter, request, default_kwargs).map(text)
@@ -265,10 +263,7 @@ impl ChatFormatter {
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(|error| match error {
-            RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-            RenderError::Failed(message) => TemplateError::Renderer { message },
-        })
+        .map_err(TemplateError::from)
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
@@ -329,7 +324,7 @@ impl ChatFormatter {
                     images,
                 })
             });
-        Some(encoded.map_err(|message| TemplateError::Renderer { message }))
+        Some(encoded.map_err(TemplateError::from))
     }
 
     /// The template's stop strings — Python `Conversation.stop_str`
@@ -522,6 +517,15 @@ impl From<String> for RenderError {
 impl From<&str> for RenderError {
     fn from(message: &str) -> Self {
         Self::Failed(message.to_owned())
+    }
+}
+
+impl From<RenderError> for TemplateError {
+    fn from(error: RenderError) -> Self {
+        match error {
+            RenderError::Declined(message) => Self::NeedsRenderFallback { message },
+            RenderError::Failed(message) => Self::Renderer { message },
+        }
     }
 }
 
