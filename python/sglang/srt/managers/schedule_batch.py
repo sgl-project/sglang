@@ -373,6 +373,18 @@ def prefill_checkpoint_boundary(
     return prefix_len + extend_len // checkpoint_grid * checkpoint_grid
 
 
+def tail_checkpoint_boundary(
+    *, prefix_len: int, extend_len: int, checkpoint_grid: int, request_pos: int
+) -> Optional[int]:
+    """Round request_pos down to the grid; None unless it lands past the prefix."""
+    if not prefix_len < request_pos <= prefix_len + extend_len:
+        return None
+    boundary = (
+        prefix_len + (request_pos - prefix_len) // checkpoint_grid * checkpoint_grid
+    )
+    return boundary if boundary > prefix_len else None
+
+
 def branch_checkpoint(
     prefix_len: int,
     branching_seqlen: Optional[int],
@@ -1211,6 +1223,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
+            end_track = (mamba_track_seqlen, mamba_track_seqlen_aligned)
+
             # Track the branching point instead, if it lies within this extend.
             branch = branch_checkpoint(
                 req.prefix_len,
@@ -1224,6 +1238,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
+
+            # The final prefill forward can track a reusable tail checkpoint.
+            if (
+                req.mamba_checkpoint_pos is not None
+                and req.bidir_prefix_len < 0
+                and not get_parallel().dcp_enabled
+                and get_disagg().disaggregation_mode != "prefill"
+                and seq_end == len(req.full_untruncated_fill_ids)
+            ):
+                tail = tail_checkpoint_boundary(
+                    prefix_len=prefix_len,
+                    extend_len=req.extend_len,
+                    checkpoint_grid=checkpoint_grid,
+                    request_pos=req.mamba_checkpoint_pos,
+                )
+                if tail is not None:
+                    req.mamba_tail_seqlen = tail
+                    if tail == end_track[1]:
+                        # Reuse the end checkpoint's state read.
+                        mamba_track_seqlen, mamba_track_seqlen_aligned = end_track
+                    else:
+                        mamba_track_seqlen = _force_track_h(tail)
+                        mamba_track_seqlen_aligned = tail
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).advance(
