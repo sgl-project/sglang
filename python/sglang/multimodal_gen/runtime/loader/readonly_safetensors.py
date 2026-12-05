@@ -38,23 +38,37 @@ _DTYPES = {
     "F8_E5M2": torch.float8_e5m2,
 }
 
-# Mappings stay for the life of the process: the tensors handed out are views
-# into them, and the layerwise manager keeps such views as its host store.
-_MAPPINGS: dict[str, mmap.mmap] = {}
+# Keep only the latest mapping per real path: tensors handed out are views
+# into their mapping and hold a buffer reference to it. Overwriting a stale
+# entry drops the cache reference without closing mappings that live tensor
+# views still reference, letting obsolete mappings be reclaimed once unused.
+_MAPPINGS: dict[str, tuple[tuple[int, int, int, int], mmap.mmap]] = {}
+
+
+def _file_signature(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def _mapping(path: str) -> mmap.mmap:
     real = os.path.realpath(path)
-    mapped = _MAPPINGS.get(real)
-    if mapped is None:
-        fd = os.open(real, os.O_RDONLY)
-        try:
-            size = os.fstat(fd).st_size
-            mapped = mmap.mmap(fd, size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE)
-        finally:
-            os.close(fd)
-        _MAPPINGS[real] = mapped
-    return mapped
+    sig = _file_signature(os.stat(real))
+    cached = _MAPPINGS.get(real)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    fd = os.open(real, os.O_RDONLY)
+    try:
+        fstat = os.fstat(fd)
+        fsig = _file_signature(fstat)
+        cached = _MAPPINGS.get(real)
+        if cached is not None and cached[0] == fsig:
+            return cached[1]
+        mapped = mmap.mmap(
+            fd, fstat.st_size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE
+        )
+        _MAPPINGS[real] = (fsig, mapped)
+        return mapped
+    finally:
+        os.close(fd)
 
 
 def _header(mapped: mmap.mmap) -> tuple[dict, int]:
