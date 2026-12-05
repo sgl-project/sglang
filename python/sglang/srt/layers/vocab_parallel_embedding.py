@@ -397,6 +397,15 @@ class VocabParallelEmbedding(torch.nn.Module):
                 shape[output_dim] = shape[output_dim] // self.tp_size
             param.materialize(tuple(shape), dtype=loaded_weight.dtype)
 
+        # Block-wise quantized lm_head (e.g. ModelOpt FP8_BLOCK_SCALES): the
+        # weight_scale_inv tensor has ceil(vocab/128) rows, not org_vocab_size,
+        # so the vocab-sharding path below does not apply. With tp=1 the shapes
+        # match exactly and a direct copy is correct.
+        # TODO: shard block scales along output_dim for tp>1.
+        if self.tp_size == 1 and param.data.shape == loaded_weight.shape:
+            param.data.copy_(loaded_weight)
+            return
+
         # If parameter does not have output dim, then it should
         # be copied onto all gpus (e.g. g_idx for act_order gptq).
         if output_dim is None:
