@@ -2,7 +2,12 @@
 
 import unittest
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentTextPart
+from pydantic import ValidationError
+
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageContentTextPart,
+    ChatCompletionRequest,
+)
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
     BaseReasoningFormatDetector,
@@ -228,6 +233,79 @@ class TestQwen3Detector(CustomTestCase):
         result = self.detector.detect_and_parse(text)
         self.assertEqual(result.normal_text, text)
         self.assertEqual(result.reasoning_text, "")
+
+    def test_explicit_thinking_off_preserves_literal_tags(self):
+        request = ChatCompletionRequest(
+            model="qwen3",
+            messages=[{"role": "user", "content": "Quote the marker literally."}],
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        for text in (
+            'I cannot output the string "<think>" as it triggers processing.',
+            "</think>42",
+            "<think>literal</think>",
+            "<tool_call> is an example, not a call.",
+        ):
+            for stream_reasoning in (False, True):
+                with self.subTest(text=text, stream_reasoning=stream_reasoning):
+                    parser = ReasoningParser(
+                        "qwen3", request=request, stream_reasoning=stream_reasoning
+                    )
+                    self.assertEqual(parser.parse_non_stream(text), ("", text))
+                    for split in range(len(text) + 1):
+                        parser = ReasoningParser(
+                            "qwen3", request=request, stream_reasoning=stream_reasoning
+                        )
+                        pieces = [
+                            parser.parse_stream_chunk(text[:split]),
+                            parser.parse_stream_chunk(text[split:]),
+                            parser.parse_stream_end(),
+                        ]
+                        self.assertEqual("".join(p[0] for p in pieces), "")
+                        self.assertEqual("".join(p[1] for p in pieces), text)
+
+    def test_qwen_thinking_defaults_and_mandatory_mode_are_unchanged(self):
+        text = "<think>plan</think>answer"
+        for model_type, force_reasoning, template_kwargs in (
+            ("qwen3", None, None),
+            ("qwen3", None, {}),
+            ("qwen3", None, {"enable_thinking": None}),
+            ("qwen3", None, {"enable_thinking": True}),
+            ("qwen3", None, {"enable_thinking": "false"}),
+            ("qwen3", True, {"enable_thinking": False}),
+            ("qwen3-thinking", False, {"enable_thinking": False}),
+        ):
+            with self.subTest(
+                model_type=model_type,
+                force_reasoning=force_reasoning,
+                template_kwargs=template_kwargs,
+            ):
+                request = ChatCompletionRequest(
+                    model="qwen3",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    chat_template_kwargs=template_kwargs,
+                )
+                parser = ReasoningParser(
+                    model_type, request=request, force_reasoning=force_reasoning
+                )
+                self.assertEqual(parser.parse_non_stream(text), ("plan", "answer"))
+                parser = ReasoningParser(
+                    model_type, request=request, force_reasoning=force_reasoning
+                )
+                pieces = [parser.parse_stream_chunk(c) for c in text]
+                pieces.append(parser.parse_stream_end())
+                self.assertEqual("".join(p[0] for p in pieces), "plan")
+                self.assertEqual("".join(p[1] for p in pieces), "answer")
+
+    def test_request_rejects_non_mapping_template_kwargs(self):
+        for value in (False, "false", ["enable_thinking", False]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest(
+                        model="qwen3",
+                        messages=[{"role": "user", "content": "Hi"}],
+                        chat_template_kwargs=value,
+                    )
 
 
 class TestDeepSeekV4Detector(CustomTestCase):

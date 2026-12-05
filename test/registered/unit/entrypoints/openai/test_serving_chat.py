@@ -4283,6 +4283,92 @@ class ServingChatTestCase(CustomTestCase):
                 ):
                     self.chat._apply_jinja_template(request, None, False)
 
+    def test_qwen_thinking_off_preserves_tool_argument_markers(self):
+        self.chat.reasoning_parser = "qwen3"
+        self.chat.tool_call_parser = "qwen3_coder"
+        self.template_manager.force_reasoning = False
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Echo the literal marker."}],
+            chat_template_kwargs={"enable_thinking": False},
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "echo",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                        },
+                    },
+                }
+            ],
+        )
+        text = (
+            "<tool_call>\n<function=echo>\n"
+            "<parameter=text><think>literal</think></parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        ret = _spec_result(0)
+        ret["text"] = text
+        response = self.chat._build_chat_response(request, [ret], created=123)
+        message = response.choices[0].message
+        self.assertIsNone(message.reasoning_content)
+        self.assertEqual(message.tool_calls[0].function.name, "echo")
+        self.assertEqual(
+            json.loads(message.tool_calls[0].function.arguments),
+            {"text": "<think>literal</think>"},
+        )
+        self.assertEqual(response.choices[0].finish_reason, "tool_calls")
+
+        async def generate():
+            yield ret
+
+        self.tm.generate_request.return_value = generate()
+        request.stream = True
+        chunks = self._parse_chunks(self._run_chat_stream(None, request))
+        self.assertFalse(any("error" in chunk for chunk in chunks), chunks)
+        choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+        self.assertTrue(choices)
+        self.assertFalse(any(c["delta"].get("reasoning_content") for c in choices))
+        calls = [
+            call
+            for choice in choices
+            for call in choice["delta"].get("tool_calls") or []
+        ]
+        self.assertEqual(
+            json.loads(
+                "".join(call["function"].get("arguments") or "" for call in calls)
+            ),
+            {"text": "<think>literal</think>"},
+        )
+        self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+
+    def test_qwen_always_thinking_template_ignores_off_flag(self):
+        self.chat.reasoning_parser = "qwen3"
+        self.template_manager.force_reasoning = False
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi"}],
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        ret = _spec_result(0)
+        ret["text"] = "plan</think>answer"
+        response = self.chat._build_chat_response(request, [ret], created=123)
+        self.assertEqual(response.choices[0].message.reasoning_content, "plan")
+        self.assertEqual(response.choices[0].message.content, "answer")
+        reasoning, content = self.chat._process_reasoning_stream(
+            0, ret["text"], {}, ret, request, finish_reason_type="stop"
+        )
+        self.assertEqual((reasoning, content), ("plan", "answer"))
+
     def test_non_stream_reasoning_response_preserves_payload_whitespace(self):
         self.chat.reasoning_parser = "qwen3"
         self.template_manager.force_reasoning = False
