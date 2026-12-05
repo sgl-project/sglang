@@ -18,7 +18,7 @@ def _table(*, size=8, pre_alloc_size=0, state=False):
     return RequestTable(
         size=size,
         pre_alloc_size=pre_alloc_size,
-        max_context_len=16,
+        row_width=16,
         state_sub_pool="mamba" if state else None,
         tracking=(
             StateTracking(extra_buffer=True, lazy=False, track_slots=2, initial_slots=2)
@@ -51,7 +51,7 @@ class TestRequestTable(CustomTestCase):
         rng = random.Random(0)
         table = _table()
         static = ReqToTokenPool(
-            size=8, max_context_len=16, device="cpu", enable_memory_saver=False
+            size=8, row_width=16, device="cpu", enable_memory_saver=False
         )
         for _ in range(400):
             op = rng.random()
@@ -81,25 +81,6 @@ class TestRequestTable(CustomTestCase):
         table.free(later)
         self.assertIsNone(later.kv.req_pool_idx)
         self.assertEqual(table.available_size(), 7)
-
-    def test_preallocated_rows_extend_the_table_not_its_size(self):
-        table = _table(size=4, pre_alloc_size=3)
-        self.assertEqual(table.size, 4)
-        self.assertEqual(table.available_size(), 7)
-        self.assertEqual(table.req_to_token.shape, (8, 16))
-
-    def test_state_columns_come_with_a_state_sub_pool(self):
-        plain = _table()
-        self.assertFalse(plain.holds_state_slots)
-        with_state = _table(state=True)
-        self.assertTrue(with_state.holds_state_slots)
-        self.assertEqual(with_state.req_index_to_mamba_index_mapping.shape, (9,))
-        self.assertEqual(
-            with_state.req_index_to_mamba_ping_pong_track_buffer_mapping.shape, (9, 2)
-        )
-        with_state.req_index_to_mamba_index_mapping[3] = 5
-        with_state.clear()
-        self.assertEqual(int(with_state.req_index_to_mamba_index_mapping.sum()), 0)
 
     def test_donated_tracking_slot_leaves_the_row(self):
         table = _table(state=True)

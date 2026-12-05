@@ -189,6 +189,7 @@ def kda_decode_mtp_kernel(
     SEPARATE_RING_INDEX: cutlass.Constexpr[bool],
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
+    USE_PACKED_FMA: cutlass.Constexpr[bool],
 ):
     """KDA MTP decode — SMEM pre-compute + register-resident state.
 
@@ -646,8 +647,10 @@ def kda_decode_mtp_kernel(
             _win = [_csv0, _csv1, _csv2]
             for _t in cutlass.range_constexpr(T_LOOP):
                 _win.append(
-                    cutlass.Float32(
-                        x_v[0, bos + cutlass.min(_t, n_tok - 1), i_hv, _v_idx]
+                    _ld_p1(
+                        P1_NC,
+                        x_v,
+                        (0, bos + cutlass.min(_t, n_tok - 1), i_hv, _v_idx),
                     )
                 )
             for _t in cutlass.range_constexpr(T_LOOP):
@@ -757,17 +760,26 @@ def kda_decode_mtp_kernel(
                     shk_2 = 0.0
                     for jp in range(P2_VEC // 2):
                         _p = jp * 2
-                        r_state[_st + _p], r_state[_st + _p + 1] = (
-                            cute.arch.mul_packed_f32x2(
-                                (r_decay[_p], r_decay[_p + 1]),
-                                (r_state[_st + _p], r_state[_st + _p + 1]),
+                        # Packed f32x2 math is SM100+; SM90 takes the scalar pair.
+                        if cutlass.const_expr(USE_PACKED_FMA):
+                            r_state[_st + _p], r_state[_st + _p + 1] = (
+                                cute.arch.mul_packed_f32x2(
+                                    (r_decay[_p], r_decay[_p + 1]),
+                                    (r_state[_st + _p], r_state[_st + _p + 1]),
+                                )
                             )
-                        )
-                        shk_1, shk_2 = cute.arch.fma_packed_f32x2(
-                            src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
-                            src_b=(r_k[_p], r_k[_p + 1]),
-                            src_c=(shk_1, shk_2),
-                        )
+                            shk_1, shk_2 = cute.arch.fma_packed_f32x2(
+                                src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                src_b=(r_k[_p], r_k[_p + 1]),
+                                src_c=(shk_1, shk_2),
+                            )
+                        else:
+                            r_state[_st + _p] = r_decay[_p] * r_state[_st + _p]
+                            r_state[_st + _p + 1] = (
+                                r_decay[_p + 1] * r_state[_st + _p + 1]
+                            )
+                            shk_1 = r_state[_st + _p] * r_k[_p] + shk_1
+                            shk_2 = r_state[_st + _p + 1] * r_k[_p + 1] + shk_2
                     shk = shk_1 + shk_2
                     for offset in [16, 8, 4, 2, 1]:
                         if cutlass.const_expr(offset < P2_LANES_K):
@@ -779,18 +791,26 @@ def kda_decode_mtp_kernel(
                     shq_2 = 0.0
                     for jp in range(P2_VEC // 2):
                         _p = jp * 2
-                        r_state[_st + _p], r_state[_st + _p + 1] = (
-                            cute.arch.fma_packed_f32x2(
-                                src_a=(vnb, vnb),
-                                src_b=(r_k[_p], r_k[_p + 1]),
-                                src_c=(r_state[_st + _p], r_state[_st + _p + 1]),
+                        if cutlass.const_expr(USE_PACKED_FMA):
+                            r_state[_st + _p], r_state[_st + _p + 1] = (
+                                cute.arch.fma_packed_f32x2(
+                                    src_a=(vnb, vnb),
+                                    src_b=(r_k[_p], r_k[_p + 1]),
+                                    src_c=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                )
                             )
-                        )
-                        shq_1, shq_2 = cute.arch.fma_packed_f32x2(
-                            src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
-                            src_b=(r_q[_p], r_q[_p + 1]),
-                            src_c=(shq_1, shq_2),
-                        )
+                            shq_1, shq_2 = cute.arch.fma_packed_f32x2(
+                                src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                src_b=(r_q[_p], r_q[_p + 1]),
+                                src_c=(shq_1, shq_2),
+                            )
+                        else:
+                            r_state[_st + _p] = vnb * r_k[_p] + r_state[_st + _p]
+                            r_state[_st + _p + 1] = (
+                                vnb * r_k[_p + 1] + r_state[_st + _p + 1]
+                            )
+                            shq_1 = r_state[_st + _p] * r_q[_p] + shq_1
+                            shq_2 = r_state[_st + _p + 1] * r_q[_p + 1] + shq_2
                     shq = shq_1 + shq_2
                     for offset in [16, 8, 4, 2, 1]:
                         if cutlass.const_expr(offset < P2_LANES_K):
@@ -893,6 +913,7 @@ def _run_kda_decode_mtp_dspark(
     SEPARATE_RING_INDEX: cutlass.Constexpr[bool],
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
+    USE_PACKED_FMA: cutlass.Constexpr[bool],
     stream: cuda.CUstream,
 ):
     """Launch the fixed Kimi-K3/DSpARK bonus + NUM_SPEC-draft specialization."""
@@ -987,6 +1008,7 @@ def _run_kda_decode_mtp_dspark(
         SEPARATE_RING_INDEX,
         APPLY_ONORM,
         onorm_eps,
+        USE_PACKED_FMA,
     ).launch(
         grid=(H, N, 1),
         block=[BLOCK_THREADS, 1, 1],
@@ -996,7 +1018,7 @@ def _run_kda_decode_mtp_dspark(
     )
 
 
-def _block_threads(*, H: int, N: int) -> int:
+def _block_threads(*, H: int, N: int, num_spec: int, cache_ring: bool) -> int:
     """Pick the block width for this grid.
 
     The grid is (H, N). Below one wave every SM gets a single block whatever
@@ -1007,9 +1029,14 @@ def _block_threads(*, H: int, N: int) -> int:
 
     Measured on GB300 (152 SMs, H=12, num_spec=5): N=1 -8.8%, N=8 -11.3%,
     but N=64 +47.3%.
+    On SM107 (VR200, 212 SMs, H=12, num_spec=7, ReplaySSM ring), the narrow
+    block with ld.global.nc phase-1 loads and 2x (instead of 4x) q/k conv warps
+    beats the wide block even below one wave (N=4 -5.7%, N=8 -6.5%, N=16 -5.8%).
     """
-    num_sms = current_arch().num_sms
-    return BLOCK_THREADS_WIDE if H * N <= num_sms else BLOCK_THREADS_NARROW
+    arch = current_arch()
+    if cache_ring and num_spec > 0 and arch.is_sm(10, 7):
+        return BLOCK_THREADS_NARROW
+    return BLOCK_THREADS_WIDE if H * N <= arch.num_sms else BLOCK_THREADS_NARROW
 
 
 _DSPARK_COMPILED = get_jit_cache(
@@ -1218,7 +1245,50 @@ def fused_kda_decode_mtp_dspark(
             raise ValueError(f"expected output-norm weight shape {(TILE_K,)}")
         if onorm_gate.dtype != torch.bfloat16 or onorm_weight.dtype != torch.float32:
             raise ValueError("expected output-norm gate=bf16 and weight=fp32")
-    block_threads = _block_threads(H=H, N=N)
+    arch = current_arch()
+    if cache_ring and H * N > arch.num_sms and arch.is_sm(10, 7):
+        from sglang.kernels.ops.attention.kda_decode_mtp_wy import (
+            MAX_NUM_SPEC,
+            _fused_kda_decode_mtp_wy,
+        )
+
+        if (
+            1 <= num_spec <= MAX_NUM_SPEC
+            and abs(lower_bound) * (num_spec // 2 + 1) < 64.0
+        ):
+            return _fused_kda_decode_mtp_wy(
+                x_q=x_q,
+                x_k=x_k,
+                x_v=x_v,
+                w_q=w_q,
+                w_k=w_k,
+                w_v=w_v,
+                cs_q=cs_q,
+                cs_k=cs_k,
+                cs_v=cs_v,
+                g=g,
+                beta=beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                recurrent_state=recurrent_state,
+                intermediate_state_indices=intermediate_state_indices,
+                intermediate_conv_q=intermediate_conv_q,
+                intermediate_conv_k=intermediate_conv_k,
+                intermediate_conv_v=intermediate_conv_v,
+                ssm_state_indices=ssm_state_indices,
+                cu_seqlens=cu_seqlens,
+                lower_bound=lower_bound,
+                replayssm_rawv=replayssm_rawv,
+                replayssm_rawk=replayssm_rawk,
+                replayssm_g=replayssm_g,
+                replayssm_beta=replayssm_beta,
+                scale=scale,
+                onorm_gate=onorm_gate,
+                onorm_weight=onorm_weight,
+                onorm_eps=onorm_eps,
+                replayssm_ring_indices=replayssm_ring_indices,
+            )
+    block_threads = _block_threads(H=H, N=N, num_spec=num_spec, cache_ring=cache_ring)
     out = torch.empty_like(x_v)
     args = (
         recurrent_state,
@@ -1289,6 +1359,7 @@ def fused_kda_decode_mtp_dspark(
             SEPARATE_RING_INDEX=separate_ring_index,
             APPLY_ONORM=apply_onorm,
             onorm_eps=float(onorm_eps) if apply_onorm else 0.0,
+            USE_PACKED_FMA=cuda_arch.major >= 10,
             stream=stream,
         )
         _DSPARK_COMPILED[key] = compiled

@@ -66,24 +66,12 @@ def declares_lifetime_beside_full(model_config) -> bool:
     return model_config.is_hybrid_swa or mambaish_config(model_config) is not None
 
 
-def declared_lifetime_types(model_config) -> frozenset:
-    """The lifetimes a model's layers declare: full attention always, sliding
-    windows and recurrent state when the model has them."""
-    from sglang.srt.configs.hybrid_arch import mambaish_config
-
-    types = {FullLifetime}
-    if model_config.is_hybrid_swa:
-        types.add(WindowLifetime)
-    if mambaish_config(model_config) is not None:
-        types.add(StateLifetime)
-    return frozenset(types)
-
-
 class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     head_num: int  # per rank
     head_dim: int
     v_head_dim: int
     kv_cache_dtype: torch.dtype
+    is_mxfp8: bool = False
 
 
 # The stored latent row format of FP8 MLA with per-block scales: the FP8 NoPE

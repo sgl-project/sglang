@@ -3,8 +3,8 @@
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-register_cpu_ci(est_time=8, suite="stage-b-test-cpu-intel")
-register_xpu_ci(est_time=10, suite="stage-a-test-1-gpu-xpu")
+register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 import copy
 import re
@@ -156,6 +156,42 @@ class TestSamplingParamsVerify(CustomTestCase):
                 self._make(
                     custom_params={REQUEST_REASONING_END_TOKEN_IDS_KEY: value}
                 ).verify(self.VOCAB_SIZE)
+
+    def test_custom_params_must_match_the_declared_type(self):
+        """A custom_params the scheduler cannot decode or read as a dict is a 400,
+        not a scheduler crash that takes the server down."""
+        valid_values = [
+            {},
+            {"thinking_budget": 512},
+            {"token_ids": [1, 2]},
+            {REQUEST_REASONING_END_TOKEN_IDS_KEY: [17, 18]},
+            {"simulation": {"created_time_ms": 1.0, "total_request": 3}},
+            {"uocr_doc_after": "rid", "uocr_doc_budget": None, "page_stop_only": True},
+        ]
+        for value in valid_values:
+            with self.subTest(value=value):
+                sp = self._make(custom_params=value)
+                sp.verify(self.VOCAB_SIZE)
+                decoded = msgspec.msgpack.decode(
+                    msgspec.msgpack.encode(sp), type=SamplingParams
+                )
+                self.assertEqual(decoded.custom_params, value)
+
+        invalid_values = [
+            [1],
+            "x",
+            7,
+            True,
+            {"a": {"b": {"c": 1}}},
+            {"a": [[1]]},
+            {"a": [{"b": 1}]},
+        ]
+        for value in invalid_values:
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "custom_params must be an object"),
+            ):
+                self._make(custom_params=value).verify(self.VOCAB_SIZE)
 
     def test_negative_temperature_raises(self):
         """Test that verify() rejects negative temperature (must be >= 0)."""
@@ -803,6 +839,16 @@ class TestRegexMaxLength(CustomTestCase):
         """Test that lookahead (?=a) hits the unhandled-token fallback (MAX_LEN)."""
         result = get_max_seq_length("(?=a)b")
         self.assertGreaterEqual(result, MAX_LEN)
+
+
+class TestForSample(CustomTestCase):
+    def test_samples_get_distinct_seeds_that_match_rust(self):
+        """Sample 0 keeps the seed; the others match Rust's for_sample
+        (`seeds_for_samples_match_python`)."""
+        sp = SamplingParams(sampling_seed=42)
+        self.assertEqual(sp.for_sample(0).sampling_seed, 42)
+        self.assertEqual(sp.for_sample(1).sampling_seed, -7046029254386353089)
+        self.assertEqual(sp.for_sample(2).sampling_seed, 4354685564936845396)
 
 
 if __name__ == "__main__":

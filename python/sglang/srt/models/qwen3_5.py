@@ -15,7 +15,6 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
-from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
@@ -48,7 +47,7 @@ from sglang.srt.distributed import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.hf_transformers import get_processor, get_rope_config
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -134,7 +133,6 @@ from sglang.srt.models.utils import (
     maybe_enable_silu_fp4_quant_fusion,
 )
 from sglang.srt.runtime_context import (
-    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -164,8 +162,11 @@ _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
-# qwen4_exp shares these classes, but the ROCm packed path is Qwen3.5-only.
+# qwen4_exp shares these classes; on ROCm it packs only the Quark FP8 projections.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
+_QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
+    "qwen4_exp_text",
+)
 _is_xpu = is_xpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 if _use_aiter:
@@ -199,7 +200,8 @@ _is_xpu = is_xpu()
 # plus the `torch.cat` of the unfused fallback. On CUDA and HIP, ratio-3
 # layouts are handled by the Triton kernel's per-head walk (the CPU fused op
 # still requires a power-of-two group). Other backends keep the original
-# tuple so their control flow is unchanged.
+# tuple so their control flow is unchanged. Plain extend batches skip the fused
+# kernel on both CUDA and HIP and use qwen3_5_gdn_prefill_projection_views.
 _GDN_FUSED_QKVZBA_RATIOS = (
     (1, 2, 3, 4, 8)
     if _use_aiter
@@ -207,8 +209,6 @@ _GDN_FUSED_QKVZBA_RATIOS = (
     if (_is_cuda or _is_hip)
     else (1, 2, 4)
 )
-
-cached_get_processor = lru_cache(get_processor)
 
 
 def _disable_shared_experts_fusion() -> bool:
@@ -281,13 +281,15 @@ if _is_cpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.activation.fused_sigmoid_mul import (
+    from sgl_kernel_npu.operators.activation import (
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
 
     # NPU uses the Ascend-tuned implementation; other backends keep the
     # original Triton kernel.
-    from sgl_kernel_npu.fla.utils import fused_qkvzba_split_reshape_cat_contiguous
+    from sgl_kernel_npu.operators.attention.gdn import (
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
 
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
@@ -330,10 +332,8 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
 
 
 if _is_npu:
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_mrope import (
-        triton_split_qkv_rmsnorm_mrope,
-    )
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import (
+    from sgl_kernel_npu.operators.norm import (
+        split_qkv_rmsnorm_mrope,
         split_qkvgate_gemma_rmsnorm_rope,
     )
 
@@ -732,7 +732,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         if (
             _use_aiter
-            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
         ):
             return
         if get_lora().enable_lora or get_lora().lora_paths:
@@ -743,6 +743,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
         if _use_aiter and self._finalize_fused_fp8_in_proj():
+            return
+        if (
+            _use_aiter
+            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+        ):
             return
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
@@ -777,7 +782,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             type(getattr(proj, "scheme", None)) is QuarkW8A8Fp8
             and proj.scheme.weight_qscheme == "per_channel"
             and proj.scheme.per_token
-            and proj.input_scale is None
+            and getattr(proj, "input_scale", None) is None
             and proj.bias is None
             and proj.weight.dtype == torch.float8_e4m3fn
             and proj.weight.is_cuda
@@ -999,7 +1004,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             packed_verify = getattr(backend, "supports_packed_verify", False)
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
-            and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
             and (forward_batch.forward_mode.is_decode() or packed_verify)
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
@@ -1024,9 +1028,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # The strided views feed only prefill GDN; DP-relabeled decode rows
             # run the decode kernels, so pick the layout from the logical mode.
             use_strided_prefill_z = (
-                _is_cuda
-                and forward_batch.logical_forward_mode.is_extend_without_speculative()
-            )
+                _is_cuda or _is_hip
+            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z
@@ -1548,7 +1551,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         if positions.ndim == 1:
             positions = positions.expand(3, -1)
         cos_sin = rotary_emb.cos_sin_cache[positions].to(qkv)
-        q, k, v, gate = triton_split_qkv_rmsnorm_mrope(
+        q, k, v, gate = split_qkv_rmsnorm_mrope(
             qkv=qkv,
             q_weight=self.q_norm.gemma_weight,
             k_weight=self.k_norm.gemma_weight,
@@ -1871,7 +1874,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
-        if _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        if (
+            _use_aiter
+            and self.config.model_type in _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
+        ):
             packed = 0
             mxfp4 = 0
             for module in self.modules():
@@ -3018,8 +3024,8 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
 
     ROCm-only: an MXFP4 checkpoint cannot fuse, and the model still wants the
-    #25885 multi-streaming path. Asked by the loader before any layer is built,
-    so it resolves the text config itself -- the loader hands over whichever
+    #25885 multi-streaming path. Asked once per model role, before the model is
+    built, so it resolves the text config itself -- it is handed whichever
     config the entry class takes.
     """
     if not _is_hip:
