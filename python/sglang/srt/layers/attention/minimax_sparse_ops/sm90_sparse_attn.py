@@ -1,6 +1,7 @@
 """Selection and scratch of the SM90 MiniMax-M3.1 sparse-attention kernels.
 
-The kernels serve one configuration, MiniMax-M3.1 at TP8 on H200 with float8_e4m3fn
+The kernels serve one configuration, MiniMax-M3.1 at attention TP8 or TP4 (8 or 16 query
+heads on one KV head per rank) on H200 with float8_e4m3fn
 KV and index-K caches (what ``--kv-cache-dtype auto`` gives the FP8 checkpoint on
 Hopper): ``union_tile_fp8_sm90`` (prefill) and ``grouped_verify_fp8_sm90`` (DSpark
 verify). ``resolve_sm90_sparse_attn`` admits a backend only when every property of
@@ -35,6 +36,7 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 imp
 )
 
 NUM_DRAFT = 8
+NUM_Q_HEADS = 8  # attention TP8; attention TP4 serves 16 as two groups
 
 
 class Sm90SparseAttnGate(msgspec.Struct, frozen=True):
@@ -87,7 +89,8 @@ def resolve_sm90_sparse_attn(
         ("bf16_model", model_dtype == torch.bfloat16 and not fp8_attn_gemm),
         ("kv_cache_fp8_e4m3", kv_dtype == torch.float8_e4m3fn),
         ("index_k_cache_fp8_e4m3", index_k_dtype == torch.float8_e4m3fn),
-        ("num_q_heads_8", num_q_heads == 8),
+        # attention TP8 (8 heads per KV head) or TP4 (16, two groups of 8)
+        ("num_q_heads_8_or_16", num_q_heads in (8, 16)),
         ("num_kv_heads_1", num_kv_heads == 1),
         ("num_idx_heads_1", num_idx_heads == 1),
         ("head_dims_128", head_dim == 128 and idx_head_dim == 128),
@@ -147,8 +150,11 @@ class Sm90VerifyWorkspace:
         torch.int64,
     )
 
-    def __init__(self, row_width: int, device: torch.device):
+    def __init__(
+        self, row_width: int, device: torch.device, num_q_heads: int = NUM_Q_HEADS
+    ):
         self._device = torch.device(device)
+        self._num_q_heads = num_q_heads
         self._max_cols = grouped_verify_fp8_score_cols(row_width, row_width)
         self._num_sms = _num_sms(self._device)
         self._rows = 0
@@ -177,7 +183,9 @@ class Sm90VerifyWorkspace:
         # the layout is not monotone in the rows (union vs item attention):
         # cover every batch up to num_rows
         sizes = [
-            grouped_verify_fp8_buffer_numels(r, self._max_cols, self._num_sms)
+            grouped_verify_fp8_buffer_numels(
+                r, self._max_cols, self._num_sms, self._num_q_heads
+            )
             for r in range(NUM_DRAFT, num_rows + NUM_DRAFT, NUM_DRAFT)
         ]
         return tuple(max(col) for col in zip(*sizes))
@@ -199,8 +207,16 @@ class Sm90Fp8PrefillWorkspace:
     every kernel call restores it. Prefill is eager and stream-ordered on one stream.
     """
 
-    def __init__(self, *, max_tokens: int, max_context_tokens: int, device):
+    def __init__(
+        self,
+        *,
+        max_tokens: int,
+        max_context_tokens: int,
+        device,
+        num_q_heads: int = NUM_Q_HEADS,
+    ):
         self._device = torch.device(device)
+        self._num_q_heads = num_q_heads
         self._num_sms = _num_sms(self._device)
         self.max_tokens = max_tokens
         self.max_context_tokens = min(max_context_tokens, FP8_MAX_CONTEXT_TOKENS)
@@ -208,6 +224,7 @@ class Sm90Fp8PrefillWorkspace:
             max_tokens=max_tokens,
             max_seqlen_k=self.max_context_tokens,
             num_sms=self._num_sms,
+            num_q_heads=num_q_heads,
         )
         # zeros for all: the select bitmaps and counters must start all-zero
         self.scratch = UnionTileFp8Scratch(
@@ -234,6 +251,7 @@ class Sm90Fp8PrefillWorkspace:
             scratch=self.scratch,
             max_tokens=self.max_tokens,
             max_seqlen_k=self.max_context_tokens,
+            num_q_heads=self._num_q_heads,
         )
 
     def plan(
@@ -247,6 +265,7 @@ class Sm90Fp8PrefillWorkspace:
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             num_sms=self._num_sms,
+            num_q_heads=self._num_q_heads,
         )
         if any(n > cap for n, cap in zip(plan.numels, self._caps)):
             return None
