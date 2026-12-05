@@ -712,6 +712,40 @@ class TestCapEviction(FastFileTestBase):
         self.assertTrue(store.set("page", _t(20)))
         self.assertEqual(store._evictor.snapshot()["total_bytes"], 20)
 
+    def test_refused_replacement_preserves_lru_order(self):
+        for cache_metadata in (False, True):
+            with self.subTest(cache_metadata=cache_metadata):
+                store = self.make_backend(
+                    max_size=80, min_free=1, enable_metadata_cache=cache_metadata
+                )
+                self.assertTrue(store.set("cold", _t(40, fill=7)))
+                self.assertTrue(store.set("hot", _t(40, fill=8)))
+                with mock.patch.object(store._evictor, "_fs_stats", return_value=None):
+                    self.assertFalse(store.set("cold", _t(20, fill=9)))
+                self.assertTrue(store.exists("cold"))
+                self.assertTrue(store.exists("hot"))
+                self.assertTrue(store.set("new", _t(40, fill=10)))
+                self.assertFalse(store.exists("cold"))
+                self.assertTrue(torch.equal(store.get("hot", _t(40)), _t(40, fill=8)))
+                snapshot = store._evictor.snapshot()
+                self.assertEqual(snapshot["total_bytes"], 80)
+                self.assertEqual(snapshot["pending_writes"], 0)
+
+    def test_admitted_replacement_becomes_most_recent(self):
+        for cache_metadata in (False, True):
+            with self.subTest(cache_metadata=cache_metadata):
+                store = self.make_backend(
+                    max_size=80, enable_metadata_cache=cache_metadata
+                )
+                self.assertTrue(store.set("older", _t(40)))
+                self.assertTrue(store.set("newer", _t(40)))
+                self.assertTrue(store.set("older", _t(20, fill=7)))
+                self.assertTrue(store.set("third", _t(40)))
+
+                self.assertFalse(store.exists("newer"))
+                torch.testing.assert_close(store.get("older", _t(20)), _t(20, fill=7))
+                self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+
     def test_replacement_needs_free_space_for_the_whole_temporary_file(self):
         store = self.make_backend(max_size=60, min_free=20)
         self.assertTrue(store.set("page", _t(60, fill=7)))
