@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
         BaseBreakableGraphBackend,
     )
@@ -296,6 +298,16 @@ class SRTPlatform(DeviceMixin):
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
         """Whether this platform supports the named speculative algorithm."""
         return False
+
+    def validate_request(self, req: Req, scheduler: Scheduler) -> Optional[str]:
+        """Return a message to reject a request with HTTP 400, or None to admit it.
+
+        Called once on each scheduler rank receiving the generate request,
+        after the request is built and before it is queued. Use this for request
+        features the platform cannot serve in the configured mode. Ranks handling
+        the same request must agree. Must not modify the request or scheduler.
+        """
+        return None
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str
