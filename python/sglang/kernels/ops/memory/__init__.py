@@ -73,6 +73,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="memory.adler32_items_checksum",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.memory.adler32:adler32_items_checksum",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="memory.small_field_copy",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.memory.small_field_copy:SmallFieldCopyPlan",
