@@ -1771,6 +1771,227 @@ class MQALayer(MqaAttentionBase):
         self._v41f_o = (o_data, o_scale)
         self.use_v41f_wv_o_proj = True
 
+    def setup_v41f_qkv_lora(self) -> None:
+        """Prepare the DeepGEMM fused QKV-LoRA decode projection for NPU.
+
+        ``experimental.v41f_qkv_lora`` fuses x->qkv_a, q_a norm, kv norm+RoPE+
+        cache write, and q_b + q RMSNorm+RoPE.  It needs the 528-byte ue8m0
+        window row, the fixed V4.1-Flash geometry and a full 32-core Ascend 950.
+        Layers that own an indexer fold ``indexer.wq_b`` into the q_b GEMM so the
+        same fused kernel emits ``index_q_b`` (the trailing 4096 columns); the
+        indexer then skips its own q_lora projection.
+        """
+        self.use_v41f_qkv_lora = False
+        self._v41f_qkv_w = None
+        self._v41f_qb_w = None
+        self._v41f_cos_sin = None
+        self._v41f_index_q_dim = 0
+        if not _is_npu or not self.is_dsv41:
+            return
+        if not envs.SGLANG_NPU_V41F_QKV_LORA.get():
+            return
+        if self.attn_tp_size != 1 or self.n_local_heads != 64:
+            return
+        if self.qk_rope_head_dim != 64 or self.head_dim != 512:
+            return
+        if self.q_lora_rank != 1280:
+            return
+        try:
+            import deep_gemm
+        except Exception:
+            return
+        exp = getattr(deep_gemm, "experimental", None)
+        if exp is None or not hasattr(exp, "v41f_qkv_lora"):
+            return
+        if deep_gemm.get_num_sms() != 32:
+            return
+
+        def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
+            if sf.dtype == torch.float32:
+                return sf
+            if sf.dtype == torch.float8_e8m0fnu:
+                sf = sf.view(torch.uint8)
+            if sf.dtype == torch.uint8:
+                return (sf.to(torch.int32) << 23).view(torch.float32)
+            return sf.to(torch.float32)
+
+        if self.fuse_wqa_wkv:
+            qkv_w = self.wqkv_a.weight
+            qkv_sf = getattr(self.wqkv_a, "weight_scale_inv", None)
+        else:
+            qkv_w = torch.cat((self.wq_a.weight, self.wkv.weight), dim=0)
+            qkv_sf = torch.cat(
+                (
+                    getattr(self.wq_a, "weight_scale_inv", None),
+                    getattr(self.wkv, "weight_scale_inv", None),
+                ),
+                dim=0,
+            )
+        qb_w = self.wq_b.weight
+        qb_sf = getattr(self.wq_b, "weight_scale_inv", None)
+        if qkv_sf is None or qb_sf is None:
+            return
+        if qkv_w.dtype != torch.float8_e4m3fn or qb_w.dtype != torch.float8_e4m3fn:
+            return
+        n_qkv, k_qkv = qkv_w.shape
+        n_qb, k_qb = qb_w.shape
+        if (n_qkv, k_qkv) != (1792, 5120) or (n_qb, k_qb) != (32768, 1280):
+            return
+        # Fold the indexer's Q projection into the q_b GEMM: the fused kernel
+        # then emits q_b (32768) and index_q_b (index_n_heads*index_head_dim)
+        # in one shot, so ratio-1/2 indexer layers need no separate q_lora GEMM.
+        index_q_dim = 0
+        if self.indexer is not None:
+            indexer_wq_b = getattr(self.indexer, "wq_b", None)
+            if indexer_wq_b is None:
+                return
+            index_w = indexer_wq_b.weight
+            index_sf = getattr(indexer_wq_b, "weight_scale_inv", None)
+            if index_sf is None or index_w.dtype != torch.float8_e4m3fn:
+                return
+            n_index, k_index = index_w.shape
+            if k_index != k_qb or n_index != (
+                self.indexer.n_heads * self.indexer.index_head_dim
+            ):
+                return
+            qb_w = torch.cat((qb_w, index_w), dim=0)
+            qb_sf = torch.cat((qb_sf, index_sf), dim=0)
+            index_q_dim = n_index
+            n_qb = n_qb + n_index
+        try:
+            qkv_scale = deep_gemm.transform_sf_into_required_layout(
+                _sf_to_fp32(qkv_sf.detach()).contiguous(),
+                n_qkv,
+                k_qkv,
+                recipe=(1, 32, 32),
+                is_sfa=False,
+            )
+            qb_scale = deep_gemm.transform_sf_into_required_layout(
+                _sf_to_fp32(qb_sf.detach()).contiguous(),
+                n_qb,
+                k_qb,
+                recipe=(1, 32, 32),
+                is_sfa=False,
+            )
+        except Exception as err:
+            logger.warning("v41f_qkv_lora weight prep failed: %s", err)
+            return
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+
+        self._v41f_qkv_w = (qkv_w.detach().contiguous(), qkv_scale)
+        self._v41f_qb_w = (qb_w.detach().contiguous(), qb_scale)
+        self._v41f_index_q_dim = index_q_dim
+        self._v41f_cos_sin = precompute_cos_sin_table(**self.rope_kwargs).to(
+            qkv_w.device
+        )
+        self.use_v41f_qkv_lora = True
+        # A5 FlashMLA decode can take the raw q_b and fuse Q-RoPE + attention +
+        # O-RoPE + the output FP8 cast. It only pays off when the fused WV+O
+        # projection consumes the (fp8, sf) pair, so both fused kernels must be
+        # on; otherwise keep the bf16 attention path.
+        fused_flashmla = (
+            self.use_v41f_wv_o_proj
+            and not self.q_head_norm
+            and self.n_local_heads == 64
+            and self.head_dim == 512
+            and self.n_local_groups == 8
+        )
+        self.attn_mqa._v41f_fused_flashmla = fused_flashmla
+        self.attn_mqa._v41f_cos_sin = self._v41f_cos_sin
+        self.attn_mqa._v41f_n_wv_group = self.n_local_groups
+        self.attn_mqa._v41f_enable_q_norm = self.q_head_norm
+        self.attn_mqa._v41f_rms_norm_eps = self.q_norm.variance_epsilon
+        logger.info(
+            "v41f_qkv_lora enabled: layer=%s fused_qkv=%s index_q_dim=%s fused_flashmla=%s",
+            self.layer_id,
+            self.fuse_wqa_wkv,
+            index_q_dim,
+            fused_flashmla,
+        )
+
+    def _use_fused_flashmla_decode(self, forward_batch) -> bool:
+        return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
+            forward_batch.forward_mode.is_decode()
+        )
+
+    def _forward_prepare_v41f_qkv_lora(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+        q_out: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        import deep_gemm
+
+        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+            x, dst_type=torch.float8_e4m3fn
+        )
+        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+        # The kernel wants the activation SF MN-major (stride(0) == 1).
+        x_sf = x_sf.permute(1, 0).contiguous().permute(1, 0)
+        q_dim = self.n_local_heads * self.head_dim
+        qb_out_dim = q_dim + self._v41f_index_q_dim
+        q = torch.empty(
+            (x.shape[0], qb_out_dim), dtype=torch.bfloat16, device=x.device
+        )
+        pool = get_token_to_kv_pool()
+        cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
+        slots = attn_backend.get_swa_out_cache_loc(forward_batch).to(torch.int32)
+        deep_gemm.experimental.v41f_qkv_lora(
+            (x_fp8, x_sf),
+            self._v41f_qkv_w,
+            self._v41f_qb_w,
+            self.q_norm.weight,
+            self.kv_norm.weight,
+            positions.to(torch.int32),
+            self._v41f_cos_sin,
+            slots,
+            q,
+            cache,
+            self.q_norm.variance_epsilon,
+        )
+        index_q_b = None
+        if self._v41f_index_q_dim:
+            q_b, index_q_b = q.split(
+                [q_dim, self._v41f_index_q_dim], dim=-1
+            )
+            q = q_b.contiguous().view(-1, self.n_local_heads, self.head_dim)
+        else:
+            q = q.view(-1, self.n_local_heads, self.head_dim)
+        # The kernel stops at the raw q_b GEMM output. V4.1 has no per-head
+        # RMSNorm (q_head_norm False). The q RoPE stays here unless the fused
+        # FlashMLA decode applies it internally; index_q_b always stays raw
+        # because the indexer ropes and quantizes it itself.
+        if self.q_head_norm:
+            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+        if not getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False):
+            cos4_q, sin4_q = self._get_npu_rope_position_cache(
+                forward_batch, positions, q.dtype, inverse=False
+            )
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                q, None, cos4_q, sin4_q, qk_nope_dim=self.qk_nope_head_dim
+            )
+        if q_out is not None:
+            q_out.copy_(q)
+        if self.compress_ratio in (1, 2) and (
+            self.compressor is not None or self.indexer is not None
+        ):
+            # Ratio 1/2 sources: compressor from x, indexer from index_q_b.
+            attn_backend.forward_low_ratio_sources(
+                layer=self,
+                x=x,
+                q_lora=None,
+                positions=positions,
+                forward_batch=forward_batch,
+                index_q_b=index_q_b,
+            )
+        elif self.compressor is not None:
+            attn_backend.forward_core_compressor(
+                x, forward_batch, self.layer_id, self.compressor
+            )
+        return q
+
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
@@ -2230,6 +2451,14 @@ class MQALayer(MqaAttentionBase):
         stream_q.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
+        if (
+            self.use_v41f_qkv_lora
+            and isinstance(x_linear, torch.Tensor)
+            and x_linear.shape[0] > 0
+        ):
+            return self._forward_prepare_v41f_qkv_lora(
+                x_linear, positions, forward_batch, attn_backend, q_out
+            )
         qkv_a: Optional[torch.Tensor] = None
         qkv_a_ready = None
         if self.fuse_wqa_wkv:
@@ -2441,6 +2670,21 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
+        if (
+            self.use_v41f_qkv_lora
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and x.shape[0] > 0
+            and not is_cp_active(forward_batch)
+        ):
+            return (
+                self._forward_prepare_v41f_qkv_lora(
+                    x, positions, forward_batch, attn_backend, q_out
+                ),
+                None,
+            )
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
@@ -3000,6 +3244,19 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        # The fused FlashMLA decode returns (fp8, sf) and skips the model-side
+        # Q/O RoPE and output quant, but only when the fused WV+O projection
+        # will consume that pair. Bind the decision before prepare so prepare,
+        # attention and projection all agree on this call.
+        self.attn_mqa._v41f_fused_flashmla_call = (
+            self._use_fused_flashmla_decode(forward_batch)
+            and not defer_all_reduce
+        )
+        # The fused kernel must rope with the same positions the model would
+        # have used; forward_batch.positions is not guaranteed to be that tensor
+        # (DP attention / mrope rewrites it before the layer).
+        self.attn_mqa._v41f_positions = positions
+
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -3154,7 +3411,10 @@ class MQALayer(MqaAttentionBase):
                     # HIP only, for the same reason as rope_kwargs above
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
-            o = o[:, tp_slice, :]
+            if isinstance(o, tuple):
+                o = tuple(t[:, tp_slice, :] for t in o)
+            else:
+                o = o[:, tp_slice, :]
         if self._can_use_v41f_wv_o_proj(
             o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
         ):
@@ -3383,9 +3643,6 @@ class MQALayer(MqaAttentionBase):
             or defer_all_reduce
             or inv_rope is not None
             or wo_a_quant_freqs is not None
-            or not isinstance(o, torch.Tensor)
-            or o.shape[0] == 0
-            or o.dtype != torch.bfloat16
             or not (
                 _is_decode
                 or (
@@ -3396,35 +3653,54 @@ class MQALayer(MqaAttentionBase):
             )
         ):
             return False
+        if isinstance(o, tuple):
+            if len(o) != 2 or o[0].shape[0] == 0:
+                return False
+        elif (
+            not isinstance(o, torch.Tensor)
+            or o.shape[0] == 0
+            or o.dtype != torch.bfloat16
+        ):
+            return False
         import deep_gemm
 
         return deep_gemm.get_num_sms() == 32
 
     def _project_wv_o_fused(self, o, positions, forward_batch):
         if not getattr(self, "_v41f_wv_o_proj_logged", False):
+            rows = o[0].shape[0] if isinstance(o, tuple) else o.shape[0]
             logger.info(
-                "v41f_wv_o_proj called: T=%d hidden=%d", o.shape[0], self.hidden_size
+                "v41f_wv_o_proj called: T=%d hidden=%d fused_attn=%s",
+                rows,
+                self.hidden_size,
+                isinstance(o, tuple),
             )
             self._v41f_wv_o_proj_logged = True
-        # Fused path consumes the post-attention output exactly like the NPU
-        # wo_a branch: inverse RoPE in place, then view to [T, G, D].
-        cos4, sin4 = self._get_npu_rope_position_cache(
-            forward_batch, positions, o.dtype, inverse=True
-        )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        if isinstance(o, tuple):
+            # Fused FlashMLA decode already applied the inverse RoPE and emitted
+            # the per-32 FP8 pair in the Ascend DeepGEMM layout. Do not
+            # re-permute the scales: v41f_wv_o_proj reads them stride-aware.
+            x_fp8, x_sf = o
+        else:
+            # Fused path consumes the post-attention output exactly like the NPU
+            # wo_a branch: inverse RoPE in place, then view to [T, G, D].
+            cos4, sin4 = self._get_npu_rope_position_cache(
+                forward_batch, positions, o.dtype, inverse=True
+            )
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                o,
+                None,
+                cos4,
+                sin4,
+                qk_nope_dim=self.qk_nope_head_dim,
+            )
+            o = o.view(o.shape[0], self.n_local_groups, -1)
+            x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+                o, dst_type=torch.float8_e4m3fn
+            )
+            # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major.
+            x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+            x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
         y = torch.empty(
             (x_fp8.shape[0], self.hidden_size),
             dtype=torch.bfloat16,
@@ -5765,6 +6041,7 @@ class DeepseekV4ForCausalLM(
             if isinstance(module, MQALayer):
                 module.setup_mega_attention()
                 module.setup_v41f_wv_o_proj()
+                module.setup_v41f_qkv_lora()
 
         if is_nextn:
             return

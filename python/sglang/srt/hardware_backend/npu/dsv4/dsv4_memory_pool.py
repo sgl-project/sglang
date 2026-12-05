@@ -125,15 +125,16 @@ def _write_dsv41_bf16_rows(buf, loc, cache):
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     """NPU DeepSeek-V4.1 KV pool.
 
-    A3 stores unquantized BF16 rows. A5 rows are fully quantized by
-    ``kv_compress_epilog_v2`` (no bf16 RoPE tail), so
-    the row width and store dtype come from :class:`NPUDSV4KVLayout`.
-    ``V41_SWA_FP8`` is the model-wide window/main pool (FP8 E4M3 group 32, 544 B)
-    and ``V41_CMP_FP4`` one ratio's compressed pool (FP4 E2M1 group 16, 320 B,
-    whose page holds ``page_size // ratio`` rows so its page id lines up with the
-    full page id). The ratio-1 compressed pool keeps the global page size like the
-    window pool but still takes the compressed row format, pre-tagged through
-    ``DSV4NPUTokenToKVPool.compressed_kv_layout()``.
+    A3 stores unquantized BF16 rows. A5 rows are fully quantized with no bf16
+    RoPE tail, so the row width and store dtype come from
+    :class:`NPUDSV4KVLayout`. ``V41_SWA_FP8`` is the model-wide window/main
+    pool (FP8 E4M3 + UE8M0 scales, 528 B, written by
+    ``_write_dsv41_e8m0_kv``) and ``V41_CMP_FP4`` one ratio's compressed pool
+    (FP4 E2M1 + E4M3 scales, 288 B, written by the vendored FlashMLA store;
+    whose page holds ``page_size // ratio`` rows so its page id lines up with
+    the full page id). The ratio-1 compressed pool keeps the global page size
+    like the window pool but still takes the compressed row format, pre-tagged
+    through ``DSV4NPUTokenToKVPool.compressed_kv_layout()``.
     """
 
     def __init__(
@@ -467,7 +468,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
     def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
+        """V4.1 low ratios use BF16 on A3 and FlashMLA FP4 rows on A5."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
             return (
                 NPUDSV4KVLayout.V41_CMP_FP4
@@ -475,6 +476,31 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 else NPUDSV4KVLayout.V41_BF16
             )
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+
+    def _npu_layout_tag(self, layout: NPUDSV4KVLayout) -> str:
+        """One pd_kv_layout piece: layout value plus the concrete row bytes."""
+        row_dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+        return f"{layout.value}:{row_dim * dtype.itemsize}B"
+
+    @property
+    def pd_kv_layout(self) -> str:
+        """NPU row contract for PD peers: generation plus row bytes.
+
+        The shared enum values collide across NPU generations and quant
+        revisions (both V4 and V4.1 report a ``v4``-family main tag, and the
+        A5 rows changed byte width with the FlashMLA cutover: win 528 B,
+        cmp 288 B), so each pool side is tagged with its layout value and
+        byte width instead.
+        """
+        if self.uniform_fp8:
+            return super().pd_kv_layout
+        compressed = [
+            f"c{ratio}:{self._npu_layout_tag(self.compressed_kv_layout(ratio))}"
+            for ratio in sorted(set(self.compression_ratios) - {0})
+        ]
+        return ",".join(
+            [self._npu_layout_tag(self._window_kv_layout()), *compressed]
+        )
 
     def _window_kv_layout(self):
         """Row format of the non-compressed (full/swa/window) pools.
@@ -1017,9 +1043,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             if not is_npu_arch35():
                 _write_dsv41_bf16_rows(buf, loc, cache)
                 return
-            # A V4.1 window row is FP8 E4M3 group 32 (544 B), not the V4 584-byte
-            # arch35 row: the ds41 attention op reads ori_kv with all head_dim values
-            # quantized and 16 BF16 scales per 512 (DSL README L184-L189).
+            # A V4.1 window row is FP8 E4M3 + UE8M0 scales (528 B), not the V4
+            # 584-byte arch35 row: the attention kernels read ori_kv with all
+            # head_dim values quantized and one ue8m0 scale byte per 32.
             self._write_dsv41_packed_kv(
                 buf=buf, loc=loc, cache=cache, layout=pool.layout
             )
@@ -1073,11 +1099,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """Quantize ``cache`` (bf16, last dim ``qk_nope + qk_rope``) into a V4.1
         pool row at flat token positions ``loc``.
 
-        ``kv_compress_epilog_v2`` quantizes every head_dim value (no bf16 RoPE
-        tail, unlike the V4 ``_write_arch35_packed_kv``), so RoPE must already be
-        applied by the caller. ``layout`` selects the side: window/``ori_kv`` is
-        ``mxfp8_bf16`` group 32 (544 B), compressed/``cmp_kv`` is ``mxfp4_bf16``
-        group 16 (320 B).
+        Every head_dim value is quantized (no bf16 RoPE tail, unlike the V4
+        ``_write_arch35_packed_kv``), so RoPE must already be applied by the
+        caller. Both A5 sides have native writers: window/``ori_kv`` is
+        ``_write_dsv41_e8m0_kv`` (528 B), compressed/``cmp_kv`` is the vendored
+        FlashMLA store kernel (288 B).
         """
         cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if cache.shape[-1] != cache_dim:
@@ -1094,16 +1120,88 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
-        quant_mode, quant_group_size = layout.quant
+        if layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            self._write_dsv41_e8m0_kv(
+                buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
+            )
+            return
+        if layout is NPUDSV4KVLayout.V41_CMP_FP4:
+            self._write_dsv41_fp4_kv(
+                buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
+            )
+            return
+        assert layout is NPUDSV4KVLayout.V41_BF16, layout
+
+    def _write_dsv41_fp4_kv(
+        self,
+        *,
+        buf: torch.Tensor,
+        cache_2d: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Quantize bf16 rows into the 288-byte fp4+e4m3 compressed row.
+
+        The vendored DeepInfer store kernel quantizes each group of 16 values
+        with an E4M3 scale (amax/6 semantics), writing the FP4 payload and the
+        32 scale bytes in one kernel; the FlashMLA attention kernels consume
+        these bytes directly. -1 slots are skipped by the kernel.
+        """
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            store_flashmla_kv,
+        )
+
+        store_flashmla_kv(cache_2d, buf, slot_mapping)
+
+    def _write_dsv41_e8m0_kv(
+        self,
+        *,
+        buf: torch.Tensor,
+        cache_2d: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Quantize bf16 rows into the 528-byte ue8m0 window row.
+
+        The released MXFP8 writer emits 16-bit scale words (544 B rows); the
+        fused ``v41f_qkv_lora`` kernel writes one ue8m0 byte per group instead.
+        Reuse the validated writer into a scratch 544-byte row, then compact the
+        16 scale words to their exponent bytes and scatter the 528-byte rows.
+        """
+        rows = cache_2d.shape[0]
+        scratch = torch.empty(
+            (rows, 544), dtype=torch.float8_e4m3fn, device=cache_2d.device
+        )
+        # ``slot_mapping`` addresses the whole pool, so it cannot index the
+        # rows-sized scratch. Pack rows densely with a local mapping, then
+        # scatter the compacted rows to their real slots.
+        slots = slot_mapping.reshape(-1).to(torch.int64)
+        valid = slots >= 0
+        local = torch.where(
+            valid,
+            torch.arange(rows, dtype=slots.dtype, device=slots.device),
+            torch.full_like(slots, -1),
+        )
         kv_compress_epilog_v2(
-            buf.view(-1, buf.shape[-1]),
+            scratch,
             cache_2d,
-            slot_mapping,
-            quant_group_size=quant_group_size,
-            quant_mode=quant_mode,
+            local,
+            quant_group_size=32,
+            quant_mode="mxfp8_bf16",
             round_scale=True,
             x_scale=1.0,
         )
+        raw = scratch.view(torch.uint8)
+        words = raw[:, 512:544].contiguous().view(torch.uint16)
+        exponents = (words.to(torch.int32) >> 7).to(torch.uint8)
+        compact = torch.cat((raw[:, :512], exponents), dim=1)
+        flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
+        # Boolean-indexed scatter lowers to aclnnNonzeroV2, which faults on
+        # aicore in the prefill-sized batch. Park invalid rows on the last
+        # (sink) row and use index_copy_ so no nonzero is emitted.
+        sink = flat.shape[0] - 1
+        safe_slots = torch.where(
+            valid, slots, torch.full_like(slots, sink)
+        ).clamp_(0, sink)
+        flat.index_copy_(0, safe_slots, compact)
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
