@@ -23,7 +23,14 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.flash_with_topk_idx imp
 from sglang.kernels.ops.attention.minimax_sparse.prefill.topk_sparse import (
     flash_prefill_with_gqa_share_sparse,
 )
+from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 import (
+    UnionTileFp8Plan,
+    flash_prefill_union_tile_fp8_sm90,
+)
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
+    Sm90Fp8PrefillWorkspace,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 _use_aiter_gfx95 = envs.SGLANG_USE_AITER.get() and is_hip() and is_gfx95_supported()
@@ -60,6 +67,75 @@ def _warn_gluon_fallback(msg: str) -> None:
         msg,
     )
     _gluon_fallback_warned = True
+
+
+def _all_unit_scales(*scales: Optional[float]) -> bool:
+    return all(s is None or s == 1.0 for s in scales)
+
+
+def _is_fp8_e4m3(*tensors: torch.Tensor) -> bool:
+    return all(t.dtype == torch.float8_e4m3fn for t in tensors)
+
+
+def _is_bf16(*tensors: torch.Tensor) -> bool:
+    return all(t.dtype == torch.bfloat16 for t in tensors)
+
+
+def _sm90_cache_layout_ok(*caches: torch.Tensor) -> bool:
+    # [slots, 1 head, 128] with contiguous slots: what the SM90 kernels index
+    return all(
+        c.dim() == 3 and c.shape[1:] == (1, 128) and c.is_contiguous() for c in caches
+    )
+
+
+def _sm90_prefill_route(
+    *,
+    workspace: Optional[Sm90Fp8PrefillWorkspace],
+    q: torch.Tensor,
+    idx_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_cache: torch.Tensor,
+    cached_topk_idx: Optional[torch.Tensor],
+    disable_index_value: bool,
+    sink: Optional[torch.Tensor],
+    idx_sink: Optional[torch.Tensor],
+    loc_mapping: Optional[torch.Tensor],
+    use_msa: bool,
+    cu_seqlens: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    scales: tuple,
+) -> Optional[UnionTileFp8Plan]:
+    """The SM90 kernels' plan for this call, or None for the generic path.
+
+    The config-level gate ran at backend init; these vary per layer or per batch.
+    """
+    if not (
+        cached_topk_idx is None
+        and not use_msa
+        and disable_index_value
+        and sink is None
+        and idx_sink is None
+        and loc_mapping is None
+    ):
+        return None
+    if not _all_unit_scales(*scales):
+        return None
+    if not _is_bf16(q, idx_q):
+        return None
+    if not _sm90_cache_layout_ok(k_cache, v_cache, idx_k_cache):
+        return None
+    if not _is_fp8_e4m3(k_cache, v_cache, idx_k_cache):
+        return None
+    if workspace is None:
+        return None
+    return workspace.plan(
+        num_tokens=q.shape[0],
+        batch=cu_seqlens.shape[0] - 1,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+    )
 
 
 def minimax_sparse_prefill(
@@ -107,6 +183,10 @@ def minimax_sparse_prefill(
     seq_lens_cpu: Optional[torch.Tensor] = None,
     # The o_proj's fp8_input_quant_format: Gluon may return O as (fp8, scale) for it.
     out_quant: str = "",
+    # Backend-resolved SM90 config gate (sm90_sparse_attn.resolve_sm90_sparse_attn).
+    sm90_union_prefill: bool = False,
+    # Scratch of the fp8-cache SM90 prefill; None keeps fp8 caches on the generic path.
+    sm90_prefill_workspace: Optional[Sm90Fp8PrefillWorkspace] = None,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -127,6 +207,48 @@ def minimax_sparse_prefill(
     per request) is only consumed by the env-gated Gluon prefill path for
     sync-free scratch-page sizing; ``None`` disables that path.
     """
+    fp8_plan = None
+    if sm90_union_prefill:
+        fp8_plan = _sm90_prefill_route(
+            workspace=sm90_prefill_workspace,
+            q=q,
+            idx_q=idx_q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            idx_k_cache=idx_k_cache,
+            cached_topk_idx=cached_topk_idx,
+            disable_index_value=disable_index_value,
+            sink=sink,
+            idx_sink=idx_sink,
+            loc_mapping=loc_mapping,
+            use_msa=use_msa,
+            cu_seqlens=cu_seqlens,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            scales=(q_scale, k_scale, v_scale, idx_q_scale, idx_k_scale),
+        )
+    if fp8_plan is not None:
+        o, topk_idx = flash_prefill_union_tile_fp8_sm90(
+            q=q,
+            idx_q=idx_q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            idx_k_cache=idx_k_cache,
+            req_to_token=req_to_token,
+            slot_ids=slot_ids,
+            cu_seqlens=cu_seqlens,
+            seq_lens=seq_lens,
+            prefix_lens=prefix_lens,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            sm_scale=sm_scale if sm_scale is not None else q.shape[-1] ** -0.5,
+            scratch=sm90_prefill_workspace.scratch,
+            plan=fp8_plan,
+        )
+        if return_topk_idx:
+            return None, o, topk_idx
+        return None, o
+
     if cu_seqblocks_q is None or max_seqblock_q is None or all_seqblock_q is None:
         cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = get_cu_seqblocks(
             cu_seqlens, max_seqlen_q, block_size_q, block_size_k, seqlens_cpu
