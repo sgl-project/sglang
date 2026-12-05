@@ -43,6 +43,7 @@ from typing import (
     Union,
 )
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
@@ -1275,12 +1276,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
             if extend_position_info is None:
-                positions, ret.extend_start_loc = compute_position(
-                    model_runner.prefill_attention_backend_str,
-                    ret.extend_prefix_lens,
-                    ret.extend_seq_lens,
-                    ret.extend_num_tokens,
-                )
+                if ret.extend_seq_lens_cpu is not None and not (
+                    support_triton(model_runner.prefill_attention_backend_str)
+                    or _kernel_writes_metadata(device)
+                ):
+                    positions, ret.extend_start_loc = compute_position_host(
+                        ret.extend_prefix_lens_cpu, ret.extend_seq_lens_cpu, device
+                    )
+                else:
+                    positions, ret.extend_start_loc = compute_position(
+                        model_runner.prefill_attention_backend_str,
+                        ret.extend_prefix_lens,
+                        ret.extend_seq_lens,
+                        ret.extend_num_tokens,
+                    )
             else:
                 positions, ret.extend_start_loc, _ = extend_position_info
             if ret.positions is None:
@@ -2541,6 +2550,31 @@ def compute_position(
             extend_prefix_lens, extend_seq_lens, extend_seq_lens_sum
         )
     return positions, extend_start_loc
+
+
+def compute_position_host(
+    extend_prefix_lens: List[int], extend_seq_lens: List[int], device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``compute_position`` from the host copies of the lengths. Building the
+    positions on the host takes no device ops, and the pinned non-blocking copies
+    do not wait for the forward in flight."""
+    seq_lens = np.asarray(extend_seq_lens, dtype=np.int64)
+    extend_start_loc = np.zeros_like(seq_lens)
+    np.cumsum(seq_lens[:-1], out=extend_start_loc[1:])
+    positions = np.arange(int(seq_lens.sum()), dtype=np.int64) + np.repeat(
+        np.asarray(extend_prefix_lens, dtype=np.int64) - extend_start_loc, seq_lens
+    )
+    positions = torch.from_numpy(positions)
+    extend_start_loc = torch.from_numpy(extend_start_loc.astype(np.int32))
+    if is_pin_memory_available(device):
+        positions, extend_start_loc = (
+            positions.pin_memory(),
+            extend_start_loc.pin_memory(),
+        )
+    return (
+        positions.to(device, non_blocking=True),
+        extend_start_loc.to(device, non_blocking=True),
+    )
 
 
 def compute_position_torch(
