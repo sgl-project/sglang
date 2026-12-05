@@ -849,7 +849,7 @@ fn oversized_rid_is_rejected() {
 
 #[test]
 fn namespaced_rids_are_accepted_without_rewriting() {
-    for byte_len in [32, 128, 129, 200, MAX_RID_LEN] {
+    for byte_len in [32, 128, 129, 200, 257, 279, MAX_RID_LEN] {
         let public_id = format!("caller_namespace_{}", "x".repeat(byte_len - 17));
         assert_eq!(public_id.len(), byte_len);
         let mut req = generate_req(53, SamplingParams::default());
@@ -1563,10 +1563,12 @@ fn abort_while_in_mm_pool_then_server_fault_is_not_logged() {
 }
 
 /// The same for the tokenizer stage: an abort while the request is in the
-/// tokenizer pool drops it on return, before any scheduler submission.
+/// tokenizer pool drops it on return, before any scheduler submission, and
+/// `/v1/loads` never counts it as pushed.
 #[test]
 fn abort_while_in_tokenizer_pool_drops_on_return() {
     let (mut intake, tok_rx, _mm_rx, consumer, detok_rx) = make_intake_with_tokenizer(true);
+    let pushed = intake.to_scheduler_tx.pushed();
     let (tx, mut rx) = mpsc::channel(8);
     let mut req = generate_req(77, SamplingParams::default());
     req.sink = ResponseSink::Local(tx);
@@ -1596,6 +1598,7 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
     intake.drive(req);
     assert!(consumer.drain(16).is_empty(), "cancelled: never submitted");
     assert!(rx.try_recv().is_err(), "no frame for a client that left");
+    assert_eq!(pushed.get(), (0, 0), "cancelled: never counted");
 
     // The entry left with the return: a later request is unaffected.
     intake.drive(generate_req(78, SamplingParams::default()));
@@ -1604,6 +1607,7 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
         1,
         "an uncancelled request still queues"
     );
+    assert_eq!(pushed.get(), (1, 3), "counted with its three input ids");
 }
 
 /// A pre-tokenized multimodal request goes to the mm worker pool in `Encoding`
