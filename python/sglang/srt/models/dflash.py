@@ -274,18 +274,26 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    if lm_head.tp_size > 1 and lm_head.tp_size != get_parallel().tp_size:
+    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
+    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
+    replicated = isinstance(lm_head, nn.Embedding)
+    if (
+        not replicated
+        and lm_head.tp_size > 1
+        and lm_head.tp_size != get_parallel().tp_size
+    ):
         raise RuntimeError(
             "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
             "group other than the draft's; with dp attention, pass "
             "--enable-dp-lm-head."
         )
-    tp = lm_head.tp_size == 1
-    num_org = (
-        int(lm_head.org_vocab_size)
-        if tp
-        else int(lm_head.shard_indices.num_org_elements)
-    )
+    tp = replicated or lm_head.tp_size == 1
+    if replicated:
+        num_org = int(weight.shape[0])
+    elif tp:
+        num_org = int(lm_head.org_vocab_size)
+    else:
+        num_org = int(lm_head.shard_indices.num_org_elements)
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
     )
@@ -1301,21 +1309,31 @@ class DFlashDraftModel(nn.Module):
         # checkpoint weights are loaded.
         self.projector_type = draft_config.projector_type
         self.shift_label = draft_config.shift_label
+        self.corrector: Optional[nn.Module] = None
         self.prefix_gru: Optional[nn.GRU] = None
         self.embed_proj: Optional[nn.Sequential] = None
         if draft_config.is_domino:
-            assert draft_config.gru_hidden_dim is not None
             assert draft_config.emb_dim is not None
-            self.prefix_gru = nn.GRU(
-                input_size=hidden_size,
-                hidden_size=int(draft_config.gru_hidden_dim),
-                num_layers=1,
-                batch_first=True,
-                bias=False,
-            )
+            if draft_config.corrector is not None:
+                from sglang.srt.speculative.domino_corrector import TransformerCorrector
+
+                state_size = draft_config.corrector["d_model"]
+                self.corrector = TransformerCorrector(
+                    hidden_size, draft_config.corrector, rms_norm_eps
+                )
+            else:
+                state_size = draft_config.gru_hidden_dim
+                assert state_size is not None
+                self.prefix_gru = nn.GRU(
+                    input_size=hidden_size,
+                    hidden_size=state_size,
+                    num_layers=1,
+                    batch_first=True,
+                    bias=False,
+                )
             self.embed_proj = nn.Sequential(
                 nn.Linear(
-                    hidden_size + int(draft_config.gru_hidden_dim),
+                    hidden_size + state_size,
                     int(draft_config.emb_dim),
                     bias=False,
                 ),
@@ -1515,10 +1533,11 @@ class DFlashDraftModel(nn.Module):
                 return aliased_name
             return None
 
+        domino_weights = ("prefix_gru.", "corrector.", "embed_proj.")
         for name, loaded_weight in weights:
             unprefixed_name = name.removeprefix("model.")
             if self.projector_type != "domino" and unprefixed_name.startswith(
-                ("prefix_gru.", "embed_proj.")
+                domino_weights
             ):
                 raise ValueError(
                     "DFLASH checkpoint contains Domino projector weights but "
@@ -1579,7 +1598,7 @@ class DFlashDraftModel(nn.Module):
                             f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
-                if resolved_name.startswith(("prefix_gru.", "embed_proj.")) and tuple(
+                if resolved_name.startswith(domino_weights) and tuple(
                     loaded_weight.shape
                 ) != tuple(param.shape):
                     raise ValueError(
@@ -1592,12 +1611,7 @@ class DFlashDraftModel(nn.Module):
                 loaded_params.add(resolved_name)
 
         if self.projector_type == "domino":
-            required = {
-                "prefix_gru.weight_ih_l0",
-                "prefix_gru.weight_hh_l0",
-                "embed_proj.0.weight",
-                "embed_proj.2.weight",
-            }
+            required = {name for name in params_dict if name.startswith(domino_weights)}
             missing = required - loaded_params
             if missing:
                 raise ValueError(
@@ -1948,7 +1962,9 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
-        fused = self.merge_candidates_fused and _is_pow2_above_one(self.lm_head.tp_size)
+        fused = self.merge_candidates_fused and _is_pow2_above_one(
+            getattr(self.lm_head, "tp_size", 1)
+        )
         if fused:
             ids, vals, _ = candidate_topk(
                 hidden,
@@ -1964,6 +1980,10 @@ class DFlash2DraftModel(DFlashDraftModel):
             hidden, self.lm_head, self.candidate_selector.top_k
         )
         return ids, self._transform_unary_logits(vals)
+
+
+class DFlash2DominoDraftModel(DFlashDraftModel):
+    """DFlash backbone with a Domino conditional projection head."""
 
 
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):
@@ -1983,6 +2003,7 @@ EntryClass = [
     DFlashLagunaForCausalLM,
     MuseGlimmerAssistantModel,
     DFlash2DraftModel,
+    DFlash2DominoDraftModel,
     DFlash2BeamDraftModel,
     MiniMaxDFlash2DraftModel,
 ]
