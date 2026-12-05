@@ -1822,6 +1822,29 @@ class HybridFp8NvFp4Config(Fp8Config):
                     return super().get_quant_method(layer, prefix)
 
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+                # TRT-LLM's MXFP4 MoE ships SM100 cubins only.
+                if platform.is_sm90 or platform.is_sm120:
+                    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                        Mxfp4FlashinferCutlassMoEMethod,
+                    )
+                    from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+                        Mxfp4MarlinMoEMethod,
+                    )
+
+                    # CUTLASS needs 128-aligned widths (e.g. not 576 at TP4 without
+                    # EP); Marlin pads its tiles. FusedMoE pads TRT-LLM-configured
+                    # widths to 128 before create_weights.
+                    width = layer.intermediate_size_per_partition
+                    if layer.use_flashinfer_trtllm_moe:
+                        width = round_up(width, 128)
+                    if width % 128 != 0:
+                        return Mxfp4MarlinMoEMethod(Fp8MoEMethod(self), prefix=prefix)
+
+                    return Mxfp4FlashinferCutlassMoEMethod(
+                        Fp8MoEMethod(self), prefix=prefix
+                    )
+
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
                 )
