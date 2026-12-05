@@ -372,49 +372,26 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 )
                 self.assertEqual(layer.w2_weight.shape[2], size // 2)
 
-    def test_unrequested_cutlass_refuses_unequal_gate_up_global_scales(self):
-        """flashinfer_cutlass applies one global weight scale per expert to
-        both halves of w13, so on a CUTLASS backend the user did not pass
-        (auto, or flashinfer_cutlass the server args resolved) a layer whose
-        w1 and w3 scales differ stops before any weight is touched; equal
-        scales and an explicit flashinfer_cutlass go on to weight prep."""
+    def test_cutlass_takes_unequal_gate_up_global_scales(self):
+        """flashinfer_cutlass weight prep folds w1 and w3 onto one global
+        scale per expert, so a layer whose w1 and w3 scales differ goes on to
+        weight prep whether or not the user passed the CUTLASS backend."""
         cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
-        for live, explicitly_set, unequal, raises in (
-            (MoeRunnerBackend.AUTO, False, True, True),
-            (cutlass, False, True, True),
-            (MoeRunnerBackend.AUTO, False, False, False),
-            (cutlass, False, False, False),
-            (cutlass, True, True, False),
+        for live, explicitly_set in (
+            (MoeRunnerBackend.AUTO, False),
+            (cutlass, False),
+            (cutlass, True),
         ):
-            with self.subTest(
-                live=live.value, explicitly_set=explicitly_set, unequal=unequal
-            ):
+            with self.subTest(live=live.value, explicitly_set=explicitly_set):
                 method, layer = _create_layer(
                     live,
                     intermediate_size_per_partition=128,
                     explicitly_set=explicitly_set,
                 )
-                for param in layer.parameters():
-                    param.data.copy_(torch.arange(param.numel()).view(param.shape))
                 layer.w13_weight_scale_2.data.fill_(0.5)
-                if unequal:
-                    layer.w13_weight_scale_2.data[2, 1] = 0.25
-                before = {
-                    name: param.detach().clone()
-                    for name, param in layer.named_parameters()
-                }
-                if raises:
-                    with self.assertRaisesRegex(
-                        ValueError, r"^1 of 4 local experts have different w1 and w3"
-                    ):
-                        _process_until_weight_prep(method, layer)
-                    after = dict(layer.named_parameters())
-                    self.assertEqual(after.keys(), before.keys())
-                    for name, value in before.items():
-                        self.assertTrue(torch.equal(after[name], value), name)
-                else:
-                    with self.assertRaises(_ReachedWeightPrep):
-                        _process_until_weight_prep(method, layer)
+                layer.w13_weight_scale_2.data[2, 1] = 0.25
+                with self.assertRaises(_ReachedWeightPrep):
+                    _process_until_weight_prep(method, layer)
 
 
 if __name__ == "__main__":
