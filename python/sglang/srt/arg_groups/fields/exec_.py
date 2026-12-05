@@ -626,7 +626,7 @@ class ExecMamba(msgspec.Struct):
     ] = 2
     enable_mamba_cache_stochastic_rounding: A[
         bool,
-        "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
+        "Enable stochastic rounding when writing Mamba SSM cache states. Requires a model with Mamba/Mamba2 SSM layers (--mamba-ssm-dtype float16) or GDN layers (--mamba-ssm-dtype float16 or bfloat16, Triton GDN kernels), and CUDA. For Mamba2 with --mamba-backend triton, requires SM100.",
     ] = False
     mamba_cache_philox_rounds: A[
         int,

@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
 )
 from sglang.srt.configs.hybrid_arch import (
+    SHORT_CONV_CONFIGS,
     glm5_next_config,
     hybrid_gdn_config,
     hybrid_lightning_config,
@@ -591,22 +592,11 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 logger.info("Using QSA for sparse full-attention layers.")
                 full_attn_backend = QwenSparseAttnBackend(runner)
         elif mamba2_config(runner.model_config) is not None:
-            from sglang.srt.configs.lfm2 import Lfm2Config
-            from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
-            from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
-            from sglang.srt.configs.zaya import ZayaConfig
-
             # Short-conv hybrids (ZAYA1 CCA, LFM2 short conv) share a conv-state
             # sidecar that owns the per-request state plumbing and is invoked by
             # the model via conv_state_metadata (never as a full-vs-linear
             # alternative). Other mamba2 models keep the full Mamba2 SSM backend.
-            short_conv_cfgs = (
-                ZayaConfig,
-                Lfm2Config,
-                Lfm2MoeConfig,
-                Lfm2VlConfig,
-            )
-            if isinstance(mamba2_config(runner.model_config), short_conv_cfgs):
+            if isinstance(mamba2_config(runner.model_config), SHORT_CONV_CONFIGS):
                 if is_npu():
                     # The model conv layers call
                     # get_attn_backend().conv_state_metadata() unconditionally,

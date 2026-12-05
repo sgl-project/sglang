@@ -112,6 +112,7 @@ from sglang.srt.arg_groups.validation_hook import (
     validate_device_lora_backend,
 )
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.configs.nemotron_h import NemotronHConfig
 from sglang.srt.entrypoints.sidecar import (
     SGLANG_GRPC_ENDPOINT_ENV,
     Sidecar,
@@ -1653,6 +1654,11 @@ class TestMambaCacheStochasticRounding(unittest.TestCase):
             mamba_ssm_dtype="float16",
             mamba_backend="triton",
             enable_mamba_cache_stochastic_rounding=True,
+        )
+        # The SM100 requirement applies to models with Mamba2 layers.
+        server_args._model_config = SimpleNamespace(
+            hf_config=NemotronHConfig(architectures=["NemotronHForCausalLM"]),
+            is_draft_model=False,
         )
 
         with self.assertRaisesRegex(ValueError, "requires SM100"):

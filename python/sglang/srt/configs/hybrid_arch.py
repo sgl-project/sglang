@@ -68,6 +68,11 @@ def linear_state_dtype(model_config: ModelConfig) -> torch.dtype:
     return mamba2_state_dtype(hybrid_gdn_config(model_config)).temporal
 
 
+# Short-conv hybrids (ZAYA1 CCA, LFM2 short conv). mamba2_config returns them
+# for their conv-state pool, but they keep no SSM temporal state.
+SHORT_CONV_CONFIGS = (ZayaConfig, Lfm2Config, Lfm2MoeConfig, Lfm2VlConfig)
+
+
 def mamba2_config(model_config: ModelConfig):
     config = model_config.hf_config
     if isinstance(config, NemotronHConfig) and model_config.is_draft_model:

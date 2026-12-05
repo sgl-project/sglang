@@ -6,12 +6,53 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+from sglang.srt.configs.hybrid_arch import (
+    SHORT_CONV_CONFIGS,
+    hybrid_gdn_config,
+    mamba2_config,
+)
+from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+from sglang.srt.configs.jet_vlm import JetVLMConfig
+from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _sr_state_layers(model_config: Any) -> tuple[bool, bool]:
+    """(has_mamba2, has_gdn): whether the model has Mamba/Mamba2 SSM layers or
+    GDN layers whose state stores honour stochastic rounding."""
+    mamba2 = mamba2_config(model_config)
+    # Short-conv hybrids keep no SSM state.
+    has_mamba2 = mamba2 is not None and not isinstance(mamba2, SHORT_CONV_CONFIGS)
+    # Imported here: the selection module pulls in the attention package.
+    from sglang.srt.layers.attention.linear.selection import (
+        GDN_ATTN_BACKEND_CLASS,
+        backend_builds_gdn_dispatcher,
+    )
+
+    gdn = hybrid_gdn_config(model_config)
+    backend_class_name = GDN_ATTN_BACKEND_CLASS
+    if gdn is None:
+        # Models registered with a linear-attention backend; GigaChat3.5 /
+        # GigaChat4 use the GDN backend.
+        registered = get_linear_attn_config(model_config.hf_config)
+        if registered is not None:
+            backend_class_name = registered[0].backend_class_name
+            gdn = registered[1]
+    # The SR store is in the kernels of the in-tree GDN dispatcher: a backend
+    # that does not build it (another family, a platform replacement, a
+    # subclass with its own dispatcher) does not run it. JetBlock layers call
+    # the GDN kernels directly, without the SR arguments.
+    has_gdn = (
+        gdn is not None
+        and not isinstance(gdn, (JetNemotronConfig, JetVLMConfig))
+        and backend_builds_gdn_dispatcher(backend_class_name)
+    )
+    return has_mamba2, has_gdn
 
 
 def handle_mamba_backend(server_args: Any):
@@ -42,8 +83,18 @@ def handle_mamba_backend(server_args: Any):
                 "supported on NVIDIA CUDA platforms. Disable "
                 "--enable-mamba-cache-stochastic-rounding on this platform."
             )
+        # Only Mamba/Mamba2 SSM layers (selective-state-update kernels) and GDN
+        # layers (Triton GDN kernels) read the flag. KDA, lightning and other
+        # linear-attention states, and attention-only models, would silently
+        # round to nearest.
+        model_config = model_config_of(server_args)
+        has_mamba2, has_gdn = _sr_state_layers(model_config)
+        arch = model_config.hf_config.architectures[0]
+        # --mamba-backend selects the Mamba2 SSM kernels only. The GDN state
+        # store is a Triton kernel of its own that does not need SM100.
         if (
-            cfg.mamba_ssm_dtype == "float16"
+            has_mamba2
+            and cfg.mamba_ssm_dtype == "float16"
             and cfg.mamba_backend == "triton"
             and not get_platform().is_sm100
         ):
@@ -53,6 +104,22 @@ def handle_mamba_backend(server_args: Any):
                 "because it uses the cvt.rs.f16x2.f32 PTX instruction. On "
                 "H100/SM90, run with --mamba-backend flashinfer "
                 "--mamba-ssm-dtype float16, or disable "
+                "--enable-mamba-cache-stochastic-rounding."
+            )
+        if not (has_mamba2 or has_gdn):
+            raise ValueError(
+                "Stochastic rounding for the Mamba SSM cache only applies to "
+                "Mamba/Mamba2 SSM layers and to GDN layers run by the GDN "
+                f"kernels, and {arch} has neither (KDA, lightning, short-conv, "
+                "JetBlock and other linear-attention states, and GDN layers "
+                "under a replaced attention backend, are rounded to nearest). "
+                "Disable --enable-mamba-cache-stochastic-rounding."
+            )
+        if cfg.mamba_ssm_dtype == "bfloat16" and not has_gdn:
+            raise ValueError(
+                "Stochastic rounding with --mamba-ssm-dtype bfloat16 is only "
+                f"supported for GDN layers, and {arch} has none. Use "
+                "--mamba-ssm-dtype float16 or disable "
                 "--enable-mamba-cache-stochastic-rounding."
             )
 
