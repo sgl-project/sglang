@@ -52,6 +52,8 @@ def _make_owner(with_stream: bool):
         _bfa_alt_stream=torch.cuda.Stream() if with_stream else None,
         _bfa_bs_limit=128 if with_stream else 0,
         _bfa_side_tgv_m_ranges=None,
+        # ROCm: the whole-in-proj GEMM declined (SGLANG_ROCM_K3_FUSE_KDA_INPROJ off)
+        _qkvgbfa_sizes=None,
     )
     return owner
 
@@ -161,6 +163,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             _gate_alt_stream=torch.cuda.Stream(),
             _gate_bs_limit=128,
             g_proj=lambda value: (project(value, gate_weight), None),
+            front_output_gate=None,
         )
 
         def forward():
@@ -280,6 +283,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                     f_b_proj=module(8),
                     _bfa_w=None,
                     _bfa_f_b_w=None,
+                    _merge_kda_inproj_weights_hip=lambda: False,
                 )
 
                 def update():
@@ -347,6 +351,8 @@ class TestKimiK3BfaOverlap(CustomTestCase):
 
     def test_fused_decode_reload_preserves_buffers(self):
         """Captured KDA static tensors must observe subsequent weight loads."""
+        if torch.version.hip:
+            self.skipTest("arms the CUDA fused KDA decode kernel")
 
         def ones(*shape):
             return torch.ones(*shape, device="cuda", dtype=torch.float32)
