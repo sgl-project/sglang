@@ -884,6 +884,8 @@ def causal_conv1d_fn(
     output_split_tail: int = 0,
     **kwargs,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+    if output_split_tail:
+        kwargs["output_split_tail"] = output_split_tail
     return _CAUSAL_CONV1D_OP(
         x,
         weight,
@@ -898,7 +900,6 @@ def causal_conv1d_fn(
         validate_data=validate_data,
         block_table=block_table,
         output_split_size=output_split_size,
-        **({"output_split_tail": output_split_tail} if output_split_tail else {}),
         **kwargs,
     )
 
