@@ -31,7 +31,7 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=36, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=36, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=50, stage="base-b", runner_config="1-gpu-large")
 
 _cuda_major = int(torch.version.cuda.split(".")[0]) if torch.version.cuda else 0
 _sm_major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
@@ -414,6 +414,180 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
                 ),
             ],
         )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and is_flashinfer_available() and _sm_major == 9,
+    "FlashInfer GDN verify on an SM90 state pool",
+)
+class TestFlashInferGDNVerifyStateDtype(CustomTestCase):
+    """FlashInfer target verify on SM90 must accept a bf16 or fp32 state pool and
+    match the Triton verify on live lanes: outputs, intermediate states and an
+    untouched pool, including padded (-1) lanes, batches padded past the
+    pool-scoped workspace, PP-stable rows and CUDA graph replay."""
+
+    NUM_K_HEADS = 4
+    # Below and above the B * HV >= 128 switch to FlashInfer's wide-vector kernel.
+    NUM_V_HEADS = 8
+    HEAD_DIM = 128
+    DRAFT_TOKENS = 4
+
+    def _case(self, *, live_slots, num_rows, state_dtype, stable_rows=False):
+        """A verify batch whose lane i runs pool slot live_slots[i] (-1 pads)."""
+        torch.manual_seed(len(live_slots) * 7 + num_rows)
+        batch_size = len(live_slots)
+        num_tokens = batch_size * self.DRAFT_TOKENS
+        H, HV, D = self.NUM_K_HEADS, self.NUM_V_HEADS, self.HEAD_DIM
+        num_slots = max(live_slots) + 2
+        cache_indices = torch.tensor(live_slots, dtype=torch.int32, device="cuda")
+        live = cache_indices >= 0
+        if stable_rows:
+            # Each live lane owns a request row; padded lanes share the last row.
+            rows = torch.randperm(num_rows - 1, device="cuda")[:batch_size]
+            row_indices = torch.where(live, rows, num_rows - 1).to(torch.int32)
+        else:
+            row_indices = (
+                torch.arange(batch_size, device="cuda")
+                .clamp(max=num_rows - 1)
+                .to(torch.int32)
+            )
+        return dict(
+            A_log=torch.rand(HV, device="cuda").mul(3).add(0.5).log(),
+            dt_bias=torch.randn(HV, device="cuda").to(torch.bfloat16),
+            q=torch.randn(1, num_tokens, H, D, device="cuda", dtype=torch.bfloat16),
+            k=torch.randn(1, num_tokens, H, D, device="cuda", dtype=torch.bfloat16),
+            v=torch.randn(1, num_tokens, HV, D, device="cuda", dtype=torch.bfloat16),
+            a=torch.randn(num_tokens, HV, device="cuda", dtype=torch.bfloat16),
+            b=torch.randn(num_tokens, HV, device="cuda", dtype=torch.bfloat16),
+            ssm_states=(torch.randn(num_slots, HV, D, D, device="cuda") * 0.05).to(
+                state_dtype
+            ),
+            cache_indices=cache_indices,
+            query_start_loc=torch.arange(
+                0,
+                num_tokens + 1,
+                self.DRAFT_TOKENS,
+                dtype=torch.int32,
+                device="cuda",
+            ),
+            intermediate_states_buffer=torch.zeros(
+                num_rows,
+                self.DRAFT_TOKENS,
+                HV,
+                D,
+                D,
+                device="cuda",
+                dtype=state_dtype,
+            ),
+            intermediate_state_indices=row_indices,
+            cache_steps=self.DRAFT_TOKENS,
+            retrieve_parent_token=None,
+        ), live
+
+    def _verify(self, kernel, inputs, **kwargs):
+        args = dict(inputs)
+        args["ssm_states"] = inputs["ssm_states"].clone()
+        args["intermediate_states_buffer"] = inputs[
+            "intermediate_states_buffer"
+        ].clone()
+        output = kernel.target_verify(**args, **kwargs)
+        torch.testing.assert_close(
+            args["ssm_states"], inputs["ssm_states"], rtol=0, atol=0
+        )
+        return output, args["intermediate_states_buffer"]
+
+    def _assert_matches_triton(self, inputs, live, stable_rows):
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            FlashInferGDNKernel,
+        )
+
+        output, states = self._verify(
+            FlashInferGDNKernel(), inputs, stable_rows=stable_rows
+        )
+        ref_output, ref_states = self._verify(TritonGDNKernel(), inputs)
+        lanes = live.nonzero().flatten()
+        token_mask = live.repeat_interleave(self.DRAFT_TOKENS)
+        torch.testing.assert_close(
+            output[0, token_mask], ref_output[0, token_mask], rtol=1e-2, atol=1e-4
+        )
+        rows = inputs["intermediate_state_indices"][lanes].long()
+        torch.testing.assert_close(
+            states[rows].float(), ref_states[rows].float(), rtol=1e-2, atol=2e-3
+        )
+        return output, states
+
+    def test_verify_matches_triton_for_bf16_and_fp32_pools(self):
+        cases = (
+            # B * HV = 40 runs FlashInfer's ILP kernel; the batch fits the rows.
+            (
+                "padded_lanes",
+                [3, -1, 0, 5, -1],
+                7,
+                False,
+                (torch.bfloat16, torch.float32),
+            ),
+            # B * HV = 160 runs the wide-vector kernel; the padded batch is
+            # longer than the pool-scoped rows, which the fp32 kernel rejects.
+            (
+                "padded_past_rows",
+                list(range(1, 13)) + [-1] * 8,
+                14,
+                False,
+                (torch.bfloat16,),
+            ),
+            (
+                "stable_rows",
+                [4, 1, -1, 6, -1],
+                9,
+                True,
+                (torch.bfloat16, torch.float32),
+            ),
+        )
+        for name, live_slots, num_rows, stable_rows, dtypes in cases:
+            for state_dtype in dtypes:
+                with self.subTest(case=name, state_dtype=state_dtype):
+                    inputs, live = self._case(
+                        live_slots=live_slots,
+                        num_rows=num_rows,
+                        state_dtype=state_dtype,
+                        stable_rows=stable_rows,
+                    )
+                    self._assert_matches_triton(inputs, live, stable_rows)
+
+    def test_bf16_verify_replays_under_cuda_graph(self):
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            FlashInferGDNKernel,
+        )
+
+        kernel = FlashInferGDNKernel()
+        inputs, live = self._case(
+            live_slots=list(range(1, 13)) + [-1] * 8,
+            num_rows=14,
+            state_dtype=torch.bfloat16,
+        )
+        static = dict(inputs)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                kernel.target_verify(**static)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_output = kernel.target_verify(**static)
+
+        for name in ("q", "k", "v", "a", "b"):
+            static[name].copy_(torch.randn_like(static[name]))
+        static["intermediate_states_buffer"].zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        replayed_states = static["intermediate_states_buffer"].clone()
+        eager_output, eager_states = self._verify(kernel, static)
+        token_mask = live.repeat_interleave(self.DRAFT_TOKENS)
+        torch.testing.assert_close(
+            graph_output[0, token_mask], eager_output[0, token_mask], rtol=0, atol=0
+        )
+        torch.testing.assert_close(replayed_states, eager_states, rtol=0, atol=0)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "the prewarm runs on a CUDA stream")

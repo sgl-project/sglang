@@ -35,7 +35,44 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     kernel._aligned_parameter_cache = {}
     kernel._verify_intermediate_buffers = {}
     kernel._alignment_fallback_warned = False
+    kernel._mtp_fp32_fn = None
+    kernel._mtp_bf16_fn = None
     return kernel
+
+
+def _make_kernel_with_fake_mtp(sm_major: int, calls: list) -> FlashInferGDNKernel:
+    """A real __init__ on `sm_major`, with fakes that keep FlashInfer's
+    state-dtype and workspace assertions for its two MTP entry points."""
+
+    def fp32_mtp(**kwargs):
+        calls.append("fp32")
+        assert kwargs["initial_state"].dtype == torch.float32
+        workspace = kwargs["intermediate_states_buffer"]
+        assert workspace.dtype == torch.float32
+        assert workspace.shape[0] >= kwargs["q"].shape[0]
+        workspace[: kwargs["q"].shape[0]].fill_(1)
+        return torch.zeros_like(kwargs["v"]), kwargs["initial_state"]
+
+    def bf16_mtp(**kwargs):
+        calls.append("bf16")
+        assert kwargs["initial_state_source"].dtype == torch.bfloat16
+        assert kwargs["A_log"].dtype == torch.float32
+        workspace = kwargs["intermediate_states_buffer"]
+        assert workspace.dtype == torch.bfloat16
+        assert workspace.shape[0] == kwargs["q"].shape[0]
+        workspace.fill_(1)
+        return torch.zeros_like(kwargs["v"])
+
+    loader = (True, object(), fp32_mtp, object(), bf16_mtp)
+    with (
+        mock.patch(
+            "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer."
+            "_get_flashinfer_gdn_kernels",
+            return_value=loader,
+        ),
+        mock.patch("torch.cuda.get_device_capability", return_value=(sm_major, 0)),
+    ):
+        return FlashInferGDNKernel()
 
 
 class TestFlashInferGDNAlignment(unittest.TestCase):
@@ -299,7 +336,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
                 workspace[row].fill_(row + 1)
             return torch.zeros_like(kwargs["v"]), None
 
-        kernel._mtp_fn = fake_mtp
+        kernel._mtp_bf16_fn = fake_mtp
         workspace = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
 
         def run_once():
@@ -342,7 +379,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
             captured.update(kwargs)
             return torch.zeros_like(kwargs["v"]), None
 
-        kernel._mtp_fn = fake_mtp
+        kernel._mtp_bf16_fn = fake_mtp
         result = kernel.target_verify(
             torch.zeros(8),
             torch.zeros(8, dtype=torch.bfloat16),
@@ -380,7 +417,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
             scratch.fill_(call_value)
             return torch.zeros_like(kwargs["v"]), None
 
-        kernel._mtp_fn = fake_mtp
+        kernel._mtp_bf16_fn = fake_mtp
 
         def run(pool):
             kernel.target_verify(
@@ -408,6 +445,46 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         self.assertEqual(captured_ptrs[0], captured_ptrs[1])
         torch.testing.assert_close(first_pool, torch.ones_like(first_pool))
         torch.testing.assert_close(second_pool, torch.full_like(second_pool, 2))
+
+    def test_mtp_verify_runs_the_kernel_for_the_pool_state_dtype(self):
+        """FlashInfer verify must run the MTP kernel matching the state pool
+        dtype on SM90 as on SM100; a bf16 pool on SM90 used to reach the
+        fp32-only kernel and assert during CUDA graph capture."""
+        cases = (
+            (9, torch.bfloat16, "bf16"),
+            (9, torch.float32, "fp32"),
+            (10, torch.bfloat16, "bf16"),
+        )
+        for sm_major, state_dtype, expected_kernel in cases:
+            with self.subTest(sm_major=sm_major, state_dtype=state_dtype):
+                calls = []
+                kernel = _make_kernel_with_fake_mtp(sm_major, calls)
+                # A pool-scoped buffer with one more row than the batch; the last
+                # row belongs to no lane and must stay untouched.
+                workspace = torch.zeros((3, 2, 8, 4, 4), dtype=state_dtype)
+                result = kernel.target_verify(
+                    torch.zeros(8),
+                    torch.zeros(8, dtype=torch.bfloat16),
+                    torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
+                    torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
+                    torch.empty(1, 4, 8, 4, dtype=torch.bfloat16),
+                    torch.empty(1, 4, 8, dtype=torch.bfloat16),
+                    torch.empty(1, 4, 8, dtype=torch.bfloat16),
+                    ssm_states=torch.zeros(2, 8, 4, 4, dtype=state_dtype),
+                    cache_indices=torch.tensor([1, -1], dtype=torch.int32),
+                    query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+                    intermediate_states_buffer=workspace,
+                    intermediate_state_indices=torch.arange(3, dtype=torch.int32),
+                    cache_steps=2,
+                    retrieve_parent_token=None,
+                )
+
+                self.assertEqual(calls, [expected_kernel])
+                self.assertEqual(result.shape, (1, 4, 8, 4))
+                torch.testing.assert_close(
+                    workspace[:2], torch.ones_like(workspace[:2])
+                )
+                self.assertEqual(torch.count_nonzero(workspace[2]).item(), 0)
 
 
 if __name__ == "__main__":

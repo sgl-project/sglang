@@ -446,8 +446,6 @@ class GDNKernelDispatcher:
         # Verify kernel. An explicitly configured verify backend wins; the
         # historical auto rule (FlashInfer when the selected FlashInfer kernel
         # supports MTP verify) only applies when no explicit choice was made.
-        # SM90 FlashInfer verify requires a fp32 SSM state, so e.g.
-        # --mamba-ssm-dtype bfloat16 setups must be able to force Triton here.
         self.verify_kernel_is_aiter = False
         self.verify_conv_update = causal_conv1d_update
         if verify_backend is not None and verify_backend.is_triton():
