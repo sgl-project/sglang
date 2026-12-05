@@ -517,6 +517,10 @@ class Flux3ActionTextEncodingStage(PipelineStage):
             for name in ("text_encoder", "transformer")
         ]
 
+    def release_workspaces(self) -> None:
+        self._contexts.clear()
+        self._cached_tokens = 0
+
     def _encode(self, captions: list[str], device: torch.device) -> dict:
         with self.use_declared_component(
             component_name="text_encoder", module=self.text_encoder
@@ -608,6 +612,9 @@ class Flux3ActionObservationEncodingStage(PipelineStage):
             enabled=use_cuda_graph,
             max_entries=config.cuda_graph_max_entries,
         )
+
+    def release_cuda_graphs(self) -> None:
+        self._graph.clear()
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
@@ -720,6 +727,9 @@ class Flux3ActionDenoisingStage(PipelineStage):
             enabled=use_cuda_graph,
             max_entries=config.cuda_graph_max_entries,
         )
+
+    def release_cuda_graphs(self) -> None:
+        self._graph.clear()
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
