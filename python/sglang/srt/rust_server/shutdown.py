@@ -33,8 +33,15 @@ listener has closed (``RustServer.on_drain_rows``). Rust mode also forces
 the other DP groups (``DPShutdownVote``), so every rank on every node leaves
 the event loop at the same step.
 
-A launcher that got no SIGTERM (another node's, or one scheduler's own, began
-the drain) treats its first scheduler exiting 0 as that gang shutdown: it
+An administrative native Shutdown RPC can begin the listener drain without
+a SIGTERM in the launcher. A drain-ended datagram from a registered listener
+process, authenticated with Linux SCM_CREDENTIALS, adopts that shutdown and
+starts the same scheduler-exit bound. The launcher exits with EX_TEMPFAIL (75)
+if the RPC was accepted but its clean drain or clean scheduler exit was not
+confirmed. Ordinary SIGTERM retains its previous exit semantics.
+
+If the launcher receives neither SIGTERM nor a trusted listener notification,
+it treats its first scheduler exiting 0 as a gang shutdown: it
 stops its subprocess watchdog and bounds the other schedulers by the same
 exit bound. A crashed scheduler exits non-zero after sending SIGQUIT to this
 process, whose handler kills the process tree; with a
@@ -53,6 +60,7 @@ import multiprocessing.connection
 import os
 import signal
 import socket
+import struct
 import time
 from typing import Any, List, Optional
 
@@ -62,6 +70,7 @@ logger = logging.getLogger(__name__)
 
 # How often the wait re-checks for a SIGTERM.
 _POLL_SECS = 1.0
+_UCRED = struct.Struct("iII")
 # How long the killed schedulers get to be reaped: Python's drain reaps them
 # through ``kill_process_tree``, whose default ``wait_timeout`` this is.
 _REAP_TIMEOUT_SECS = 60
@@ -84,7 +93,12 @@ class RustServerSigtermDrain:
         self._subprocess_watchdog = subprocess_watchdog
         self._sigterm_received = False
         self._drain_ended = False
+        self._adopted_listener_drain = False
+        self._rpc_requested = False
+        self._rpc_drained = False
+        self._rpc_unconfirmed = False
         self._notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._notify.bind("\0" + notify_name)
         self._notify.setblocking(False)
 
@@ -109,12 +123,50 @@ class RustServerSigtermDrain:
             self._subprocess_watchdog.stop()
 
     def _poll_notify(self) -> None:
-        # The abstract socket has no permissions: any local process can send
-        # to it, so a datagram counts only once this process got SIGTERM.
+        # The abstract socket has no permissions. Without our own SIGTERM,
+        # trust only a kernel-authenticated registered listener, never a
+        # caller-supplied PID or an arbitrary same-UID local sender.
         try:
-            while self._notify.recv(64):
-                if self._sigterm_received:
-                    self._drain_ended = True
+            while True:
+                data, ancillary, flags, _ = self._notify.recvmsg(
+                    64, socket.CMSG_SPACE(_UCRED.size)
+                )
+                if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                    continue
+                if data not in (
+                    b"drained",
+                    b"rpc-started",
+                    b"rpc-drained",
+                    b"rpc-unconfirmed",
+                ):
+                    continue
+                # The legacy SIGTERM completion hint never proves an RPC outcome.
+                if data != b"drained" or not self._sigterm_received:
+                    sender_pid = next(
+                        (
+                            _UCRED.unpack(value)[0]
+                            for level, kind, value in ancillary
+                            if level == socket.SOL_SOCKET
+                            and kind == socket.SCM_CREDENTIALS
+                            and len(value) == _UCRED.size
+                        ),
+                        None,
+                    )
+                    if sender_pid is None or not any(
+                        proc.pid == sender_pid for proc in self._listener_procs
+                    ):
+                        continue
+                if data == b"rpc-started":
+                    self._rpc_requested = True
+                    continue
+                if data == b"rpc-drained":
+                    self._rpc_drained = True
+                elif data == b"rpc-unconfirmed":
+                    self._rpc_unconfirmed = True
+                if not self._sigterm_received:
+                    self._adopted_listener_drain = True
+                    self._on_sigterm()
+                self._drain_ended = True
         except BlockingIOError:
             pass
 
@@ -133,10 +185,15 @@ class RustServerSigtermDrain:
             self._poll_notify()
             if self._sigterm_received and not announced:
                 announced = True
-                logger.warning(
-                    "SIGTERM received. Draining requests and shutting down... "
-                    "(forwarded to the Rust listeners)"
-                )
+                if self._adopted_listener_drain:
+                    logger.warning(
+                        "Rust listener finished draining. Shutting down schedulers."
+                    )
+                else:
+                    logger.warning(
+                        "SIGTERM received. Draining requests and shutting down... "
+                        "(forwarded to the Rust listeners)"
+                    )
             if (
                 exit_deadline is None
                 and self._sigterm_received
@@ -192,11 +249,20 @@ class RustServerSigtermDrain:
                     )
                     logger.error(message)
                     raise RuntimeError(message)
-                return
+                break
             multiprocessing.connection.wait(
                 [proc.sentinel for proc in alive] + [self._notify],
                 timeout=_POLL_SECS,
             )
+        # The last scheduler may exit before wait() wakes for its datagram.
+        self._poll_notify()
+        if self._rpc_requested and (
+            not self._rpc_drained
+            or self._rpc_unconfirmed
+            or any(proc.exitcode != 0 for proc in procs)
+        ):
+            logger.error("Native Shutdown exited without a confirmed clean drain")
+            raise SystemExit(os.EX_TEMPFAIL)
         log = logger.info if self._sigterm_received else logger.error
         for proc in procs:
             log(f"Scheduler {proc.pid} terminated with {proc.exitcode}")

@@ -84,7 +84,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_watermark_config,
     )
 
-    # Before any hook reads admin_api_key (the gRPC check in handle_grpc_args).
     run_hook(handle_admin_api_key_env, server_args)
     run_hook(handle_return_hidden_states_mode, server_args)
     run_hook(handle_media_url_security, server_args)

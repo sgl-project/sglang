@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -64,6 +65,27 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def supports_pd_shutdown_drain() -> bool:
+    """Require the native RPC opt-in, gRPC address, admin key and a supported
+    topology with a local transfer-quiescence proof. Other engines retain
+    the existing in-flight-only SIGTERM drain.
+    """
+    parallel = get_parallel()
+    return (
+        envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.get()
+        and get_serving().grpc_port is not None
+        and bool(get_serving().admin_api_key)
+        and get_disagg().disaggregation_mode in ("prefill", "decode")
+        and parallel.nnodes == 1
+        and parallel.tp_size == 1
+        and parallel.pp_size == 1
+        and parallel.num_dp_ranks == 1
+        and not get_disagg().enable_pd_role_switch
+        and get_disagg().disaggregation_transfer_backend == "mooncake"
+        and envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+    )
+
+
 def _build_server_args(
     scheduler: Scheduler,
     *,
@@ -94,11 +116,24 @@ def _build_server_args(
         "prefill": ext.DisaggregationMode.Prefill,
         "decode": ext.DisaggregationMode.Decode,
     }[get_disagg().disaggregation_mode]
+    pd_shutdown = supports_pd_shutdown_drain()
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
         "node_rank": get_parallel().node_rank,
         "nnodes": get_parallel().nnodes,
         "dp_size": get_parallel().num_dp_ranks,
+        "tp_size": get_parallel().tp_size,
+        "pp_size": get_parallel().pp_size,
+        # A role must allow its deferred KV transfers their configured release window.
+        "pd_quiescence_timeout_ms": (
+            math.ceil(
+                envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+                * 1000
+            )
+            if pd_shutdown
+            else None
+        ),
+        "pd_shutdown_supported": pd_shutdown,
         "dp_rank": select_kv_publisher_dp_rank(
             get_parallel().attn_dp_size,
             get_parallel().attn_dp_rank,
@@ -167,6 +202,7 @@ def _build_server_args(
         ),
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
+        native_shutdown_enabled=envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.get(),
         api_key=get_serving().api_key,
         admin_api_key=get_serving().admin_api_key,
         log_level=get_observability().log_level,

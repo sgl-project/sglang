@@ -295,24 +295,37 @@ impl Server {
 
     /// Non-blocking drain of the to_scheduler channel: one [`IngressRequest`]
     /// per request, its buffers moved out of Rust rather than copied (see the
-    /// type docs for the layout).
+    /// type docs for the layout). A nonempty poll invalidates the scheduler
+    /// idle report while popped generations still hold their pipeline guards.
     #[pyo3(signature = (max = 256))]
     pub fn recv_requests(&self, py: Python<'_>, max: usize) -> PyResult<Vec<IngressRequest>> {
-        self.rt
-            .to_scheduler_rx
-            .drain(max)
+        Ok(self.recv_requests_with_idle_report(py, max)?.0)
+    }
+
+    /// Return the last reported idle value during an active P/D drain. Other
+    /// polls return None and need no scheduler-idle check.
+    pub fn recv_requests_with_idle_report(
+        &self,
+        py: Python<'_>,
+        max: usize,
+    ) -> PyResult<(Vec<IngressRequest>, Option<bool>)> {
+        let (requests, previous_idle) = self.rt.recv_requests(max);
+        let requests = requests
             .into_iter()
             .map(|req| {
+                let crate::message::request::SchedulerRequest {
+                    header, buffers, ..
+                } = req;
                 Ok(IngressRequest {
-                    header: PyBytes::new(py, &req.header).unbind(),
-                    buffers: req
-                        .buffers
+                    header: PyBytes::new(py, &header).unbind(),
+                    buffers: buffers
                         .into_iter()
                         .map(|b| buffer_to_py(py, b))
                         .collect::<PyResult<_>>()?,
                 })
             })
-            .collect()
+            .collect::<PyResult<_>>()?;
+        Ok((requests, previous_idle))
     }
 
     /// Park up to `timeout_ms` for an incoming request so the idle scheduler loop
@@ -422,6 +435,12 @@ impl Server {
     #[pyo3(signature = (force = false))]
     pub fn begin_drain(&self, force: bool) {
         self.rt.begin_drain(force);
+    }
+
+    /// Prefill/Decode scheduler quiescence for the drain's pre-close gate.
+    /// Unified serving ignores this.
+    pub fn report_scheduler_idle(&self, idle: bool) {
+        self.rt.report_scheduler_idle(idle);
     }
 
     /// Python's `--warmups` finished: health may answer 200 once startup

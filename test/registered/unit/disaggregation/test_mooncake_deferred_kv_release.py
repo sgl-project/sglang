@@ -18,7 +18,11 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
+from sglang.srt.disaggregation.common.conn import (
+    AckTarget,
+    CommonKVManager,
+    CommonKVSender,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.srt.disaggregation.utils import is_abort_failure_reason
@@ -213,6 +217,49 @@ class TestMooncakeAbortNotification(
         self._run_worker(manager, _chunk())
         manager.send_kvcache.assert_called_once()
         manager.conclude_failure.assert_called_once()
+
+    def test_partial_chunk_preserves_non_shutdown_room_marker(self):
+        manager = _manager()
+        self._prepare_worker(manager)
+        queue = MagicMock(get=MagicMock(side_effect=[_chunk(), None]))
+        manager.transfer_worker(queue, MagicMock())
+        manager.send_kvcache.assert_called_once()
+        self.assertEqual(manager.request_status[ROOM], KVPoll.WaitingForInput)
+        self.assertIn(ROOM, manager.transfer_infos)
+        self.assertIn(ROOM, manager._staging_outstanding)
+        self.assertEqual(manager._staging_outstanding[ROOM], 0)
+
+    def test_partial_chunk_then_cancel_does_not_strand_shutdown(self):
+        manager = _manager()
+        manager.enable_shutdown_drain()
+        self._prepare_worker(manager)
+        completed = []
+
+        def after_write(room, record):
+            # Zero remains visible until the worker has finished bookkeeping.
+            self.assertEqual(manager._staging_outstanding[room], 0)
+            self.assertFalse(manager.is_shutdown_quiescent())
+            completed.append(room)
+
+        manager.note_send_finished = after_write
+        queue = MagicMock(get=MagicMock(side_effect=[_chunk(), None]))
+        manager.transfer_worker(queue, MagicMock())
+        self.assertEqual(completed, [ROOM])
+        manager.send_kvcache.assert_called_once()
+        # A non-final chunk must keep its destinations for subsequent chunks.
+        self.assertIn(ROOM, manager.transfer_infos)
+        self.assertNotIn(ROOM, manager._staging_outstanding)
+
+        sender = CommonKVSender.__new__(CommonKVSender)
+        sender.kv_mgr = manager
+        sender.bootstrap_room = ROOM
+        sender.conclude_state = None
+        sender.trace_ctx = MagicMock()
+        sender.abort()
+        sender.clear()
+        self.assertNotIn(ROOM, manager.request_status)
+        self.assertNotIn(ROOM, manager.transfer_infos)
+        self.assertTrue(manager.is_shutdown_quiescent())
 
     def test_failed_send_never_acks_drained(self):
         # batch_transfer_sync can return -1 with the batch still writing, so a

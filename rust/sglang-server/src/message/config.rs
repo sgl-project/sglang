@@ -157,6 +157,8 @@ pub struct ServerArgs {
     /// next response event before ending with DEADLINE_EXCEEDED. `0` keeps
     /// the default, as the legacy gRPC bridge does.
     pub grpc_response_timeout_secs: u64,
+    /// Shutdown opt-in resolved by the Python launcher.
+    pub native_shutdown_enabled: bool,
     /// `--api-key` / `--admin-api-key`, enforced on the HTTP routes as
     /// Python's `add_api_key_middleware` enforces them.
     pub api_keys: ApiKeys,
@@ -368,6 +370,7 @@ impl ServerArgs {
         request_log,
         crash_dump,
         server_added_custom_params,
+        native_shutdown_enabled,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -445,6 +448,7 @@ impl ServerArgs {
         request_log: Option<RequestLogConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
+        native_shutdown_enabled: bool,
     ) -> Self {
         Self {
             model_path,
@@ -463,6 +467,7 @@ impl ServerArgs {
             http2,
             grpc_port,
             grpc_response_timeout_secs,
+            native_shutdown_enabled,
             api_keys: ApiKeys::new(api_key, admin_api_key),
             log_level,
             log_level_http,
@@ -551,6 +556,7 @@ impl Default for ServerArgs {
             http2: None,
             grpc_port: None,
             grpc_response_timeout_secs: DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS,
+            native_shutdown_enabled: false,
             api_keys: ApiKeys::default(),
             log_level: "info".into(),
             log_level_http: None,
@@ -644,6 +650,16 @@ pub struct DeploymentInfo {
     pub node_rank: u32,
     pub nnodes: u32,
     pub dp_size: u32,
+    pub tp_size: u32,
+    /// Owning engine's pipeline stages. Zero means older launch metadata did
+    /// not report it; P/D Shutdown must not assume that means one stage.
+    pub pp_size: u32,
+    /// Private Python launch capability; absent/unknown stays false.
+    #[serde(skip_serializing)]
+    pub pd_shutdown_supported: bool,
+    /// Local drain budget from the launcher's deferred KV release timeout.
+    #[serde(skip_serializing)]
+    pub pd_quiescence_timeout_ms: Option<u64>,
     pub dp_rank: Option<u32>,
     pub dist_init_addr: Option<String>,
     pub base_gpu_id: u32,
@@ -1469,6 +1485,22 @@ mod tests {
         };
         assert_eq!(sa.bind(), "[::]:30001");
         assert_eq!(ServerArgs::default().bind(), "127.0.0.1:30000");
+    }
+
+    #[test]
+    fn pd_shutdown_launch_fields_stay_out_of_server_info() {
+        let info: DeploymentInfo = serde_json::from_value(serde_json::json!({
+            "pd_shutdown_supported": true,
+            "pd_quiescence_timeout_ms": 5000,
+            "tp_size": 1
+        }))
+        .unwrap();
+        assert!(info.pd_shutdown_supported);
+        assert_eq!(info.pd_quiescence_timeout_ms, Some(5000));
+        let public = serde_json::to_value(info).unwrap();
+        assert!(public.get("pd_shutdown_supported").is_none());
+        assert!(public.get("pd_quiescence_timeout_ms").is_none());
+        assert_eq!(public["tp_size"], 1);
     }
 
     #[test]

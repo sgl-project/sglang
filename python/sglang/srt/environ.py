@@ -2857,6 +2857,9 @@ class Envs:
     # Rust server
     # ===================================================================
     SGLANG_RUST_SERVER = EnvBool(False)
+    # Administrative native api.v1 Shutdown; also requires --admin-api-key
+    # and the owning launcher's installed SIGTERM/supervisor drain path.
+    SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC = EnvBool(False)
     # Serve a multimodal model with SGLang's Python processor on the Rust MM
     # workers even when the model has a built-in Rust pipeline.
     SGLANG_FORCE_PYTHON_MM_PROCESSOR = EnvBool(False)

@@ -2,7 +2,7 @@
 //! cancellation ownership, and the runtime-call guard behind every operation.
 
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -26,6 +26,7 @@ use crate::utils::threads::ThreadPanics;
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
+use super::shutdown::ShutdownOwner;
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
     AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
@@ -177,6 +178,11 @@ pub(super) struct CoreInner {
     /// Opaque owning-runtime boot identity for api.v1 `/server_info`. Minted
     /// once here; shared by every `CoreHandle` clone and protocol adapter.
     pub(super) instance_id: String,
+    /// Configured SIGTERM policy, installed only by a launcher with a parent
+    /// drain-notification channel. Absence means remote shutdown has no owner.
+    pub(super) shutdown_owner: OnceLock<ShutdownOwner>,
+    /// Serialize the first RPC or signal drain, including owner notification.
+    pub(super) rpc_shutdown_accepted: Mutex<bool>,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
     pub(super) request_log: Option<Arc<RequestLog>>,
@@ -205,6 +211,8 @@ impl CoreHandle {
     ) -> Self {
         let metadata = config.metadata;
         let dp_rank = metadata.deployment_info.dp_rank.unwrap_or(0);
+        let pd_shutdown_supported =
+            config.is_disaggregation && metadata.deployment_info.pd_shutdown_supported;
         Self {
             inner: Arc::new(CoreInner {
                 intake_tx,
@@ -219,6 +227,8 @@ impl CoreHandle {
                 multimodal: config.multimodal,
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
+                shutdown_owner: OnceLock::new(),
+                rpc_shutdown_accepted: Mutex::new(false),
                 generations: Generations::default(),
                 metrics: config.metrics,
                 request_log: config.request_log,
@@ -226,7 +236,14 @@ impl CoreHandle {
                 peer_endpoints: config.peer_endpoints,
                 generate_validator: config.generate_validator,
                 abort_hook: config.abort_hook,
-                drain: Arc::default(),
+                drain: Arc::new(DrainState::new(
+                    pd_shutdown_supported,
+                    metadata
+                        .deployment_info
+                        .pd_quiescence_timeout_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(crate::api_server::core::DEFAULT_PD_QUIESCENCE_TIMEOUT),
+                )),
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 frontend: FrontendState::new(&metadata),
@@ -301,7 +318,25 @@ impl CoreHandle {
     /// on, requests are still admitted, and [`CoreHandle::drain_ended`]
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
+        let _guard = self
+            .inner
+            .rpc_shutdown_accepted
+            .lock()
+            .expect("native shutdown lock");
         self.inner.drain.begin(force);
+    }
+
+    /// Prefill/Decode quiescence signal from the scheduler (see
+    /// [`DrainState::report_scheduler_idle`]). No-op for unified serving.
+    pub(crate) fn report_scheduler_idle(&self, idle: bool) {
+        self.inner.drain.report_scheduler_idle(idle);
+    }
+
+    pub(crate) fn finish_scheduler_poll(
+        &self,
+        guards: impl Iterator<Item = crate::utils::inflight::InFlight>,
+    ) -> Option<bool> {
+        self.inner.drain.finish_scheduler_poll(guards)
     }
 
     /// Set the graceful-close timeout once, at boot; the first value wins.
@@ -311,6 +346,15 @@ impl CoreHandle {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.inner.drain.is_draining()
+    }
+
+    /// Whether a Prefill/Decode generation arriving after the drain latched
+    /// must be refused. Unified serving keeps admitting on finishing
+    /// connections.
+    pub(crate) fn rejects_late_pd_generation(&self) -> bool {
+        self.inner.is_disaggregation
+            && self.inner.metadata.deployment_info.pd_shutdown_supported
+            && self.inner.drain.is_latched()
     }
 
     /// Whether the drain was begun forced (see [`DrainState::is_forced`]).
@@ -373,6 +417,16 @@ impl CoreHandle {
         kind: RequestKind,
         generation: Option<Generation>,
     ) -> Result<RuntimeCall, CoreError> {
+        let generation_work = matches!(kind, RequestKind::Generate(_));
+        // Non-generation requests do not start generation work. Polling must
+        // not move the quiescence deadline.
+        let pipeline_guard = (generation_work
+            && self.inner.is_disaggregation
+            && self.inner.metadata.deployment_info.pd_shutdown_supported)
+            .then(|| self.inner.drain.track());
+        if generation_work && self.rejects_late_pd_generation() {
+            return Err(CoreError::Unavailable);
+        }
         let rid = request_rid(&kind);
         let expected_response = ExpectedResponse::for_request(&kind);
         let (response_tx, response_rx) = mpsc::channel(self.inner.response_capacity);
@@ -399,6 +453,9 @@ impl CoreHandle {
             state: RequestState::Received,
             sink: ResponseSink::Local(response_tx),
             kind,
+            // Second drain guard for P/D: stays alive through Intake/Tokenizer/MM
+            // and the to-scheduler ring until the scheduler pops this entry.
+            pipeline_guard,
         };
 
         let sent = tokio::select! {

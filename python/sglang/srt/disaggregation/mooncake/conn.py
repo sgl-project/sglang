@@ -378,6 +378,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    _track_partial_room_quiescence = False
+
+    def enable_shutdown_drain(self) -> None:
+        self._track_partial_room_quiescence = True
 
     def __init__(
         self,
@@ -3786,10 +3790,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # Read the status once: the scheduler can clear a Failed room
                 # between two reads.
                 status = self.request_status.get(kv_chunk.room)
-                if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
+                room_finished = (
                     status is None
                     or status == KVPoll.Success
                     or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
+                )
+                if (
+                    self._staging_outstanding.get(kv_chunk.room, 0) <= 0
+                    and room_finished
                 ):
                     self.transfer_infos.pop(kv_chunk.room, None)
                     self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
@@ -3800,9 +3808,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             if key[0] == kv_chunk.room:
                                 self._staging_ctx.prefetch_requested.discard(key)
                         self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
-                    # Publish worker cleanup last: deferred allocation must not
-                    # acknowledge Success while this worker can still erase
-                    # bookkeeping for a subsequent transfer using the same room.
+                # Only the opt-in, single-rank Shutdown gate needs an idle
+                # partial room cleared between chunks. Keep the PP held marker
+                # stable until terminal cleanup for every other configuration.
+                if (
+                    room_finished or self._track_partial_room_quiescence
+                ) and self._staging_outstanding.get(kv_chunk.room, 0) <= 0:
                     self._pop_staging_outstanding(kv_chunk.room)
 
             except Exception as e:
