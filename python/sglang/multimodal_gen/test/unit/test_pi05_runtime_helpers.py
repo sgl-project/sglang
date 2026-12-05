@@ -800,15 +800,22 @@ def test_compacted_prefix_visibility_separates_action_graph_signatures():
             layout={"camera_token_counts": camera_tokens, "full_attention": False},
         )
         compacted = model._compact_action_prefix(observation, prefix)
-        assert compacted.prefix_len == 258
-        assert compacted.layout["full_attention"] == (masked is None)
+        if torch.version.hip is not None:
+            # ROCm keeps the original prefix, including the masked camera
+            assert compacted is prefix
+        else:
+            assert compacted.prefix_len == 258
+            assert compacted.layout["full_attention"] == (masked is None)
+            assert compacted.prefix_pad_masks.all().item() == (masked is None)
         assert prefix.layout["full_attention"] is False
-        assert compacted.prefix_pad_masks.all().item() == (masked is None)
         model.denoise_step(compacted, x_t, timestep)
 
     assert signatures[0] == signatures[3]
     assert signatures[1] == signatures[2]
-    assert signatures[0] != signatures[1]
+    if torch.version.hip is not None:
+        assert signatures[0] == signatures[1]
+    else:
+        assert signatures[0] != signatures[1]
 
 
 def test_sample_actions_only_hoists_denoise_layout_for_eager():
