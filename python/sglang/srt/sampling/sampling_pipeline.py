@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Ty
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_batch_indices,
@@ -98,6 +99,41 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
+        deferred = logits_output.next_token_logits_deferred_processor
+        if deferred is not None:
+            from sglang.srt.layers.sampler import Sampler
+
+            facts = sampling_info.facts
+            eligible = (
+                type(self.sampler) is Sampler
+                and self.sampler.supports_torch_greedy_argmax()
+                and observer is None
+                and self.watermark is None
+                and graph_token_ids is None
+                and facts.all_greedy
+                # No stage edits the logits, so the sharded argmax sees what the
+                # sampler would (the sanitize stage is part of `edits_logits`).
+                and not facts.edits_logits
+                and not forward_batch.return_logprob
+                and sampling_info.sampling_mask_batch_indices is None
+                and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+                and not envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get()
+                and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
+            )
+            # Observers and plugin samplers can exist on only one rank. All ranks
+            # must choose the same payload size for the following logits gather.
+            if deferred.sharded_greedy_consensus(eligible):
+                next_token_ids = deferred.deferred_argmax(
+                    logits_output.next_token_logits, torch_compatible=True
+                )
+                self.sampler._sync_token_ids_across_tp(next_token_ids, sampling_info)
+                logits_output.next_token_logits_deferred_processor = None
+                logits_output.next_token_logits = None
+                return next_token_ids
+            logits_output.next_token_logits = deferred.finish_deferred_gather(
+                logits_output.next_token_logits
+            )
+            logits_output.next_token_logits_deferred_processor = None
         observer_state = _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=observer
         )
@@ -168,6 +204,12 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         """The requested tokens' logprobs, without sampling or the watermark."""
         if not forward_batch.token_ids_logprobs:
             return
+        deferred = logits_output.next_token_logits_deferred_processor
+        if deferred is not None:
+            logits_output.next_token_logits = deferred.finish_deferred_gather(
+                logits_output.next_token_logits
+            )
+            logits_output.next_token_logits_deferred_processor = None
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=None
