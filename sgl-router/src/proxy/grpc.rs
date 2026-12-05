@@ -44,6 +44,7 @@ impl PumpItem for proto::GenerateStreamItem {
 fn response_status(reply: &proto::GenerateStreamItem) -> Option<StatusCode> {
     use generate_stream_item::Item;
     let code = match reply.item.as_ref()? {
+        Item::Attached(_) => return None,
         Item::Error(error) => error.error.as_ref().map(|error| error.code),
         Item::Frame(frame) => {
             let reason = frame.meta_info.as_ref()?.finish_reason.as_ref()?;
@@ -320,6 +321,7 @@ impl Drop for AbortOnDrop {
                 let abort = client.abort(proto::AbortRequest {
                     rid,
                     abort_all: false,
+                    lease: None,
                 });
                 match tokio::time::timeout(Duration::from_secs(5), abort).await {
                     Ok(Ok(_)) => {}

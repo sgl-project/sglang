@@ -226,6 +226,12 @@ fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
 
     // `MessageShape`: one shape per message, by construction of the enum.
     let shape = mopts.map(|m| opt_enum(m, "shape")).unwrap_or(0);
+    if shape == 4 {
+        return MessageModel {
+            rust_name,
+            kind: MessageKind::Skip,
+        };
+    }
     let (bare_list, tuple, transparent) = (shape == 1, shape == 2, shape == 3);
     let deny_unknown = mopts
         .and_then(|m| m.get_field_by_name("unknown_fields"))

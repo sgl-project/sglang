@@ -95,6 +95,11 @@ pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
 ) -> Result<(Vec<GenerateRequest>, bool), Error> {
+    if req.enable_resume == Some(true) {
+        return Err(Error::Validation(
+            "enable_resume is only supported by native Decode gRPC".into(),
+        ));
+    }
     let api_v1::GenerateRequest {
         rid,
         text,
@@ -1330,6 +1335,21 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn http_generate_rejects_resume_opt_in_during_normalization() {
+        let enabled = r#"{"input_ids":[1],"stream":true,"enable_resume":true}"#;
+        let Err(error) = requests(enabled) else {
+            panic!("HTTP must reject resume opt-in");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("only supported by native Decode gRPC")
+        );
+        let disabled = r#"{"input_ids":[1],"stream":true,"enable_resume":false}"#;
+        assert!(requests(disabled).is_ok());
     }
 
     #[test]

@@ -170,7 +170,7 @@ impl CoreHandle {
         self.inner.frontend.set_paused(true);
         if mode == "abort" {
             loop {
-                self.abort(None, AbortEnding::CancelledError);
+                self.abort_all_managed();
                 if self.inner.generations.is_empty() {
                     return Ok(());
                 }
@@ -296,7 +296,7 @@ impl CoreHandle {
             ));
         }
         if abort_all_requests {
-            self.abort(None, AbortEnding::CancelledError);
+            self.abort_all_managed();
         }
         self.ack("update-weight-version", &|| {
             ControlRequest::UpdateWeightVersionReqInput(UpdateWeightVersionReqInput::new(

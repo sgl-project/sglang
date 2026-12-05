@@ -78,6 +78,8 @@ pub struct Runtime {
     /// Where to report a drain's listeners closing (see
     /// [`Runtime::drain_signal_fd`]).
     drain_notify: Arc<std::sync::OnceLock<String>>,
+    #[cfg(test)]
+    resume_registry: Option<Arc<api_server::grpc::retained_generate::RetainedGenerations>>,
 }
 
 /// [`Runtime::drain_state`] bit: a drain has begun.
@@ -391,6 +393,21 @@ fn notify_drained(name: &str) {
 /// [`HttpLayer`]). Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
+    let resume_limits = if cfg.rust_server_args.grpc_addr.is_some()
+        && cfg.server_args.disaggregation_mode == crate::message::config::DisaggregationMode::Decode
+    {
+        api_server::grpc::retained_generate::Limits::from_env()?
+    } else {
+        None
+    };
+    start_with_resume(cfg, http_layer, resume_limits)
+}
+
+fn start_with_resume(
+    cfg: RuntimeConfig,
+    http_layer: Option<HttpLayer>,
+    resume_limits: Option<api_server::grpc::retained_generate::Limits>,
+) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let (fatal_failure_tx, fatal_failure_rx) = flume::bounded::<String>(1);
@@ -636,6 +653,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let own_listeners_closed = Arc::new(AtomicBool::new(false));
     let drain_end_gate = Arc::new(DrainEndGate::default());
     let drain_notify = Arc::new(std::sync::OnceLock::<String>::new());
+    #[cfg(test)]
+    let resume_registry;
     {
         let cfg = cfg.clone();
         let shutdown_rx = shutdown_rx.clone();
@@ -656,9 +675,16 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 core.clone(),
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
-            );
+            )
+            .with_resume_limits(resume_limits);
             (listener, service)
         });
+        #[cfg(test)]
+        {
+            resume_registry = grpc_server
+                .as_ref()
+                .and_then(|(_, svc)| svc.retained().cloned());
+        }
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
             .spawn(move || {
@@ -746,6 +772,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         own_listeners_closed,
         drain_end_gate,
         drain_notify,
+        #[cfg(test)]
+        resume_registry,
     })
 }
 
@@ -756,6 +784,8 @@ mod tests {
     use crate::message::response::{BatchHeader, frame_decode_batch_cols};
     use sglang_api_types::api::v1 as proto;
     use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
+
+    mod decode_resume;
 
     fn free_loopback_addrs() -> (std::net::SocketAddr, std::net::SocketAddr) {
         // Hold both probes at once so the OS cannot return the same ephemeral
@@ -2327,6 +2357,63 @@ mod tests {
         assert!(std::net::TcpStream::connect(grpc_addr).is_err());
     }
 
+    /// Retrying Generate on a fresh connection, even with the same public rid,
+    /// admits a new execution after the original stream has been dropped.
+    #[test]
+    fn grpc_retry_after_disconnect_admits_a_new_generation() {
+        use std::time::Duration;
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let rt = start(test_config(http_addr, Some(grpc_addr)), None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        let client_rt = tokio::runtime::Runtime::new().unwrap();
+        client_rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let request = grpc_ids_request(&[1, 2, 3], "retry");
+                let mut client = connect_grpc(grpc_addr).await;
+                let mut stream = client.generate(request.clone()).await.unwrap().into_inner();
+                let original = next_scheduler_rid(&rt);
+                assert!(
+                    rt.from_scheduler_tx
+                        .push(token_frame(original.clone(), &[7], false))
+                );
+                let item = stream.message().await.unwrap().unwrap();
+                let Some(proto::generate_stream_item::Item::Frame(partial)) = item.item else {
+                    panic!("expected a partial frame");
+                };
+                assert_eq!(partial.output_ids.unwrap().ids, [7]);
+                assert!(partial.meta_info.unwrap().finish_reason.is_none());
+                drop(stream);
+                drop(client);
+
+                assert!(
+                    rt.to_scheduler_rx.wait(Duration::from_secs(5)),
+                    "no abort after disconnect"
+                );
+                let abort = rt.to_scheduler_rx.drain(1);
+                let header = rmpv::decode::read_value(&mut &abort[0].header[..]).unwrap();
+                assert_eq!(header[0].as_str(), Some("AbortReq"));
+                assert_eq!(header[1].as_str(), Some(original.as_str()));
+
+                let mut client = connect_grpc(grpc_addr).await;
+                let mut stream = client.generate(request).await.unwrap().into_inner();
+                let retry = next_scheduler_rid(&rt);
+                assert_ne!(original, retry);
+                assert!(rt.from_scheduler_tx.push(terminal_token_frame(retry, &[9])));
+                let item = stream.message().await.unwrap().unwrap();
+                let Some(proto::generate_stream_item::Item::Frame(terminal)) = item.item else {
+                    panic!("expected a terminal frame");
+                };
+                assert_eq!(terminal.output_ids.unwrap().ids, [9]);
+                assert!(terminal.meta_info.unwrap().finish_reason.is_some());
+                assert!(stream.message().await.unwrap().is_none());
+            })
+            .await
+            .expect("timed out waiting for Generate");
+        });
+        rt.request_shutdown();
+    }
+
     /// An HTTP attach reaches the scheduler ring; after a successful reply,
     /// gRPC returns the updated HiCache configuration, verifying that both
     /// transports share the same state.
@@ -2593,6 +2680,7 @@ mod tests {
                 let request = proto::AbortRequest {
                     rid: rid.into(),
                     abort_all,
+                    lease: None,
                 };
                 client.abort(request).await.expect("Abort RPC");
             }

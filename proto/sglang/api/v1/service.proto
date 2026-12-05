@@ -25,6 +25,12 @@ service SglangService {
   // errors, pre-submit failures end the RPC with a gRPC status.
   rpc Generate(GenerateRequest) returns (stream GenerateStreamItem);
 
+  // Attach to an existing execution on its original Decode listener. Never
+  // creates another request. An obsolete subscription ends with ABORTED.
+  rpc ResumeGenerate(ResumeGenerateRequest) returns (stream GenerateStreamItem);
+  // Confirm the highest contiguous frame committed by the current subscriber.
+  rpc AckGeneration(AckGenerationRequest) returns (AckGenerationResponse);
+
   // `/health_generate`: fires a 1-token probe and watches the response
   // heartbeat. UNAVAILABLE on a stalled pipeline.
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
@@ -52,8 +58,9 @@ service SglangService {
   // Cancel by the native rid used by HTTP `/generate` or gRPC Generate, or
   // cancel all active frontend generations with abort_all. HTTP chat/completion
   // response IDs are not supported as rid selectors.
-  // Duplicate native IDs cancel all matching generations. A later reuse of the
-  // ID is unaffected. Internal control/detokenization requests are not targeted.
+  // Duplicate native IDs cancel all matching ordinary generations. Resumable
+  // executions require the current lease. A later reuse of the ID is unaffected.
+  // Internal control/detokenization requests are not targeted.
   rpc Abort(AbortRequest) returns (AbortResponse);
 
   // `/set_internal_state`: override numeric scheduler knobs on every DP rank;
@@ -203,6 +210,9 @@ message AbortRequest {
   // When true, rid must be empty. Targets all frontend generations active at
   // this call, including HTTP chat/completions.
   bool abort_all = 2;
+  // Exact cancellation of an opted-in execution. Mutually exclusive with rid
+  // and abort_all. An obsolete fence returns ABORTED.
+  GenerationLease lease = 3;
 }
 
 message AbortResponse {
@@ -210,6 +220,26 @@ message AbortResponse {
   // requested. Not an acknowledgement that the scheduler has stopped yet.
   // False for an unknown/already-finished ID; repeated aborts are harmless.
   bool success = 1;
+}
+
+message ResumeGenerateRequest {
+  GenerationHandle handle = 1;
+  // Must equal the server's confirmed cursor. On mismatch,
+  // FAILED_PRECONDITION carries the decimal cursor in the
+  // sglang-acknowledged-through trailing metadata. Deduplicate replayed
+  // frames by (handle, sequence) against the client's committed cursor.
+  uint64 after_seq = 2;
+}
+
+message AckGenerationRequest {
+  GenerationLease lease = 1;
+  // Cannot exceed the last frame offered to this subscription. Duplicate
+  // and smaller cursors are idempotent.
+  uint64 through_seq = 2;
+}
+
+message AckGenerationResponse {
+  uint64 acknowledged_through = 1;
 }
 
 message HealthCheckRequest {}
@@ -278,6 +308,8 @@ message GetServerInfoResponse {
   // `PortArgs.instance_id` (shared IPC/load snapshot namespace). Not a
   // cluster-wide epoch, health check, or request-cleanup proof.
   string instance_id = 16;
+  // True on a native Decode listener configured for opted-in resume.
+  optional bool decode_resume = 17;
 }
 
 message DeploymentInfo {
