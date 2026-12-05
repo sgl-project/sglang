@@ -1,0 +1,127 @@
+"""Unit tests for custom all-reduce dispatch on ROCm (no GPU, no server)."""
+
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+import sglang.srt.distributed.device_communicators.custom_all_reduce as car
+import sglang.srt.distributed.device_communicators.custom_all_reduce_v2 as car_v2
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestRocmCustomAllReduceDispatch(CustomTestCase):
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.clear()
+        envs.SGLANG_USE_1STAGE_ALLREDUCE.clear()
+        # Importing aiter probes the GPU arch; the non-v2 fallback needs no GPU.
+        os.environ["SGLANG_USE_AITER_AR"] = "0"
+        for target, value in (
+            (car, {"_is_cuda": False, "_is_hip": True}),
+            (car_v2, {"can_use_custom_all_reduce_v2": lambda **_: True}),
+        ):
+            p = patch.multiple(target, **value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def dispatch(self, gfx1250=True, aiter_only=False, measured_group=True):
+        with (
+            patch.object(car_v2, "_is_gfx1250", return_value=gfx1250),
+            patch.object(car_v2, "default_on_gfx1250", return_value=measured_group),
+            patch.object(car, "_uses_aiter_only_collectives", return_value=aiter_only),
+        ):
+            return car.dispatch_custom_allreduce(None, torch.device("cuda", 0))
+
+    def test_gfx1250_defaults_to_v2(self):
+        self.assertIs(self.dispatch(), car_v2.CustomAllReduceV2)
+
+    def test_unmeasured_gfx1250_groups_stay_opt_in(self):
+        # DPX / CPX, multi-node and other world sizes keep AITER unless set
+        self.assertIsNot(self.dispatch(measured_group=False), car_v2.CustomAllReduceV2)
+        with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(True):
+            self.assertIs(self.dispatch(measured_group=False), car_v2.CustomAllReduceV2)
+
+    def test_rejected_group_falls_back(self):
+        with patch.object(car_v2, "can_use_custom_all_reduce_v2", return_value=False):
+            self.assertIsNot(self.dispatch(), car_v2.CustomAllReduceV2)
+
+    def test_other_archs_stay_opt_in(self):
+        self.assertIsNot(self.dispatch(gfx1250=False), car_v2.CustomAllReduceV2)
+        with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(True):
+            self.assertIs(self.dispatch(gfx1250=False), car_v2.CustomAllReduceV2)
+
+    def test_gfx1250_exclusions_unless_set(self):
+        with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(False):
+            self.assertIsNot(self.dispatch(), car_v2.CustomAllReduceV2)
+        self.assertIsNot(self.dispatch(aiter_only=True), car_v2.CustomAllReduceV2)
+        with envs.SGLANG_USE_1STAGE_ALLREDUCE.override(True):
+            self.assertIsNot(self.dispatch(), car_v2.CustomAllReduceV2)
+        with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(True):
+            self.assertIs(self.dispatch(aiter_only=True), car_v2.CustomAllReduceV2)
+
+    def test_unpublished_config_keeps_platform_default(self):
+        class Context:
+            def is_config_namespace_published(self, name):
+                return False
+
+        with patch("sglang.srt.runtime_context.get_context", return_value=Context()):
+            self.assertTrue(car._uses_aiter_only_collectives())
+
+    def test_cuda_follows_env_only(self):
+        with patch.multiple(car, _is_cuda=True, _is_hip=False):
+            self.assertTrue(car._use_custom_all_reduce_v2(None, None))
+            with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(False):
+                self.assertFalse(car._use_custom_all_reduce_v2(None, None))
+
+
+class TestGfx1250InboxRanges(CustomTestCase):
+    """Size-only decisions of the gfx1250 inbox and all-gather (no GPU)."""
+
+    @staticmethod
+    def comm(world_size):
+        comm = object.__new__(car_v2.CustomAllReduceV2)
+        comm.disabled = False
+        comm._inbox = SimpleNamespace(has_gather=True)
+        comm.world_size = world_size
+        return comm
+
+    def test_all_gather_limit(self):
+        for world_size, limit in ((2, car_v2._GATHER_MAX), (4, car_v2._GATHER_MAX)):
+            comm = self.comm(world_size)
+            fits = torch.empty(limit // 2, dtype=torch.bfloat16)
+            over = torch.empty(limit // 2 + 8, dtype=torch.bfloat16)
+            self.assertTrue(comm.should_custom_ag(fits))
+            self.assertFalse(comm.should_custom_ag(over))
+            self.assertFalse(comm.should_custom_ag(fits[:-1]))
+            self.assertFalse(comm.should_custom_ag(fits.view(2, -1).t()))
+            self.assertFalse(comm.should_custom_ag(torch.empty(64, dtype=torch.int8)))
+
+    def test_no_all_gather_without_inbox(self):
+        comm = self.comm(4)
+        comm._inbox = SimpleNamespace(has_gather=False)
+        self.assertFalse(comm.should_custom_ag(torch.empty(64, dtype=torch.bfloat16)))
+        comm._inbox = None
+        self.assertFalse(comm.should_custom_ag(torch.empty(64, dtype=torch.bfloat16)))
+
+    def test_inbox_choice(self):
+        for world_size, (one_shot_max, two_shot_max) in car_v2._INBOX_RANGES.items():
+            inbox = object.__new__(car_v2._Gfx1250Inbox)
+            inbox.one_shot_max, inbox.two_shot_max = one_shot_max, two_shot_max
+            self.assertFalse(inbox.choose(one_shot_max))
+            expected = True if two_shot_max else None
+            self.assertIs(inbox.choose(one_shot_max + 16), expected)
+            self.assertIsNone(inbox.choose(max(one_shot_max, two_shot_max) + 16))
+            self.assertIsNone(inbox.choose(24))
+
+
+if __name__ == "__main__":
+    unittest.main()

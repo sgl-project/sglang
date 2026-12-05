@@ -286,6 +286,9 @@ class TestInklingSmallNvfp4HiCacheDeterministic(CustomTestCase):
                 "flashinfer_trtllm_routed",
                 "--mamba-radix-cache-strategy",
                 "extra_buffer",
+                # Late branches must retain earlier decode checkpoints on host.
+                "--hybrid-cache-checkpoints-level",
+                "3",
                 "--mamba-track-interval",
                 str(KL_HICACHE_TRACK_INTERVAL),
                 "--swa-full-tokens-ratio",
