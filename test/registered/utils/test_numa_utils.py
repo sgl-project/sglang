@@ -15,7 +15,6 @@ from sglang.srt.utils.numa_utils import (
     allocate_on_node,
     configure_subprocess,
     gpu_numa_node_for_host_memory,
-    node_available_bytes,
     numa_bind_to_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -422,6 +421,21 @@ class TestAllocateOnNode(unittest.TestCase):
                     raise MemoryError
         self.assertEqual(lib.calls, [(2, [3]), (0, [])])
 
+    def test_existing_bind_is_kept(self):
+        # numactl --membind: replacing it could only loosen it.
+        for current_mode in (2, 2 | (1 << 15)):
+            lib = _FakeLibnuma(current_mode=current_mode)
+            mode, _ = self._run(lib, strict=False)
+            self.assertEqual(mode, "existing bind")
+            self.assertEqual(lib.calls, [])
+
+    def test_existing_preferred_is_replaced_then_restored(self):
+        lib = _FakeLibnuma(current_mode=1)
+        mode, inside = self._run(lib, strict=False)
+        self.assertEqual(mode, "preferred")
+        self.assertEqual(inside, [(1, [3])])
+        self.assertEqual(lib.calls[-1][0], 1)
+
 
 class TestGpuNumaNodeForHostMemory(unittest.TestCase):
     def _args(self, numa_node=None):
@@ -429,6 +443,15 @@ class TestGpuNumaNodeForHostMemory(unittest.TestCase):
 
     def test_explicit_numa_node_wins(self):
         self.assertEqual(gpu_numa_node_for_host_memory(self._args([0, 0, 1, 1]), 2), 1)
+
+    @patch.dict(os.environ, {"SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "1"})
+    def test_explicit_list_is_ambiguous_with_one_visible_device(self):
+        # Every worker sees gpu_id 0, so entry 0 would be wrong for rank 1.
+        self.assertIsNone(gpu_numa_node_for_host_memory(self._args([0, 1]), 0))
+
+    @patch.dict(os.environ, {"SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "1"})
+    def test_single_explicit_entry_is_used_with_one_visible_device(self):
+        self.assertEqual(gpu_numa_node_for_host_memory(self._args([2]), 0), 2)
 
     @patch("sglang.srt.utils.numa_utils._is_cuda", True)
     @patch("os.path.isdir", return_value=True)
@@ -454,30 +477,6 @@ class TestGpuNumaNodeForHostMemory(unittest.TestCase):
             "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[3]
         ):
             self.assertIsNone(gpu_numa_node_for_host_memory(self._args(), 0))
-
-
-class TestNodeAvailableBytes(unittest.TestCase):
-    def test_counts_free_and_file_pages(self):
-        meminfo = (
-            "Node 3 MemTotal:       1000 kB\n"
-            "Node 3 MemFree:         100 kB\n"
-            "Node 3 Active(anon):    500 kB\n"
-            "Node 3 Active(file):     20 kB\n"
-            "Node 3 Inactive(file):   30 kB\n"
-        )
-        with patch("builtins.open", unittest.mock.mock_open(read_data=meminfo)):
-            self.assertEqual(node_available_bytes(3), 150 * 1024)
-
-    def test_hugepage_pool_counts_free_pages_of_that_size(self):
-        with patch("builtins.open", unittest.mock.mock_open(read_data="7\n")) as m:
-            self.assertEqual(node_available_bytes(3, 2 * 1024**2), 7 * 2 * 1024**2)
-        self.assertIn(
-            "node3/hugepages/hugepages-2048kB/free_hugepages", m.call_args[0][0]
-        )
-
-    def test_unreadable_returns_none(self):
-        with patch("builtins.open", side_effect=OSError):
-            self.assertIsNone(node_available_bytes(3))
 
 
 if __name__ == "__main__":

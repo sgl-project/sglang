@@ -385,6 +385,8 @@ def _can_set_mempolicy() -> bool:
 _MPOL_DEFAULT = 0
 _MPOL_PREFERRED = 1
 _MPOL_BIND = 2
+# Flags get_mempolicy may OR into the returned mode.
+_MPOL_MODE_FLAGS = (1 << 15) | (1 << 14) | (1 << 13)
 # Node mask width for the mempolicy syscalls: at least the kernel's node count.
 _MEMPOLICY_MAX_NODES = 1024
 _mempolicy_refused_nodes: set = set()
@@ -400,38 +402,28 @@ def gpu_numa_node_for_host_memory(
     memory that can never move than no placement at all.
     """
     if server_args.numa_node is not None:
+        # --numa-node is indexed by the launcher's GPU index. With one visible
+        # device per process every worker sees gpu_id 0, so its entry is
+        # unknown here unless there is only one.
+        if (
+            envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get()
+            and len(server_args.numa_node) > 1
+        ):
+            logger.warning(
+                "--numa-node cannot be matched to this worker's GPU with "
+                "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1; HiCache host memory is "
+                "placed by first touch."
+            )
+            return None
         return server_args.numa_node[gpu_id]
     if not envs.SGLANG_AUTO_NUMA_BIND.get() or not _is_cuda:
         return None
     if not os.path.isdir("/sys/devices/system/node/node1"):
         return None
+    # NVML resolves the logical index through CUDA_VISIBLE_DEVICES, so this is
+    # correct after device reindexing too.
     nodes = _query_numa_node_for_gpu(gpu_id)
     return nodes[0] if len(nodes) == 1 else None
-
-
-def node_available_bytes(node: int, hugepage_size: int = 0) -> Optional[int]:
-    """Bytes a new allocation can get on one NUMA node, or None if unreadable.
-
-    Plain memory counts free pages plus the file cache the kernel reclaims
-    before failing a node-bound allocation. With ``hugepage_size`` it is the
-    node's free hugetlb pages of that size instead.
-    """
-    node_dir = f"/sys/devices/system/node/node{node}"
-    try:
-        if hugepage_size:
-            path = f"{node_dir}/hugepages/hugepages-{hugepage_size // 1024}kB/free_hugepages"
-            with open(path) as f:
-                return int(f.read()) * hugepage_size
-        fields = {}
-        with open(f"{node_dir}/meminfo") as f:
-            for line in f:
-                # "Node 3 MemFree:  123456 kB"
-                parts = line.split()
-                if len(parts) >= 4:
-                    fields[parts[2].rstrip(":")] = int(parts[3]) * 1024
-        return fields["MemFree"] + fields["Active(file)"] + fields["Inactive(file)"]
-    except (OSError, ValueError, KeyError):
-        return None
 
 
 @contextmanager
@@ -444,12 +436,15 @@ def allocate_on_node(node: int, *, strict: bool):
     lands on ``node`` whatever CPUs the process runs on.
 
     ``strict`` asks for MPOL_BIND (allocation fails rather than leaving the
-    node) and falls back to MPOL_PREFERRED when the kernel refuses it. Yields
-    the applied mode, "bind" or "preferred", or None when no policy could be
-    set (no libnuma, seccomp without SYS_NICE, node outside cpuset.mems).
+    node) and falls back to MPOL_PREFERRED when the kernel refuses it. A thread
+    that is already under MPOL_BIND (``numactl --membind``) keeps that policy,
+    since replacing it could only loosen it. Yields the mode in effect,
+    "bind", "preferred" or "existing bind", or None when no policy could be set
+    (no libnuma, seccomp without SYS_NICE, node outside cpuset.mems).
     """
     libnuma = get_libnuma()
     applied = None
+    changed = False
     saved_mode = ctypes.c_int(_MPOL_DEFAULT)
     words = _MEMPOLICY_MAX_NODES // (ctypes.sizeof(ctypes.c_ulong) * 8)
     saved_mask = (ctypes.c_ulong * words)()
@@ -464,7 +459,9 @@ def allocate_on_node(node: int, *, strict: bool):
             )
             == 0
         )
-        if have_saved:
+        if have_saved and saved_mode.value & ~_MPOL_MODE_FLAGS == _MPOL_BIND:
+            applied = "existing bind"
+        elif have_saved:
             bits = ctypes.sizeof(ctypes.c_ulong) * 8
             mask = (ctypes.c_ulong * words)()
             mask[node // bits] = 1 << (node % bits)
@@ -481,6 +478,7 @@ def allocate_on_node(node: int, *, strict: bool):
                     == 0
                 ):
                     applied = name
+                    changed = True
                     break
     if applied is None and node not in _mempolicy_refused_nodes:
         # Pools are built from many buffers; report a refused policy once.
@@ -496,7 +494,7 @@ def allocate_on_node(node: int, *, strict: bool):
     try:
         yield applied
     finally:
-        if applied is not None:
+        if changed:
             if saved_mode.value == _MPOL_DEFAULT:
                 restored = libnuma.set_mempolicy(
                     ctypes.c_int(_MPOL_DEFAULT), None, ctypes.c_ulong(0)
