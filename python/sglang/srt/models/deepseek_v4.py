@@ -5131,19 +5131,18 @@ class DeepseekV4ForCausalLM(
                 if plan is not None
                 else pixels.to(dtype)
             )
+        r = self.config.vision_downsample_ratio
+        llm_grids = [((h + r - 1) // r, (w + r - 1) // r) for h, w in grids]
         features = []
         for pack in pack_images([h * w for h, w in grids], max_packed_patches()):
             x = self.vision(torch.cat(patches[pack]), grids[pack])
-            features += [
-                self.aligner(image, h, w)
-                for image, (h, w) in zip(
-                    x.split([h * w for h, w in grids[pack]]), grids[pack]
-                )
-            ]
+            features += self.aligner(x, grids[pack]).split(
+                [h * w for h, w in llm_grids[pack]]
+            )
         spans = []
-        r = self.config.vision_downsample_ratio
-        for (h, w), image_features in zip(grids, features):
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
+        for (h, w), image_features in zip(llm_grids, features):
+            # CPU masks: indexing with device masks would sync on every image.
+            types = image_token_types(h, w)
             span = torch.empty(
                 (len(types), self.config.hidden_size), device=device, dtype=dtype
             )
