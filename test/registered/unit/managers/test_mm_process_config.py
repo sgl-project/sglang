@@ -6,7 +6,6 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -128,61 +127,26 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         self.assertIsNone(proc.mm_processor_executor)
 
 
-class TestMultimodalFeatureTransportRuntime(CustomTestCase):
-    def _server_args(self, mm_feature_transport):
-        override = get_context().override_server_args(
-            mm_feature_transport=mm_feature_transport,
-            mm_process_config={},
-            allowed_media_domains=[],
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        return SimpleNamespace(
-            mm_feature_transport=mm_feature_transport,
-            image_processor_backend="auto",
-            skip_tokenizer_init=False,
-            mm_process_config={},
-            mm_preprocess_cache_size_mb=0,
-            trust_mm_content_hashes=False,
-            mm_processor_worker_num=0,
-            mm_io_worker_num=0,
-            tokenizer_worker_num=1,
-            base_gpu_id=2,
-            tp_size=8,
-            rl_on_policy_target=None,
-            allowed_media_domains=[],
-            media_url_max_file_size_mb=64,
-        )
-
-    @staticmethod
-    def _processor():
-        processor = MagicMock()
-        processor.tokenizer.encode.return_value = []
-        return processor
-
+class TestNpuIpcFeatureTransport(CustomTestCase):
     def test_npu_ipc_selects_the_shared_pool(self):
-        from sglang.srt.multimodal.processors import base_processor
+        """An unrecognized name silently degrades to cpu, so pin that npu_ipc
+        is wired onto the IPC path with its shared feature pool."""
         from sglang.srt.multimodal.transport import feature_transport
 
-        with (
-            envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.override(True),
-            patch.object(
-                base_processor.BaseMultimodalProcessor, "__abstractmethods__", set()
-            ),
-            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
-        ):
-            processor = base_processor.BaseMultimodalProcessor(
-                hf_config=MagicMock(),
-                server_args=self._server_args("npu_ipc"),
-                _processor=self._processor(),
-                transport_mode=None,
+        # Pool sizing divides the budget by the published tokenizer worker count.
+        override = get_context().override_server_args(tokenizer_worker_num=1)
+        override.install()
+        self.addCleanup(override.restore)
+
+        with patch.object(feature_transport, "MmItemMemoryPool") as memory_pool:
+            transport = feature_transport.MultimodalFeatureTransport(
+                "npu_ipc", base_gpu_id=0, skip_mm_pool=False
             )
 
-        self.assertEqual(processor._feature_transport.mm_feature_transport, "npu_ipc")
-        self.assertTrue(processor._feature_transport.use_cuda_ipc)
-        self.assertTrue(processor.keep_mm_features_on_device)
-        self.assertTrue(processor._feature_transport.use_ipc_pool_handle_cache)
-        memory_pool.assert_called_once()
+        self.assertEqual(transport.mm_feature_transport, "npu_ipc")
+        self.assertTrue(transport.use_cuda_ipc)
+        self.assertTrue(transport.keep_mm_features_on_device)
+        self.assertIs(transport.cudaipc_mmfeature_pool, memory_pool.return_value)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
