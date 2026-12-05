@@ -44,6 +44,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
 )
+from sglang.srt.mem_cache.buffer_mode.stream_restore import (
+    BufferStreamRestore,
+    InFlightStreamMeta,
+)
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -152,6 +156,13 @@ class _StagedPrefetch(msgspec.Struct):
     operation_id: int
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
     request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
+    # For streamed chunked restores: cumulative tokens materialized by prior
+    # intermediate chunks and the original storage span start.
+    stream_loaded_tokens: int = 0
+    stream_storage_start: Optional[int] = None
+    # Admission-time storage credit for this final staged chunk (excludes prior
+    # chunks already resolved at their H2D acks).
+    final_credited_tokens: Optional[int] = None
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
@@ -161,7 +172,9 @@ class _OngoingBufferLoadBack(msgspec.Struct):
     context reports, remain owned here until the copy completes.
     ``load_transfers`` is the transfer list submitted to H2D; ``aux_xfers``
     retains the original staging owners and ``load_contexts`` each
-    component's part in the load.
+    component's part in the load. For intermediate streamed chunks
+    ``stream_meta`` is populated and tree insertion is deferred until the
+    H2D completion event synchronizes in `try_finish_load_back`.
     """
 
     request: CacheRequestHandle
@@ -174,6 +187,7 @@ class _OngoingBufferLoadBack(msgspec.Struct):
     device_indices: torch.Tensor
     load_transfers: list[PoolTransfer]
     load_contexts: list[BufferLoadBackContext]
+    stream_meta: Optional[InFlightStreamMeta] = None
 
 
 class _OwnershipCheck(msgspec.Struct):
@@ -363,6 +377,7 @@ class BufferModePipeline:
             tuple[list[int], Optional[str], Optional[str], MediaPrefixIdentity],
         ] = {}
         self.staged_prefetches: dict[CacheRequestHandle, _StagedPrefetch] = {}
+        self._stream = BufferStreamRestore(self)
         self.ongoing_buffer_load_back: dict[int, _OngoingBufferLoadBack] = {}
         # Device-side ownership checks of in-flight load-backs, by ack id.
         self._ownership_checks: dict[int, _OwnershipCheck] = {}
@@ -503,15 +518,39 @@ class BufferModePipeline:
 
     def holds_staging(self, request: CacheRequestHandle) -> bool:
         """The request's prefetch holds host staging: its storage read is in
-        flight or staged."""
+        flight, staged, or materializing an intermediate streamed chunk."""
         info = self._cache.ongoing_prefetch.get(request)
-        return request in self.staged_prefetches or (
-            info is not None and info.host_indices is not None
+        return (
+            request in self.staged_prefetches
+            or (info is not None and info.host_indices is not None)
+            or self._stream.holds_staging(request)
         )
+
+    def has_active_stream(self, request: CacheRequestHandle) -> bool:
+        return self._stream.has_active(request)
+
+    def has_pending_stream_loads(self) -> bool:
+        return self._stream.has_pending_loads()
+
+    def stream_materialized_tokens(self, request: CacheRequestHandle) -> int:
+        return self._stream.materialized_tokens(request)
+
+    def waiting_stream_span(
+        self, request: CacheRequestHandle
+    ) -> Optional[tuple[int, int]]:
+        return self._stream.waiting_span(request)
+
+    def flush_pending_stream_loads(self) -> None:
+        self._stream.flush_pending_loads()
+
+    def cancel_stream(
+        self, request: CacheRequestHandle, *, reason: Optional[str] = None
+    ) -> bool:
+        return self._stream.cancel(request, reason=reason)
 
     def is_idle(self) -> bool:
         """No queued, staged, or in-flight buffer-mode work or anchor pins."""
-        return not (
+        return self._stream.is_idle() and not (
             self.pending_hit_allocs
             or self.staged_prefetches
             or self.ongoing_buffer_load_back
@@ -1327,12 +1366,20 @@ class BufferModePipeline:
         """Allocate the hit-sized bounce and queue its storage read.
 
         False parks the operation for another allocation attempt; True means
-        the operation was queued or declined.
+        the operation was queued or declined. Oversized hits stream across
+        multiple chunks through the bounce arena instead of being dropped.
         """
         cache = self._cache
         cc = cache.cache_controller
-        if self._reject_oversized_prefetch(operation, hit_tokens):
-            return True
+        if not cc.can_fit_prefetch_host_buffers(operation, hit_tokens):
+            chunk_tokens = self._stream.plan_chunk_tokens(
+                operation, hit_tokens, HICACHE_WRITE_STAGING_POOL_FRACTION
+            )
+            if chunk_tokens > 0:
+                return self._stream.allocate_and_queue_chunk(
+                    operation, info, hit_tokens, aux_hit_tokens, chunk_tokens
+                )
+            return self._reject_oversized_prefetch(operation, hit_tokens)
         host_indices, alloc_len = self._allocate_prefetch_host_indices(
             operation, hit_tokens
         )
@@ -1346,6 +1393,7 @@ class BufferModePipeline:
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
+        self._stream.mark_final_in_flight(operation.handle)
         self._queue_prefetch(operation, info, hit_tokens, host_indices, alloc_len)
         return True
 
@@ -1399,15 +1447,20 @@ class BufferModePipeline:
             base = host_pool.least_full_class()
         return base + len(prefix_tokens) // self._cache.page_size
 
+    def _rotation_base_of_bounce(
+        self, host_indices: Optional[torch.Tensor], matched_len: int
+    ) -> Optional[int]:
+        host_pool = self._kv_shard_host_pool()
+        if host_pool is None or host_indices is None or not len(host_indices):
+            return None
+        first_owner = int(host_pool.placement.owner_of(host_indices[:1]))
+        first_page = matched_len // self._cache.page_size
+        return (first_owner - first_page) % host_pool.shard_size
+
     def _staged_rotation_base(self, f: _StagedPrefetch) -> Optional[int]:
         """Logical-page KV sharding: the chain rotation base the staged slots'
         owners imply for the fetched span."""
-        host_pool = self._kv_shard_host_pool()
-        if host_pool is None or f.host_indices is None or not len(f.host_indices):
-            return None
-        first_owner = int(host_pool.placement.owner_of(f.host_indices[:1]))
-        first_page = f.matched_len // self._cache.page_size
-        return (first_owner - first_page) % host_pool.shard_size
+        return self._rotation_base_of_bounce(f.host_indices, f.matched_len)
 
     def _defer_prefetch_for_host_capacity(
         self, request: CacheRequestHandle, tokens: int
@@ -1666,8 +1719,17 @@ class BufferModePipeline:
         req.mamba_host_hit_length = plan.mamba_slots
         # The device alone serves only this pass's joint match; the rest of the
         # span, fetched FULL or resident FULL the aux tail unlocks, is storage's.
-        req.storage_hit_length = f.matched_len + f.num_tokens - joint_len
-        req.storage_hit_start = joint_len
+        # For a streamed restore, prior intermediate chunks are already on
+        # device (and resolved in accounting); report the full streamed hit on
+        # the request while settling only this final chunk's credit.
+        effective_joint_len = (
+            min(joint_len, f.stream_storage_start)
+            if f.stream_storage_start is not None
+            else joint_len
+        )
+        req.storage_hit_length = f.matched_len + f.num_tokens - effective_joint_len
+        req.storage_hit_start = effective_joint_len
+        f.final_credited_tokens = f.matched_len + f.num_tokens - joint_len
         req.host_hit_is_storage = True
         req.staged_prefetch_plan = plan
         return True
@@ -1791,7 +1853,8 @@ class BufferModePipeline:
     ) -> bool:
         """Park the completed fetch as a held bounce; the scheduler surfaces
         it as host_hit_length and the adder consumes it via init_load_back.
-        Always returns True (ready is a stable, revisited state)."""
+        For an intermediate streamed chunk, queue H2D materialization and
+        return False so admission waits for the remaining tail."""
         cache = self._cache
         info = cache.ongoing_prefetch.pop(request)
         host_indices = info.host_indices
@@ -1800,6 +1863,9 @@ class BufferModePipeline:
         cc = cache.cache_controller
         prefix_ctx = self._prefetch_prefix_ctx.pop(request, None)
         prefix_tokens = prefix_ctx[0] if prefix_ctx is not None else None
+        media_identity = (
+            prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
+        )
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         # Component transfers are already present in comp_xfers.  Preserve the
         # derived sidecars from the storage operation as well; cc.load resolves
@@ -1813,6 +1879,21 @@ class BufferModePipeline:
         if occupied_tokens is None:
             occupied_tokens = self.host_allocation_units(host_indices, aux_xfers)
 
+        stream = self._stream._states.get(request)
+        if stream is not None and stream.in_flight_is_intermediate:
+            return self._stream.stage_intermediate_chunk(
+                request=request,
+                stream=stream,
+                info=info,
+                prefix_tokens=prefix_tokens,
+                num_tokens=num_tokens,
+                hash_value=hash_value,
+                aux_xfers=aux_xfers,
+                occupied_tokens=occupied_tokens,
+                media_identity=media_identity,
+            )
+
+        stream = self._stream.pop_state(request)
         staged = self._build_staged_prefetch(
             request,
             info,
@@ -1821,36 +1902,51 @@ class BufferModePipeline:
             hash_value,
             aux_xfers,
             occupied_tokens,
-            media_identity=(
-                prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
+            media_identity=media_identity,
+            stream_loaded_tokens=stream.materialized_tokens
+            if stream is not None
+            else 0,
+            stream_storage_start=(
+                stream.stream_storage_start if stream is not None else None
             ),
         )
         if staged is None:
-            # Nothing usable fetched: recompute.
+            # Nothing usable fetched: recompute (or keep already-materialized
+            # FULL chunks on pure-FULL models).
             cache.discard_storage_prefetch_accounting(request)
             self.release_anchor_lock(request)
             cc.append_host_mem_release(
                 host_indices[:num_tokens], extra_pools=aux_xfers or None
             )
             cc.prefetch_tokens_occupied -= occupied_tokens
-            cache.prefetch_loaded_tokens_by_reqid[request] = 0
-            cache.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+            self._stream.report_materialized_prefix(request, stream)
             return True
 
+        self._record_fetched_beliefs(staged.hash_values, aux_xfers)
+        self.staged_prefetches[request] = staged
+        cache.prefetch_loaded_tokens_by_reqid[request] = (
+            staged.stream_loaded_tokens + staged.num_tokens
+        )
+        cache.prefetch_loaded_storage_start_by_reqid[request] = (
+            staged.stream_storage_start
+            if staged.stream_storage_start is not None
+            else operation.storage_start
+        )
+        return True
+
+    def _record_fetched_beliefs(
+        self, kv_hashes: list[str], aux_xfers: list[PoolTransfer]
+    ) -> None:
         # The fetch is evidence for every pool it delivered (sound even if the
         # staged prefetch is later dropped): KV-derived sidecars came with the
         # staged pages, other pools with the keys their transfer carries.
-        beliefs = cache.storage_existence_cache
-        beliefs.pool(PoolName.KV).add(staged.hash_values)
+        beliefs = self._cache.storage_existence_cache
+        beliefs.pool(PoolName.KV).add(kv_hashes)
         for transfer in aux_xfers:
             if transfer.indices_from_pool == PoolName.KV:
-                beliefs.pool(transfer.name).add(staged.hash_values)
+                beliefs.pool(transfer.name).add(kv_hashes)
             elif transfer.keys:
                 beliefs.pool(transfer.name).add(transfer.keys)
-        self.staged_prefetches[request] = staged
-        cache.prefetch_loaded_tokens_by_reqid[request] = staged.num_tokens
-        cache.prefetch_loaded_storage_start_by_reqid[request] = operation.storage_start
-        return True
 
     def _build_staged_prefetch(
         self,
@@ -1862,6 +1958,9 @@ class BufferModePipeline:
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
+        *,
+        stream_loaded_tokens: int = 0,
+        stream_storage_start: Optional[int] = None,
     ) -> Optional[_StagedPrefetch]:
         has_aux = any(
             t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
@@ -1888,6 +1987,8 @@ class BufferModePipeline:
             media_identity=media_identity.slice(
                 0, len(prefix_tokens) + num_tokens + int(key.is_bigram)
             ),
+            stream_loaded_tokens=stream_loaded_tokens,
+            stream_storage_start=stream_storage_start,
         )
 
     def defer_staged_admission(self, req: Req, pool: str) -> None:
@@ -2005,9 +2106,12 @@ class BufferModePipeline:
         del self.staged_prefetches[request]
         self._staged_admission_defers.pop(request, None)
         req.staged_prefetch_plan = None
-        cache._settle_storage_prefetch_hit(
-            request, credited_tokens=req.storage_hit_length
+        credited_tokens = (
+            f.final_credited_tokens
+            if f.final_credited_tokens is not None
+            else req.storage_hit_length
         )
+        cache._settle_storage_prefetch_hit(request, credited_tokens=credited_tokens)
 
         full_indices = torch.cat([prefix_indices, device_indices])
         for component in self._swa_components():
@@ -2216,6 +2320,10 @@ class BufferModePipeline:
         self._free_completed_load_back_buffers(f)
 
         cc.prefetch_tokens_occupied -= f.occupied_tokens
+        if f.stream_meta is not None:
+            self._stream.finish_load_back(f)
+            return True
+
         logger.info(
             "HiCache prefetch fill committed req=%s filled=%d occupied=%d locked=%d",
             f.request.rid,
