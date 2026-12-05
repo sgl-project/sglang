@@ -14,7 +14,7 @@ from sglang.srt.utils import is_hip, is_npu
 _is_npu = is_npu()
 
 _FLASHINFER_GVR2_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
-_FLASHINFER_GVR2_SUPPORTED_K = frozenset({512, 1024, 2048})
+_FLASHINFER_GVR2_SUPPORTED_K = frozenset({512})
 _UNINITIALIZED = object()
 _flashinfer_gvr2_topk_fn = _UNINITIALIZED
 _flashinfer_gvr2_check_fn = None
@@ -67,7 +67,7 @@ def can_use_flashinfer_gvr2_topk(
 
     ``gvr_2`` requires datacenter Blackwell/Rubin (SM100/103/107), CuTe DSL,
     zero-based row offsets, fp32 2-D contiguous-inner logits with 16-byte
-    alignment and 4-element row stride alignment, and K in {512, 1024, 2048}.
+    alignment and 4-element row stride alignment, and K == 512.
     Batch-invariant mode stays on ``top_k_ragged_transform(deterministic=True)``.
     """
     if (
@@ -401,6 +401,7 @@ def triton_expand_qsa_block_indices(
             or out.dtype != torch.int32
             or out.device != block_indices.device
             or out.stride(1) != 1
+            or (rows > 1 and out.stride(0) < final_topk)
         ):
             raise ValueError(
                 f"invalid expand_qsa_block_indices out buffer: "

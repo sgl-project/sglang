@@ -25,6 +25,7 @@ _SUPPORTED_BLOCK_SIZES = frozenset({4, 8, 16, 32, 64, 128})
 _SUPPORTED_HEAD_DIMS = frozenset({64, 128, 192, 256})
 _SUPPORTED_KV_DTYPES = frozenset({torch.bfloat16, torch.float8_e4m3fn})
 _SUPPORTED_Q_DTYPES = frozenset({torch.bfloat16, torch.float8_e4m3fn})
+_FLASHINFER_PREFILL_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
 _MAX_BLOCK_TOPK = 512
 _PIN_RING_SLOTS = 4
 _DEFAULT_MAX_CACHED_WRAPPERS = 1024
@@ -67,6 +68,18 @@ def _get_flashinfer_prims_ts():
     return _prims_ts_api
 
 
+def _ensure_int32_contiguous(
+    tensor: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    if (
+        tensor.device != device
+        or tensor.dtype != torch.int32
+        or not tensor.is_contiguous()
+    ):
+        return tensor.to(device=device, dtype=torch.int32).contiguous()
+    return tensor
+
+
 def is_flashinfer_qsa_prefill_supported(
     kv_dtype: torch.dtype,
     block_size: int,
@@ -82,6 +95,10 @@ def is_flashinfer_qsa_prefill_supported(
         is_npu()
         or is_hip()
         or not is_sm100_supported()
+        or (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability() not in _FLASHINFER_PREFILL_CCS
+        )
         or is_batch_invariant_mode_enabled()
         or _is_cuda_stream_capturing()
     ):
@@ -488,7 +505,6 @@ def qsa_sparse_paged_prefill_flashinfer(
     scale: float,
     k_scale: float = 1.0,
     v_scale: float = 1.0,
-    workspace_holder: Optional[dict[str, torch.Tensor]] = None,
     qo_indptr: Optional[torch.Tensor] = None,
     prefill_cache: Optional[QSAFlashInferPrefillCache] = None,
     skip_zero_partial_tail: bool = False,
@@ -564,40 +580,13 @@ def qsa_sparse_paged_prefill_flashinfer(
         num_pages, page_size, num_kv_heads, head_dim
     )
 
-    if (
-        block_table.device != q.device
-        or block_table.dtype != torch.int32
-        or not block_table.is_contiguous()
-    ):
-        block_table = block_table.to(device=q.device, dtype=torch.int32).contiguous()
-    if (
-        block_indices.device != q.device
-        or block_indices.dtype != torch.int32
-        or not block_indices.is_contiguous()
-    ):
-        block_indices = block_indices.to(
-            device=q.device, dtype=torch.int32
-        ).contiguous()
-    if (
-        token_to_req.device != q.device
-        or token_to_req.dtype != torch.int32
-        or not token_to_req.is_contiguous()
-    ):
-        token_to_req = token_to_req.to(device=q.device, dtype=torch.int32).contiguous()
-    if (
-        positions.device != q.device
-        or positions.dtype != torch.int32
-        or not positions.is_contiguous()
-    ):
-        positions = positions.to(device=q.device, dtype=torch.int32).contiguous()
+    block_table = _ensure_int32_contiguous(block_table, q.device)
+    block_indices = _ensure_int32_contiguous(block_indices, q.device)
+    token_to_req = _ensure_int32_contiguous(token_to_req, q.device)
+    positions = _ensure_int32_contiguous(positions, q.device)
 
     if not skip_zero_partial_tail:
-        if (
-            seq_lens.device != q.device
-            or seq_lens.dtype != torch.int32
-            or not seq_lens.is_contiguous()
-        ):
-            seq_lens = seq_lens.to(device=q.device, dtype=torch.int32).contiguous()
+        seq_lens = _ensure_int32_contiguous(seq_lens, q.device)
         zero_partial_tail_kv(
             k_pages_nhd, v_pages_nhd, block_table, seq_lens, block_size
         )
@@ -612,154 +601,83 @@ def qsa_sparse_paged_prefill_flashinfer(
     else:
         q_input = q.contiguous()
 
+    cache = (
+        prefill_cache
+        if prefill_cache is not None
+        else QSAFlashInferPrefillCache(max_wrappers=1, max_ws_size_entries=1)
+    )
     if qo_indptr is None:
         if cu_seqlens_q_cpu is None:
             raise ValueError("either qo_indptr or cu_seqlens_q_cpu must be provided")
-        if prefill_cache is not None:
-            qo_indptr = prefill_cache.prepare_qo_indptr(
-                cu_seqlens_q_cpu, num_tokens, device=q.device
-            )
-        else:
-            qo_indptr_cpu = build_qsa_prefill_qo_indptr_cpu(
-                cu_seqlens_q_cpu,
-                num_tokens,
-                group_size=FLASHINFER_QSA_PREFILL_GROUP_SIZE,
-            )
-            if q.device.type == "cuda":
-                qo_indptr = qo_indptr_cpu.pin_memory().to(
-                    device=q.device, non_blocking=True
-                )
-            else:
-                qo_indptr = qo_indptr_cpu.to(device=q.device)
+        qo_indptr = cache.prepare_qo_indptr(
+            cu_seqlens_q_cpu, num_tokens, device=q.device
+        )
     else:
         if qo_indptr.ndim != 1 or qo_indptr.numel() < 2:
             raise ValueError(
                 "qo_indptr must be a 1-D tensor with at least 2 elements, "
                 f"got shape {tuple(qo_indptr.shape)}"
             )
-        if (
-            qo_indptr.device != q.device
-            or qo_indptr.dtype != torch.int32
-            or not qo_indptr.is_contiguous()
-        ):
-            qo_indptr = qo_indptr.to(device=q.device, dtype=torch.int32).contiguous()
+        qo_indptr = _ensure_int32_contiguous(qo_indptr, q.device)
 
     max_seq_len_kv = int(block_table.shape[1]) * page_size
     block_topk = int(block_indices.shape[1])
     num_routes = qo_indptr.numel() - 1
 
-    if prefill_cache is not None:
-        workspace = prefill_cache.get_workspace(
-            get_ws_size,
-            q_input,
-            k_pages_hnd,
-            block_table,
-            block_topk=block_topk,
-            max_seq_len_kv=max_seq_len_kv,
-            qo_indptr=qo_indptr,
-            block_size=block_size,
-            out_dtype=out.dtype,
-        )
-        plan_key = (
-            k_pages_hnd.data_ptr(),
-            k_pages_hnd.shape,
-            k_pages_hnd.stride(),
-            v_pages_hnd.data_ptr(),
-            v_pages_hnd.shape,
-            v_pages_hnd.stride(),
-            qo_indptr.data_ptr(),
-            workspace.data_ptr(),
-            workspace.numel(),
-            num_routes,
-            num_tokens,
-            int(block_table.shape[0]),
-            int(block_table.shape[1]),
-            max_seq_len_kv,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            page_size,
-            block_size,
-            block_topk,
-            q_input.dtype,
-            kv_dtype,
-            out.dtype,
-            q.device,
-        )
-        wrapper = prefill_cache.get_wrapper(
-            wrapper_cls,
-            plan_key,
-            num_routes=num_routes,
-            num_q_heads=num_q_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            block_size=block_size,
-            page_size=page_size,
-            block_topk=block_topk,
-            max_seq_len_kv=max_seq_len_kv,
-            device=q.device,
-            workspace=workspace,
-            q_dtype=q_input.dtype,
-            kv_dtype=kv_dtype,
-            out_dtype=out.dtype,
-        )
-    else:
-        if q.device.type == "cuda" and _is_cuda_stream_capturing():
-            raise RuntimeError(
-                "QSA FlashInfer prefill cannot plan a wrapper during CUDA graph capture"
-            )
-        ws_bytes = max(
-            0,
-            int(
-                get_ws_size(
-                    q_input,
-                    k_pages_hnd,
-                    block_table,
-                    block_topk=block_topk,
-                    max_seq_len_kv=max_seq_len_kv,
-                    qo_indptr=qo_indptr,
-                    group_size=FLASHINFER_QSA_PREFILL_GROUP_SIZE,
-                    kv_block_size=block_size,
-                    split_kv=False,
-                    out_dtype=out.dtype,
-                )
-            ),
-        )
-        if workspace_holder is not None:
-            workspace = workspace_holder.get("buf")
-            if (
-                workspace is None
-                or workspace.device != q.device
-                or workspace.numel() < ws_bytes
-            ):
-                alloc_bytes = _align_workspace_bytes(ws_bytes)
-                workspace = torch.empty(alloc_bytes, dtype=torch.uint8, device=q.device)
-                workspace_holder["buf"] = workspace
-            elif ws_bytes > 0:
-                workspace = workspace[:ws_bytes]
-        else:
-            alloc_bytes = _align_workspace_bytes(ws_bytes)
-            workspace = torch.empty(alloc_bytes, dtype=torch.uint8, device=q.device)
-
-        wrapper = wrapper_cls()
-        wrapper.plan(
-            num_routes,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            block_size,
-            page_size,
-            block_topk,
-            max_seq_len_kv,
-            device=q.device,
-            workspace_buffer=workspace,
-            group_size=FLASHINFER_QSA_PREFILL_GROUP_SIZE,
-            packed_query=True,
-            split_kv=False,
-            q_dtype=q_input.dtype,
-            kv_dtype=kv_dtype,
-            out_dtype=out.dtype,
-        )
+    workspace = cache.get_workspace(
+        get_ws_size,
+        q_input,
+        k_pages_hnd,
+        block_table,
+        block_topk=block_topk,
+        max_seq_len_kv=max_seq_len_kv,
+        qo_indptr=qo_indptr,
+        block_size=block_size,
+        out_dtype=out.dtype,
+    )
+    plan_key = (
+        k_pages_hnd.data_ptr(),
+        k_pages_hnd.shape,
+        k_pages_hnd.stride(),
+        v_pages_hnd.data_ptr(),
+        v_pages_hnd.shape,
+        v_pages_hnd.stride(),
+        qo_indptr.data_ptr(),
+        workspace.data_ptr(),
+        workspace.numel(),
+        num_routes,
+        num_tokens,
+        int(block_table.shape[0]),
+        int(block_table.shape[1]),
+        max_seq_len_kv,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        block_size,
+        block_topk,
+        q_input.dtype,
+        kv_dtype,
+        out.dtype,
+        q.device,
+    )
+    wrapper = cache.get_wrapper(
+        wrapper_cls,
+        plan_key,
+        num_routes=num_routes,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        block_size=block_size,
+        page_size=page_size,
+        block_topk=block_topk,
+        max_seq_len_kv=max_seq_len_kv,
+        device=q.device,
+        workspace=workspace,
+        q_dtype=q_input.dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out.dtype,
+    )
 
     wrapper.run(
         q_input,

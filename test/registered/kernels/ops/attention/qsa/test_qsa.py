@@ -2550,6 +2550,11 @@ def test_qsa_expand_block_indices_out_zero_copy():
         token_topk,
     )
     assert torch.equal(out.cpu(), ref) and torch.all(bridge[rows:] == 99)
+    overlapping = torch.empty((1, token_topk + COMPRESS_RATIO - 1), dtype=torch.int32, device=device).expand(rows, -1)
+    with pytest.raises(ValueError, match="invalid expand_qsa_block_indices out buffer"):
+        triton_expand_qsa_block_indices(
+            block_indices, query_positions, sequence_lengths, COMPRESS_RATIO, token_topk, out=overlapping
+        )
 
 
 def test_qsa_rejects_hnd_kv_cache_early_and_in_paged_prefill(monkeypatch):
