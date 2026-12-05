@@ -951,6 +951,7 @@ def run_one_case(
             "temperature": temperature,
             "stream": True,
             "ignore_eos": ignore_eos,
+            "stream_options": {"include_usage": True},
         }
         if return_logprob:
             payload["logprobs"] = 1
@@ -1050,8 +1051,12 @@ def run_one_case(
 
     # Run the request
     recorder: Optional[BatchStreamRecorder] = None
+    reported_output_tokens: Optional[int] = None
     tic = time.perf_counter()
     if backend == "vllm":
+        pending_indices = set(range(len(input_ids)))
+        if not pending_indices:
+            raise ValueError("No input prompts in the vLLM benchmark batch.")
         with requests.post(
             gen_url,
             json=payload,
@@ -1063,7 +1068,6 @@ def run_one_case(
             # Get the TTFT of the last request in the batch
             last_ttft = 0.0
             # Parse OpenAI-compatible streaming format from vLLM
-            first_token_indices = set()
             for chunk in response.iter_lines(decode_unicode=False):
                 chunk = chunk.decode("utf-8")
                 if chunk and chunk.startswith("data:"):
@@ -1073,12 +1077,19 @@ def run_one_case(
                     data = json.loads(data_str)
                     if "error" in data:
                         raise RuntimeError(f"Request has failed. {data}.")
-                    for choice in data.get("choices", []):
+                    choices = data.get("choices", [])
+                    if not choices and data.get("usage"):
+                        reported_output_tokens = data["usage"].get("completion_tokens")
+                    for choice in choices:
                         idx = choice["index"]
-                        if idx not in first_token_indices:
-                            first_token_indices.add(idx)
-                            if len(first_token_indices) == batch_size:
+                        if idx in pending_indices:
+                            pending_indices.remove(idx)
+                            if not pending_indices:
                                 last_ttft = time.perf_counter() - tic
+        if pending_indices:
+            raise RuntimeError(
+                f"No stream chunk received for request indices {sorted(pending_indices)}."
+            )
     else:
         # mmmu can silently return fewer prompts than requested.
         recorder = BatchStreamRecorder(batch_size=len(input_ids))
@@ -1099,8 +1110,13 @@ def run_one_case(
     # Compute metrics
     latency = time.perf_counter() - tic
     if recorder is None:
-        # vllm chunks carry no token counts; assume the requested lengths.
-        total_output_tokens = batch_size * output_len
+        total_output_tokens = reported_output_tokens
+        if total_output_tokens is None:
+            # Older or compatible endpoints may omit the final usage chunk.
+            total_output_tokens = batch_size * output_len
+            print(
+                "WARNING: no streamed completion token count; using requested lengths."
+            )
         decode_window_tokens = float(total_output_tokens)
         num_early_stopped = None
         steady_state_window: Optional[SteadyStateWindow] = None
