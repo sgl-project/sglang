@@ -4870,8 +4870,12 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         cc.start_writing()
         # Without overlap the forward and state copies run on the current stream.
+        # Frees that act at once take effect on the current stream too.
         current_stream = (
-            None if cc.forward_on_fence_stream else device_module.current_stream()
+            None
+            if cc.forward_on_fence_stream
+            and not self.token_to_kv_pool_allocator.frees_act_at_once
+            else device_module.current_stream()
         )
         for ack in cc.ack_write_queue:
             if current_stream is not None:
