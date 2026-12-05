@@ -114,6 +114,15 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
                     self.hc_count, self.hidden_size, rank, eps, delta_rms_match
                 )
 
+        self._install_per_pass_caches()
+        # The KV pool sizes itself from the model's layer ids, so declare the
+        # extra per-pass slots here rather than duplicating the geometry.
+        self.extra_full_attention_layer_ids = [
+            self.cache_layer_id(i, p)
+            for p in range(1, self.num_passes)
+            for i in range(self.core_start, self.core_end)
+            if getattr(self.layers[i], "attn", None) is not None
+        ]
         _load_sidecar(self, adapter, self.num_passes)
         logger.info(
             "Looped Qwen4-Exp: core [%d, %d) x %d passes, mixers %s, "
@@ -126,6 +135,50 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
             self.cd_omega,
             self.cd_ref,
         )
+
+    def _install_per_pass_caches(self) -> None:
+        """Give each extra pass its own attention cache and QSA indexer.
+
+        With ``share_cache`` every pass reads and writes the physical layer's
+        cache, so pass ``p >= 1`` overwrites pass 0's attention state and its
+        sparse-indexer buffer. The reference vLLM plugin avoids this by keeping
+        the weight-bearing submodules shared while giving each pass a distinct
+        ``Attention`` and ``QSAIndexer``; ``configs/inkling2.py`` does the same
+        through ``cache_layer_id``.
+
+        Only the full_attention layers in the core need this: the GDN layers keep
+        a small fixed-size recurrent state rather than a growing KV cache.
+        """
+        if self.share_cache or self.num_passes <= 1:
+            return
+
+        import copy as _copy
+
+        for i in range(self.core_start, self.core_end):
+            layer = self.layers[i]
+            from sglang.srt.layers.radix_attention import RadixAttention
+
+            attn = getattr(layer, "attn", None)
+            if not isinstance(attn, RadixAttention):
+                # A linear_attention (GDN) layer: fixed-size recurrent state,
+                # no growing KV cache, so nothing to duplicate per pass.
+                continue
+
+            passes = [attn]
+            for p in range(1, self.num_passes):
+                clone = _copy.copy(attn)  # shallow: shares weights and config
+                clone.layer_id = self.cache_layer_id(i, p)
+                passes.append(clone)
+            layer.pass_attn = nn.ModuleList(passes)
+
+            indexer = getattr(layer, "indexer", None)
+            if indexer is not None:
+                idx_passes = [indexer]
+                for p in range(1, self.num_passes):
+                    ic = _copy.copy(indexer)
+                    ic.layer_id = self.cache_layer_id(i, p)
+                    idx_passes.append(ic)
+                layer.pass_indexer = nn.ModuleList(idx_passes)
 
     def _validate(self, config) -> None:
         if not 0 <= self.core_start < self.core_end <= len(self.layers):
@@ -207,6 +260,16 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         aux_hidden_states = AuxHiddenStateList()
         prepared_norm = None
 
+        def _select(i: int, pass_idx: int) -> None:
+            """Point a looped layer at its pass-specific attention and indexer."""
+            layer = self.layers[i]
+            attns = getattr(layer, "pass_attn", None)
+            if attns is not None:
+                layer.attn = attns[min(pass_idx, len(attns) - 1)]
+            idxs = getattr(layer, "pass_indexer", None)
+            if idxs is not None:
+                layer.indexer = idxs[min(pass_idx, len(idxs) - 1)]
+
         def run_layer(i: int) -> None:
             """One layer visit, advancing ``hidden_states`` and ``prepared_norm``."""
             nonlocal hidden_states, prepared_norm
@@ -265,6 +328,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
                     prepared_norm = None
                     clear_residual_batch(forward_batch)
                     residual_batch.start(forward_batch)
+                _select(i, pass_idx)
                 run_layer(i)
             if pass_idx == 0:
                 m_first = hidden_states
@@ -384,6 +448,12 @@ class LoopedQwen4ExpForConditionalGeneration(Qwen4ExpForConditionalGeneration):
     weight loader are all inherited, so the loop is reachable without touching the
     base class.
     """
+
+    @property
+    def extra_full_attention_layer_ids(self):
+        # The KV configurator reads this off the CausalLM wrapper, while the
+        # geometry lives on the inner model.
+        return getattr(self.model, "extra_full_attention_layer_ids", None)
 
     def __init__(
         self,

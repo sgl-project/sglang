@@ -1501,6 +1501,10 @@ class ModelConfig:
     def linear_attn_registry_result(self) -> Any:
         return get_linear_attn_config(self.hf_config)
 
+    # A looped model declares its extra per-pass attention cache layers here
+    # before the KV pool is sized; see hybrid_arch._with_loop_pass_layers.
+    extra_full_attention_layer_ids: list[int] | None = None
+
     @property
     def has_asymmetric_kv(self) -> bool:
         """Whether K and V rows differ in width (MiMoV2 is 192 / 128).

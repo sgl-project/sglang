@@ -2888,6 +2888,14 @@ class KVCacheConfigurator:
                 if self.layer_info.start_layer <= i < self.layer_info.end_layer
             ]
         )
+        # A looped model appends per-pass cache layers beyond the physical range
+        # (e.g. 40.. for a second pass), so the start/end filter above drops them.
+        # They are declared by the model and must survive it.
+        extra = getattr(self.model, "extra_full_attention_layer_ids", None)
+        if extra:
+            full_attention_layer_ids = list(full_attention_layer_ids) + [
+                i for i in extra if i not in full_attention_layer_ids
+            ]
         extra_args = {}
         if self.use_mla_backend:
             extra_args = {

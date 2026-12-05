@@ -1568,7 +1568,14 @@ class HybridLinearAttnBackend(AttentionBackend):
         if layer is not None:
             layer_id = layer.layer_id
         assert layer_id is not None, "either layer or layer_id must be provided"
-        return layer_id in self.full_attn_layers
+        if layer_id in self.full_attn_layers:
+            return True
+        # A looped model gives extra passes full-attention cache layers beyond the
+        # physical range. The backend is constructed before the model, so accept
+        # them by type: a RadixLinearAttention is the only non-full case.
+        from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+
+        return layer is not None and not isinstance(layer, RadixLinearAttention)
 
     def init_forward_metadata_out_graph(
         self,
