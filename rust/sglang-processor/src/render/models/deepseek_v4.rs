@@ -16,7 +16,8 @@ use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
 use tokenizers::{AddedVocabulary, Tokenizer};
 
-use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
+use super::pydantic_dump::{continues_final_message, function_dump};
+use crate::py::pydantic_bool;
 use crate::py::python_json_compact;
 use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
 

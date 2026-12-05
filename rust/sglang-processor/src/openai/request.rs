@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::{
     BoolList, BoolOrList, Int64List, Int64OrList, OptionalInt64, OptionalInt64List,
@@ -12,7 +12,7 @@ use sglang_api_types::api::v1::{
 };
 
 use super::{OpenAiHeaders, OpenAiSettings, Unsupported};
-use crate::py::{py_strip, python_json};
+use crate::py::{py_strip, pydantic_bool, python_json};
 
 pub(super) fn default_model() -> String {
     "default".into()
@@ -22,6 +22,12 @@ pub(super) fn one() -> i64 {
 }
 pub(super) fn yes() -> bool {
     true
+}
+
+/// A `bool` field as pydantic's lax `bool` reads it; anything else, `null`
+/// included, fails the request.
+pub(super) fn lax_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    pydantic_bool(&Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Deserialize)]
