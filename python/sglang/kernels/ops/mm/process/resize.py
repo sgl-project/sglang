@@ -8,6 +8,8 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
+from packaging.version import Version
+from PIL import __version__ as pillow_version
 
 # Filters each reference implements on uint8 RGB with antialiasing.
 _REFERENCE_FILTERS = {
@@ -16,6 +18,7 @@ _REFERENCE_FILTERS = {
 }
 _SUPPORT = {"lanczos": 3.0, "bicubic": 2.0, "bilinear": 1.0}
 _PILLOW_PRECISION = 22
+_PILLOW_VERTICAL_FIRST = Version(pillow_version) >= Version("12.2")
 _MAX_INDEX = 2**31 - 1
 
 
@@ -290,8 +293,8 @@ def resize_rgb(
     ``reference`` names the CPU implementation the output equals bit for bit;
     callers choose it, the kernel never substitutes one for another:
 
-    - ``"pillow"``: Pillow 12 ``Image.resize`` with ``filter`` in lanczos,
-      bicubic or bilinear (22-bit integer weights). Pillow 13 differs.
+    - ``"pillow"``: the installed Pillow ``Image.resize`` with ``filter`` in lanczos,
+      bicubic or bilinear (22-bit integer weights). Pillow <13 is supported.
     - ``"torchvision"``: ``torchvision.transforms.v2.functional.resize`` on a
       CPU uint8 tensor with ``antialias=True`` (int16 weights), for bicubic or
       bilinear. Torchvision's CUDA path resizes in float32 and differs.
@@ -355,10 +358,13 @@ def resize_rgb(
     )
     if max(source_span, per_image) > _MAX_INDEX:
         raise ValueError("RGB resampling indexes each image with int32 offsets")
-    # Pillow resizes very tall images vertically first (Image.resize, Pillow 12).
+    # Pillow 12.2 changed the pass order for tall images during downsampling
     order = (
         ("y", "x")
-        if reference == "pillow" and source_h > 100 * source_w and height < source_h
+        if reference == "pillow"
+        and _PILLOW_VERTICAL_FIRST
+        and source_h > 100 * source_w
+        and height < source_h
         else ("x", "y")
     )
     target = {"x": width, "y": height}
