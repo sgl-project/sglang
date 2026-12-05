@@ -606,7 +606,7 @@ class QSAIndexer(MultiPlatformOp):
         # their scores, and never reads past a row's length.
         use_fast_topk = (
             not _is_npu
-            and q.is_cuda
+            and (q.is_cuda or q.device.type == "musa")
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )

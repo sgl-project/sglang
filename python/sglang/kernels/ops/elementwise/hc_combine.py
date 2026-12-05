@@ -79,6 +79,21 @@ def hc_combine(
     -------
     Combined tensor, same shape/dtype as residual.
     """
+    if residual.device.type == "musa":
+        from sglang.kernels.ops.elementwise.hc_combine_triton import (
+            hc_combine_triton,
+        )
+
+        return hc_combine_triton(
+            block_output,
+            residual,
+            normed_residual,
+            inject_weight,
+            hc_count,
+            hidden_size,
+            out,
+        )
+
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     n = normed_residual.reshape(-1, hc_count * hidden_size)
@@ -121,6 +136,17 @@ def hc_combine_split(
     hidden_size: int,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if residual.device.type == "musa":
+        return hc_combine(
+            block_output,
+            residual,
+            normed_residual,
+            inject_weight,
+            hc_count,
+            hidden_size,
+            out,
+        )
+
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     n = normed_residual.reshape(-1, hc_count * hidden_size)
