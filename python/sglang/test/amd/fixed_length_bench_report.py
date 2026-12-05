@@ -6,6 +6,9 @@ The record is a list with one entry per server cell, as
 Standard library only.
 """
 
+import html
+import shlex
+
 POINT_HEADER = (
     "| conc | server | total tok/s/GPU | output tok/s/GPU | tok/s/user "
     "| TTFT p50 / p99 (s) | TPOT p50 / p99 (ms) | E2E p50 (s) | accept len "
@@ -73,6 +76,51 @@ def _point_line(record: dict, point: dict) -> str:
     )
 
 
+def _server_words(record: dict) -> list:
+    """The env assignments, then one word per option with its values."""
+    words = [f"{k}={shlex.quote(v)}" for k, v in record["server_env"].items()]
+    options = []
+    for arg in record["server_args"]:
+        if arg.startswith("--") or not options:
+            options.append([arg])
+        else:
+            options[-1].append(arg)
+    return words + [shlex.join(option) for option in options]
+
+
+def _config_block(records: list) -> str:
+    """The server command, collapsed: what every cell shares as one command,
+    then one line per cell with what only it adds."""
+    words = {record["cell"]: _server_words(record) for record in records}
+    shared = [
+        word
+        for word in words[records[0]["cell"]]
+        if all(word in other for other in words.values())
+    ]
+    command = f"sglang serve --model-path {shlex.quote(records[0]['model'])}"
+    lines = [
+        " \\\n  ".join(
+            [word for word in shared if not word.startswith("--")]
+            + [command]
+            + [word for word in shared if word.startswith("--")]
+        )
+    ]
+    if any(word not in shared for cell_words in words.values() for word in cell_words):
+        width = max(len(cell) for cell in words)
+        lines.append("# Each server adds these env vars and flags:")
+        lines += [
+            f"# {cell.ljust(width)}  "
+            + " ".join(word for word in cell_words if word not in shared)
+            for cell, cell_words in words.items()
+        ]
+    text = html.escape("\n".join(lines), quote=False)
+    # <pre> after a blank line is a raw HTML block, so only HTML needs escaping.
+    return (
+        "\n<details><summary>Server command</summary>\n\n"
+        f"<pre>\n{text}\n</pre>\n\n</details>\n"
+    )
+
+
 def _server_order(record: dict) -> tuple:
     """By the cell's lowest concurrency, so tp4-c8 sorts before tp4-c16."""
     concs = [point["conc"] for point in record.get("points", [])]
@@ -80,8 +128,8 @@ def _server_order(record: dict) -> tuple:
 
 
 def render_markdown(records: list) -> str:
-    """The GSM8K gate of each server, then one table per workload with every
-    concurrency, whichever server cell measured it."""
+    """The GSM8K gate and the command of each server, then one table per
+    workload with every concurrency, whichever server cell measured it."""
     if not records:
         return "No fixed-length results.\n"
     head = records[0]
@@ -94,7 +142,9 @@ def render_markdown(records: list) -> str:
         "| server | GSM8K | threshold | image | sglang |\n"
         "| --- | ---: | ---: | --- | --- |\n"
     ]
-    out += [_server_line(record) for record in sorted(records, key=_server_order)]
+    by_server = sorted(records, key=_server_order)
+    out += [_server_line(record) for record in by_server]
+    out.append(_config_block(by_server))
     points = [(r, p) for r in records for p in r.get("points", [])]
     for isl, osl in sorted({(p["isl"], p["osl"]) for _, p in points}):
         rows = sorted(
