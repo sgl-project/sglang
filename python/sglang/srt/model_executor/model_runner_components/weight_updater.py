@@ -298,6 +298,7 @@ class WeightUpdater:
         if recapture_cuda_graph and (
             self.device == "cuda"
             or self.device == "musa"
+            or self.device == "mlu"
             or (
                 current_platform.is_out_of_tree()
                 and current_platform.capabilities.graph_capture
