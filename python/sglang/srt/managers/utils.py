@@ -132,6 +132,8 @@ class GenerationBatchResult:
     # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
     # to validate that skipped output is never consumed.
     skipped_output_comm: bool = False
+    # Requests whose external-linker load failed on this or an earlier PP stage.
+    pp_failed_load_rids: tuple[str, ...] = ()
 
     # For output processing
     extend_input_len_per_req: Optional[List[int]] = None
@@ -159,6 +161,11 @@ class GenerationBatchResult:
     output_ids: Optional[List[List[int]]] = None
     grammar_rejected_rows: Optional[List[bool]] = None
     accept_lens_cpu: Optional[List[int]] = None
+
+    # Set by emit_decode_output, which streams a decode result before its retire;
+    # per row, the accepted tokens it sent (None for a row that left the batch).
+    output_emitted: bool = False
+    emitted_accept_tokens: Optional[List[Optional[List[int]]]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor

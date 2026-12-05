@@ -613,6 +613,37 @@ def test_action_parallel_info_reports_single_rank_without_process_group():
     }
 
 
+def test_pi05_checkpoint_config_follows_declared_tokenizer(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    tok_dir = ckpt / "tokenizer"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "tokenizer_config.json").write_text("{}")
+    (ckpt / "policy_preprocessor.json").write_text(
+        '{"steps": ["bad", {"artifacts": null}, '
+        '{"artifacts": {"tokenizer_name": "tokenizer"}}]}'
+    )
+    config = Pi05PipelineConfig()
+    Pi05PolicyModel._apply_checkpoint_tokenizer(str(ckpt), config)
+    assert config.tokenizer_name == str(tok_dir.resolve())
+    for explicit in ("google/paligemma-3b-pt-224", "custom"):
+        config = Pi05PipelineConfig(tokenizer_name=explicit)
+        Pi05PolicyModel._apply_checkpoint_tokenizer(str(ckpt), config)
+        assert config.tokenizer_name == explicit
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "tokenizer_config.json").write_text("{}")
+    (ckpt / "empty").mkdir()
+    (ckpt / "tok_link").symlink_to(outside)
+    for bad in ("empty", "../outside", str(outside), "tok_link"):
+        (ckpt / "policy_preprocessor.json").write_text(
+            json.dumps({"steps": [{"artifacts": {"tokenizer_name": bad}}]})
+        )
+        config = Pi05PipelineConfig()
+        Pi05PolicyModel._apply_checkpoint_tokenizer(str(ckpt), config)
+        assert config.tokenizer_name == "google/paligemma-3b-pt-224"
+
+
 def test_pi05_siglip_reuses_srt_model_with_layerwise_groups():
     config = SimpleNamespace(
         hidden_size=8,
@@ -967,3 +998,20 @@ def test_prefix_kv_cache_only_stops_after_the_last_layer_kv():
     calls.clear()
     model(inputs_embeds=torch.zeros(1, 2, 4), use_cache=True)
     assert calls == [("forward", 0), ("forward", 1), ("forward", 2), ("norm",)]
+
+
+def test_pi05_int8_components_reject_action_heads_and_unknown_names():
+    # FP32 action/time heads are a stability set and must never be INT8.
+    for components in (
+        ["action_heads"],
+        ["paligemma", "lm_head"],
+        ["vision", "vision"],
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(int8_components=components)
+    assert Pi05PipelineConfig(
+        int8_components=["paligemma", "vision"]
+    ).int8_components == [
+        "paligemma",
+        "vision",
+    ]

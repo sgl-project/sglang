@@ -19,7 +19,7 @@ second table locks that MoE input x layout x CP decision.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -272,7 +272,9 @@ class TestRowBucketMoeBound(CustomTestCase):
                         self.assertFalse(has_forward_context())
                     return inputs
 
-                def record(body, rows, count, batch, start, free_before):
+                def record(
+                    body, rows, count, batch, start, free_before, output_key=None
+                ):
                     body()
                     return SimpleNamespace(
                         batch=(),
@@ -351,7 +353,9 @@ class TestRowBucketMoeBound(CustomTestCase):
                     )
                     return [(torch.arange(inputs[0].shape[0]) < bound).reshape(-1, 1)]
 
-                def record(body, rows, count, batch, start, free_before):
+                def record(
+                    body, rows, count, batch, start, free_before, output_key=None
+                ):
                     outputs = body()
 
                     def replay():
