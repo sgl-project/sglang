@@ -287,5 +287,58 @@ def test_merge_attn_states(
         generate_markdown_table()
 
 
+def _merge_args(num_tokens=4, num_heads=8, head_size=128):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    v = torch.randn(
+        num_tokens, num_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    s = torch.randn(num_tokens, num_heads, dtype=torch.float32, device="cuda")
+    return v, s, v.clone(), s.clone()
+
+
+def test_merge_state_v2_rejects_sliced_output_without_writing():
+    args = _merge_args()
+    buf = torch.full((4, 16, 128), 99.0, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError):
+        merge_state_v2(*args, v_merged=buf[:, :8, :])
+    torch.cuda.synchronize()
+    assert torch.all(buf == 99.0)
+
+
+@pytest.mark.parametrize(
+    "name, shape, dtype",
+    [
+        ("v_merged", (4, 4, 128), torch.bfloat16),
+        ("v_merged", (4, 8, 128), torch.float16),
+        ("s_merged", (4, 4), torch.float32),
+        ("s_merged", (4, 8), torch.float16),
+    ],
+)
+def test_merge_state_v2_rejects_bad_output(name, shape, dtype):
+    args = _merge_args()
+    with pytest.raises(RuntimeError):
+        merge_state_v2(*args, **{name: torch.empty(shape, dtype=dtype, device="cuda")})
+
+
+@pytest.mark.parametrize("name", ["v_a", "v_b", "v_merged"])
+def test_merge_state_v2_rejects_unaligned_view(name):
+    v_a, s_a, v_b, s_b = _merge_args()
+    kwargs = dict(v_a=v_a, s_a=s_a, v_b=v_b, s_b=s_b, v_merged=v_a.clone())
+    flat = torch.zeros(v_a.numel() + 1, dtype=v_a.dtype, device="cuda")
+    kwargs[name] = flat[1:].view_as(v_a)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        merge_state_v2(**kwargs)
+
+
+def test_merge_state_v2_empty_input():
+    args = _merge_args(num_tokens=0)
+    output, output_lse = merge_state_v2(*args)
+    assert output.shape == (0, 8, 128)
+    assert output_lse.shape == (0, 8)
+    torch.cuda.synchronize()
+    assert (torch.ones(1, device="cuda") + 1).item() == 2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -1,7 +1,9 @@
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 
 #include "pytorch_extension_utils.h"
@@ -167,6 +169,13 @@ void merge_attn_states_launcher(
   const uint threads_per_head = head_size / pack_size;
   const uint total_threads = num_tokens * num_heads * threads_per_head;
 
+  // The kernel accesses these tensors in 128-bit packs.
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(prefix_output.data_ptr()) % 16 == 0, "v_a must be 16-byte aligned");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(suffix_output.data_ptr()) % 16 == 0, "v_b must be 16-byte aligned");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0, "v_merged must be 16-byte aligned");
+  // An empty grid is an invalid launch configuration.
+  if (total_threads == 0) return;
+
   dim3 block(NUM_THREADS);
   dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
 
@@ -174,6 +183,7 @@ void merge_attn_states_launcher(
   auto stream = at::cuda::getCurrentCUDAStream();
 
   LAUNCH_MERGE_ATTN_STATES(scalar_t, NUM_THREADS);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #define CALL_MERGE_ATTN_STATES_LAUNCHER(scalar_t)                                 \
@@ -184,16 +194,18 @@ void merge_attn_states_launcher(
 void merge_state_v2(
     at::Tensor v_a, at::Tensor s_a, at::Tensor v_b, at::Tensor s_b, at::Tensor v_merged, at::Tensor s_merged) {
   // Input tensors must be contiguous
-  CHECK_INPUT(v_a);  // v_a prefix_output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_a);  // s_a prefix_lse (seq_len, num_heads)
-  CHECK_INPUT(v_b);  // v_b suffix_output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_b);  // s_b suffix_lse (seq_len, num_heads)
-  // v_merged output (seq_len, num_heads, head_dim)
-  // s_merged output_lse (seq_len, num_heads)
+  CHECK_INPUT(v_a);       // v_a prefix_output (seq_len, num_heads, head_dim)
+  CHECK_INPUT(s_a);       // s_a prefix_lse (seq_len, num_heads)
+  CHECK_INPUT(v_b);       // v_b suffix_output (seq_len, num_heads, head_dim)
+  CHECK_INPUT(s_b);       // s_b suffix_lse (seq_len, num_heads)
+  CHECK_INPUT(v_merged);  // v_merged output (seq_len, num_heads, head_dim)
+  CHECK_INPUT(s_merged);  // s_merged output_lse (seq_len, num_heads)
   auto device = v_a.device();
   CHECK_EQ(s_a.device(), device);
   CHECK_EQ(v_b.device(), device);
   CHECK_EQ(s_b.device(), device);
+  CHECK_EQ(v_merged.device(), device);
+  CHECK_EQ(s_merged.device(), device);
   CHECK_DIM(3, v_a);
   CHECK_DIM(2, s_a);
   CHECK_DIM(3, v_b);
@@ -202,5 +214,12 @@ void merge_state_v2(
   CHECK_SHAPE(s_a, s_b);
   CHECK_EQ(v_a.size(0), s_a.size(0));
   CHECK_EQ(v_a.size(1), s_b.size(1));
+  CHECK_SHAPE(v_merged, v_a);
+  CHECK_SHAPE(s_merged, s_a);
+  CHECK_EQ(v_a.dtype(), v_merged.dtype());
+  CHECK_EQ(v_b.dtype(), v_merged.dtype());
+  CHECK_EQ(s_a.scalar_type(), at::ScalarType::Float);
+  CHECK_EQ(s_b.scalar_type(), at::ScalarType::Float);
+  CHECK_EQ(s_merged.scalar_type(), at::ScalarType::Float);
   DISPATCH_BY_SCALAR_DTYPE(v_merged.dtype(), CALL_MERGE_ATTN_STATES_LAUNCHER);
 }
