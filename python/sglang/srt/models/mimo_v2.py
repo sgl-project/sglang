@@ -107,6 +107,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_forward,
+    get_lora,
     get_parallel,
 )
 from sglang.srt.utils import LazyValue, ceil_align
@@ -1862,6 +1863,10 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         """
         v_scale = getattr(self.config, "attention_value_scale", None)
         if v_scale is None:
+            return
+        # An o_proj LoRA delta reads the unscaled attention output, so a folded o_proj would
+        # leave the adapter 1/v_scale too strong.
+        if get_lora().enable_lora or get_lora().lora_paths:
             return
         folded = skipped = 0
         for layer_id in layer_ids:
