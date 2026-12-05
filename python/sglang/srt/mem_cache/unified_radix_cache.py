@@ -2961,7 +2961,10 @@ class UnifiedRadixCache(BasePrefixCache):
         buffer_mode = self.host_memory_mode == "buffer_only"
         if request in self.ongoing_prefetch or (
             self.buffer_pipeline is not None
-            and self.buffer_pipeline.has_staged(request)
+            and (
+                self.buffer_pipeline.has_staged(request)
+                or self.buffer_pipeline.has_active_stream(request)
+            )
         ):
             return
         # Prefix-covered writes justify extending a known hit to the left,
@@ -3241,7 +3244,10 @@ class UnifiedRadixCache(BasePrefixCache):
         return digest
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
-        return handle in self.ongoing_prefetch
+        return handle in self.ongoing_prefetch or (
+            self.buffer_pipeline is not None
+            and self.buffer_pipeline.has_active_stream(handle)
+        )
 
     def bind_prefetch_ticket(self, req_id: str, decision: bool = True) -> None:
         # PP0 also records misses/skips; only hits travel with the request relay.
@@ -3339,6 +3345,9 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[tuple[int, int]]:
         if self.buffer_pipeline is None:
             return None
+        stream_span = self.buffer_pipeline.waiting_stream_span(request)
+        if stream_span is not None:
+            return stream_span
         info = self.ongoing_prefetch.get(request)
         if info is not None:
             if info.host_indices is None:
@@ -3359,6 +3368,20 @@ class UnifiedRadixCache(BasePrefixCache):
             return self._check_pp_prefetch_progress(request)
 
         if request not in self.ongoing_prefetch:
+            if (
+                self.buffer_pipeline is not None
+                and self.buffer_pipeline.has_active_stream(request)
+            ):
+                if self.prefetch_stop_policy == "wait_complete":
+                    return False
+                if self.prefetch_stop_policy == "timeout":
+                    wait = self._storage_prefetch_wait.get(request)
+                    if wait is None or not wait.expired:
+                        return False
+                    self.buffer_pipeline.cancel_stream(request, reason="deadline")
+                    return True
+                self.buffer_pipeline.cancel_stream(request, reason="best_effort")
+                return True
             return True
 
         operation = self.ongoing_prefetch[request].operation
@@ -3372,13 +3395,29 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.cache_controller.terminate_prefetch(operation)
         if operation.host_indices is None:
-            if operation.deadline_expired:
+            if (
+                self.buffer_pipeline is not None
+                and self.buffer_pipeline.has_active_stream(request)
+            ):
+                reason = "deadline" if operation.deadline_expired else "best_effort"
+                self.buffer_pipeline.cancel_stream(request, reason=reason)
+            elif operation.deadline_expired:
                 self._finish_storage_prefetch(request, 0, reason="deadline")
             else:
                 self.storage_prefetch_retries.poll_miss(request.rid)
             self.revoke_pending_prefetch(request)
         else:
             self._handle_prefetch_result(operation)
+        if self.buffer_pipeline is not None and self.buffer_pipeline.has_active_stream(
+            request
+        ):
+            if self.prefetch_stop_policy == "best_effort":
+                self.buffer_pipeline.cancel_stream(request, reason="best_effort")
+                return True
+            if self.prefetch_stop_policy == "timeout" and operation.deadline_expired:
+                self.buffer_pipeline.cancel_stream(request, reason="deadline")
+                return True
+            return False
         return True
 
     def _handle_prefetch_result(self, operation: PrefetchOperation) -> None:
@@ -3758,6 +3797,8 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.cache_controller.release_pp_prefetch(rid)
         ):
             return
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.cancel_stream(request)
         if (
             self.buffer_pipeline is not None
             and self.buffer_pipeline.release_staged_hold(request)
@@ -3795,6 +3836,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
+            self.buffer_pipeline.cancel_stream(request)
             self.buffer_pipeline.pop_prefix_ctx(request)
             self.buffer_pipeline.release_anchor_lock(request)
         cc = self.cache_controller
@@ -4019,6 +4061,8 @@ class UnifiedRadixCache(BasePrefixCache):
         return info, hit_tokens - trim_tokens, original_hit_tokens
 
     def revoke_pending_prefetch(self, request: CacheRequestHandle) -> None:
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.cancel_stream(request)
         self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="dropped")
         info = self.ongoing_prefetch.get(request)
         if info is None:
@@ -5054,6 +5098,8 @@ class UnifiedRadixCache(BasePrefixCache):
         ) = self._sync_hicache_ready_counts()
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.flush_pending_stream_loads()
 
         if self.enable_storage and storage_queue_sizes:
             n_storage_hit, n_ack_prefetch, n_backup, n_release = storage_queue_sizes[:4]
