@@ -373,6 +373,12 @@ void moe_align_block_size(
     torch::Tensor cumsum_buffer,
     bool pad_sorted_token_ids,
     bool ignore_invalid_expert) {
+  // A zero (or negative) block size divides by zero on the device: CUDA
+  // integer division by zero does not trap, so the kernel spins forever
+  // instead of failing. Reject it on the host before any launch.
+  TORCH_CHECK(block_size >= 1,
+              "moe_align_block_size: block_size must be >= 1, got ",
+              block_size);
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   int threads = 1024;

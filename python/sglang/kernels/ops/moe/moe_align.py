@@ -56,6 +56,13 @@ def moe_align_block_size(
     IDs must be in ``[-1, num_experts - 2]`` unless
     ``map_invalid_experts_to_sentinel`` maps other signed IDs into bucket zero.
     """
+    # A zero (or negative) block size divides by zero on the device: CUDA
+    # integer division by zero does not trap, so the kernel spins forever
+    # instead of failing. Reject it before the JIT module is even loaded.
+    if block_size < 1:
+        raise ValueError(
+            f"moe_align_block_size: block_size must be at least 1, got {block_size}"
+        )
     module = _jit_moe_align_module(
         topk_ids.dtype,
         write_inactive_prefix_count,
