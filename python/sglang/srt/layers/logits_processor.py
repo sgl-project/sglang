@@ -1288,24 +1288,12 @@ class LogitsProcessor(nn.Module):
                     )
                 max_num_tokens = local_num_tokens
             else:
-                counts = logits_metadata.global_num_tokens_for_logprob_cpu
-                parallel = get_parallel()
-                vp_size = vp_group.world_size
-                if (
-                    counts is not None
-                    and len(counts) == parallel.attn_dp_size
-                    and counts[parallel.attn_dp_rank] == local_num_tokens
-                ):
-                    dp_per_vp = vp_size // parallel.attn_tp_size
-                    dp_start = (parallel.attn_dp_rank // dp_per_vp) * dp_per_vp
-                    max_num_tokens = int(max(counts[dp_start : dp_start + dp_per_vp]))
-                else:
-                    num_t = torch.tensor(
-                        [local_num_tokens],
-                        dtype=torch.int64,
-                        device=hidden_states.device,
-                    )
-                    max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
+                num_t = torch.tensor(
+                    [local_num_tokens],
+                    dtype=torch.int64,
+                    device=hidden_states.device,
+                )
+                max_num_tokens = int(vp_group.all_gather(num_t, dim=0).max().item())
             if max_num_tokens == 0:
                 return torch.empty(
                     (0, self.vocab_size),

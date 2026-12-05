@@ -649,10 +649,6 @@ class Envs:
     # the NCCL ring. Only taken when the group's communicator has a multicast
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
-    # Subgroup size for NVLink vocab-parallel LM head and sharded DSpark
-    # Markov/verify collectives (0 disables; e.g. 8 shards across 8-GPU NVLink
-    # cliques when TP >= VP size).
-    SGLANG_LM_HEAD_VP_SIZE = EnvInt(0)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
@@ -940,6 +936,11 @@ class Envs:
     # get_embedding_tp_kwargs); they must stay in lock-step. Currently only
     # applies to the Deepseek-V2 family (Deepseek V3.1, Kimi K2.5) + drafts.
     SGLANG_ENABLE_EMBED_REPLICATION = EnvBool(False)
+    # Subgroup size for vocab-parallel LM head sharding (0 disables; e.g. 8
+    # shards the LM head across 8-GPU NVLink cliques instead of full TP).
+    # Active only when > 1 and both TP size and world size are multiples of it;
+    # otherwise ignored with a warning.
+    SGLANG_LM_HEAD_VP_SIZE = EnvInt(0)
     # With a prefill graph enabled, a 0-token DP rank keeps SUM_LEN and the
     # step runs eagerly with only the rows that exist, instead of padding the
     # group to the capture bucket with a fabricated dummy request. Off by

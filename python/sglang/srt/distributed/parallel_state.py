@@ -3004,30 +3004,38 @@ def initialize_model_parallel(
     global _LM_HEAD_VP
     assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
     vp_size = envs.SGLANG_LM_HEAD_VP_SIZE.get()
-    if (
-        vp_size > 1
-        and tensor_model_parallel_size >= vp_size
-        and tensor_model_parallel_size % vp_size == 0
-        and world_size % vp_size == 0
-    ):
-        vp_group_ranks = [
-            list(range(start, start + vp_size))
-            for start in range(0, world_size, vp_size)
-        ]
-        _LM_HEAD_VP = init_model_parallel_group(
-            vp_group_ranks,
-            get_world_group().local_rank,
-            backend,
-            use_custom_allreduce=False,
-            use_torch_symm_mem_allreduce=False,
-            group_name="lm_head_vp",
-            recovered_rank=recovered_rank,
-            rank_offset=rank_offset,
-            max_world_size=max_world_size,
-        )
-        from sglang.srt.layers.nvlink_vocab_gather import init_lm_head_vp_gather
+    if vp_size > 1:
+        if (
+            tensor_model_parallel_size >= vp_size
+            and tensor_model_parallel_size % vp_size == 0
+            and world_size % vp_size == 0
+        ):
+            vp_group_ranks = [
+                list(range(start, start + vp_size))
+                for start in range(0, world_size, vp_size)
+            ]
+            _LM_HEAD_VP = init_model_parallel_group(
+                vp_group_ranks,
+                get_world_group().local_rank,
+                backend,
+                use_custom_allreduce=False,
+                use_torch_symm_mem_allreduce=False,
+                group_name="lm_head_vp",
+                recovered_rank=recovered_rank,
+                rank_offset=rank_offset,
+                max_world_size=max_world_size,
+            )
+            from sglang.srt.layers.nvlink_vocab_gather import init_lm_head_vp_gather
 
-        init_lm_head_vp_gather(_LM_HEAD_VP)
+            init_lm_head_vp_gather(_LM_HEAD_VP)
+        else:
+            logger.warning(
+                "Ignoring SGLANG_LM_HEAD_VP_SIZE=%d: requires tp_size (%d) >= vp_size "
+                "and both tp_size and world_size (%d) divisible by vp_size.",
+                vp_size,
+                tensor_model_parallel_size,
+                world_size,
+            )
 
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
