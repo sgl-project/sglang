@@ -240,6 +240,17 @@ write closes the file and renames it without calling `fsync`. The module
 docstring of `sglang/srt/mem_cache/storage/fast_file/fast_file_store.py` lists
 every extra-config key.
 
+On a shared filesystem, client-side metadata caching can delay visibility of
+pages removed by another client. FastFile checks the destination file size
+before writing and skips a write when the existing file has the expected size.
+A stale filesystem lookup can therefore skip a rewrite even when FastFile's
+`enable_metadata_cache` is off.
+
+When diagnosing delayed visibility on Linux NFS, check the mount's
+directory-entry and attribute caching. `lookupcache=none` revalidates directory
+entries, and `actimeo=0` disables attribute caching. More frequent revalidation
+can increase metadata requests. See the [Linux NFS mount options](https://man7.org/linux/man-pages/man5/nfs.5.html).
+
 ### Deployment with HF3FS
 
 Here is an example of deploying DeepSeek-R1 with HiCache-HF3FS. For more details, see the [HF3FS Documentation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/hf3fs/docs/README.md).
