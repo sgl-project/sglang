@@ -135,7 +135,7 @@ def _get_nvml_device_index(device_id: int) -> int:
 def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional[int]:
     """
     Returns the NUMA node for the given GPU id. If it is not set in the server_args, it will try to query the NUMA node for the GPU.
-    If the NUMA node is not available or has already been configured externally, it will return None.
+    If NUMA is unavailable or automatic binding would discard too much CPU capacity, it returns None.
 
     Args:
         server_args: The server arguments.
@@ -158,8 +158,37 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
             logger.warning(
                 f"Multiple NUMA nodes found for GPU {gpu_id}: {queried_numa_node}. Using the first one."
             )
-        return queried_numa_node[0]
+        numa_node = queried_numa_node[0]
+        if _automatic_numa_binding_preserves_capacity(numa_node, gpu_id):
+            return numa_node
     return None
+
+
+def _automatic_numa_binding_preserves_capacity(node: int, gpu_id: int) -> bool:
+    node_cpus = _node_cpus(node)
+    if not node_cpus:
+        logger.warning(
+            "Cannot determine CPUs for NUMA node %d; skipping automatic NUMA binding.",
+            node,
+        )
+        return False
+    allowed_cpus = os.sched_getaffinity(0)
+    target_cpus = node_cpus & allowed_cpus
+    if not target_cpus:
+        _handle_numa_bind_failure(node, allowed_cpus, gpu_id)
+        return False
+    # Conservative safety policy, not a measured optimum; keep whole-node placement.
+    if target_cpus != node_cpus and len(target_cpus) * 2 < len(allowed_cpus):
+        logger.warning(
+            "Skipping automatic NUMA binding for GPU %d: node %d retains "
+            "%d of %d allowed logical CPUs, below the half-capacity minimum.",
+            gpu_id,
+            node,
+            len(target_cpus),
+            len(allowed_cpus),
+        )
+        return False
+    return True
 
 
 def get_libnuma():
