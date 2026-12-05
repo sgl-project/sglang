@@ -2513,7 +2513,12 @@ class Scheduler(
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:
         """Advance the grammar FSM over the queued results and return each custom
-        logit processor request's pending output ids. Idempotent."""
+        logit processor request's pending output ids. Idempotent.
+
+        The resolve has waited for each result's tokens, so a scheduler that
+        opts in (_emits_output_at_grammar_barrier) also streams them from here.
+        """
+        emit_output = self._emits_output_at_grammar_barrier()
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
@@ -2535,7 +2540,24 @@ class Scheduler(
                 pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(
                     output_ids[i]
                 )
+            if emit_output:
+                # The barrier runs under the forward stream; device work a streamer
+                # does at stream time stays on the schedule stream, as at the retire.
+                with self.device_module.StreamContext(self.schedule_stream):
+                    self.batch_result_processor.emit_decode_output(
+                        prev_result, prev_batch
+                    )
         return pending_output_ids
+
+    def _emits_output_at_grammar_barrier(self) -> bool:
+        """Whether the sampling barrier also streams the queued results' output
+        (emit_decode_output), instead of leaving it to process_batch_result.
+
+        Off here. A subclass turns it on for a worker once nothing that runs
+        between the barrier and process_batch_result, in the worker or in the
+        scheduler, reads or withholds a request's finish state.
+        """
+        return False
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
