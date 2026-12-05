@@ -13,6 +13,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded,
     get_cp_sharded_padded_cache_indices,
 )
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -30,7 +31,7 @@ from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -143,11 +144,17 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    # Avoid a factory call and keyword dispatch on each prefix probe.
+    if is_mm_page_proof_namespace(req.cache_salt):
+        token_ids = req.cache_key_token_ids(token_ids)
     return RadixKey(
-        token_ids=token_ids,
-        extra_key=req.extra_key,
-        limit=key_limit,
-        cache_salt=req.cache_salt,
+        token_ids,
+        req.extra_key,
+        False,  # is_bigram
+        key_limit,
+        req.cache_salt,
+        req._user_cache_salt,
+        req.media_prefix_identity,
     )
 
 
@@ -200,6 +207,7 @@ def match_kv_cache(
     cow_mamba: bool = False,
     defer_cow_slot: bool = False,
     max_prefix_len: Optional[int] = None,
+    probe_external: bool = True,
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
     if token_ids is None:
@@ -211,6 +219,7 @@ def match_kv_cache(
             cow_mamba=cow_mamba,
             defer_cow_slot=defer_cow_slot,
             req=req,
+            probe_external=probe_external,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -333,6 +342,7 @@ def backup_kv_cache(
     if req.seqlen <= 1:
         return True
 
+    token_to_kv_pool_allocator.get_kvcache().prepare_backup([req])
     unified_cache = cast("UnifiedRadixCache", tree_cache)
     req.kv.retraction_backup = unified_cache.backup_kv_cache(req)
     return req.kv.retraction_backup is not None

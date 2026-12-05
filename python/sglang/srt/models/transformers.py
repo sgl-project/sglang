@@ -1218,8 +1218,6 @@ class MoEMixin:
         )
         reduce_results = num_shared_experts == 0
 
-        renormalize = getattr(text_config, "norm_topk_prob", top_k > 1)
-
         # Activation function
         activation = "silu"
         wrapped_arch = self.config.architectures[0].lower()

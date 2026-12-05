@@ -19,7 +19,6 @@ from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.page_usage import (
-    CLEARANCE,
     Consumer,
     Hazard,
     PageUsage,
@@ -43,7 +42,7 @@ from sglang.test.unified_allocator_fixtures import (
     tri_sub_pool_specs,
 )
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ROLES = ChainRoles(owner="full", window="swa", state="mamba")
 
@@ -176,12 +175,6 @@ class _Bands(CustomTestCase):
 
 
 class TestClearanceTable(CustomTestCase):
-    def test_the_rule_is_the_table(self):
-        self.assertEqual(
-            {c: dict(row) for c, row in CLEARANCE.items()},
-            _EXPECTED,
-        )
-
     def test_every_consumer_and_hazard(self):
         """Each pair, read through the ledger: what is waited where, and
         whether the fence stays for the next writer."""
@@ -755,27 +748,6 @@ class TestSendRowsMovedOutOfTheBand(_Bands):
 
 
 class TestEndBandsCompactLazily(CustomTestCase):
-    def test_an_eager_chain_is_refused(self):
-        with self.assertRaises(AssertionError):
-            setup_allocator_context()
-            full, swa, mamba = tri_sub_pool_specs(head_num=1, head_dim=8)
-            pool = arena_of(
-                total_bytes=48 * full.entry_bytes()
-                + 32 * swa.entry_bytes()
-                + 8 * mamba.entry_bytes(),
-                sub_pool_specs=[full, swa, mamba],
-                device="cpu",
-            )
-            kvcache = FakeUnifiedSWAKVPool(pool)
-            ChainAllocator(
-                roles=_ROLES,
-                arena=pool,
-                kvcache=kvcache,
-                views=stand_in_views(_ROLES, kvcache, FakeKVCache(pool, "mamba")),
-                device="cpu",
-                lazy_compaction=False,
-            )
-
     def test_startup_refuses_eager_compaction(self):
         """Eager compaction ignores fixed pages (it could move a page reserved
         for a host load), so unified memory refuses it at startup, with or
