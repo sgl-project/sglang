@@ -10,6 +10,8 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 # Importing linear loads this package before LinearBase has been defined.
 # Resolve implementations only when requested, after that import can finish.
 _CONFIG_IMPORTS = {
+    "A6W4Config": ("a6w4", "A6W4Config"),
+    "Mxfp6Config": ("mxfp6", "Mxfp6Config"),
     "AutoRoundConfig": ("auto_round", "AutoRoundConfig"),
     "BitsAndBytesConfig": ("bitsandbytes", "BitsAndBytesConfig"),
     "ConvRotInt8Config": ("configs.convrot_int8_config", "ConvRotInt8Config"),
@@ -45,6 +47,8 @@ QuantizationMethods = Literal[
     "modelslim",
     "mxfp8",
     "mxfp4",
+    "mxfp6",
+    "a6w4",
     "mxfp4_npu",
     "convrot_int8",
     "nvfp4",
@@ -60,6 +64,8 @@ ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
 MIXED_PRECISION_FORMATS = frozenset({"fp8", "mxfp4", "convrot_int8"})
 
 _BUILTIN_CONFIG_NAMES = {
+    "a6w4": "A6W4Config",
+    "mxfp6": "Mxfp6Config",
     "auto-round": "AutoRoundConfig",
     "bitsandbytes": "BitsAndBytesConfig",
     "modelopt": "ModelOptFp8DiffusionConfig",
