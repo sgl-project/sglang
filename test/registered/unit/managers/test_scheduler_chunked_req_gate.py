@@ -6,19 +6,26 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -40,6 +47,7 @@ def _make_req(
     req.host_hit_length = 0
     req.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
     req.skip_radix_cache_insert = False
+    req.pp_linker_verdict_pending = False
     req.finished_reason = None
     req.last_node = None
     req.lock = None
@@ -49,6 +57,7 @@ def _make_req(
     req.positional_embed_overrides = None
     req.extra_key = None
     req.cache_salt = None
+    req.media_prefix_identity = EMPTY_MEDIA_PREFIX
     req.kv.mamba_pool_idx = None
     req.sampling_params = SimpleNamespace(max_new_tokens=128, ignore_eos=False)
     return req
@@ -62,7 +71,6 @@ def _make_tree_cache() -> BasePrefixCache:
 def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s = Scheduler.__new__(Scheduler)
     s.scheduler_stage_metrics = None
-    s.disaggregation_mode = DisaggregationMode.NULL
     s.dllm_config = None
     s.dllm_manager = None
     s.enable_hisparse = False
@@ -99,7 +107,7 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s.tree_cache = tree_cache
     s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     if chunked_req is not None:
-        s.chunked_reqs.join([chunked_req])
+        move([chunked_req], s.chunked_reqs)
     s._pending_chunked_abort_req = None
     s.running_reqs = KeyedReqList(ListKind.DECODING)
     s.invariant_checker = MagicMock()
@@ -115,6 +123,7 @@ class TestStashGatePreservesPrefix(CustomTestCase):
     POST_RESET_FILL_LEN = 32  # length after init_next_round_input rebuilds
 
     def _build(self, *, fill_len: int):
+        enter_scope(self, published_topology())
         cache = _make_tree_cache()
         req = _make_req(
             req_pool_idx=self.POOL_IDX,

@@ -22,6 +22,11 @@ _TRITON_KERNELS = [
     ("cache_locs", "generate_draft_decode_kv_indices"),
     ("cache_locs", "generate_draft_decode_window_kv_indices"),
     ("dflash", "compute_dflash_correct_drafts_and_bonus"),
+    ("dflash", "dflash_commit_block"),
+    ("dflash", "dflash_chain_accept_indices"),
+    ("dflash_sparse_verify", "pack_shard_topk"),
+    ("dflash_sparse_verify", "merge_shard_topk"),
+    ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
@@ -37,6 +42,7 @@ _TRITON_KERNELS = [
     ("lilicorr", "lilicorr_topk_lse"),
     ("lilicorr", "lilicorr_sample_path"),
     ("reject_sampling", "chain_speculative_sampling_triton"),
+    ("target_only_sampling", "tree_speculative_sampling_target_only_triton"),
     ("acceptance_estimator", "predict_acceptance"),
     ("acceptance_estimator", "accumulate_acceptance_counts"),
     ("acceptance_estimator", "refit_acceptance"),
@@ -61,13 +67,20 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.dflash_simulated_accept",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.speculative.dflash_simulated_accept:dflash_simulated_accept",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 register_kernel(
     KernelSpec(
         op="speculative.div_argmax",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.speculative.row_argmax:div_argmax",
-        capabilities=CUDA_ONLY,
     )
 )
 register_kernel(
@@ -78,6 +91,21 @@ register_kernel(
     )
 )
 
+for _fn in (
+    "corrector_history_attention",
+    "corrector_context_attention",
+    "corrector_draw",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.domino_corrector:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
 # H100.
 register_kernel(
@@ -87,6 +115,16 @@ register_kernel(
         target="sglang.kernels.ops.speculative.dspark.markov_walk:markov_walk",
         capabilities=frozenset(
             {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="speculative.markov_fold_step",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.markov_sample:markov_fold_step",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
         ),
     )
 )

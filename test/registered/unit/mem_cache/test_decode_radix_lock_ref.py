@@ -42,11 +42,12 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
 )
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -105,6 +106,8 @@ class MockReq:
         self.lock = lock
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = None
+        self._user_cache_salt = None
         self.prefix_len = 0
         self.priority = 0
         self.kv = ReqKvInfo(
@@ -406,9 +409,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.pp_size = 1
 
-        req = MagicMock()
-        req.rid = "req-1"
-        req.owner_list = None
+        req = MagicMock(rid="req-1", owner_list=None)
         req.origin_input_ids = list(range(8))
         req.output_ids = [99]
         req.last_node = object()
@@ -430,7 +431,6 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         decode_req.is_rebootstrap = False
 
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
-        queue.pending_reqs = []
         queue.retracted_queue = []
         queue.num_reserved_decode_tokens = 0
         queue._num_published_destinations = 0
@@ -588,7 +588,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         req.kv.kv_committed_len = 4
         req_to_token[0, :5] = torch.tensor([50, 51, 52, 53, 54], dtype=torch.int64)
         waiting_queue = IndexedReqList(ListKind.WAITING)
-        waiting_queue.join([req])
+        move([req], waiting_queue)
 
         scheduler = SimpleNamespace(
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
@@ -600,8 +600,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             token_to_kv_pool_allocator=None,
             tree_cache=cache,
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=None,
+            sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(

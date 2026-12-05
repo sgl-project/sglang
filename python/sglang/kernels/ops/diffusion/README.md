@@ -41,6 +41,7 @@ quantization/ FP8 rowwise producers fused into the GEMM input path
 attention/   sparse linear attention, gated delta-net
 routing/     diffusion-model MoE routing and expert selection
 layout/      pure data movement: USP/Ulysses relayout, varlen pack, causal pad
+conv/        convolutions, including MIOpen replicas and Wan VAE Winograd Conv3D
 common/      platform predicates, non-Triton fallbacks, cached Triton launches (numerics: kernels/numerics.py)
 sites/       request-scoped mount policy — NOT kernels (see below)
 ext/         JIT C++/CUDA extensions (Hunyuan3D raster/inpaint) — NOT kernels
@@ -70,10 +71,18 @@ decode. A plain fp32 single-pass norm fusion looks harmless and is not: on
 ERNIE-Image it moved the 50-step trajectory to PSNR 18.83 dB, which is what
 motivated the bit-exact rewrite.
 
+The Wan2.2/Cosmos3 Winograd Conv3D is approximate: only `quality="high"`
+can use it. See the [CLI reference](../../../../../docs/docs/sglang-diffusion/api/cli.mdx)
+for `--enable-vae-conv3d-winograd` and its hardware defaults.
+
 **Model/checkpoint-native.** Generic close-contract kernels, sparse operators,
 and FP8/NVFP4 producers can belong to the selected model or deployment path.
 The request `quality` tier neither selects nor disables those independent
 choices.
+
+Sana image LN+modulation fusion is limited to CUDA-graph streams. SANA-Video
+also enables it for default-stream inference, retaining the same per-signature
+bit-exact verification and fallback.
 
 SANA-Video's depthwise convolution/GLU fusion reuses input rows and avoids
 materializing the convolution output. It is enabled for large (`numel >= 2**24`)
@@ -86,6 +95,12 @@ SANA-WM uses a different convolution/bias rounding contract and is unchanged.
 SANA-Video's quality-gated linear-attention site keeps BF16 inputs for the
 first GEMM while requesting FP32 accumulation/output, then runs the second
 GEMM in FP32. The default path still promotes Q/K/V before both GEMMs.
+
+SANA-Video 2.0's quality-gated softmax-attention site hands the anchor layers'
+BF16-valued Q/K/V to SDPA without the FP32 upcast, so flash attention is
+eligible instead of the FP32 memory-efficient kernel. Accumulation stays FP32
+inside the kernel; the probabilities round to BF16 before the PV GEMM. The
+default path still promotes Q/K/V to FP32.
 
 ## Entry-point protocol
 
@@ -157,12 +172,14 @@ Several norms look interchangeable and are not. Start here.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
-| `rmsnorm_cast_before_weight_bitexact` | Triton / aten | FP32 reduction, BF16 round before learned scale | MOSS-Image token and head RMSNorm |
+| `rmsnorm_cast_before_weight_bitexact` | Triton / aten | FP32 reduction, BF16 round before learned scale | MOSS-Image token and head RMSNorm, SM120 Nomas VAE width-4096 token RMSNorm |
+| `rmsnorm_mean_square_bitexact` | Triton | ATen-ordered `x.float().square().mean(-1, keepdim=True)` | BF16 head-64/128 views or contiguous width 4096, at least 16 rows and fewer than 2^29 elements; Nomas DiT/VAE, verified against the live reference per reduction layout |
 | `triton_group_norm_silu` / `apply_group_norm_silu` | Triton | close | NCHW-contiguous, any channels-per-group, always applies SiLU |
 | `group_norm_silu_4d` / `group_norm_silu_rows` | Triton | close | **channels_last only**; power-of-two `C <= 2048`; optional SiLU. This is what lets a VAE decoder run channels_last end-to-end with no `nchwToNhwc` |
 | `wan_rmsnorm_silu` | Triton | close | dense `channels_last_3d` 5D (`stride(C) == 1`), Wan VAE channel-first RMSNorm + SiLU; `[ROWS, C]` tiles (~3 TB/s at C = 96); optional `conv_bias` folds the preceding conv's bias with aten `add_` arithmetic |
 | `channel_rmsnorm_finish_silu` | JIT CUDA | bit-exact: keeps the aten fp32 `norm(dim=1)` reduction and fuses the pointwise finish (`max(norm, 1e-12)`, divide, scale, gamma, `+0.0`) with SiLU | Qwen-Image 2.1 VAE, contiguous NCHW/NCDHW bf16, spatial `% 8 == 0` |
 | `channel_rmsnorm_silu_nhwc` | JIT CUDA | close (own fp32 reduction over C in a lane group sized from C; optional fused conv bias with aten rounding) | Qwen-Image 2.1 VAE under `quality=extra-high`/`high`; dense channels_last, even `C <= 2048` |
+| `pixel_norm_silu` | Triton | bit-exact: keeps the aten fp32 `mean(dim=1)` reduction and fuses the square, the pointwise finish (`+ eps`, `sqrt`, divide), SiLU and the cast to the conv dtype, writing straight into a channels_last destination | LTX video VAE (`PerChannelRMSNorm` + SiLU, no affine), bf16/fp16/fp32, dense channels_last_3d or contiguous NCDHW input |
 | `rmsnorm_scale` / `rmsnorm_tanh_residual` | Triton | bf16-native statistics | Z-Image (matches its own reference exactly), Ideogram 4 (gated) |
 | `zimage_qk_rmsnorm_native` | Triton | bit-exact | Z-Image per-head QK RMSNorm |
 | `aten_head_rmsnorm` | Triton | bit-exact vs ROCm aten `rms_norm` (`vectorized_layer_norm_kernel` fold order) | **ROCm only**; bf16 `[..., heads, 128]` views with packed heads (MiniMax-H3 QK norm), optionally fused with the bf16 NeoX `rotary_embedding` that follows |
@@ -210,7 +227,6 @@ tensor copy at each residual site.
 | `fused_rope_rotate_half_fp32` | Triton | paired split-half Q/K RoPE with separately rounded FP32 products and sum before the FP16/BF16 cast; Anima verifies each new signature against eager |
 | `flux3_video_qknorm_rope` | Triton | bit-exact vs affine-free ``nn.RMSNorm`` (head dim 64) plus eager rotate-half RoPE; FLUX 3 video VAE, ``eps=1e-5`` |
 | `fused_complex_rope` | Triton | preserves CUDA complex64 multiply rounding for contiguous BSHD inputs; Qwen-Image 2.1 verifies its first call against eager |
-| `rmsnorm_preserve_reduction` | Triton + aten | preserves the FP32 mean reduction and cast-before-weight rounding; fuses only pointwise work for FP16/BF16 inputs and materializes strided inputs as contiguous; Qwen-Image 2.1 verifies its first call |
 | `qknorm_complex_rope_cuda` / `qknorm_complex_rope_pack_` | JIT CUDA | bit-exact vs `RMSNorm(cast_x_before_out_mul=True)` + complex64 RoPE for head_dim 128; both accept token-strided views of a packed QKV buffer; the pack variant normalizes Q and K in place behind a prefix and copies prefix K/V (and optionally V) in the same launch; Qwen-Image 2.1 verifies its first call |
 | `fused_interleaved_rope_fp64` | JIT CUDA | bit-exact vs paired SANA-Video fp64 RoPE |
 | `fused_inplace_helios_qk_rope` | JIT CUDA | bit-exact paired in-place RoPE for Helios' transposed frequency layout |
@@ -233,6 +249,7 @@ tensor copy at each residual site.
 |---|---|---|
 | `minimax_h3_vae_temporal_blend_write` | JIT CUDA | bit-exact vs `blend(overlap, part, frame_overlap, dim=-3)` followed by the slice copy, written straight into the destination frames |
 | `minimax_h3_vae_denorm_clamp` | JIT CUDA | bit-exact vs torchvision `Normalize` + `clamp_(0, 1)`, NaN preserved |
+| `h3_vae_assemble_tiles` | Triton | bit-exact vs `AutoencoderKL._assemble_tiles_eager`: each canvas pixel blends with the tile above, then with the tile to the left (both as decoded), as separate FP32 products and sums (`enable_fp_fusion=False`); CUDA and HIP, mounted by the VAE on ROCm only |
 
 The blend write spells klvae's `a * (1 - w) + b * w` with one fp32 rounding
 per op and `w = k * (1 / n)` rounded the way aten evaluates a tensor divided

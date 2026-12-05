@@ -43,6 +43,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -173,6 +174,30 @@ class BeamUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 # real-shape GEMMs. Other GPUs and TP sizes are unmeasured.
 _FLASHINFER_AR_TOKEN_BAND = {((10, 3), 4): (96, 640)}
 
+# Most rows a fused TP boundary stages (`_all_reduce_limits` caps every arch at 64).
+_BEAM_AR_MAX_TOKENS = 64
+
+
+def _request_beam_workspace(hidden_size: int):
+    """Declare the push slots of the fused TP boundaries on the TP group's workspace."""
+    if not _is_cuda or hidden_size != 5120 or not torch.cuda.is_available():
+        return None
+    if get_parallel().tp_size not in (2, 4, 8):
+        return None
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        WorkspaceRequest,
+        request_group_workspace,
+    )
+
+    return request_group_workspace(
+        get_parallel().tp_group,
+        WorkspaceRequest(
+            owner="beam_all_reduce_norm",
+            push_slot_bytes=_BEAM_AR_MAX_TOKENS * hidden_size * 2,
+        ),
+    )
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -265,9 +290,10 @@ class BeamMoE(nn.Module):
         self.tp_size = get_parallel().moe_tp_size
         self.ep_size = get_parallel().moe_ep_size
         backend = get_moe_runner_backend()
+        a2a_backend = get_moe_a2a_backend()
         quant_scheme = get_beam_quantization(quant_config)
         supported_runners = get_beam_supported_moe_runners(quant_scheme)
-        if get_moe_a2a_backend().is_flashinfer_megamoe():
+        if a2a_backend.is_flashinfer_megamoe():
             # MegaMOE dispatches each DP rank's own tokens and combines them back
             # complete, so the post-experts all-reduces below are skipped.
             # Only the ModelOpt NVFP4 MoE method has MegaMOE weight hooks.
@@ -280,14 +306,11 @@ class BeamMoE(nn.Module):
                     "Beam supports the flashinfer_megamoe all-to-all only for "
                     "ModelOpt NVFP4 with the flashinfer_megamoe runner"
                 )
-        elif (
-            backend.value not in supported_runners
-            or not get_moe_a2a_backend().is_none()
-        ):
+        elif backend.value not in supported_runners or not a2a_backend.is_none():
             raise ValueError(
-                "Beam supports the auto or triton MoE runner for BF16/FP8 "
-                "and flashinfer_trtllm for NVFP4, with no MoE all-to-all; "
-                "NVFP4 also supports the flashinfer_megamoe all-to-all"
+                f"Beam {quant_scheme} MoE got runner {backend.value!r} "
+                f"with all-to-all {a2a_backend.value!r}. "
+                f"Standard dispatch accepts {supported_runners}."
             )
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -373,8 +396,8 @@ class BeamMoE(nn.Module):
         # Tiny GEMM up to 16 tokens.
         self.use_fp32_router = (
             self.use_fast_router
-            # Full-model validation covers the BF16 MoE runner.
-            and quant_config is None
+            # Full-model validation covers BF16 and ModelOpt NVFP4 checkpoints.
+            and quant_scheme in ("bf16", "nvfp4")
             and config.hidden_size == 5120
             and config.num_experts == 256
             and torch.cuda.get_device_capability()[0] in (9, 10)
@@ -806,7 +829,7 @@ class BeamDecoderLayer(nn.Module):
         when `next_norm_weight` is None, on the last layer of a pipeline stage
         that does not own the final norm) and the new residual stream.
         Each boundary takes at most one replacement for its TP all-reduce:
-        `*_beam_ar_comm` fuses the all-reduce and norm in `beam_all_reduce_norm`
+        `*_beam_ar_comm` fuses the all-reduce and norm in `all_reduce_sandwich_norm`
         (`mlp_beam_ar_topk_comm` also sums the top-k expert outputs, and wins
         when it applies); `*_flashinfer_ar` runs FlashInfer's all-reduce ahead
         of the unfused norm.
@@ -876,11 +899,7 @@ class BeamDecoderLayer(nn.Module):
         """Reduce `branch` by the given replacement (or not at all, when it was
         reduced already) and apply the sandwich norm and residual combine."""
         if beam_ar_comm is not None:
-            from sglang.kernels.ops.communication.beam_all_reduce import (
-                beam_all_reduce_norm,
-            )
-
-            return beam_all_reduce_norm(
+            combined, normalized = ar_fusion.all_reduce_sandwich_norm(
                 beam_ar_comm,
                 branch,
                 residual,
@@ -890,6 +909,7 @@ class BeamDecoderLayer(nn.Module):
                 scales,
                 routed_scale=routed_scale,
             )
+            return normalized, combined
         if flashinfer_ar is not None:
             branch = flashinfer_ar(branch)
         return self.sandwich_residual_norm(
@@ -949,7 +969,7 @@ class BeamModel(nn.Module):
             and config.num_experts_per_tok == 8
             and not (get_lora().enable_lora or get_lora().lora_paths)
         )
-        self._beam_all_reduce_comm = None
+        self._beam_all_reduce_lease = _request_beam_workspace(config.hidden_size)
         # Offload wrappers load weights through each layer's regular forward.
         # Fusing across layer boundaries would bypass those wrappers.
         # A custom PP partition can leave a stage with no layer to fuse from.
@@ -1059,7 +1079,7 @@ class BeamModel(nn.Module):
             or not hidden_states.is_contiguous()
             or hidden_states.data_ptr() % 16 != 0
             or hidden_states.shape[1] != 5120
-            or not 0 < hidden_states.shape[0] <= 64
+            or not 0 < hidden_states.shape[0] <= _BEAM_AR_MAX_TOKENS
         ):
             return None
         # Attention owns a TP reduction independently of the expert layout.
@@ -1099,46 +1119,16 @@ class BeamModel(nn.Module):
             return None
         return attention_max_tokens, topk_max_tokens
 
-    def _prepare_all_reduce_comm(self, hidden_states, max_tokens: int):
-        """Reuse or initialize the shared push workspace during eager warmup.
-
-        The caller supplies the capacity selected by `_all_reduce_limits`.
-        Capture may reuse an initialized communicator, but never allocates one.
-        """
-        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-            CustomAllReduceV2,
-        )
-
-        comm = get_parallel().tp_group.ca_comm
-        if not isinstance(comm, CustomAllReduceV2) or comm.disabled:
-            return None
-        if self._beam_all_reduce_comm is None:
-            # Initialize once in eager warmup, before any CUDA graph capture.
-            # Hopper's native push plane is tuned for much smaller messages.
-            # Share one bounded plane across all attention and MoE boundaries.
-            if torch.cuda.is_current_stream_capturing():
-                return None
-            required_bytes = max_tokens * hidden_states.shape[1] * 2
-            if not comm.supports_push(nbytes=required_bytes, num_blocks=max_tokens):
-                from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
-
-                comm = CustomAllReduceV2(
-                    comm.group,
-                    comm.device,
-                    max_pull_size=0,
-                    max_pull_blocks=0,
-                    max_push_size=required_bytes,
-                    max_push_blocks=max_tokens,
-                )
-                register_comm_cleanup(comm)
-            self._beam_all_reduce_comm = comm
-        comm = self._beam_all_reduce_comm
-        if not comm.supports_push(
-            nbytes=hidden_states.numel() * hidden_states.element_size(),
-            num_blocks=hidden_states.shape[0],
+    def _prepare_all_reduce_comm(self, hidden_states):
+        """The fused boundaries' planes, when one push slot can stage this batch."""
+        lease = self._beam_all_reduce_lease
+        if (
+            lease is None
+            or hidden_states.numel() * hidden_states.element_size()
+            > lease.request.push_slot_bytes
         ):
             return None
-        return comm.obj
+        return lease.get_communicator()
 
     def forward(
         self,
@@ -1189,7 +1179,7 @@ class BeamModel(nn.Module):
         limits = self._all_reduce_limits(hidden_states)
         if limits is not None:
             attention_max_tokens, topk_max_tokens = limits
-            comm = self._prepare_all_reduce_comm(hidden_states, max(limits))
+            comm = self._prepare_all_reduce_comm(hidden_states)
             if hidden_states.shape[0] <= topk_max_tokens:
                 mlp_beam_ar_topk_comm = comm
             if hidden_states.shape[0] <= attention_max_tokens:
@@ -1275,9 +1265,9 @@ def get_beam_quantization(quant_config: Optional[QuantizationConfig]) -> Optiona
 
 def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ...]:
     return {
-        "bf16": ("auto", "triton"),
-        "fp8": ("auto", "triton"),
-        "nvfp4": ("flashinfer_trtllm",),
+        "bf16": ("auto", "triton", "lora_cutedsl", "lora_triton"),
+        "fp8": ("auto", "triton", "lora_marlin", "lora_cutedsl", "lora_triton"),
+        "nvfp4": ("flashinfer_trtllm", "lora_marlin", "lora_cutedsl"),
     }.get(quant_scheme, ())
 
 
@@ -1327,13 +1317,16 @@ class BeamForCausalLM(nn.Module):
                 "Beam has not been validated with expert relocation or "
                 "redundant experts; use trivial expert placement"
             )
-        if (get_lora().enable_lora or get_lora().lora_paths) and (
-            quant_scheme == "nvfp4"
-            or get_lora().lora_backend not in ("csgmv", "triton")
+        lora = get_lora()
+        if (lora.enable_lora or lora.lora_paths) and not (
+            lora.lora_backend == "triton_v2"
+            or (quant_scheme != "nvfp4" and lora.lora_backend in ("csgmv", "triton"))
         ):
             raise NotImplementedError(
-                "Beam LoRA supports BF16 or compressed-tensors FP8 with "
-                "--lora-backend csgmv or triton and --moe-runner-backend triton"
+                "Beam LoRA supports --lora-backend triton_v2 with a lora_* MoE "
+                "runner (BF16, compressed-tensors FP8 or NVFP4), or BF16 and "
+                "compressed-tensors FP8 with --lora-backend csgmv or triton and "
+                "--moe-runner-backend triton"
             )
         self.config = config
         self.model = BeamModel(config, quant_config, prefix=add_prefix("model", prefix))

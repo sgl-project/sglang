@@ -3,11 +3,11 @@
 
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
-use tokio::sync::{SetOnce, mpsc};
+use tokio::sync::{SetOnce, mpsc, watch};
 
 use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::finish_reason::{AbortReason, FinishKind};
@@ -21,12 +21,14 @@ use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
+use crate::utils::threads::ThreadPanics;
 
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
+use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
-    CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, InFlight, RequestLog,
+    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
 };
 
 /// How long the listeners keep open connections after a drain's requests
@@ -36,6 +38,8 @@ pub(crate) const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct CoreConfig {
     pub(crate) response_capacity: usize,
     pub(crate) response_activity: ActivityCounter,
+    /// The runtime's thread panics, which fail health.
+    pub(crate) thread_panics: Arc<ThreadPanics>,
     pub(crate) startup_ready: bool,
     pub(crate) is_disaggregation: bool,
     pub(crate) mm_limits: Vec<(String, usize)>,
@@ -55,6 +59,9 @@ pub(crate) struct CoreConfig {
     /// A model package's admission check, run on every client generation
     /// before media prefetch.
     pub(crate) generate_validator: Option<Arc<dyn GenerateValidator>>,
+    /// A model package's hook, told of every abort that names live requests
+    /// ([`CoreHandle::abort`]).
+    pub(crate) abort_hook: Option<Arc<dyn AbortHook>>,
 }
 
 /// Immutable, transport-independent metadata retained by the core.
@@ -62,6 +69,7 @@ pub(crate) struct CoreConfig {
 /// depend on the full launch-configuration object.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CoreMetadata {
+    pub(super) media_policy: sglang_mm::common::fetch::MediaPolicy,
     pub(super) model_path: String,
     pub(super) served_model_name: String,
     pub(super) tokenizer_path: String,
@@ -82,6 +90,7 @@ pub(crate) struct CoreMetadata {
     pub(super) incremental_streaming_output: bool,
     pub(super) allow_auto_truncate: bool,
     pub(super) skip_tokenizer_init: bool,
+    pub(super) external_encoder_handoff: bool,
     pub(super) deployment_info: crate::message::config::DeploymentInfo,
     pub(super) launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     pub(super) launch_model_info: Arc<serde_json::Map<String, serde_json::Value>>,
@@ -108,6 +117,7 @@ impl CoreMetadata {
 impl From<&ServerArgs> for CoreMetadata {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            media_policy: args.media_policy.clone(),
             model_path: args.model_path.clone(),
             served_model_name: args.served_model_name.clone(),
             tokenizer_path: args.public_tokenizer_path.clone(),
@@ -128,6 +138,7 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             allow_auto_truncate: args.allow_auto_truncate,
             skip_tokenizer_init: args.skip_tokenizer_init,
+            external_encoder_handoff: args.external_encoder_handoff,
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             launch_model_info: args.launch_model_info.0.clone(),
@@ -151,7 +162,10 @@ pub(super) struct CoreInner {
     pub(super) abort_tx: flume::Sender<AbortSource>,
     pub(super) response_capacity: usize,
     pub(super) response_activity: ActivityCounter,
+    pub(super) thread_panics: Arc<ThreadPanics>,
     pub(super) startup_ready: AtomicBool,
+    /// `true` while Python runs its `--warmups` through this listener.
+    pub(super) custom_warmups_pending: watch::Sender<bool>,
     pub(super) is_disaggregation: bool,
     pub(super) mm_limits: Vec<(String, usize)>,
     pub(super) multimodal: bool,
@@ -160,6 +174,9 @@ pub(super) struct CoreInner {
     /// multimodal model's admission.
     pub(super) mm_processor: SetOnce<Arc<dyn MmProcessor>>,
     pub(super) metadata: CoreMetadata,
+    /// Opaque owning-runtime boot identity for api.v1 `/server_info`. Minted
+    /// once here; shared by every `CoreHandle` clone and protocol adapter.
+    pub(super) instance_id: String,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
     pub(super) request_log: Option<Arc<RequestLog>>,
@@ -167,6 +184,7 @@ pub(super) struct CoreInner {
     pub(super) dp_rank: RankId,
     pub(super) peer_endpoints: Vec<Arc<dyn ControlTarget>>,
     pub(super) generate_validator: Option<Arc<dyn GenerateValidator>>,
+    pub(super) abort_hook: Option<Arc<dyn AbortHook>>,
     /// Shared by every transport (see [`CoreHandle::begin_drain`]).
     pub(super) drain: Arc<DrainState>,
     /// Overrides [`GRACEFUL_CLOSE_TIMEOUT`] (see
@@ -175,22 +193,8 @@ pub(super) struct CoreInner {
     /// Relayed aborts in flight at once, across every abort (see
     /// [`CoreHandle::abort_peers`]).
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
-    /// Requests this listener relayed to another DP rank's listener and has
-    /// not finished answering (see [`CoreHandle::track_relayed`]).
-    pub(super) relayed: AtomicUsize,
-}
-
-/// A request relayed to another DP rank's listener, counted until dropped
-/// (see [`CoreHandle::track_relayed`]).
-pub(crate) struct RelayedRequest {
-    core: CoreHandle,
-    _in_flight: InFlight,
-}
-
-impl Drop for RelayedRequest {
-    fn drop(&mut self) {
-        self.core.inner.relayed.fetch_sub(1, Ordering::SeqCst);
-    }
+    /// The pause flag and the model-facts cache; see `frontend_state`.
+    pub(super) frontend: FrontendState,
 }
 
 impl CoreHandle {
@@ -199,29 +203,34 @@ impl CoreHandle {
         abort_tx: flume::Sender<AbortSource>,
         config: CoreConfig,
     ) -> Self {
-        let dp_rank = config.metadata.deployment_info.dp_rank.unwrap_or(0);
+        let metadata = config.metadata;
+        let dp_rank = metadata.deployment_info.dp_rank.unwrap_or(0);
         Self {
             inner: Arc::new(CoreInner {
                 intake_tx,
                 abort_tx,
                 response_capacity: config.response_capacity,
                 response_activity: config.response_activity,
+                thread_panics: config.thread_panics,
                 startup_ready: AtomicBool::new(config.startup_ready),
+                custom_warmups_pending: watch::Sender::new(false),
                 is_disaggregation: config.is_disaggregation,
                 mm_limits: config.mm_limits,
                 multimodal: config.multimodal,
                 mm_processor: SetOnce::new(),
-                metadata: config.metadata,
+                instance_id: uuid::Uuid::new_v4().to_string(),
                 generations: Generations::default(),
                 metrics: config.metrics,
                 request_log: config.request_log,
                 dp_rank,
                 peer_endpoints: config.peer_endpoints,
                 generate_validator: config.generate_validator,
+                abort_hook: config.abort_hook,
                 drain: Arc::default(),
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
-                relayed: AtomicUsize::new(0),
+                frontend: FrontendState::new(&metadata),
+                metadata,
             }),
         }
     }
@@ -237,20 +246,49 @@ impl CoreHandle {
     }
 
     /// Whether health may answer 200: startup warmup finished (or was
-    /// skipped) and, for a multimodal model, the MM pool's processor is
-    /// installed, so a generation would be admitted rather than wait.
+    /// skipped), Python's `--warmups` finished, and, for a multimodal model,
+    /// the MM pool's processor is installed, so a generation would be admitted
+    /// rather than wait.
     pub(crate) fn is_serving(&self) -> bool {
-        self.is_ready() && (!self.inner.multimodal || self.inner.mm_processor.get().is_some())
+        self.is_ready()
+            && !*self.inner.custom_warmups_pending.borrow()
+            && (!self.inner.multimodal || self.inner.mm_processor.get().is_some())
+    }
+
+    /// Hold health at 503 until [`CoreHandle::finish_custom_warmups`]; set at
+    /// boot, before any listener accepts a connection.
+    pub(crate) fn hold_for_custom_warmups(&self) {
+        self.inner.custom_warmups_pending.send_replace(true);
+    }
+
+    /// Python's `--warmups` finished: health may answer 200 once the rest of
+    /// [`CoreHandle::is_serving`] holds.
+    pub(crate) fn finish_custom_warmups(&self) {
+        self.inner.custom_warmups_pending.send_replace(false);
+    }
+
+    /// Wait until Python's `--warmups` finished (at once without them).
+    pub(crate) async fn custom_warmups_finished(&self) {
+        let mut pending = self.inner.custom_warmups_pending.subscribe();
+        // Errs only once the sender is dropped, and `self` holds it.
+        let _ = pending.wait_for(|pending| !*pending).await;
+    }
+
+    /// Whether a runtime thread died of a panic: health answers 503 for good.
+    pub(crate) fn thread_panicked(&self) -> bool {
+        self.inner.thread_panics.thread_died()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_thread_death_for_test(&self) {
+        self.inner
+            .thread_panics
+            .record_thread_death("test-pool", &"injected panic");
     }
 
     /// The request metrics, when enabled.
     pub(crate) fn metrics(&self) -> Option<&Arc<FrontendMetrics>> {
         self.inner.metrics.as_ref()
-    }
-
-    /// The DP rank the local scheduler answers for.
-    pub(crate) fn dp_rank(&self) -> RankId {
-        self.inner.dp_rank
     }
 
     /// Record successful completion of the startup warmup. The state is
@@ -273,17 +311,6 @@ impl CoreHandle {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.inner.drain.is_draining()
-    }
-
-    /// Count a request this listener relayed to another DP rank's listener
-    /// until the guard drops: the drain waits for it, and `/abort_request`
-    /// here reaches the other ranks meanwhile (see [`CoreHandle::abort_peers`]).
-    pub(crate) fn track_relayed(&self) -> RelayedRequest {
-        self.inner.relayed.fetch_add(1, Ordering::SeqCst);
-        RelayedRequest {
-            core: self.clone(),
-            _in_flight: self.inner.drain.track(),
-        }
     }
 
     /// Whether the drain was begun forced (see [`DrainState::is_forced`]).
@@ -410,11 +437,9 @@ impl CoreHandle {
 
 pub(super) fn translate_runtime_error(error: Error) -> CoreError {
     match error {
-        Error::Validation(message) => {
-            CoreError::InvalidArgument(format!("validation failed: {message}"))
-        }
+        Error::Validation(message) => CoreError::InvalidArgument(message),
         Error::Encode(error) => error.into(),
-        Error::QueueFull => CoreError::Overloaded("to_scheduler channel full".into()),
+        Error::QueueFull(_) => CoreError::Overloaded("to_scheduler channel full".into()),
         Error::Disconnected => CoreError::Cancelled("client disconnected".into()),
         error => CoreError::Internal(error.to_string()),
     }
@@ -718,11 +743,10 @@ mod tests {
     fn runtime_errors_become_transport_neutral_categories() {
         assert!(matches!(
             translate_runtime_error(Error::Validation("bad input".into())),
-            CoreError::InvalidArgument(message)
-                if message == "validation failed: bad input"
+            CoreError::InvalidArgument(message) if message == "bad input"
         ));
         assert!(matches!(
-            translate_runtime_error(Error::QueueFull),
+            translate_runtime_error(Error::QueueFull(crate::utils::error::QueueStage::Scheduler)),
             CoreError::Overloaded(message) if message == "to_scheduler channel full"
         ));
         assert!(matches!(

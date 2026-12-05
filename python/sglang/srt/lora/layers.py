@@ -54,7 +54,8 @@ class BaseLayerWithLoRA(nn.Module):
         self.lora_backend: BaseLoRABackend = lora_backend
         if hasattr(self.base_layer, "weight"):
             self.weight = self.base_layer.weight
-        if hasattr(self.base_layer, "bias") and self.base_layer.bias is not None:
+        # Mirror a None bias too: callers read `layer.bias is None`.
+        if hasattr(self.base_layer, "bias"):
             self.bias = self.base_layer.bias
         # Forward reduce_results so model code that inspects it on the module
         # (e.g. DeepseekV2AttentionMLA's `assert not self.o_proj.reduce_results`
@@ -934,7 +935,6 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
                 dtype=torch.int32,
                 device=B_buffer.device,
             )
-            self._output_offset_cpu = self._output_offset.cpu()
             self._max_out_dim = max(first_dim, second_dim)
         else:
             # Single-projection path: csgmv backend requires an explicit
@@ -944,6 +944,7 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
                 dtype=torch.int32,
                 device=B_buffer.device,
             )
+        self._output_offset_cpu = self._output_offset.cpu()
         self.lora_a, self.lora_b = A_buffer, B_buffer
         self.lora_offsets = tuple(self._output_offset.tolist())
 
@@ -957,6 +958,7 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
                 x=lora_a_output,
                 weights=self.B_buffer,
                 output_offset=self._output_offset,
+                output_offset_cpu=self._output_offset_cpu,
                 base_output=base_output,
             )
             return lora_output
@@ -1044,6 +1046,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.should_fuse_routed_scaling_factor_in_topk = (
             base_layer.should_fuse_routed_scaling_factor_in_topk
         )
+        # The LoRA forward has no deferred-finalize variant.
+        self.supports_deferred_finalize = False
+        self.supports_routed_deferred_finalize = False
 
         self.tp_size = base_layer.moe_tp_size
         self.tp_rank = base_layer.moe_tp_rank
@@ -1101,9 +1106,20 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 is_shared_outer=experts_shared_outer_loras,
                 physical_rank=max_lora_rank,
             )
+            derived = self._moe_lora_runner.derived_base_weights
+            if derived is not None:
+                self._derived_weight_cache_error = (
+                    "Online weight updates are not supported while the MoE LoRA "
+                    f"runner holds {derived} derived from the base weights; "
+                    "restart to change the base weights."
+                )
             # Keep dispatch, combine, and distributed reduction in the base layer.
             self._base_run_moe_core = base_layer.run_moe_core
-            base_layer.run_moe_core = self._run_moe_core_with_lora
+            base_layer.run_moe_core = (
+                self._run_moe_core_base_only
+                if max_lora_rank is None
+                else self._run_moe_core_with_lora
+            )
             return
 
         if runner_backend.is_experimental_sgl_trtllm():
@@ -1238,9 +1254,21 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # run lora moe_runner
         return self._forward_with_lora(hidden_states, topk_output, lora_info, **kwargs)
 
+    def _run_moe_core_base_only(self, dispatch_output):
+        batch_info = self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)
+        return self._moe_lora_runner.run_base_only(
+            dispatch_output,
+            is_prefill=batch_info is not None and batch_info.is_prefill,
+            use_cuda_graph=batch_info is not None and batch_info.use_cuda_graph,
+        )
+
     def _run_moe_core_with_lora(self, dispatch_output):
         batch_info = self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)
         if batch_info is None:
+            if dispatch_output.hidden_states.shape[0] == 0:
+                return self._moe_lora_runner.run_base_only(
+                    dispatch_output, is_prefill=False, use_cuda_graph=False
+                )
             return self._base_run_moe_core(dispatch_output=dispatch_output)
         from sglang.srt.lora.moe.runner import MoeLoraBatch
 

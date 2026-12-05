@@ -85,9 +85,14 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     residual, kv, weight, weight, 1e-6, 1e-6, input_ids, image_id
                 )
 
-        layer = SimpleNamespace(
+        class Layer(SimpleNamespace):
+            def __call__(self, *, hidden_states, **kwargs):
+                return hidden_states
+
+        layer = Layer(
             engram=Engram(),
             hc_cfg=None,
+            boundary_mhc_fusions=False,
             forward_hc_pre_from_prev=lambda **kw: kw["state"],
         )
         model = SimpleNamespace(
@@ -95,6 +100,8 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
             engram_hasher=lambda *a: torch.zeros((3, 1), dtype=torch.long),
             late_layer_start=None,
             decoder_replay_tail=None,
+            engram_kv_stream=None,
+            _hoist_engram_kv=lambda *a, **k: None,
             start_layer=0,
             end_layer=1,
             layers=[layer],
