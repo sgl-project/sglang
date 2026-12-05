@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_minimax_sparse_index_dtype,
 )
 from sglang.srt.mem_cache.page_interleave import compute_page_shard_scratch_bytes
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -720,9 +721,19 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         qsa_profile = parse_qsa_profile(hf_config)
         if qsa_profile is None:
             return 0
+        pool_cls = current_platform.get_kv_pool_cls(kind="qsa")
+        if pool_cls is None:
+            pool_cls = QSATokenToKVPool
+        elif not (
+            isinstance(pool_cls, type) and issubclass(pool_cls, QSATokenToKVPool)
+        ):
+            raise TypeError(
+                f"{type(current_platform).__name__}.get_kv_pool_cls(kind='qsa') "
+                f"returned {pool_cls!r}; expected a subclass of QSATokenToKVPool"
+            )
         # Under KV sharding the compressed keys stay replicated over the
         # N-times widened logical slot space (see QSATokenToKVPool).
-        return kv_shard_size * QSATokenToKVPool.qsa_bytes_per_token(
+        return kv_shard_size * pool_cls.qsa_bytes_per_token(
             kv_heads=qsa_profile.kv_heads,
             head_dim=qsa_profile.head_dim,
             compress_ratio=qsa_profile.compress_ratio,
