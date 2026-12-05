@@ -1331,6 +1331,14 @@ class Envs:
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Run the per-forward DSV4/V4.1 attention + compress metadata build on a
+    # side stream and join before its first consumer (the layer-0 compressor /
+    # attention). The build is independent of the layer-0 QKV projection, so it
+    # overlaps the dense prelude instead of serializing ahead of the forward.
+    # Applies to eager decode and target verify.
+    SGLANG_NPU_DSV4_METADATA_MULTI_STREAM = EnvBool(False)
+    # Fork the A5 V4.1 DSpark target-verify metadata inside the full graph.
+    SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)

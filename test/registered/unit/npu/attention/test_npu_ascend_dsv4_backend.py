@@ -5,8 +5,11 @@ Unit tests for sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.
 import math
 import sys
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
+from unittest.mock import call as mock_call
+from unittest.mock import patch
 
 import torch
 
@@ -58,6 +61,7 @@ _ds2_stub._is_hip = False
 sys.modules.setdefault("sglang.srt.models.deepseek_v2", _ds2_stub)
 
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     C4IndexerAscendBackendMixin,
     CompressorAscendBackendMixin,
@@ -77,6 +81,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     NPUCompressStatePool,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _BACKEND_NPU_OPS = (
     "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_attention_ops"
@@ -85,6 +90,117 @@ _BACKEND_NPU_OPS = (
 _BACKEND_INDEXER_OPS = (
     "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_indexer_ops"
 )
+
+
+class TestEagerMetadataStream(unittest.TestCase):
+    def setUp(self):
+        self.backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        self.npu = MagicMock()
+        npu_patch = patch.object(torch, "npu", self.npu, create=True)
+        npu_patch.start()
+        self.addCleanup(npu_patch.stop)
+
+    def test_eager_decode_and_verify_only(self):
+        self.npu.is_current_stream_capturing.return_value = False
+        enabled = envs.SGLANG_NPU_DSV4_METADATA_MULTI_STREAM
+        with enabled.override(True):
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                batch = SimpleNamespace(forward_mode=mode)
+                self.assertTrue(self.backend._metadata_multi_stream_enabled(batch))
+            for mode in (ForwardMode.EXTEND, ForwardMode.IDLE):
+                batch = SimpleNamespace(forward_mode=mode)
+                self.assertFalse(self.backend._metadata_multi_stream_enabled(batch))
+            self.npu.is_current_stream_capturing.return_value = True
+            batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+            self.assertFalse(self.backend._metadata_multi_stream_enabled(batch))
+        self.npu.is_current_stream_capturing.return_value = False
+        with enabled.override(False):
+            self.assertFalse(self.backend._metadata_multi_stream_enabled(batch))
+
+    def test_metadata_handoff_records_outputs_and_joins_once(self):
+        current = self.npu.current_stream.return_value
+        side = self.npu.Stream.return_value
+        self.npu.stream.return_value = nullcontext()
+        device = SimpleNamespace(type="npu")
+        kernel = MagicMock(spec=torch.Tensor, device=device)
+        slots = MagicMock(spec=torch.Tensor, device=device)
+        existing = MagicMock(spec=torch.Tensor, device=device)
+        fm = self.backend.forward_metadata = SimpleNamespace(input=existing)
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+
+        def build(forward_batch):
+            self.assertIs(forward_batch, batch)
+            side.wait_stream.assert_called_once_with(current)
+            fm.kernel_metadata = {"kernel": kernel}
+            fm.c2_loc = slots
+
+        with patch.object(self.backend, "_build_kernel_and_compress_metadata", build):
+            self.backend._launch_metadata_stream(batch)
+        side.record_event.assert_called_once_with()
+        kernel.record_stream.assert_called_once_with(current)
+        slots.record_stream.assert_called_once_with(current)
+        existing.record_stream.assert_not_called()
+        current.wait_event.assert_not_called()
+        self.backend._join_metadata_stream()
+        self.backend._join_metadata_stream()
+        current.wait_event.assert_called_once_with(side.record_event.return_value)
+
+
+class TestVerifyMetadataStream(unittest.TestCase):
+    def test_defer_verify_metadata_until_layer0(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        fm = backend.forward_metadata = SimpleNamespace(
+            dsv41_verify_metadata_in_graph=True,
+            dsv41_verify_metadata_multi_stream=True,
+        )
+        npu = MagicMock()
+        npu.stream.return_value = nullcontext()
+        current = npu.current_stream.return_value
+        side = npu.Stream.return_value
+        attention_ready = object()
+        index_ready = object()
+        side.record_event.side_effect = [attention_ready, index_ready]
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(
+                backend, "_build_in_graph_verify_attention_metadata"
+            ) as build_attn,
+            patch.object(
+                backend, "_build_in_graph_verify_index_metadata"
+            ) as build_index,
+        ):
+            backend.init_forward_metadata_in_graph(batch)
+            build_attn.assert_not_called()
+            build_index.assert_not_called()
+            side.attach_mock(build_attn, "build_attention")
+            side.attach_mock(build_index, "build_index")
+            backend.fork_layer0_verify_metadata(batch)
+            self.assertEqual(
+                side.mock_calls,
+                [
+                    mock_call.wait_stream(current),
+                    mock_call.build_attention(batch),
+                    mock_call.record_event(),
+                    mock_call.build_index(batch),
+                    mock_call.record_event(),
+                ],
+            )
+            current.wait_event.assert_not_called()
+            backend._join_metadata_stream()
+            backend._join_metadata_stream()
+            current.wait_event.assert_called_once_with(attention_ready)
+            current.wait_event.reset_mock()
+            backend.join_verify_index_metadata()
+            backend.join_verify_index_metadata()
+            current.wait_event.assert_called_once_with(index_ready)
+
+            fm.dsv41_verify_metadata_multi_stream = False
+            build_attn.reset_mock()
+            build_index.reset_mock()
+            backend.init_forward_metadata_in_graph(batch)
+            build_attn.assert_called_once_with(batch)
+            build_index.assert_called_once_with(batch)
 
 
 class TestVerifyCompressPositions(unittest.TestCase):

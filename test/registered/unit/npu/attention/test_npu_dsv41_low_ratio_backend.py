@@ -1406,6 +1406,7 @@ class TestIndexerRopeSource(unittest.TestCase):
 
         seen = {}
         sentinel = torch.zeros(8, 2)
+        join_index_metadata = MagicMock()
 
         class _RopeStub:
             def __init__(self, freqs_cis, rotary_emb=None):
@@ -1429,10 +1430,12 @@ class TestIndexerRopeSource(unittest.TestCase):
 
         class _QLI:
             def __call__(self, **kwargs):
+                join_index_metadata.assert_called_once_with()
                 seen["qli_kwargs"] = kwargs
                 return torch.zeros(1, topk, dtype=torch.int32), None, None, None
 
         backend = _low_ratio_backend()
+        backend.join_verify_index_metadata = join_index_metadata
         backend._dsv4_index_topk = topk
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 2, dtype=torch.int32),
