@@ -177,6 +177,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         spec_info=None,
         prefill_stats=None,
         dp_cooperation_info=None,
+        is_prefill_only=False,
     )
     snapshot_auxiliary_output_starts = Mock(
         side_effect=SchedulerBatchResultProcessor.snapshot_auxiliary_output_starts

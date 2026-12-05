@@ -55,6 +55,7 @@ class _Req(FakeReq):
             set_prefill_finished_time=Mock(),
             set_last_chunked_prefill_finish_time=Mock(),
             set_completion_time=Mock(),
+            set_prefill_transfer_queue_entry_time=Mock(),
         )
 
     def finished(self):
@@ -95,6 +96,7 @@ def _batch(req):
         spec_info=None,
         prefill_stats=None,
         dp_cooperation_info=None,
+        is_prefill_only=False,
     )
 
 
@@ -189,6 +191,40 @@ class TestPrefillCompleteResult(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_default_grammar_accepts_actual_sampled_token(self, cache):
+        scheduler = _Scheduler()
+        req = _Req()
+        req.to_finish = None
+        req.grammar = Mock()
+        batch = _batch(req)
+        batch.is_prefill_only = False
+        result = _result()
+
+        scheduler.process_batch_result_disagg_prefill(batch, result)
+
+        req.grammar.accept_token.assert_called_once_with(11)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_tail_grammar_does_not_accept_unsampled_placeholder(self, cache):
+        scheduler = _Scheduler()
+        req = _Req()
+        req.to_finish = None
+        req.grammar = Mock()
+        batch = _batch(req)
+        batch.is_prefill_only = False
+        result = GenerationBatchResult(
+            logits_output=SimpleNamespace(
+                sampling_mask_output=None,
+                logits_metadata=SimpleNamespace(is_pd_tail_prefill=True),
+            ),
+            next_token_ids=torch.tensor([0]),
+        )
+
+        scheduler.process_batch_result_disagg_prefill(batch, result)
+
+        req.grammar.accept_token.assert_not_called()
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_ready_observes_accepted_token_and_speculative_sidecars(self, cache):

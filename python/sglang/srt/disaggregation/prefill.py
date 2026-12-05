@@ -1333,6 +1333,14 @@ class SchedulerDisaggregationPrefillMixin:
             record.finalize(tracker=self.kv_weight_version_tracker)
             result.kv_weight_version_record = None
 
+        # Match grammar consumption to the token ownership of this forward.
+        sampled_on_prefill = not (
+            batch.is_prefill_only
+            or (
+                logits_output is not None
+                and logits_output.logits_metadata.is_pd_tail_prefill
+            )
+        )
         logprob_pt = 0
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
@@ -1412,11 +1420,7 @@ class SchedulerDisaggregationPrefillMixin:
 
                 req.output_ids.append(next_token_id)
                 # Neither prefill-only nor decode-tail prefill sampled a token.
-                if (
-                    req.grammar is not None
-                    and not batch.is_prefill_only
-                    and not req.is_pd_tail_prefill
-                ):
+                if req.grammar is not None and sampled_on_prefill:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
