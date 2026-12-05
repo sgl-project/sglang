@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_minimax_sparse_index_dtype,
@@ -687,7 +688,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 cell_size += (
                     n * (model_config.head_dim + model_config.v_head_dim) * num_layers
                 ) // scale_block_size
-                if get_platform().is_sm120 and num_layers:
+                if mxfp8_kv_via_bf16(platform=get_platform()) and num_layers:
                     # One BF16 row per token for FA4 (MHATokenToKVPoolMXFP8).
                     cell_size += (
                         n
@@ -766,21 +767,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype, dtype
                 )
-                if indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
-                    if get_dsa_index_kpool(kvc.model_config.hf_config) > 1:
-                        raise ValueError(
-                            "INT8 indexer KV cache is not supported with NPU KPool."
-                        )
-                    indexer_size_per_token = (
-                        index_head_dim + torch._utils._element_size(torch.float16)
+                if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+                    indexer_size_per_token = ceil_div(
+                        index_head_dim + torch._utils._element_size(torch.float16),
+                        get_dsa_index_kpool(kvc.model_config.hf_config),
                     )
                     element_size = 1
                 else:
                     indexer_size_per_token = ceil_div(
                         index_head_dim, get_dsa_index_kpool(kvc.model_config.hf_config)
                     )
-                    # The unquantized indexer keeps its own dtype, which stays
-                    # BF16 under an INT8 main KV.
                     element_size = torch._utils._element_size(
                         resolve_npu_kv_capability(dtype).indexer_kv_dtype
                     )
@@ -795,10 +791,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             _should_elide_dsa_index_k,
         )
 
-        if (
-            allocate_all_layers
-            or kvc.server_args.enable_hisparse
-            or not _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker)
+        if allocate_all_layers or not _should_elide_dsa_index_k(
+            is_draft_worker=kvc.is_draft_worker
         ):
             num_indexer_layers = num_layers
         else:
@@ -933,7 +927,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
             ) // scale_block_size
         self._full_dequant_per_token = self._swa_dequant_per_token = 0
-        if self.kv_cache_dtype_str == "mxfp8" and get_platform().is_sm120:
+        if self.kv_cache_dtype_str == "mxfp8" and mxfp8_kv_via_bf16(
+            platform=get_platform()
+        ):
             bf16_size = torch._utils._element_size(torch.bfloat16)
             if self._full_layers_num:
                 self._full_dequant_per_token = (
@@ -1300,7 +1296,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
 
-    def __init__(self, kvc: KVCacheConfigurator):
+    def __init__(
+        self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
+    ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
@@ -1406,6 +1404,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             use_fp4_indexer=not self._npu_low_ratio_bf16,
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
+
+        if row_bytes is not None:
+            self.kv_bytes, self.indexer_bytes_per_token = row_bytes
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
@@ -1644,8 +1645,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            if self._npu_low_ratio_bf16 and compress_ratio in (0, 1, 2):
-                return self.attn_head_dim * torch.bfloat16.itemsize
             return self.kv_bytes
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             resolve_compressed_kv_layout,
@@ -1704,32 +1703,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            if self._npu_low_ratio_bf16:
-                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                    DSV41_INDEX_PAGE_SIZE,
-                )
-
-                # A3 physical NPU pools reserve one page beyond their `size`.
-                # Indexer size already includes the reserved FULL logical page.
-                # Include SWA's reserved page here as well (not in the token
-                # coefficient, regardless of whether SWA uses cap or ratio sizing).
-                padding = (
-                    self.page_size
-                    * self._get_paged_kv_bytes_per_token()
-                    * (self.num_layers_total + self._npu_dspark_draft_layers)
-                )
-                for ratio in (1, 2):
-                    page = self.page_size // ratio
-                    size = (full_tokens + self.page_size) // ratio
-                    index_slots = (
-                        (size + DSV41_INDEX_PAGE_SIZE + 1) // DSV41_INDEX_PAGE_SIZE
-                    ) * DSV41_INDEX_PAGE_SIZE
-                    padding += self.num_layers(ratio) * (
-                        page * self._get_paged_kv_bytes_per_token(ratio)
-                        + (index_slots - full_tokens // ratio)
-                        * self.low_ratio_index_bytes
-                    )
-                return padding
             return 0
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
@@ -2054,6 +2027,12 @@ def create_memory_pool_configurator(
             )
 
             return Ernie5_5PoolConfigurator(kvc)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator import (
+                DSV4NPUPoolConfigurator,
+            )
+
+            return DSV4NPUPoolConfigurator(kvc)
         return DSV4PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):

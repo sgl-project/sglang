@@ -7,6 +7,7 @@ import sys
 from array import array
 from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.kv_events import (
@@ -28,9 +29,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.events import (
+    KVCacheEventRecorder,
     KvEventLoraNames,
-    enable_mm_routing_labels,
-    event_namespace_seed,
     mm_routing_spans,
 )
 from sglang.srt.mem_cache.evict_policy import StateCostStrategy
@@ -81,11 +81,12 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import assert_int64_array
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
     from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -118,11 +119,15 @@ def _radix_key_buffer(key: RadixKey) -> array:
 
 
 def _kv_event_from_tagged(
-    event: tuple, lora_names: KvEventLoraNames, dynamo_format: bool = False
+    event: tuple,
+    lora_names: KvEventLoraNames,
+    dynamo_format: bool = False,
+    *,
+    routing_spans: bool = True,
 ):
     """Build the Python KV cache event for one of the binding's tagged tuples.
 
-    Rust hashes are LoRA-agnostic; the trailing extra_key selects the LoRA
+    Rust hashes are LoRA-agnostic; extra_key selects the LoRA
     namespace, applied here as in KVCacheEventRecorder.
     """
     tag = event[0]
@@ -150,11 +155,14 @@ def _kv_event_from_tagged(
             lora_id=None,
             medium=StorageMedium(event[5]),
             cache_salt=event[6],
+            request_cache_salt=(
+                event[9] if dynamo_format and event[10] else msgspec.UNSET
+            ),
             session_id=event[7],
             lora_name=lora_name,
             mm_routing_spans=(
                 mm_routing_spans(event[3], event[4], len(event[1]))
-                if dynamo_format
+                if dynamo_format and routing_spans
                 else None
             ),
         )
@@ -364,38 +372,45 @@ def _tracker_to_binding(
     return {ids.core(component): freed for component, freed in tracker.items()}
 
 
-class _RustKVCacheEventRecorder:
-    """Expose the Rust event queue through the Python recorder interface."""
+class _RustKVCacheEventRecorder(KVCacheEventRecorder):
+    """Expose the Rust event queue through the Python recorder interface.
+
+    The tree's own placement events come from the Rust queue. The Python
+    queue carries only what the cache enqueues itself (a storage backend's
+    residency events) and drains after the Rust events.
+    """
 
     def __init__(
         self,
         binding,
         enabled: bool,
+        page_size: int,
         lora_names: KvEventLoraNames,
         dynamo_format: bool = False,
     ):
         self._binding = binding
-        self.enabled = enabled
-        if enabled and dynamo_format:
-            enable_mm_routing_labels()
-        self._lora_names = lora_names
-        self._dynamo_format = dynamo_format
-
-    def namespace_seed(
-        self, extra_key: Optional[str], cache_salt: Optional[str]
-    ) -> Optional[bytes]:
-        return event_namespace_seed(
-            extra_key, cache_salt, self._dynamo_format, self._lora_names
+        super().__init__(
+            enabled=enabled,
+            page_size=page_size,
+            dynamo_format=dynamo_format,
+            lora_names=lora_names,
         )
+
+    def record_store(self, node, medium=None, *, session_id=None) -> None:
+        raise NotImplementedError("The Rust tree core records placements natively")
+
+    def record_remove(self, node, medium=None) -> None:
+        raise NotImplementedError("The Rust tree core records placements natively")
 
     def record_all_cleared(self) -> None:
         self._binding.record_all_cleared_event()
 
     def take(self) -> list:
         events = [
-            _kv_event_from_tagged(event, self._lora_names, self._dynamo_format)
+            _kv_event_from_tagged(event, self.lora_names, self.dynamo_format)
             for event in self._binding.take_events()
         ]
+        events.extend(super().take())
         return events
 
 
@@ -570,6 +585,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 # when it is submitted, after any page move.
                 self._swa_backup_index_mapper = lambda ids: ids
         self.is_eagle = params.is_eagle and TREE_STATE not in families
+        self.enable_media_prefix = params.enable_media_prefix
 
         # The cache owns allocation; keep its allocator for resolving current
         # unified SWA addresses when building a host backup.
@@ -584,6 +600,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self.device = torch.device("cpu")
 
         self.enable_kv_cache_events = params.enable_kv_cache_events
+        # A publishing storage backend also turns this on at launch, for
+        # every shard (keep_request_cache_salt).
+        self._emit_request_cache_salt = (
+            params.enable_kv_cache_events and params.dynamo_kv_event_format
+        )
         has_mamba = TREE_STATE in families
         from sglang.srt.mem_cache.kv_cache_configurator import (
             host_only_mamba_checkpoint,
@@ -643,6 +664,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self.kv_events = _RustKVCacheEventRecorder(
             self._binding,
             enabled=params.enable_kv_cache_events,
+            page_size=params.page_size,
             lora_names=params.kv_event_lora_names,
             dynamo_format=params.dynamo_kv_event_format,
         )
@@ -653,6 +675,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _binding_class(self) -> type:
         """The extension binding class this core constructs."""
+        if self.enable_media_prefix:
+            if self.is_eagle:
+                return self._bindings.RustMediaBigramUnifiedTreeCoreBinding
+            return self._bindings.RustMediaUnifiedTreeCoreBinding
         if self.is_eagle:
             return self._bindings.RustBigramUnifiedTreeCoreBinding
         return self._bindings.RustUnifiedTreeCoreBinding
@@ -693,6 +719,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             ),
             start,
             end,
@@ -714,6 +741,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                     key=_radix_key_buffer(key),
                     extra_key=key.extra_key,
                     cache_salt=key.cache_salt,
+                    media_boundaries=key.media_identity.slice(
+                        0, key._raw_len()
+                    ).boundaries,
                 ),
                 window_start,
                 window_end,
@@ -922,6 +952,22 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def take_events(self) -> list:
         return self.kv_events.take()
 
+    def storage_event_metadata(self, node_id: NodeId) -> dict:
+        keys, tagged = self._binding.storage_event_metadata(node_id)
+        events = [
+            _kv_event_from_tagged(
+                event,
+                self.kv_events.lora_names,
+                self.kv_events.dynamo_format,
+                routing_spans=False,
+            )
+            for event in tagged
+        ]
+        return dict(zip(keys, events, strict=True))
+
+    def keep_request_cache_salt(self) -> None:
+        self._emit_request_cache_salt = self.kv_events.dynamo_format
+
     def all_mamba_values_flatten(self) -> torch.Tensor:
         return self._binding.all_mamba_values_flatten()
 
@@ -932,6 +978,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
         return self._match_result_from_binding(result)
@@ -942,6 +989,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
 
@@ -971,12 +1019,23 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             # The binding always receives a value tensor; fall back to the
             # token ids materialized on the core's device.
             value = torch.tensor(key_buffer, dtype=torch.int64, device=self.device)
+        # Shared identity marks inheritance;
+        # equal-but-distinct salts use the explicit path.
+        has_request_cache_salt = (
+            self._emit_request_cache_salt
+            and key.request_cache_salt is not key.cache_salt
+        )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=key_buffer,
                 value=value,
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
+                request_cache_salt=(
+                    key.request_cache_salt if has_request_cache_salt else None
+                ),
+                has_request_cache_salt=has_request_cache_salt,
                 session_id=params.session_id,
                 mamba_value=params.mamba_value,
                 mamba_host_value=params.mamba_host_value,
@@ -1103,7 +1162,15 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
+        # Shared identity marks inheritance;
+        # equal-but-distinct salts use the explicit path.
+        has_request_cache_salt = (
+            self._emit_request_cache_salt
+            and key.request_cache_salt is not key.cache_salt
+        )
         result = self._binding.insert_host(
             node_id,
             key.extra_key,
@@ -1111,6 +1178,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             host_value,
             list(hash_value),
             key.cache_salt,
+            request_cache_salt=(
+                key.request_cache_salt if has_request_cache_salt else None
+            ),
+            has_request_cache_salt=has_request_cache_salt,
+            rotation_base=rotation_base,
+            media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
         )
         return InsertResult(
             prefix_len=result.prefix_len,
@@ -1272,6 +1345,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 extra_key=snapshot.extra_key,
                 is_bigram=snapshot.is_bigram,
                 cache_salt=snapshot.cache_salt,
+                media_identity=MediaPrefixIdentity(
+                    tuple(
+                        (offset, bytes(digest))
+                        for offset, digest in snapshot.media_boundaries
+                    )
+                ),
             ),
             prefix_keys=snapshot.prefix_keys,
         )
@@ -1296,6 +1375,16 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def rotation_base_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_base_of(node_id)
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        page = key[: self.page_size]
+        return self._binding.rotation_base_below(
+            node_id,
+            key.extra_key,
+            _radix_key_buffer(page),
+            key.cache_salt,
+            media_boundaries=page.media_identity.boundaries,
+        )
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_phase_of(node_id)

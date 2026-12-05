@@ -217,6 +217,9 @@ async fn loads(State(state): State<Arc<AppState>>, Query(query): Query<LoadsQuer
         "num_accelerators".into(),
         Value::from(args.num_accelerators),
     );
+    if let Some(started) = process_start_time() {
+        body.insert("process_start_time".into(), Value::from(started));
+    }
     body.insert(
         "loads".into(),
         Value::Array(loads.into_iter().map(Value::Object).collect()),
@@ -411,6 +414,35 @@ fn prometheus_value(value: &Value) -> String {
 }
 
 /// `datetime.now(timezone.utc).isoformat()`.
+/// This process's start in Unix seconds, as Python's `/v1/loads` reports it (psutil's
+/// `create_time`: `/proc/self/stat` starttime after `/proc/stat` btime). It changes whenever the
+/// engine restarts, so a router can tell whether the engine that served a session before still
+/// holds its device cache. `None` where `/proc` cannot say.
+fn process_start_time() -> Option<f64> {
+    static STARTED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        // Field 22 (starttime, in clock ticks since boot), counting from the state after the
+        // parenthesized command name.
+        let ticks: f64 = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()?;
+        let boot: f64 = std::fs::read_to_string("/proc/stat")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        let hz = rustix::param::clock_ticks_per_second() as f64;
+        (hz > 0.0).then(|| boot + ticks / hz)
+    })
+}
+
 fn utc_now_isoformat() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
 }
@@ -497,6 +529,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -553,8 +586,19 @@ mod tests {
                 "version",
                 "accelerator",
                 "num_accelerators",
+                "process_start_time",
                 "loads"
             ]
+        );
+        // This process's start: before now, and after its boot.
+        let started = body["process_start_time"].as_f64().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!(
+            started <= now && started > now - 7.0 * 86_400.0,
+            "{started} {now}"
         );
         let timestamp = body["timestamp"].as_str().unwrap();
         assert!(
