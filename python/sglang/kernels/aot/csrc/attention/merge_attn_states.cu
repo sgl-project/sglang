@@ -163,16 +163,13 @@ void merge_attn_states_launcher(
   const uint num_heads = output.size(1);
   const uint head_size = output.size(2);
   const uint pack_size = 16 / sizeof(scalar_t);
-  TORCH_CHECK(head_size % pack_size == 0, "headsize must be multiple of pack_size:", pack_size);
+  TORCH_CHECK(
+      head_size > 0 && head_size % pack_size == 0, "headsize must be a positive multiple of pack_size:", pack_size);
   // Process one pack elements per thread. for float, the
   // pack_size is 4 for half/bf16, the pack_size is 8.
   const uint threads_per_head = head_size / pack_size;
   const uint total_threads = num_tokens * num_heads * threads_per_head;
 
-  // The kernel accesses these tensors in 128-bit packs.
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(prefix_output.data_ptr()) % 16 == 0, "v_a must be 16-byte aligned");
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(suffix_output.data_ptr()) % 16 == 0, "v_b must be 16-byte aligned");
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0, "v_merged must be 16-byte aligned");
   // An empty grid is an invalid launch configuration.
   if (total_threads == 0) return;
 
@@ -221,5 +218,9 @@ void merge_state_v2(
   CHECK_EQ(s_a.scalar_type(), at::ScalarType::Float);
   CHECK_EQ(s_b.scalar_type(), at::ScalarType::Float);
   CHECK_EQ(s_merged.scalar_type(), at::ScalarType::Float);
+  // The kernel accesses these tensors in 128-bit packs.
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(v_a.data_ptr()) % 16 == 0, "v_a must be 16-byte aligned");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(v_b.data_ptr()) % 16 == 0, "v_b must be 16-byte aligned");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(v_merged.data_ptr()) % 16 == 0, "v_merged must be 16-byte aligned");
   DISPATCH_BY_SCALAR_DTYPE(v_merged.dtype(), CALL_MERGE_ATTN_STATES_LAUNCHER);
 }
