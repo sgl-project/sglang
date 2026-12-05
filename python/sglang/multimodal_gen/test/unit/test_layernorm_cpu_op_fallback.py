@@ -54,6 +54,8 @@ def test_missing_cpu_op_falls_back_to_native_and_preserves_dtype(
     )
 
     layer = layer_cls(H, dtype=torch.float32)
+    # On a CUDA CI host RMSNorm dispatches to sgl_kernel.rmsnorm (CUDA-only) even for CPU tensors.
+    monkeypatch.setattr(layer.norm, "_forward_method", layer.norm.forward_native)
     inputs = _make_inputs(num_inputs, dtype)
     tol = {"rtol": 1e-2, "atol": 1e-2} if dtype == torch.bfloat16 else {}
 
