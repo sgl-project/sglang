@@ -692,6 +692,53 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
 
+    def test_can_run_graph_rejects_dllm_extend_and_draft_extend_v2(self):
+        """Prefill CUDA graphs capture ForwardMode.EXTEND only; DLLM_EXTEND and
+        DRAFT_EXTEND_V2 have distinct attention metadata/pre-init paths and must
+        be rejected just like TARGET_VERIFY."""
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner._captured_attn_metadata_max_bs = None
+        runner._is_full_backend = True
+        runner._fa4_prefill = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.backend = SimpleNamespace()
+        runner.prefill_backend_name = Backend.FULL
+        runner.has_mha_companion_layers = False
+        runner._capture_chunked_prefix = False
+        runner._prefix_chunk_len = 0
+        runner._prefix_capture_variants = ()
+
+        for mode, expected in (
+            (ForwardMode.EXTEND, True),
+            (ForwardMode.MIXED, True),
+            (ForwardMode.TARGET_VERIFY, False),
+            (ForwardMode.DLLM_EXTEND, False),
+            (ForwardMode.DRAFT_EXTEND_V2, False),
+        ):
+            with self.subTest(mode=mode):
+                batch = SimpleNamespace(
+                    batch_size=1,
+                    input_ids=torch.zeros(4, dtype=torch.int64),
+                    input_embeds=None,
+                    replace_embeds=None,
+                    forward_mode=mode,
+                    capture_hidden_mode=CaptureHiddenMode.NULL,
+                    global_num_tokens_cpu=None,
+                    dp_prefill_cuda_graph_max_prefix_len=0,
+                    contains_mm_inputs=lambda: False,
+                    return_logprob=False,
+                    extend_prefix_lens_cpu=[0],
+                )
+                self.assertEqual(runner.can_run_graph(batch), expected)
+
 
 class TestExtendForwardKwargs(CustomTestCase):
     def test_input_embeds_take_the_model_dtype(self):

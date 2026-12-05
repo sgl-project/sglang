@@ -1565,6 +1565,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return_logprob: bool,
         lora_ineligible: bool = False,
         is_mixed: bool = False,
+        is_dllm_extend: bool = False,
+        is_draft_extend_v2: bool = False,
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
     ) -> bool:
@@ -1623,8 +1625,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # flag is FullCG-only, so this is inert for the BreakableCG vote path.
         if self._has_uncapturable_chunked_prefix(prefix_lens):
             return False
-        # tc_piecewise captures with ForwardMode.EXTEND and spec_info=None.
-        if is_target_verify:
+        # Prefill CUDA graphs capture with ForwardMode.EXTEND and spec_info=None;
+        # TARGET_VERIFY, DLLM_EXTEND, and DRAFT_EXTEND_V2 have distinct attention
+        # metadata / pre-init paths and must not replay EXTEND graphs.
+        if is_target_verify or is_dllm_extend or is_draft_extend_v2:
             return False
         if (
             capture_hidden_mode is not None
@@ -1688,6 +1692,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             replace_embeds=forward_batch.replace_embeds,
             prefix_lens=forward_batch.extend_prefix_lens_cpu,
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
+            is_dllm_extend=getattr(
+                forward_batch.forward_mode, "is_dllm_extend", lambda: False
+            )(),
+            is_draft_extend_v2=getattr(
+                forward_batch.forward_mode, "is_draft_extend_v2", lambda: False
+            )(),
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,
             contains_mm_inputs=forward_batch.contains_mm_inputs(),
