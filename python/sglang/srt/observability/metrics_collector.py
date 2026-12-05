@@ -135,6 +135,7 @@ class SchedulerStats:
     # Speculative decoding
     spec_accept_length: float = 0.0
     spec_accept_rate: float = 0.0
+    spec_accept_rate_per_position: Dict[int, float] = field(default_factory=dict)
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
     # Adaptive speculative decoding (currently active tier).
@@ -374,9 +375,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.enable_streaming_session = enable_streaming_session
         self.last_log_time = time.perf_counter()
         self._known_priorities: Set[int] = set()
+        self._known_spec_positions: Set[int] = set()
         # Window pool series carry the window's name (`window_<length>`); a
         # custom label of that name is overridden on them (`_log_window_gauge`).
         window_labelnames = [name for name in labels if name != "window"] + ["window"]
+        position_labelnames = [name for name in labels if name != "position"] + [
+            "position"
+        ]
 
         # =================================================================
         # Basics
@@ -568,6 +573,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             name="sglang:spec_accept_rate",
             documentation="Speculative acceptance rate (`accepted drafts / proposed drafts` in batch).",
             labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.spec_accept_rate_per_position = Gauge(
+            name="sglang:spec_accept_rate_per_position",
+            documentation="Speculative acceptance rate at each 1-indexed draft position.",
+            labelnames=position_labelnames,
             multiprocess_mode="mostrecent",
         )
         self.spec_cap_length = Gauge(
@@ -1505,6 +1516,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labels["window"] = window
             gauge.labels(**labels).set(value)
 
+    def _log_position_gauge(self, gauge: Gauge, data: Mapping[int, float]) -> None:
+        # Emit NaN for previously seen positions absent in the current interval
+        # so adaptive step reductions do not leave stale rates frozen.
+        self._known_spec_positions.update(data.keys())
+        labels = dict(self.labels)
+        for position in self._known_spec_positions:
+            labels["position"] = str(position)
+            gauge.labels(**labels).set(data.get(position, float("nan")))
+
     def _log_gauge_queue_count(self, gauge: Gauge, data: QueueCount) -> None:
         # Log a QueueCount to gauge: total under default labels, per-priority breakdown under priority="<int>".
         # NOTE: When priority scheduling is enabled, the total is recorded under
@@ -1782,6 +1802,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # Speculative decoding
         self._log_gauge(self.spec_accept_length, stats.spec_accept_length)
         self._log_gauge(self.spec_accept_rate, stats.spec_accept_rate)
+        if stats.spec_accept_rate_per_position or self._known_spec_positions:
+            self._log_position_gauge(
+                self.spec_accept_rate_per_position,
+                stats.spec_accept_rate_per_position,
+            )
         self._log_gauge(self.spec_cap_length, stats.spec_cap_length)
         self._log_gauge(self.spec_block_accept_length, stats.spec_block_accept_length)
         self._log_gauge(self.spec_num_steps, stats.spec_num_steps)
