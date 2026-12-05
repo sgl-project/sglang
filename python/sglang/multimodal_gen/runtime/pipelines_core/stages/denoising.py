@@ -813,17 +813,19 @@ class DenoisingStage(PipelineStage):
     @contextmanager
     def _step_precision_scope(self):
         """Hand the request's own backend back after the loop, raised or not."""
+        if self._step_precision is None:
+            yield
+            return
         self._request_attn_backend = self.attn_backend
         try:
             yield
         finally:
-            if self._step_precision is not None:
-                for layer in self._step_precision[2]:
-                    apply_attention_backend_override(
-                        layer, self._attention_backend_active_override
-                    )
-                self.attn_backend = self._request_attn_backend
-                set_high_precision_linear(False)
+            for layer in self._step_precision[2]:
+                apply_attention_backend_override(
+                    layer, self._attention_backend_active_override
+                )
+            self.attn_backend = self._request_attn_backend
+            set_high_precision_linear(False)
 
     def _parse_attention_backend_override(
         self, name: str | None
