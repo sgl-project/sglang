@@ -593,10 +593,7 @@ def forward_decode_unified(
         if return_lse
         else None
     )
-    if layer.k_scale is not None and layer.v_scale is not None:
-        k_descale, v_descale = layer.k_scale_float, layer.v_scale_float
-    else:
-        k_descale = v_descale = 1.0
+    k_descale, v_descale = backend._kv_descales(layer, q)
     kv = backend.kv_layers.read(layer.layer_id)
     aux_tensors = unified_window_aux(aux_tensors, sliding_window_size)
     backend.extend_attention_fwd_unified(
