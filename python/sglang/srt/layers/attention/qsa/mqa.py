@@ -781,6 +781,10 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
+    # The grouped kernel packs one 64-token GEMM tile per iteration, so it is
+    # page-size agnostic through sub_pages = GROUP // page_size; page 64 is the
+    # default of the per-row kernel and the shape this model is served with on
+    # SM120 workstations, whose TileLang lowering needs no TMA or cluster path.
     use_grouped = (
         rows_per_request == 4
         and 64 <= q.shape[0] <= 380
@@ -788,10 +792,10 @@ def tilelang_qsa_mqa_decode(
         and (query_heads if num_query_heads is None else num_query_heads) == 4
         and kernel_heads == 8
         and head_dim == 128
-        and page_size == 16
+        and page_size in (16, 64)
         and not is_hip()
         and q.is_cuda
-        and torch.cuda.get_device_capability(q.device) == (10, 7)
+        and torch.cuda.get_device_capability(q.device) in ((10, 7), (12, 0))
     )
     kernel = (
         _tilelang_qsa_mqa_decode_grouped_kernel
