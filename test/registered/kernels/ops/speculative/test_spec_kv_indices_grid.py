@@ -152,6 +152,28 @@ class TestSpecKvIndicesGrid(CustomTestCase):
                         (it, z, topk, page_size),
                     )
 
+    def test_draft_stride_trim_equivalence(self):
+        torch.manual_seed(2)
+        for seqs, topk, page_size, steps in [
+            ([6, 11], 4, 4, 3),
+            ([5, 19], 4, 1, 4),
+            ([600, 63], 4, 64, 4),
+        ]:
+            inputs = _draft_inputs(seqs, topk, steps, "cuda")
+            ref_i, ref_p = _run_draft(inputs, topk, steps, page_size, 1, {})
+            d = steps - 1
+            for nb, kw in [
+                (1, {"DRAFT_STRIDE": steps}),
+                (2, {"NUM_STEPS": d, "DRAFT_STRIDE": steps}),
+            ]:
+                out_i, out_p = _run_draft(inputs, topk, d, page_size, nb, kw)
+                self.assertTrue(
+                    torch.equal(ref_i[:d], out_i), (seqs, topk, page_size, nb)
+                )
+                self.assertTrue(
+                    torch.equal(ref_p[:d], out_p), (seqs, topk, page_size, nb)
+                )
+
     def test_flat_grid_equivalence(self):
         torch.manual_seed(0)
         dev = "cuda"
