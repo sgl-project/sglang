@@ -138,6 +138,37 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertNotIn("0.0.0.0", url_used)
         self.assertIn("127.0.0.1", url_used)
 
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_payload_carries_the_prefill_attention_dcp_size(self, mock_put):
+        """A DCP-kN decode plans its fan-out pulls from the prefill's DCP size;
+        without it the decode reads 1 and takes the plain TP-mismatch path."""
+        from sglang.srt.disaggregation.common.conn import PrefillServerInfo
+
+        success_resp = MagicMock()
+        success_resp.status_code = 200
+        mock_put.return_value = success_resp
+
+        mgr = self._make_manager()
+        mgr.dcp_size = 2
+        mgr.register_to_bootstrap()
+
+        self.assertEqual(mock_put.call_args.kwargs["json"]["attn_dcp_size"], 2)
+        topology = dict(
+            attn_tp_size=2,
+            attn_cp_size=1,
+            dp_size=4,
+            pp_size=1,
+            page_size=64,
+            kv_cache_dtype="fp8_e4m3",
+            follow_bootstrap_room=True,
+        )
+        self.assertEqual(
+            PrefillServerInfo(**topology, attn_dcp_size="2").attn_dcp_size, 2
+        )
+        self.assertEqual(
+            PrefillServerInfo(**topology, attn_dcp_size=None).attn_dcp_size, 1
+        )
+
     def _make_manager(self, dist_init_addr=None):
         """Create a lightweight mock manager that has the attributes needed
         by register_to_bootstrap, without going through CommonKVManager.__init__
@@ -166,6 +197,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.attn_dp_rank = 0
         mgr.pp_size = 1
         mgr.pp_rank = 0
+        mgr.dcp_size = 1
         mgr.system_dp_size = 1
         mgr.system_dp_rank = 0
         mgr.local_ip = "127.0.0.1"
