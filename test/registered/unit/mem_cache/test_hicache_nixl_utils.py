@@ -7,18 +7,27 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 import ctypes
 import errno
 import fcntl
+import importlib
 import mmap
 import os
 import re
 import shutil
+import sys
 import tempfile
+import types
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.storage.nixl import nixl_utils
 from sglang.srt.mem_cache.storage.nixl.nixl_utils import (
     NixlBackendConfig,
+    NixlBackendSelection,
     NixlFileManager,
     host_page_align,
 )
@@ -581,6 +590,485 @@ class TestNixlBufferedIOProbe(CustomTestCase):
         # capability-raised processes.
         if os.access in os.supports_effective_ids:
             self.assertTrue(checked.call_args.kwargs["effective_ids"])
+
+
+_HICACHE_NIXL_MODULE = "sglang.srt.mem_cache.storage.nixl.hicache_nixl"
+
+
+class _FakeNixlBindAgent:
+    def __init__(self, available_plugins):
+        self._available_plugins = list(available_plugins)
+
+    def getAvailPlugins(self):
+        return list(self._available_plugins)
+
+
+class _FakeNixlAgent:
+    def __init__(self, name, config):
+        self.name = name
+        self.config = config
+        self.agent = None
+        self.plugin_list = []
+        self.created_backends = []
+        self.registered_memories = []
+
+    def get_plugin_list(self):
+        return list(self.plugin_list)
+
+    def create_backend(self, backend_name, initparams):
+        self.created_backends.append((backend_name, dict(initparams)))
+
+    def get_reg_descs(self, items, mem_type):
+        return (list(items), mem_type)
+
+    def register_memory(self, reg_descs):
+        self.registered_memories.append(reg_descs)
+        return reg_descs
+
+    def deregister_memory(self, reg):
+        pass
+
+
+class TestHiCacheNixlStartupFileProbe(CustomTestCase):
+    """CPU unit tests for HiCacheNixl startup file-manager and write-probe gating."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="test_hicache_nixl_startup_")
+        self.addCleanup(shutil.rmtree, self.test_dir, ignore_errors=True)
+        self.hicache_nixl_mod = self._load_hicache_nixl()
+
+    def _load_hicache_nixl(self):
+        existing = sys.modules.get(_HICACHE_NIXL_MODULE)
+        if existing is not None:
+            return existing
+        try:
+            return importlib.import_module(_HICACHE_NIXL_MODULE)
+        except ImportError:
+            pass
+
+        pkg = importlib.import_module("sglang.srt.mem_cache.storage.nixl")
+        had_attr = hasattr(pkg, "hicache_nixl")
+        old_attr = getattr(pkg, "hicache_nixl", None)
+        saved_modules = {
+            name: sys.modules.get(name)
+            for name in ("nixl", "nixl._api", _HICACHE_NIXL_MODULE)
+        }
+
+        nixl_pkg = types.ModuleType("nixl")
+        nixl_api = types.ModuleType("nixl._api")
+        nixl_api.nixl_agent = object()
+        nixl_api.nixl_agent_config = object()
+        nixl_api.nixlBind = object()
+        nixl_pkg._api = nixl_api
+        sys.modules["nixl"] = nixl_pkg
+        sys.modules["nixl._api"] = nixl_api
+
+        def _restore():
+            for name, mod in saved_modules.items():
+                if mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = mod
+            if had_attr:
+                setattr(pkg, "hicache_nixl", old_attr)
+            elif hasattr(pkg, "hicache_nixl"):
+                delattr(pkg, "hicache_nixl")
+
+        self.addCleanup(_restore)
+        return importlib.import_module(_HICACHE_NIXL_MODULE)
+
+    def _make_storage_config(self, extra_config=None) -> HiCacheStorageConfig:
+        return HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=False,
+            model_name="test_model",
+            extra_config=extra_config,
+        )
+
+    def _make_hicache(
+        self,
+        available_plugins,
+        *,
+        storage_dir: str,
+        plugin_env: str = "auto",
+        extra_config=None,
+        use_direct_io_env: bool = True,
+        aws_bucket: str = "test-bucket",
+    ):
+        fake_bind = SimpleNamespace(
+            NIXL_THREAD_SYNC_RW=1,
+            NIXL_THREAD_SYNC_STRICT=2,
+            nixlAgentConfig=lambda: SimpleNamespace(),
+            nixlAgent=lambda name, cfg: _FakeNixlBindAgent(available_plugins),
+        )
+
+        def fake_agent_config(backends=None):
+            return SimpleNamespace(
+                enable_pthread=False,
+                enable_listen=False,
+                port=0,
+                capture_telemetry=False,
+            )
+
+        with (
+            envs.SGLANG_HICACHE_NIXL_BACKEND_PLUGIN.override(plugin_env),
+            envs.SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR.override(storage_dir),
+            envs.SGLANG_HICACHE_NIXL_USE_DIRECT_IO.override(use_direct_io_env),
+            mock.patch.dict(os.environ, {"AWS_DEFAULT_BUCKET": aws_bucket}),
+            mock.patch.object(self.hicache_nixl_mod, "nixl_agent", _FakeNixlAgent),
+            mock.patch.object(
+                self.hicache_nixl_mod, "nixl_agent_config", fake_agent_config
+            ),
+            mock.patch.object(self.hicache_nixl_mod, "nixlBind", fake_bind),
+            mock.patch.object(self.hicache_nixl_mod, "pin_aiter_hip_runtime"),
+        ):
+            hicache = self.hicache_nixl_mod.HiCacheNixl(
+                storage_config=self._make_storage_config(extra_config),
+                file_path=storage_dir,
+            )
+        self.addCleanup(hicache.close)
+        return hicache
+
+    def _populate_bucket_dirs(self, base_dir: str) -> None:
+        os.makedirs(base_dir, exist_ok=True)
+        for bucket_dir in NixlFileManager._bucket_dirs(base_dir):
+            os.makedirs(bucket_dir, exist_ok=True)
+
+    def test_unwritable_dir_auto_obj_skips_probe_and_auto_file_fails(self):
+        """On the same unwritable directory, auto->OBJ starts without probing local
+        disk while auto->FILE still probes and raises the buffered-write error."""
+        unwritable_dir = os.path.join(self.test_dir, "ro_with_buckets")
+        self._populate_bucket_dirs(unwritable_dir)
+
+        for code in (errno.EACCES, errno.EROFS):
+            with self.subTest(errno=errno.errorcode[code]):
+                with (
+                    mock.patch.object(
+                        NixlFileManager,
+                        "_open_probe_file",
+                        side_effect=OSError(code, os.strerror(code)),
+                    ),
+                    mock.patch.object(
+                        NixlFileManager,
+                        "check_buffered_io",
+                        autospec=True,
+                        wraps=NixlFileManager.check_buffered_io,
+                    ) as probe_spy,
+                ):
+                    hicache = self._make_hicache(
+                        ["OBJ"], storage_dir=unwritable_dir, plugin_env="auto"
+                    )
+                    self.assertEqual(hicache.backend_selector.backend_name, "OBJ")
+                    self.assertEqual(hicache.backend_selector.mem_type, "OBJ")
+                    self.assertIsNone(hicache.file_manager)
+                    self.assertIsNone(hicache.registry.file_manager)
+                    self.assertFalse(hicache.needs_page_alignment)
+                    self.assertIsNone(hicache._l3_cleaner)
+                    self.assertEqual(probe_spy.call_count, 0)
+
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        rf"{re.escape(unwritable_dir)}.*cannot take a buffered write",
+                    ):
+                        self._make_hicache(
+                            ["POSIX"], storage_dir=unwritable_dir, plugin_env="auto"
+                        )
+                    self.assertEqual(probe_spy.call_count, 1)
+
+    def test_unwritable_dir_explicit_obj_and_explicit_file(self):
+        """Explicit OBJ skips the file write probe while explicit FILE still fails."""
+        unwritable_dir = os.path.join(self.test_dir, "ro_explicit")
+        self._populate_bucket_dirs(unwritable_dir)
+
+        with (
+            mock.patch.object(
+                NixlFileManager,
+                "_open_probe_file",
+                side_effect=OSError(errno.EROFS, os.strerror(errno.EROFS)),
+            ),
+            mock.patch.object(
+                NixlFileManager,
+                "check_buffered_io",
+                autospec=True,
+                wraps=NixlFileManager.check_buffered_io,
+            ) as probe_spy,
+        ):
+            for mode, extra_config, plugin_env in (
+                (
+                    "config",
+                    {"plugin": {"obj": {"active": True, "bucket": "b"}}},
+                    "auto",
+                ),
+                ("env", None, "OBJ"),
+            ):
+                with self.subTest(explicit_obj=mode):
+                    hicache = self._make_hicache(
+                        ["POSIX", "OBJ"],
+                        storage_dir=unwritable_dir,
+                        plugin_env=plugin_env,
+                        extra_config=extra_config,
+                    )
+                    self.assertEqual(hicache.backend_selector.backend_name, "OBJ")
+                    self.assertEqual(hicache.backend_selector.mem_type, "OBJ")
+                    self.assertIsNone(hicache.file_manager)
+                    self.assertFalse(hicache.needs_page_alignment)
+                    self.assertIsNone(hicache._l3_cleaner)
+            self.assertEqual(probe_spy.call_count, 0)
+
+            for idx, (mode, extra_config, plugin_env) in enumerate(
+                (
+                    ("config", {"plugin": {"posix": {"active": True}}}, "auto"),
+                    ("env", None, "POSIX"),
+                ),
+                start=1,
+            ):
+                with self.subTest(explicit_file=mode):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        rf"{re.escape(unwritable_dir)}.*cannot take a buffered write",
+                    ):
+                        self._make_hicache(
+                            ["POSIX", "OBJ"],
+                            storage_dir=unwritable_dir,
+                            plugin_env=plugin_env,
+                            extra_config=extra_config,
+                        )
+                    self.assertEqual(probe_spy.call_count, idx)
+
+    def test_empty_unwritable_dir_auto_obj_never_creates_file_manager(self):
+        """An empty read-only directory without pre-created buckets must not block
+        auto->OBJ or explicit OBJ, because NixlFileManager is never instantiated."""
+        ro_dir = os.path.join(self.test_dir, "empty_ro")
+        os.makedirs(ro_dir)
+
+        with (
+            mock.patch.object(
+                nixl_utils.os,
+                "makedirs",
+                side_effect=PermissionError(errno.EACCES, "Permission denied", ro_dir),
+            ) as makedirs_mock,
+            mock.patch.object(
+                NixlFileManager,
+                "check_buffered_io",
+                autospec=True,
+                wraps=NixlFileManager.check_buffered_io,
+            ) as probe_spy,
+        ):
+            for label, plugins, plugin_env in (
+                ("auto->OBJ", ["OBJ"], "auto"),
+                ("explicit OBJ", ["POSIX", "OBJ"], "OBJ"),
+            ):
+                with self.subTest(case=label):
+                    hicache = self._make_hicache(
+                        plugins, storage_dir=ro_dir, plugin_env=plugin_env
+                    )
+                    self.assertIsNone(hicache.file_manager)
+                    self.assertFalse(hicache.needs_page_alignment)
+            self.assertEqual(makedirs_mock.call_count, 0)
+            self.assertEqual(probe_spy.call_count, 0)
+            self.assertEqual(os.listdir(ro_dir), [])
+
+            for label, plugins, plugin_env in (
+                ("auto->FILE", ["POSIX"], "auto"),
+                ("explicit FILE", ["POSIX"], "POSIX"),
+            ):
+                with self.subTest(case=label):
+                    with self.assertRaises(PermissionError):
+                        self._make_hicache(
+                            plugins, storage_dir=ro_dir, plugin_env=plugin_env
+                        )
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses directory write permissions")
+    def test_real_readonly_directory_permissions(self):
+        """Real 0o555 filesystem permissions: auto->OBJ starts on both empty and
+        bucket-populated read-only dirs, while auto->FILE fails on both."""
+        populated_ro = os.path.join(self.test_dir, "real_populated_ro")
+        self._populate_bucket_dirs(populated_ro)
+        empty_ro = os.path.join(self.test_dir, "real_empty_ro")
+        os.makedirs(empty_ro)
+
+        for path in (populated_ro, empty_ro):
+            os.chmod(path, 0o555)
+            self.addCleanup(os.chmod, path, 0o755)
+
+        with mock.patch.object(
+            NixlFileManager,
+            "check_buffered_io",
+            autospec=True,
+            wraps=NixlFileManager.check_buffered_io,
+        ) as probe_spy:
+            hicache_pop = self._make_hicache(
+                ["OBJ"], storage_dir=populated_ro, plugin_env="auto"
+            )
+            hicache_empty = self._make_hicache(
+                ["OBJ"], storage_dir=empty_ro, plugin_env="auto"
+            )
+            self.assertIsNone(hicache_pop.file_manager)
+            self.assertIsNone(hicache_empty.file_manager)
+            self.assertEqual(os.listdir(empty_ro), [])
+            self.assertEqual(probe_spy.call_count, 0)
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                rf"{re.escape(populated_ro)}.*cannot take a buffered write",
+            ):
+                self._make_hicache(
+                    ["POSIX"], storage_dir=populated_ro, plugin_env="auto"
+                )
+            self.assertEqual(probe_spy.call_count, 1)
+
+            with self.assertRaises(PermissionError):
+                self._make_hicache(["POSIX"], storage_dir=empty_ro, plugin_env="auto")
+
+    def test_writable_dir_all_selection_paths_and_file_plugins(self):
+        """All four selection paths behave consistently on writable directories,
+        including every FILE backend plugin and O_DIRECT flag combination."""
+        # OBJ paths never create local bucket dirs or run check_buffered_io.
+        for label, plugins, plugin_env, extra_config in (
+            ("auto->OBJ", ["OBJ"], "auto", None),
+            (
+                "explicit OBJ",
+                ["POSIX", "OBJ"],
+                "auto",
+                {"plugin": {"obj": {"active": True, "bucket": "b"}}},
+            ),
+        ):
+            with self.subTest(case=label):
+                target_dir = os.path.join(self.test_dir, f"writable_{label}")
+                os.makedirs(target_dir)
+                with mock.patch.object(
+                    NixlFileManager,
+                    "check_buffered_io",
+                    autospec=True,
+                    wraps=NixlFileManager.check_buffered_io,
+                ) as probe_spy:
+                    hicache = self._make_hicache(
+                        plugins,
+                        storage_dir=target_dir,
+                        plugin_env=plugin_env,
+                        extra_config=extra_config,
+                        use_direct_io_env=True,
+                    )
+                self.assertEqual(hicache.backend_selector.mem_type, "OBJ")
+                self.assertIsNone(hicache.file_manager)
+                self.assertIsNone(hicache.registry.file_manager)
+                self.assertFalse(hicache.needs_page_alignment)
+                self.assertIsNone(hicache._l3_cleaner)
+                self.assertEqual(probe_spy.call_count, 0)
+                self.assertEqual(os.listdir(target_dir), [])
+
+        # FILE paths (both auto->FILE and explicit FILE) create file_manager, run
+        # check_buffered_io after create_backend, and wire use_direct_io/alignment.
+        for plugin_name in NixlBackendSelection.FILE_PLUGINS:
+            for mode in ("auto", "explicit"):
+                for use_direct_io in (True, False):
+                    with self.subTest(
+                        plugin=plugin_name, mode=mode, use_direct_io=use_direct_io
+                    ):
+                        target_dir = os.path.join(
+                            self.test_dir,
+                            f"writable_{plugin_name}_{mode}_{int(use_direct_io)}",
+                        )
+                        events = []
+                        orig_create = NixlBackendSelection.create_backend
+                        orig_probe = NixlFileManager.check_buffered_io
+
+                        def tracked_create(sel, agent):
+                            events.append("create_backend")
+                            return orig_create(sel, agent)
+
+                        def tracked_probe(fm):
+                            events.append("check_buffered_io")
+                            return orig_probe(fm)
+
+                        with (
+                            mock.patch.object(
+                                NixlBackendSelection,
+                                "create_backend",
+                                autospec=True,
+                                side_effect=tracked_create,
+                            ),
+                            mock.patch.object(
+                                NixlFileManager,
+                                "check_buffered_io",
+                                autospec=True,
+                                side_effect=tracked_probe,
+                            ),
+                        ):
+                            hicache = self._make_hicache(
+                                [plugin_name, "OBJ"],
+                                storage_dir=target_dir,
+                                plugin_env="auto" if mode == "auto" else plugin_name,
+                                extra_config={
+                                    "use_direct_io": use_direct_io,
+                                    "l3_cleaner_enabled": False,
+                                },
+                            )
+                        self.assertEqual(
+                            events, ["create_backend", "check_buffered_io"]
+                        )
+                        self.assertEqual(
+                            hicache.backend_selector.backend_name, plugin_name
+                        )
+                        self.assertEqual(hicache.backend_selector.mem_type, "FILE")
+                        self.assertIsNotNone(hicache.file_manager)
+                        self.assertIs(
+                            hicache.registry.file_manager, hicache.file_manager
+                        )
+                        self.assertEqual(
+                            hicache.file_manager.use_direct_io, use_direct_io
+                        )
+                        self.assertEqual(hicache.needs_page_alignment, use_direct_io)
+
+    def test_failed_backend_creation_does_not_probe_or_create_dirs(self):
+        """If create_backend fails, startup raises before touching storage dirs."""
+        target_dir = os.path.join(self.test_dir, "unused_on_failure")
+        with mock.patch.object(
+            NixlFileManager,
+            "check_buffered_io",
+            autospec=True,
+            wraps=NixlFileManager.check_buffered_io,
+        ) as probe_spy:
+            with self.assertRaisesRegex(RuntimeError, "Failed to create NIXL backend"):
+                self._make_hicache([], storage_dir=target_dir, plugin_env="auto")
+        self.assertEqual(probe_spy.call_count, 0)
+        self.assertFalse(os.path.exists(target_dir))
+
+    def test_auto_obj_registers_host_pool_without_file_manager_or_o_direct(self):
+        """auto->OBJ with default use_direct_io=True must leave needs_page_alignment
+        False so pool registration never probes a None file_manager."""
+        target_dir = os.path.join(self.test_dir, "auto_obj_register")
+        hicache = self._make_hicache(
+            ["OBJ"],
+            storage_dir=target_dir,
+            plugin_env="auto",
+            use_direct_io_env=True,
+        )
+        zero_copy_pool = SimpleNamespace(
+            layout="page_first",
+            pin_memory=False,
+            kv_buffer=torch.zeros((2, 4, 2, 2, 4), dtype=torch.float32),
+            is_stride_page_aligned=lambda _=4096: False,
+        )
+        hicache.register_mem_pool_host(zero_copy_pool)
+        self.assertTrue(hicache.is_zero_copy)
+        self.assertIsNone(hicache.file_manager)
+        self.assertFalse(hicache.needs_page_alignment)
+
+        with mock.patch.object(
+            self.hicache_nixl_mod,
+            "alloc_mmap",
+            side_effect=lambda shape, dtype: torch.empty(shape, dtype=dtype),
+        ):
+            hicache.register_mem_pool_host(LogicalHostPool(size=8, page_size=2))
+        self.assertEqual(hicache._bounce_page_bytes, 1)
 
 
 if __name__ == "__main__":
