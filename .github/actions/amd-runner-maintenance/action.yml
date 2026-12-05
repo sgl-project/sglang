@@ -1,0 +1,25 @@
+name: AMD runner maintenance
+description: >
+  Fails the job because its runner label is in maintenance (see
+  .github/scripts/amd-runner-maintenance.cjs). Call it only when the label is
+  listed: the job's runs-on then sent it to ubuntu-latest, so it fails here
+  instead of queueing for a runner that will not come.
+
+inputs:
+  runner:
+    description: The runner label the job would use
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@v8
+      env:
+        RUNNER_LABEL: ${{ inputs.runner }}
+      with:
+        retries: 2
+        script: |
+          const { failInMaintenance } = require(
+            `${process.env.GITHUB_WORKSPACE}/.github/scripts/amd-runner-maintenance.cjs`
+          );
+          await failInMaintenance(github, context, core, process.env.RUNNER_LABEL);

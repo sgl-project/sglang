@@ -1,0 +1,39 @@
+name: AMD Runner Maintenance
+
+# Called by the AMD PR workflows. Outputs the runner labels in maintenance, as
+# ",a,b,", from issue #54979 (see .github/scripts/amd-runner-maintenance.cjs).
+# A GPU job on a listed label runs on ubuntu-latest and fails at once through
+# .github/actions/amd-runner-maintenance instead of queueing.
+
+on:
+  workflow_call:
+    outputs:
+      maintenance_runners:
+        value: ${{ jobs.runner-maintenance.outputs.runners }}
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  runner-maintenance:
+    runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.resolve.outputs.runners }}
+    steps:
+      # Fails open: on any error the output is empty and jobs queue as usual.
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          sparse-checkout: .github/scripts
+
+      - id: resolve
+        continue-on-error: true
+        uses: actions/github-script@v8
+        with:
+          retries: 2
+          script: |
+            const { resolveMaintenance } = require(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/amd-runner-maintenance.cjs`
+            );
+            await resolveMaintenance(github, context, core);
