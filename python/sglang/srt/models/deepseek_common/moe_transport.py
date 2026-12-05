@@ -8,6 +8,7 @@ from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     ascend_allgather_row_sizes_for_batch,
+    attn_cp_all_gather_into_tensor,
     attn_tp_all_gather,
     attn_tp_all_gather_into_tensor,
     dp_gather_async,
@@ -106,6 +107,34 @@ def _attn_tp_all_gather_chunks(
     )
 
 
+def _align_cp_router_ids(input_ids, input_ids_global, local_rows, router_rows):
+    """Return token ids that describe the CP rank-major router row space.
+
+    Reuse the view attached by cp_shard_model_inputs when it still covers the
+    gathered rows. Selecting a bounded tail can invalidate that view: rebuild
+    from the local model IDs, including padding, not from the stale attachment.
+    Leave input_ids rank-local for its other consumers.
+
+    The producer must attach full views in rank-major order and choose the same
+    ID geometry on every CP rank. Shape alone cannot detect a permutation or
+    guarantee that peers will enter the same collective.
+    """
+    if input_ids_global is not None and input_ids_global.shape[0] == router_rows:
+        return input_ids_global
+    ids_src = input_ids if input_ids is not None else input_ids_global
+    if ids_src is None:
+        # DSpark next-token layers are not hash-routed and carry no ids.
+        return None
+    assert ids_src.shape[0] == local_rows, (
+        "CP MoE token ids describe neither the rank-local "
+        f"({local_rows}) nor the router ({router_rows}) row view: "
+        f"got {tuple(ids_src.shape)}."
+    )
+    gathered_ids = ids_src.new_empty((router_rows, *ids_src.shape[1:]))
+    attn_cp_all_gather_into_tensor(gathered_ids, ids_src.contiguous())
+    return gathered_ids
+
+
 class MoeRowTransport(ComputeTransport):
     def __init__(
         self,
@@ -166,7 +195,11 @@ class MoeRowTransport(ComputeTransport):
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
+                local_rows = hidden_states.shape[0]
                 hidden_states = attn_cp_interleave_gather(hidden_states)
+                input_ids_global = _align_cp_router_ids(
+                    input_ids, input_ids_global, local_rows, hidden_states.shape[0]
+                )
             else:
                 assert (
                     moe_a2a_backend.is_deepep()
