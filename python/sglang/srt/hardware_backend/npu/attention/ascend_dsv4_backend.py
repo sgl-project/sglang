@@ -2797,7 +2797,10 @@ class LowRatioCompressAscendBackendMixin:
                 live_rows=self._dsv41_live_rows_for(fm, forward_batch, t),
                 gate_masks_dead_rows=(
                     envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
-                    and forward_batch.forward_mode.is_decode()
+                    and (
+                        forward_batch.forward_mode.is_decode()
+                        or forward_batch.forward_mode.is_target_verify()
+                    )
                     and forward_batch.moe_num_token_non_padded() is not None
                 ),
                 n_wv_group=int(getattr(layer, "_v41f_n_wv_group", 8)),
