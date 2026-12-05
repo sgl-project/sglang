@@ -191,5 +191,20 @@ def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():
         )
 
 
+def test_kpool_tail_guard_admits_flashinfer_sparse_mla():
+    backend = SimpleNamespace(
+        dsa_index_kpool=4, device_sm_major=12, dsa_kv_cache_store_fp8=True
+    )
+    indices = torch.full((2, 2051), -1, dtype=torch.int32)
+    for phase in ("prefill", "decode"):
+        DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend(
+            backend, indices, "flashinfer_sparse_mla", phase
+        )
+    with pytest.raises(NotImplementedError):
+        DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend(
+            backend, indices, "flashmla_kv", "decode"
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
