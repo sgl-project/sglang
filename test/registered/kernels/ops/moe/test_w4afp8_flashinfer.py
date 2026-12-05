@@ -32,6 +32,7 @@ from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
 )
+from sglang.srt.model_loader import loader
 from sglang.srt.runtime_context import get_context
 
 # Python's stdlib also has a `test` package; load the existing reference by path.
@@ -399,24 +400,35 @@ def test_routed_scaling_opt_out():
 
 
 def test_weight_updates_rejected_per_model():
-    # Every layer the config builds is marked, so a pipeline stage holding only
-    # dense layers rejects too; a draft built from another config does not.
+    # The mark sits on the model the config built, so a pipeline stage without
+    # MoE layers rejects too, while a draft that registers the target's lm_head
+    # (DSpark) does not.
+    class Target(torch.nn.Module):
+        def __init__(self, config, quant_config):
+            super().__init__()
+            self.lm_head = torch.nn.Linear(4, 4)
+
     def build(backend):
-        model = torch.nn.Sequential(torch.nn.Module())
-        with patch(
-            "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-            return_value=backend,
+        with (
+            patch.object(loader, "get_model_architecture", return_value=(Target, "")),
+            patch(
+                "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                return_value=backend,
+            ),
         ):
-            W4AFp8Config().get_quant_method(model[0], "model.layers.0.mlp.down_proj")
-        return model
+            return loader._initialize_model(
+                SimpleNamespace(hf_config=None),
+                SimpleNamespace(draft_model_idx=None),
+                W4AFp8Config(),
+            )
 
     assert (
         _unsupported_derived_weight_cache_error(build(MoeRunnerBackend.CUTLASS)) is None
     )
-    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(
-        build(MoeRunnerBackend.FLASHINFER_CUTLASS)
-    )
-    draft = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    target = build(MoeRunnerBackend.FLASHINFER_CUTLASS)
+    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(target)
+    draft = torch.nn.Module()
+    draft.lm_head = target.lm_head
     assert _unsupported_derived_weight_cache_error(draft) is None
 
 
