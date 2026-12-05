@@ -582,3 +582,23 @@ def get_cross_encoder_activation_function(config: PretrainedConfig):
     else:
         # adapt bge-reranker
         return nn.Identity()
+
+
+def activation_jit_prewarm_builders(inputs) -> list:
+    """`jit_prewarm` provider: the JIT activation module of the model dtype.
+
+    On CUDA, gated activations (``SiluAndMul``, MoE ``silu_and_mul``) load
+    ``activation_module(dtype, fast_math=True)``; the key does not depend on the op.
+    """
+    import functools
+
+    model_config = inputs.model_config
+    if (
+        not _is_cuda
+        or getattr(model_config.hf_text_config, "hidden_act", None) is None
+        or model_config.dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return []
+    from sglang.kernels.ops.activation.activation import activation_module
+
+    return [functools.partial(activation_module, model_config.dtype, fast_math=True)]
