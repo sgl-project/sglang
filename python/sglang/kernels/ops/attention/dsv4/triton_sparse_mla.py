@@ -9,9 +9,12 @@ an attention sink in the softmax denominator. Keys are read from:
 - or a flat bf16 ``[N, 512]`` workspace (sparse prefill).
 
 A second ("extra") cache and index list, e.g. the compressed keys next to the
-SWA window, join the same softmax. Each program handles one (token, 16 heads)
-and walks the index lists in a fixed order, so a token's output does not depend
-on the other tokens in the batch.
+SWA window, join the same softmax. Up to ``SPLIT_TOKENS`` query tokens, every
+32-key chunk is a program of its own and a second kernel combines the chunks
+in a fixed order; larger batches run one program per (token, 16 heads). Neither
+path depends on the other tokens in the batch. The two paths sum the keys in a
+different order, though, so a token's bits can change when its batch crosses
+``SPLIT_TOKENS``; they agree to rounding.
 """
 
 from typing import Optional
@@ -32,6 +35,7 @@ _FORMATS = {
     KVLayout.V41.bytes_per_token: _V41,
     KVLayout.V41_FP4.bytes_per_token: _V41_FP4,
 }
+SPLIT_TOKENS = 48
 _BLOCK_H = 16
 _BLOCK_N = 32
 
@@ -170,6 +174,97 @@ def _sparse_mla_kernel(
     )
 
 
+@triton.jit
+def _sparse_mla_split_kernel(
+    q_ptr,
+    kv_ptr,
+    idx_ptr,
+    len_ptr,
+    ekv_ptr,
+    eidx_ptr,
+    elen_ptr,
+    part_ptr,
+    q_stride_t,
+    q_stride_h,
+    idx_stride,
+    eidx_stride,
+    page_bytes,
+    page_size,
+    epage_bytes,
+    epage_size,
+    heads,
+    width,
+    ewidth,
+    first_extra,
+    chunks,
+    softmax_scale,
+    BH: tl.constexpr,
+    BN: tl.constexpr,
+    FMT: tl.constexpr,
+    EFMT: tl.constexpr,
+    HAS_LEN: tl.constexpr,
+    HAS_ELEN: tl.constexpr,
+):
+    # One BN-key chunk of the index lists: (o, max, sum) of its own softmax.
+    t = tl.program_id(0)
+    h = tl.program_id(1) * BH + tl.arange(0, BH)
+    h_ok = h < heads
+    chunk = tl.program_id(2)
+    offset = tl.arange(0, BN)
+    if chunk < first_extra:
+        end = width
+        if HAS_LEN:
+            end = tl.minimum(tl.load(len_ptr + t).to(tl.int32), width)
+        pos = chunk * BN + offset
+        loc = tl.load(idx_ptr + t * idx_stride + pos, mask=pos < end, other=-1)
+        ok = loc >= 0
+        kv = _read_kv(kv_ptr, tl.where(ok, loc, 0), ok, page_bytes, page_size, FMT)
+    else:
+        eend = ewidth
+        if HAS_ELEN:
+            eend = tl.minimum(tl.load(elen_ptr + t).to(tl.int32), ewidth)
+        pos = (chunk - first_extra) * BN + offset
+        loc = tl.load(eidx_ptr + t * eidx_stride + pos, mask=pos < eend, other=-1)
+        ok = loc >= 0
+        kv = _read_kv(ekv_ptr, tl.where(ok, loc, 0), ok, epage_bytes, epage_size, EFMT)
+    q = _load_q(q_ptr, t, h, h_ok, q_stride_t, q_stride_h)
+    o, best, total = _accumulate(
+        q,
+        kv,
+        ok,
+        tl.zeros((BH, 512), tl.float32),
+        tl.full((BH,), -1e30, tl.float32),
+        tl.zeros((BH,), tl.float32),
+        softmax_scale,
+    )
+    d = tl.arange(0, 512)
+    part = part_ptr + (t * chunks + chunk) * heads * 514 + h * 514
+    tl.store(part[:, None] + d[None, :], o, mask=h_ok[:, None])
+    tl.store(part + 512, best, mask=h_ok)
+    tl.store(part + 513, total, mask=h_ok)
+
+
+@triton.jit
+def _sparse_mla_combine_kernel(part_ptr, sink_ptr, o_ptr, heads, chunks):
+    t = tl.program_id(0)
+    h = tl.program_id(1)
+    d = tl.arange(0, 512)
+    acc = tl.zeros((512,), tl.float32)
+    best = tl.full((1,), -1e30, tl.float32)
+    total = tl.zeros((1,), tl.float32)
+    for chunk in range(0, chunks):
+        part = part_ptr + (t * chunks + chunk) * heads * 514 + h * 514
+        m = tl.load(part + 512 + tl.arange(0, 1))
+        s = tl.load(part + 513 + tl.arange(0, 1))
+        new_best = tl.maximum(best, m)
+        keep, add = tl.exp(best - new_best), tl.exp(m - new_best)
+        acc = acc * keep + tl.load(part + d) * add
+        total = total * keep + s * add
+        best = new_best
+    total = total + tl.exp(tl.load(sink_ptr + h).to(tl.float32) - best)
+    tl.store(o_ptr + (t * heads + h) * 512 + d, (acc / total).to(tl.bfloat16))
+
+
 def _cache_args(cache: torch.Tensor):
     """(byte or bf16 view, format, page stride in bytes, page size)."""
     if cache.dtype == torch.bfloat16:
@@ -249,6 +344,34 @@ def triton_sparse_mla(
         HAS_ELEN=has_elen,
     )
     head_blocks = triton.cdiv(heads, _BLOCK_H)
+    if tokens <= SPLIT_TOKENS:
+        first_extra = triton.cdiv(indices.shape[1], _BLOCK_N)
+        chunks = first_extra + (
+            triton.cdiv(extra_indices.shape[1], _BLOCK_N) if extra else 0
+        )
+        part = torch.empty(
+            tokens, chunks, heads, 514, dtype=torch.float32, device=q.device
+        )
+        _sparse_mla_split_kernel[(tokens, head_blocks, chunks)](
+            q,
+            kv,
+            indices,
+            lengths,
+            ekv,
+            extra_indices,
+            elengths,
+            part,
+            *common,
+            first_extra,
+            chunks,
+            float(softmax_scale),
+            **flags,
+            num_warps=4,
+        )
+        _sparse_mla_combine_kernel[(tokens, heads)](
+            part, attn_sink, out, heads, chunks, num_warps=2
+        )
+        return out
     _sparse_mla_kernel[(tokens, head_blocks)](
         q,
         kv,
