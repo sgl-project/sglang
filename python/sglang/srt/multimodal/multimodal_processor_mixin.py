@@ -54,18 +54,31 @@ class _FastProcessorCudaPools:
             self._num_in_use += 1
             pools = self._idle_pools.get(device)
             pool = pools.pop() if pools else None
+        failed = True
         try:
             if pool is None:
                 with torch.cuda.device(device):
                     pool = torch.cuda.MemPool()
             with torch.cuda.use_mem_pool(pool, device=device):
                 yield
+            failed = False
         finally:
             with self._lock:
-                if pool is not None:
-                    self._idle_pools.setdefault(device, []).append(pool)
                 self._num_in_use -= 1
                 self._last_use_end = time.monotonic()
+                if failed:
+                    # A failed call, often a GPU OOM retried on CPU, must not
+                    # leave its memory cached here while the retry and the
+                    # scheduler run. Free it as a per-call pool would.
+                    # The traceback keeps this frame; clearing the list drops
+                    # the idle pools it still references too.
+                    stale = [] if self._num_in_use else self._idle_pools.pop(device, [])
+                    stale.append(pool)
+                    with torch.cuda.device(device):
+                        stale.clear()
+                        pool = None
+                else:
+                    self._idle_pools.setdefault(device, []).append(pool)
                 if self._release_timer is None:
                     self._start_release_timer(self._idle_release_s)
 

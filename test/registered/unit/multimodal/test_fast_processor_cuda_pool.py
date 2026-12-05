@@ -127,6 +127,32 @@ class TestFastProcessorCudaPool(CustomTestCase):
         self._fire_timer()
         self.assertEqual(self._live_pools(), [])
 
+    def test_failed_call_frees_its_pool_and_idle_pools(self):
+        entered, leave = threading.Event(), threading.Event()
+
+        def hold_a_pool():
+            with self.processor._temporary_fast_processor_cuda_pool("cuda:0"):
+                entered.set()
+                leave.wait(timeout=30)
+
+        # Leave two idle pools.
+        holder = threading.Thread(target=hold_a_pool)
+        holder.start()
+        self.assertTrue(entered.wait(timeout=30))
+        self._call()
+        leave.set()
+        holder.join(timeout=30)
+        self.assertEqual(len(self._live_pools()), 2)
+
+        with self.assertRaises(torch.OutOfMemoryError):
+            with self.processor._temporary_fast_processor_cuda_pool("cuda:0"):
+                raise torch.OutOfMemoryError("CUDA out of memory")
+
+        # Nothing is left cached for the CPU retry to compete with.
+        self.assertEqual(self._live_pools(), [])
+        self._call()
+        self.assertEqual(len(self.created), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
