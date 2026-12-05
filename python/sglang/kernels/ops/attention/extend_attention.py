@@ -988,9 +988,9 @@ def extend_attention_fwd(
     see score_mod.py for the contract.
     ``identity_kv_indices`` promises that the prefix buffer is densely packed,
     allowing direct addressing instead of loading an index for every token.
-    ``bf16_dot``: with an FP8 cache and BF16 q, upcast the cached K/V and run the
-    prefix dots in BF16 instead of casting q and the probabilities to FP8 (no FP8
-    prefix or zero-prefix kernel). No effect on a BF16 cache.
+    ``bf16_dot``: with an FP8 cache and BF16/FP16 q, upcast the cached K/V and run
+    the prefix dots in q's dtype instead of casting q and the probabilities to FP8
+    (no FP8 prefix or zero-prefix kernel). No effect on a BF16 cache.
     """
     Lq, Lk, Lv = (
         q_extend.shape[-1],
@@ -1107,6 +1107,18 @@ def extend_attention_fwd(
         q_extend = q_extend.to(torch.float8_e4m3fn)
         k_extend = k_extend.to(torch.float8_e4m3fn)
         v_extend = v_extend.to(torch.float8_e4m3fn)
+
+    # An FP8 KV cache quantizes the cache, not the query. Downcasting q and the
+    # softmax weights to E4M3 makes a cached prefix score differently from the
+    # same tokens in the kernel's extend stage, which dots in q.dtype.
+    # AMD keeps its opt-in FP8 prefill paths, which own their own scaling.
+    if (
+        not _is_hip
+        and not bf16_dot
+        and k_buffer.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and q_extend.dtype in (torch.bfloat16, torch.float16)
+    ):
+        bf16_dot = True
 
     # Get block sizes and configuration for the generic fallback.
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (

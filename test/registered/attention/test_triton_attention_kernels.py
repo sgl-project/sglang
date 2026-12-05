@@ -324,6 +324,96 @@ class TestTritonAttention(CustomTestCase):
         for value in attention_values:
             self._test_extend_attention_once(19, 12331, 12, 4, value)
 
+    @unittest.skipIf(
+        torch.version.hip is not None,
+        "Exercises the CUDA-only FP8 KV query-precision fix in the Triton extend prefix",
+    )
+    def test_extend_attention_fp8_prefix_keeps_query_precision(self):
+        """An FP8 KV cache must not cost the query or the softmax its precision.
+
+        The cached-prefix stage reads K/V out of the FP8 pool while the extend
+        stage reads them in q.dtype. Casting q and the softmax weights down to
+        E4M3 in the prefix stage (the pre-fix path) makes the two stages disagree
+        on identical tokens, so a radix-cache hit or a chunked prefill changes the
+        logits of a request.
+        """
+        device = get_device()
+        head_dim = 64
+        num_heads = 2
+        sm_scale = head_dim**-0.5
+        k_scale, v_scale = 0.5, 2.0
+
+        # Two cached tokens with unequal scores. The higher one is the running max
+        # of the online softmax, so its weight is exactly 1.0 and survives any
+        # cast; the lower one's weight is what the FP8 P.V cast corrupts, so it
+        # holds the only nonzero V -- otherwise the exact term would mask it.
+        key_values = (0.5, 0.1875)
+        values = (0.0, 1.0)
+        k = torch.zeros((len(key_values), num_heads, head_dim), device=device)
+        v = torch.zeros_like(k)
+        for i, (key, value) in enumerate(zip(key_values, values)):
+            k[i, :, :8] = key
+            v[i] = value
+
+        # Exact in E4M3 once divided by the pool scales, so the cache quantizes
+        # K/V losslessly and only q's and the weights' precision can move the result.
+        k_pool = (k / k_scale).to(torch.float8_e4m3fn)
+        v_pool = (v / v_scale).to(torch.float8_e4m3fn)
+        torch.testing.assert_close(k_pool.float(), k / k_scale, atol=0, rtol=0)
+        torch.testing.assert_close(v_pool.float(), v / v_scale, atol=0, rtol=0)
+
+        # Exact in BF16 and FP16. It rounds to 1.125 in E4M3.
+        query_value = 1.078125
+        q = torch.zeros((1, num_heads, head_dim), device=device)
+        q[0, :, :8] = query_value
+        # The query's own KV row is zero: it adds exp(0 - max) to the denominator
+        # and nothing to the output.
+        k_extend = torch.zeros_like(q)
+        v_extend = torch.zeros_like(q)
+
+        prefix_len = len(key_values)
+        qo_indptr = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        kv_indptr = torch.tensor([0, prefix_len], dtype=torch.int32, device=device)
+        kv_indices = torch.arange(prefix_len, dtype=torch.int32, device=device)
+
+        # Reference: the same attention in FP64 over the dequantized cache. The
+        # prefix rows come back as pool * scale, the extend row is already unscaled.
+        k_full = torch.cat([k_pool.float() * k_scale, k_extend.float()]).double()
+        v_full = torch.cat([v_pool.float() * v_scale, v_extend.float()]).double()
+        logits = torch.einsum("qhd,khd->qhk", q.double(), k_full) * sm_scale
+        o_ref = torch.einsum("qhk,khd->qhd", torch.softmax(logits, dim=-1), v_full)
+        lse_ref = torch.logsumexp(logits, dim=-1)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                q_kernel = q.to(dtype)
+                o = torch.empty_like(q_kernel)
+                lse = torch.empty((1, num_heads), dtype=torch.float32, device=device)
+                extend_attention_fwd(
+                    q_kernel,
+                    k_extend.to(dtype),
+                    v_extend.to(dtype),
+                    o,
+                    k_pool,
+                    v_pool,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    None,
+                    True,
+                    None,
+                    1,
+                    k_scale,
+                    v_scale,
+                    sm_scale,
+                    lse_extend=lse,
+                )
+                # LSE checks the QK dot, the output checks the P.V dot.
+                torch.testing.assert_close(lse, lse_ref.float(), atol=1e-5, rtol=0)
+                torch.testing.assert_close(
+                    o.float(), o_ref.float(), atol=1.5e-3, rtol=0
+                )
+
     def test_extend_attention_block_sizes(self):
         from sglang.kernels.ops.attention import extend_attention as ea
 
