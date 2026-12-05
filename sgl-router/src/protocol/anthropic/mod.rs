@@ -102,13 +102,19 @@ pub fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
     .expect("serialize error")
 }
 
-pub(crate) fn tool_input(arguments: &str) -> Value {
+pub(crate) fn tool_input(arguments: &str) -> Result<Value, String> {
+    if arguments.trim().is_empty() {
+        return Ok(json!({}));
+    }
     match serde_json::from_str::<Value>(arguments) {
-        Ok(v @ Value::Object(_)) => v,
-        _ if arguments.trim().is_empty() => json!({}),
-        _ => {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => {
             tracing::warn!("messages: tool call arguments are not a JSON object");
-            json!({})
+            Err("tool_call_parse_error: tool call arguments must be a JSON object".into())
+        }
+        Err(_) => {
+            tracing::warn!("messages: tool call arguments are invalid JSON");
+            Err("tool_call_parse_error: tool call arguments are invalid JSON".into())
         }
     }
 }

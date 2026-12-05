@@ -1654,6 +1654,197 @@ class TestAnthropicServing(unittest.TestCase):
             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
         )
 
+    def test_anthropic_non_stream_rejects_malformed_tool_args_no_silent_empty_dict(
+        self,
+    ):
+        """Malformed or non-object tool arguments must return an explicit
+        Anthropic error instead of silently substituting input={}."""
+
+        class _StaticChat(_FakeOpenAIServingChat):
+            def __init__(self, chat_response):
+                super().__init__()
+                self._chat_response = chat_response
+
+            def _validate_request(self, request):
+                return None
+
+            def _convert_to_internal_request(self, chat_request, raw_request):
+                return SimpleNamespace(), chat_request
+
+            async def _chat_completion_response(
+                self, adapted_request, processed_request, raw_request
+            ):
+                return self._chat_response
+
+        for bad_args in ('{"text": "alpha ', "[1, 2]", '"scalar"'):
+            with self.subTest(bad_args=bad_args):
+                response = ChatCompletionResponse.model_validate(
+                    {
+                        "id": "chatcmpl-bad-args",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "test-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_note",
+                                                "arguments": bad_args,
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 5,
+                            "completion_tokens": 3,
+                            "total_tokens": 8,
+                        },
+                    }
+                )
+                serving = AnthropicServing(_StaticChat(response))
+                req = self._anthropic_request(stream=False)
+                result = asyncio.run(serving.handle_messages(req, object()))
+                self.assertEqual(result.status_code, 500)
+                payload = json.loads(result.body)
+                self.assertEqual(payload["type"], "error")
+                self.assertEqual(payload["error"]["type"], "api_error")
+                self.assertIn("tool_call_parse_error", payload["error"]["message"])
+
+        # Empty arguments remain valid for zero-argument tools.
+        zero_arg_response = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-zero-arg",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_0",
+                                    "type": "function",
+                                    "function": {"name": "ping", "arguments": ""},
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 1,
+                    "total_tokens": 6,
+                },
+            }
+        )
+        serving = AnthropicServing(_StaticChat(zero_arg_response))
+        result = asyncio.run(
+            serving.handle_messages(self._anthropic_request(stream=False), object())
+        )
+        self.assertEqual(result.status_code, 200)
+        payload = json.loads(result.body)
+        self.assertEqual(payload["stop_reason"], "tool_use")
+        self.assertEqual(payload["content"][0]["input"], {})
+
+    def test_anthropic_stream_emits_error_on_truncated_tool_json_at_natural_stop(self):
+        """Streamed tool_use blocks with truncated JSON on natural stop must
+        emit event: error + message_stop instead of stop_reason='tool_use';
+        length truncation keeps stop_reason='max_tokens'."""
+        usage = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        for finish_reason in ("stop", "tool_calls"):
+            with self.subTest(finish_reason=finish_reason):
+                sse_lines = [
+                    _chunk(
+                        [
+                            _choice(
+                                {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_note",
+                                                "arguments": '{"text": "alpha ',
+                                            },
+                                        }
+                                    ],
+                                }
+                            )
+                        ],
+                        usage=usage,
+                    ),
+                    _chunk(
+                        [_choice({}, finish_reason=finish_reason)],
+                        usage=usage,
+                    ),
+                    "data: [DONE]\n\n",
+                ]
+                events = asyncio.run(
+                    _collect_anthropic_events(
+                        self._serving(stream_lines=sse_lines),
+                        self._anthropic_request(stream=True),
+                    )
+                )
+                event_types = [ev["type"] for ev in events]
+                self.assertIn("error", event_types)
+                self.assertNotIn("message_delta", event_types)
+                self.assertEqual(event_types[-1], "message_stop")
+                err = next(ev for ev in events if ev["type"] == "error")
+                self.assertEqual(err["error"]["type"], "api_error")
+                self.assertIn("tool_call_parse_error", err["error"]["message"])
+
+        length_lines = [
+            _chunk(
+                [
+                    _choice(
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_note",
+                                        "arguments": '{"text": "alpha ',
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                ],
+                usage=usage,
+            ),
+            _chunk([_choice({}, finish_reason="length")], usage=usage),
+            "data: [DONE]\n\n",
+        ]
+        events = asyncio.run(
+            _collect_anthropic_events(
+                self._serving(stream_lines=length_lines),
+                self._anthropic_request(stream=True),
+            )
+        )
+        event_types = [ev["type"] for ev in events]
+        self.assertNotIn("error", event_types)
+        message_delta = next(ev for ev in events if ev["type"] == "message_delta")
+        self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
+
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
     """Chat-template detection for mid-conversation system messages (#28883)."""
