@@ -1787,7 +1787,9 @@ class LowRatioCompressAscendBackendMixin:
             return final[:bs].to(torch.int64)
         return forward_batch.seq_lens.to(torch.int64)
 
-    def _dsv41_index_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
+    def _dsv41_index_kernel_metadata(
+        self, forward_batch: ForwardBatch, *, kv_lens: Optional[torch.Tensor] = None
+    ) -> dict:
         """QLI dispatch tables, one per low ratio (the ``[1024]`` int32 tensor
         the compute entry point requires). Built from the batch's final KV
         lengths so it does not depend on the compress-metadata pass running
@@ -1797,7 +1799,8 @@ class LowRatioCompressAscendBackendMixin:
             # arch22 LI V2/V3 and SLI do not consume a metadata tensor.
             return {}
         fm = self.forward_metadata
-        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+        if kv_lens is None:
+            kv_lens = self._dsv41_qli_kv_lens(forward_batch)
         cu_seqlens_q = fm.actual_seq_lengths_q_pa
         if cu_seqlens_q is None:
             return {}
@@ -2712,7 +2715,18 @@ class LowRatioCompressAscendBackendMixin:
             ctx.live_seq_lens[: ctx.bs].to(torch.int64)
             if is_npu_arch35()
             else fm.seqused
-        ).repeat_interleave(w)
+        )
+        self._write_dsv41_verify_rows(fm, positions, out_loc, row_live, w)
+
+    def _write_dsv41_verify_rows(
+        self,
+        fm,
+        positions: torch.Tensor,
+        out_loc: torch.Tensor,
+        live_rows: torch.Tensor,
+        width: int,
+    ) -> None:
+        row_live = live_rows.repeat_interleave(width)
         for ratio in self._dsv41_low_ratios():
             keep, pos_values, slot_values = self._dsv41_ratio_row_values(
                 positions, out_loc, ratio, int(self.page_size), row_live=row_live
@@ -2744,6 +2758,11 @@ class LowRatioCompressAscendBackendMixin:
         and scatter compressed rows into freed slots.
         """
         fm = ctx.fm
+        fm.start_pos.zero_()
+        fm.seqused.zero_()
+        if getattr(fm, "dsv41_verify_metadata_in_graph", False):
+            # The graph recomputes the row metadata from the zero live lengths.
+            return
         for ratio in self._dsv41_low_ratios():
             pos_dst = getattr(fm, f"positions_cmp_padding_c{ratio}", None)
             if pos_dst is not None:
@@ -2763,8 +2782,6 @@ class LowRatioCompressAscendBackendMixin:
         win_len = getattr(fm, "dsv41_win_topk_length", None)
         if win_len is not None:
             win_len.zero_()
-        fm.start_pos.zero_()
-        fm.seqused.zero_()
 
 
 class DeepseekV4AscendAttnBackend(
@@ -3364,6 +3381,26 @@ class DeepseekV4AscendAttnBackend(
             in_capture=in_capture,
         )
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        fm = self.forward_metadata
+        if not getattr(fm, "dsv41_verify_metadata_in_graph", False):
+            return
+        # The runner stages positions and full-cache slots at fixed addresses.
+        # Replay also refreshes seqused in place, with zero for padding and idle.
+        self._write_dsv41_verify_rows(
+            fm,
+            forward_batch.positions.reshape(-1).to(torch.int64),
+            forward_batch.out_cache_loc.reshape(-1).to(torch.int64),
+            fm.seqused,
+            self._dsv4_graph_tokens_per_req,
+        )
+        self._refresh_graph_dsv41_index_page_tables(fm)
+        self._dsv41_attention_kernel_metadata(forward_batch)
+        # The regular KV buffer clamps idle rows to 1. QLI dispatch metadata
+        # needs the unclamped final lengths, including zeros for padded rows.
+        kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
+        self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
+
     def _init_dsv4_graph_metadata(
         self,
         *,
@@ -3435,6 +3472,14 @@ class DeepseekV4AscendAttnBackend(
 
         metadata.start_pos = torch.zeros(bs, dtype=torch.int32, device=device)
         metadata.seqused = torch.zeros(bs, dtype=torch.int32, device=device)
+        metadata.dsv41_verify_metadata_in_graph = (
+            self._dsv4_has_low_ratio
+            and self._is_dspark_algorithm
+            and not self.is_draft_worker
+            and forward_mode.is_target_verify()
+            and ragged_layout is None
+            and is_npu_arch35()
+        )
         metadata.kernel_metadata = {}
         if (
             not is_npu_arch35()
@@ -3902,7 +3947,8 @@ class DeepseekV4AscendAttnBackend(
                 (valid.to(torch.int32) * int(ctx.tokens_per_bs)).to(device=ctx.device)
             )
         if self._dsv4_has_low_ratio:
-            self._refresh_graph_dsv41_verify_1d(ctx)
+            if not getattr(fm, "dsv41_verify_metadata_in_graph", False):
+                self._refresh_graph_dsv41_verify_1d(ctx)
         else:
             self._refresh_v4_verify_compress_1d(ctx)
 
@@ -4226,7 +4272,14 @@ class DeepseekV4AscendAttnBackend(
 
         # Generation page tables.
         self._refresh_v4_compress_page_tables(ctx)
-        if self._dsv4_has_low_ratio and not ctx.is_idle_replay:
+        verify_metadata_in_graph = getattr(
+            ctx.fm, "dsv41_verify_metadata_in_graph", False
+        )
+        if (
+            self._dsv4_has_low_ratio
+            and not verify_metadata_in_graph
+            and not ctx.is_idle_replay
+        ):
             self._refresh_graph_dsv41_index_page_tables(ctx.fm)
 
         # Mode-specific row planning: shared seq scalars, then the owning
@@ -4240,7 +4293,8 @@ class DeepseekV4AscendAttnBackend(
         self._refresh_graph_explicit_state_block_tables(ctx)
         self._refresh_graph_swa_metadata_direct(ctx)
         self._refresh_graph_dspark_sparse_metadata(ctx)
-        self._refresh_graph_kernel_metadata(ctx)
+        if not verify_metadata_in_graph:
+            self._refresh_graph_kernel_metadata(ctx)
 
         self.forward_metadata = ctx.fm
 
