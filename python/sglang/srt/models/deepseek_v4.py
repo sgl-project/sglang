@@ -4640,7 +4640,7 @@ class DeepseekV4Model(nn.Module):
                 hidden_states.device.type == "npu"
                 and self.hc_pre_from_prev_sublayer
                 and self.hc_mult == 4
-                and hidden_states.shape[0] > 0
+                and hidden_states.shape[0] >= 2048
                 and hidden_states.dtype == torch.bfloat16
                 and hidden_states.shape[-1] % 128 == 0
                 and hidden_states.is_contiguous()
