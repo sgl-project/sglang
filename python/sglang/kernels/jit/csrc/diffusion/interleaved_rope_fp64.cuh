@@ -108,6 +108,50 @@ __global__ void interleaved_rope_fp64_kernel(
   }
 }
 
+template <typename T>
+SGL_DEVICE void
+store_positive_rotated_pair(const T* input, T* positive, T* rotated, int64_t index, double cos, double sin) {
+  device::AlignedVector<T, 2> pair;
+  pair.load(input, index);
+#pragma unroll
+  for (int lane = 0; lane < 2; ++lane) {
+    // Match CUDA clamp_min while preserving negative zero and NaN payloads.
+    if (static_cast<float>(pair[lane]) < 0.0f) pair[lane] = static_cast<T>(0.0f);
+  }
+  pair.store(positive, index);
+  rotate_pair(pair, cos, sin).store(rotated, index);
+}
+
+template <typename T>
+__global__ void relu_interleaved_rope_fp64_kernel(
+    T* __restrict__ q_out,
+    T* __restrict__ k_out,
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const double* __restrict__ cos,
+    const double* __restrict__ sin,
+    int64_t num_pairs,
+    int64_t seq_len,
+    int64_t num_heads,
+    int64_t pairs_per_head,
+    int64_t head_dim,
+    T* __restrict__ positive_q,
+    T* __restrict__ positive_k) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t pair_index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; pair_index < num_pairs;
+       pair_index += stride) {
+    const int64_t pair_in_head = pair_index % pairs_per_head;
+    const int64_t row = pair_index / (num_heads * pairs_per_head);
+    const int64_t token = row % seq_len;
+    const int64_t table_index = token * head_dim + 2 * pair_in_head;
+    const double cos_value = SGLANG_LDG(cos + table_index);
+    const double sin_value = SGLANG_LDG(sin + table_index + 1);
+
+    store_positive_rotated_pair(q, positive_q, q_out, pair_index, cos_value, sin_value);
+    store_positive_rotated_pair(k, positive_k, k_out, pair_index, cos_value, sin_value);
+  }
+}
+
 }  // namespace
 
 /**
@@ -129,6 +173,32 @@ struct InterleavedRopeFP64Kernel {
       tvm::ffi::TensorView k,
       tvm::ffi::TensorView cos,
       tvm::ffi::TensorView sin) {
+    launch<false>(q_out, k_out, q, k, cos, sin, q_out, k_out);
+  }
+
+  static void run_relu(
+      tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
+      tvm::ffi::TensorView positive_q,
+      tvm::ffi::TensorView positive_k,
+      tvm::ffi::TensorView q,
+      tvm::ffi::TensorView k,
+      tvm::ffi::TensorView cos,
+      tvm::ffi::TensorView sin) {
+    launch<true>(q_out, k_out, q, k, cos, sin, positive_q, positive_k);
+  }
+
+ private:
+  template <bool StoreRelu>
+  static void launch(
+      tvm::ffi::TensorView q_out,
+      tvm::ffi::TensorView k_out,
+      tvm::ffi::TensorView q,
+      tvm::ffi::TensorView k,
+      tvm::ffi::TensorView cos,
+      tvm::ffi::TensorView sin,
+      tvm::ffi::TensorView positive_q,
+      tvm::ffi::TensorView positive_k) {
     using namespace host;
     using Pair = device::AlignedVector<T, 2>;
 
@@ -160,23 +230,44 @@ struct InterleavedRopeFP64Kernel {
         reinterpret_cast<uintptr_t>(k.data_ptr()) % alignof(Pair) == 0)
         << "interleaved_rope_fp64 activations must be aligned to rotation pairs";
 
+    if constexpr (StoreRelu) {
+      TensorMatcher({B, S, H, D}).with_dtype<T>().with_device(device).verify(positive_q).verify(positive_k);
+      CHECK_HOST(positive_q.data_ptr() != positive_k.data_ptr()) << "positive Q and K must use separate outputs";
+      for (const auto data : {positive_q.data_ptr(), positive_k.data_ptr()}) {
+        CHECK_HOST(reinterpret_cast<uintptr_t>(data) % alignof(Pair) == 0) << "positive output must be pair aligned";
+        CHECK_HOST(data != q.data_ptr() && data != k.data_ptr() && data != q_out.data_ptr() && data != k_out.data_ptr())
+            << "positive Q/K must not alias the input or rotated buffers";
+      }
+    }
+
     const int64_t num_pairs = q.numel() / 2;
     const int64_t pairs_per_head = head_dim / 2;
     const auto blocks =
         static_cast<uint32_t>(std::min<int64_t>(div_ceil(num_pairs, static_cast<int64_t>(kBlockSize)), kMaxGrid));
-    LaunchKernel(blocks, kBlockSize, device.unwrap())(
-        interleaved_rope_fp64_kernel<T>,
-        static_cast<T*>(q_out.data_ptr()),
-        static_cast<T*>(k_out.data_ptr()),
-        static_cast<const T*>(q.data_ptr()),
-        static_cast<const T*>(k.data_ptr()),
-        static_cast<const double*>(cos.data_ptr()),
-        static_cast<const double*>(sin.data_ptr()),
-        num_pairs,
-        seq_len,
-        num_heads,
-        pairs_per_head,
-        head_dim);
+    auto launch = [&](auto kernel, auto... positive_outputs) {
+      LaunchKernel(blocks, kBlockSize, device.unwrap())(
+          kernel,
+          static_cast<T*>(q_out.data_ptr()),
+          static_cast<T*>(k_out.data_ptr()),
+          static_cast<const T*>(q.data_ptr()),
+          static_cast<const T*>(k.data_ptr()),
+          static_cast<const double*>(cos.data_ptr()),
+          static_cast<const double*>(sin.data_ptr()),
+          num_pairs,
+          seq_len,
+          num_heads,
+          pairs_per_head,
+          head_dim,
+          positive_outputs...);
+    };
+    if constexpr (StoreRelu) {
+      launch(
+          relu_interleaved_rope_fp64_kernel<T>,
+          static_cast<T*>(positive_q.data_ptr()),
+          static_cast<T*>(positive_k.data_ptr()));
+    } else {
+      launch(interleaved_rope_fp64_kernel<T>);
+    }
   }
 };
 
