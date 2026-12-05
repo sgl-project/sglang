@@ -44,8 +44,8 @@ def _make_cache(num_pages: int, page_size: int, device) -> torch.Tensor:
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
-    "needs a CUDA device with fp8 support",
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0),
+    "needs a CUDA device, SM80 or newer (before SM89 the fp8 bytes are decoded)",
 )
 class TestDSV4DequantKCachePaged(CustomTestCase):
     def setUp(self):
