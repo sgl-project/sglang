@@ -1181,7 +1181,11 @@ class TestAllocationIntegration(CustomTestCase):
         if not isinstance(mgr._staging_outstanding, defaultdict):
             mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
+        mgr.session_failures = defaultdict(int)
         mgr.failed_sessions = set()
+        mgr.failed_session_probes = {}
+        mgr.kv_shard_state_peer_only = False
+        mgr.bootstrap_port = mgr.rank_port
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()
         mgr.enable_deferred_decode_kv_release = True
@@ -1600,7 +1604,11 @@ class TestAllocationIntegration(CustomTestCase):
         mgr = self.prefill
         mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
+        mgr.session_failures = defaultdict(int)
         mgr.failed_sessions = set()
+        mgr.failed_session_probes = {}
+        mgr.kv_shard_state_peer_only = False
+        mgr.bootstrap_port = mgr.rank_port
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()
         mgr.enable_deferred_decode_kv_release = True

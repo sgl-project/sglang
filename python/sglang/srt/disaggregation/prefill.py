@@ -77,6 +77,7 @@ from sglang.srt.disaggregation.utils import (
     setup_page_row_kv_args,
     setup_state_kv_args,
     state_indices_per_entry,
+    tail_transfer_input_len,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -618,8 +619,16 @@ class PrefillBootstrapQueue:
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
+        # Register exactly the range _send_kv sends: in decode-tail mode the
+        # transfer stops at N - W, and the sender's completion signal is
+        # derived from this registered length.
+        n = len(req.origin_input_ids)
+        tail = get_disagg().disaggregation_decode_tail_tokens
+        transfer_input_len = tail_transfer_input_len(
+            n, tail, is_rebootstrap=req.disagg_rebootstrap
+        )
         return kv_to_page_num(
-            len(req.origin_input_ids) - decode_prefix_len,
+            max(0, transfer_input_len - decode_prefix_len),
             self.scheduler.token_to_kv_pool_allocator.page_size,
         )
 
@@ -810,6 +819,7 @@ class SchedulerDisaggregationPrefillMixin:
         if prefetch is None:
             return
         lazy = envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+        tail = get_disagg().disaggregation_decode_tail_tokens
         for req in batch.reqs:
             if (
                 lazy
@@ -820,8 +830,22 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             room = req.bootstrap_room
             if room is not None and room in kv_mgr.transfer_infos:
-                if lazy and req.extend_end is not None:
+                upto_tokens = None
+                if tail:
+                    # Reserve only the KV range this request will actually
+                    # send. In tail mode N<=W is a metadata-only handoff; a
+                    # full-size reservation there has no matching transfer and
+                    # would pin a staging slot until the request times out.
+                    upto_tokens = tail_transfer_input_len(
+                        len(req.origin_input_ids),
+                        tail,
+                        is_rebootstrap=req.disagg_rebootstrap,
+                    )
+                    if lazy and req.extend_end is not None:
+                        upto_tokens = min(upto_tokens, req.extend_end)
+                elif lazy and req.extend_end is not None:
                     upto_tokens = max(0, req.extend_end - req.disagg_decode_prefix_len)
+                if upto_tokens is not None:
                     prefetch(room, upto_tokens=upto_tokens)
                 else:
                     prefetch(room)
@@ -1309,6 +1333,8 @@ class SchedulerDisaggregationPrefillMixin:
             record.finalize(tracker=self.kv_weight_version_tracker)
             result.kv_weight_version_record = None
 
+        # Match grammar consumption to the token ownership of this forward.
+        sampled_on_prefill = not (batch.is_prefill_only or result.is_pd_tail_prefill)
         logprob_pt = 0
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
@@ -1387,8 +1413,8 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 req.output_ids.append(next_token_id)
-                # A prefill-only batch sampled no token for its grammar to accept.
-                if req.grammar is not None and not batch.is_prefill_only:
+                # Neither prefill-only nor decode-tail prefill sampled a token.
+                if req.grammar is not None and sampled_on_prefill:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -2020,7 +2046,25 @@ class SchedulerDisaggregationPrefillMixin:
         if end_idx is None:
             end_idx = min(req.extend_end, len(req.origin_input_ids))
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
-        if computer is not None and end_idx == len(req.origin_input_ids):
+        tail = get_disagg().disaggregation_decode_tail_tokens
+        if tail:
+            transfer_input_len = tail_transfer_input_len(
+                len(req.origin_input_ids),
+                tail,
+                is_rebootstrap=req.disagg_rebootstrap,
+            )
+            last = (
+                bool(req.output_ids)
+                and end_idx == len(req.origin_input_ids)
+                and (
+                    req.disagg_rebootstrap
+                    or req.extend_end >= len(req.origin_input_ids)
+                )
+            )
+            end_idx = min(end_idx, transfer_input_len)
+        else:
+            last = end_idx == len(req.origin_input_ids)
+        if computer is not None and last:
             if is_health_check_req(req):
                 digest = signature = 0
             else:
@@ -2046,10 +2090,31 @@ class SchedulerDisaggregationPrefillMixin:
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
+        # Tail mode transfers only [0, N - W); decode extends the retained tail.
+        tail = get_disagg().disaggregation_decode_tail_tokens
         last = end_idx == transfer_input_len
+        if tail:
+            transfer_input_len = tail_transfer_input_len(
+                transfer_input_len, tail, is_rebootstrap=req.disagg_rebootstrap
+            )
+            end_idx = min(end_idx, transfer_input_len)
+            # Metadata and state wait for the first handoff token, including
+            # when the transferred boundary is empty or a complete cached prefix.
+            last = (
+                bool(req.output_ids)
+                and end_idx == transfer_input_len
+                and (req.disagg_rebootstrap or req.extend_end >= transfer_input_len)
+            )
 
         if not last:
-            end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
+            # Keep the last tail-prefix page until the final forward publishes metadata.
+            send_limit = transfer_input_len
+            if tail and send_limit > 0:
+                send_limit = (send_limit - 1) // page_size * page_size
+            end_idx = min(
+                clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx),
+                send_limit,
+            )
             # if not the last send and the last page is partial, delay the last partial page to the next send
             end_idx = end_idx - end_idx % page_size
             if self.enable_staging:
@@ -2370,7 +2435,12 @@ class SchedulerDisaggregationPrefillMixin:
         if req.output_ids:
             # A parked request sampled its first token. The retry samples it
             # again, so drop what the discarded token left on the request.
-            if req.grammar is not None:
+            if (
+                req.grammar is not None
+                and not get_disagg().disaggregation_decode_tail_tokens
+            ):
+                # Tail prefill appends a placeholder without accepting it into
+                # the grammar, so its untouched history must not be rolled back.
                 req.grammar.rollback(len(req.output_ids))
                 req.grammar.finished = False
             if req.return_logprob:

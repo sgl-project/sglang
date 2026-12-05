@@ -757,6 +757,7 @@ class TpModelWorker(BaseTpWorker):
                 )
             batch_result = GenerationBatchResult(
                 logits_output=logits_output,
+                is_pd_tail_prefill=forward_batch.is_pd_tail_prefill,
                 can_run_cuda_graph=can_run_cuda_graph,
                 expert_distribution_metrics=out.expert_distribution_metrics,
                 routed_experts_output=merge_relayed_routed_experts(
@@ -784,6 +785,15 @@ class TpModelWorker(BaseTpWorker):
                     logits_output,
                     can_run_graph=can_run_cuda_graph,
                 )
+
+            if forward_batch.is_pd_tail_prefill:
+                # Only readiness metadata crosses the handoff in tail mode.
+                # The placeholder is not sampled or consumed by decode.
+                batch_result.next_token_ids = torch.zeros_like(
+                    forward_batch.seq_lens, dtype=torch.long
+                )
+                self._maybe_finalize_elastic_cuda_graph_scale()
+                return batch_result
 
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 

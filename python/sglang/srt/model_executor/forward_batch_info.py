@@ -550,6 +550,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     return_logprob: bool = False
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
+    is_pd_tail_prefill: bool = False
     beam: Optional[BeamForwardInputs] = None
     spec_algorithm: SpeculativeAlgorithm = None
     # For matryoshka embeddings
@@ -1050,6 +1051,33 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if id(req) not in decoding_req_ids
             )
 
+        is_pd_tail_prefill = (
+            batch.forward_mode.is_extend()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_decode_tail_tokens > 0
+            and bool(batch.reqs)
+        )
+        if is_pd_tail_prefill:
+            from sglang.srt.disaggregation.mode import DisaggregationMode
+            from sglang.srt.disaggregation.utils import (
+                TransferBackend,
+                _is_fake_transfer,
+                answered_by_prefill,
+            )
+
+            is_pd_tail_prefill = all(
+                not getattr(r, "disagg_rebootstrap", False)
+                and not _is_fake_transfer(r)
+                and not answered_by_prefill(
+                    r,
+                    disaggregation_mode=DisaggregationMode.PREFILL,
+                    transfer_backend=TransferBackend(
+                        get_disagg().disaggregation_transfer_backend
+                    ),
+                )
+                for r in batch.reqs
+            )
+
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1109,6 +1137,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
+            is_pd_tail_prefill=is_pd_tail_prefill,
             beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             extend_is_final_cpu=extend_is_final_cpu,

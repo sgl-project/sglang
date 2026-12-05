@@ -8,6 +8,7 @@ import torch
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -22,7 +23,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -55,6 +56,7 @@ class _Req(FakeReq):
             set_prefill_finished_time=Mock(),
             set_last_chunked_prefill_finish_time=Mock(),
             set_completion_time=Mock(),
+            set_prefill_transfer_queue_entry_time=Mock(),
         )
 
     def finished(self):
@@ -95,11 +97,16 @@ def _batch(req):
         spec_info=None,
         prefill_stats=None,
         dp_cooperation_info=None,
+        is_prefill_only=False,
     )
 
 
-def _result():
-    return GenerationBatchResult(next_token_ids=torch.tensor([11]))
+def _result(*, is_pd_tail_prefill=False):
+    return GenerationBatchResult(
+        logits_output=LogitsProcessorOutput(next_token_logits=None),
+        next_token_ids=torch.tensor([0 if is_pd_tail_prefill else 11]),
+        is_pd_tail_prefill=is_pd_tail_prefill,
+    )
 
 
 def _free_req(req, _tree_cache, *, checkpoint):
@@ -120,6 +127,7 @@ def _free_req(req, _tree_cache, *, checkpoint):
     ],
     ids=["overflow", "encoding", "non-string-key", "non-list-value", "disabled"],
 )
+@published_topology()
 def test_customized_info_failure_is_request_local(capacity, customized_info, error):
     scheduler = SchedulerDisaggregationPrefillMixin()
     scheduler.enable_staging = False
@@ -185,10 +193,44 @@ class TestPrefillCompleteResult(CustomTestCase):
     def setUp(self):
         super().setUp()
         override = get_context().override_server_args(
-            disaggregation_decode_allocation_policy="prefill_complete"
+            disaggregation_decode_allocation_policy="prefill_complete",
+            disaggregation_decode_tail_tokens=0,
         )
         override.install()
         self.addCleanup(override.restore)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_real_logits_output_completes_with_and_without_grammar(self, cache):
+        """Ordinary PD results carry real logits output and complete before KV handoff."""
+        for grammar in (None, Mock()):
+            with self.subTest(grammar=grammar is not None):
+                scheduler = _Scheduler()
+                req = _Req()
+                req.to_finish = None
+                req.grammar = grammar
+
+                scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+
+                self.assertEqual(req.output_ids, [11])
+                self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+                if grammar is not None:
+                    grammar.accept_token.assert_called_once_with(11)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_tail_grammar_does_not_accept_unsampled_placeholder(self, cache):
+        """A tail result skips grammar consumption without consuming its placeholder."""
+        scheduler = _Scheduler()
+        req = _Req()
+        req.to_finish = None
+        req.grammar = Mock()
+
+        scheduler.process_batch_result_disagg_prefill(
+            _batch(req), _result(is_pd_tail_prefill=True)
+        )
+
+        req.grammar.accept_token.assert_not_called()
+        self.assertEqual(req.output_ids, [0])
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_ready_observes_accepted_token_and_speculative_sidecars(self, cache):
