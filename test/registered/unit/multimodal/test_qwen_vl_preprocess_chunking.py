@@ -1,4 +1,4 @@
-"""Unit tests for byte-bounded GPU chunking of Qwen-VL image preprocessing."""
+"""Unit tests for Qwen-VL image preprocessing: GPU chunking and transport dtype."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -11,10 +11,16 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
+from sglang.srt.managers import multimodal_processor
+from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import qwen_vl
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
     _chunk_by_byte_budget,
+    _pixel_values_transport_dtype,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -94,6 +100,108 @@ class TestChunkedRun(CustomTestCase):
         )
         self.assertEqual([d for _, d in calls], ["cuda:0", "cpu"])
         self.assertEqual(g.shape, (2, 3))
+
+
+class TestPixelValuesTransportDtype(CustomTestCase):
+    def _make(self, model_dtype):
+        proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+        proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
+        proc.precompute_hash_before_cpu_transfer = False
+        proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos", "input_features"]
+        return proc
+
+    @staticmethod
+    def _pixels():
+        # Normalized 8-bit pixels, as the image processor emits; most are not
+        # representable in 16 bits, so the cast must round.
+        u8 = torch.randint(
+            0, 256, (64, 1536), generator=torch.Generator().manual_seed(0)
+        )
+        return (u8.to(torch.float32) / 255.0 - 0.5) / 0.5
+
+    def _run_finalize_hook(self, proc, items):
+        with patch.object(
+            BaseMultimodalProcessor,
+            "_postprocess_mm_items_before_transport",
+            lambda self, mm_items, *, images: mm_items,
+        ):
+            return proc._postprocess_mm_items_before_transport(items, images=None)
+
+    def test_early_cast_matches_the_vision_tower_cast(self):
+        """Pixels cast before transport must reach the vision tower with the
+        bits the scheduler-side cast to the model dtype would have produced."""
+        pixels = self._pixels()
+        for dtype in (torch.bfloat16, torch.float16):
+            expected = materialize_multimodal_features(
+                [pixels], device=torch.device("cpu"), dtype=dtype
+            )
+            proc = self._make(dtype)
+            processor = SimpleNamespace(
+                image_processor=lambda **_: {
+                    "pixel_values": pixels,
+                    "image_grid_thw": torch.tensor([[1, 8, 8]]),
+                }
+            )
+            artifact_pixels, _ = proc._run_image_processor(processor, [], {}, None)
+            output = {
+                "pixel_values": pixels,
+                "pixel_values_videos": pixels,
+                "input_features": pixels,
+            }
+            proc._move_processor_output_to_cpu(output)
+            self.assertIs(output["input_features"], pixels)
+            items = [
+                MultimodalDataItem(modality=modality, feature=pixels)
+                for modality in (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
+            ]
+            image, video, audio = self._run_finalize_hook(proc, items)
+            for sent in (
+                artifact_pixels,
+                output["pixel_values"],
+                output["pixel_values_videos"],
+                image.feature,
+                video.feature,
+            ):
+                with self.subTest(dtype=dtype):
+                    self.assertEqual(sent.dtype, dtype)
+                    received = materialize_multimodal_features(
+                        [sent], device=torch.device("cpu"), dtype=dtype
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            received.view(torch.int16), expected.view(torch.int16)
+                        )
+                    )
+            self.assertIs(audio.feature, pixels)
+
+    def test_full_precision_model_keeps_fp32_pixels(self):
+        pixels = self._pixels()
+        for model_dtype in (torch.float32, None):
+            proc = self._make(model_dtype)
+            (item,) = self._run_finalize_hook(
+                proc, [MultimodalDataItem(modality=Modality.IMAGE, feature=pixels)]
+            )
+            self.assertIs(item.feature, pixels)
+
+    def test_get_mm_processor_forwards_model_dtype(self):
+        """Without the model dtype the processor silently keeps sending fp32."""
+        captured = {}
+
+        def fake_cls(*args, **kwargs):
+            captured.update(kwargs)
+
+        with patch.object(
+            multimodal_processor, "get_mm_processor_cls", return_value=fake_cls
+        ):
+            multimodal_processor.get_mm_processor(
+                hf_config=None,
+                server_args=None,
+                processor=None,
+                transport_mode=None,
+                model_config=SimpleNamespace(dtype=torch.bfloat16),
+            )
+        self.assertIs(captured["model_dtype"], torch.bfloat16)
 
 
 if __name__ == "__main__":
