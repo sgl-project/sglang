@@ -191,7 +191,9 @@ def test_qsa_triton_packed_decode_arch_and_smem_gate(
     gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
     gate.cache_clear()
     monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=None: capability)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _idx=None: capability
+    )
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
