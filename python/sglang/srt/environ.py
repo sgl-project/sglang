@@ -1792,6 +1792,12 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Overlap routed-input FP8/NVFP4 activation quant with router/shared GEMM on
+    # dual streams for Blackwell FlashInfer TRT-LLM MoE in Qwen MoE.
+    SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP = EnvBool(True)
+    # Use CUDA moe_finalize_fuse_shared + folded shared gate instead of Triton
+    # moe_finalize_gate_add when Qwen MoE fused finalize-gate is active.
+    SGLANG_OPT_MOE_FINALIZE_GATE_CUDA = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM Mega MoE
