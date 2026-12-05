@@ -729,20 +729,23 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return []
         ptrs, sizes, offsets = meta
         # Mooncake's RDMA submit is quadratic in queued ranges, so bound each read.
+        # Round the chunk count up to full thread waves so a tail chunk never stalls
+        # an earlier layer group on one thread while peers jump to the next group.
         # TODO(alphabetc1): remove once Mooncake fixes its submit path.
-        step = min(
-            -(-len(keys) // self.load_threads),
-            max(1, MAX_RANGES_PER_READ // len(sizes[0])),
-        )
+        ranges_per_key = len(sizes[0]) if sizes and sizes[0] else 1
+        max_keys = max(1, MAX_RANGES_PER_READ // ranges_per_key)
+        waves = -(-len(keys) // (self.load_threads * max_keys))
+        num_reads = min(len(keys), waves * self.load_threads)
+        bounds = [i * len(keys) // num_reads for i in range(num_reads + 1)]
         return [
             (
                 name,
-                keys[start : start + step],
-                ptrs[start : start + step],
-                sizes[start : start + step],
-                offsets[start : start + step],
+                keys[start:end],
+                ptrs[start:end],
+                sizes[start:end],
+                offsets[start:end],
             )
-            for start in range(0, len(keys), step)
+            for start, end in zip(bounds, bounds[1:])
         ]
 
     def _get_layer_ranges(self, keys, ptrs, sizes, offsets):
