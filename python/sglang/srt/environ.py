@@ -795,17 +795,17 @@ class Envs:
     # ===================================================================
     # Beam search
     # ===================================================================
-    # Shared-prompt beam decode attention (FlashInfer MHA and looped Inkling FA4).
-    SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
+    # Auto-enable shared-prompt decode on compatible recurrent/looped models.
+    SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(None)
     SGLANG_ENABLE_BEAM_STATE_REPLAY = EnvBoolWithAlias(
-        False, deprecated_name="SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY"
+        True, deprecated_name="SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY"
     )
     # Split the FlashInfer shared context across CTAs.
     SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV = EnvBool(False)
     # Replay the trie beam selection step as a CUDA graph.
-    SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
+    SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(None)
     # Replay decode batches made only of beam requests as CUDA graphs.
-    SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
+    SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(None)
     # Beam width of the shared-context beam graphs.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
     # Tokens per request the beam graphs hold; needed when the model has no trie.

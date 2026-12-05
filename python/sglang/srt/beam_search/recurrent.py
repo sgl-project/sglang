@@ -191,7 +191,11 @@ def plan_packed_beam_replay(
 def resolve_beam_state_optimizations(
     *, model_runner: ModelRunner, state: StateStorage | None, static_storage: bool
 ) -> tuple[bool, bool]:
-    if not envs.SGLANG_ENABLE_BEAM_STATE_REPLAY.get():
+    replay_env = envs.SGLANG_ENABLE_BEAM_STATE_REPLAY
+    if not replay_env.get():
+        return False, False
+    explicit = replay_env.is_set()
+    if not explicit and get_exec().deterministic.enable_deterministic_inference:
         return False, False
     read_only = (
         state is not None
@@ -206,7 +210,7 @@ def resolve_beam_state_optimizations(
     )
     if read_only:
         logger.info("Enabled terminal read-only beam state.")
-    else:
+    elif explicit:
         logger.warning(
             "Terminal read-only beam state is unsupported by the current "
             "attention backend or cache configuration; using private state."
@@ -220,7 +224,7 @@ def resolve_beam_state_optimizations(
     )
     if replay:
         logger.info("Enabled slot-compressed recurrent+Conv beam replay.")
-    elif read_only:
+    elif read_only and explicit:
         logger.warning(
             "Packed beam replay requires a compatible recurrent state layout; "
             "only terminal writeback is skipped."

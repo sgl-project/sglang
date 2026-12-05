@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.flashinfer_backend import (
     DecodeMetadata,
     FlashInferAttnBackend,
@@ -31,12 +30,13 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 
-def flashinfer_backend_cls(base: type[FlashInferAttnBackend]):
-    if envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get():
+def flashinfer_backend_cls(model_runner: ModelRunner) -> type[FlashInferAttnBackend]:
+    if shared_context_attention.enabled(model_runner):
         return BeamSharedContextFlashInferAttnBackend
-    return base
+    return FlashInferAttnBackend
 
 
 class BeamSharedContextFlashInferAttnBackend(FlashInferAttnBackend):

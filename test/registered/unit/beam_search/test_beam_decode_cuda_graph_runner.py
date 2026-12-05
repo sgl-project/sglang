@@ -23,6 +23,7 @@ from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
     FixedWidthGraphConfig,
     FixedWidthSharedContextInput,
+    QSASharedContextInput,
     TrieLevelsInput,
 )
 from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
@@ -30,6 +31,7 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -84,7 +86,8 @@ class TestBeamGraphInputs(CustomTestCase):
             token_to_kv_pool_allocator=SimpleNamespace(state=object()),
             decode_attention_backend_str="flashinfer",
         )
-        self.assertIsNone(BeamGraphInputs.create(runner))
+        with envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(False):
+            self.assertIsNone(BeamGraphInputs.create(runner))
 
     def test_loading_refreshes_every_tensor_the_graph_reads(self):
         for trie_head in (True, False):
@@ -169,9 +172,7 @@ class TestBeamGraphInputs(CustomTestCase):
 
 class TestFixedWidthSharedContextInput(CustomTestCase):
     def test_qsa_graph_captures_the_qsa_path_and_rejects_dense_metadata(self):
-        graph = FixedWidthSharedContextInput(
-            max_rows=8, device="cpu", config=CONFIG, qsa_full_context=True
-        )
+        graph = QSASharedContextInput(beam_width=2, new_token_capacity=4)
         self.assertTrue(graph.prepare_capture_inputs(4).qsa_full_context)
         metadata = _metadata(prompt_lens=[1, 2], decode_lens=[1, 2])
         self.assertFalse(graph.can_replay(metadata, graph_size=4))

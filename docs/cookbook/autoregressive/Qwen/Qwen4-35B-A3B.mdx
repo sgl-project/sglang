@@ -129,6 +129,7 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 - **QSA indexer.** `--qsa-indexer-dtype fp8_e4m3` stores the compressed QSA indexer cache in FP8 and scores blocks with FP8 GEMMs. It requires CUDA SM90, SM100, or SM12x; the main KV cache is unaffected.
 - **GDN backends.** `--linear-attn-prefill-backend flashinfer` and `--linear-attn-decode-backend flashinfer` run the Gated DeltaNet layers on FlashInfer; `--mamba-ssm-dtype bfloat16` keeps the recurrent state in BF16.
+- **Beam search on Hopper.** Use a static CUDA KV pool with `--disable-radix-cache --disable-overlap-schedule`, without speculative decoding or context parallelism. When the request fits entirely within QSA's unpruned budget, decode skips index scoring and replays a CUDA graph if the total beam rows match a captured size. No beam optimization environment flags are required. Size the request and recurrent-state pools for the number of live beam rows.
 - **Speculative decoding.** **MTP** uses the in-checkpoint MTP head through `--speculative-algorithm NEXTN` (3 steps / top-k 1 / 4 draft tokens); **DFlash2** uses `RadixArk/Qwen4-35B-A3B-Dflash2` (`block_size=8`, `--speculative-draft-kv-cache-dtype bf16`, `--speculative-use-block-verification`); **None** runs without speculative decoding.
 
 ### 2.2 NVIDIA DGX Spark (GB10)

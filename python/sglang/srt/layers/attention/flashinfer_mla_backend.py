@@ -248,7 +248,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.skip_prefill = skip_prefill
         self.shared_context_kernel = (
             shared_context_attention.resolve_attention_kernel(model_runner)
-            if shared_context_attention.enabled()
+            if shared_context_attention.enabled(model_runner)
             else None
         )
         # The paged MLA wrappers fix the mask when they plan a batch.

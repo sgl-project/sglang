@@ -11,7 +11,7 @@ from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -90,13 +90,11 @@ class TestBeamDecodeBatchPrep(CustomTestCase):
             kv_cache_dtype=torch.bfloat16,
             model=torch.nn.Sequential(),
         )
-        no_two_batch_overlap = SimpleNamespace(
-            overlap=SimpleNamespace(enable_two_batch_overlap=False)
-        )
         with (
             envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
-            get_parallel().override(dcp_enabled=False),
-            patch("sglang.srt.runtime_context.get_exec", lambda: no_two_batch_overlap),
+            get_context().override_server_args(
+                enable_two_batch_overlap=False, dcp_size=1
+            ),
             patch(
                 "sglang.srt.beam_search.trie_output_head.get_beam_trie_config",
                 return_value=SimpleNamespace(num_codebooks=3),

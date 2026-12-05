@@ -60,6 +60,7 @@ from sglang.srt.beam_search.recurrent import (
     PackedTokBeamReplay,
     plan_packed_beam_replay,
 )
+from sglang.srt.beam_search.shared_context_attention import supports_paged_beams
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
@@ -72,16 +73,19 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
     get_platform,
-    get_schedule,
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_h2d
@@ -169,7 +173,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )
-            if envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get():
+            selection_graph = envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get()
+            if selection_graph is None:
+                selection_graph = not check_cuda_graph_backend(
+                    Phase.DECODE, Backend.DISABLED
+                )
+            if selection_graph and get_platform().is_cuda:
                 from sglang.srt.beam_search.selection_cuda_graph import (
                     TrieSelectionGraphCache,
                 )
@@ -191,16 +200,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         allocator = self.token_to_kv_pool_allocator
         if not isinstance(allocator.get_kvcache(), QSATokenToKVPool):
             return "Beam search currently requires --page-size 1 outside QSA."
-        if (
-            type(allocator) is not PagedTokenToKVPoolAllocator
-            or allocator.storage is not None
-            or allocator.state is None
-            or not get_platform().is_cuda
-            or not get_memory().disable_radix_cache
-            or get_parallel().attn_cp_size > 1
-            or get_parallel().dcp_enabled
-            or get_schedule().launches_before_result
-        ):
+        if not supports_paged_beams(allocator):
             return (
                 "QSA beam search requires a static CUDA KV pool without context "
                 "parallelism, --disable-radix-cache and --disable-overlap-schedule."

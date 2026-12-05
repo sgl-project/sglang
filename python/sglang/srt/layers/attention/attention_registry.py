@@ -128,11 +128,8 @@ def create_flashinfer_backend(runner):
         from sglang.srt.beam_search.shared_context_backend import (
             flashinfer_backend_cls,
         )
-        from sglang.srt.layers.attention.flashinfer_backend import (
-            FlashInferAttnBackend,
-        )
 
-        return flashinfer_backend_cls(FlashInferAttnBackend)(
+        return flashinfer_backend_cls(runner)(
             runner, init_new_workspace=runner.init_new_workspace
         )
     else:

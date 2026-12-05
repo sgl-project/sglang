@@ -23,11 +23,19 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_platform,
+    get_schedule,
+)
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -69,8 +77,32 @@ class BeamAttentionMetadata(msgspec.Struct):
     qsa_decode_len: int = 0
 
 
-def enabled() -> bool:
-    return envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
+def enabled(model_runner: ModelRunner) -> bool:
+    override = envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
+    if override is not None:
+        return override
+    if get_exec().deterministic.enable_deterministic_inference:
+        return False
+    config = model_runner.model_config
+    return (
+        model_runner.token_to_kv_pool_allocator.state is not None
+        or config.num_attention_layers > config.num_hidden_layers
+    )
+
+
+def supports_paged_beams(allocator: BaseTokenToKVPoolAllocator) -> bool:
+    from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+    return (
+        type(allocator) is PagedTokenToKVPoolAllocator
+        and allocator.storage is None
+        and allocator.state is not None
+        and get_platform().is_cuda
+        and get_memory().disable_radix_cache
+        and get_parallel().attn_cp_size == 1
+        and not get_parallel().dcp_enabled
+        and not get_schedule().launches_before_result
+    )
 
 
 def resolve_attention_kernel(model_runner: ModelRunner) -> Callable:
@@ -120,12 +152,6 @@ def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
-    from sglang.srt.runtime_context import (
-        get_exec,
-        get_memory,
-        get_parallel,
-        get_platform,
-    )
 
     layers = [
         layer
@@ -139,6 +165,8 @@ def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
         layer.beam_shared_relative_bias for layer in layers
     )
     if qsa:
+        if not supports_paged_beams(allocator):
+            return "the QSA pool does not support paged beam search"
         if (
             not get_platform().is_sm90
             or pool.qsa_block_topk != 512
@@ -201,7 +229,10 @@ def supports_shared_context(model_runner: ModelRunner) -> bool:
     supported = _support.get(model_runner)
     if supported is None:
         reason = _unsupported_reason(model_runner)
-        if reason is not None:
+        if (
+            reason is not None
+            and envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
+        ):
             logger.warning(
                 "SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION is set but "
                 "shared-context beam attention is unsupported (%s); "
@@ -216,7 +247,11 @@ def build_metadata(
     batch: ScheduleBatch,
     model_runner: ModelRunner,
 ) -> Optional[BeamAttentionMetadata]:
-    if batch.beam_tail is None or not batch.forward_mode.is_decode() or not enabled():
+    if (
+        batch.beam_tail is None
+        or not batch.forward_mode.is_decode()
+        or not enabled(model_runner)
+    ):
         return None
     if torch.device(batch.device).type != "cuda":
         return None
