@@ -4,8 +4,13 @@ flat bf16 workspace. Runs on any CUDA GPU from SM80: the kernel decodes the fp8
 and fp4 bytes with integer ops.
 
 Bit-exact checks: a token's output does not depend on the other tokens in the
-batch or on the call, a padded sink gives the same bits, and no valid key gives
-zeros.
+batch or on the call, and in the split kernel the paged read gives the same
+bits as attending over the same keys dequantized into a flat workspace.
+
+Batches up to ``SPLIT_TOKENS`` tokens take the split kernel, larger ones the
+one-program kernel. The two sum in different orders, so a token's bits can
+change when its batch crosses the bound; ``test_split_bound`` checks that they
+agree to rounding there and reports how many tokens' bits changed.
 """
 
 import unittest
@@ -13,7 +18,10 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-from sglang.kernels.ops.attention.dsv4.triton_sparse_mla import triton_sparse_mla
+from sglang.kernels.ops.attention.dsv4.triton_sparse_mla import (
+    SPLIT_TOKENS,
+    triton_sparse_mla,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
 from sglang.test.test_utils import CustomTestCase
@@ -78,7 +86,7 @@ class TestTritonSparseMla(CustomTestCase):
         cache, keys = _cache(KVLayout.V41, 3, g)
         extras = {layout: _cache(layout, 5, g) for layout in _FORMATS}
         for heads in (16, 64):
-            for tokens in (1, 9, 90):
+            for tokens in (1, 9, SPLIT_TOKENS + 42):
                 for extra in (None, KVLayout.V41_FP4, KVLayout.V41):
                     with self.subTest(heads=heads, tokens=tokens, extra=extra):
                         q = torch.randn(
@@ -106,7 +114,7 @@ class TestTritonSparseMla(CustomTestCase):
         kv = (torch.randn(3000, 1, 512, generator=g, device="cuda") * 0.1).to(
             torch.bfloat16
         )
-        for tokens in (9, 49):
+        for tokens in (9, SPLIT_TOKENS + 1):
             with self.subTest(tokens=tokens):
                 q = torch.randn(tokens, 16, 512, generator=g, device="cuda").to(
                     torch.bfloat16
@@ -119,16 +127,17 @@ class TestTritonSparseMla(CustomTestCase):
 
     def test_paged_and_flat_reads(self):
         # Decode reads the paged cache and sparse prefill a dequantized
-        # workspace. The in-kernel decode gives exactly the dequantized keys, but
-        # the outputs agree to rounding only: Triton lays the dot operands out
-        # with kWidth 4 when the keys come from byte loads and kWidth 2 when they
-        # are bf16 loads, so the 512-long q.k sums group their terms differently
-        # across MMA steps; the outputs then differ by fp32 rounding only (a few
-        # bf16 ulps).
+        # workspace. The in-kernel decode gives exactly the dequantized keys, so
+        # the split kernel (the same dot operand layout either way) gives the
+        # same bits. The unsplit kernel does not promise that: Triton lays the
+        # dot operands out with kWidth 4 when the keys come from byte loads and
+        # kWidth 2 when they are bf16 loads, so the 512-long q.k sums group
+        # their terms differently across MMA steps; the outputs then differ by
+        # fp32 rounding only (a few bf16 ulps).
         g = torch.Generator(device="cuda").manual_seed(2)
         for layout in _FORMATS:
             cache, keys = _cache(layout, 4, g)
-            for tokens in (5, 51):
+            for tokens in (5, SPLIT_TOKENS + 3):
                 with self.subTest(layout=layout, tokens=tokens):
                     q = torch.randn(tokens, 16, 512, generator=g, device="cuda").to(
                         torch.bfloat16
@@ -139,14 +148,17 @@ class TestTritonSparseMla(CustomTestCase):
                     flat = triton_sparse_mla(
                         q, keys.contiguous(), idx, lens, sink, SCALE
                     )
-                    torch.testing.assert_close(paged, flat, rtol=2**-6, atol=1e-4)
+                    if tokens <= SPLIT_TOKENS:
+                        self.assertTrue(torch.equal(paged, flat))
+                    else:
+                        torch.testing.assert_close(paged, flat, rtol=2**-6, atol=1e-4)
 
     def test_batch_isolation(self):
-        # Each program computes one token alone, in a fixed key order.
+        # Each path computes a token alone; the split path's chunk order is fixed.
         g = torch.Generator(device="cuda").manual_seed(3)
         cache, keys = _cache(KVLayout.V41, 3, g)
         ecache, ekeys = _cache(KVLayout.V41_FP4, 5, g)
-        for tokens, subset in ((48, 7), (100, 60)):
+        for tokens, subset in ((SPLIT_TOKENS, 7), (SPLIT_TOKENS + 52, 60)):
             with self.subTest(tokens=tokens):
                 q = torch.randn(tokens, 16, 512, generator=g, device="cuda").to(
                     torch.bfloat16
@@ -173,6 +185,39 @@ class TestTritonSparseMla(CustomTestCase):
                 rows = torch.randperm(tokens, generator=g, device="cuda")[:subset]
                 self.assertTrue(torch.equal(run(rows), everything[rows]))
 
+    def test_split_bound(self):
+        # The same tokens in a batch of SPLIT_TOKENS (split kernel) and of
+        # SPLIT_TOKENS + 1 (one program per token): the two paths sum the keys
+        # in a different order, so their bits may differ. They must agree to
+        # rounding; the count of tokens whose bits changed is printed.
+        g = torch.Generator(device="cuda").manual_seed(6)
+        cache, keys = _cache(KVLayout.V41, 3, g)
+        ecache, ekeys = _cache(KVLayout.V41_FP4, 5, g)
+        tokens = SPLIT_TOKENS + 1
+        q = torch.randn(tokens, 16, 512, generator=g, device="cuda").to(torch.bfloat16)
+        sink = torch.randn(16, generator=g, device="cuda")
+        idx, lens = _indices(tokens, 192, keys.shape[0], g)
+        eidx, elens = _indices(tokens, 512, ekeys.shape[0], g)
+
+        def run(rows):
+            return triton_sparse_mla(
+                q[rows],
+                cache,
+                idx[rows],
+                lens[rows],
+                sink,
+                SCALE,
+                extra_kv=ecache,
+                extra_indices=eidx[rows],
+                extra_topk_length=elens[rows],
+            )
+
+        split = run(slice(0, SPLIT_TOKENS))
+        unsplit = run(slice(None))[:SPLIT_TOKENS]
+        _assert_close(self, split, unsplit.float())
+        changed = (split != unsplit).flatten(1).any(dim=1).sum().item()
+        print(f"split bound: {changed} of {SPLIT_TOKENS} tokens' bits changed")
+
     def test_padded_sink_and_heads(self):
         # A sink padded past the query heads (the DSpark draft's) is read up to H.
         g = torch.Generator(device="cuda").manual_seed(4)
@@ -187,7 +232,7 @@ class TestTritonSparseMla(CustomTestCase):
     def test_no_key_gives_zeros(self):
         g = torch.Generator(device="cuda").manual_seed(5)
         cache, _ = _cache(KVLayout.V41, 1, g)
-        for tokens in (2, 49):
+        for tokens in (2, SPLIT_TOKENS + 1):
             with self.subTest(tokens=tokens):
                 q = torch.randn(tokens, 16, 512, generator=g, device="cuda").to(
                     torch.bfloat16
