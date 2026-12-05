@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.runtime_context import derive_attn_tp_size
 from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
 
 
@@ -150,8 +151,18 @@ async def warmup(prefill_url, decode_url, timeout, api_key=None, admin_api_key=N
                     # Plain-TP MLA stripes logical pages across attention TP.
                     # Other supported shard layouts already have their width
                     # covered by the CP factor below.
-                    kv_shard_size = prefill.get("attn_tp_size")
-                    if type(kv_shard_size) is not int or kv_shard_size < 1:
+                    tp_size = prefill.get("tp_size")
+                    attn_dp_size = prefill.get("attn_dp_size", 1)
+                    if type(tp_size) is not int or type(attn_dp_size) is not int:
+                        raise RuntimeError(
+                            "prefill reported an invalid topology for KV-sharded warmup"
+                        )
+                    kv_shard_size = derive_attn_tp_size(
+                        tp_size=tp_size,
+                        attn_cp_size=cp_size,
+                        attn_dp_size=attn_dp_size,
+                    )
+                    if kv_shard_size < 1:
                         raise RuntimeError(
                             "prefill reported an invalid attention TP size for "
                             "KV-sharded warmup"

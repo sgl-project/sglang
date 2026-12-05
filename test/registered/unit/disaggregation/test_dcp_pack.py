@@ -93,7 +93,8 @@ class TestMooncakeWarmupDcpCoverage(CustomTestCase):
         prefill = {
             "page_size": 64,
             "attn_cp_size": 1,
-            "attn_tp_size": 4,
+            "attn_dp_size": 1,
+            "tp_size": 4,
             "attention_backend": "trtllm_mla",
             "enable_kv_cache_sharding": True,
             "disaggregation_bootstrap_port": 8998,
