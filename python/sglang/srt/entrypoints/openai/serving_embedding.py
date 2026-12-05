@@ -166,9 +166,27 @@ class OpenAIServingEmbedding(OpenAIServingBase):
                 "embed_override_token_id requires embed_overrides to be provided"
             )
 
+        input_ids = prompt_kwargs.get("input_ids")
+        single_input = isinstance(prompt_kwargs.get("text"), str) or (
+            isinstance(input_ids, list) and input_ids and isinstance(input_ids[0], int)
+        )
+        # Count rows before conversion: the converter cannot tell a batch whose
+        # first row is empty from a single input's vectors.
+        if (
+            single_input
+            and request.embed_overrides
+            and len(request.embed_overrides) != 1
+        ):
+            raise ValueError(
+                "A single input requires exactly one embed_overrides entry, "
+                f"got {len(request.embed_overrides)}"
+            )
+
         # Convert float lists to tensors; position resolution is deferred
         # to the tokenizer manager (after tokenization for text inputs).
         embed_overrides = convert_embeds_to_tensors(request.embed_overrides)
+        if single_input and embed_overrides:
+            embed_overrides = embed_overrides[0]
 
         adapted_request = EmbeddingReqInput(
             **prompt_kwargs,
