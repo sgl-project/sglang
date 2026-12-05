@@ -385,6 +385,10 @@ class Req(ReqDllmMixin):
         self.dllm_initialized: bool = False
 
         self.session = session
+        # Streaming turns: also publish the session's KV (SessionParams.publish).
+        self.publish_session_kv = False
+        # A fork's ids start with a streaming session's context it did not send.
+        self.forked_from_session = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
@@ -921,6 +925,8 @@ class Req(ReqDllmMixin):
             self.mm_video_tokens += video_tokens
         if self.session is not None:
             self._extend_session_image_inputs(image_inputs)
+        elif self.forked_from_session:
+            self._append_mm_after_context(image_inputs)
         elif self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
         else:
@@ -948,6 +954,7 @@ class Req(ReqDllmMixin):
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
+            or self.forked_from_session
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
@@ -990,6 +997,12 @@ class Req(ReqDllmMixin):
         self._session_mm_items.extend(image_inputs.mm_items)
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
+        self._append_mm_after_context(image_inputs)
+
+    def _append_mm_after_context(self, image_inputs):
+        """Append media that follow context this request did not send (a
+        session's history, or the cut a fork continues from): the position table
+        and per-token modalities continue the context's instead of restarting."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
@@ -1017,6 +1030,14 @@ class Req(ReqDllmMixin):
             positions = torch.cat(
                 [prefix, text_positions, positions + next_position + text_len], dim=1
             )
+        modalities = image_inputs.token_modalities
+        if modalities is not None:
+            prefix_len = len(self.origin_input_ids) - len(modalities)
+            kept = []
+            if self.multimodal_inputs is not None:
+                kept = list(self.multimodal_inputs.token_modalities or [])[:prefix_len]
+            # The context's text, including a reply it carries, is modality 0.
+            modalities = kept + [0] * (prefix_len - len(kept)) + list(modalities)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1024,7 +1045,11 @@ class Req(ReqDllmMixin):
             # Use the full table above, or let the scheduler compute missing positions.
             self.multimodal_inputs.mrope_positions = None
             self.multimodal_inputs.mrope_position_delta = None
+            # Rebuilt above; merging in place would extend the parent's list.
+            self.multimodal_inputs.token_modalities = None
             self.multimodal_inputs.merge(image_inputs)
+        if modalities is not None:
+            self.multimodal_inputs.token_modalities = modalities
 
         self.multimodal_inputs.mrope_position_delta_repeated_cache = None
         self.multimodal_inputs.mrope_position_delta_device_cache = None
@@ -1033,6 +1058,61 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs.mrope_position_delta = (
                 positions.max() + 1 - positions.shape[1]
             ).reshape(1, 1)
+
+    def multimodal_inputs_through(
+        self, *, end: int, fork_len: int
+    ) -> Optional[MultimodalInputs]:
+        """The media of this request's context before token ``end``, for a
+        request forked there whose ids are ``fork_len`` long. The fork owns the
+        container, its items and its per-token metadata and shares only the
+        feature tensors, so neither side's release or later appends reach the
+        other. ``end`` must not fall inside a media item."""
+        mm = self.multimodal_inputs
+        if mm is None:
+            return None
+        items = []
+        for item in mm.mm_items:
+            kept = self._mm_item_through(item=item, end=end)
+            if kept is not None:
+                items.append(kept)
+        view = dataclasses.replace(mm, mm_items=items)
+        view.mrope_position_delta_repeated_cache = None
+        view.mrope_position_delta_device_cache = None
+        # Per-token metadata past ``end`` is the session's, and a sessionless
+        # request gets no session tail fill: cover the fork's own ids as text.
+        if mm.mrope_positions is not None:
+            kept = mm.mrope_positions[:, :end]
+            next_position = kept.max() + 1 if kept.numel() else 0
+            text = (
+                torch.arange(
+                    fork_len - kept.shape[1], dtype=kept.dtype, device=kept.device
+                ).expand(3, -1)
+                + next_position
+            )
+            view.mrope_positions = torch.cat([kept, text], dim=1)
+            view.mrope_position_delta = (
+                view.mrope_positions.max() + 1 - fork_len
+            ).reshape(1, 1)
+        if mm.token_modalities is not None:
+            kept = list(mm.token_modalities[:end])
+            view.token_modalities = kept + [0] * (fork_len - len(kept))
+        return view
+
+    def _mm_item_through(
+        self, *, item: MultimodalDataItem, end: int
+    ) -> Optional[MultimodalDataItem]:
+        """``item`` as a fork at ``end`` holds it, or None when it lies past ``end``."""
+        if item.offsets and item.offsets[0][0] >= end:
+            return None
+        if item.offsets and item.offsets[-1][1] >= end:
+            raise ValueError(f"A fork cannot start inside a media item (token {end}).")
+        if item.has_cuda_ipc_proxy():
+            raise ValueError(
+                "A fork cannot share media still held by a transport proxy."
+            )
+        kept = copy.copy(item)
+        kept.model_specific_data = dict(item.model_specific_data)
+        return kept
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""

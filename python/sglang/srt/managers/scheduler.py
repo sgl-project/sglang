@@ -84,6 +84,7 @@ import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
 from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
@@ -1518,7 +1519,13 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
-        self.session_controller = SessionController(self.tree_cache)
+        self.session_controller = SessionController(
+            self.tree_cache,
+            # A streaming turn starts off the page grid, so publishing it needs any
+            # recurrent state saved at an exact depth there.
+            kv_publish_supported=not self.is_hybrid_ssm
+            or tracks_exact_state_depth(self.model_config),
+        )
         self.forward_sleep_time = None
 
     def init_pause_state(self):
@@ -3762,7 +3769,7 @@ class Scheduler(
                 req_factory=partial(self._create_generation_req, recv_req),
                 dllm_config=self.dllm_config,
             )
-            if self.enable_session_radix_cache:
+            if self.enable_session_radix_cache and req.session is not None:
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )

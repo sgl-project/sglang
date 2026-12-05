@@ -34,6 +34,13 @@ def _get_linear_attn_registry_result(model_config: ModelConfig) -> Any:
     return model_config.linear_attn_registry_result
 
 
+def tracks_exact_state_depth(model_config: ModelConfig) -> bool:
+    """Whether the model's linear-attention backend can save its state at an
+    exact depth off the chunk grid (`exact_track_seqlen`): Inkling's short-conv
+    backend, which `attention_registry` picks for every Inkling config."""
+    return isinstance(model_config.hf_config, (InklingModelConfig, InklingMMConfig))
+
+
 def hybrid_lightning_config(model_config: ModelConfig):
     config = model_config.hf_config
     if isinstance(config, BailingHybridConfig) and not config.use_kda:

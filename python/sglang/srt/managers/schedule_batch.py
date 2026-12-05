@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
 from sglang.srt.beam_search.batch_tail import (
     BeamTail,
     append_beam_tail,
@@ -366,6 +367,26 @@ def prefill_checkpoint_boundary(
     if extend_len < checkpoint_grid:
         return None
     return prefix_len + extend_len // checkpoint_grid * checkpoint_grid
+
+
+def _advance_state_tracking(
+    *,
+    req_to_token_pool: ReqToTokenPool,
+    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+    req: Req,
+    boundary: int,
+    track_position: int,
+) -> None:
+    kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).advance(
+        req,
+        tracking=TrackingAdvance(
+            boundary=boundary,
+            last_position=track_position,
+            next_position=track_position
+            if get_exec().mamba.enable_mamba_extra_buffer_lazy
+            else req_to_token_pool.get_mamba_ping_pong_other_idx(track_position),
+        ),
+    )
 
 
 def branch_checkpoint(
@@ -1151,6 +1172,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         prefix_len = req.prefix_len
         seq_end = req.extend_end
+        if req.publish_session_kv and prefix_len % checkpoint_grid != 0:
+            return self._streaming_turn_track_entry(
+                req=req,
+                checkpoint_grid=checkpoint_grid,
+                state_chunk_size=state_chunk_size,
+            )
         if get_parallel().dcp_enabled:
             # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
             # absolute page depth only when the kernel produced an h snapshot.
@@ -1203,25 +1230,44 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
-            kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).advance(
-                req,
-                tracking=TrackingAdvance(
-                    boundary=mamba_track_seqlen_aligned,
-                    last_position=track_position,
-                    next_position=track_position
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
-                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
-                        track_position
-                    ),
-                ),
+            _advance_state_tracking(
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                req=req,
+                boundary=mamba_track_seqlen_aligned,
+                track_position=track_position,
             )
 
         return _MambaRadixCacheV2TrackEntry(
             track_mask=mask,
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
+        )
+
+    def _streaming_turn_track_entry(
+        self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
+    ) -> _MambaRadixCacheV2TrackEntry:
+        """A streaming turn resumes where the last one ended, off the page grid,
+        so a checkpoint counted from its prefix names no radix page. Track the
+        last page boundary the extend crosses instead, at an exact depth
+        (`exact_track_seqlen`); the conv state there must lie inside the extend."""
+        boundary = req.extend_end // checkpoint_grid * checkpoint_grid
+        track_position = req.kv.mamba_next_track_idx
+        if boundary - req.prefix_len < state_chunk_size:
+            return _MambaRadixCacheV2TrackEntry(
+                track_mask=False, track_position=track_position, track_seqlen=-1
+            )
+        _advance_state_tracking(
+            req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            req=req,
+            boundary=boundary,
+            track_position=track_position,
+        )
+        return _MambaRadixCacheV2TrackEntry(
+            track_mask=True,
+            track_position=track_position,
+            track_seqlen=exact_track_seqlen(boundary),
         )
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
