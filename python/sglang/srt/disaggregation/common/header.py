@@ -78,9 +78,6 @@ class WireCodec:
     ):
         self.transport = transport
         self.versions = versions
-        self._decoders = {
-            key: msgspec.msgpack.Decoder(body) for key, body in bodies.items()
-        }
         # Every (Header Ver, Transport Ver) a header may carry, built once so decode
         # neither checks ranges nor allocates a WireVersion per message. Header Ver 0
         # is legacy, which never carries a header.
@@ -94,26 +91,26 @@ class WireCodec:
         }
         # The header bytes of each (body struct, version) pair, packed once;
         # a body is only sent in a version whose Transport Ver defines it.
-        self._headers = {
-            (body, version): _HEADER.pack(
-                WIRE_MARKER,
-                version.header_ver,
-                transport,
-                msg_type,
-                version.transport_ver,
-                0,
-            )
-            for (msg_type, transport_ver), body in bodies.items()
-            for version in self._accepted.values()
-            if version.transport_ver == transport_ver
-        }
+        self._headers: Dict[Tuple[Type[msgspec.Struct], WireVersion], bytes] = {}
         # Decode's one lookup: every header this codec accepts, less the
         # marker byte (is_hv1 checks it), to its version and body decoder.
         # A header that passes every check in _reject is exactly one of these.
-        self._by_header = {
-            header[1:]: (version, self._decoders[(header[3], version.transport_ver)])
-            for (_, version), header in self._headers.items()
-        }
+        self._by_header: Dict[bytes, Tuple[WireVersion, msgspec.msgpack.Decoder]] = {}
+        for (msg_type, transport_ver), body in bodies.items():
+            decoder = msgspec.msgpack.Decoder(body)
+            for version in self._accepted.values():
+                if version.transport_ver != transport_ver:
+                    continue
+                header = _HEADER.pack(
+                    WIRE_MARKER,
+                    version.header_ver,
+                    transport,
+                    msg_type,
+                    version.transport_ver,
+                    0,
+                )
+                self._headers[(body, version)] = header
+                self._by_header[header[1:]] = (version, decoder)
 
     def encode(
         self,
