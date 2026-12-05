@@ -13,6 +13,8 @@ def validate_npugraph_ex_config(*, enable_compile, graph_enabled, world_size):
         return
     if not enable_compile:
         raise ValueError("statickernel requires --enable-torch-compile")
+    if envs.SGLANG_NPU_USE_INDUCTOR.get():
+        raise ValueError("statickernel requires the npugraph_ex backend")
     if not graph_enabled:
         raise ValueError("statickernel requires decode NPU graph capture")
     if world_size > 1 and "LOCAL_WORLD_SIZE" not in os.environ:

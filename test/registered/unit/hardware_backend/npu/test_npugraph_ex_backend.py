@@ -20,6 +20,7 @@ class TestNpugraphExBackend(unittest.TestCase):
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
         os.environ.pop("SGLANG_NPU_ENABLE_STATIC_KERNEL", None)
+        os.environ.pop("SGLANG_NPU_USE_INDUCTOR", None)
         self.config = types.SimpleNamespace()
         self.backend = object()
         self.package = types.ModuleType("npugraph_ex")
@@ -47,6 +48,54 @@ class TestNpugraphExBackend(unittest.TestCase):
 
     def options(self):
         return self.config_module._process_kwargs_options.call_args.args[1]
+
+    def test_decode_capture_compile_backend(self):
+        from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend
+
+        prepare = npu_cudagraph_backend.NPUCudaGraphBackend.prepare_capture_forward
+        model = torch.nn.Identity()
+        package = types.ModuleType("torch_npu")
+        package.__path__ = []
+        with (
+            mock.patch.object(torch, "compile") as compile_fn,
+            mock.patch.object(npu_cudagraph_backend, "get_compiler_backend") as default,
+            mock.patch.dict(
+                sys.modules, {"torch_npu": package, "torch_npu._inductor": None}
+            ),
+        ):
+            with prepare(None, model, True):
+                default.assert_called_once_with("npugraph_ex")
+                self.assertIs(
+                    compile_fn.call_args.kwargs["backend"], default.return_value
+                )
+
+            os.environ["SGLANG_NPU_USE_INDUCTOR"] = "1"
+            compile_fn.reset_mock()
+            with prepare(None, model, False) as forward:
+                self.assertEqual(forward, model.forward)
+            compile_fn.assert_not_called()
+            with self.assertRaises(ModuleNotFoundError), prepare(None, model, True):
+                pass
+
+            with mock.patch.dict(
+                sys.modules,
+                {"torch_npu._inductor": types.ModuleType("torch_npu._inductor")},
+            ):
+                with prepare(None, model, True) as forward:
+                    self.assertIs(forward, compile_fn.return_value)
+                self.assertEqual(
+                    compile_fn.call_args.kwargs,
+                    dict(fullgraph=False, dynamic=False, backend="inductor"),
+                )
+            self.assertEqual(default.call_count, 1)
+
+    def test_statickernel_rejects_inductor(self):
+        os.environ["SGLANG_NPU_ENABLE_STATIC_KERNEL"] = "1"
+        os.environ["SGLANG_NPU_USE_INDUCTOR"] = "1"
+        with self.assertRaisesRegex(ValueError, "npugraph_ex"):
+            backend_module.validate_npugraph_ex_config(
+                enable_compile=True, graph_enabled=True, world_size=1
+            )
 
     def test_backend_options(self):
         """The option set handed to npugraph_ex, with and without statickernel."""
