@@ -3091,8 +3091,8 @@ class KVCacheConfigurator:
                     NPUMLATokenToKVPool,
                 )
 
-                return NPUMLATokenToKVPool
-            if _is_npu:
+                pool_cls = NPUMLATokenToKVPool
+            elif _is_npu:
                 # The in-tree DSA leaf stores fp8+scale index keys in a uint8
                 # facade sized for 64-token pages; the Ascend indexer kernels
                 # need the NPU DSA buffer layout instead.
@@ -3100,8 +3100,18 @@ class KVCacheConfigurator:
                     NPUDSATokenToKVPool,
                 )
 
-                return NPUDSATokenToKVPool
-            return dsa_pool_class
+                pool_cls = NPUDSATokenToKVPool
+            else:
+                return dsa_pool_class
+
+            from sglang.srt.mem_cache.kv_cache_dtype import resolve_indexer_quant_mode
+
+            mode = resolve_indexer_quant_mode(
+                self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
+            )
+            if mode is not None:
+                return partial(pool_cls, indexer_quant_mode=mode)
+            return pool_cls
         if _is_npu:
             self._reject_registered_kv_cache_dtype(pool="the NPU KV pool")
             if self.use_mla_backend:

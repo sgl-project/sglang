@@ -23,6 +23,39 @@ register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 class TestNPUIndexerLayerLayout(CustomTestCase):
+    def test_hybrid_mxfp4_reaches_npu_leaf(self):
+        config = SimpleNamespace(
+            use_mla_backend=True,
+            kv_cache_dtype=torch.bfloat16,
+            server_args=SimpleNamespace(indexer_kv_cache_dtype="mxfp4"),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+            ),
+        )
+        with (
+            patch.object(kcc, "_is_npu", True),
+            patch.object(
+                kcc, "get_parallel",
+                return_value=SimpleNamespace(enable_dsa_cache_layer_split=False),
+            ),
+            patch.object(memory_pool_npu.NPUMLATokenToKVPool, "__init__", return_value=None) as init,
+        ):
+            leaf = kcc.KVCacheConfigurator._hybrid_full_attention_pool_class(
+                config, mha_pool_class=None, mla_pool_class=None, dsa_pool_class=None
+            )
+            leaf(
+                size=128, page_size=128, kv_lora_rank=512, dtype=torch.bfloat16,
+                qk_rope_head_dim=64, layer_num=1, device="cpu", index_head_dim=128,
+                enable_memory_saver=False,
+            )
+        self.assertEqual(init.call_args.kwargs["dtype"], torch.bfloat16)
+        self.assertEqual(
+            init.call_args.kwargs["indexer_quant_mode"],
+            resolve_indexer_quant_mode("mxfp4", torch.bfloat16),
+        )
+
     def test_non_arch35_dsa_pool_uses_only_active_indexer_layers(self):
         """Shared layers must not consume indexer slots on non-arch35 NPU."""
         configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
@@ -103,6 +136,7 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
         configurator = pc.DefaultPoolConfigurator.__new__(pc.DefaultPoolConfigurator)
         cases = [
             (None, torch.bfloat16, 1, 256),
+            ("mxfp4", torch.bfloat16, 1, 68),
             (None, torch.bfloat16, 4, 64),
             ("int8", torch.bfloat16, 1, 130),
             (None, torch.float8_e4m3fn, 1, 132),
