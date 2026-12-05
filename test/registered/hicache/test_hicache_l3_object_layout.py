@@ -68,6 +68,7 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         store.mla_suffix = mla_suffix
         store.mha_suffix = "0"
         store.is_mla_backend = True
+        store.storage_config = SimpleNamespace(is_rank_replicated=True)
         store.pp_rank = pp_rank
         store.pp_size = pp_size
         store.dcp_size = 1
@@ -294,6 +295,7 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
             registered=(PoolName.INDEXER,),
         )
         store.is_mla_backend = mla
+        store.storage_config.is_rank_replicated = mla
         return store
 
     def _merged(self, *stores):

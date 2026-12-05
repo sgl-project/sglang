@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     MetadataCache,
     PoolName,
     PoolTransfer,
+    pool_is_rank_keyed,
 )
 from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
@@ -133,7 +134,6 @@ class HiCacheFastFile(HiCacheFile):
                 float(setting(extra_config, "metadata_ttl", _DEFAULT_METADATA_TTL_S))
             )
         self.enable_storage_metrics = storage_config.enable_storage_metrics
-        self._is_rank_replicated = storage_config.is_mla_model
         self._tp_size = storage_config.tp_size
         self._vector_io_supported = hasattr(os, "readv") and hasattr(os, "writev")
         self._iov_max = self._get_iov_max() if self._vector_io_supported else 1
@@ -152,7 +152,7 @@ class HiCacheFastFile(HiCacheFile):
             self.file_path,
             self.config_suffix,
             tp_rank=storage_config.tp_rank,
-            is_mla_model=storage_config.is_mla_model,
+            is_rank_replicated=storage_config.is_rank_replicated,
             extra_config=extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None
@@ -183,7 +183,9 @@ class HiCacheFastFile(HiCacheFile):
         mem_pool_host: Optional[HostKVCache],
     ) -> str:
         """Exact, filesystem-safe namespace for one model and cache layout."""
-        storage_rank = 0 if storage_config.is_mla_model else storage_config.tp_rank
+        storage_rank = (
+            0 if storage_config.is_rank_replicated else storage_config.tp_rank
+        )
         fields: list[Any] = [
             cls._NAMESPACE_FORMAT_VERSION,
             storage_config.model_name or "",
@@ -253,14 +255,12 @@ class HiCacheFastFile(HiCacheFile):
                 "a partially evicted page only shrinks the usable prefix.",
                 host_pool_name,
             )
-        rank_sharded = host_pool_name == PoolName.MAMBA
-        if not rank_sharded:
-            from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
-
-            rank_sharded = isinstance(host_pool, MHATokenToKVPoolHost)
-        # MLA ranks share one namespace without a TP rank in the key suffix, so
-        # rank-sharded sidecars from different ranks would overwrite each other.
-        if self._is_rank_replicated and self._tp_size > 1 and rank_sharded:
+        # Only TP rank 0 tracks and evicts files in a rank-replicated namespace.
+        if (
+            self._storage_config.is_rank_replicated
+            and self._tp_size > 1
+            and pool_is_rank_keyed(host_pool_name, host_pool, self._storage_config)
+        ):
             raise ValueError(
                 "HiCacheFastFile does not support rank-sharded Mamba or MHA side "
                 "pools with a rank-replicated KV namespace at TP > 1; use a backend "

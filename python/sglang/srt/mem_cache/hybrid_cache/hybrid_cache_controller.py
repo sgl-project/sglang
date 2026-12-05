@@ -40,11 +40,11 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
     count_pool_hits,
     merge_source_transfers,
+    pool_is_rank_keyed,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
-from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2181,29 +2181,15 @@ class HybridCacheController(BaseHiCacheController):
     def should_backup(self, transfer: PoolTransfer) -> bool:
         if not self.backup_skip:
             return True
-
-        # Kimi-K3 Mamba/KDA state is TP-sharded even when the primary MLA KV
-        # pool is replicated.
-        if transfer.name == PoolName.MAMBA:
-            return True
-
-        # Mooncake (and a backend that says so) gives MHA draft and draft-SWA
-        # objects rank-specific keys. MLA/DeepSeek-V4 draft pools remain
-        # TP0-only.
-        rank_keyed = (
-            self.storage_backend_type == "mooncake"
+        entry = self.mem_pool_host.entry_map.get(transfer.name)
+        host_pool = None if entry is None else entry.host_pool
+        if not pool_is_rank_keyed(transfer.name, host_pool, self.storage_config):
+            return False
+        # Every backend keys Mamba by rank; other rank-local pools only on opt-in.
+        return (
+            transfer.name == PoolName.MAMBA
             or self.storage_backend.rank_keyed_mha_drafts is True
         )
-        if rank_keyed and transfer.name in (
-            PoolName.DRAFT,
-            PoolName.DRAFT_SWA,
-        ):
-            entry = self.mem_pool_host.entry_map.get(transfer.name)
-            return entry is not None and isinstance(
-                entry.host_pool, MHATokenToKVPoolHost
-            )
-
-        return False
 
     def backup_thread_func(self):
         """Back up rank-sharded sidecars on every TP rank.
