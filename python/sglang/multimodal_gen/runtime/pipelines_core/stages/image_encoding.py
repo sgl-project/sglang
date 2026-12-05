@@ -673,9 +673,15 @@ class LTX2ImageEncodingStage(PipelineStage):
                     self.vae.enable_tiling()
             except Exception:
                 pass
-            previous_tiling = getattr(self.vae, "use_tiling", None)
-            if not tiling and previous_tiling:
-                self.vae.use_tiling = False
+            # LTX-2 checks spatial tiling and framewise (temporal) encoding separately
+            previous_flags = {
+                flag: getattr(self.vae, flag)
+                for flag in ("use_tiling", "use_framewise_encoding")
+                if hasattr(self.vae, flag)
+            }
+            if not tiling:
+                for flag in previous_flags:
+                    setattr(self.vae, flag, False)
             should_cast_vae = not vae_autocast_enabled
             if not vae_autocast_enabled:
                 video_condition = video_condition.to(vae_dtype)
@@ -685,8 +691,8 @@ class LTX2ImageEncodingStage(PipelineStage):
                 ) as vae:
                     latent_dist = vae.encode(video_condition)
             finally:
-                if previous_tiling is not None:
-                    self.vae.use_tiling = previous_tiling
+                for flag, value in previous_flags.items():
+                    setattr(self.vae, flag, value)
             if isinstance(latent_dist, AutoencoderKLOutput):
                 latent_dist = latent_dist.latent_dist
 
