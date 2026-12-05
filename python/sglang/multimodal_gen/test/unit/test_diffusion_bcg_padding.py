@@ -135,6 +135,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda _: None,
                 ),
@@ -152,7 +153,10 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
             (
                 "lossless",
                 SimpleNamespace(
-                    name="test fusion", mount=lambda _: False, unmount=lambda _: None
+                    name="test fusion",
+                    marker_attr="_test_fusion",
+                    mount=lambda _: False,
+                    unmount=lambda _: None,
                 ),
             ),
         )
@@ -170,6 +174,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda t: unmounted.append(t),
                 ),
@@ -195,6 +200,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="equivalent fusion",
+                    marker_attr="_equivalent_fusion",
                     mount=lambda _: mounted.append("equivalent") or True,
                     unmount=lambda _: None,
                 ),
@@ -203,6 +209,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "high",
                 SimpleNamespace(
                     name="approximate fusion",
+                    marker_attr="_approximate_fusion",
                     mount=lambda _: mounted.append("approximate") or True,
                     unmount=lambda _: None,
                 ),

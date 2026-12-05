@@ -27,7 +27,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 maybe_stub_sgl_kernel()
 
@@ -62,6 +62,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 
