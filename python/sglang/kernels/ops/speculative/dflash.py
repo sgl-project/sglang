@@ -7,6 +7,8 @@ import triton.language as tl
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 _is_nvidia_cuda = torch.version.cuda is not None
+DFLASH2_SELECTOR_TOP_K = 16
+DFLASH2_SELECTOR_STATE_RANK = 128
 
 
 @cache_once
@@ -530,10 +532,11 @@ def selector_walk_triton(
     if (
         _is_nvidia_cuda
         and scores.is_cuda
-        and top_k == 16
+        and top_k == DFLASH2_SELECTOR_TOP_K
         and batch > 0
         and slots > 0
-        and scores.shape == (batch, slots, 16, 16)
+        and scores.shape
+        == (batch, slots, DFLASH2_SELECTOR_TOP_K, DFLASH2_SELECTOR_TOP_K)
         and candidate_ids.dtype == torch.int64
         and scores.dtype == torch.float32
         and uniforms.dtype == torch.float32

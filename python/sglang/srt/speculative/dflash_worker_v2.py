@@ -190,6 +190,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FusedKVMaterializeHelper = None
+_NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES = 256
 
 
 def _get_fused_kv_materialize_helper():
@@ -995,10 +996,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
             return torch.full((), int(count), dtype=torch.int32, device=dev)
         key = (dev, int(count))
-        buf = self._num_token_non_padded_cache.get(key)
+        cache = self._num_token_non_padded_cache
+        buf = cache.get(key)
         if buf is None:
+            if len(cache) >= _NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES:
+                del cache[next(iter(cache))]
             buf = torch.full((), int(count), dtype=torch.int32, device=dev)
-            self._num_token_non_padded_cache[key] = buf
+            cache[key] = buf
         return buf
 
     @property

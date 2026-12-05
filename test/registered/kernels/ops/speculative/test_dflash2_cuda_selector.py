@@ -130,14 +130,17 @@ def test_dflash2_cuda_selector_files_parse_and_have_guards():
     ast.parse(ops_src)
     assert "def dflash2_score_edges_cuda(" in ops_src
     assert "_is_nvidia_cuda" in ops_src
+    assert "DFLASH2_SELECTOR_TOP_K = 16" in ops_src
+    assert "DFLASH2_SELECTOR_STATE_RANK = 128" in ops_src
     assert ".view(torch.uint8)" in ops_src
-    assert "top_k == 16" in ops_src
+    assert "top_k == DFLASH2_SELECTOR_TOP_K" in ops_src
 
     mod_src = (REPO_ROOT / "python/sglang/srt/models/dflash.py").read_text(
         encoding="utf-8"
     )
     ast.parse(mod_src)
-    assert "hidden.shape[-1] == 128" in mod_src
+    assert "hidden.shape[-1] == DFLASH2_SELECTOR_STATE_RANK" in mod_src
+    assert "_UNPACKED_MERGE_MAX_COLS = 512" in mod_src
     assert "_is_cuda" in mod_src
     assert "isinstance(self.lm_head, nn.Embedding)" in mod_src
 
@@ -146,6 +149,7 @@ def test_dflash2_cuda_selector_files_parse_and_have_guards():
     ).read_text(encoding="utf-8")
     ast.parse(worker_src)
     assert "def _get_num_token_non_padded(" in worker_src
+    assert "_NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES = 256" in worker_src
     assert "dev = torch.device(device)" in worker_src
     assert "is_current_stream_capturing()" in worker_src
     # Preserve exact non-Triton compact-rebuild length bound (draft_prefix_lens can exceed block_size).
@@ -156,7 +160,10 @@ def test_dflash2_cuda_selector_files_parse_and_have_guards():
 def test_num_token_non_padded_cache_normalizes_str_and_device():
     from types import SimpleNamespace
 
-    from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+    from sglang.srt.speculative.dflash_worker_v2 import (
+        _NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES,
+        DFlashWorkerV2,
+    )
 
     worker = SimpleNamespace(_num_token_non_padded_cache={})
     buf_str = DFlashWorkerV2._get_num_token_non_padded(worker, "cpu", 32)
@@ -168,6 +175,22 @@ def test_num_token_non_padded_cache_normalizes_str_and_device():
     buf_other = DFlashWorkerV2._get_num_token_non_padded(worker, "cpu", 64)
     assert buf_other is not buf_str
     assert int(buf_other.item()) == 64
+
+    # Verify cache stays strictly bounded at _NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES.
+    capped_worker = SimpleNamespace(_num_token_non_padded_cache={})
+    total = _NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES + 16
+    for count in range(total):
+        buf = DFlashWorkerV2._get_num_token_non_padded(capped_worker, "cpu", count)
+        assert int(buf.item()) == count
+    assert (
+        len(capped_worker._num_token_non_padded_cache)
+        == _NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES
+    )
+    assert (torch.device("cpu"), 0) not in capped_worker._num_token_non_padded_cache
+    assert (
+        torch.device("cpu"),
+        total - 1,
+    ) in capped_worker._num_token_non_padded_cache
 
 
 @pytest.mark.skipif(

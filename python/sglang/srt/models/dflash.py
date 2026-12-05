@@ -15,6 +15,8 @@ from torch import nn
 from sglang.kernels.ops.communication import sp_collective
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
+    DFLASH2_SELECTOR_STATE_RANK,
+    DFLASH2_SELECTOR_TOP_K,
     dflash2_score_edges_cuda,
     dflash_grouped_conv,
     selector_walk_triton,
@@ -83,6 +85,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.device import get_compiler_backend
 
 _is_cuda = is_cuda()
+_UNPACKED_MERGE_MAX_COLS = 512
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
@@ -331,7 +334,7 @@ def candidate_topk(
         and gathered_vals.is_cuda
         and gathered_vals.dtype == torch.float32
         and gathered_vals.shape[0] > 0
-        and gathered_vals.shape[1] <= 512
+        and gathered_vals.shape[1] <= _UNPACKED_MERGE_MAX_COLS
     ):
         from sglang.kernels.ops.speculative.dflash_candidates import (
             merge_unpacked_candidates,
@@ -1875,12 +1878,12 @@ class CandidateSelector(nn.Module):
             and hidden.is_cuda
             and self.predecessor_codebook.is_cuda
             and self.successor_codebook.is_cuda
-            and self.top_k == 16
-            and candidate_ids.shape[-1] == 16
-            and unary_logits.shape[-1] == 16
-            and hidden.shape[-1] == 128
-            and self.predecessor_codebook.shape[-1] == 128
-            and self.successor_codebook.shape[-1] == 128
+            and self.top_k == DFLASH2_SELECTOR_TOP_K
+            and candidate_ids.shape[-1] == DFLASH2_SELECTOR_TOP_K
+            and unary_logits.shape[-1] == DFLASH2_SELECTOR_TOP_K
+            and hidden.shape[-1] == DFLASH2_SELECTOR_STATE_RANK
+            and self.predecessor_codebook.shape[-1] == DFLASH2_SELECTOR_STATE_RANK
+            and self.successor_codebook.shape[-1] == DFLASH2_SELECTOR_STATE_RANK
             and hidden.dtype == torch.bfloat16
             and self.predecessor_codebook.dtype == torch.bfloat16
             and self.successor_codebook.dtype == torch.bfloat16
@@ -2043,7 +2046,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             and hidden.is_cuda
             and hidden.shape[0] > 0
             and tp_size > 1
-            and tp_size * self.candidate_selector.top_k <= 512
+            and tp_size * self.candidate_selector.top_k <= _UNPACKED_MERGE_MAX_COLS
             and getattr(self, "draft_config", None) is not None
         ):
             ids, vals, _ = candidate_topk(
