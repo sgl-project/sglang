@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     commit_gdn_replayssm_after_verify,
+    commit_gdn_replayssm_circular,
     commit_gdn_replayssm_spec,
 )
 from sglang.srt.environ import envs
@@ -879,6 +880,100 @@ class TestGDNReplaySSMSpecCursors(CustomTestCase):
                 untouched.view(rows, entry_bytes)[mask],
             )
         )
+
+    def test_tiled_and_commit_rows_match_stock_circular_commit(self):
+        """Tiled compact commit and active-row commit match stock circular commit bit for bit."""
+        torch.manual_seed(3)
+        slots, layers, b = 12, 2, 8
+        h, hv, k, v = 16, 48, 128, 128
+        for with_track in (False, True):
+            with self.subTest(with_track=with_track):
+                ckpt = (torch.randn(layers, slots, hv, v, k, device="cuda") * 0.05).to(
+                    torch.bfloat16
+                )
+                d_cache = (
+                    torch.randn(layers, slots, hv, RING, v, device="cuda") * 0.05
+                ).to(torch.bfloat16)
+                k_cache = (
+                    torch.randn(layers, slots, h, RING, k, device="cuda") * 0.05
+                ).to(torch.bfloat16)
+                g_cache = -torch.rand(layers, slots, hv, RING, device="cuda") * 0.5
+                d_res = (
+                    torch.randn(layers, slots, hv, RING, v, device="cuda") * 1e-4
+                ).to(torch.bfloat16)
+                k_res = (
+                    torch.randn(layers, slots, h, RING, k, device="cuda") * 1e-4
+                ).to(torch.bfloat16)
+                state_idx = torch.tensor(
+                    [2, -1, 4, 6, 7, 9, -1, 1], dtype=torch.int64, device="cuda"
+                )
+                replay_idx = torch.tensor(
+                    [0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int64, device="cuda"
+                )
+                write_pos = torch.tensor(
+                    [5, 3, 7, 2, 6, 4, 1, 8] + [0] * (slots - b),
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+                cache_base = torch.randint(
+                    0, RING, (slots,), dtype=torch.int32, device="cuda"
+                )
+                is_flush = torch.tensor(
+                    [1, 1, 0, 1, 0, 0, 1, 1] + [0] * (slots - b),
+                    dtype=torch.int8,
+                    device="cuda",
+                )
+                accept_lens = torch.randint(1, WIDTH + 2, (b,), device="cuda")
+                track_kw = (
+                    dict(
+                        mamba_track_indices=torch.tensor(
+                            [10, -1, 11, -1, 5, -1, -1, 3],
+                            dtype=torch.int64,
+                            device="cuda",
+                        ),
+                        mamba_steps_to_track=torch.tensor(
+                            [1, -1, 0, -1, 2, -1, -1, -1],
+                            dtype=torch.int32,
+                            device="cuda",
+                        ),
+                    )
+                    if with_track
+                    else {}
+                )
+
+                def run_with(tiled: bool, commit_rows: bool):
+                    c = ckpt.clone()
+                    wp, cb, fl = write_pos.clone(), cache_base.clone(), is_flush.clone()
+                    with (
+                        envs.SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT.override(tiled),
+                        envs.SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS.override(commit_rows),
+                    ):
+                        commit_gdn_replayssm_circular(
+                            checkpoint_state=c,
+                            d_cache=d_cache,
+                            k_cache=k_cache,
+                            g_cache=g_cache,
+                            d_residual_cache=d_res,
+                            k_residual_cache=k_res,
+                            state_batch_indices=state_idx,
+                            replay_indices=replay_idx,
+                            write_pos=wp,
+                            cache_base=cb,
+                            is_flush=fl,
+                            accept_lens=accept_lens,
+                            **track_kw,
+                        )
+                    return c, wp, cb, fl
+
+                ref_c, ref_wp, ref_cb, ref_fl = run_with(False, False)
+                for tiled, rows in ((True, False), (True, True)):
+                    got_c, got_wp, got_cb, got_fl = run_with(tiled, rows)
+                    self.assertTrue(
+                        torch.equal(got_c.view(torch.int16), ref_c.view(torch.int16))
+                    )
+                    self.assertEqual(got_wp.tolist(), ref_wp.tolist())
+                    self.assertEqual(got_cb.tolist(), ref_cb.tolist())
+                    self.assertEqual(got_fl.tolist(), ref_fl.tolist())
 
 
 if __name__ == "__main__":

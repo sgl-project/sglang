@@ -173,6 +173,14 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="mamba.gdn_verify_conv",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.mamba.gdn_verify_conv:gdn_verify_conv",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="mamba.fill_track_conv_indices",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.mamba.sconv_tracking:fill_track_conv_indices",
