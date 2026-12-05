@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import swiglu_oai_fp8
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layer_boundary import is_dense_ffn_fully_dp
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NormReadout,
     _is_gfx95_supported,
@@ -137,16 +138,57 @@ def moe_cls():
     return MiniMaxM3MoEGfx950
 
 
-def norm_quant(layer) -> Optional["Gfx950NormQuant"]:
+def _norm_quant_applies() -> bool:
     # the DP and scattered attention-TP gathers after a norm take a tensor, not its
     # (fp8, scale) tuple
-    if (
+    return not (
         not envs.SGLANG_USE_AITER.get()
         or is_dp_attention_enabled()
         or get_parallel().enable_attn_tp_input_scattered
-    ):
+    )
+
+
+def ar_norm_final_read(hidden_size: int):
+    """The final read of a gfx950 stack whose layer boundaries fuse the all-reduce
+    into the norm (norm_quant and Gfx950NormQuant.boundary_options apply): the final
+    norm fused the same way. Declared at the stack's construction, so the last layer
+    leaves its sum to it. None where the boundaries do not fuse."""
+    if not (is_gfx95_supported() and _norm_quant_applies()):
+        return None
+    if not _fuses_ar_norm(hidden_size):
+        return None
+    from sglang.srt.layers.layer_boundary.fusions.all_reduce_norm_quant import (
+        AllReduceNormFinalRead,
+    )
+
+    return AllReduceNormFinalRead()
+
+
+def norm_quant(layer) -> Optional["Gfx950NormQuant"]:
+    if not _norm_quant_applies():
         return None
     return Gfx950NormQuant(layer)
+
+
+def _fuses_ar_norm(hidden_size: int) -> bool:
+    # the switch first: with it off, the kernel module (and AITER's all-reduce) is not imported
+    if not (envs.SGLANG_OPT_MINIMAX_AR_NORM_QUANT.get() and is_gfx95_supported()):
+        return False
+    from sglang.kernels.ops.communication.all_reduce_norm_quant_lamport_hip import (
+        HIDDEN_SIZE,
+        WORLD_SIZE,
+    )
+
+    parallel = get_parallel()
+    return (
+        hidden_size == HIDDEN_SIZE
+        and parallel.tp_size == WORLD_SIZE
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and not is_dense_ffn_fully_dp()
+        and get_moe_a2a_backend().is_none()
+    )
 
 
 @dataclass(frozen=True)
@@ -196,8 +238,15 @@ class Gfx950NormQuant:
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer = layer
 
+    def _attn_proj(self):
+        attn = self.layer.self_attn
+        proj = attn._fused_qkv_index
+        if proj is None and self.layer.quantize_qkv_input:
+            proj = attn.qkv_proj
+        return proj
+
     def attn_quant_format(self, num_tokens: int) -> str:
-        proj = self.layer.self_attn._fused_qkv_index
+        proj = self._attn_proj()
         return "" if proj is None else fp8_input_quant_format(proj.weight, num_tokens)
 
     def _ffn_gate_up(self):
@@ -221,6 +270,22 @@ class Gfx950NormQuant:
 
     def ffn_read(self) -> NormFp8Readout:
         return NormFp8Readout(quant_format_for=self.ffn_quant_format)
+
+    def boundary_options(self, hidden_size: int) -> dict:
+        """The decode boundaries fused into one kernel on AITER's TP4 custom all-reduce
+        (SGLANG_OPT_MINIMAX_AR_NORM_QUANT, default off, gfx950 only; off keeps the separate kernels)."""
+        if not _fuses_ar_norm(hidden_size):
+            return {}
+        from sglang.srt.layers.layer_boundary.fusions.all_reduce_norm_quant import (
+            AllReduceNormQuantFusion,
+        )
+
+        return {
+            "fusions": AllReduceNormQuantFusion(
+                attn_quant_format_for=self.attn_quant_format,
+                ffn_quant_format_for=self.ffn_quant_format,
+            )
+        }
 
 
 class Gfx950SwigluFp8:

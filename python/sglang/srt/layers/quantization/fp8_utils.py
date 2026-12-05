@@ -347,6 +347,14 @@ def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
     ]
 
 
+def aiter_block_fp8_preshuffles(n: int, k: int) -> bool:
+    """Whether Fp8LinearMethod preshuffles a block-fp8 [n, k] weight for aiter_w8a8_block_fp8_linear, which then
+    reads it preshuffled: the ROCm >= 7.2 gfx950 path, unless the shape takes the tuned Triton GEMM."""
+    return _use_aiter_bpreshuffle_gfx95 and not use_aiter_triton_gemm_w8a8_tuned_gfx950(
+        n, k
+    )
+
+
 if _use_aiter:
     import aiter
     from aiter import gemm_a8w8_blockscale as ck_gemm_a8w8_blockscale

@@ -23,6 +23,7 @@ def _fused_kv_norm_rope_write_kernel(
     EPS: tl.constexpr,
     HAS_COMMIT_LENS: tl.constexpr,
     IS_NEOX: tl.constexpr,
+    ROPE_BF16_OPS: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     l = tl.program_id(1).to(tl.int64)
@@ -52,6 +53,11 @@ def _fused_kv_norm_rope_write_kernel(
         off2 = 2 * half_ar + 1
     cos = tl.load(cos_sin_ptr + pos * ROT + half_ar).to(tl.float32)
     sin = tl.load(cos_sin_ptr + pos * ROT + HALF + half_ar).to(tl.float32)
+    if ROPE_BF16_OPS:
+        # The bf16 rotary_embedding kernel (vLLM/AITER pos_encoding) reads the cache
+        # in bf16 and rounds each product and the sum to bf16.
+        cos = cos.to(tl.bfloat16).to(tl.float32)
+        sin = sin.to(tl.bfloat16).to(tl.float32)
     knw1 = tl.load(knw_ptr + l * D + off1).to(tl.float32)
     knw2 = tl.load(knw_ptr + l * D + off2).to(tl.float32)
     if ROT < D:
@@ -72,8 +78,16 @@ def _fused_kv_norm_rope_write_kernel(
         k2 = tl.load(row + h * D + off2).to(tl.float32) * inv * knw2
         k1 = k1.to(tl.bfloat16).to(tl.float32)
         k2 = k2.to(tl.bfloat16).to(tl.float32)
-        o1 = k1 * cos - k2 * sin
-        o2 = k2 * cos + k1 * sin
+        if ROPE_BF16_OPS:
+            o1 = (k1 * cos).to(tl.bfloat16).to(tl.float32) - (k2 * sin).to(
+                tl.bfloat16
+            ).to(tl.float32)
+            o2 = (k2 * cos).to(tl.bfloat16).to(tl.float32) + (k1 * sin).to(
+                tl.bfloat16
+            ).to(tl.float32)
+        else:
+            o1 = k1 * cos - k2 * sin
+            o2 = k2 * cos + k1 * sin
         tl.store(k_buf + loc * ks0 + h * D + off1, o1.to(tl.bfloat16))
         tl.store(k_buf + loc * ks0 + h * D + off2, o2.to(tl.bfloat16))
         if ROT < D:
@@ -82,6 +96,11 @@ def _fused_kv_norm_rope_write_kernel(
 
         v = tl.load(row + KV + h * D + d_ar)
         tl.store(v_buf + loc * vs0 + h * D + d_ar, v)
+
+
+# (is_neox_style, rotary_dim, head_dim) layouts whose rope_bf16_ops rounding is tested against the bf16
+# rotary_embedding kernel.
+ROPE_BF16_OPS_LAYOUTS = frozenset({(True, 64, 128)})
 
 
 def fused_kv_norm_rope_write(
@@ -99,6 +118,7 @@ def fused_kv_norm_rope_write(
     locs_row_width: Optional[int] = None,
     is_neox_style: bool = True,
     rotary_dim: Optional[int] = None,
+    rope_bf16_ops: bool = False,
 ) -> None:
     """Write per-layer normed+roped K and raw V rows into the KV pools.
 
@@ -110,8 +130,25 @@ def fused_kv_norm_rope_write(
     is_neox_style selects the RoPE rotation pairing (neox or interleaved).
     rotary_dim (default head_dim) rotates only the leading dims; the rest are
     normed and stored unrotated. k_norm_weights are the multipliers the norm
-    applies, so a Gemma (1 + w) norm passes 1 + w.
+    applies, so a Gemma (1 + w) norm passes 1 + w. rope_bf16_ops rotates as the
+    bf16 rotary_embedding kernel does (bf16 cos/sin, each product and sum rounded
+    to bf16) instead of in fp32. It mimics that kernel's order of operations and is
+    checked only with is_neox_style=True, rotary_dim=64 and head_dim=128 on gfx950;
+    other pairings and dims raise ValueError (ROPE_BF16_OPS_LAYOUTS lists the tested ones).
     """
+    if (
+        rope_bf16_ops
+        and (
+            is_neox_style,
+            rotary_dim or head_dim,
+            head_dim,
+        )
+        not in ROPE_BF16_OPS_LAYOUTS
+    ):
+        raise ValueError(
+            "rope_bf16_ops is tested only for (is_neox_style, rotary_dim, head_dim) in "
+            f"{sorted(ROPE_BF16_OPS_LAYOUTS)}, got {(is_neox_style, rotary_dim, head_dim)}"
+        )
     T = kv.shape[0]
     if T == 0:
         return
@@ -150,4 +187,5 @@ def fused_kv_norm_rope_write(
         EPS=eps,
         HAS_COMMIT_LENS=has_commit_lens,
         IS_NEOX=is_neox_style,
+        ROPE_BF16_OPS=rope_bf16_ops,
     )
