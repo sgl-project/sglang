@@ -108,6 +108,7 @@ def _cache():
         window_evictable_size=lambda component: 0,
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         transfers_in_flight=lambda: False,
     )
 
@@ -382,6 +383,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         scheduler.tree_cache = SimpleNamespace(
             supports_prefix_sharing=lambda: False,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         with get_parallel().override(attn_dcp_size=1):
@@ -397,6 +399,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             window_evictable_size=lambda component: 0,
             supports_prefix_sharing=lambda: False,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             supports_mamba=lambda: False,
         )
