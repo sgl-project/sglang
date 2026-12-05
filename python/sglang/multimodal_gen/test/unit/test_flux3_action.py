@@ -963,3 +963,229 @@ def test_fused_qknorm_rope_matches_the_eager_rotation():
     )
     torch.testing.assert_close(q, expected_q, atol=3e-2, rtol=2e-2)
     torch.testing.assert_close(k, expected_k, atol=3e-2, rtol=2e-2)
+
+
+def test_vla_graph_runners_reset_local_pool_without_clearing_global_pool(monkeypatch):
+    """Runner clear and empty capture failures drop local pool refs while keeping global pools intact."""
+    from sglang.multimodal_gen.runtime.vla.cuda_graph import (
+        VLADenoiseGraphRunner,
+        VLADenoiseGraphSignature,
+        VLAPrefixGraphRunner,
+        VLAPrefixGraphSignature,
+        VLATensorGraphRunner,
+    )
+    from sglang.multimodal_gen.runtime.vla.prefix_cache import (
+        PrefixContext,
+        VLADensePrefixCache,
+    )
+    from sglang.srt.distributed.device_communicators import pynccl_allocator
+    from sglang.srt.model_executor.runner_utils.pool import (
+        get_global_graph_memory_pool,
+        set_global_graph_memory_pool,
+    )
+
+    saved_global = get_global_graph_memory_pool()
+    saved_alloc = pynccl_allocator._graph_pool_id
+    shared_pool = (0, 777)
+    try:
+        set_global_graph_memory_pool(shared_pool)
+        pynccl_allocator.set_graph_pool_id(shared_pool)
+
+        prefix = VLAPrefixGraphRunner(enabled=True, max_entries=2)
+        denoise = VLADenoiseGraphRunner(enabled=True, max_entries=2)
+        tensor = VLATensorGraphRunner("obs", enabled=True, max_entries=2)
+        for runner in (prefix, denoise, tensor):
+            runner._graph_pool = shared_pool
+            runner._disabled_signatures.add("sig")
+            runner.clear()
+            assert runner._graph_pool is None
+            assert not runner._disabled_signatures
+            assert (
+                get_global_graph_memory_pool(),
+                pynccl_allocator._graph_pool_id,
+            ) == (shared_pool, shared_pool)
+
+        class _CudaStub:
+            device = SimpleNamespace(type="cuda")
+            shape = (1, 2)
+            dtype = torch.float32
+
+        stub = _CudaStub()
+
+        def fail_capture(runner):
+            def _boom(*_args, **_kwargs):
+                runner._graph_pool = shared_pool
+                raise RuntimeError("capture failed")
+
+            return _boom
+
+        monkeypatch.setattr(prefix, "_capture", fail_capture(prefix))
+        p_sig = VLAPrefixGraphSignature(
+            batch_size=1,
+            input_shapes=((1, 2),),
+            input_dtypes=("float32",),
+            static_layout=(),
+            parallel_layout="single",
+        )
+        prefix.capture_or_run(p_sig, lambda _inputs: "eager", (stub,))
+        assert prefix._graph_pool is None
+        prefix._cache.entries["live"] = SimpleNamespace(
+            graph=SimpleNamespace(reset=lambda: None)
+        )
+        prefix._disabled_signatures.clear()
+        prefix.capture_or_run(p_sig, lambda _inputs: "eager", (stub,))
+        assert prefix._graph_pool == shared_pool
+
+        monkeypatch.setattr(denoise, "_capture", fail_capture(denoise))
+        d_sig = VLADenoiseGraphSignature(
+            batch_size=1,
+            prefix_len=1,
+            prefix_full_attention=False,
+            action_horizon=1,
+            action_dim=1,
+            dtype="float32",
+            parallel_layout="single",
+        )
+        ctx = PrefixContext(
+            past_key_values=VLADensePrefixCache(()),
+            prefix_pad_masks=torch.ones(1, 1, dtype=torch.bool),
+            prefix_len=1,
+            layout={},
+        )
+        denoise.capture_or_run(d_sig, lambda *_args: "eager", ctx, stub, stub)
+        assert denoise._graph_pool is None
+        denoise._cache.entries["live"] = SimpleNamespace(
+            graph=SimpleNamespace(reset=lambda: None)
+        )
+        denoise._disabled_signatures.clear()
+        denoise.capture_or_run(d_sig, lambda *_args: "eager", ctx, stub, stub)
+        assert denoise._graph_pool == shared_pool
+
+        monkeypatch.setattr(tensor, "_capture", fail_capture(tensor))
+        tensor.run(lambda *_args: ("eager",), (stub,), key="k")
+        assert tensor._graph_pool is None
+        tensor._cache.entries["live"] = SimpleNamespace(
+            graph=SimpleNamespace(reset=lambda: None)
+        )
+        tensor._disabled_signatures.clear()
+        tensor.run(lambda *_args: ("eager",), (stub,), key="k")
+        assert tensor._graph_pool == shared_pool
+        assert (get_global_graph_memory_pool(), pynccl_allocator._graph_pool_id) == (
+            shared_pool,
+            shared_pool,
+        )
+    finally:
+        set_global_graph_memory_pool(saved_global)
+        pynccl_allocator.set_graph_pool_id(saved_alloc)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA graphs")
+def test_memory_controller_sleep_clears_stage_cuda_graphs():
+    """Sleep must release stage CUDA graphs and cached captions so wake uses current weights."""
+    from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+        MemoryOccupationController,
+    )
+    from sglang.multimodal_gen.runtime.pipelines.flux3_action import (
+        Flux3ActionPipeline,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.flux3_action import (
+        Flux3ActionDenoisingStage,
+        Flux3ActionObservationEncodingStage,
+        Flux3ActionTextEncodingStage,
+    )
+    from sglang.srt.distributed.device_communicators import pynccl_allocator
+    from sglang.srt.model_executor.runner_utils.pool import (
+        get_global_graph_memory_pool,
+        set_global_graph_memory_pool,
+    )
+
+    saved_global = get_global_graph_memory_pool()
+    saved_alloc = pynccl_allocator._graph_pool_id
+    obs_stage = None
+    denoise_stage = None
+    try:
+        set_global_graph_memory_pool(None)
+        pynccl_allocator.set_graph_pool_id(None)
+        config = _droid_config()
+        config.cuda_graph_max_entries = 1
+        linear = torch.nn.Linear(8, 8, bias=False).cuda().bfloat16()
+        obs_stage = Flux3ActionObservationEncodingStage(
+            config, transformer=linear, vae=None, use_cuda_graph=True
+        )
+        denoise_stage = Flux3ActionDenoisingStage(
+            config, transformer=linear, scheduler=None, use_cuda_graph=True
+        )
+        text_stage = Flux3ActionTextEncodingStage(
+            config, transformer=linear, text_encoder=None
+        )
+        text_stage._contexts["pick"] = SimpleNamespace(
+            hidden=torch.ones(1, 4, 8, device="cuda", dtype=torch.bfloat16), length=4
+        )
+        text_stage._cached_tokens = 4
+
+        def fail_on_capture(inp):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("capture failed")
+            return (linear(inp),)
+
+        x = torch.randn(2, 8, device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            obs_stage._graph.run(fail_on_capture, (x,), key="fail")
+            assert obs_stage._graph._disabled_signatures
+            pre_sleep_cpu = (
+                obs_stage._graph.run(lambda inp: (linear(inp),), (x,))[0]
+                .detach()
+                .cpu()
+                .clone()
+            )
+            denoise_stage._graph.run(lambda inp: (linear(inp),), (x,))
+            pre_pool = get_global_graph_memory_pool()
+            assert pre_pool is not None
+
+        pipeline = Flux3ActionPipeline.__new__(Flux3ActionPipeline)
+        pipeline._stages = [obs_stage, denoise_stage, text_stage]
+        pipeline.modules = {"transformer": linear}
+        controller = MemoryOccupationController(
+            pipeline, rank=0, use_fsdp_inference=False
+        )
+        assert controller.release_memory_occupation()["success"]
+        try:
+            assert obs_stage._graph.cache_info().size == 0
+            assert obs_stage._graph._graph_pool is None
+            assert denoise_stage._graph.cache_info().size == 0
+            assert denoise_stage._graph._graph_pool is None
+            assert not obs_stage._graph._disabled_signatures
+            assert not text_stage._contexts and text_stage._cached_tokens == 0
+            assert (
+                get_global_graph_memory_pool(),
+                pynccl_allocator._graph_pool_id,
+            ) == (pre_pool, pre_pool)
+            with torch.no_grad():
+                linear.weight.add_(1.0)
+        finally:
+            assert controller.resume_memory_occupation()["success"]
+
+        with torch.no_grad():
+            (woken_obs,) = obs_stage._graph.run(lambda inp: (linear(inp),), (x,))
+            (woken_denoise,) = denoise_stage._graph.run(
+                lambda inp: (linear(inp),), (x,)
+            )
+            expected = linear(x)
+        obs_info = obs_stage._graph.cache_info()
+        assert obs_info.size == 1 and obs_info.captures == 2 and obs_info.failures == 1
+        denoise_info = denoise_stage._graph.cache_info()
+        assert (
+            denoise_info.size == 1
+            and denoise_info.captures == 2
+            and denoise_info.failures == 0
+        )
+        assert torch.equal(woken_obs, expected)
+        assert torch.equal(woken_denoise, expected)
+        assert not torch.equal(woken_obs.cpu(), pre_sleep_cpu)
+    finally:
+        if obs_stage is not None:
+            obs_stage.release_cuda_graphs()
+        if denoise_stage is not None:
+            denoise_stage.release_cuda_graphs()
+        set_global_graph_memory_pool(saved_global)
+        pynccl_allocator.set_graph_pool_id(saved_alloc)
