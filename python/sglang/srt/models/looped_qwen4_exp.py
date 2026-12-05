@@ -50,6 +50,7 @@ ENV_PASSES = "SGLANG_LOOPED_QWEN4_NUM_PASSES"
 ENV_CD_OMEGA = "SGLANG_LOOPED_QWEN4_CD_OMEGA"
 ENV_CD_REF = "SGLANG_LOOPED_QWEN4_CD_REF"
 ENV_SHARE_CACHE = "SGLANG_LOOPED_QWEN4_SHARE_CACHE"
+ENV_S_HAT_MODE = "SGLANG_LOOPED_QWEN4_S_HAT_MODE"
 
 # Geometry of the released 35B adapter. Used when the sidecar JSON is absent.
 DEFAULT_CORE_START = 12
@@ -97,10 +98,18 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         eps = float(getattr(config, "rms_norm_eps", 1e-6))
 
         # One entry per extra pass, at the core_end -> core_start seam.
+        s_hat_mode = os.environ.get(
+            ENV_S_HAT_MODE, meta.get("s_hat_mode", "rms_match")
+        )
         self.workspace_entries = nn.ModuleList(
             [
                 HCWorkspaceEntry(
-                    self.hc_count, self.hidden_size, rank, eps, delta_rms_match
+                    self.hc_count,
+                    self.hidden_size,
+                    rank,
+                    eps,
+                    delta_rms_match,
+                    s_hat_mode,
                 )
                 for _ in range(max(0, self.num_passes - 1))
             ]

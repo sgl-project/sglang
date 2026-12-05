@@ -85,6 +85,7 @@ class HCWorkspaceEntry(nn.Module):
         rank: int,
         eps: float = 1e-6,
         delta_rms_match: bool = True,
+        s_hat_mode: str = "rms_match",
     ):
         super().__init__()
         self.hc_count = hc_count
@@ -92,6 +93,11 @@ class HCWorkspaceEntry(nn.Module):
         self.rank = rank
         self.eps = eps
         wide = hc_count * hidden_size
+        if s_hat_mode not in ("rms_match", "mul_ref_rms"):
+            raise ValueError(
+                f"s_hat_mode must be 'rms_match' or 'mul_ref_rms', got {s_hat_mode!r}"
+            )
+        self.s_hat_mode = s_hat_mode
 
         self.norm_s = GroupedStandardRMSNorm(hc_count, hidden_size, eps)
         self.norm_a = GroupedStandardRMSNorm(hc_count, hidden_size, eps)
@@ -125,8 +131,13 @@ class HCWorkspaceEntry(nn.Module):
 
         ns = self.norm_s(sf)
         na = self.norm_a(af)
-        # The sidecar's s_hat_mode is "rms_match": rescale ns to the anchor's RMS.
-        s_hat = ns * _rms_per_stream(af, self.hc_count, self.eps)
+        if self.s_hat_mode == "mul_ref_rms":
+            # What the reference vLLM plugin and the MLX trainer both compute.
+            s_hat = ns * _rms_per_stream(af, self.hc_count, self.eps)
+        else:
+            # What the released sidecar JSON declares. The two differ by ~2% of
+            # output scale, so the choice is material and must stay switchable.
+            s_hat = _rms_match_per_stream(ns, af, self.hc_count, self.eps)
 
         cat = torch.cat([ns, na], dim=-1)
         delta = (cat @ self.entry_a_t.float()) @ self.entry_b_t.float()

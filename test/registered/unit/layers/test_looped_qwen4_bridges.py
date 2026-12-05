@@ -92,3 +92,36 @@ class TestLoopedQwen4Bridges(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSHatMode(unittest.TestCase):
+    """The two documented s_hat variants are both reachable and distinct.
+
+    The released sidecar JSON declares ``rms_match`` while the reference vLLM
+    plugin hardcodes ``mul_ref_rms``. They differ by ~2% of output scale, so the
+    choice is material and must stay switchable rather than baked in.
+    """
+
+    def test_both_modes_run_and_differ(self):
+        x = torch.randn(4, WIDE, dtype=torch.bfloat16)
+        m = torch.randn(4, WIDE, dtype=torch.bfloat16)
+        outs = {}
+        for mode in ("rms_match", "mul_ref_rms"):
+            entry = HCWorkspaceEntry(HC, HIDDEN, RANK, 1e-6, True, mode)
+            # Non-zero gates, else both modes collapse to the anchor.
+            with torch.no_grad():
+                entry.gs_tanh.normal_(0, 0.1)
+            outs[mode] = entry(x, m).float()
+            self.assertTrue(torch.isfinite(outs[mode]).all(), mode)
+        self.assertFalse(
+            torch.equal(outs["rms_match"], outs["mul_ref_rms"]),
+            "the two s_hat variants must not be identical",
+        )
+
+    def test_invalid_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            HCWorkspaceEntry(HC, HIDDEN, RANK, 1e-6, True, "bogus")
+
+    def test_default_is_rms_match(self):
+        # The sidecar JSON declares rms_match; keep that as the default.
+        self.assertEqual(HCWorkspaceEntry(HC, HIDDEN, RANK).s_hat_mode, "rms_match")
