@@ -137,6 +137,7 @@ class TestSchedulerLoRAAgreement(CustomTestCase):
 
     def _scheduler(self):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.forward_stream = scheduler.schedule_stream = object()
         scheduler.tp_worker = Mock()
         scheduler.kv_event_lora_names = Mock()
         scheduler.enable_overlap = False
@@ -197,7 +198,9 @@ class TestSchedulerLoRAAgreement(CustomTestCase):
             with patch("torch.distributed.all_gather_object", side_effect=gather):
                 if from_tensors:
                     request = LoadLoRAAdapterFromTensorsReqInput(
-                        lora_name="a", config_dict={}, serialized_named_tensors=[b""]
+                        lora_name="a",
+                        config_dict={},
+                        serialized_named_tensors=[b"", b""],
                     )
                     result = await manager.load_lora_adapter_from_tensors(request)
                 else:
@@ -340,7 +343,7 @@ class TestSchedulerLoRAAgreement(CustomTestCase):
                     lora_name="a",
                     lora_id="new-id",
                     config_dict={},
-                    serialized_named_tensors=[b""],
+                    serialized_named_tensors=[b"", b""],
                 )
             )
         self.assertFalse(result.success)
@@ -352,6 +355,7 @@ class TestLoRAMutationSafety(CustomTestCase):
     def test_failed_rollback_terminates_instead_of_resuming_with_partial_slots(self):
         """A cleanup refusal must not let the scheduler serve inconsistent TP capacity."""
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.forward_stream = scheduler.schedule_stream = object()
         scheduler.enable_overlap = False
         scheduler.kv_event_lora_names = Mock()
         scheduler.tp_worker = Mock()
@@ -421,6 +425,7 @@ class TestLoRAMutationSafety(CustomTestCase):
                 manager.load_lora_weights = upload
                 manager.load_lora_weights_from_tensors = upload
                 scheduler = Scheduler.__new__(Scheduler)
+                scheduler.forward_stream = scheduler.schedule_stream = object()
                 scheduler.enable_overlap = False
                 scheduler.kv_event_lora_names = Mock()
                 scheduler.tp_worker = Mock()
@@ -460,7 +465,7 @@ class TestLoRAMutationSafety(CustomTestCase):
                             lora_name="new",
                             lora_id="new",
                             config_dict=config,
-                            serialized_named_tensors=[b""],
+                            serialized_named_tensors=[b"", b""],
                             pinned=True,
                         )
                         result = scheduler.load_lora_adapter_from_tensors(request)
@@ -483,6 +488,7 @@ class TestLoRAMutationSafety(CustomTestCase):
             with self.subTest(route=route):
                 state = {"existing": "old"}
                 scheduler = Scheduler.__new__(Scheduler)
+                scheduler.forward_stream = scheduler.schedule_stream = object()
                 scheduler.enable_overlap = False
                 scheduler.kv_event_lora_names = Mock()
                 scheduler.schedule_stream = Mock()
@@ -523,7 +529,7 @@ class TestLoRAMutationSafety(CustomTestCase):
                                 lora_name="new",
                                 lora_id="new",
                                 config_dict={},
-                                serialized_named_tensors=[b""],
+                                serialized_named_tensors=[b"", b""],
                             )
                         )
                     else:
@@ -556,7 +562,9 @@ class TestLoRAMutationSafety(CustomTestCase):
             elif route == "tensor":
                 result = await manager.load_lora_adapter_from_tensors(
                     LoadLoRAAdapterFromTensorsReqInput(
-                        lora_name="new", config_dict={}, serialized_named_tensors=[b""]
+                        lora_name="new",
+                        config_dict={},
+                        serialized_named_tensors=[b"", b""],
                     )
                 )
             else:

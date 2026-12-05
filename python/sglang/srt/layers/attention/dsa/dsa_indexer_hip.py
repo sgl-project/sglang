@@ -201,7 +201,7 @@ def hist_topk_workspace(indexer, config):
         prealloc_workspace,
         supported_hardware,
     )
-    from sglang.srt.runtime_context import get_spec
+    from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 
     if not (
         supported_hardware()
@@ -212,14 +212,14 @@ def hist_topk_workspace(indexer, config):
         and indexer.num_local_tokens == 0
     ):
         return None
-    max_ctx = getattr(config, "max_position_embeddings", 0) or 0
-    if not max_ctx or loader.modules_or_none() is None:
+    max_positions = getattr(config, "max_position_embeddings", 0) or 0
+    if not max_positions or loader.modules_or_none() is None:
         return None
-    # the draft rows past the context, then 4 more pages of slack
-    extra = 4 + (get_spec().speculative_num_draft_tokens or 0)
-    max_ctx = (-(-(max_ctx + extra) // 64) + 4) * 64
+    # the req_to_token row width, then 4 more pages of slack
+    req_to_token_row_width = get_req_to_token_row_width(max_positions)
+    max_cols = (-(-req_to_token_row_width // 64) + 4) * 64
     device = torch.device("cuda", torch.cuda.current_device())
-    prealloc_workspace(device=device, max_cols=max_ctx, fp8_dtype=fp8_dtype)
+    prealloc_workspace(device=device, max_cols=max_cols, fp8_dtype=fp8_dtype)
     workspace = _WORKSPACES.get(_workspace_key(device, fp8_dtype))
     if workspace is not None:
         print_info_once("DSA indexer: gfx950 logits+histogram and one-launch top-k")
@@ -574,6 +574,7 @@ def ragged_mqa_logits(
     ks: torch.Tensor,
     ke: torch.Tensor,
     metadata=None,
+    ks_cpu: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """gfx950 prefill logits of the rows ``q`` over the gathered index-K ``kv_fp8``:
     the MXFP4 kernel for FP4 keys (with the batch's schedules, fp4_logits_plans, when
@@ -583,7 +584,7 @@ def ragged_mqa_logits(
 
         plans = None if metadata is None else fp4_logits_plans(metadata)
         return fp4_index_hip.fp4_ragged_mqa_logits(
-            q, weights, indexer.softmax_scale, kv_fp8, ks, ke, plans
+            q, weights, indexer.softmax_scale, kv_fp8, ks, ke, plans, ks_cpu=ks_cpu
         )
     kv, scale = kv_fp8
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
