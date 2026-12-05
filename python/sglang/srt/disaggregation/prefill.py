@@ -1334,13 +1334,7 @@ class SchedulerDisaggregationPrefillMixin:
             result.kv_weight_version_record = None
 
         # Match grammar consumption to the token ownership of this forward.
-        sampled_on_prefill = not (
-            batch.is_prefill_only
-            or (
-                logits_output is not None
-                and logits_output.logits_metadata.is_pd_tail_prefill
-            )
-        )
+        sampled_on_prefill = not (batch.is_prefill_only or result.is_pd_tail_prefill)
         logprob_pt = 0
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input

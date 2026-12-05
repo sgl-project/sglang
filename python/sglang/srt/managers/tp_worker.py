@@ -757,6 +757,7 @@ class TpModelWorker(BaseTpWorker):
                 )
             batch_result = GenerationBatchResult(
                 logits_output=logits_output,
+                is_pd_tail_prefill=forward_batch.is_pd_tail_prefill,
                 can_run_cuda_graph=can_run_cuda_graph,
                 expert_distribution_metrics=out.expert_distribution_metrics,
                 routed_experts_output=merge_relayed_routed_experts(

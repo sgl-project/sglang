@@ -115,6 +115,7 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
 @dataclasses.dataclass
 class GenerationBatchResult:
     logits_output: Optional[LogitsProcessorOutput] = None
+    is_pd_tail_prefill: bool = False
     pp_hidden_states_proxy_tensors: Optional[PPProxyTensors] = None
     next_token_ids: Optional[
         Union[torch.Tensor, List[torch.Tensor], List[List[int]]]
