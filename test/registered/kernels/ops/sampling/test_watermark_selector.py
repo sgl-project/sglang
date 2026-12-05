@@ -5,9 +5,11 @@ import torch
 
 from sglang.kernels.ops.sampling.textseal_selector import (
     can_use_finite_topk_watermark,
+    force_watermark_tokens_sort_free_triton,
     force_watermark_tokens_triton,
     prepare_watermark_contexts_triton,
 )
+from sglang.srt.layers.sampling_renorm import top_p_renorm_prob
 from sglang.srt.sampling.watermarking.gumbel.algorithm import (
     _truncate_probabilities,
     _watermark_hash32_torch,
@@ -281,6 +283,113 @@ def test_finite_top_k_boundary_matches_sort_with_ties(max_top_k):
 
     assert torch.equal(fast_selected, sort_selected)
     assert torch.equal(fast_logits, sort_logits)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "vocab_size", "dual_key", "rows_per_config"),
+    [
+        (torch.bfloat16, 8192, False, 1),
+        (torch.float32, 16397, False, 3),
+        (torch.float16, 151936, True, 1),
+        (torch.float32, 16397, True, 3),
+    ],
+)
+def test_sort_free_force_matches_torch_on_support(
+    dtype, vocab_size, dual_key, rows_per_config
+):
+    num_configs = 2
+    num_rows = num_configs * rows_per_config
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    logits = torch.randn((num_rows, vocab_size), generator=generator, device="cuda").to(
+        dtype
+    )
+    probabilities = torch.softmax(logits.float(), dim=-1)
+    keep = torch.rand(
+        (num_rows, vocab_size), generator=generator, device="cuda"
+    ) < torch.linspace(0.001, 1.0, num_rows, device="cuda").view(-1, 1)
+    keep[:, 0] = True
+    support = torch.where(keep, probabilities, 0.0)
+    support /= support.sum(dim=-1, keepdim=True)
+    context_hashes = torch.randint(
+        0, 2**32, (num_rows,), generator=generator, device="cuda"
+    )
+    keys = torch.tensor([1, 0x0123456789ABCDEF], dtype=torch.int64, device="cuda")
+    keys_b = torch.tensor([-1, -(2**63)], dtype=torch.int64, device="cuda")
+    mixing_thresholds = torch.tensor(
+        [1 << 31, (1 << 32) - 1], dtype=torch.int64, device="cuda"
+    )
+    eligible = torch.ones(num_rows, dtype=torch.bool, device="cuda")
+    eligible[-1] = False
+
+    rows = eligible.nonzero(as_tuple=True)[0]
+    expected = torch.full((num_rows,), -1, dtype=torch.int64, device="cuda")
+    config_rows = rows // rows_per_config
+    expected[rows] = select_watermark_tokens_torch(
+        support[rows],
+        context_hashes[rows],
+        keys[config_rows],
+        keys_b[config_rows] if dual_key else None,
+        mixing_thresholds[config_rows] if dual_key else None,
+    )
+    expected_logits = logits.clone()
+    expected_logits[rows] = -torch.inf
+    expected_logits[rows, expected[rows]] = 0.0
+
+    actual_logits = logits.clone()
+    actual = force_watermark_tokens_sort_free_triton(
+        actual_logits,
+        support,
+        context_hashes,
+        eligible,
+        keys,
+        keys_b if dual_key else None,
+        mixing_thresholds if dual_key else None,
+        rows_per_config=rows_per_config,
+    )
+
+    assert torch.equal(actual.to(torch.int64), expected)
+    assert torch.equal(actual_logits, expected_logits)
+
+
+@pytest.mark.parametrize("vocab_size", [4096, 151936])
+@pytest.mark.parametrize("top_p", [0.5, 0.9, 0.99])
+def test_top_p_support_matches_sorted_cumsum_outside_rounding(vocab_size, top_p):
+    # The sort-free selector takes top-p from the sampler's renorm, which keeps
+    # every token at or above a pivot. Away from fp32 rounding at the cutoff it
+    # must keep exactly the tokens the sorted cumulative sum keeps.
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    scales = torch.tensor([[0.5], [2.0], [4.0], [8.0]], device="cuda")
+    logits = torch.randn((4, vocab_size), generator=generator, device="cuda") * scales
+    probabilities = torch.softmax(logits, dim=-1)
+    top_ps = torch.full((4,), top_p, device="cuda")
+
+    support = top_p_renorm_prob(probabilities, top_ps, deterministic=True) > 0
+
+    sorted_probabilities, sorted_token_ids = probabilities.double().sort(
+        dim=-1, descending=True
+    )
+    exclusive_mass = sorted_probabilities.cumsum(dim=-1) - sorted_probabilities
+    tolerance = 1e-4
+    must_keep = torch.zeros_like(support).scatter_(
+        -1, sorted_token_ids, exclusive_mass < top_p - tolerance
+    )
+    must_drop = torch.zeros_like(support).scatter_(
+        -1, sorted_token_ids, exclusive_mass > top_p + tolerance
+    )
+    assert support[must_keep].all()
+    assert not support[must_drop].any()
+
+
+def test_top_p_support_keeps_ties_at_cutoff():
+    probabilities = torch.tensor(
+        [[0.4, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0.0]], device="cuda"
+    )
+    top_ps = torch.tensor([0.5], device="cuda")
+
+    support = top_p_renorm_prob(probabilities, top_ps, deterministic=True)
+
+    assert (support[0, :4] > 0).all()
+    assert (support[0, 4:] == 0).all()
 
 
 def test_fused_context_state_matches_torch():

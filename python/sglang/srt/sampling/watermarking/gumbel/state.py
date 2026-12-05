@@ -8,7 +8,10 @@ from ..config import MAX_WATERMARKED_CONTEXTS_PER_REQUEST, parse_watermark_key
 from .algorithm import force_watermark_tokens, hash_contexts
 
 if TYPE_CHECKING:
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.sampling.sampling_batch_info import (
+        SamplingBatchInfo,
+        SamplingFacts,
+    )
 
 
 class WatermarkState:
@@ -270,6 +273,44 @@ class WatermarkState:
         )
         self.num_watermarked_contexts[pool_indices] = counts + 1
 
+    def _force_rows(
+        self,
+        *,
+        logits: torch.Tensor,
+        context_hashes: torch.Tensor,
+        eligible: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        rows_per_config: int,
+        keys: torch.Tensor,
+        keys_b: Optional[torch.Tensor],
+        mixing_thresholds: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        def expand(values: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if values is None:
+                return None
+            return values.repeat_interleave(rows_per_config, dim=0)
+
+        partial_scores, partial_token_ids, output_token_ids = (
+            self._ensure_selection_buffers(logits.shape[0], logits.shape[1])
+        )
+        return force_watermark_tokens(
+            logits=logits,
+            context_hashes=context_hashes,
+            eligible=eligible,
+            temperatures=expand(sampling_info.temperatures),
+            top_ks=expand(sampling_info.top_ks),
+            top_ps=expand(sampling_info.top_ps),
+            min_ps=expand(sampling_info.min_ps),
+            keys=expand(keys),
+            keys_b=expand(keys_b),
+            mixing_thresholds=expand(mixing_thresholds),
+            max_top_k=sampling_info.facts.max_top_k,
+            partial_scores=partial_scores,
+            partial_token_ids=partial_token_ids,
+            output_token_ids=output_token_ids,
+            max_probability=self.max_probability,
+        )
+
     def speculative_contexts(
         self,
         req_pool_indices: torch.Tensor,
@@ -362,8 +403,7 @@ class WatermarkState:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         context_hashes = hash_contexts(contexts, context_lengths)
         expanded_req_pool_indices = req_pool_indices.repeat_interleave(draft_token_num)
-        keys = keys.repeat_interleave(draft_token_num)
-        keys_b, mixing_thresholds = self._dual_key_rows(expanded_req_pool_indices)
+        keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
         watermark_enabled = watermark_enabled.repeat_interleave(draft_token_num)
         top_ks = sampling_info.top_ks.repeat_interleave(draft_token_num, dim=0)
         eligible = (
@@ -386,27 +426,15 @@ class WatermarkState:
             & prior_rows.view(1, draft_token_num, draft_token_num)
         ).any(dim=2)
         selected &= repeated_in_tree.flatten().logical_not()
-        partial_scores, partial_token_ids, output_token_ids = (
-            self._ensure_selection_buffers(logits.shape[0], logits.shape[1])
-        )
-        selected = force_watermark_tokens(
+        selected = self._force_rows(
             logits=logits,
             context_hashes=context_hashes,
             eligible=selected,
-            temperatures=sampling_info.temperatures.repeat_interleave(
-                draft_token_num, dim=0
-            ),
-            top_ks=top_ks,
-            top_ps=sampling_info.top_ps.repeat_interleave(draft_token_num, dim=0),
-            min_ps=sampling_info.min_ps.repeat_interleave(draft_token_num, dim=0),
+            sampling_info=sampling_info,
+            rows_per_config=draft_token_num,
             keys=keys,
             keys_b=keys_b,
             mixing_thresholds=mixing_thresholds,
-            max_top_k=sampling_info.facts.max_top_k,
-            partial_scores=partial_scores,
-            partial_token_ids=partial_token_ids,
-            output_token_ids=output_token_ids,
-            max_probability=self.max_probability,
         )
         return context_hashes, selected
 
@@ -427,31 +455,9 @@ class WatermarkState:
         from sglang.kernels.ops.sampling.textseal_selector import (
             can_use_finite_topk_watermark,
             force_speculative_watermark_tokens_triton,
+            force_watermark_tokens_sort_free_triton,
             prepare_speculative_watermark_contexts_triton,
         )
-
-        if not can_use_finite_topk_watermark(
-            sampling_info.facts.max_top_k, logits.shape[1]
-        ):
-            contexts, context_lengths = self.speculative_contexts(
-                req_pool_indices=req_pool_indices,
-                draft_tokens=draft_tokens,
-                custom_mask=custom_mask,
-                positions=positions,
-                draft_token_num=draft_token_num,
-                full_mask=full_mask,
-                context_windows=context_windows,
-            )
-            return self.force_speculative(
-                logits=logits,
-                req_pool_indices=req_pool_indices,
-                contexts=contexts,
-                context_lengths=context_lengths,
-                sampling_info=sampling_info,
-                draft_token_num=draft_token_num,
-                keys=keys,
-                watermark_enabled=watermark_enabled,
-            )
 
         num_rows = req_pool_indices.shape[0] * draft_token_num
         context_hashes, context_lengths, eligible = self._ensure_context_buffers(
@@ -477,25 +483,53 @@ class WatermarkState:
             full_mask,
         )
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
-        _, _, output_token_ids = self._ensure_selection_buffers(
-            num_rows, logits.shape[1]
+        partial_scores, partial_token_ids, output_token_ids = (
+            self._ensure_selection_buffers(num_rows, logits.shape[1])
         )
-        selected_tokens = force_speculative_watermark_tokens_triton(
-            logits=logits,
-            context_hashes=context_hashes,
-            eligible=eligible,
-            temperatures=sampling_info.temperatures,
-            top_ks=sampling_info.top_ks,
-            top_ps=sampling_info.top_ps,
-            min_ps=sampling_info.min_ps,
-            keys=keys,
-            keys_b=keys_b,
-            mixing_thresholds=mixing_thresholds,
-            draft_token_num=draft_token_num,
-            max_top_k=sampling_info.facts.max_top_k,
-            output_token_ids=output_token_ids,
-            max_probability=self.max_probability,
-        )
+        if can_use_finite_topk_watermark(
+            sampling_info.facts.max_top_k, logits.shape[1]
+        ):
+            selected_tokens = force_speculative_watermark_tokens_triton(
+                logits=logits,
+                context_hashes=context_hashes,
+                eligible=eligible,
+                temperatures=sampling_info.temperatures,
+                top_ks=sampling_info.top_ks,
+                top_ps=sampling_info.top_ps,
+                min_ps=sampling_info.min_ps,
+                keys=keys,
+                keys_b=keys_b,
+                mixing_thresholds=mixing_thresholds,
+                draft_token_num=draft_token_num,
+                max_top_k=sampling_info.facts.max_top_k,
+                output_token_ids=output_token_ids,
+                max_probability=self.max_probability,
+            )
+        elif _can_use_sort_free_watermark(sampling_info.facts, self.max_probability):
+            selected_tokens = force_watermark_tokens_sort_free_triton(
+                logits,
+                _top_p_support(logits, sampling_info, draft_token_num),
+                context_hashes,
+                eligible,
+                keys,
+                keys_b,
+                mixing_thresholds,
+                rows_per_config=draft_token_num,
+                partial_scores=partial_scores,
+                partial_token_ids=partial_token_ids,
+                output_token_ids=output_token_ids,
+            )
+        else:
+            return context_hashes, self._force_rows(
+                logits=logits,
+                context_hashes=context_hashes,
+                eligible=eligible,
+                sampling_info=sampling_info,
+                rows_per_config=draft_token_num,
+                keys=keys,
+                keys_b=keys_b,
+                mixing_thresholds=mixing_thresholds,
+            )
         return context_hashes, eligible & (selected_tokens >= 0)
 
     def record_speculative(
@@ -589,6 +623,7 @@ class WatermarkState:
         if logits.is_cuda:
             from sglang.kernels.ops.sampling.textseal_selector import (
                 can_use_finite_topk_watermark,
+                force_watermark_tokens_sort_free_triton,
                 force_watermark_tokens_with_state_triton,
                 prepare_watermark_contexts_triton,
             )
@@ -635,6 +670,25 @@ class WatermarkState:
                 eligible,
                 record_context=False,
             )
+            if _can_use_sort_free_watermark(sampling_info.facts, self.max_probability):
+                selected_tokens = force_watermark_tokens_sort_free_triton(
+                    logits,
+                    _top_p_support(logits, sampling_info, 1),
+                    context_hashes,
+                    eligible,
+                    keys,
+                    keys_b,
+                    mixing_thresholds,
+                    partial_scores=partial_scores,
+                    partial_token_ids=partial_token_ids,
+                    output_token_ids=output_token_ids,
+                )
+                self._record_contexts(
+                    req_pool_indices,
+                    context_hashes,
+                    eligible & (selected_tokens >= 0),
+                )
+                return
         else:
             contexts, context_lengths = self.contexts_tail(
                 req_pool_indices, context_windows
@@ -692,3 +746,31 @@ class WatermarkState:
         self.lengths[pool_indices] = torch.clamp(
             self.lengths[pool_indices] + 1, max=self.context_window
         )
+
+
+def _can_use_sort_free_watermark(facts: SamplingFacts, max_probability: float) -> bool:
+    # The sort-free selector takes its candidates from the top-p support alone;
+    # top-k, min-p and the entropy gate still need the sorted selector.
+    return not facts.need_top_k and not facts.need_min_p and max_probability >= 1.0
+
+
+def _top_p_support(
+    logits: torch.Tensor, sampling_info: SamplingBatchInfo, rows_per_config: int
+) -> torch.Tensor:
+    batch_size = sampling_info.temperatures.shape[0]
+    num_rows, vocab_size = logits.shape
+    probabilities = torch.softmax(
+        logits.view(batch_size, rows_per_config, vocab_size)
+        / sampling_info.temperatures.view(batch_size, 1, 1),
+        dim=-1,
+    ).view(num_rows, vocab_size)
+    if not sampling_info.facts.need_top_p:
+        return probabilities
+    # The sampler's own top-p renorm, so a watermarked row keeps the support and
+    # the cross-rank determinism of an ordinary sampled row.
+    from sglang.srt.layers.sampling_renorm import top_p_renorm_prob
+
+    return top_p_renorm_prob(
+        probabilities,
+        sampling_info.top_ps.repeat_interleave(rows_per_config, dim=0),
+    )
