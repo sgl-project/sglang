@@ -174,6 +174,66 @@ class TestLSECombineReturnLSE(CustomTestCase):
         self.assertEqual(triton_lse.shape, (B, H_local))
         self.assertFalse(torch.isnan(triton_lse).any())
 
+    def test_return_lse_non_contiguous_recv_lse(self):
+        """Non-contiguous (transposed or head-sliced) recv_lse must write out_lse
+        using out_lse's own strides rather than recv_lse's strides."""
+        import math
+
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        torch.manual_seed(7)
+        N, B, H_local, D = 2, 4, 8, 64
+        partial_outputs = torch.randn(
+            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
+        )
+
+        # Transposed layout [N, H_local, B] -> [N, B, H_local]
+        transposed_lse = torch.randn(
+            N, H_local, B, device=self.device, dtype=torch.float32
+        ).transpose(1, 2)
+        # Head-sliced layout with stride(1) > H_local (would write OOB if misused)
+        padded_lse = torch.randn(
+            N, B, H_local + 8, device=self.device, dtype=torch.float32
+        )
+        sliced_lse = padded_lse[:, :, :H_local]
+
+        for name, lse_view in (("transposed", transposed_lse), ("sliced", sliced_lse)):
+            self.assertFalse(lse_view.is_contiguous())
+            for is_base_e in (True, False):
+                with self.subTest(layout=name, is_base_e=is_base_e):
+                    ref_out, ref_lse = dcp_lse_combine_triton(
+                        partial_outputs,
+                        lse_view.contiguous(),
+                        is_lse_base_on_e=is_base_e,
+                        return_lse=True,
+                    )
+                    got_out, got_lse = dcp_lse_combine_triton(
+                        partial_outputs,
+                        lse_view,
+                        is_lse_base_on_e=is_base_e,
+                        return_lse=True,
+                    )
+                    expected_lse = (
+                        torch.logsumexp(lse_view.float().cpu(), dim=0)
+                        if is_base_e
+                        else torch.logsumexp(
+                            lse_view.float().cpu() * math.log(2.0), dim=0
+                        )
+                        / math.log(2.0)
+                    )
+                    torch.testing.assert_close(
+                        got_out.float().cpu(),
+                        ref_out.float().cpu(),
+                        atol=1e-5,
+                        rtol=1e-5,
+                    )
+                    torch.testing.assert_close(
+                        got_lse.cpu(), ref_lse.cpu(), atol=1e-5, rtol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        got_lse.cpu(), expected_lse, atol=1e-4, rtol=1e-4
+                    )
+
 
 class TestLSECombineEdgeCases(CustomTestCase):
     """Test edge cases for LSE combine."""
@@ -244,6 +304,121 @@ class TestLSECombineEdgeCases(CustomTestCase):
         torch.testing.assert_close(
             triton_result.float().cpu(), expected.cpu(), atol=1e-2, rtol=1e-2
         )
+
+    def test_empty_shard_with_nan_output_does_not_poison(self):
+        """An empty/invalid shard (-inf, NaN, or +inf LSE) with NaN/Inf partial
+        output must contribute 0."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        for is_base_e in (True, False):
+            with self.subTest(is_base_e=is_base_e):
+                outputs = torch.ones(
+                    2, 5, 4, 64, device=self.device, dtype=torch.bfloat16
+                )
+                outputs[0, 0] = 2.5
+                outputs[1, 0] = float("nan")  # -inf LSE with NaN output
+                outputs[1, 1] = float("inf")  # -inf LSE with Inf output
+                outputs[0, 2] = 3.0
+                outputs[1, 2] = float("nan")  # NaN LSE with NaN output
+                outputs[0, 3] = 4.0
+                outputs[1, 3] = float("inf")  # +inf LSE with Inf output
+                outputs[:, 4] = float("nan")  # all shards empty
+
+                lses = torch.zeros(2, 5, 4, device=self.device, dtype=torch.float32)
+                lses[1, 0] = float("-inf")
+                lses[1, 1] = float("-inf")
+                lses[1, 2] = float("nan")
+                lses[1, 3] = float("inf")
+                lses[:, 4] = float("-inf")
+
+                combined, combined_lse = dcp_lse_combine_triton(
+                    outputs, lses, is_lse_base_on_e=is_base_e, return_lse=True
+                )
+                self.assertTrue((combined[0] == 2.5).all())
+                self.assertTrue((combined[1] == 1.0).all())
+                self.assertTrue((combined[2] == 3.0).all())
+                self.assertTrue((combined[3] == 4.0).all())
+                self.assertTrue((combined[4] == 0.0).all())
+                for row in range(4):
+                    self.assertTrue(
+                        torch.allclose(
+                            combined_lse[row], torch.zeros_like(combined_lse[row])
+                        )
+                    )
+                self.assertTrue(torch.isneginf(combined_lse[4]).all())
+
+    def test_non_power_of_two_head_dim_and_strided_output(self):
+        """dcp_lse_combine_triton must support non-power-of-two HEAD_DIM,
+        non-unit D stride, and zero-sized dimensions."""
+        import math
+
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+        from sglang.test.kernels.dcp import lse_weighted_combine_cpu
+
+        torch.manual_seed(19)
+        for N, D, is_base_e, stride_d in (
+            (2, 80, True, 1),
+            (3, 192, False, 1),
+            (4, 96, True, 2),
+        ):
+            with self.subTest(N=N, D=D, is_base_e=is_base_e, stride_d=stride_d):
+                B, H_local = 3, 4
+                base_outputs = torch.randn(
+                    N, B, H_local, D * stride_d, device=self.device, dtype=torch.bfloat16
+                )
+                partial_outputs = base_outputs[..., ::stride_d]
+                partial_lses = torch.randn(
+                    N, B, H_local, device=self.device, dtype=torch.float32
+                )
+                expected = lse_weighted_combine_cpu(
+                    partial_outputs.cpu(), partial_lses.cpu(), is_lse_base_on_e=is_base_e
+                )
+                expected_lse = (
+                    torch.logsumexp(partial_lses.float().cpu(), dim=0)
+                    if is_base_e
+                    else torch.logsumexp(
+                        partial_lses.float().cpu() * math.log(2.0), dim=0
+                    )
+                    / math.log(2.0)
+                )
+                got_out, got_lse = dcp_lse_combine_triton(
+                    partial_outputs,
+                    partial_lses,
+                    is_lse_base_on_e=is_base_e,
+                    return_lse=True,
+                )
+                torch.testing.assert_close(
+                    got_out.float().cpu(), expected.float(), atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(
+                    got_lse.cpu(), expected_lse, atol=1e-4, rtol=1e-4
+                )
+
+        # Zero-sized N, B, H_local, D edge cases
+        for shape in ((0, 2, 4, 64), (2, 0, 4, 64), (2, 2, 0, 64), (2, 2, 4, 0)):
+            N, B, H_local, D = shape
+            with self.subTest(zero_shape=shape):
+                out_in = torch.empty(
+                    N, B, H_local, D, device=self.device, dtype=torch.bfloat16
+                )
+                lse_in = torch.zeros(
+                    N, B, H_local, device=self.device, dtype=torch.float32
+                )
+                got_out, got_lse = dcp_lse_combine_triton(
+                    out_in, lse_in, is_lse_base_on_e=True, return_lse=True
+                )
+                self.assertEqual(got_out.shape, (B, H_local, D))
+                self.assertEqual(got_lse.shape, (B, H_local))
+                if N == 0:
+                    self.assertTrue((got_out == 0).all())
+                    self.assertTrue(torch.isneginf(got_lse).all())
+                elif D == 0:
+                    torch.testing.assert_close(
+                        got_lse.cpu(),
+                        torch.logsumexp(lse_in.cpu(), dim=0),
+                        atol=1e-4,
+                        rtol=1e-4,
+                    )
 
 
 class TestLSEBaseByBackend(CustomTestCase):

@@ -611,8 +611,11 @@ def _dcp_lse_combine_kernel(
     out_stride_B,
     out_stride_H,
     out_stride_D,
+    out_lse_stride_B,
+    out_lse_stride_H,
     N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     IS_BASE_E: tl.constexpr,
     RETURN_LSE: tl.constexpr,
 ):
@@ -627,7 +630,9 @@ def _dcp_lse_combine_kernel(
     """
     batch_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1).to(tl.int64)
-    d_offsets = tl.arange(0, HEAD_DIM)
+    d_offsets = tl.arange(0, BLOCK_D)
+    d_mask = d_offsets < HEAD_DIM
+    d_offsets_i64 = d_offsets.to(tl.int64)
 
     lse_base = batch_idx * recv_lse_stride_B + head_idx * recv_lse_stride_H
 
@@ -637,7 +642,10 @@ def _dcp_lse_combine_kernel(
         (lse_max != lse_max) | (lse_max == float("inf")), -float("inf"), lse_max
     )
     for i in tl.static_range(1, N):
-        lse_i = tl.load(recv_lse_ptr + lse_base + i * recv_lse_stride_N).to(tl.float32)
+        shard_i64 = tl.full([], i, dtype=tl.int64)
+        lse_i = tl.load(
+            recv_lse_ptr + lse_base + shard_i64 * recv_lse_stride_N
+        ).to(tl.float32)
         lse_i = tl.where(
             (lse_i != lse_i) | (lse_i == float("inf")), -float("inf"), lse_i
         )
@@ -647,10 +655,13 @@ def _dcp_lse_combine_kernel(
 
     # Pass 2: accumulate weighted outputs
     weight_sum = tl.zeros([], dtype=tl.float32)
-    acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
 
     for i in tl.static_range(N):
-        lse_i = tl.load(recv_lse_ptr + lse_base + i * recv_lse_stride_N).to(tl.float32)
+        shard_i64 = tl.full([], i, dtype=tl.int64)
+        lse_i = tl.load(
+            recv_lse_ptr + lse_base + shard_i64 * recv_lse_stride_N
+        ).to(tl.float32)
         lse_i = tl.where(
             (lse_i != lse_i) | (lse_i == float("inf")), -float("inf"), lse_i
         )
@@ -662,28 +673,42 @@ def _dcp_lse_combine_kernel(
         weight_sum += w
 
         o_offsets = (
-            i * recv_output_stride_N
+            shard_i64 * recv_output_stride_N
             + batch_idx * recv_output_stride_B
             + head_idx * recv_output_stride_H
-            + d_offsets * recv_output_stride_D
+            + d_offsets_i64 * recv_output_stride_D
         )
-        partial_out = tl.load(recv_output_ptr + o_offsets).to(tl.float32)
-        acc += partial_out * w
+        active = w > 0.0
+        partial_out = tl.load(
+            recv_output_ptr + o_offsets,
+            mask=d_mask & active,
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.where(active, partial_out * w, 0.0)
 
     acc = acc / tl.maximum(weight_sum, 1.0)
 
     out_offsets = (
-        batch_idx * out_stride_B + head_idx * out_stride_H + d_offsets * out_stride_D
+        batch_idx * out_stride_B
+        + head_idx * out_stride_H
+        + d_offsets_i64 * out_stride_D
     )
-    tl.store(out_ptr + out_offsets, acc.to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + out_offsets, acc.to(out_ptr.dtype.element_ty), mask=d_mask)
 
     if RETURN_LSE:
         if IS_BASE_E:
-            global_lse = tl.log(weight_sum) + lse_max
+            global_lse = tl.where(
+                weight_sum > 0.0, tl.log(weight_sum) + lse_max, -float("inf")
+            )
         else:
-            global_lse = tl.log2(weight_sum) + lse_max
-        out_lse_offset = batch_idx * recv_lse_stride_B + head_idx * recv_lse_stride_H
-        tl.store(out_lse_ptr + out_lse_offset, global_lse)
+            global_lse = tl.where(
+                weight_sum > 0.0, tl.log2(weight_sum) + lse_max, -float("inf")
+            )
+        out_lse_offset = batch_idx * out_lse_stride_B + head_idx * out_lse_stride_H
+        tl.store(
+            out_lse_ptr + out_lse_offset,
+            global_lse.to(out_lse_ptr.dtype.element_ty),
+        )
 
 
 def dcp_lse_combine_triton(
@@ -713,6 +738,12 @@ def dcp_lse_combine_triton(
         if return_lse
         else recv_lse.new_empty(0)
     )
+    if B == 0 or H_local == 0 or N == 0:
+        if B > 0 and H_local > 0 and N == 0:
+            out.zero_()
+            if return_lse:
+                out_lse.fill_(float("-inf"))
+        return out, (out_lse if return_lse else None)
 
     grid = (B, H_local)
     _dcp_lse_combine_kernel[grid](
@@ -730,8 +761,11 @@ def dcp_lse_combine_triton(
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        out_lse.stride(0) if return_lse else 0,
+        out_lse.stride(1) if return_lse else 0,
         N=N,
         HEAD_DIM=D,
+        BLOCK_D=max(1, triton.next_power_of_2(D)),
         IS_BASE_E=is_lse_base_on_e,
         RETURN_LSE=return_lse,
     )
