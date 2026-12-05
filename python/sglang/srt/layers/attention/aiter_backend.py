@@ -756,6 +756,7 @@ class AiterAttnBackend(AttentionBackend):
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
     deterministic_prefill_max_q: Optional[int] = None
+    _fp8_prefill_q_enabled: bool = False
     use_muse_attention_paths: bool = False
     muse_extend_fp8_q: bool = False
     muse_extend_swa_gluon: bool = False
@@ -1070,6 +1071,12 @@ class AiterAttnBackend(AttentionBackend):
             and envs.SGLANG_ROCM_MUSE_SYNC_FREE_VERIFY.get()
         ):
             self.needs_cpu_seq_lens = False
+        # Preserve Muse's existing dynamic Q policy and generic fallbacks.
+        self._fp8_prefill_q_enabled = (
+            envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.get()
+            and getattr(model_runner.model_config.hf_config, "model_type", None)
+            not in ("muse_spark", "muse_spark_text")
+        )
         self.muse_extend_fp8_q = (
             self.use_muse_attention_paths and envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.get()
         )
@@ -2091,6 +2098,15 @@ class AiterAttnBackend(AttentionBackend):
                 window=uni_window[0] + 1 if swa_gluon else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        # Static Q belongs only to generic unified attention. Keep Muse's
+        # dynamic quantizer, minimum-Q envelope, and dispatches unchanged.
+        if (
+            self._fp8_prefill_q_enabled
+            and not self.use_muse_attention_paths
+            and q_descale is None
+            and self.kv_cache_dtype == fp8_dtype
+        ):
+            q_u, q_descale = self._quantize_q_fp8(q_u)
         unified_attention(
             q=q_u,
             k=k_paged,
