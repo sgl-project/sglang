@@ -267,6 +267,9 @@ class AttentionBackend(ABC):
 
     # True when prefill graph metadata can use ForwardBatch.max_seq_len_override.
     supports_prefill_cuda_graph_max_context_size: bool = False
+    # True when the backend refuses every prefill graph in this configuration:
+    # no prefill graph is captured, and every prefill step runs eagerly.
+    disables_prefill_cuda_graph: bool = False
     # Replayed context limit when the user sets none; None when nothing the backend
     # captures depends on the context length.
     prefill_cuda_graph_default_max_seq_len: Optional[int] = None
