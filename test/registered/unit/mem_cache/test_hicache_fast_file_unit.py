@@ -827,6 +827,60 @@ class TestMetadataCacheIntegration(FastFileTestBase):
                     torch.equal(backend.get("page", _t(80)), _t(80, fill=7))
                 )
 
+    def test_corrupt_page_cleanup_fences_an_earlier_read(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                backend = self.make_backend(
+                    max_size=160, enable_metadata_cache=True, metadata_ttl=-1.0
+                )
+                old_page = _t(40, fill=3)
+                new_page = _t(80, fill=9)
+                self.assertTrue(backend.set("page", old_page))
+                stem = backend._get_suffixed_key("page")
+                path = backend._page_path(stem)
+                metadata = backend.metadata_cache
+                add = metadata.add
+                remove_corrupt_page = backend._remove_corrupt_page
+                caller = threading.current_thread()
+                reached_add = threading.Event()
+                resume = threading.Event()
+
+                def pause_old_add(key, **kwargs):
+                    if threading.current_thread() is not caller:
+                        reached_add.set()
+                        if not resume.wait(timeout=5):
+                            raise TimeoutError("test did not resume the earlier read")
+                    add(key, **kwargs)
+
+                def revalidate(path_key, page_path, expected):
+                    if replace:
+                        self.assertTrue(backend.set("page", new_page))
+                    remove_corrupt_page(path_key, page_path, expected)
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_old_add),
+                    mock.patch.object(
+                        backend, "_remove_corrupt_page", side_effect=revalidate
+                    ),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    old_read = executor.submit(backend.get, "page", _t(40))
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        self.assertIsNone(backend.get("page", _t(80)))
+                        self.assertEqual(os.path.exists(path), replace)
+                        self.assertEqual(metadata.contains(stem), replace)
+                    finally:
+                        resume.set()
+                    self.assertTrue(torch.equal(old_read.result(timeout=5), old_page))
+
+                self.assertEqual(backend.batch_exists(["page"]), int(replace))
+                self.assertEqual(
+                    backend._evictor.snapshot()["total_bytes"], 80 if replace else 0
+                )
+                if replace:
+                    self.assertTrue(torch.equal(backend.get("page", _t(80)), new_page))
+
     def test_failed_replacement_fences_delayed_positive_metadata(self):
         for unlink in (False, True):
             with self.subTest(unlink=unlink):

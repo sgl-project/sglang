@@ -449,6 +449,8 @@ class HiCacheFastFile(HiCacheFile):
                 )
                 return
             self._evictor.forget(suffixed)
+            if self.metadata_cache is not None:
+                self.metadata_cache.invalidate(suffixed)
 
     def _write_page_buffers(
         self, key: str, buffers: list[memoryview]
