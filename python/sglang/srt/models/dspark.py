@@ -111,6 +111,8 @@ class FusedKvWriteBundle(msgspec.Struct, frozen=True):
     head_dim: int
     rotary_dim: int
     is_neox_style: bool
+    # RoPE as the bf16 rotary_embedding kernel rounds it (the per-layer path on HIP).
+    rope_bf16_ops: bool = False
 
 
 # DSpark confidence is a per-token score that must stay in [0, 1].
@@ -838,7 +840,9 @@ class DSparkDraftMixin:
         """Per-layer multipliers the K norm applies to the normalized row."""
         return [layer.self_attn.k_norm.weight.data for layer in self.layers]
 
-    def _fused_kv_write_layout(self, pool, *, project) -> Optional[FusedKvWriteBundle]:
+    def _fused_kv_write_layout(
+        self, pool, *, project, rope_bf16_ops: bool = False
+    ) -> Optional[FusedKvWriteBundle]:
         """Validate the bf16 pool layout and plain RoPE the fused kernel needs.
 
         ``project`` maps the context hidden to every layer's [K | V] columns,
@@ -913,6 +917,7 @@ class DSparkDraftMixin:
             head_dim=head_dim,
             rotary_dim=rotary_dim,
             is_neox_style=rotary.is_neox_style,
+            rope_bf16_ops=rope_bf16_ops,
         )
 
     def _stacked_ctx_kv_params(self) -> Optional[dict]:
@@ -1000,6 +1005,7 @@ class DSparkDraftMixin:
                 locs_row_width=locs_row_width,
                 is_neox_style=bundle.is_neox_style,
                 rotary_dim=bundle.rotary_dim,
+                rope_bf16_ops=bundle.rope_bf16_ops,
             )
             return
 

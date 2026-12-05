@@ -2726,9 +2726,40 @@ class Envs:
     # Run the sparse prefill main attention through AITER's Gluon paged attention
     # instead of the Triton kernel. Unsupported cases fall back to Triton.
     SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL = EnvBool(True)
+    # gfx950 (MI355X) TP4 MiniMax-M3 decode and target-verify layer boundaries: fuse the custom
+    # all-reduce, residual add, Gemma RMSNorm and the fp8 quant the next GEMM reads into one
+    # lamport kernel (also the DSpark MiniMax draft layers' FFN-input boundary: the draft layers
+    # subclass the target's; SGLANG_OPT_DSPARK_MINIMAX_DRAFT_AR_NORM adds the draft's attention
+    # input and final norm). Default off; on/off only (anything else raises ValueError). gfx950 and
+    # hidden size 6144 at TP4 only (declined elsewhere, and under deterministic or
+    # batch-invariant inference, TBO and breakable graphs). Needs the custom all-reduce and AITER with
+    # IPCBufferPool.open_peer_buffers (de06bd30b or later; declined with a warning on older AITER). Builds an
+    # 18 MiB IPC inbox per rank when the model's layers are constructed (the size is fixed by the kernel's row limits).
+    SGLANG_OPT_MINIMAX_AR_NORM_QUANT = EnvBool(False)
+    # With SGLANG_OPT_MINIMAX_AR_NORM_QUANT: the largest batch that uses the one-shot exchange
+    # (larger batches use the two-shot). Default 16, valid 1..64 (the one-shot inbox holds
+    # 64 rows), else ValueError. Measured on MI355X TP4 only.
+    SGLANG_OPT_MINIMAX_AR_NORM_QUANT_ONE_SHOT_MAX_ROWS = EnvInt(16)
+    # With SGLANG_OPT_MINIMAX_AR_NORM_QUANT: the largest batch that emits per-token fp8 (the format
+    # of the rowwise GEMM, which serves up to 128 rows). Default 128, valid
+    # SGLANG_OPT_MINIMAX_AR_NORM_QUANT_ONE_SHOT_MAX_ROWS..128, else ValueError. MI355X TP4 only.
+    SGLANG_OPT_MINIMAX_AR_NORM_QUANT_MAX_ROWS = EnvInt(128)
     # gfx950 M3.1 main K/V and index-K cache layout: auto (the packed NVFP4 MSA-v1 pool
     # under DSPARK, fp8 otherwise) or fp8 (e4m3) everywhere
     SGLANG_MINIMAX_M3_AMD_KV_FORMAT = EnvStr("auto")
+    # gfx950 (MI355X) DSpark MiniMax draft: project every draft layer's committed context K/V
+    # with one stacked block-fp8 GEMM and one fused K-norm + RoPE + KV write, instead of one
+    # projection, norm, rotary and store per layer. Default off; on/off only (anything else
+    # raises ValueError). Needs SGLANG_DSPARK_STACKED_CTX_KV (default on) and block-fp8 aiter
+    # qkv projections; declines with a warning otherwise, and is ignored off gfx950. The
+    # stacked GEMM can differ from the per-layer ones in accumulation order.
+    SGLANG_OPT_DSPARK_MINIMAX_BLOCK_FP8_CTX_KV = EnvBool(False)
+    # gfx950 (MI355X) TP4 DSpark MiniMax draft: the draft layers' input norms quantize for
+    # qkv_proj and fuse with the TP all-reduce of the previous output (at most 128 rows), and
+    # the final norm completes the last layer's all-reduce in the same kernel. Default off;
+    # on/off only (anything else raises ValueError). Takes effect only with
+    # SGLANG_OPT_MINIMAX_AR_NORM_QUANT; read once when the draft model is built.
+    SGLANG_OPT_DSPARK_MINIMAX_DRAFT_AR_NORM = EnvBool(False)
     # gfx950 M3.1 at TP4 sets ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset, measured
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0
     # leaves an unset level unset
