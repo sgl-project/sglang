@@ -1,5 +1,7 @@
 import logging
+from bisect import bisect_right
 from functools import lru_cache
+from math import isqrt
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -157,6 +159,96 @@ INDEXER_K_CACHE_PRESHUFFLE_TILE = 16
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+def _extend_row_kv(
+    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int
+) -> Optional[torch.Tensor]:
+    """Each extend row's KV length (int64, >= 1), or None when the request
+    lengths do not describe ``num_rows`` rows."""
+    seq = seq_lens_cpu.to(torch.int64)
+    if not (
+        len(extend_lens) == seq.numel()
+        and sum(extend_lens) == num_rows
+        and min(extend_lens) >= 0
+    ):
+        return None
+    ext = torch.tensor(extend_lens, dtype=torch.int64)
+    row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
+    row_pos = torch.arange(num_rows, dtype=torch.int64) - row_req_start
+    row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
+    return row_kv.clamp_(min=1)
+
+
+def kv_balanced_row_bounds(
+    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int, parts: int
+) -> list[int]:
+    """Contiguous row bounds 0 = b_0 < ... < b_parts = num_rows of an extend
+    batch, balanced by each row's KV length (what the indexer logits and top-k
+    cost scale with); host-only math."""
+    seq = seq_lens_cpu.to(torch.int64)
+    if (
+        len(extend_lens) == seq.numel()
+        and sum(extend_lens) == num_rows
+        and min(extend_lens) >= 0
+    ):
+        # Within each request, row cost is max(prefix + position + 1, 1).
+        # Its cumulative cost is a flat head followed by an arithmetic
+        # series. Keep only request boundaries, not one tensor entry per
+        # query row; the exact inverse finds the same right-side cut.
+        rows = [0]
+        costs = [0]
+        plans = []
+        for length, ext in zip(seq.tolist(), extend_lens):
+            prefix = length - ext
+            flat = min(ext, max(0, -prefix))
+            tail = ext - flat
+            a = 2 * (prefix + flat) + 1
+            plans.append((flat, a))
+            rows.append(rows[-1] + ext)
+            costs.append(costs[-1] + flat + tail * (a + tail) // 2)
+
+        cuts = []
+        for rank in range(1, parts):
+            target = costs[-1] * rank // parts
+            req = bisect_right(costs, target) - 1
+            budget = target - costs[req]
+            flat, a = plans[req]
+            # Tail cost for n rows is n * (a + n) / 2. Use integer
+            # sqrt to find the largest n whose cost is within budget.
+            n = (
+                budget
+                if budget < flat
+                else flat + (isqrt(a * a + 8 * (budget - flat)) - a) // 2
+            )
+            cuts.append(rows[req] + n)
+    else:
+        cuts = [num_rows * r // parts for r in range(1, parts)]
+    bounds = [0]
+    for r, cut in enumerate(cuts, start=1):
+        bounds.append(min(max(cut, bounds[-1] + 1), num_rows - (parts - r)))
+    bounds.append(num_rows)
+    return bounds
+
+
+def sparse_attention_balanced(
+    bounds: list[int],
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: list[int],
+    top_k: int,
+    tolerance: float = 1.1,
+) -> bool:
+    """Whether row ``bounds`` split the sparse attention within ``tolerance`` x
+    the even share. A row costs about top_k + min(KV length, top_k): a fixed
+    per-row part near top_k keys (measured on SM107) plus its selected keys."""
+    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
+    if row_kv is None:
+        return False
+    cum = torch.cat(
+        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
+    )
+    block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
+    return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
 
 
 def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int, index_kpool: int = 1):

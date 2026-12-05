@@ -1,4 +1,7 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,7 +14,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host import base, common, rocm_budget
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
@@ -223,6 +226,57 @@ class TestHiCacheAutoSize(CustomTestCase):
         self.assertIsNone(
             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
         )
+
+
+class TestRocmPinnableShare(CustomTestCase):
+    def test_hip_host_malloc_pools_fit_the_free_gtt(self):
+        """hipHostMalloc pools draw on GTT shared with every process on the node: a
+        share cut from the TTM limit or the GTT total overflows it. Other memory is
+        registered, not GTT, and keeps the TTM share."""
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as root:
+            device = os.path.join(root, "card0", "device")
+            os.makedirs(device)
+            for name, gtt in (("total", 1376), ("used", 300)):
+                with open(os.path.join(device, f"mem_info_gtt_{name}"), "w") as f:
+                    f.write(str(gtt * gib))
+            gtt_free = rocm_budget._gtt_free_bytes(Path(root))
+        self.assertEqual(gtt_free, 1076 * gib)
+
+        def share(limit_gib):
+            return (limit_gib * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
+
+        # (gfx950, allocator) -> GiB the 8 ranks' shares are cut from
+        cases = (
+            (True, common.HostTensorAllocator, 1076),
+            (False, common.HostTensorAllocator, 1076),
+            (True, None, 1536),
+        )
+        for gfx950, allocator, limit_gib in cases:
+            with (
+                self.subTest(gfx950=gfx950, allocator=allocator),
+                patch.object(common, "_is_hip", True),
+                patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
+                patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
+                patch.object(rocm_budget.base, "ranks_per_host", return_value=8),
+                patch.object(rocm_budget, "_ttm_limit_bytes", return_value=1536 * gib),
+                patch.object(rocm_budget, "_gtt_free_bytes", return_value=gtt_free),
+            ):
+                self.assertEqual(
+                    rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
+                )
+
+    def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
+        """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
+        a pool larger than the free GTT pass preflight."""
+        with (
+            patch.object(common, "_is_hip", True),
+            patch.dict(
+                os.environ,
+                {"HSA_USERPTR_FOR_PAGED_MEM": "0", "SGLANG_HUGEPAGE_SIZE": "2MB"},
+            ),
+        ):
+            self.assertFalse(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
 
 
 if __name__ == "__main__":

@@ -360,6 +360,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             check_pending=MagicMock(return_value=False)
         )
         scheduler.external_corpus_manager = None
+        scheduler.enable_unified_cache_external_linker = False
 
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):
@@ -600,11 +601,12 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler._request_dispatcher.assert_not_called()
 
     def test_vmm_materialization_abort_reports_internal_error(self):
-        from sglang.srt.managers import schedule_batch
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.req_types import MultimodalInputs
 
-        req = object.__new__(schedule_batch.Req)
+        req = object.__new__(Req)
         req.rid = "request-id"
-        req.multimodal_inputs = schedule_batch.MultimodalInputs(mm_items=[])
+        req.multimodal_inputs = MultimodalInputs(mm_items=[])
         req.session = None
         req.grammar = object()
         req.origin_input_ids = [1, 2]
@@ -612,8 +614,9 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         req.logprob_start_len = 0
         req.to_finish = None
 
-        with patch.object(
-            schedule_batch, "get_parallel", return_value=SimpleNamespace(tp_rank=1)
+        with patch(
+            "sglang.srt.managers.req.get_parallel",
+            return_value=SimpleNamespace(tp_rank=1),
         ):
             req.set_finish_with_abort(
                 "reconstruction failed",

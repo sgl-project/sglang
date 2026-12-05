@@ -7,8 +7,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_MATCHED_STR
-from sglang.srt.managers.schedule_batch import Req
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 

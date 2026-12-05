@@ -38,7 +38,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.metrics_collector import SchedulerStats
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_disagg, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -85,6 +85,10 @@ def load_mlx_scheduler_module():
 class _Request(SimpleNamespace):
     # Requests are tracked by identity.
     __hash__ = object.__hash__
+
+
+class _SchedulerFake(SimpleNamespace):
+    disaggregation_mode = Scheduler.disaggregation_mode
 
 
 class TestSchedulerIdleStepCounters(CustomTestCase):
@@ -184,7 +188,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         # An overlapped launch can precede the previous prefill's result; the
         # span already charged to that prefill must not be charged twice.
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         prefill = self.make_batch(ForwardMode.EXTEND)
         decode = self.make_batch(ForwardMode.DECODE, extend_num_tokens=None)
         next_prefill = self.make_batch(ForwardMode.EXTEND)
@@ -208,7 +212,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         # A long-context chunk can outlast STEP_MAX_US and is still busy time.
         long_step = scheduler_module.STEP_MAX_US / 1e6 + 1.5
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         for i in range(2):
             prefill = self.make_batch(ForwardMode.EXTEND)
             self.launch_batch(scheduler, prefill, i * long_step)
@@ -227,7 +231,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def test_pause_between_prefills_is_not_charged(self):
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         first, second = (self.make_batch(ForwardMode.EXTEND) for _ in range(2))
         self.launch_batch(scheduler, first, 0.0)
         self.record_result(scheduler, first, 0.125)
@@ -241,7 +245,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
     def test_result_held_across_a_pause_excludes_the_pause(self):
         # An overlapped prefill launched before the pause has its result processed after resume.
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         batch = self.make_batch(ForwardMode.EXTEND)
         self.launch_batch(scheduler, batch, 0.0)
         self.pause_and_resume(scheduler, 0.05, 10.0)
@@ -252,7 +256,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
     def test_result_processed_during_an_open_pause_excludes_it(self):
         # A retract after an in-place pause processes the held result before resume.
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         first, second = (self.make_batch(ForwardMode.EXTEND) for _ in range(2))
         self.launch_batch(scheduler, first, 0.0)
         self.pause(scheduler, 0.125)
@@ -266,7 +270,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def test_many_pauses_inside_one_step_are_all_excluded(self):
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         batch = self.make_batch(ForwardMode.EXTEND)
         self.launch_batch(scheduler, batch, 0.0)
         for i in range(100):
@@ -279,7 +283,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def test_pause_inside_an_idle_gap_is_not_subtracted_from_the_next_prefill(self):
         scheduler = self.make_scheduler([])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        get_context().override("test", disaggregation_mode="null")
         first, second = (self.make_batch(ForwardMode.EXTEND) for _ in range(2))
         self.launch_batch(scheduler, first, 0.0)
         self.record_result(scheduler, first, 0.125)
@@ -325,8 +329,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         self, name, mode, expected
     ):
         clock = PrefillBusyClock()
-        scheduler = SimpleNamespace(
-            disaggregation_mode=mode,
+        scheduler = _SchedulerFake(
             server_args=None,
             max_total_num_tokens=1000,
             kv_shard_widening=1,
@@ -362,7 +365,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._get_total_prefill_busy_us = MethodType(
             Scheduler._get_total_prefill_busy_us, scheduler
         )
-        with published_topology(role="scheduler"):
+        with (
+            published_topology(role="scheduler"),
+            get_disagg().override(disaggregation_mode=mode.value),
+        ):
             Scheduler.init_load_inquirer(scheduler)
             scheduler.total_prefill_busy_us = 7
             clock.mark_busy(SECOND_NS)
@@ -527,7 +533,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
     def make_idle_scheduler(self):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.metrics_reporter = self.make_reporter()
-        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         scheduler.scheduler_stage_metrics = None
         scheduler.dp_attn_adapter = Mock()
         scheduler.deferred_responses = SimpleNamespace(
@@ -544,7 +550,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.request_receiver = SimpleNamespace(wait_for_progress=Mock())
         scheduler.enable_unified_memory = False
         scheduler.invariant_checker = Mock()
-        scheduler.gc_freezer = Mock()
+        scheduler.gc_controller = Mock()
         scheduler.forward_ct = 0
         scheduler.kv_events_publisher = Mock()
         scheduler.new_token_ratio_tracker = Mock()
@@ -706,6 +712,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def make_scheduler(self, schedule):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_unified_cache_external_linker = False
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.tp_size = get_parallel().tp_size
@@ -722,11 +729,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.forward_ct = 0
         scheduler.processed_tokens_counter = 0
         scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-        scheduler.enable_overlap = True
         scheduler.enable_continuous_input_polling = False
         scheduler.is_generation = True
         scheduler.dllm_config = None
-        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         scheduler._poll_timeout_aborts = Mock(return_value=[])
         scheduler.scheduler_stage_metrics = None
         scheduler.metrics_reporter = SimpleNamespace(
@@ -780,7 +786,6 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._war_barrier_is_coarse = Mock(return_value=True)
         scheduler._apply_war_barrier = Mock()
         scheduler.process_disagg_prefill_transfer_queue = Mock()
-        scheduler.launch_batch_sample_if_needed = Mock()
         scheduler.on_idle = Mock()
         return scheduler
 
