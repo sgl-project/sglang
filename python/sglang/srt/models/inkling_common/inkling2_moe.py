@@ -838,6 +838,9 @@ class Inkling2Experts(nn.Module):
             offsets = offsets[start : start + num_local + 1]
             dst2src = permutation.to(torch.int32)
         w13, w2 = self._marlin["w13"], self._marlin["w2"]
+        # The expected local rows pick the path and Humming's kernel, never the
+        # device counts.
+        valid_m = n * num_local // self.num_global_experts
         if marlin_sm90.uses_gemv(w13, tokens, num_local):
             matmul = partial(
                 marlin_sm90.gemv,
@@ -847,12 +850,11 @@ class Inkling2Experts(nn.Module):
         elif (
             self._humming
             and n >= self.humming_min_rows * self.num_global_experts
+            and valid_m * self.output_sizes["w2"] >= humming_sm90.MIN_LOCAL_WORK
             # Marlin and Humming round differently: batch invariance keeps Marlin.
             and not is_batch_invariant_mode_enabled()
         ):
             w13, w2 = self._humming["w13"], self._humming["w2"]
-            # The expected local rows pick Humming's kernel, never the device counts.
-            valid_m = n * num_local // self.num_global_experts
             routings = humming_sm90.route(
                 (w13, w2), counts, offsets, n, dst2src, valid_m
             )

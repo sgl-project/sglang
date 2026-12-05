@@ -21,6 +21,11 @@ COMPUTE_CONFIG = json.dumps({"use_f16_accum": False, "gemm_type": "indexed"})
 SCALE_2 = 2.0**-7
 # With num_warps=8 the swap runs at 54% to 70% of H200 DRAM peak (ncu); not tuned.
 SWAP_BLOCK = 4096
+# Least expected local rows x hidden size worth Humming: with few local experts its
+# tiles do not fill the GPU. Measured on H200 with Mini's EP4 rank (32 experts):
+# skewed routes 0.93x to 0.98x of Marlin up to 4.1M (896 tokens), 1.23x and up
+# from 4.4M (960 tokens).
+MIN_LOCAL_WORK = 1 << 22
 # Per device, a buffer as large as the largest scale tensor packed so far. Expert
 # layers run one at a time on the forward stream, so they share it.
 _scratch = {}

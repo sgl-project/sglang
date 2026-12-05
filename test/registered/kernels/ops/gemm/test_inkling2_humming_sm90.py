@@ -160,8 +160,9 @@ class TestInkling2HummingSm90(unittest.TestCase):
 
     def test_experts_switch_at_the_row_threshold(self):
         """Inkling2Experts runs both NVFP4 GEMMs on Humming once tokens x top-k reaches
-        32 rows per global expert, matching Marlin's output, and keeps Marlin below
-        that and under batch-invariant mode."""
+        32 rows per global expert and the local rows x hidden reach MIN_LOCAL_WORK,
+        matching Marlin's output, and keeps Marlin below either and under
+        batch-invariant mode."""
         from sglang.kernels.ops.gemm import inkling2_humming_sm90 as h
         from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
         from sglang.srt.model_loader.utils import set_default_torch_dtype
@@ -193,6 +194,8 @@ class TestInkling2HummingSm90(unittest.TestCase):
             route_scale=8.0,
         )
         gemm = mock.Mock(wraps=h.gemm)
+        # The threshold's local work: one rank holds every expert.
+        work = threshold * top_k * hidden
         torch.manual_seed(0)
         with (
             mock.patch.object(moe, "get_parallel", lambda: parallel),
@@ -209,10 +212,11 @@ class TestInkling2HummingSm90(unittest.TestCase):
                 else:
                     value.copy_((torch.rand(value.shape) + 0.125).to(value.dtype))
             layer.swizzle_nvfp4_scales()
-            for tokens, invariant, calls in (
-                (threshold - 1, False, 0),
-                (threshold, True, 0),
-                (threshold, False, 2),
+            for tokens, min_work, invariant, calls in (
+                (threshold - 1, work, False, 0),
+                (threshold, work + 1, False, 0),
+                (threshold, work, True, 0),
+                (threshold, work, False, 2),
             ):
                 x = torch.randn(tokens, hidden)
                 ids = torch.stack(
@@ -220,11 +224,14 @@ class TestInkling2HummingSm90(unittest.TestCase):
                 )
                 weights = torch.rand(tokens, top_k, dtype=torch.float32)
                 gemm.reset_mock()
-                with mock.patch.object(
-                    moe, "is_batch_invariant_mode_enabled", lambda: invariant
+                with (
+                    mock.patch.object(h, "MIN_LOCAL_WORK", min_work),
+                    mock.patch.object(
+                        moe, "is_batch_invariant_mode_enabled", lambda: invariant
+                    ),
                 ):
                     out = layer(x, weights, ids)
-                self.assertEqual(gemm.call_count, calls, (tokens, invariant))
+                self.assertEqual(gemm.call_count, calls, (tokens, min_work, invariant))
             packs, layer._humming = layer._humming, {}
             ref = layer(x, weights, ids)
             layer._humming = packs
