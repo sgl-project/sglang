@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Optional, Union
 
 import torch
@@ -7,6 +8,13 @@ from sgl_kernel_npu.operators.mamba import (
     conv_state_rollback,
     move_intermediate_cache,
 )
+
+try:
+    from sgl_kernel_npu.operators.attention.gdn import (
+        fused_gdn_commit as _sgl_fused_gdn_commit,
+    )
+except ImportError:
+    _sgl_fused_gdn_commit = None
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -302,37 +310,92 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         )
         last_steps = last_correct_step_indices.to(torch.int64)  # [N]
 
-        h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
-
-        move_intermediate_cache(
-            ssm_states,
-            intermediate_state_cache,
-            dst_indices_tensor,
-            src_indices_tensor,
-            last_steps,
-            h_block_size=h_block_size,
-        )
-
         draft_token_num = intermediate_state_cache.shape[2]
-        if mamba_track_indices is not None:
-            assert mamba_steps_to_track is not None
-            mamba_track_indices = mamba_track_indices.to(torch.int64)
-            mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+        ws = getattr(self.linear_attn_backend, "_fused_verify_ws", None)
+        if (
+            getattr(
+                getattr(self.linear_attn_backend, "forward_metadata", None),
+                "fused_verify_active",
+                False,
+            )
+            and _sgl_fused_gdn_commit is not None
+            and ws is not None
+            and getattr(ws, "rec_k_all", None) is not None
+        ):
+            track_slots_i64 = None
+            track_steps_i64 = None
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                mamba_track_indices = mamba_track_indices.to(torch.int64)
+                mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+                track_slots_i64 = mamba_track_indices
+                track_steps_i64 = mamba_steps_to_track
+
+            if not getattr(self, "_logged_fused_gdn_commit_backend", False):
+                self._logged_fused_gdn_commit_backend = True
+                tl_disabled = (
+                    os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") == "1"
+                    or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_COMMIT_TILELANG", "0")
+                    == "1"
+                )
+                logger.info(
+                    "AscendHybridLinearAttnBackend: fused_gdn_commit active "
+                    "(tilelang_enabled=%s, layers=%d, bs=%d, k_ver=%d, track=%s)",
+                    not tl_disabled,
+                    ssm_states.shape[0],
+                    dst_indices_tensor.shape[0],
+                    ws.rec_k_all.shape[2],
+                    track_slots_i64 is not None,
+                )
+            _sgl_fused_gdn_commit(
+                ssm_states,
+                ws.rec_k_all,
+                ws.rec_v_all,
+                ws.rec_g_all,
+                dst_indices_tensor,
+                last_steps,
+                track_slots=track_slots_i64,
+                track_steps=track_steps_i64,
+            )
+            if mamba_track_indices is not None:
+                track_mask = mamba_steps_to_track >= 0
+                src_slots = torch.where(
+                    track_mask, dst_indices_tensor, mamba_track_indices
+                )
+                conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+        else:
+            h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
 
             move_intermediate_cache(
                 ssm_states,
                 intermediate_state_cache,
-                mamba_track_indices,
+                dst_indices_tensor,
                 src_indices_tensor,
-                mamba_steps_to_track,
+                last_steps,
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
-            # Track conv state from the verify-time window before rolling back
-            # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                mamba_track_indices = mamba_track_indices.to(torch.int64)
+                mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+
+                move_intermediate_cache(
+                    ssm_states,
+                    intermediate_state_cache,
+                    mamba_track_indices,
+                    src_indices_tensor,
+                    mamba_steps_to_track,
+                    h_block_size=h_block_size,
+                )
+
+                track_mask = mamba_steps_to_track >= 0
+                # Track conv state from the verify-time window before rolling back
+                # the working slot; NPU does not keep per-step conv intermediates.
+                src_slots = torch.where(
+                    track_mask, dst_indices_tensor, mamba_track_indices
+                )
+                conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(
