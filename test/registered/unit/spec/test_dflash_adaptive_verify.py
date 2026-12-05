@@ -730,8 +730,14 @@ class TestDFlashWorkerV2AdaptiveVerify(unittest.TestCase):
             8: ("a8", "g8"),
         }
 
+        normal_sampling_info = types.SimpleNamespace(
+            sampling_mask_batch_indices=None, watermark=None
+        )
         normal_batch = types.SimpleNamespace(
-            return_logprob=False, has_grammar=False, hisparse_coordinator=None
+            return_logprob=False,
+            has_grammar=False,
+            hisparse_coordinator=None,
+            sampling_info=normal_sampling_info,
         )
         # bs=1 keeps K=8
         worker._draft_confidence = torch.full((1, 7), 0.50)
@@ -749,19 +755,127 @@ class TestDFlashWorkerV2AdaptiveVerify(unittest.TestCase):
         steps_before = worker._adaptive_verify_controller.step_count
         for guarded in (
             types.SimpleNamespace(
-                return_logprob=True, has_grammar=False, hisparse_coordinator=None
+                return_logprob=True,
+                has_grammar=False,
+                hisparse_coordinator=None,
+                sampling_info=normal_sampling_info,
             ),
             types.SimpleNamespace(
-                return_logprob=False, has_grammar=True, hisparse_coordinator=None
+                return_logprob=False,
+                has_grammar=True,
+                hisparse_coordinator=None,
+                sampling_info=normal_sampling_info,
             ),
             types.SimpleNamespace(
-                return_logprob=False, has_grammar=False, hisparse_coordinator=object()
+                return_logprob=False,
+                has_grammar=False,
+                hisparse_coordinator=object(),
+                sampling_info=normal_sampling_info,
+            ),
+            types.SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                hisparse_coordinator=None,
+                sampling_info=types.SimpleNamespace(
+                    sampling_mask_batch_indices=torch.tensor([0], dtype=torch.int64),
+                    watermark=None,
+                ),
+            ),
+            types.SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                hisparse_coordinator=None,
+                sampling_info=types.SimpleNamespace(
+                    sampling_mask_batch_indices=None,
+                    watermark=object(),
+                ),
             ),
         ):
             self.assertEqual(
                 worker._select_adaptive_verify_width(batch=guarded, bs=32), 8
             )
         self.assertEqual(worker._adaptive_verify_controller.step_count, steps_before)
+
+    def test_sampling_mask_capture_forces_full_width_and_avoids_gather_mismatch(self):
+        _, worker = self._make_minimal_worker(block_size=8)
+        cfg = AdaptiveVerifyConfig(
+            candidate_widths=(4, 8),
+            min_batch_size=2,
+            sync_mode="sync",
+            switch_hysteresis=0.0,
+            log_interval=0,
+        )
+        worker._adaptive_verify_config = cfg
+        worker._adaptive_verify_controller = DFlashAdaptiveVerifyController(
+            block_size=8, config=cfg, log_rank=False
+        )
+        worker._adaptive_verify_target_states = {
+            4: ("a4", "g4"),
+            8: ("a8", "g8"),
+        }
+
+        bs, vocab, top_k = 32, 16, 4
+        worker._draft_confidence = torch.full((bs, 7), 0.60)
+
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative.spec_sampling_mask import (
+            SpeculativeSamplingMaskCapture,
+        )
+
+        # Confirm the controller picks K=4 for this batch when no sampling mask is requested.
+        plain_batch = types.SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            hisparse_coordinator=None,
+            sampling_info=types.SimpleNamespace(
+                sampling_mask_batch_indices=None, watermark=None
+            ),
+        )
+        self.assertEqual(
+            worker._select_adaptive_verify_width(batch=plain_batch, bs=bs), 4
+        )
+
+        # One non-greedy request asks for return_sampling_mask=True; verify must fall
+        # back to block_size=8 so target_probs [bs, K, vocab] matches accept.tokens [bs, 8].
+        sampling_info = types.SimpleNamespace(
+            temperatures=torch.ones((bs, 1), dtype=torch.float32),
+            top_ks=torch.full((bs,), top_k, dtype=torch.int32),
+            top_ps=torch.ones((bs,), dtype=torch.float32),
+            min_ps=torch.zeros((bs,), dtype=torch.float32),
+            sampling_mask_batch_indices=torch.tensor([0], dtype=torch.int64),
+            sampling_mask_top_ks=[top_k],
+            sampling_support_logprobs_capture_indices=None,
+            watermark=None,
+            facts=SamplingFacts.from_top_ks(
+                top_k, top_k, need_top_p=False, need_min_p=False
+            ),
+        )
+        mask_batch = types.SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            hisparse_coordinator=None,
+            sampling_info=sampling_info,
+        )
+        verify_width = worker._select_adaptive_verify_width(batch=mask_batch, bs=bs)
+        logits = torch.randn((bs * verify_width, vocab), dtype=torch.float32)
+        draft_input = types.SimpleNamespace(max_top_k=top_k, uniform_top_k_value=top_k)
+        capture = SpeculativeSamplingMaskCapture.from_logits(
+            sampling_info,
+            next_token_logits=logits,
+            draft_input=draft_input,
+            draft_token_num=verify_width,
+            bs=bs,
+        )
+        self.assertIsNotNone(capture)
+        # _accept_block always returns accept.tokens with block_size=8 columns.
+        accept_tokens = torch.zeros((bs, 8), dtype=torch.int64)
+        accept_lens = torch.ones((bs,), dtype=torch.int32)
+        mask_output = capture.build_output(
+            accept_tokens=accept_tokens, accept_lens=accept_lens
+        )
+        self.assertEqual(verify_width, 8)
+        self.assertEqual(tuple(mask_output.token_ids.shape), (1, 8, top_k))
+        self.assertEqual(tuple(mask_output.selected_logprobs.shape), (1, 8))
 
     def test_slice_verify_window_for_width_truncates_and_plans_read_extent(self):
         _, worker = self._make_minimal_worker(block_size=8)

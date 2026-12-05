@@ -4282,11 +4282,22 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _select_adaptive_verify_width(self, *, batch: ScheduleBatch, bs: int) -> int:
         full_width = int(self.block_size)
+        sampling_info = getattr(batch, "sampling_info", None)
         if (
             self._adaptive_verify_controller is None
             or batch.return_logprob
             or batch.has_grammar
             or batch.hisparse_coordinator is not None
+            # Sampling-mask capture and watermark commit both assume accept.tokens
+            # / BlockAccept.accept_rows() match the full block_size column stride.
+            or (
+                sampling_info is not None
+                and (
+                    getattr(sampling_info, "sampling_mask_batch_indices", None)
+                    is not None
+                    or getattr(sampling_info, "watermark", None) is not None
+                )
+            )
             or self.corrector is not None
             or SIMULATE_ACC_LEN > 0
             or len(self._adaptive_verify_target_states) <= 1
