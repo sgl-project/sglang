@@ -1226,7 +1226,6 @@ class TestParallelStreamTaskCleanup(CustomTestCase):
 
             stream = tm._stream_batch_responses(
                 [failing_choice(), blocked_choice()],
-                ["choice-0", "choice-1"],
             )
             with self.assertRaisesRegex(RuntimeError, "choice failed"):
                 await stream.__anext__()
