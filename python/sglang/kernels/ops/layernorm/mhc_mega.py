@@ -1,4 +1,4 @@
-"""SGLang DSv4.1 prefill integration of Mega mHC.
+"""SGLang DSv4.1 shifted Mega mHC boundary for SM90 and SM10x.
 
 Credit: DeepSeek's DeepGEMM project provides the fused Mega mHC kernel.
 https://github.com/deepseek-ai/DeepGEMM
@@ -34,7 +34,7 @@ def mhc_mega_boundary(
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
-    Used by the opt-in SM10x prefill path. Before CUDA graph capture, warm up
+    Used by opt-in SM90 prefill/decode and SM10x prefill. Before capture, warm up
     on the capture stream to initialize DeepGEMM's per-stream barriers.
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
     """
