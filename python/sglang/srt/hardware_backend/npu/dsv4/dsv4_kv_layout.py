@@ -138,6 +138,12 @@ NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
 
 def use_dsv41_mqsmla_kv_layout() -> bool:
     """Choose the capture-safe layout before allocating a V4.1 A5 pool."""
+    from sglang.srt.environ import envs
+
+    # Pure-prefill escape hatch: keep the legacy MQSMLA operator/layout and
+    # skip the FlashMLA prefill request-window contract entirely.
+    if envs.SGLANG_NPU_DSV41_MQSMLA.get():
+        return True
     from sglang.srt.model_executor.cuda_graph_config import (
         Backend,
         Phase,

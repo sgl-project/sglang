@@ -2246,6 +2246,10 @@ class Envs:
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
+    # DeepSeek-V4.1 NPU: run the legacy A5 MQSMLA attention instead of the
+    # FlashMLA prefill/decode kernels. Pure-prefill deployments set this to
+    # keep the pre-cutover operator and skip the request-window contract.
+    SGLANG_NPU_DSV41_MQSMLA = EnvBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
