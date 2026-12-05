@@ -175,28 +175,57 @@ def make_rw_access_desc(device_id: int):
     return desc
 
 
+def get_physical_device_id(device: torch.device) -> int:
+    """Map a CUDA-visible device to its physical GPU index."""
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not visible_devices:
+        return range(torch.cuda.device_count())[device.index]
+
+    device_ids = visible_devices.split(",")
+    try:
+        return list(map(int, device_ids))[device.index]
+    except ValueError:
+        if any(device_id.startswith("MIG-") for device_id in device_ids):
+            raise ValueError(
+                "MIG devices cannot be mapped to physical GPU indices"
+            ) from None
+        if not all(device_id.startswith("GPU-") for device_id in device_ids):
+            raise ValueError(
+                "CUDA_VISIBLE_DEVICES must contain only integer ordinals or only GPU- UUIDs"
+            ) from None
+
+    if torch.version.hip:
+        raise ValueError("GPU UUID topology mapping requires CUDA")
+    # PyTorch resolves full UUIDs and unique prefixes via NVML. A logical CUDA
+    # index cannot stand in for the physical index if the lookup fails.
+    getter = getattr(torch.cuda, "_get_nvml_device_index", None)
+    if getter is None:
+        raise RuntimeError("PyTorch's NVML device-index helper is unavailable")
+    return getter(device.index)
+
+
 def _gpu_fabric_clique(device: torch.device):
     """Return this GPU's NVLink fabric clique, or ``None`` if not joined."""
     if pynvml is None:
         return None
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-    if cuda_visible_devices:
-        device_ids = list(map(int, cuda_visible_devices.split(",")))
-    else:
-        device_ids = list(range(torch.cuda.device_count()))
-    handle = pynvml.nvmlDeviceGetHandleByIndex(device_ids[device.index])
-    if (
-        _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
-        and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
-    ):
-        fabric = _NVML_GPU_FABRIC_INFO_V3_TYPE()
-        fabric.version = _NVML_GPU_FABRIC_INFO_V3_VERSION
-        pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(fabric))
-        clique_id = fabric.cliqueId
-    else:
-        fabric = pynvml.c_nvmlGpuFabricInfo_t()
-        pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
-        clique_id = fabric.partitionId
+    physical_device_id = get_physical_device_id(device)
+    pynvml.nvmlInit()
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        if (
+            _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
+            and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
+        ):
+            fabric = _NVML_GPU_FABRIC_INFO_V3_TYPE()
+            fabric.version = _NVML_GPU_FABRIC_INFO_V3_VERSION
+            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(fabric))
+            clique_id = fabric.cliqueId
+        else:
+            fabric = pynvml.c_nvmlGpuFabricInfo_t()
+            pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
+            clique_id = fabric.partitionId
+    finally:
+        pynvml.nvmlShutdown()
     if fabric.state != _NVML_GPU_FABRIC_STATE_COMPLETED:
         return None
     return (bytes(fabric.clusterUuid), int(clique_id))
@@ -204,14 +233,8 @@ def _gpu_fabric_clique(device: torch.device):
 
 def is_gpu_fabric_ready(device: torch.device) -> bool:
     """Whether one CUDA GPU has completed NVLink fabric initialization."""
-    if pynvml is None:
-        return False
     try:
-        pynvml.nvmlInit()
-        try:
-            return _gpu_fabric_clique(device) is not None
-        finally:
-            pynvml.nvmlShutdown()
+        return _gpu_fabric_clique(device) is not None
     except Exception as error:
         logger.warning("GPU fabric readiness query failed: %r", error)
         return False
