@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVManager,
     CommonKVSender,
 )
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
@@ -190,6 +191,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
             self.assertRaises(StopIteration),
         ):
             Scheduler.event_loop_pp_disagg_prefill(sched)
