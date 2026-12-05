@@ -155,7 +155,9 @@ class HiCacheFastFile(HiCacheFile):
             is_mla_model=storage_config.is_mla_model,
             extra_config=extra_config,
             on_evict=(
-                self.metadata_cache.remove if self.metadata_cache is not None else None
+                self.metadata_cache.invalidate
+                if self.metadata_cache is not None
+                else None
             ),
         )
         if self.metadata_cache is not None:
@@ -390,6 +392,8 @@ class HiCacheFastFile(HiCacheFile):
         suffixed = self._get_suffixed_key(key)
         tensor_path = self._page_path(suffixed)
         expected = sum(len(buffer) for buffer in buffers)
+        metadata = self.metadata_cache
+        generation = metadata.generation() if metadata is not None else None
         try:
             fd = os.open(tensor_path, os.O_RDONLY)
             try:
@@ -417,8 +421,8 @@ class HiCacheFastFile(HiCacheFile):
             logger.warning("Failed to read HiCacheFastFile page %s: %s", key, exc)
             return False
         self._evictor.touch(suffixed, tensor_path)
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
+        if metadata is not None:
+            metadata.add(suffixed, generation=generation)
         return True
 
     def _remove_corrupt_page(
@@ -445,6 +449,8 @@ class HiCacheFastFile(HiCacheFile):
                 )
                 return
             self._evictor.forget(suffixed)
+            if self.metadata_cache is not None:
+                self.metadata_cache.invalidate(suffixed)
 
     def _write_page_buffers(
         self, key: str, buffers: list[memoryview]
@@ -477,10 +483,18 @@ class HiCacheFastFile(HiCacheFile):
                     value_bytes,
                     actual_bytes,
                 )
-            return self._publish_page_locked(key, suffixed, tensor_path, buffers)
+            return self._publish_page_locked(
+                key, suffixed, tensor_path, buffers, path_missing=actual_bytes is None
+            )
 
     def _publish_page_locked(
-        self, key: str, suffixed: str, tensor_path: str, buffers: list[memoryview]
+        self,
+        key: str,
+        suffixed: str,
+        tensor_path: str,
+        buffers: list[memoryview],
+        *,
+        path_missing: bool,
     ) -> tuple[bool, int]:
         value_bytes = sum(len(buffer) for buffer in buffers)
         tmp_path = f"{tensor_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
@@ -488,6 +502,8 @@ class HiCacheFastFile(HiCacheFile):
         fd = -1
         try:
             if not self._evictor.reserve(suffixed, value_bytes, key=key):
+                if path_missing and self.metadata_cache is not None:
+                    self.metadata_cache.invalidate(suffixed)
                 return False, 0
             reserved = True
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -514,7 +530,7 @@ class HiCacheFastFile(HiCacheFile):
             except OSError:
                 pass
             if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
+                self.metadata_cache.invalidate(suffixed)
             return False, 0
 
     # ----- staged (tensor copy) transfers for pools without direct I/O ------
@@ -683,22 +699,20 @@ class HiCacheFastFile(HiCacheFile):
 
     def exists(self, key: str) -> bool:
         suffixed = self._get_suffixed_key(key)
-        if self.metadata_cache is not None and self.metadata_cache.contains(suffixed):
-            return True
-        if not os.path.exists(self._page_path(suffixed)):
-            return False
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
-        return True
+        return self._present_filename(f"{suffixed}.bin") is not None
 
     def _present_filename(self, filename: str) -> Optional[str]:
         stem = filename[:-4]
-        if self.metadata_cache is not None and self.metadata_cache.contains(stem):
-            return filename
+        metadata = self.metadata_cache
+        generation = None
+        if metadata is not None:
+            generation = metadata.generation_on_miss(stem)
+            if generation is None:
+                return filename
         if not os.path.exists(os.path.join(self.file_path, filename)):
             return None
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(stem)
+        if metadata is not None:
+            metadata.add(stem, generation=generation)
         return filename
 
     def _collect_existing_component_keys(
