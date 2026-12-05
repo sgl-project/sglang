@@ -498,6 +498,23 @@ def _rocm_gfx1250_configs(
     return configs
 
 
+# SM120 (RTX PRO 6000) has no NVLink, so CustomAllReduceV2 runs here only over
+# PCIe P2P (SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_PCIE), with push algorithms only.
+# Measured at TP8 in CUDA graphs: 2shot_push beats NCCL's ring 3.5-5x up to
+# 640 KB and ties it at 2.5 MB; 1shot_push loses to 2shot_push from 60 KB.
+@cache
+def _sm120_pcie_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+    push_only = Heuristic(0, 0, 0, two_shot_push_threshold=2 * MB)
+    config = AllReduceConfig(
+        graph=push_only,
+        eager=push_only,
+        num_push_blocks=num_sm,
+        num_pull_blocks=num_sm,
+        num_mc_blocks=None,
+    )
+    return {world_size: config for world_size in range(2, 9)}
+
+
 @cache
 def _get_all_reduce_configs(spx: bool = False) -> dict[int, AllReduceConfig]:
     props = torch.cuda.get_device_properties()
@@ -509,6 +526,8 @@ def _get_all_reduce_configs(spx: bool = False) -> dict[int, AllReduceConfig]:
             return _rocm_gfx1250_configs(num_sm, dev_kernarg, spx)
         return _rocm_configs(num_sm)
     cuda_major, cuda_minor = torch.cuda.get_device_capability()
+    if cuda_major == 12:
+        return _sm120_pcie_configs(num_sm)
     if cuda_major == 9:
         return _sm90_configs(num_sm)
     if cuda_major == 10:
@@ -535,7 +554,7 @@ def get_supported_world_sizes() -> tuple[int, ...]:
 def get_all_reduce_config(world_size: int, spx: bool = False) -> AllReduceConfig:
     """Tuned thresholds and block counts for the current arch / world size.
 
-    Only SM90, SM100 and SM107 are benchmarked so far; other archs get a
+    SM90, SM100, SM107 and SM120 (PCIe push only) are benchmarked; other archs get a
     conservative default (1 MB one-shot crossovers, no multicast). ``spx``
     (ROCm gfx1250: every rank is a whole accelerator) picks the SPX rows.
     """
