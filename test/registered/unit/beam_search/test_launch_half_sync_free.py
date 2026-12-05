@@ -91,7 +91,7 @@ def _setup():
         dllm_enabled=False,
         max_req_len=0,
         req_to_token_pool=pool,
-        token_to_kv_pool_allocator=SimpleNamespace(storage=_Storage(pool)),
+        token_to_kv_pool_allocator=SimpleNamespace(storage=_Storage(pool), state=None),
         tree_cache=None,
         future_map=_FutureMap(),
         trie_constraint=trie,

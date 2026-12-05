@@ -1420,6 +1420,43 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
+    def copy_beam_slots(self, *, src: torch.Tensor, dst: torch.Tensor) -> None:
+        from sglang.kernels.ops.kvcache.copy_pages import copy_layered_pages
+
+        cache = self.mamba_cache
+        if (
+            cache.temporal.numel() == 0
+            and self.replayssm_write_pos is None
+            and not self._slot_siblings
+            and self._should_fuse_slot_ops()
+        ):
+            from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
+
+            fused_copy_conv_slots(
+                self._conv_slot_desc,
+                src.contiguous(),
+                dst.contiguous(),
+                skip_identical=True,
+            )
+            return
+        for tensor in (*cache.conv, cache.temporal):
+            copy_layered_pages(tensor, src=src, dst=dst)
+        if self.replayssm_write_pos is not None:
+            # A live ReplaySSM slot also owns updates not yet folded into temporal.
+            for tensor in (
+                cache.replayssm_d,
+                cache.replayssm_k,
+                cache.replayssm_g,
+                cache.replayssm_rawv,
+                cache.replayssm_rawk,
+                cache.replayssm_beta,
+                self.replayssm_write_pos.view(1, -1, 1),
+            ):
+                if tensor is not None:
+                    copy_layered_pages(tensor, src=src, dst=dst)
+        for sibling in self._slot_siblings:
+            sibling.copy_beam_slots(src=src, dst=dst)
+
     def get_cpu_copy(self, indices):
         current_platform.synchronize()
         conv_cpu = [

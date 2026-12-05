@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.flashinfer_backend import (
     DecodeMetadata,
     FlashInferAttnBackend,
@@ -31,19 +30,22 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 
-def flashinfer_backend_cls(base: type[FlashInferAttnBackend]):
-    if envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get():
+def flashinfer_backend_cls(model_runner: ModelRunner) -> type[FlashInferAttnBackend]:
+    if shared_context_attention.enabled(model_runner):
         return BeamSharedContextFlashInferAttnBackend
-    return base
+    return FlashInferAttnBackend
 
 
 class BeamSharedContextFlashInferAttnBackend(FlashInferAttnBackend):
     def __init__(self, model_runner, *args, **kwargs):
         super().__init__(model_runner, *args, **kwargs)
         shared_context_attention.supports_shared_context(model_runner)
-        self.shared_context_kernel = shared_context_attention.resolve_attention_kernel()
+        self.shared_context_kernel = shared_context_attention.resolve_attention_kernel(
+            model_runner
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if not shared_context_attention.has_shared_context(forward_batch):
@@ -78,6 +80,12 @@ class BeamSharedContextFlashInferAttnBackend(FlashInferAttnBackend):
                     *self._kv_write_scales(layer),
                 )
 
+        k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
         return shared_context_attention.forward(
-            q, layer, forward_batch, self.kv_layers, self.shared_context_kernel
+            q=q,
+            layer=layer,
+            forward_batch=forward_batch,
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            shared_context_kernel=self.shared_context_kernel,
         )

@@ -76,8 +76,13 @@ def _fused_slot_copy_kernel(
     dst_arr,
     MAX_FEAT_BLOCKS: tl.constexpr,
     BLOCK: tl.constexpr,
+    SKIP_IDENTICAL: tl.constexpr,
 ):
     iid = tl.program_id(0)
+    src_slot = tl.load(src_arr + iid)
+    dst_slot = tl.load(dst_arr + iid)
+    if SKIP_IDENTICAL and src_slot == dst_slot:
+        return
     tid = tl.program_id(1)
     lid = tl.program_id(2)
     base_addr = tl.load(ptr_arr + tid)
@@ -85,8 +90,8 @@ def _fused_slot_copy_kernel(
     layer_off = lid * tl.load(layer_stride_arr + tid)
     slot_stride = tl.load(slot_stride_arr + tid)
     base = base_addr.to(tl.pointer_type(tl.bfloat16))
-    src_row = base + layer_off + tl.load(src_arr + iid) * slot_stride
-    dst_row = base + layer_off + tl.load(dst_arr + iid) * slot_stride
+    src_row = base + layer_off + src_slot * slot_stride
+    dst_row = base + layer_off + dst_slot * slot_stride
     for fb in tl.static_range(MAX_FEAT_BLOCKS):
         cols = fb * BLOCK + tl.arange(0, BLOCK)
         mask = cols < feat
@@ -146,15 +151,17 @@ def fused_clear_conv_slots(desc: ConvSlotDescriptor, indices: torch.Tensor):
 
 
 def fused_copy_conv_slots(
-    desc: ConvSlotDescriptor, src_indices: torch.Tensor, dst_indices: torch.Tensor
+    desc: ConvSlotDescriptor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+    *,
+    skip_identical: bool = False,
 ):
     """Copy conv state from ``src`` slots to ``dst`` slots across every conv
     tensor in one launch.
 
-    ``src`` and ``dst`` must be disjoint (the COW invariant: radix-checkpoint
-    slots copied into freshly-allocated slots). Unlike the gather-then-scatter
-    reference, this kernel reads and writes in one pass, so overlapping ranges
-    would race.
+    Non-skipped sources and destinations must be disjoint; this kernel reads
+    and writes in one pass. Beam forks pass identical pairs for no-op rows.
     """
     if desc.ptr.numel() == 0 or src_indices.numel() == 0:
         return
@@ -170,6 +177,7 @@ def fused_copy_conv_slots(
         dst_arr,
         MAX_FEAT_BLOCKS=desc.max_feat_blocks,
         BLOCK=_BLOCK,
+        SKIP_IDENTICAL=skip_identical,
     )
 
 
