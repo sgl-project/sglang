@@ -360,68 +360,56 @@ class TestAllocateOnNode(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _run(self, lib, **kwargs):
+    def _run(self, lib):
         with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=lib):
-            with allocate_on_node(3, **kwargs) as mode:
+            with allocate_on_node(3) as mode:
                 inside = list(lib.calls)
         return mode, inside
 
-    def test_strict_binds_then_restores_previous_policy(self):
+    def test_prefers_node_then_restores_previous_policy(self):
         lib = _FakeLibnuma()
-        mode, inside = self._run(lib, strict=True)
-        self.assertEqual(mode, "bind")
-        self.assertEqual(inside, [(2, [3])])
+        mode, inside = self._run(lib)
+        self.assertEqual(mode, "preferred")
+        self.assertEqual(inside, [(1, [3])])
         self.assertEqual(lib.calls[-1], (0, []))
-
-    def test_not_strict_uses_preferred(self):
-        lib = _FakeLibnuma()
-        mode, inside = self._run(lib, strict=False)
-        self.assertEqual(mode, "preferred")
-        self.assertEqual(inside, [(1, [3])])
-
-    def test_bind_refused_falls_back_to_preferred(self):
-        lib = _FakeLibnuma(refuse={2})
-        mode, inside = self._run(lib, strict=True)
-        self.assertEqual(mode, "preferred")
-        self.assertEqual(inside, [(1, [3])])
 
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
     def test_policy_refused_yields_unbound_and_restores_nothing(self):
-        lib = _FakeLibnuma(refuse={1, 2})
-        mode, _ = self._run(lib, strict=True)
+        lib = _FakeLibnuma(refuse={1})
+        mode, _ = self._run(lib)
         self.assertIsNone(mode)
         self.assertEqual(lib.calls, [])
 
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
     def test_policy_refused_raises_when_crash_enabled(self):
-        lib = _FakeLibnuma(refuse={1, 2})
+        lib = _FakeLibnuma(refuse={1})
         for attempt in range(2):
             with self.subTest(attempt=attempt), self.assertRaises(RuntimeError):
-                self._run(lib, strict=True)
+                self._run(lib)
 
     def test_refusal_warned_before_crash_mode_still_raises(self):
-        lib = _FakeLibnuma(refuse={1, 2})
+        lib = _FakeLibnuma(refuse={1})
         with patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"}):
-            mode, _ = self._run(lib, strict=True)
+            mode, _ = self._run(lib)
             self.assertIsNone(mode)
         with (
             patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"}),
             self.assertRaises(RuntimeError),
         ):
-            self._run(lib, strict=True)
+            self._run(lib)
 
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
     def test_refused_policy_is_reported_once_per_node(self):
-        lib = _FakeLibnuma(refuse={1, 2})
+        lib = _FakeLibnuma(refuse={1})
         with self.assertLogs("sglang.srt.utils.numa_utils", level="WARNING") as logs:
-            self._run(lib, strict=True)
-            self._run(lib, strict=True)
+            self._run(lib)
+            self._run(lib)
         self.assertEqual(len(logs.records), 1)
 
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
     def test_libnuma_missing_yields_unbound(self):
         with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=None):
-            with allocate_on_node(3, strict=True) as mode:
+            with allocate_on_node(3) as mode:
                 pass
         self.assertIsNone(mode)
 
@@ -429,21 +417,21 @@ class TestAllocateOnNode(unittest.TestCase):
         lib = _FakeLibnuma()
         with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=lib):
             with self.assertRaises(MemoryError):
-                with allocate_on_node(3, strict=True):
+                with allocate_on_node(3):
                     raise MemoryError
-        self.assertEqual(lib.calls, [(2, [3]), (0, [])])
+        self.assertEqual(lib.calls, [(1, [3]), (0, [])])
 
     def test_existing_bind_is_kept(self):
-        # numactl --membind: replacing it could only loosen it.
+        # numactl --membind: the scope must not change the process's binding.
         for current_mode in (2, 2 | (1 << 15)):
             lib = _FakeLibnuma(current_mode=current_mode)
-            mode, _ = self._run(lib, strict=False)
+            mode, _ = self._run(lib)
             self.assertEqual(mode, "existing bind")
             self.assertEqual(lib.calls, [])
 
     def test_existing_preferred_is_replaced_then_restored(self):
         lib = _FakeLibnuma(current_mode=1)
-        mode, inside = self._run(lib, strict=False)
+        mode, inside = self._run(lib)
         self.assertEqual(mode, "preferred")
         self.assertEqual(inside, [(1, [3])])
         self.assertEqual(lib.calls[-1][0], 1)

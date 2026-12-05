@@ -427,20 +427,20 @@ def gpu_numa_node_for_host_memory(
 
 
 @contextmanager
-def allocate_on_node(node: int, *, strict: bool):
-    """Place memory first touched inside the block on NUMA ``node``.
+def allocate_on_node(node: int):
+    """Prefer NUMA ``node`` for memory first touched inside the block.
 
-    Sets the calling thread's memory policy for the block and restores the
-    previous one afterwards. Threads started inside inherit it, so a buffer
-    that is prefaulted in the block, by this thread or by helpers it starts,
-    lands on ``node`` whatever CPUs the process runs on.
+    Sets the calling thread's memory policy to MPOL_PREFERRED for the block and
+    restores the previous one afterwards. Threads started inside inherit it, so
+    a buffer that is prefaulted in the block, by this thread or by helpers it
+    starts, lands on ``node`` whatever CPUs the process runs on, and spills
+    onto other nodes when ``node`` is full.
 
-    ``strict`` asks for MPOL_BIND (allocation fails rather than leaving the
-    node) and falls back to MPOL_PREFERRED when the kernel refuses it. A thread
-    that is already under MPOL_BIND (``numactl --membind``) keeps that policy,
-    since replacing it could only loosen it. Yields the mode in effect,
-    "bind", "preferred" or "existing bind", or None when no policy could be set
-    (no libnuma, seccomp without SYS_NICE, node outside cpuset.mems).
+    The scope never makes placement stricter or looser than the process's own
+    binding: a thread already under MPOL_BIND (``numactl --membind``) keeps it
+    unchanged. Yields the mode in effect, "preferred" or "existing bind", or
+    None when no policy could be set (no libnuma, seccomp without SYS_NICE,
+    node outside cpuset.mems).
     """
     libnuma = get_libnuma()
     applied = None
@@ -465,21 +465,17 @@ def allocate_on_node(node: int, *, strict: bool):
             bits = ctypes.sizeof(ctypes.c_ulong) * 8
             mask = (ctypes.c_ulong * words)()
             mask[node // bits] = 1 << (node % bits)
-            modes = [(_MPOL_BIND, "bind")] if strict else []
-            modes.append((_MPOL_PREFERRED, "preferred"))
-            for mode, name in modes:
-                # The kernel reads maxnode - 1 bits.
-                if (
-                    libnuma.set_mempolicy(
-                        ctypes.c_int(mode),
-                        mask,
-                        ctypes.c_ulong(_MEMPOLICY_MAX_NODES + 1),
-                    )
-                    == 0
-                ):
-                    applied = name
-                    changed = True
-                    break
+            # The kernel reads maxnode - 1 bits.
+            if (
+                libnuma.set_mempolicy(
+                    ctypes.c_int(_MPOL_PREFERRED),
+                    mask,
+                    ctypes.c_ulong(_MEMPOLICY_MAX_NODES + 1),
+                )
+                == 0
+            ):
+                applied = "preferred"
+                changed = True
     if applied is None and (
         envs.SGLANG_CRASH_ON_NUMA_BIND_FAILURE.get()
         or node not in _mempolicy_refused_nodes

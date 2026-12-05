@@ -393,27 +393,24 @@ class _ExternalAllocator(_RecordingAllocator):
 class TestHostPoolNumaPlacement(unittest.TestCase):
     """alloc_with_host_register places the pool on its GPU's NUMA node."""
 
-    def _alloc(self, *, node, numa_node_arg=None, allocator_cls=_RecordingAllocator):
+    def _alloc(self, *, node, allocator_cls=_RecordingAllocator):
         state = {"open": 0, "scopes": [], "open_at_pin": None}
         allocator = allocator_cls(state)
 
         @contextmanager
-        def fake_scope(target, *, strict):
-            state["scopes"].append((target, strict))
+        def fake_scope(target):
+            state["scopes"].append(target)
             state["open"] += 1
             try:
-                yield "bind" if strict else "preferred"
+                yield "preferred"
             finally:
                 state["open"] -= 1
 
         def fake_pin(buffer, granularity):
             state["open_at_pin"] = state["open"]
 
-        context = mock.MagicMock()
-        context.server_args.numa_node = numa_node_arg
         with (
             mock.patch.object(host_common, "_host_pool_numa_node", return_value=node),
-            mock.patch.object(host_common, "get_context", return_value=context),
             mock.patch.object(host_common.numa_utils, "allocate_on_node", fake_scope),
             mock.patch.object(host_common, "_cuda_host_register", fake_pin),
             mock.patch.object(
@@ -438,11 +435,8 @@ class TestHostPoolNumaPlacement(unittest.TestCase):
     def test_no_node_allocates_without_a_policy(self):
         self.assertEqual(self._alloc(node=None), [])
 
-    def test_automatic_node_is_only_preferred(self):
-        self.assertEqual(self._alloc(node=3), [(3, False)])
-
-    def test_explicit_numa_node_is_bound(self):
-        self.assertEqual(self._alloc(node=3, numa_node_arg=[3]), [(3, True)])
+    def test_gpu_node_is_preferred_for_the_allocation(self):
+        self.assertEqual(self._alloc(node=3), [3])
 
     def test_allocator_that_does_not_fault_its_pages_is_left_alone(self):
         self.assertEqual(self._alloc(node=3, allocator_cls=_ExternalAllocator), [])
