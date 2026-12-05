@@ -364,6 +364,7 @@ if _use_aiter:
 
     from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import (
         smallm_fp8_gemm,
+        smallm_fp8_gemm_enabled,
         smallm_fp8_gemm_supported,
     )
 
@@ -2222,6 +2223,7 @@ def aiter_w8a8_block_fp8_linear(
                 weight=ptpc_weight,
                 weight_scale=weight._ptpc_scale,
                 bias=bias,
+                allow_smallm_kernel=True,
             )
             return out.to(input.dtype).view(*output_shape)
     elif ptpc_weight is not None and input_scale.shape == (input_2d.shape[0], 1):
@@ -2231,6 +2233,7 @@ def aiter_w8a8_block_fp8_linear(
             weight=ptpc_weight,
             weight_scale=weight._ptpc_scale,
             bias=bias,
+            allow_smallm_kernel=True,
         )
         return out.view(*output_shape)
 
@@ -3580,6 +3583,32 @@ def can_auto_enable_marlin_fp8() -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def _smallm_ptpc_on() -> bool:
+    """SGLANG_SMALLM_FP8_GEMM and the kernel build, read once (tests that toggle the switch call .cache_clear())."""
+    return envs.SGLANG_SMALLM_FP8_GEMM.get() and smallm_fp8_gemm_enabled()
+
+
+def _ptpc_gemm(q_input, weight, x_scale, weight_scale, dtype, allow_smallm_kernel):
+    # SGLANG_SMALLM_FP8_GEMM (default off, gfx950 only): the small-M kernel for the MiniMax-M3.1 rowwise dense
+    # projections at the (N, K) and row counts of smallm_fp8_gfx950.MINIMAX_M31_SHAPES. Anything else (an empty
+    # batch, a shape or row count not in that table, a build failure) runs aiter.gemm_a8w8_bpreshuffle as before.
+    if (
+        allow_smallm_kernel
+        and _use_aiter
+        and _is_gfx95_supported
+        and q_input.shape[0] >= 1
+        and weight_scale.dtype == torch.float32
+        and weight_scale.numel() == weight.shape[0]
+        and _smallm_ptpc_on()
+        and smallm_fp8_gemm_supported(q_input, weight, x_scale, dtype, True)
+    ):
+        return smallm_fp8_gemm(q_input, weight, x_scale, weight_scale, dtype, True)
+    return aiter.gemm_a8w8_bpreshuffle(
+        q_input, weight, x_scale, weight_scale, None, dtype
+    )
+
+
 def apply_fp8_ptpc_linear(
     input: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     weight: torch.Tensor,
@@ -3591,16 +3620,22 @@ def apply_fp8_ptpc_linear(
     use_per_token_if_dynamic: bool = False,
     pad_output: Optional[bool] = None,
     compressed_tensor_quant: bool = False,
+    allow_smallm_kernel: bool = False,
 ) -> torch.Tensor:
-    """FP8 per-token per-channel linear. Only used with the aiter (ROCm) backend."""
+    """FP8 per-token per-channel linear. Only used with the aiter (ROCm) backend.
+
+    allow_smallm_kernel: opt-in per call site. Only the two rowwise-fp8 dense paths in
+    aiter_w8a8_block_fp8_linear, whose (N, K) shapes the small-M kernel table was tuned and tested on, pass it;
+    other callers keep aiter.gemm_a8w8_bpreshuffle.
+    """
     # Handle pre-quantized (fp8_tensor, scale[, bf16]) tuple from fused RMSNorm+Quant.
     # The optional 3rd element is the unquantized bf16 tensor kept for DSA; ignore it.
     if isinstance(input, tuple):
         q_input, x_scale = input[0], input[1]
         q_input = q_input.view(-1, q_input.shape[-1])
         output_shape = [*q_input.shape[:-1], weight.shape[0]]
-        output = aiter.gemm_a8w8_bpreshuffle(
-            q_input, weight, x_scale, weight_scale, None, torch.bfloat16
+        output = _ptpc_gemm(
+            q_input, weight, x_scale, weight_scale, torch.bfloat16, allow_smallm_kernel
         )
         if bias is not None:
             output = output + bias
@@ -3621,8 +3656,8 @@ def apply_fp8_ptpc_linear(
         # weight is in (N, K)
         output_shape = [*input.shape[:-1], weight.shape[0]]
 
-    output = aiter.gemm_a8w8_bpreshuffle(
-        q_input, weight, x_scale, weight_scale, None, input.dtype
+    output = _ptpc_gemm(
+        q_input, weight, x_scale, weight_scale, input.dtype, allow_smallm_kernel
     )
     if bias is not None:
         output = output + bias
