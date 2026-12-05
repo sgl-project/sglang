@@ -936,6 +936,11 @@ class Envs:
     # get_embedding_tp_kwargs); they must stay in lock-step. Currently only
     # applies to the Deepseek-V2 family (Deepseek V3.1, Kimi K2.5) + drafts.
     SGLANG_ENABLE_EMBED_REPLICATION = EnvBool(False)
+    # Subgroup size for vocab-parallel LM head sharding (0 disables; e.g. 8
+    # shards the LM head across 8-GPU NVLink cliques instead of full TP).
+    # Active only when > 1, TP size and world size are multiples of it, and
+    # vp_size is nested with attn_tp_size; otherwise ignored with a warning.
+    SGLANG_LM_HEAD_VP_SIZE = EnvInt(0)
     # With a prefill graph enabled, a 0-token DP rank keeps SUM_LEN and the
     # step runs eagerly with only the rows that exist, instead of padding the
     # group to the capture bucket with a fabricated dummy request. Off by

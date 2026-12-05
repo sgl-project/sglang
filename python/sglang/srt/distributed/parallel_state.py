@@ -2366,6 +2366,7 @@ _ATTN_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
+_LM_HEAD_VP: Optional[GroupCoordinator] = None
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2386,6 +2387,10 @@ def get_attn_cp_group() -> GroupCoordinator:
 
 def get_dcp_group() -> GroupCoordinator:
     return get_parallel().dcp_group
+
+
+def get_lm_head_vp_group() -> Optional[GroupCoordinator]:
+    return _LM_HEAD_VP
 
 
 _MOE_DP: Optional[GroupCoordinator] = None
@@ -2458,7 +2463,14 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            for group in (
+                _DCP,
+                _ATTN_TP,
+                _SHARED_EXPERTS_TP,
+                _MOE_EP,
+                _MOE_TP,
+                _LM_HEAD_VP,
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -2989,6 +3001,51 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _LM_HEAD_VP
+    assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
+    vp_size = envs.SGLANG_LM_HEAD_VP_SIZE.get()
+    if vp_size > 1:
+        aligned_with_attn_tp = (
+            vp_size % attn_tp_size == 0 or attn_tp_size % vp_size == 0
+        )
+        if (
+            tensor_model_parallel_size >= vp_size
+            and tensor_model_parallel_size % vp_size == 0
+            and world_size % vp_size == 0
+            and aligned_with_attn_tp
+        ):
+            vp_group_ranks = [
+                list(range(start, start + vp_size))
+                for start in range(0, world_size, vp_size)
+            ]
+            _LM_HEAD_VP = init_model_parallel_group(
+                vp_group_ranks,
+                get_world_group().local_rank,
+                backend,
+                use_custom_allreduce=False,
+                use_torch_symm_mem_allreduce=False,
+                group_name="lm_head_vp",
+                recovered_rank=recovered_rank,
+                rank_offset=rank_offset,
+                max_world_size=max_world_size,
+            )
+            if attn_dp_size > 1 and vp_size > attn_tp_size:
+                from sglang.srt.layers.nvlink_vocab_gather import (
+                    init_lm_head_vp_gather,
+                )
+
+                init_lm_head_vp_gather(_LM_HEAD_VP)
+        else:
+            logger.warning(
+                "Ignoring SGLANG_LM_HEAD_VP_SIZE=%d: requires tp_size (%d) >= vp_size, "
+                "both tp_size and world_size (%d) divisible by vp_size, and "
+                "vp_size aligned with attn_tp_size (%d).",
+                vp_size,
+                tensor_model_parallel_size,
+                world_size,
+                attn_tp_size,
+            )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3442,8 +3499,12 @@ def destroy_model_parallel():
         dwdp_mgr.cleanup()
         set_global_dwdp_manager(None)
 
+    from sglang.srt.layers.nvlink_vocab_gather import reset_lm_head_vp_gather
+
+    reset_lm_head_vp_gather()
+
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3454,8 +3515,9 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _LM_HEAD_VP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 
