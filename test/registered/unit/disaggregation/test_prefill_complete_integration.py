@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import torch
+import zmq
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -230,6 +231,75 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def use_real_status_channel(self):
+        del self.prefill._send_multipart_locked
+        self.prefill._zmq_ctx = zmq.Context()
+        self.addCleanup(self.prefill._zmq_ctx.destroy, linger=0)
+        self.prefill._socket_lock = threading.Lock()
+        self.prefill._socket_cache = {}
+        self.prefill._monitor_cache = {}
+        self.prefill._socket_send_locks = {}
+        self.prefill.bootstrap_timeout = 300
+        sock = self.prefill._zmq_ctx.socket(zmq.PULL)
+        self.addCleanup(sock.close, linger=0)
+        port = sock.bind_to_random_port("tcp://127.0.0.1")
+        return sock, port
+
+    def register_status_endpoint(self, room, port):
+        self.prefill._handle_bootstrap_message(
+            [b"BOOTSTRAP", str(room).encode(), b"127.0.0.1", str(port).encode()]
+        )
+
+    def test_status_send_recovers_from_failed_first_connect(self):
+        """A refused first connect must not swallow readiness for later rooms."""
+        decode, port = self.use_real_status_channel()
+        endpoint = f"tcp://127.0.0.1:{port}"
+        decode.close(linger=0)
+        parked = self.sender(1)
+        self.register_status_endpoint(1, port)
+        parked.mark_prefill_complete()
+        self.assertTrue(self.prefill._monitor_cache[endpoint].poll(5000))
+
+        replacement = self.prefill._zmq_ctx.socket(zmq.PULL)
+        self.addCleanup(replacement.close, linger=0)
+        replacement.bind(endpoint)
+        queued = self.sender(2)
+        self.register_status_endpoint(2, port)
+        queued.mark_prefill_complete()
+        self.assertTrue(replacement.poll(5000))
+        room, status, _, _ = self.decode.parse_kv_status_message(
+            replacement.recv_multipart()
+        )
+        self.assertEqual((room, status), (2, KVPoll.WaitingForInput))
+        self.assertEqual(parked.poll(), KVPoll.Bootstrapping)
+        self.assertEqual(queued.poll(), KVPoll.Bootstrapping)
+
+    def test_status_disconnect_preserves_rooms_on_same_endpoint_restart(self):
+        """An old disconnect cannot fail a new room on a restarted decode."""
+        decode, port = self.use_real_status_channel()
+        endpoint = f"tcp://127.0.0.1:{port}"
+        parked = self.sender(1)
+        self.register_status_endpoint(1, port)
+        parked.mark_prefill_complete()
+        self.assertTrue(decode.poll(5000))
+        decode.recv_multipart()
+        decode.close(linger=0)
+        self.assertTrue(self.prefill._monitor_cache[endpoint].poll(5000))
+
+        replacement = self.prefill._zmq_ctx.socket(zmq.PULL)
+        self.addCleanup(replacement.close, linger=0)
+        replacement.bind(endpoint)
+        queued = self.sender(2)
+        self.register_status_endpoint(2, port)
+        self.assertEqual(queued.poll(), KVPoll.Bootstrapping)
+        self.assertEqual(parked.poll(), KVPoll.Bootstrapping)
+        queued.mark_prefill_complete()
+        self.assertTrue(replacement.poll(5000))
+        room, status, _, _ = self.decode.parse_kv_status_message(
+            replacement.recv_multipart()
+        )
+        self.assertEqual((room, status), (2, KVPoll.WaitingForInput))
 
     def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
         """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""
