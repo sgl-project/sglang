@@ -27,6 +27,7 @@ Extra-config keys (``--hicache-storage-backend-extra-config``):
 
   file_storage_path      root directory, shared with ``file`` (default: see above)
   read_workers           parallel read threads (default 1)
+  parallel_prefix_lookup  use read workers for uncached prefix probes (default false)
   enable_metadata_cache  cache positive existence checks (default false)
   metadata_ttl           positive-cache lifetime in seconds, -1 = forever (5.0)
   max_size               byte cap per namespace, SI/IEC suffixes (unbounded)
@@ -124,6 +125,9 @@ class HiCacheFastFile(HiCacheFile):
             raise ValueError(
                 f"HiCacheFastFile read_workers must be at least 1, got {self.read_workers}."
             )
+        self.parallel_prefix_lookup = bool(
+            setting(extra_config, "parallel_prefix_lookup", False)
+        )
         self.enable_metadata_cache = bool(
             setting(extra_config, "enable_metadata_cache", False)
         )
@@ -694,7 +698,11 @@ class HiCacheFastFile(HiCacheFile):
     def batch_exists(
         self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
-        if self._read_executor is None or self.metadata_cache is not None:
+        if (
+            not self.parallel_prefix_lookup
+            or self._read_executor is None
+            or self.metadata_cache is not None
+        ):
             return super().batch_exists(keys, extra_info)
         if not keys or not self.exists(keys[0]):
             return 0

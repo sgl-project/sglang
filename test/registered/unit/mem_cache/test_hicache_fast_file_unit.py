@@ -127,6 +127,7 @@ class _BackendBuilder:
         preevict_interval_ms=100_000,
         evict_batch_size=None,
         read_workers=None,
+        parallel_prefix_lookup=None,
         metadata_ttl=None,
         enable_metadata_cache=None,
         stale_temp_age_s=None,
@@ -154,6 +155,7 @@ class _BackendBuilder:
                 "preevict_interval_ms": preevict_interval_ms,
                 "evict_batch_size": evict_batch_size,
                 "read_workers": read_workers,
+                "parallel_prefix_lookup": parallel_prefix_lookup,
                 "metadata_ttl": metadata_ttl,
                 "enable_metadata_cache": enable_metadata_cache,
                 "stale_temp_age_s": stale_temp_age_s,
@@ -599,7 +601,7 @@ class TestParallelReads(FastFileTestBase):
 
 class TestParallelPrefixLookup(FastFileTestBase):
     def test_prefix_lookup_stops_after_first_incomplete_window(self):
-        backend = self.make_backend(read_workers=2)
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
         keys = [f"page-{index}" for index in range(8)]
         for index, key in enumerate(keys):
             if index != 3:
@@ -620,8 +622,19 @@ class TestParallelPrefixLookup(FastFileTestBase):
         self.assertTrue(backend.set(keys[3], _t(32)))
         self.assertEqual(backend.batch_exists(keys), len(keys))
 
+    def test_prefix_lookup_stays_serial_without_opt_in(self):
+        backend = self.make_backend(read_workers=2)
+        self.assertTrue(backend.set("first", _t(32)))
+        self.assertTrue(backend.set("tail", _t(32)))
+
+        with mock.patch.object(backend._read_executor, "submit") as submit:
+            self.assertEqual(backend.batch_exists(["first", "gap", "tail"]), 1)
+            submit.assert_not_called()
+
     def test_prefix_lookup_keeps_metadata_cache_probe_order(self):
-        backend = self.make_backend(read_workers=2, enable_metadata_cache=True)
+        backend = self.make_backend(
+            read_workers=2, parallel_prefix_lookup=True, enable_metadata_cache=True
+        )
         self.assertTrue(backend.set("first", _t(32)))
         self.assertTrue(backend.set("tail", _t(32)))
         backend.metadata_cache.clear()
