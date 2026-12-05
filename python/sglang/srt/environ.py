@@ -1958,9 +1958,10 @@ class Envs:
     )
     # A verify whose requests all sample with a finite top-k within the compact limit
     # samples on that support (eagle_sample's compact branch), graphed or eager.
-    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    # Enabled by default on CUDA with FlashInfer when vocab rows are 16-byte aligned,
+    # acceptance thresholds are 1.0, and deterministic inference is disabled; set to 0
+    # to force the dense full-vocabulary path.
+    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(True)
     # A sampled verify result (predict, accept_index, num_correct_drafts) is one int32
     # buffer, broadcast to the TP group once.
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
