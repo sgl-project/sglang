@@ -849,6 +849,15 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        if self.device == "npu":
+            from sglang.srt.hardware_backend.npu.pinned_host import (
+                maybe_prewarm_pinned_host,
+            )
+
+            maybe_prewarm_pinned_host(
+                device=self.device, is_draft_worker=self.is_draft_worker
+            )
+
         self._prepare_loaded_model()
 
     @_in_model_scope
