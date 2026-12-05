@@ -6691,8 +6691,19 @@ class Scheduler(
 
     def _record_scheduler_state_for_paused_engine(self) -> None:
         self.process_paused_linker_io()
+        decode_offload_manager = getattr(self, "decode_offload_manager", None)
+        draining_offload = (
+            getattr(self, "disaggregation_mode", None) == DisaggregationMode.DECODE
+            and decode_offload_manager is not None
+            and decode_offload_manager.has_pending_work()
+        )
+        if draining_offload:
+            decode_offload_manager.check_offload_progress()
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
+            time.sleep(0)
+        elif draining_offload:
+            # Storage backup worker threads need the GIL between non-blocking polls.
             time.sleep(0)
         if self.is_fully_idle():
             self.metrics_reporter.record_scheduler_idle()

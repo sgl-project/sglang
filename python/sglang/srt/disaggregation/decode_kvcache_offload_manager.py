@@ -21,6 +21,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -46,6 +47,8 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.utils import storage_namespace_seed
 from sglang.srt.runtime_context import (
     get_memory,
+    get_observability,
+    get_parallel,
     get_schedule,
     get_serving,
 )
@@ -125,78 +128,81 @@ class DecodeKVCacheOffloadManager:
             is_unified_storage and any(s.holds_state for s in storage.sub_pools())
         ) or getattr(self.req_to_token_pool, "holds_state_slots", False) is True:
             raise ValueError("Unsupported KV cache type for decode offload")
-        if is_unified_storage or self._unified_window:
-            params = CacheInitParams(
-                disable=False,
-                req_to_token_pool=self.req_to_token_pool,
-                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                page_size=self.page_size,
-                tp_cache_group=tp_group,
-                mtp_draft_device_pools=mtp_draft_device_pools,
-            )
-            stack = build_unified_host_stack(
-                storage=storage,
-                params=params,
-                cache=None,
-                load_cache_event=threading.Event(),
-                storage_backend=get_memory().hicache_storage_backend,
-                model_name=get_serving().served_model_name,
-                storage_backend_extra_config=hicache_storage_backend_extra_config,
-            )
-            self.decode_host_mem_pool = stack.host_pool_group
-            self.cache_controller = stack.cache_controller
-            self._sidecars = tuple(getattr(stack, "sidecars", ()))
-        else:
-            if not isinstance(self.kv_cache, (MHATokenToKVPool, MLATokenToKVPool)):
-                raise ValueError("Unsupported KV cache type for decode offload")
-            config = prepare_host_pool_config(
-                root=self.kv_cache,
-                full_layer_mapping={i: i for i in range(self.kv_cache.layer_num)},
-                transfer_layer_id_max=self.kv_cache.layer_num,
-                transfer_page_size=self.page_size,
-                packed_draft_device_pools=mtp_draft_device_pools,
-            )
-            if config.sidecars or config.packed_draft_device_pools:
-                params = CacheInitParams(
-                    disable=False,
-                    req_to_token_pool=self.req_to_token_pool,
-                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                    page_size=self.page_size,
-                    tp_cache_group=tp_group,
-                    mtp_draft_device_pools=mtp_draft_device_pools,
-                )
-                self.decode_host_mem_pool = build_host_pool_group(config=config)
-                self.cache_controller = _build_cache_controller(
+        if not (is_unified_storage or self._unified_window) and not isinstance(
+            self.kv_cache, (MHATokenToKVPool, MLATokenToKVPool)
+        ):
+            raise ValueError("Unsupported KV cache type for decode offload")
+
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            page_size=self.page_size,
+            tp_cache_group=tp_group,
+            mtp_draft_device_pools=mtp_draft_device_pools,
+        )
+        enable_storage_metrics = get_observability().enable_metrics
+        # Sample host memory behind the shared world barrier before any rank
+        # pins pages so multi-rank DPA/TP decode engines neither race preflight
+        # nor over-commit container RAM when --hicache-size is left unset.
+        with auto_size_hicache(params, None, enabled=True):
+            if is_unified_storage or self._unified_window:
+                stack = build_unified_host_stack(
+                    storage=storage,
                     params=params,
-                    host_pool_group=self.decode_host_mem_pool,
-                    transfer_layer_id_max=self.kv_cache.layer_num,
+                    cache=None,
                     load_cache_event=threading.Event(),
                     storage_backend=get_memory().hicache_storage_backend,
-                    prefetch_threshold=256,
                     model_name=get_serving().served_model_name,
                     storage_backend_extra_config=hicache_storage_backend_extra_config,
-                    enable_storage_metrics=False,
+                    enable_storage_metrics=enable_storage_metrics,
                 )
-                self._sidecars = tuple(c.sidecar_spec() for c in config.sidecars)
+                self.decode_host_mem_pool = stack.host_pool_group
+                self.cache_controller = stack.cache_controller
+                self._sidecars = tuple(getattr(stack, "sidecars", ()))
             else:
-                self.decode_host_mem_pool = build_kv_host_pool(
-                    kv_pool=self.kv_cache,
-                    page_size=self.page_size,
+                config = prepare_host_pool_config(
+                    root=self.kv_cache,
+                    full_layer_mapping={i: i for i in range(self.kv_cache.layer_num)},
+                    transfer_layer_id_max=self.kv_cache.layer_num,
+                    transfer_page_size=self.page_size,
+                    packed_draft_device_pools=mtp_draft_device_pools,
                 )
-                self.cache_controller = HiCacheController(
-                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                    mem_pool_host=self.decode_host_mem_pool,
-                    page_size=self.page_size,
-                    tp_group=tp_group,
-                    io_backend=get_memory().hicache_io_backend,
-                    load_cache_event=threading.Event(),
-                    storage_backend=get_memory().hicache_storage_backend,
-                    model_name=get_serving().served_model_name,
-                    storage_backend_extra_config=hicache_storage_backend_extra_config,
-                )
+                if config.sidecars or config.packed_draft_device_pools:
+                    self.decode_host_mem_pool = build_host_pool_group(config=config)
+                    self.cache_controller = _build_cache_controller(
+                        params=params,
+                        host_pool_group=self.decode_host_mem_pool,
+                        transfer_layer_id_max=self.kv_cache.layer_num,
+                        load_cache_event=threading.Event(),
+                        storage_backend=get_memory().hicache_storage_backend,
+                        prefetch_threshold=256,
+                        model_name=get_serving().served_model_name,
+                        storage_backend_extra_config=hicache_storage_backend_extra_config,
+                        enable_storage_metrics=enable_storage_metrics,
+                    )
+                    self._sidecars = tuple(c.sidecar_spec() for c in config.sidecars)
+                else:
+                    self.decode_host_mem_pool = build_kv_host_pool(
+                        kv_pool=self.kv_cache,
+                        page_size=self.page_size,
+                    )
+                    self.cache_controller = HiCacheController(
+                        token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                        mem_pool_host=self.decode_host_mem_pool,
+                        page_size=self.page_size,
+                        tp_group=tp_group,
+                        io_backend=get_memory().hicache_io_backend,
+                        load_cache_event=threading.Event(),
+                        storage_backend=get_memory().hicache_storage_backend,
+                        model_name=get_serving().served_model_name,
+                        storage_backend_extra_config=hicache_storage_backend_extra_config,
+                        enable_storage_metrics=enable_storage_metrics,
+                    )
 
         self.ongoing_offload = {}
         self.ongoing_backup = {}
+        self.backup_failed_pages = 0
         # Keyed by Req identity (rids can be reused while a D2H copy is still
         # in flight); weak keys so a dropped Req is never pinned here.
         self.offloaded_state: WeakKeyDict[Req, OffloadedState] = WeakKeyDict()
@@ -452,6 +458,24 @@ class DecodeKVCacheOffloadManager:
             req_id, host_indices, start_time, pool_transfers = self.ongoing_backup.pop(
                 ack_id
             )
+
+            expected_tokens = len(host_indices) if host_indices is not None else 0
+            completed_tokens = getattr(
+                storage_operation, "completed_tokens", expected_tokens
+            )
+            if completed_tokens < expected_tokens:
+                failed_pages = (expected_tokens - completed_tokens) // self.page_size
+                self.backup_failed_pages = (
+                    getattr(self, "backup_failed_pages", 0) + failed_pages
+                )
+                logger.warning(
+                    "Decode KV offload backup incomplete for req %s: "
+                    "completed_tokens=%d < expected_tokens=%d (failed_pages=%d)",
+                    req_id,
+                    completed_tokens,
+                    expected_tokens,
+                    failed_pages,
+                )
 
             # Release host memory (KV-derived sidecars share the anchor's host slots)
             for transfer in pool_transfers:
