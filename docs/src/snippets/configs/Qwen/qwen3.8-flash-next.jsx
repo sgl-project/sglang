@@ -1522,6 +1522,7 @@ export const config = {
     // It needs NEXTN 3/1/4 and this checkpoint, reads the N-gram table on the GPU (no
     // PLE offload), writes the per-draft SSM states itself (no
     // `--enable-linear-replayssm-spec`), and takes admission equal to the concurrency.
+    // It reads the experts padded to 768, so `SGLANG_AITER_K3_OPT` stays unset here.
     {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
@@ -1569,6 +1570,9 @@ export const config = {
     // (48 for concurrency 24; use 24 at concurrency 12). The Mamba checkpoint interval
     // of 262144 tokens gives a prompt no interior checkpoints, and the breakable
     // prefill CUDA graph backend captures the GDN prefill per bucket.
+    // `SGLANG_AITER_K3_OPT=1` keeps the MXFP4 experts at their native width of 640
+    // instead of zero-padding them to 768, so AITER's tuned fused-MoE rows for this
+    // checkpoint bind.
     {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "balanced", nodes: "single" },
       verified: true,
@@ -1577,6 +1581,7 @@ export const config = {
         "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
         "AITER_GDR_FLYDSL=1",
         "SGLANG_USE_AITER_UNIFIED_ATTN=1",
+        "SGLANG_AITER_K3_OPT=1",
       ],
       flags: [
         "--model-path {{MODEL_NAME}}",
