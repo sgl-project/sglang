@@ -179,7 +179,7 @@ class Sampler(nn.Module):
 
         target_logprobs = None
         if logprob_logits is not None:
-            if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
+            if SGLANG_RETURN_ORIGINAL_LOGPROB:
                 target_logprobs = torch.nn.functional.log_softmax(
                     logprob_logits, dim=-1
                 )
@@ -207,9 +207,13 @@ class Sampler(nn.Module):
             _trace_e2e_sampler(
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
-            if return_logprob:
+            if return_logprob and target_logprobs is None:
+                # Top-k=1 makes the draw an argmax, not the scoring temperature 1.
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
-                    logits, dim=-1
+                    logits
+                    if SGLANG_RETURN_ORIGINAL_LOGPROB
+                    else logits / sampling_info.temperatures,
+                    dim=-1,
                 )
         else:
             simple_sampling_case = not sampling_info.facts.truncates
