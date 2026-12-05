@@ -106,6 +106,12 @@ if TYPE_CHECKING:
     # debug: also gather over NCCL every call and count mismatches. Doubles the
     # exchange cost, so this is for validation runs only.
     SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK: bool = False
+    # MAGI-2-preview: overlap Ulysses NCCL all-to-all with compute on a side
+    # stream. Values: "" / "off" (default), "in", "out", or "both" (also "1"/"true"/"all").
+    SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP: str = ""
+    # MAGI-2-preview: split q/k fp32 norm + RoPE into N token chunks to bound
+    # the fp32 intermediate working set (0 or 1 keeps the chain whole).
+    SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS: int = 0
     # two-rank TP on one host: a row-parallel layer's epilogue kernel reads both
     # ranks' partial sums instead of an all-reduced tensor. Set 0 to all-reduce.
     SGLANG_DIFFUSION_TP_PEER_PARTIALS: bool = True
@@ -501,6 +507,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK": _lazy_bool(
         "SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK", "false"
+    ),
+    "SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP": _lazy_str(
+        "SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP", ""
+    ),
+    "SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS": _lazy_int(
+        "SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS", 0
     ),
     "SGLANG_DIFFUSION_TP_PEER_PARTIALS": _lazy_bool(
         "SGLANG_DIFFUSION_TP_PEER_PARTIALS", "true"
