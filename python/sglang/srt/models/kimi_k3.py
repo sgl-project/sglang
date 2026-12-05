@@ -133,6 +133,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, MoEGate
 from sglang.srt.models.kimi_k3_vl import (
+    KIMI_K3_VISION_RENAMES,
     KimiK3MultiModalProjector,
     KimiK3VisionTower,
 )
@@ -4520,10 +4521,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     def precompile_kernels_after_loading(self) -> None:
         if self._skip_vision:
             return
-        if self.vision_tower.precompile_fused_rope():
-            logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
-        if self.vision_tower.precompile_attention_backend():
-            logger.info("Precompiled Kimi-K3 vision FA4 kernel")
+        self.vision_tower.precompile_attention()
 
     def get_input_embeddings(self):
         if self.language_model is None:
@@ -4869,6 +4867,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 if "vision_tower" in name or "mm_projector" in name:
                     if vision_params is None:
                         continue
+                    for checkpoint_name, module_name in KIMI_K3_VISION_RENAMES:
+                        name = name.replace(checkpoint_name, module_name)
                     if name not in vision_params:
                         logger.warning("Unmapped vision weight: %s", name)
                         continue

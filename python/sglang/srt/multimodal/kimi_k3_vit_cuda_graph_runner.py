@@ -84,10 +84,7 @@ class KimiK3ViTCudaGraphRunner:
         grid_thw_list: Tuple[GridTHW, ...],
     ) -> tuple[List[torch.Tensor], KimiK3VisionForwardMetadata]:
         metadata = self.tower.prepare_forward_metadata(
-            grid_thws,
-            grid_thw_list=grid_thw_list,
-            total_tokens=pixel_values.shape[0],
-            dtype=pixel_values.dtype,
+            grid_thws, grid_thw_list=grid_thw_list
         )
         outputs = self.tower._forward_eager(
             pixel_values,
@@ -191,10 +188,7 @@ class KimiK3ViTCudaGraphRunner:
             return outputs
 
         metadata = self.tower.prepare_forward_metadata(
-            grid_thws,
-            grid_thw_list=grid_thw_list,
-            total_tokens=pixel_values.shape[0],
-            dtype=pixel_values.dtype,
+            grid_thws, grid_thw_list=grid_thw_list
         )
         with graph_pool_capture_scope():
             try:

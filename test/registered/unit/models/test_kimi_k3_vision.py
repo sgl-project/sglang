@@ -6,34 +6,10 @@ import torch
 from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
 )
-from sglang.srt.models.kimi_k3_vl import (
-    KimiK3VisionTower,
-    sdpa_varlen_attention,
-)
+from sglang.srt.models.kimi_k3_vl import KimiK3VisionTower
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
-
-
-def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
-    class SeqlensThatMustNotSync:
-        def tolist(self):
-            raise AssertionError("prepared segment bounds must avoid tensor.tolist()")
-
-    q = torch.randn(4, 1, 8)
-    k = torch.randn(4, 1, 8)
-    v = torch.randn(4, 1, 8)
-    bounds = ((0, 2), (2, 4))
-    expected = sdpa_varlen_attention(q, k, v, torch.tensor([0, 2, 4]))
-    actual = sdpa_varlen_attention(
-        q,
-        k,
-        v,
-        SeqlensThatMustNotSync(),
-        segment_bounds=bounds,
-    )
-
-    assert torch.equal(actual, expected)
 
 
 def test_kimi_k3_vision_tower_reuses_prepared_forward_metadata(monkeypatch):
@@ -63,12 +39,7 @@ def test_kimi_k3_vision_tower_reuses_prepared_forward_metadata(monkeypatch):
     grid_thws = torch.tensor([[1, 2, 2]])
     grid_thw_list = ((1, 2, 2),)
     reference = tower(pixel_values, grid_thws)
-    metadata = tower.prepare_forward_metadata(
-        grid_thws,
-        grid_thw_list=grid_thw_list,
-        total_tokens=pixel_values.shape[0],
-        dtype=pixel_values.dtype,
-    )
+    metadata = tower.prepare_forward_metadata(grid_thws, grid_thw_list=grid_thw_list)
     assert metadata.position_embeddings is not None
 
     def fail_reprepare(**_):
