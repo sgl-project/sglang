@@ -4,6 +4,7 @@ import unittest
 
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_xpu_ci
+from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.kits.matched_stop_kit import MatchedStopMixin
 from sglang.test.kits.spec_server_kits import (
     SpecAccuracyKit,
@@ -11,10 +12,11 @@ from sglang.test.kits.spec_server_kits import (
     SpecHiddenStatesKit,
     SpecLogprobKit,
     SpecPenaltyKit,
+    SpecSampledVerifyKit,
 )
 from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base, EagleLlama2Base
 
-register_xpu_ci(est_time=1800, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=2000, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
 
 class TestEagle3IntelXPU(
@@ -24,6 +26,7 @@ class TestEagle3IntelXPU(
     SpecLogprobKit,
     SpecPenaltyKit,
     SpecFeatureKit,
+    SpecSampledVerifyKit,
 ):
     """EAGLE3 spec v2 on the intel_xpu attention backend (kits listed in bases)."""
 
@@ -51,6 +54,24 @@ class TestEagleLlama2IntelXPU(
     max_running_requests = 6
     chunked_prefill_size = 512
     extra_args = ("--max-total-tokens", "16384", "--disable-decode-cuda-graph")
+
+
+class TestEagle3RejectionSamplingIntelXPU(Eagle3Base, GSM8KMixin, SpecSampledVerifyKit):
+    """EAGLE3 with --speculative-use-rejection-sampling on intel_xpu."""
+
+    attention_backend = "intel_xpu"
+    page_size = 64
+    max_running_requests = 8
+    mem_fraction_static = 0.9
+    extra_args = ("--speculative-use-rejection-sampling", "--max-total-tokens", "16384")
+    gsm8k_backend = "sgl_eval"
+    # Llama-3.1-8B-Instruct's generation_config sampling.
+    gsm8k_temperature = 0.6
+    gsm8k_top_p = 0.9
+    gsm8k_max_tokens = 1024
+    gsm8k_num_threads = 8
+    gsm8k_score_threshold = 0.70
+    gsm8k_accept_length_thres = 2.3
 
 
 if __name__ == "__main__":

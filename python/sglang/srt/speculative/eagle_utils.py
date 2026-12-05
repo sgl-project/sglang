@@ -45,7 +45,6 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
-    is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device import is_pin_memory_available
@@ -64,7 +63,6 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
-_is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
@@ -649,17 +647,14 @@ def _verify_uses_greedy(
     is_all_greedy: bool,
     is_cpu: bool,
     is_hip: bool,
-    is_xpu: bool,
     use_rejection_sampling: bool,
 ) -> bool:
     """Whether EAGLE verify must commit argmax instead of taking the sampling path.
 
-    HIP has no CUDA/MUSA sampling-verify kernels, so it used to be listed here
-    unconditionally. Rejection sampling routes it through the pure-Triton chain
-    sampler instead, so only a HIP run without that still has to go greedy. Every
-    other platform reduces to the original predicate.
+    HIP verify stays greedy unless rejection sampling routes it through the
+    pure-Triton chain sampler.
     """
-    return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
+    return is_all_greedy or is_cpu or (is_hip and not use_rejection_sampling)
 
 
 def _can_use_sparse_uno_tree_target_sampling(
@@ -888,7 +883,6 @@ def _tree_accept(
         is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
-        is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
     )
     sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
