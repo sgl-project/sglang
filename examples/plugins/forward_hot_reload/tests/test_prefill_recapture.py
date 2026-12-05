@@ -117,11 +117,14 @@ def test_full_recapture_order():
     with (
         patch.dict(sys.modules, setup_stubs(runner.events)),
         patch("torch.cuda.synchronize"),
+        patch("torch.cuda.empty_cache"),
+        patch.object(torch._C, "_host_emptyCache", lambda: None, create=True),
     ):
         p.recapture_prefill_and_decode(runner, expected_backend="full")
     assert runner.events == [
         "cleanup-decode",
         "cleanup-prefill",
+        ("reset-pool", None),
         "init-prefill",
         "recapture-decode",
     ]

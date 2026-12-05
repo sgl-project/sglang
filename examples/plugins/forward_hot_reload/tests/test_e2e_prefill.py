@@ -1,6 +1,7 @@
-"""Opt-in real-GPU BREAKABLE prefill hot-reload smoke test.
+"""Opt-in real-GPU FULL or BREAKABLE prefill hot-reload smoke test.
 
-This executes only when SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1. It should
+This executes only when SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1, with the
+backend named by --cuda-graph-backend-prefill in the server args. It should
 run on an isolated engine with a supported model/backend and only after the
 correctness and allocator implications are understood.
 
@@ -143,6 +144,7 @@ class TestBreakablePrefillEndToEnd(unittest.TestCase):
             candidate.write_text(CANDIDATE.format(log=str(log), n=WORK_N, k=WORK_K))
             digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
             args = ["--model-path", MODEL, *json.loads(ARGS)]
+            backend = args[args.index("--cuda-graph-backend-prefill") + 1]
             engine = sgl.Engine(server_args=prepare_server_args(args))
             try:
 
@@ -194,7 +196,7 @@ class TestBreakablePrefillEndToEnd(unittest.TestCase):
                         engine, str(candidate), prefill_graphs=True
                     )
                     self.assertEqual(result["active"], digest)
-                    self.assertEqual(result["prefill_backend"], "breakable")
+                    self.assertEqual(result["prefill_backend"], backend)
                     self.assertIn(
                         result["custom_ar_capture"], (None, "copy_in", "registered")
                     )

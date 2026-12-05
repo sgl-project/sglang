@@ -80,8 +80,8 @@ This plugin replaces the Core modifications of [#53817](https://github.com/sgl-p
 
 This experimental, opt-in extension is implemented on the `prefill-hot-reload-draft`
 branch, **not on upstream PR #53817**. It is a draft, tested on GPU only with
-BREAKABLE prefill graphs, on DeepSeek-V4.1-Flash and Qwen2.5-0.5B-Instruct at
-TP2 (MI355X), and NOT suitable for production serving.
+BREAKABLE prefill graphs, on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and
+Qwen3-8B at TP2 (MI355X), and NOT suitable for production serving.
 
 ```python
 # Candidate module:
@@ -119,7 +119,10 @@ def make_layer_forward(original):
   uses the existing decode graph path.
 - The complete model, prefill backend and Candidate binding must remain stable
   across repeated calls; failed recapture requires full rollback or fail-stop.
-  FULL prefill graphs are untested on GPU.
+  FULL prefill graphs are untested on GPU: on MI355X the aiter and triton
+  attention backends of SGLang `5e5e0d79` refuse `EXTEND` when they set up
+  CUDA graph metadata, so an engine with `--cuda-graph-backend-prefill full`
+  stops while capturing its first prefill graph, before any reload.
 
 
 ### BREAKABLE implementation update — plugin-side segmented release
@@ -191,6 +194,8 @@ enable this combination blindly on upstream main.
 python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
 ```
 
-The CPU unit tests cover segment release, the fresh graph pool and when it is
-kept, cleanup order, opt-in gating, and failure paths. `test_e2e_prefill.py`
-passes on DeepSeek-V4.1-Flash and Qwen2.5-0.5B-Instruct TP2 (2 × MI355X).
+The CPU unit tests cover segment release, the fresh graph pool (FULL recapture
+gets it too) and when it is kept, cleanup order, opt-in gating, and failure
+paths. `test_e2e_prefill.py` checks the backend its server args name; with
+BREAKABLE it passes on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and Qwen3-8B
+TP2 (2 × MI355X).

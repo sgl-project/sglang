@@ -97,8 +97,8 @@ def _release_breakable_segments(backend) -> None:
                 value.clear()
 
 
-def _prepare_breakable_pool() -> None:
-    """Collect the released graphs and give BCG recapture a fresh graph pool.
+def _prepare_graph_pool() -> None:
+    """Collect the released graphs and give prefill recapture a fresh graph pool.
 
     Releasing every graph of a pool drains it, and PyTorch's host allocator
     asserts when a capture revives a drained pool ("use_count > 0" in
@@ -167,8 +167,7 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
     del old_prefill
     torch.cuda.synchronize()
 
-    if expected_backend == "breakable":
-        _prepare_breakable_pool()
+    _prepare_graph_pool()
 
     runner.init_prefill_cuda_graph()
     if active_prefill_backend(runner) != expected_backend:
