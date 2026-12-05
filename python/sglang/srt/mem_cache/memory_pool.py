@@ -610,6 +610,65 @@ class ReqToTokenPool:
             )
 
 
+class _TemporalScaleSlotState:
+    """SlotIndexedState adapter for MambaPool's per-row INT8 temporal scale tensor.
+
+    Registers temporal_scale as a MambaPool slot sibling so clear_slots,
+    copy_from, get_cpu_copy / load_cpu_copy, get_device_pool_infos,
+    _iter_transfer_state_entries, and CUDA-graph replay hooks all carry
+    temporal_scale automatically alongside temporal.
+    """
+
+    def __init__(self, temporal_scale: torch.Tensor, layer_ids: List[int]):
+        self.temporal_scale = temporal_scale
+        self.layer_ids = layer_ids
+
+    def reset_slots(self, indices: torch.Tensor) -> None:
+        if self.temporal_scale.numel() > 0 and indices.numel() > 0:
+            self.temporal_scale.index_fill_(1, indices.to(torch.int64), 0)
+
+    def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+        if self.temporal_scale.numel() == 0:
+            return
+        num_slots = dst_index.shape[0]
+        slot_bytes = self.temporal_scale.element_size() * (
+            self.temporal_scale.numel() // self.temporal_scale.shape[1]
+        )
+        step = max(1, _MAMBA_TEMPORAL_COPY_CHUNK_BYTES // max(slot_bytes, 1))
+        if num_slots <= step:
+            self.temporal_scale[:, dst_index] = self.temporal_scale[:, src_index]
+            return
+        # Same disjoint src/dst contract as MambaPool._copy_temporal_slots.
+        if envs.SGLANG_DEBUG_MEMORY_POOL.get():
+            overlap = set(src_index.tolist()) & set(dst_index.tolist())
+            assert not overlap, (
+                "chunked temporal_scale copy requires disjoint src/dst slots; "
+                f"overlap={sorted(overlap)}"
+            )
+        for start in range(0, num_slots, step):
+            chunk = slice(start, start + step)
+            self.temporal_scale[:, dst_index[chunk]] = self.temporal_scale[
+                :, src_index[chunk]
+            ]
+
+    def get_cpu_slots(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.temporal_scale[:, indices].to("cpu", non_blocking=True)
+
+    def load_cpu_slots(
+        self, data: Optional[torch.Tensor], indices: torch.Tensor
+    ) -> None:
+        if data is not None:
+            self.temporal_scale[:, indices] = data.to(
+                self.temporal_scale.device, non_blocking=True
+            )
+
+    def iter_transfer_state_entries(self):
+        if self.temporal_scale.numel() == 0:
+            return
+        for layer_index, layer_id in enumerate(self.layer_ids):
+            yield ("temporal_scale", self.temporal_scale[layer_index], 0, layer_id)
+
+
 class MambaPool:
     host_capacity_tokens: Optional[int] = None
     host_capacity_bytes: Optional[int] = None
@@ -631,6 +690,9 @@ class MambaPool:
     class State:
         conv: List[torch.Tensor]
         temporal: torch.Tensor
+        # Optional per-row FP32 scale for quantized GDN state (SGLANG_GDN_STATE_QUANT=int8).
+        # Shape: [num_layers, num_slots, HV, V]. None when state quantization is disabled.
+        temporal_scale: Optional[torch.Tensor] = None
         # GDN ReplaySSM ring buffers (slice 1a). Only allocated when
         # `--enable-linear-replayssm` is set; otherwise None so the legacy path is
         # byte-identical. Per-layer layout: [num_layers, num_slots, ...].
@@ -776,6 +838,22 @@ class MambaPool:
         temporal_state_shape = cache_params.shape.temporal
         conv_dtype = cache_params.dtype.conv
         ssm_dtype = cache_params.dtype.temporal
+        from sglang.srt.configs.mamba_utils import get_gdn_state_quant_mode
+
+        state_quant_mode = get_gdn_state_quant_mode()
+        if state_quant_mode == "int8":
+            if not getattr(cache_params, "supports_int8_state_quant", False):
+                raise ValueError(
+                    "SGLANG_GDN_STATE_QUANT=int8 is only supported for GDN models "
+                    f"(got {type(cache_params).__name__} with supports_int8_state_quant=False)."
+                )
+            if len(temporal_state_shape) != 3:
+                raise ValueError(
+                    "SGLANG_GDN_STATE_QUANT=int8 requires 3D temporal_state_shape "
+                    f"(HV, V, K), got {temporal_state_shape}"
+                )
+            ssm_dtype = torch.int8
+        self.state_quant_mode = state_quant_mode
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
         )
@@ -871,6 +949,19 @@ class MambaPool:
                 temporal_state = torch.zeros(
                     size=(num_mamba_layers, size + 1) + temporal_state_shape,
                     dtype=ssm_dtype,
+                    device=device,
+                )
+
+            temporal_scale = None
+            if state_quant_mode:
+                temporal_scale = torch.zeros(
+                    size=(
+                        num_mamba_layers,
+                        size + 1,
+                        temporal_state_shape[0],
+                        temporal_state_shape[1],
+                    ),
+                    dtype=torch.float32,
                     device=device,
                 )
 
@@ -1150,6 +1241,7 @@ class MambaPool:
                 self.mamba_cache = self.SpeculativeState(
                     conv=conv_state,
                     temporal=temporal_state,
+                    temporal_scale=temporal_scale,
                     intermediate_ssm=intermediate_ssm_state_cache,
                     intermediate_conv_window=intermediate_conv_window_cache,
                     intermediate_ssm_u=intermediate_ssm_u_cache,
@@ -1188,6 +1280,7 @@ class MambaPool:
                 self.mamba_cache = self.State(
                     conv=conv_state,
                     temporal=temporal_state,
+                    temporal_scale=temporal_scale,
                     replayssm_d=replayssm_d,
                     replayssm_k=replayssm_k,
                     replayssm_g=replayssm_g,
@@ -1200,6 +1293,17 @@ class MambaPool:
                     f"max_mamba_cache_size: {size}, "
                     f"conv_state size: {get_tensor_size_bytes(conv_state) / GB:.2f}GB, "
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
+                )
+            if temporal_scale is not None:
+                self.register_slot_state(
+                    _TemporalScaleSlotState(temporal_scale, self.mamba_layer_ids)
+                )
+                logger.warning(
+                    f"GDN state quantization enabled (experimental, lossy): "
+                    f"mode={state_quant_mode}, "
+                    f"temporal dtype={temporal_state.dtype}, shape={tuple(temporal_state.shape)}, "
+                    f"scale dtype={temporal_scale.dtype}, "
+                    f"scale size={get_tensor_size_bytes(temporal_scale) / GB:.4f}GB"
                 )
             if _replayssm_on:
                 logger.info(
@@ -1461,6 +1565,9 @@ class MambaPool:
 
     _NON_TRANSFER_STATE_FIELDS = frozenset(
         {
+            # Yielded via the registered _TemporalScaleSlotState sibling in
+            # _iter_transfer_state_entries() (excluded here to avoid double-yielding).
+            "temporal_scale",
             "intermediate_ssm",
             "intermediate_conv_window",
             "intermediate_ssm_u",
