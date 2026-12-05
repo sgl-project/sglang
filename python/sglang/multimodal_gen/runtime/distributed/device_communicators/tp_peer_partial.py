@@ -11,6 +11,10 @@ Two slots alternate per call. A rank rewrites a slot two calls later, queued
 behind its wait for the peer's next publish, and the peer issues that publish
 in stream order after the kernel that read the slot.
 
+On PCIe pairs without NVLink, each rank instead overlaps row-chunked GEMMs on
+the compute stream with copy-engine P2P pushes into the peer's local receive
+slot, so the epilogue kernel reads both partials from local HBM.
+
 A model opts a row-parallel layer in with ``row_parallel_deferred`` and hands
 the result to an epilogue kernel that takes a ``PartialSum`` (its input loaded
 through ``load_partial_sum``); every other case gets the all-reduced tensor.
@@ -38,6 +42,10 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 logger = logging.getLogger(__name__)
+
+# Floor per PCIe push chunk: smaller slices can trigger cuBLAS split-K kernels
+# and alter BF16 accumulation order, hurting precision and bitwise parity.
+_PUSH_CHUNK_BYTES = 20 << 20
 
 
 def _open_peer(t: torch.Tensor | None, group, rank: int) -> torch.Tensor:
@@ -135,10 +143,12 @@ class TpPeerPartials:
         self.group = None
         self.rank = None
         self.memops = None
+        # non-None on PCIe pairs: push chunks to the peer over the copy engine
+        self.copy_stream = None
         # written by the peer: calls whose partial it has finished
         self.flag = None
         self.peer_flag = None
-        # dtype -> (mine, theirs), each [2, numel]
+        # dtype -> (mine, theirs) on NVLink, or (mine, recv, peer_recv) on PCIe
         self.buffers = {}
         self.calls = 0
         self.failed = False
@@ -150,12 +160,17 @@ class TpPeerPartials:
     def init(self, tp_group) -> None:
         import ctypes
 
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            device_id_to_physical_device_id,
+        )
+
         group = tp_group.device_group
         if dist.get_world_size(group=group) != 2:
             raise _Unsupported("requires a two-rank TP group")
         self.rank = dist.get_rank(group=group)
         dev = torch.cuda.current_device()
-        peer_dev = _member_devices(group, dev)[1 - self.rank]
+        devices = _member_devices(group, dev)
+        peer_dev = devices[1 - self.rank]
         reachable = torch.cuda.can_device_access_peer(dev, peer_dev)
         memops_error = None
         try:
@@ -185,6 +200,9 @@ class TpPeerPartials:
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
         self.group = group
+        physical_devices = sorted(device_id_to_physical_device_id(d) for d in devices)
+        if not current_platform.is_full_nvlink(physical_devices):
+            self.copy_stream = torch.cuda.Stream()
         self.inited = True
 
     def ready(self, tp_group) -> bool:
@@ -225,26 +243,29 @@ class TpPeerPartials:
         Growing the buffers is a group collective, so both ranks must reach a
         new size at the same call.
         """
-        pair = self.buffers.get(dtype)
-        if pair is None or pair[0].shape[1] < numel:
+        entry = self.buffers.get(dtype)
+        if entry is None or entry[0].shape[1] < numel:
             # queued kernels may still read the old mappings
             torch.cuda.synchronize()
             self.buffers.pop(dtype, None)
-            del pair
-            mine = ipc_shareable_zeros(2, numel, dtype=dtype)
-            pair = self.buffers[dtype] = (
-                mine,
-                _open_peer(mine, self.group, self.rank),
+            del entry
+            shared = ipc_shareable_zeros(2, numel, dtype=dtype)
+            peer = _open_peer(shared, self.group, self.rank)
+            entry = (
+                (torch.empty(2, numel, dtype=dtype, device="cuda"), shared, peer)
+                if self.copy_stream is not None
+                else (shared, peer)
             )
+            self.buffers[dtype] = entry
         self.calls += 1
         slot = self.calls & 1
-        return pair[0][slot, :numel], pair[1][slot, :numel]
+        return entry[0][slot, :numel], entry[1][slot, :numel]
 
     def publish_and_wait(self) -> None:
         """Tell the peer this call's partial is written; hold the stream until
         the peer's is. Neither takes an SM."""
         stream = torch.cuda.current_stream()
-        self.memops.write(stream, self.peer_flag, self.calls)
+        self.memops.write(self.copy_stream or stream, self.peer_flag, self.calls)
         self.memops.wait(stream, self.flag, self.calls)
 
 
@@ -265,13 +286,32 @@ def staged_partials(
         layer.tp_size != 2
         or not layer.reduce_results
         or not layer.supports_partial_into(hidden)
+        or like.numel() == 0
         or not TP_PEER_PARTIALS.ready(layer.tp_group)
     ):
         return None
-    dim = like.shape[-1]
-    mine, theirs = TP_PEER_PARTIALS.next_slot(like.numel(), like.dtype)
+    numel, dim = like.numel(), like.shape[-1]
+    mine, theirs = TP_PEER_PARTIALS.next_slot(numel, like.dtype)
     mine, theirs = mine.view(-1, dim), theirs.view(-1, dim)
-    layer.partial_into(hidden, mine)
+    copy_stream = TP_PEER_PARTIALS.copy_stream
+    if copy_stream is None:
+        layer.partial_into(hidden, mine)
+    else:
+        # Posted copy-engine writes outrun non-posted SM peer reads over PCIe
+        # and overlap with the next GEMM chunk, leaving epilogue reads local.
+        slot = TP_PEER_PARTIALS.calls & 1
+        peer_recv = TP_PEER_PARTIALS.buffers[like.dtype][2][slot, :numel].view(-1, dim)
+        rows = hidden.reshape(-1, hidden.shape[-1])
+        total_rows = rows.shape[0]
+        chunks = max(1, like.nbytes // _PUSH_CHUNK_BYTES)
+        step = (total_rows + chunks - 1) // chunks
+        main = torch.cuda.current_stream()
+        for start in range(0, total_rows, step):
+            end = min(start + step, total_rows)
+            layer.partial_into(rows[start:end], mine[start:end])
+            copy_stream.wait_event(main.record_event())
+            with torch.cuda.stream(copy_stream):
+                peer_recv[start:end].copy_(mine[start:end], non_blocking=True)
     TP_PEER_PARTIALS.publish_and_wait()
     return mine, theirs
 
