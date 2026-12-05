@@ -248,6 +248,7 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
+        self._explicit_tp_group = tp_group is not None
         if tp_group is not None:
             self.tp_group = tp_group
             tp_rank = tp_group.rank_in_group
@@ -530,7 +531,9 @@ class VocabParallelEmbedding(torch.nn.Module):
             and self.tp_size > 1
             and not get_attn_tp_context().input_scattered
         ):
-            if self.use_attn_tp_group:
+            if self._explicit_tp_group:
+                output_parallel = self.tp_group.all_reduce(output_parallel)
+            elif self.use_attn_tp_group:
                 output_parallel = attn_tp_all_reduce(output_parallel)
             else:
                 # Reduce across all the model parallel GPUs.

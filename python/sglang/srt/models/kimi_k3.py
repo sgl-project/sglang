@@ -213,6 +213,21 @@ _K3_GB300_BFA_SIDE_TGV_M_RANGES = {
 }
 
 
+def _register_k3_tgv_m_ranges() -> None:
+    """Register K3's measured CuTe DSL GEMM tactics.
+
+    The CuTe DSL GEMM module imports cuda.bindings and cutlass at module level,
+    which only CUDA builds ship.
+    """
+    if not get_platform().is_cuda:
+        return
+    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import register_tgv_m_ranges
+
+    register_tgv_m_ranges(_K3_TGV_M_RANGES)
+    if get_platform().device_sm == 103:
+        register_tgv_m_ranges(_K3_GB300_TGV_M_RANGES)
+
+
 def _k3_side_stream_max_tokens() -> int:
     """Largest graphed batch whose attention side-stream GEMMs overlap."""
     if not get_platform().is_blackwell:
@@ -601,6 +616,7 @@ class KimiK3MoE(nn.Module):
         kda_dwdp: Optional[KdaDwdp] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         # K3 allocates one weight slot per logical expert, so EPLB relocates
         # experts but cannot add replicas.
         if get_exec().moe.ep_num_redundant_experts:
@@ -903,7 +919,7 @@ class KimiK3MoE(nn.Module):
         # control of weight layout.
         if not (get_platform().is_cuda or get_platform().is_hip):
             return
-        if self.shared_experts is not None and get_moe_a2a_backend().is_none():
+        if self.shared_experts is not None and self.moe_a2a_backend.is_none():
             mods = [
                 self.shared_experts.gate_up_proj,
                 self.gate,
@@ -951,7 +967,7 @@ class KimiK3MoE(nn.Module):
 
     @cached_property
     def _routed_needs_reduce(self):
-        return self.tp_size > 1 and get_moe_a2a_backend().is_none()
+        return self.tp_size > 1 and self.moe_a2a_backend.is_none()
 
     @cached_property
     def _eligible_for_fused_front(self) -> bool:
@@ -965,7 +981,7 @@ class KimiK3MoE(nn.Module):
             and self.shared_experts is not None
             and self._front_w is not None
             and not self._front_is_ep_pair
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and self.shared_experts.down_proj.weight.dtype
             in (torch.bfloat16, torch.float16)
         )
@@ -1345,7 +1361,7 @@ class KimiK3MoE(nn.Module):
             and self._shared_experts_tp_comm
             and self.use_latent_moe
             and hidden_states.shape[0] > 0
-            and get_moe_a2a_backend().is_deepep()
+            and self.moe_a2a_backend.is_deepep()
         ):
             return False
 
@@ -3087,6 +3103,18 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
+def _fuses_attn_res_all_reduce(config: KimiLinearConfig) -> bool:
+    """Whether the attention-residual bank's FFN read takes o_proj's
+    all-reduce into its fused Lamport kernel."""
+    attn_tp_size = get_parallel().attn_tp_size
+    return (
+        attn_tp_size > 1
+        and attn_tp_size == get_parallel().tp_size
+        and config.hidden_size == 7168
+        and k3_ar_fusion.attn_res_lamport_enabled()
+    )
+
+
 def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
@@ -3339,6 +3367,9 @@ class KimiK3DecoderLayer(nn.Module):
                 fuses_slice_collectives=self._sp_moe
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
+                fuses_all_reduce=not self._sp_moe
+                and not sp_collective
+                and _fuses_attn_res_all_reduce(config),
                 reads_slices=_carries_bank_slices(config),
                 **row,
             ).residual_ops()
@@ -3828,16 +3859,7 @@ class KimiK3LinearForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
-        if not (_is_hip or _is_npu):
-            # The CuTe DSL GEMM module imports cuda.bindings and cutlass at
-            # module level; neither ships on ROCm or Ascend NPU.
-            from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
-                register_tgv_m_ranges,
-            )
-
-            register_tgv_m_ranges(_K3_TGV_M_RANGES)
-            if get_platform().device_sm == 103:
-                register_tgv_m_ranges(_K3_GB300_TGV_M_RANGES)
+        _register_k3_tgv_m_ranges()
         if quant_config is not None:
             if isinstance(quant_config, ModelSlimConfig):
                 model_mapping = {

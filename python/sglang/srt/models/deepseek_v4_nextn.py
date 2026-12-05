@@ -64,6 +64,7 @@ class DeepseekV4ModelNextN(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.vocab_size = config.vocab_size
 
@@ -168,7 +169,7 @@ class DeepseekV4ModelNextN(nn.Module):
         else:
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
 
-        if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
+        if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
                 dtype=input_ids.dtype,
@@ -276,7 +277,11 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.model = DeepseekV4ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        vp_group = get_lm_head_vp_group()
+        vp_group = (
+            None
+            if self.pp_group.world_size == 1 and config.tie_word_embeddings
+            else get_lm_head_vp_group()
+        )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
@@ -287,8 +292,16 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             ),
             tp_group=vp_group,
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(
+            config, lm_head_vp_enabled=vp_group is not None
+        )
         self.capture_aux_hidden_states = False
+
+    def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+        self.lm_head = target_lm_head
+        if self.logits_processor._is_lm_head_vp(target_lm_head):
+            self.logits_processor._sharded_verify_eligible = False
+            self.logits_processor.sharded_verify = False
 
     @torch.no_grad()
     def forward(
