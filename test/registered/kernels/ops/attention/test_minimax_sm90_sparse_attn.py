@@ -1,7 +1,7 @@
 """The SM90 MiniMax-M3.1 sparse kernels must select what the generic path selects.
 
 The fused prefill and the grouped verify replace the generic indexer + top-k +
-sparse attention for one config (TP8: 8 Q heads, 1 KV head, 1 index head,
+sparse attention for one config (attention TP8 or TP4: 8 or 16 Q heads, 1 KV head, 1 index head,
 128-token pages, top-16, local 1) with float8_e4m3fn KV + index K at unit scales.
 Index tensors sit on an integer grid (exact in e4m3), so every block score is
 exact in fp32 and the top-16 is unique except on exact boundary ties; tied rows
@@ -82,9 +82,9 @@ def _pool(gen, lengths):
     return r2t, k, v, idx_k
 
 
-def _queries(gen, rows):
-    std = torch.linspace(1.0, 3.5, HQ, device="cuda")[None, :, None]
-    q = (torch.randn((rows, HQ, D), generator=gen, device="cuda") * std).bfloat16()
+def _queries(gen, rows, hq=HQ):
+    std = torch.linspace(1.0, 3.5, hq, device="cuda")[None, :, None]
+    q = (torch.randn((rows, hq, D), generator=gen, device="cuda") * std).bfloat16()
     idx_q = (
         torch.randint(-15, 16, (rows, 1, D), generator=gen, device="cuda") * 0.125
     ).bfloat16()
@@ -146,7 +146,7 @@ def _fp8_caches(meta):
 def _sparse_attention_ref(q, k, v, r2t, slot_ids, row_lens, topk, sm_scale):
     """fp32 attention of each row over its selected blocks, causal to its length."""
     rows = q.shape[0]
-    out = torch.empty((rows, HQ, D), dtype=torch.float32, device="cuda")
+    out = torch.empty((rows, q.shape[1], D), dtype=torch.float32, device="cuda")
     tok = torch.arange(BLOCK, device="cuda")
     for r0 in range(0, rows, 256):
         r = slice(r0, min(r0 + 256, rows))
@@ -194,7 +194,7 @@ def _num_sms():
 # ---------------------------------------------------------------- prefill
 
 
-def _prefill_case(extend, prefix, nan_block=None):
+def _prefill_case(extend, prefix, nan_block=None, hq=HQ):
     gen = torch.Generator(device="cuda").manual_seed(sum(extend) * 7 + sum(prefix))
     lengths = [p + e for p, e in zip(prefix, extend)]
     r2t, k, v, idx_k = _pool(gen, lengths)
@@ -203,7 +203,7 @@ def _prefill_case(extend, prefix, nan_block=None):
         b, blk = nan_block
         idx_k[r2t[b + 1, blk * BLOCK : (blk + 1) * BLOCK].long()] = float("nan")
     T = sum(extend)
-    q, idx_q = _queries(gen, T)
+    q, idx_q = _queries(gen, T, hq)
     cu = torch.zeros(len(extend) + 1, dtype=torch.int32, device="cuda")
     cu[1:] = torch.tensor(extend, device="cuda").cumsum(0)
     meta = dict(
@@ -268,7 +268,29 @@ def test_fp8_prefill_matches_generic_path(extend, prefix, path):
     """Regression (mixed batches): the workspace held 4x the tiles of max_tokens
     counted as requests x tiles of the longest extend, so 8 short extends next to
     a 7168-token chunk (9 x 896 tiles) took the generic path."""
-    meta, tied = _prefill_case(extend, prefix)
+    _check_prefill(extend, prefix, path, HQ)
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "extend,prefix,path",
+    [
+        ([1000], [0], "trivial_dense"),
+        ([17] * 45, [1900] * 45, "trivial_inreg"),
+        ([100, 100, 100], [1500, 0, 0], "split"),
+        ([1100], [40000], "inreg"),
+        ([1500, 700, 900], [0, 2560, 512], "dense"),
+        ([4000], [4096], "dense"),  # one long request
+        ([64] * 8 + [7168], [32000] * 8 + [0], "inreg"),
+    ],
+)
+def test_fp8_prefill_16_heads_matches_generic_path(extend, prefix, path):
+    """Attention TP4 (16 query heads on the KV head): two groups of 8 heads."""
+    _check_prefill(extend, prefix, path, 16)
+
+
+def _check_prefill(extend, prefix, path, hq):
+    meta, tied = _prefill_case(extend, prefix, hq=hq)
     meta = _fp8_caches(meta)
     plan = union_tile_fp8_plan(
         num_tokens=sum(extend),
@@ -279,7 +301,7 @@ def test_fp8_prefill_matches_generic_path(extend, prefix, path):
     )
     assert plan.path == path
     workspace = Sm90Fp8PrefillWorkspace(
-        max_tokens=8192, max_context_tokens=140000, device="cuda"
+        max_tokens=8192, max_context_tokens=140000, num_q_heads=hq, device="cuda"
     )
     # the call takes the fp8 kernels, not the per-call fallback
     assert workspace.plan(
@@ -320,7 +342,7 @@ def test_fp8_prefill_nan_index_block_ranks_last():
     meta, tied = _prefill_case([1237], [4096], nan_block=(0, 5))
     meta = _fp8_caches(meta)
     workspace = Sm90Fp8PrefillWorkspace(
-        max_tokens=8192, max_context_tokens=8192, device="cuda"
+        max_tokens=8192, max_context_tokens=8192, num_q_heads=HQ, device="cuda"
     )
     _, _, topk_generic = minimax_sparse_prefill(**meta, sm90_union_prefill=False)
     _, o, topk = minimax_sparse_prefill(
@@ -401,6 +423,7 @@ def test_fp8_prefill_falls_back_outside_the_contract(override):
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=override.get("workspace_tokens", 8192),
         max_context_tokens=override.get("workspace_context", 8192),
+        num_q_heads=HQ,
         device="cuda",
     )
     scales = {"k_scale": override["k_scale"]} if "k_scale" in override else {}
@@ -438,7 +461,8 @@ def _no_compile_batches(max_tokens, max_ctx):
 
 
 @requires_sm90
-def test_fp8_prefill_compiles_nothing_after_precompile():
+@pytest.mark.parametrize("hq", [HQ, 16])
+def test_fp8_prefill_compiles_nothing_after_precompile(hq):
     """The workspace's precompile compiles every fp8 prefill kernel variant: calls
     across every block bucket and dispatch path afterwards compile nothing.
 
@@ -449,7 +473,7 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
     max_tokens, max_ctx = 8192, 140000
     gen = torch.Generator(device="cuda").manual_seed(5)
     workspace = Sm90Fp8PrefillWorkspace(
-        max_tokens=max_tokens, max_context_tokens=max_ctx, device="cuda"
+        max_tokens=max_tokens, max_context_tokens=max_ctx, num_q_heads=hq, device="cuda"
     )
     r2t = torch.arange(max_ctx, dtype=torch.int32, device="cuda").repeat(45, 1)
     workspace.precompile(r2t)
@@ -468,7 +492,7 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
         _to_fp8(torch.randn((max_ctx, 1, D), generator=gen, device="cuda"))
         for _ in range(3)
     )
-    q, idx_q = _queries(gen, max_tokens)
+    q, idx_q = _queries(gen, max_tokens, hq)
     paths = set()
     for extend, prefix in _no_compile_batches(max_tokens, max_ctx):
         seq = [p + e for p, e in zip(prefix, extend)]
@@ -512,7 +536,7 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
 # ---------------------------------------------------------------- verify
 
 
-def _verify_case(ctx, pad_requests=0, nan_tail=False):
+def _verify_case(ctx, pad_requests=0, nan_tail=False, hq=HQ):
     gen = torch.Generator(device="cuda").manual_seed(sum(ctx) + pad_requests)
     lengths = [c + NUM_DRAFT for c in ctx]
     r2t, k, v, idx_k = _pool(gen, lengths)
@@ -525,7 +549,7 @@ def _verify_case(ctx, pad_requests=0, nan_tail=False):
                 k[slots] = v[slots] = idx_k[slots] = float("nan")
     reqs = len(ctx) + pad_requests
     rows = reqs * NUM_DRAFT
-    q, idx_q = _queries(gen, rows)
+    q, idx_q = _queries(gen, rows, hq)
     offs = torch.arange(1, NUM_DRAFT + 1, device="cuda")
     req_lens = torch.tensor(ctx + [1] * pad_requests, device="cuda")
     seq_lens = (req_lens[:, None] + offs[None, :]).reshape(-1)
@@ -611,11 +635,38 @@ def _fp8_verify(args, workspace):
     ],
 )
 def test_fp8_verify_matches_generic_path_and_replays_in_graph(ctx, pad_requests):
-    args, tied = _verify_case(ctx, pad_requests)
+    _check_verify(ctx, pad_requests, HQ)
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "ctx,pad_requests",
+    [
+        ([2044, 2040, 2041, 127, 5117], 0),  # item attention
+        ([1500, 300, 2039], 1),  # item attention, all trivial
+        (
+            [3100, 4500, 9000, 6100, 2500, 7777, 3333, 5555, 8191, 150]
+            + [1000, 2047, 33000, 700, 12000, 64],
+            4,
+        ),  # union attention
+        ([100 + 120 * i for i in range(16)], 2),  # union attention, all trivial
+    ],
+)
+def test_fp8_verify_16_heads_matches_generic_path_and_replays_in_graph(
+    ctx, pad_requests
+):
+    """Attention TP4 (16 query heads on the KV head): two groups of 8 heads."""
+    _check_verify(ctx, pad_requests, 16)
+
+
+def _check_verify(ctx, pad_requests, hq):
+    args, tied = _verify_case(ctx, pad_requests, hq=hq)
     args = _fp8_caches(args)
     o_generic, topk_generic = _generic_verify(args)
     workspace = Sm90VerifyWorkspace(
-        row_width=args["req_to_token"].shape[1], device="cuda"
+        row_width=args["req_to_token"].shape[1],
+        num_q_heads=args["q"].shape[1],
+        device="cuda",
     )
     workspace.reserve(args["q"].shape[0])
     o, topk = _fp8_verify(args, workspace)
@@ -655,7 +706,7 @@ def test_fp8_verify_ignores_unwritten_page_tail(ctx):
     clean, dirty = _fp8_caches(clean), _fp8_caches(dirty)
     assert dirty["k_cache"].float().isnan().any()
     workspace = Sm90VerifyWorkspace(
-        row_width=clean["req_to_token"].shape[1], device="cuda"
+        row_width=clean["req_to_token"].shape[1], num_q_heads=HQ, device="cuda"
     )
     o_clean, topk_clean = _fp8_verify(clean, workspace)
     o_clean, topk_clean = o_clean.clone(), topk_clean.clone()
@@ -690,7 +741,9 @@ def _fp8_verify_nan_block_case(ctx, pad_requests, b=0, blk=5):
 )
 def test_fp8_verify_nan_index_block_ranks_last(ctx, pad_requests):
     args, tied = _fp8_verify_nan_block_case(ctx, pad_requests)
-    ws = Sm90VerifyWorkspace(row_width=args["req_to_token"].shape[1], device="cuda")
+    ws = Sm90VerifyWorkspace(
+        row_width=args["req_to_token"].shape[1], num_q_heads=HQ, device="cuda"
+    )
     ws.reserve(args["q"].shape[0])
     o, topk = _fp8_verify(args, ws)
     _, topk_generic = _generic_verify(args)
@@ -711,7 +764,7 @@ def test_fp8_verify_nan_index_block_ranks_last(ctx, pad_requests):
 def test_fp8_verify_compiles_nothing_after_capture_inputs():
     # CUDA graph capture calls each batch size once on one-token rows; serving
     # inputs (long contexts) must not compile another Triton variant.
-    ws = Sm90VerifyWorkspace(row_width=150 * BLOCK, device="cuda")
+    ws = Sm90VerifyWorkspace(row_width=150 * BLOCK, num_q_heads=HQ, device="cuda")
     ws.reserve(64 * NUM_DRAFT)
     jit = [
         getattr(fp8_verify_kernels, n)
@@ -787,7 +840,9 @@ def test_plain_decode_falls_back_to_generic_path():
         packed_queries=1,
     )
     workspace = Sm90VerifyWorkspace(
-        row_width=args["req_to_token"].shape[1], device="cuda"
+        row_width=args["req_to_token"].shape[1],
+        num_q_heads=args["q"].shape[1],
+        device="cuda",
     )
     _, o_generic = minimax_sparse_decode(**common)
     _, o_gated = minimax_sparse_decode(**common, sm90_verify_workspace=workspace)
@@ -841,7 +896,10 @@ _TP8_FP8 = dict(
         ({"kv_dtype": torch.float16, "index_k_dtype": torch.float16}, False, False),
         ({"is_hip": True}, False, False),  # gfx90a reports capability (9, 0)
         ({"device_capability": (10, 0)}, False, False),
-        ({"num_q_heads": 16}, False, False),  # TP4
+        ({"num_q_heads": 16}, True, True),  # attention TP4: two groups of 8 heads
+        ({"num_q_heads": 32}, False, False),  # attention TP2
+        ({"num_q_heads": 4}, False, False),
+        ({"num_q_heads": 16, "num_kv_heads": 2}, False, False),
         ({"hisparse": True}, False, False),
         ({"all_sparse_layers_disable_value": False}, False, False),
         ({"use_msa": True}, False, True),

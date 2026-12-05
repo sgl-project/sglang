@@ -142,10 +142,14 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         self.indexer_cp = make_indexer_cp(self, runner, self._sparse_cfg)
 
+        self._sm90_num_q_heads = (
+            runner.model_config.num_attention_heads // get_parallel().attn_tp_size
+        )
         self._sm90_gate = self._resolve_sm90_sparse_attn(runner)
         self._sm90_verify_workspace = (
             Sm90VerifyWorkspace(
                 row_width=self.max_kv_len,
+                num_q_heads=self._sm90_num_q_heads,
                 device=self.req_to_token.device,
             )
             if self._sm90_gate.verify
@@ -213,6 +217,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         return Sm90Fp8PrefillWorkspace(
             max_tokens=max_tokens,
             max_context_tokens=self.max_kv_len,
+            num_q_heads=self._sm90_num_q_heads,
             device=self.req_to_token.device,
         )
 
@@ -238,7 +243,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             kv_dtype=self.kv_pool.main_pool.dtype,
             index_k_dtype=None if index_k_pool is None else index_k_pool.dtype,
             fp8_attn_gemm=self.fp8_attn_gemm,
-            num_q_heads=runner.model_config.num_attention_heads // attn_tp_size,
+            num_q_heads=self._sm90_num_q_heads,
             num_kv_heads=self.kv_pool.main_pool.head_num,
             num_idx_heads=total_idx_heads // min(attn_tp_size, total_idx_heads),
             head_dim=runner.model_config.head_dim,

@@ -54,7 +54,8 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.attention.minimax_decode_topk import minimax_decode_topk
 
 NUM_DRAFT = 8
-NUM_Q_HEADS = 8
+NUM_Q_HEADS = 8  # heads per attention tile (8 draft rows x 8 heads = 64 MMA rows)
+SUPPORTED_Q_HEADS = (8, 16)  # per KV head: attention TP8, and TP4 as two groups of 8
 HEAD_DIM = 128
 BLOCK = 128
 TOPK = 16
@@ -405,8 +406,19 @@ def _verify_union_attn_kernel(
     STAGES: tl.constexpr,
     SUB: tl.constexpr,
     PF: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    if GROUPS > 1:
+        # axis 1: group of H heads with its own partials and union lists (attention TP4 runs two over one
+        # bitmap: both OR the same bits); one group (attention TP8) compiles without any of this
+        hg = tl.program_id(1)
+        q_ptr += hg * H * stride_q_h
+        o_ptr += hg * H * stride_o_h
+        op_ptr += hg * (tl.num_programs(0) * (ND * H) * D)
+        lse_ptr += hg * (tl.num_programs(0) * (ND * H))
+        ul_ptr += hg * (tl.num_programs(0) * (ND * TOPK_C))
+        us_ptr += hg * (tl.num_programs(0) * (ND * TOPK_C))
     req = pid // NS
     split = pid % NS
     M: tl.constexpr = ND * H
@@ -599,9 +611,16 @@ def _verify_merge_rows_kernel(
     NS: tl.constexpr,
     NS_P2: tl.constexpr,
     USE_PDL: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
-    # one program per row: its NS x H x D split partials
+    # one program per (row, group of H heads): its NS x H x D split partials
     row = tl.program_id(0)
+    if GROUPS > 1:
+        hg = tl.program_id(1)
+        grid_g = (tl.num_programs(0) // ND) * NS  # attention programs per group
+        o_ptr += hg * H * stride_o_h
+        op_ptr += hg * (grid_g * (ND * H) * D)
+        lse_ptr += hg * (grid_g * (ND * H))
     req = row // ND
     d = row % ND
     off_s = tl.arange(0, NS_P2)
@@ -653,6 +672,7 @@ def _verify_attn_item_kernel(
     USE_PDL: tl.constexpr,
     SUB: tl.constexpr,
     SUB_STAGES: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     # One program per (row, top-k entry). Entry (d, j) = block x is owned by the first draft row that selected x;
     # the owner computes block x once for every draft row that selected it (8 rows x 8 heads = 64 MMA rows, other
@@ -661,6 +681,12 @@ def _verify_attn_item_kernel(
     # Entry-major program order (draft row, slot) with the request minor: draft row 0's entries of every request,
     # which own most blocks, are dispatched first instead of trailing behind other requests' mostly non-owner programs.
     pid = tl.program_id(0)
+    if GROUPS > 1:
+        # axis 1: group of H heads (attention TP4 runs two groups over the same selection)
+        hg = tl.program_id(1)
+        q_ptr += hg * H * stride_q_h
+        op_ptr += hg * (num_reqs * ND * TOPK_C * H * D)
+        lse_ptr += hg * (num_reqs * ND * TOPK_C * H)
     req = pid % num_reqs
     p_e = pid // num_reqs
     d = p_e // TOPK_C
@@ -794,9 +820,15 @@ def _verify_merge_items_kernel(
     D: tl.constexpr,
     TOPK_C: tl.constexpr,
     USE_PDL: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
-    # one program per row: its [TOPK, H, D] slot partials are contiguous (32 KB bf16)
+    # one program per (row, group of H heads): the row's [TOPK, H, D] slot partials are contiguous (32 KB bf16)
     row = tl.program_id(0)
+    if GROUPS > 1:
+        hg = tl.program_id(1)
+        o_ptr += hg * H * stride_o_h
+        op_ptr += hg * (tl.num_programs(0) * TOPK_C * H * D)
+        lse_ptr += hg * (tl.num_programs(0) * TOPK_C * H)
     off_t = tl.arange(0, TOPK_C)
     off_h = tl.arange(0, H)
     off_d = tl.arange(0, D)
@@ -873,34 +905,41 @@ def grouped_verify_fp8_score_cols(max_seqlen: int, row_width: int) -> int:
 
 
 def grouped_verify_fp8_buffer_numels(
-    num_rows: int, score_cols: int, num_sms: int
+    num_rows: int, score_cols: int, num_sms: int, num_q_heads: int = NUM_Q_HEADS
 ) -> Tuple[int, ...]:
     """Element counts of the caller-owned scratch of a call with ``num_rows`` rows:
     (score fp32, topk int32, partial_o bf16, partial_lse fp32, union bitmap int32,
     union list int32, union slots int64)."""
     num_reqs = num_rows // NUM_DRAFT
-    n_item_o = num_rows * TOPK * NUM_Q_HEADS * HEAD_DIM
-    n_item_lse = num_rows * TOPK * NUM_Q_HEADS
+    # both paths run every group of 8 heads in one launch, with partials per group
+    n_item_o = num_rows * TOPK * num_q_heads * HEAD_DIM
+    n_item_lse = num_rows * TOPK * num_q_heads
     if num_reqs < _CFG["union_min_reqs"]:
         return (num_rows * score_cols, num_rows * TOPK, n_item_o, n_item_lse, 1, 1, 1)
+    groups = num_q_heads // NUM_Q_HEADS
     grid = num_reqs * _attn_splits(num_reqs, num_sms)
     m_rows = NUM_DRAFT * NUM_Q_HEADS
     n_entries = NUM_DRAFT * TOPK
     return (
         num_rows * score_cols,
         num_rows * TOPK,
-        grid * m_rows * HEAD_DIM,
-        grid * m_rows,
+        groups * grid * m_rows * HEAD_DIM,
+        groups * grid * m_rows,
         num_reqs * score_cols,
-        grid * n_entries,
-        grid * n_entries,
+        groups * grid * n_entries,
+        groups * grid * n_entries,
     )
 
 
 def _check_inputs(q, idx_q, k_cache, v_cache, idx_k_cache, seq_lens, slot_ids):
-    if q.dtype != torch.bfloat16 or q.shape[1:] != (NUM_Q_HEADS, HEAD_DIM):
+    if (
+        q.dtype != torch.bfloat16
+        or q.dim() != 3
+        or q.shape[1] not in SUPPORTED_Q_HEADS
+        or q.shape[2] != HEAD_DIM
+    ):
         raise ValueError(
-            f"q: expected bf16 [R, 8, 128], got {q.dtype} {tuple(q.shape)}"
+            f"q: expected bf16 [R, 8 or 16, 128], got {q.dtype} {tuple(q.shape)}"
         )
     if idx_q.dtype != torch.bfloat16 or idx_q.shape[1:] != (1, HEAD_DIM):
         raise ValueError(
@@ -1004,7 +1043,7 @@ def _scores(
 
 
 def grouped_verify_sparse_decode_fp8_sm90(
-    q: torch.Tensor,  # [R, 8, 128] bf16, R = 8 * requests, draft rows consecutive
+    q: torch.Tensor,  # [R, 8 or 16, 128] bf16, R = 8 * requests, draft rows consecutive
     idx_q: torch.Tensor,  # [R, 1, 128] bf16
     k_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn, contiguous, 128-token pages
     v_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn
@@ -1018,7 +1057,7 @@ def grouped_verify_sparse_decode_fp8_sm90(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sparse attention of a grouped linear verify over FP8 caches and its selection.
 
-    Returns ``o`` [R, 8, 128] bf16 (freshly allocated) and ``topk_idx`` [1, R, 16]
+    Returns ``o`` [R, H, 128] bf16 (freshly allocated) and ``topk_idx`` [1, R, 16]
     int32 (a view of the topk buffer: ascending block ids, -1 tail).
     """
     _check_inputs(q, idx_q, k_cache, v_cache, idx_k_cache, seq_lens, slot_ids)
@@ -1027,13 +1066,13 @@ def grouped_verify_sparse_decode_fp8_sm90(
     dev = q.device
     num_sms = _num_sms(dev)
     ncols = grouped_verify_fp8_score_cols(max_seqlen, req_to_token.shape[1])
-    need = grouped_verify_fp8_buffer_numels(rows, ncols, num_sms)
+    need = grouped_verify_fp8_buffer_numels(rows, ncols, num_sms, q.shape[1])
     if len(buffers) != len(need) or any(b.numel() < n for b, n in zip(buffers, need)):
         raise ValueError(f"scratch buffers too small for {rows} rows x {ncols} blocks")
-    score_buf, topk_buf, op_buf, lse_buf, bm_buf, ul_buf, us_buf = buffers
+    score_buf, topk_buf, _, _, bm_buf, _, _ = buffers
     score = score_buf[: need[0]].view(1, rows, ncols)
     topk_idx = topk_buf[: need[1]].view(1, rows, TOPK)
-    o = torch.empty((rows, NUM_Q_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=dev)
+    o = torch.empty((rows, q.shape[1], HEAD_DIM), dtype=torch.bfloat16, device=dev)
     if rows == 0:
         return o, topk_idx
     union = num_reqs >= _CFG["union_min_reqs"]
@@ -1059,14 +1098,62 @@ def grouped_verify_sparse_decode_fp8_sm90(
     )
     tk = topk_idx[0]
     use_pdl = is_arch_support_pdl()
-    pdl_launch = {"launch_pdl": True} if use_pdl else {}
     qk_scale = sm_scale * LOG2E
+    _verify_attention(
+        q=q,
+        o=o,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        req_to_token=req_to_token,
+        tk=tk,
+        seq_lens=seq_lens,
+        slot_ids=slot_ids,
+        buffers=buffers,
+        need=need,
+        num_reqs=num_reqs,
+        num_sms=num_sms,
+        ncols=ncols,
+        union=union,
+        qk_scale=qk_scale,
+        use_pdl=use_pdl,
+    )
+    return o, topk_idx
+
+
+def _verify_attention(
+    *,
+    q,
+    o,
+    k_cache,
+    v_cache,
+    req_to_token,
+    tk,
+    seq_lens,
+    slot_ids,
+    buffers,
+    need,
+    num_reqs,
+    num_sms,
+    ncols,
+    union,
+    qk_scale,
+    use_pdl,
+):
+    """Attention over the selection in ``tk``, in groups of 8 heads (attention TP4
+    serves 16 heads per KV head): every kernel takes the group as grid axis 1
+    (GROUPS); with 8 heads they compile and launch as without the axis."""
+    rows = q.shape[0]
+    groups = q.shape[1] // NUM_Q_HEADS
+    _, _, op_buf, lse_buf, bm_buf, ul_buf, us_buf = buffers
+    pdl_launch = {"launch_pdl": True} if use_pdl else {}
     if not union:
         # small batches: one program per (row, top-k entry), latency-bound regime
-        op = op_buf[: need[2]].view(rows, TOPK, NUM_Q_HEADS, HEAD_DIM)
-        lse = lse_buf[: need[3]].view(rows, TOPK, NUM_Q_HEADS)
+        op = op_buf[: need[2]].view(groups, rows, TOPK, NUM_Q_HEADS, HEAD_DIM)
+        lse = lse_buf[: need[3]].view(groups, rows, TOPK, NUM_Q_HEADS)
         sub, sub_stages = (BLOCK, 1) if num_reqs < 8 else (32, 2)
-        _verify_attn_item_kernel[(rows * TOPK,)](
+        _verify_attn_item_kernel[
+            (rows * TOPK,) if groups == 1 else (rows * TOPK, groups)
+        ](
             q,
             k_cache,
             v_cache,
@@ -1090,13 +1177,14 @@ def grouped_verify_sparse_decode_fp8_sm90(
             BLK=BLOCK,
             D=HEAD_DIM,
             USE_PDL=use_pdl,
+            GROUPS=groups,
             SUB=sub,
             SUB_STAGES=sub_stages,
             num_warps=4,
             num_stages=1,
             **pdl_launch,
         )
-        _verify_merge_items_kernel[(rows,)](
+        _verify_merge_items_kernel[(rows,) if groups == 1 else (rows, groups)](
             op,
             lse,
             o,
@@ -1106,18 +1194,19 @@ def grouped_verify_sparse_decode_fp8_sm90(
             D=HEAD_DIM,
             TOPK_C=TOPK,
             USE_PDL=use_pdl,
+            GROUPS=groups,
             num_warps=4,
             **pdl_launch,
         )
-        return o, topk_idx
+        return
     ns = _attn_splits(num_reqs, num_sms)
     grid = num_reqs * ns
     m_rows = NUM_DRAFT * NUM_Q_HEADS
-    op = op_buf[: need[2]].view(grid, m_rows, HEAD_DIM)
-    lse = lse_buf[: need[3]].view(grid, m_rows)
-    ul = ul_buf[: need[5]].view(grid, NUM_DRAFT * TOPK)
-    us = us_buf[: need[6]].view(grid, NUM_DRAFT * TOPK)
-    _verify_union_attn_kernel[(grid,)](
+    op = op_buf[: need[2]].view(groups, grid, m_rows, HEAD_DIM)
+    lse = lse_buf[: need[3]].view(groups, grid, m_rows)
+    ul = ul_buf[: need[5]].view(groups, grid, NUM_DRAFT * TOPK)
+    us = us_buf[: need[6]].view(groups, grid, NUM_DRAFT * TOPK)
+    _verify_union_attn_kernel[(grid,) if groups == 1 else (grid, groups)](
         q,
         k_cache,
         v_cache,
@@ -1148,6 +1237,7 @@ def grouped_verify_sparse_decode_fp8_sm90(
         D=HEAD_DIM,
         NS=ns,
         USE_PDL=use_pdl,
+        GROUPS=groups,
         STAGES=_CFG["attn_stages"],
         SUB=_CFG["attn_sub"],
         PF=_CFG["attn_pf"],
@@ -1155,7 +1245,7 @@ def grouped_verify_sparse_decode_fp8_sm90(
         **pdl_launch,
     )
     if ns > 1:
-        _verify_merge_rows_kernel[(rows,)](
+        _verify_merge_rows_kernel[(rows,) if groups == 1 else (rows, groups)](
             op,
             lse,
             o,
@@ -1167,7 +1257,7 @@ def grouped_verify_sparse_decode_fp8_sm90(
             NS=ns,
             NS_P2=triton.next_power_of_2(ns),
             USE_PDL=use_pdl,
+            GROUPS=groups,
             num_warps=4,
             **pdl_launch,
         )
-    return o, topk_idx

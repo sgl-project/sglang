@@ -591,6 +591,7 @@ def _attn_kernel(
     TRIVIAL: tl.constexpr,
     TOPK_: tl.constexpr,
     SPLIT: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     # SPLIT (fewer tiles than SMs, e.g. a short extend after a long prefix): program_id(1) takes an even share of the
     # tile's union walk and writes its unnormalised (acc, m, l) to part_ptr; _merge_kernel combines the splits.
@@ -601,6 +602,13 @@ def _attn_kernel(
     # evens out the tail)
     gdc_launch_dependents()  # PDL: the merge grid may start (it waits for this grid's partials)
     pid_s = tl.program_id(1)
+    if GROUPS > 1:
+        # axis 2: group of H heads (attention TP4 runs two groups over the same unions); one
+        # group (attention TP8) compiles without any of this
+        hg = tl.program_id(2)
+        q_ptr += hg * H * stride_qh
+        o_ptr += hg * H * stride_oh
+        part_ptr += hg * (tl.num_programs(0) * nsplit * (G_ * H) * (D + 2))
     pid_b, tile0 = _locate(cu_seqlens, n_req, tl.program_id(0), G_, True)
     if pid_b >= n_req:
         return
@@ -621,12 +629,15 @@ def _attn_kernel(
         offs_tk = tl.arange(0, TOPK_)
         nb_g = (prefix + offs_g) // BLK + 1
         ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
+        tmask = (offs_g < q_len)[:, None] & (pid_s == 0)
+        if GROUPS > 1:
+            tmask = tmask & (tl.program_id(2) == 0)
         tl.store(
             topk_ptr
             + (q_start + offs_g).to(tl.int64)[:, None] * TOPK_
             + offs_tk[None, :],
             ids,
-            mask=(offs_g < q_len)[:, None] & (pid_s == 0),
+            mask=tmask,
         )
     else:
         gdc_wait()  # PDL (non-trivial selection): the select's unions complete and visible
@@ -758,11 +769,16 @@ def _merge_kernel(
     MR: tl.constexpr,
     V_SCALE: tl.constexpr,
     MAX_SPLIT: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     # V_SCALE: the partial accumulators hold V_SCALE * P.V (the attention kernel's exact 2^-8 widening of V)
     # grid (ragged tiles, M // MR): each program merges MR of the tile's M = G_ * H rows. The split loops are
     # unrolled to MAX_SPLIT with masks so all partial loads are in flight at once (latency-bound otherwise).
     tile = tl.program_id(0)
+    if GROUPS > 1:
+        hg = tl.program_id(2)  # group of H heads, as in _attn_kernel
+        o_ptr += hg * H * stride_oh
+        part_ptr += hg * (tl.num_programs(0) * nsplit * (G_ * H) * (D + 2))
     pid_b, tile0 = _locate(cu_seqlens, n_req, tile, G_, True)
     if pid_b >= n_req:
         return
@@ -959,6 +975,7 @@ def _attn_tma_kernel(
     UCAP_: tl.constexpr,
     SUBK: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     # As _attn_kernel, over the dense position-indexed fp16 K / V written by the widening pass: each 64-key step
     # is one TMA tile load per K and V straight into the wgmma shared-memory operands (3-stage pipeline). Rows
@@ -966,6 +983,11 @@ def _attn_tma_kernel(
     # from tile_map (written by the select / widening launch before this one; see the module docstring).
     # order as _attn_kernel: requests in batch order, each request's latest tiles first
     t_asc = tl.program_id(0)
+    if GROUPS > 1:
+        # axis 1: group of H heads (attention TP4 runs two groups over the same unions)
+        hg = tl.program_id(1)
+        q_ptr += hg * H * stride_qh
+        o_ptr += hg * H * stride_oh
     pid_b = n_req * 0
     if n_req > 1:
         pid_b = tl.load(tile_map + 2 * t_asc)

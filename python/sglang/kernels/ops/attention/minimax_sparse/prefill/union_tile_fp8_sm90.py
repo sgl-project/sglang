@@ -81,7 +81,8 @@ except ImportError:  # vendor Triton builds without the launch-hook API
 
 BLOCK = 128  # sparse block = page
 TOPK = 16
-NUM_Q_HEADS = 8
+NUM_Q_HEADS = 8  # heads per attention tile
+SUPPORTED_Q_HEADS = (8, 16)  # per KV head: attention TP8, and TP4 as two groups of 8
 HEAD_DIM = 128
 G = 8  # tokens per attention tile (G * 8 heads = 64 MMA rows, one warpgroup)
 UCAP = G * TOPK  # union capacity per tile
@@ -263,10 +264,11 @@ class UnionTileFp8Plan(NamedTuple):
     numels: tuple  # element counts per UnionTileFp8Scratch buffer
 
 
-def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense, nsplit):
+def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense, nsplit, groups):
     unions = n_tiles if dense or not trivial else 0
     dense_n = B * nblk * BLOCK * HEAD_DIM if dense else 0
-    part = n_tiles * nsplit * _PART_ROW if nsplit > 1 else 0
+    # split partials: one set per group of 8 heads
+    part = groups * n_tiles * nsplit * _PART_ROW if nsplit > 1 else 0
     return (
         0 if trivial else T * _score_stride(nblk),
         unions * UCAP,
@@ -290,7 +292,13 @@ def _widen_rows(*, T: int, dense_tokens: int) -> int:
 
 
 def union_tile_fp8_plan(
-    *, num_tokens: int, batch: int, max_seqlen_q: int, max_seqlen_k: int, num_sms: int
+    *,
+    num_tokens: int,
+    batch: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_sms: int,
+    num_q_heads: int = NUM_Q_HEADS,
 ) -> UnionTileFp8Plan:
     T, B = num_tokens, batch
     nblk = _cdiv(max_seqlen_k, BLOCK)
@@ -325,6 +333,7 @@ def union_tile_fp8_plan(
         trivial=trivial,
         dense=dense,
         nsplit=nsplit,
+        groups=num_q_heads // NUM_Q_HEADS,
     )
     return UnionTileFp8Plan(
         path,
@@ -339,7 +348,7 @@ def union_tile_fp8_plan(
 
 
 def union_tile_fp8_capacity(
-    *, max_tokens: int, max_seqlen_k: int, num_sms: int
+    *, max_tokens: int, max_seqlen_k: int, num_sms: int, num_q_heads: int = NUM_Q_HEADS
 ) -> tuple:
     """Element counts per scratch buffer covering every plan with T <= max_tokens
     and max_seqlen_k up to the given bound (a ragged tile holds >= 1 token, so
@@ -347,6 +356,7 @@ def union_tile_fp8_capacity(
     nblk = _cdiv(max_seqlen_k, BLOCK)
     max_tiles = max_tokens
     dense_n = DENSE_MAX_TOKENS * HEAD_DIM
+    groups = num_q_heads // NUM_Q_HEADS
     return (
         max_tokens * _score_stride(nblk),
         max_tiles * UCAP,
@@ -355,7 +365,7 @@ def union_tile_fp8_capacity(
         max_tiles * (max(_pow2(nblk), 16) + 1),
         dense_n,
         dense_n,
-        (num_sms - 1) * ATTN_SPLIT["MAX_SPLIT"] * _PART_ROW,
+        groups * (num_sms - 1) * ATTN_SPLIT["MAX_SPLIT"] * _PART_ROW,
         2 * max_tiles,
     )
 
@@ -363,10 +373,14 @@ def union_tile_fp8_capacity(
 def _check_inputs(q, idx_q, k_cache, v_cache, idx_k_cache, cu_seqlens):
     if q.dtype != torch.bfloat16 or idx_q.dtype != torch.bfloat16:
         raise ValueError(f"q / idx_q must be bf16, got {q.dtype} / {idx_q.dtype}")
-    if q.shape[1:] != (NUM_Q_HEADS, HEAD_DIM) or idx_q.shape[1:] != (1, HEAD_DIM):
+    qs = q.shape[1:]
+    # the 8-head check first: a torch.Size membership test costs ~0.6 us per eager call
+    if (
+        qs != (NUM_Q_HEADS, HEAD_DIM) and qs != (2 * NUM_Q_HEADS, HEAD_DIM)
+    ) or idx_q.shape[1:] != (1, HEAD_DIM):
         raise ValueError(
             f"q {tuple(q.shape)} / idx_q {tuple(idx_q.shape)}: expected "
-            f"[T, {NUM_Q_HEADS}, {HEAD_DIM}] / [T, 1, {HEAD_DIM}]"
+            f"[T, 8 or 16, {HEAD_DIM}] / [T, 1, {HEAD_DIM}]"
         )
     if q.stride(2) != 1 or idx_q.stride(2) != 1 or idx_q.shape[0] != q.shape[0]:
         raise ValueError("q / idx_q need unit last stride and equal token counts")
@@ -402,7 +416,7 @@ def _score_groups(*, T, B, max_q, n_kp, num_sms):
 
 
 def flash_prefill_union_tile_fp8_sm90(
-    q: torch.Tensor,  # [T, 8, 128] bf16
+    q: torch.Tensor,  # [T, 8 or 16, 128] bf16
     idx_q: torch.Tensor,  # [T, 1, 128] bf16
     k_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn, paged by 128-token pages
     v_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn
@@ -421,7 +435,7 @@ def flash_prefill_union_tile_fp8_sm90(
 ) -> tuple:
     """Sparse prefill attention and its block selection over FP8 caches.
 
-    Returns ``o`` [T, 8, 128] bf16 and ``topk_idx`` [1, T, 16] int32 (selected
+    Returns ``o`` [T, H, 128] bf16 and ``topk_idx`` [1, T, 16] int32 (selected
     block ids ascending, -1 tail), the layout ``flash_prefill_with_topk_index``
     returns for one index head with block_size_q 1.
     """
@@ -442,6 +456,7 @@ def flash_prefill_union_tile_fp8_sm90(
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             num_sms=num_sms,
+            num_q_heads=H,
         )
         if any(n > cap for n, cap in zip(plan.numels, scratch.caps)):
             raise ValueError(f"scratch too small for plan {plan}")
@@ -478,6 +493,9 @@ def flash_prefill_union_tile_fp8_sm90(
             pdl=pdl,
         )
     qk_scale = sm_scale * LOG2E
+    # attention TP4 serves 16 heads per KV head: the attention kernels take the group of
+    # 8 heads as a grid axis (GROUPS), over the same unions and dense K / V; with 8 heads
+    # they compile and launch as without the axis
     if plan.dense:
         _dense_attention(
             plan=plan,
@@ -702,7 +720,8 @@ def _score_select(
 def _dense_attention(*, plan, q, o, cu, seq_lens, prefix_lens, qk_scale, scratch):
     """TMA union-tile attention over the dense fp16 K / V, one program per tile."""
     B = cu.shape[0] - 1
-    _, H, D = q.shape
+    _, HQ, D = q.shape
+    H, groups = NUM_Q_HEADS, HQ // NUM_Q_HEADS
     n_tiles = plan.n_tiles
     kstride = plan.nblk * BLOCK
     subk = DENSE_CFG["SUBK"]
@@ -711,7 +730,7 @@ def _dense_attention(*, plan, q, o, cu, seq_lens, prefix_lens, qk_scale, scratch
     vw_desc = TensorDescriptor(scratch.dense_v, [rows, D], [D, 1], [subk, D])
     _launch(
         _attn_tma_kernel,
-        (n_tiles,),
+        (n_tiles,) if groups == 1 else (n_tiles, groups),
         q,
         kw_desc,
         vw_desc,
@@ -737,6 +756,7 @@ def _dense_attention(*, plan, q, o, cu, seq_lens, prefix_lens, qk_scale, scratch
         UCAP_=UCAP,
         SUBK=subk,
         NUM_STAGES=DENSE_CFG["NUM_STAGES"],
+        GROUPS=groups,
         num_warps=DENSE_CFG["num_warps"],
     )
 
@@ -761,7 +781,8 @@ def _inreg_attention(
     """In-register attention over the paged fp8 K / V (split + merge below one tile
     per SM); a trivial selection is folded in and writes topk_idx."""
     B = cu.shape[0] - 1
-    _, H, D = q.shape
+    _, HQ, D = q.shape
+    H, groups = NUM_Q_HEADS, HQ // NUM_Q_HEADS
     n_tiles = plan.n_tiles
     split = plan.nsplit > 1
     if plan.trivial:  # unions unused: every token selects its blocks 0 .. own
@@ -772,7 +793,7 @@ def _inreg_attention(
     # the softmax scale and the final normalisation
     _launch(
         _attn_kernel,
-        (n_tiles, plan.nsplit),
+        (n_tiles, plan.nsplit) if groups == 1 else (n_tiles, plan.nsplit, groups),
         q,
         k_cache,
         v_cache,
@@ -808,6 +829,7 @@ def _inreg_attention(
         TRIVIAL=plan.trivial,
         TOPK_=TOPK,
         SPLIT=split,
+        GROUPS=groups,
         num_warps=ATTN_CFG["num_warps"],
         launch_pdl=pdl and not plan.trivial,
     )
@@ -815,7 +837,7 @@ def _inreg_attention(
         mr = 8
         _launch(
             _merge_kernel,
-            (n_tiles, G * H // mr),
+            (n_tiles, G * H // mr) if groups == 1 else (n_tiles, G * H // mr, groups),
             scratch.part,
             o,
             cu,
@@ -829,6 +851,7 @@ def _inreg_attention(
             MR=mr,
             V_SCALE=1.0 / 256.0,
             MAX_SPLIT=ATTN_SPLIT["MAX_SPLIT"],
+            GROUPS=groups,
             num_warps=4,
             launch_pdl=pdl,
         )
@@ -898,10 +921,12 @@ def union_tile_fp8_precompile(
     scratch: UnionTileFp8Scratch,
     max_tokens: int,
     max_seqlen_k: int,
+    num_q_heads: int = NUM_Q_HEADS,
 ) -> int:
     """Compile every kernel variant that calls within a scratch reservation can launch
     (extends of at most ``max_tokens`` tokens, contexts up to ``max_seqlen_k``), so
-    serving never compiles; returns the number of launches prepared.
+    serving never compiles; returns the number of launches prepared. The attention
+    variants are those of ``num_q_heads`` query heads per KV head (8 or 16).
 
     Call once per device before serving, with the server's ``req_to_token`` (its row
     stride is specialized) and the scratch the calls will use. Nothing runs on the
@@ -916,7 +941,7 @@ def union_tile_fp8_precompile(
     bf16 = dict(dtype=torch.bfloat16, device=dev)
     i32 = dict(dtype=torch.int32, device=dev)
     cache = torch.zeros((BLOCK, 1, HEAD_DIM), dtype=torch.float8_e4m3fn, device=dev)
-    q = torch.zeros((1, NUM_Q_HEADS, HEAD_DIM), **bf16)
+    q = torch.zeros((1, num_q_heads, HEAD_DIM), **bf16)
     idx_q = torch.zeros((1, 1, HEAD_DIM), **bf16)
     num_sms = _num_sms(dev)
     meta = dict(
