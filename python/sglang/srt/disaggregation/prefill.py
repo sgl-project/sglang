@@ -2075,11 +2075,12 @@ class SchedulerDisaggregationPrefillMixin:
         # The schedule stream may wait on the in-flight forward. A sender that takes
         # host-tensor indices waits on their copy's event itself. CP and shard
         # filtering read the indices on the scheduler before that wait, so those
-        # paths need a completed host copy even with CP-TP group sharing.
-        host_indices = (
-            getattr(sender, "supports_host_tensor_indices", False)
-            and sender.kv_mgr.kv_shard_size <= 1
-            and not (
+        # paths need a completed host copy even with CP-TP group sharing, unless
+        # the sender filters a shard's indices itself once they land.
+        host_indices = getattr(sender, "supports_host_tensor_indices", False) and (
+            getattr(sender, "filters_shard_indices_after_copy", False)
+            if sender.kv_mgr.kv_shard_size > 1
+            else not (
                 sender.kv_mgr.enable_all_cp_ranks_for_transfer
                 and not get_parallel().enable_dsa_cache_layer_split
             )
