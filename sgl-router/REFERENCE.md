@@ -595,6 +595,12 @@ path should point into the model's directory. Engine env vars that change the
 layer (`SGLANG_TOOL_STRICT_LEVEL`, `SGLANG_FORWARD_UNKNOWN_TOOLS`) are taken as
 unset. `sgl_router_openai_route_total` counts each outcome.
 
+Use `--strict-openai-lowering` to send generation requests only to a worker's `/generate`.
+For a request the router cannot lower, it returns HTTP 400 with
+`openai_lowering_failed` and the lowering reason. It returns 503 while
+the workers have no common OpenAI settings. This also applies to
+`/v1/messages` and `/v1/responses`, which the router converts to chat.
+
 ## Embeddings
 
 `/v1/embeddings` has the engine's interface: the same OpenAI `EmbeddingRequest`
