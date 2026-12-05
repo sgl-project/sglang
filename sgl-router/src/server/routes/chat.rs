@@ -291,6 +291,7 @@ fn prepare_now<'a>(
                 headers,
                 body,
                 needs_tokens,
+                ctx.config.server.strict_openai_lowering,
             )?
         }
         Endpoint::Generate => ctx.preprocessor.generate(model, body)?,

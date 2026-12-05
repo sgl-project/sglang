@@ -550,7 +550,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.request_receiver = SimpleNamespace(wait_for_progress=Mock())
         scheduler.enable_unified_memory = False
         scheduler.invariant_checker = Mock()
-        scheduler.gc_freezer = Mock()
+        scheduler.gc_controller = Mock()
         scheduler.forward_ct = 0
         scheduler.kv_events_publisher = Mock()
         scheduler.new_token_ratio_tracker = Mock()
