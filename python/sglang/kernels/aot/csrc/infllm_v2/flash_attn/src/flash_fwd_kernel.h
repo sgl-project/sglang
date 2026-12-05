@@ -125,10 +125,14 @@ __forceinline__ __device__ auto get_lse_tile(
   auto gmem_ptr_lse = make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.softmax_lse_ptr) + lse_offset);
 
   auto lse_shape = varlen_q ? make_shape(1, params.h, params.total_q) : make_shape(params.b, params.h, params.seqlen_q);
-  auto lse_stride = params.seqlenq_ngroups_swapped
-                        ? make_stride(1, params.seqlen_q * params.b, params.b)
-                        : (params.unpadded_lse ? make_stride(params.h * params.total_q, params.total_q, 1)
-                                               : make_stride(params.h * params.seqlen_q, params.seqlen_q, 1));
+  // 64-bit strides: the offset of (bidb, bidh) reaches 2^31 once b * h * seqlen_q (or h * total_q) does.
+  using index_t = typename Params::index_t;
+  auto lse_stride =
+      params.seqlenq_ngroups_swapped
+          ? make_stride(index_t(1), index_t(params.seqlen_q) * params.b, index_t(params.b))
+          : (params.unpadded_lse
+                 ? make_stride(index_t(params.h) * params.total_q, index_t(params.total_q), index_t(1))
+                 : make_stride(index_t(params.h) * params.seqlen_q, index_t(params.seqlen_q), index_t(1)));
 
   auto lse_layout = make_layout(lse_shape, lse_stride);
   Tensor mLSE = make_tensor(gmem_ptr_lse, lse_layout);
@@ -243,7 +247,8 @@ inline __device__ void compute_attn_1rowblock(const Params& params, const int bi
   // might save us 1 register (we just need n_block instead of both n_block and n_block_max).
 
   const index_t row_offset_p =
-      ((bidb * params.h + bidh) * params.seqlen_q_rounded + m_block * kBlockM) * params.seqlen_k_rounded +
+      ((static_cast<index_t>(bidb) * params.h + bidh) * params.seqlen_q_rounded + m_block * kBlockM) *
+          params.seqlen_k_rounded +
       (n_block_max - 1) * kBlockN;
 
   Tensor mQ = make_tensor(
@@ -740,9 +745,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     const index_t row_offset_o = binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb) +
                                  m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
     const index_t row_offset_oaccum =
-        (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM) * params.d_rounded;
+        (((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q +
+         m_block * kBlockM) *
+        params.d_rounded;
     const index_t row_offset_lseaccum =
-        ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
+        ((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
     Tensor gOaccum = make_tensor(
         make_gmem_ptr(
             reinterpret_cast<ElementO*>(Split ? params.oaccum_ptr : params.o_ptr) +
@@ -1338,10 +1345,13 @@ inline __device__ void compute_attn_1rowblock_splitkv(
   const index_t row_offset_o = binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb) +
                                m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
   const index_t row_offset_oaccum =
-      (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM) * params.d_rounded;
+      (((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q +
+       m_block * kBlockM) *
+      params.d_rounded;
   const index_t row_offset_lseaccum =
-      (Split || !params.unpadded_lse ? ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q
-                                     : bidh * params.total_q + binfo.q_offset(params.seqlen_q, 1, bidb)) +
+      (Split || !params.unpadded_lse
+           ? ((static_cast<index_t>(n_split_idx) * params.b + bidb) * params.h + bidh) * params.seqlen_q
+           : static_cast<index_t>(bidh) * params.total_q + binfo.q_offset(params.seqlen_q, 1, bidb)) +
       m_block * kBlockM;
 
   Tensor gOaccum = make_tensor(
@@ -2166,7 +2176,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   const int tidx = threadIdx.x;
   const int bidx = blockIdx.x;
 
-  const index_t lse_size = params.b * params.h * params.seqlen_q;
+  const index_t lse_size = static_cast<index_t>(params.b) * params.h * params.seqlen_q;
 
   const index_t row_offset_lse = bidx * kBlockM;
   Tensor gLSEaccum = make_tensor(
@@ -2269,7 +2279,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   __syncthreads();
 
-  const index_t row_offset_oaccum = bidx * kBlockM * params.d_rounded;
+  const index_t row_offset_oaccum = static_cast<index_t>(bidx) * kBlockM * params.d_rounded;
   Tensor gOaccum = make_tensor(
       make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.oaccum_ptr) + row_offset_oaccum),
       Shape<Int<kBlockM>, Int<kHeadDim>>{},
@@ -2320,7 +2330,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
       }
       // if (cute::thread0()) { printf("lse_scale = %f, %f\n", sLSE[split][0], sLSE[split][1]); print(tOrOaccum); }
     }
-    tOgOaccum.data() = tOgOaccum.data() + params.b * params.h * params.seqlen_q * params.d_rounded;
+    tOgOaccum.data() = tOgOaccum.data() + lse_size * params.d_rounded;
   }
   // if (cute::thread0()) { print_tensor(tOrO); }
 
