@@ -27,6 +27,17 @@ register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 _HAS_PEEK = pending_tree_mod._PendingTree is not None
 
+try:
+    # The fixture kit pulls device-only kernels, so it is imported lazily
+    # elsewhere; the HiCache suite needs it as a base class, so guard it here
+    # and skip the suite when it (or a GPU) is unavailable.
+    from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
+
+    _HAS_KIT = True
+except Exception:  # pragma: no cover - CPU-only or missing optional deps
+    UnifiedRadixCacheFixtures = object
+    _HAS_KIT = False
+
 
 def _make_req(rid, ids):
     return Req(rid, "", array("q", ids), SamplingParams())
@@ -297,8 +308,8 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         salted = self._req("s", [1, 2, 3])
         salted.cache_salt = "tenant-a"
         plain = self._req("p", [4, 5])
-        self.assertIsNone(sp.pending_tree.device_hits([plain, salted]))
-        self.assertEqual(sp.pending_tree.device_hits([plain]), [0])
+        self.assertIsNone(sp.pending_tree.resident_hits([plain, salted]))
+        self.assertEqual(sp.pending_tree.resident_hits([plain]), [0])
 
     def test_namespaced_cache_entries_keep_the_walk(self):
         # A cache_salt / LoRA request that was cached (and split, and evicted)
@@ -314,7 +325,7 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         self._insert(shared[:20])
         self.cache.evict(EvictParams(num_tokens=10))
         q = [self._req("a", shared + [9]), self._req("b", [5, 6])]
-        hits = sp.pending_tree.device_hits(q)
+        hits = sp.pending_tree.resident_hits(q)
         self.assertIsNotNone(hits)
         self.assertIsNone(sp.pending_tree._mirror.broken())
         for r, hit in zip(q, hits):
@@ -328,17 +339,6 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         other = pending_tree_mod.PendingQueueTree()
         self.assertIsNotNone(other.attach_cache(self.cache))
         self.assertIs(self.cache.tree_core.structure_observer, sp.pending_tree._mirror)
-
-    def test_hierarchical_cache_is_out_of_scope(self):
-        sp = SchedulePolicy(
-            policy="peek-lpm",
-            tree_cache=self.cache,
-            enable_hierarchical_cache=True,
-            enable_priority_scheduling=False,
-            schedule_low_priority_values_first=False,
-        )
-        self.assertIsNone(sp.pending_tree)
-        self.assertIsNone(self.cache.tree_core.structure_observer)
 
     def test_walk_equals_matching(self):
         rng = random.Random(1)
@@ -359,7 +359,7 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
                 )
                 for i in range(rng.randrange(1, 24))
             ]
-            hits = sp.pending_tree.device_hits(q)
+            hits = sp.pending_tree.resident_hits(q)
             self.assertIsNotNone(hits)
             for r, hit in zip(q, hits):
                 match_kv_cache(r, self.cache)
@@ -589,6 +589,174 @@ class TestPeekLpmRandomizedAgainstLpm(CustomTestCase):
                 self.assertEqual(walked, passes, f"seed {seed}")
             del peek_sp, lpm_sp, cache, alloc, pool
             torch.cuda.empty_cache()
+
+
+@unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+@unittest.skipUnless(_HAS_KIT, "cache fixture kit not importable")
+@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
+class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
+    """A HiCache host tier (device + host, no external storage) is in scope.
+    peek-lpm attaches, and its order and num_matched_prefix_tokens -- which now
+    span both tiers -- stay equal to lpm's across device->host write-back and
+    host/device eviction.
+    """
+
+    def setUp(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+
+        self.cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
+        self.cache, self.allocator, self.pool = self._build_hicache_fixture(
+            tree_core_backend="python"
+        )
+
+    def _ins(self, tokens):
+        self._insert(self.cache, self.allocator, self.pool, tokens)
+
+    def test_host_tier_is_in_scope(self):
+        sp = SchedulePolicy(
+            policy="peek-lpm",
+            tree_cache=self.cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        self.assertIsNotNone(sp.pending_tree)
+        self.assertIs(
+            self.cache.tree_core.structure_observer, sp.pending_tree._mirror
+        )
+
+    def test_external_storage_is_out_of_scope(self):
+        # A cache linker (external L3 store) carries hits past the mirrored tree,
+        # so the walk would rank short: stay out of scope and fall back to lpm.
+        self.cache.linker = object()
+        self.addCleanup(setattr, self.cache, "linker", None)
+        why = pending_tree_mod.PendingQueueTree().attach_cache(self.cache)
+        self.assertIsNotNone(why)
+        self.assertIn("storage", why)
+
+    def test_runtime_storage_backend_stops_the_walk(self):
+        # A storage backend attached after attach_cache (e.g. via the admin
+        # endpoint) flips enable_storage without a linker; the pass must fall
+        # back to lpm even though the mirror is still attached.
+        sp = _policy("peek-lpm", self.cache)
+        self.assertIsNotNone(sp.pending_tree)
+        self.assertTrue(sp.pending_tree.walkable())
+        self.cache.enable_storage = True
+        self.addCleanup(setattr, self.cache, "enable_storage", False)
+        self.assertFalse(sp.pending_tree.walkable())
+
+    def test_order_and_matches_equal_lpm_across_host_eviction(self):
+        rng = random.Random(3)
+        peek_sp = _policy("peek-lpm", self.cache)
+        lpm_sp = _policy("lpm", self.cache)
+        self.assertIsNotNone(peek_sp.pending_tree)
+        groups = [
+            self._make_seq(1000 * (g + 1), rng.randrange(20, 60)) for g in range(5)
+        ]
+        for p in groups:
+            self._ins(p)
+
+        saw_host_hit = False
+        for step in range(25):
+            # Most steps back the tree up to host first, so the eviction demotes
+            # device KV to a host-only backup (the node stays in the tree and the
+            # mirror); the rest evict unbacked nodes, which die (on_remove). Both
+            # must keep the walk equal to matching.
+            if rng.random() < 0.7:
+                self._simulate_backup_tree(self.cache)
+            self.cache.evict(EvictParams(num_tokens=rng.randrange(1, 120)))
+            ids = [
+                rng.choice(groups)[: rng.randrange(1, 60)]
+                + [rng.randrange(1, 1 << 20)]
+                for _ in range(rng.randrange(1, 20))
+            ]
+            peek_q = [_make_req(f"s{step}r{i}", t) for i, t in enumerate(ids)]
+            lpm_q = [_make_req(f"s{step}r{i}", t) for i, t in enumerate(ids)]
+            peek_order = [r.rid for r in peek_sp.calc_priority(peek_q)]
+            lpm_order = [r.rid for r in lpm_sp.calc_priority(lpm_q)]
+            self.assertEqual(peek_order, lpm_order, f"step {step}")
+            self.assertEqual(
+                [r.num_matched_prefix_tokens for r in peek_q],
+                [r.num_matched_prefix_tokens for r in lpm_q],
+                f"step {step}",
+            )
+            saw_host_hit = saw_host_hit or any(
+                getattr(r, "host_hit_length", 0) > 0 for r in lpm_q
+            )
+        # The run must actually exercise host-resident prefixes, or it would
+        # prove nothing beyond the device-only suite.
+        self.assertTrue(saw_host_hit, "no host-tier hit was exercised")
+
+    def test_bootstrap_picks_up_host_only_nodes(self):
+        # Populate and demote to host BEFORE peek attaches: the mirror must
+        # bootstrap from the current tree with the host-only nodes included, so
+        # the very first pass already equals lpm (device + host).
+        shared = self._make_seq(5000, 40)
+        self._ins(shared)
+        self._ins(shared + self._make_seq(9000, 4))
+        self._simulate_backup_tree(self.cache)
+        self.cache.evict(EvictParams(num_tokens=20))  # demote the deepest to host
+        peek_sp = _policy("peek-lpm", self.cache)
+        lpm_sp = _policy("lpm", self.cache)
+        self.assertIsNotNone(peek_sp.pending_tree)
+        self.assertTrue(peek_sp.pending_tree.walkable())
+        ids = [shared + [7], self._make_seq(5000, 10) + [8], [1, 2, 3]]
+        peek_q = [_make_req(f"r{i}", t) for i, t in enumerate(ids)]
+        lpm_q = [_make_req(f"r{i}", t) for i, t in enumerate(ids)]
+        self.assertEqual(
+            [r.rid for r in peek_sp.calc_priority(peek_q)],
+            [r.rid for r in lpm_sp.calc_priority(lpm_q)],
+        )
+        self.assertEqual(
+            [r.num_matched_prefix_tokens for r in peek_q],
+            [r.num_matched_prefix_tokens for r in lpm_q],
+        )
+        # The bootstrapped prefix is host-resident, not device.
+        self.assertTrue(any(getattr(r, "host_hit_length", 0) > 0 for r in lpm_q))
+
+    def test_write_back_and_reset_equal_lpm(self):
+        # A fresh write-back cache (real device->host backup on evict) with a
+        # mid-queue flush: peek-lpm must equal lpm on every pass.
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        cache, alloc, pool = build_fixture(self.cfg, tree_core_backend="python")
+        self._init_hicache(cache, write_policy="write_back")
+        rng = random.Random(7)
+        peek_sp = _policy("peek-lpm", cache)
+        lpm_sp = _policy("lpm", cache)
+        self.assertIsNotNone(peek_sp.pending_tree)
+        groups = [self._make_seq(2000 * (g + 1), rng.randrange(16, 40)) for g in range(4)]
+        for p in groups:
+            self._insert(cache, alloc, pool, p)
+        saw_host = False
+        for step in range(60):
+            op = rng.random()
+            if op < 0.5:  # real write-back backup + demote to host
+                cache.evict(EvictParams(num_tokens=rng.randrange(1, 80)))
+            elif op < 0.6:  # flush mid-queue
+                cache.reset()
+            else:
+                self._insert(cache, alloc, pool, rng.choice(groups))
+            ids = [
+                rng.choice(groups)[: rng.randrange(1, 40)] + [rng.randrange(1, 1 << 20)]
+                for _ in range(rng.randrange(1, 12))
+            ]
+            peek_q = [_make_req(f"w{step}_{i}", t) for i, t in enumerate(ids)]
+            lpm_q = [_make_req(f"w{step}_{i}", t) for i, t in enumerate(ids)]
+            self.assertEqual(
+                [r.rid for r in peek_sp.calc_priority(peek_q)],
+                [r.rid for r in lpm_sp.calc_priority(lpm_q)],
+                f"step {step}",
+            )
+            self.assertEqual(
+                [r.num_matched_prefix_tokens for r in peek_q],
+                [r.num_matched_prefix_tokens for r in lpm_q],
+                f"step {step}",
+            )
+            saw_host = saw_host or any(
+                getattr(r, "host_hit_length", 0) > 0 for r in lpm_q
+            )
+        self.assertTrue(saw_host, "write-back host tier never exercised")
 
 
 if __name__ == "__main__":

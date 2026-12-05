@@ -5,9 +5,10 @@ One co-walk of this tree with a native mirror of the KV cache tree (kept in
 sync through ``UnifiedTreeCore.structure_observer``) gives every waiting
 request's cache hit, comparing each shared prefix once, not once per request.
 
-Scope: a device-only, page_size 1, FULL-attention cache on the Python tree
-core, and requests without a cache namespace; checked in ``attach_cache``
-(once) and ``walkable`` (each pass). Outside it peek-lpm is lpm.
+Scope: a page_size 1, FULL-attention cache on the Python tree core -- device,
+or device plus a HiCache host tier, but not external storage -- and requests
+without a cache namespace; checked in ``attach_cache`` (once) and ``walkable``
+(each pass). Outside it peek-lpm is lpm.
 
 Needs the optional ``peek-kv`` package: ``pip install "sglang[peek]"``.
 
@@ -115,18 +116,19 @@ class PendingQueueTree:
     # The walk equals per-request matching only where the mirror models the
     # cache exactly. Checked:
     #   once (attach_cache): UnifiedRadixCache on the Python UnifiedTreeCore,
-    #     page_size 1, FULL attention only, no EAGLE, no host tier or storage,
-    #     no session cache. Otherwise peek-lpm is lpm.
-    #   each pass (walkable): mirror intact, no linker (attaches at runtime),
+    #     page_size 1, FULL attention only, no EAGLE, a device or HiCache host
+    #     tier but no external storage, no session cache. Otherwise peek-lpm is
+    #     lpm.
+    #   each pass (walkable): mirror intact, no external storage (a linker or
+    #     storage backend, either of which can attach at runtime),
     #     SGLANG_RADIX_FORCE_MISS off, and no waiting request with extra_key,
     #     cache_salt, positional overrides or dLLM. Otherwise the pass is
     #     lpm's, cutoff included.
 
-    def attach_cache(
-        self, tree_cache: BasePrefixCache, enable_hierarchical_cache: bool = False
-    ) -> Optional[str]:
+    def attach_cache(self, tree_cache: BasePrefixCache) -> Optional[str]:
         """Start mirroring ``tree_cache``. Returns why it is outside the walk's
-        scope, or None."""
+        scope, or None. A HiCache host tier is in scope; external storage (a
+        cache linker) is not -- its hits reach past the mirrored tree."""
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
             UnifiedTreeCore,
@@ -148,12 +150,19 @@ class PendingQueueTree:
             return "the cache holds components beyond FULL attention"
         if core.is_eagle:
             return "EAGLE bigram keys"
-        if (
-            enable_hierarchical_cache
-            or tree_cache.cache_controller is not None
-            or getattr(tree_cache, "enable_storage", False)
+        # A HiCache host tier is in scope. The mirror copies tree structure, and
+        # a node stays in the tree while resident on device *or* host (dropped,
+        # via on_remove, only once dead), so the co-walk's shared-prefix length
+        # equals matching's device_prefix_len + host_hit_length -- lpm's
+        # num_matched_prefix_tokens. External storage is not: its hits extend
+        # num_matched_prefix_tokens past the deepest tree node (see
+        # unified_cache_linker), and the mirror never sees those tokens, so a
+        # linked cache would rank short. (A linker attached after this runs is
+        # caught each pass by walkable.)
+        if tree_cache.linker is not None or getattr(
+            tree_cache, "enable_storage", False
         ):
-            return "the cache has a host tier or storage"
+            return "the cache has external storage"
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
         if core.structure_observer is not None:
@@ -182,22 +191,26 @@ class PendingQueueTree:
         return not (
             self._unwalkable
             or self._tree_cache.linker is not None
+            or getattr(self._tree_cache, "enable_storage", False)
             or envs.SGLANG_RADIX_FORCE_MISS.get()
         )
 
-    def device_hits(self, waiting_queue: List[Req]) -> Optional[List[int]]:
-        """Each request's device prefix length, in queue order, as
-        ``match_kv_cache`` would set it, from one co-walk of the pending tree
-        and the cache mirror. Syncs the tree first; None if not walkable."""
+    def resident_hits(self, waiting_queue: List[Req]) -> Optional[List[int]]:
+        """Each request's resident prefix length, in queue order, from one
+        co-walk of the pending tree and the cache mirror. The mirror spans every
+        node resident on device or (under HiCache) host, so this equals
+        matching's ``device_prefix_len + host_hit_length`` -- lpm's
+        ``num_matched_prefix_tokens`` before its cap. Syncs the tree first; None
+        if not walkable."""
         self.sync(waiting_queue)
         if not self.walkable():
             return None
         return self.walk(waiting_queue)
 
     def walk(self, waiting_queue: List[Req]) -> List[int]:
-        """The co-walk's device hits, in queue order. Assumes ``sync`` has run
-        this pass and ``walkable`` is True: the caller checks the cutoff in
-        between, so an oversized queue skips the walk (its order is unused)."""
+        """The co-walk's resident-prefix hits, in queue order. Assumes ``sync``
+        has run this pass and ``walkable`` is True: the caller checks the cutoff
+        in between, so an oversized queue skips the walk (its order is unused)."""
         mirror = self._mirror
         key = (self.tree.version(), mirror.version())
         memo_key, hits = self._walk_memo

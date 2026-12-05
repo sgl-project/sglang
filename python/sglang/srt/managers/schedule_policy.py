@@ -277,7 +277,7 @@ class SchedulePolicy:
         self.pending_tree: Optional[PendingQueueTree] = None
         if self.policy == CacheAwarePolicy.PEEK_LPM:
             pending_tree = PendingQueueTree()
-            why = pending_tree.attach_cache(tree_cache, enable_hierarchical_cache)
+            why = pending_tree.attach_cache(tree_cache)
             if why is None:
                 self.pending_tree = pending_tree
                 logger.info("peek-lpm: ranking by the pending-tree walk")
@@ -382,7 +382,7 @@ class SchedulePolicy:
             self.pending_tree.sync(waiting_queue)
             walked = self.pending_tree.walkable()
         policy = self._determine_active_policy(waiting_queue, walked)
-        device_hits = (
+        resident_hits = (
             self.pending_tree.walk(waiting_queue)
             if walked and policy == CacheAwarePolicy.PEEK_LPM
             else None
@@ -407,11 +407,11 @@ class SchedulePolicy:
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
-            if device_hits is not None:
+            if resident_hits is not None:
                 # The walk touches no cache node: refresh recency as FCFS does.
                 touch_policy = CacheAgnosticPolicy.FCFS
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy, device_hits
+                waiting_queue, policy, resident_hits
             )
             if policy in (CacheAwarePolicy.LPM, CacheAwarePolicy.PEEK_LPM):
                 SchedulePolicy._sort_by_longest_prefix(
@@ -647,19 +647,20 @@ class SchedulePolicy:
         self,
         waiting_queue: List[Req],
         policy: CacheAwarePolicy,
-        device_hits: Optional[List[int]] = None,
+        resident_hits: Optional[List[int]] = None,
     ) -> Set[int]:
         """Match each request against the KV cache, then pick the requests the
-        in-batch prefix check defers. ``device_hits`` (peek-lpm's walk, in queue
-        order) replaces the match; the cache is then device-only, so the matched
-        count is the hit under matching's cap."""
+        in-batch prefix check defers. ``resident_hits`` (peek-lpm's walk, in
+        queue order) replaces the match; each hit already spans the device and
+        any HiCache host tier, so the matched count is that hit under matching's
+        cap."""
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
-        hits = itertools.repeat(None) if device_hits is None else device_hits
+        hits = itertools.repeat(None) if resident_hits is None else resident_hits
         for r, prefix_len in zip(waiting_queue, hits):
             if prefix_len is None:
                 prefix_ids = r.origin_input_ids + r.output_ids
