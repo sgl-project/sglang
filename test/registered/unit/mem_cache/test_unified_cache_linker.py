@@ -235,6 +235,29 @@ def _cache_for_wrapper(**kwargs):
 
 
 class TestMooncakePrefetch(CustomTestCase):
+    def test_lookup_runs_on_dedicated_worker(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.load_mode = "prefetch"
+        linker.lookup_queue = Queue()
+        linker.lookup = MagicMock(return_value=[1, 3])
+        linker.lookup_thread = threading.Thread(target=linker.lookup_thread_func)
+        linker.lookup_thread.start()
+
+        def stop():
+            linker.lookup_queue.put(None)
+            linker.lookup_thread.join(5)
+            assert not linker.lookup_thread.is_alive()
+
+        self.addCleanup(stop)
+
+        future = linker.submit_lookup(
+            "rid", [PoolTransfer(name=PoolName.KV, keys=["page"])]
+        )
+
+        assert future is not None
+        assert future.result(timeout=5) == [1, 3]
+        linker.lookup.assert_called_once()
+
     def _linker(self, read):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.load_mode = "prefetch"
@@ -242,9 +265,12 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
         linker.pending_loads, linker.broadcast_loads = {}, {}
-        linker.load_queue, linker.offload_queue, linker.offload_results = (
-            Queue() for _ in range(3)
-        )
+        (
+            linker.lookup_queue,
+            linker.load_queue,
+            linker.offload_queue,
+            linker.offload_results,
+        ) = (Queue() for _ in range(4))
         buffers = [torch.zeros((8, 2), dtype=torch.uint8) for _ in range(2)]
         pool = DevicePoolEntry(
             name=PoolName.KV,
@@ -366,6 +392,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         session=False,
         metrics=None,
         load_mode="prefetch",
+        async_lookup=True,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -387,13 +414,22 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
+        if async_lookup:
+            backend.prefetch_async_lookup = True
+        backend.lookup_futures = []
         backend.prefetch_futures = []
+
+        def submit_lookup(rid, transfers):
+            future = Future()
+            backend.lookup_futures.append(future)
+            return future
 
         def submit(transfers):
             future = Future()
             backend.prefetch_futures.append(future)
             return future
 
+        backend.submit_lookup = MagicMock(side_effect=submit_lookup)
         backend.prefetch = MagicMock(side_effect=submit)
         backend.lookup = MagicMock(wraps=backend.lookup)
         backend.restorable = list(range(1, 6 // cfg.page_size + 1))
@@ -412,6 +448,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             lambda: [
                 f.set_result(False) for f in backend.prefetch_futures if not f.done()
             ]
+        )
+        self.addCleanup(
+            lambda: [f.set_result([]) for f in backend.lookup_futures if not f.done()]
         )
         return cache, backend, self._request(), allocator
 
@@ -449,8 +488,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 free + cache.mamba_evictable_size() + cache.mamba_protected_size() == 20
             )
 
-    def _enqueue(self, cache, req):
+    def _enqueue(self, cache, req, *, complete_lookup=True):
         # Exercise the real scheduler hook without simulating its entire loop.
+        backend = cache.linker.cache_linker
+        submitted = len(backend.lookup_futures)
         scheduler = SimpleNamespace(
             enable_unified_cache_external_linker=True,
             enable_hicache_storage=False,
@@ -458,6 +499,27 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+        if complete_lookup and len(backend.lookup_futures) > submitted:
+            backend.lookup_futures[-1].set_result(list(backend.restorable))
+            cache.linker.check_prefetch_events()
+
+    def test_prefetch_lookup_is_non_blocking_and_allocates_only_after_hit(self):
+        cache, backend, req, allocator = self._fixture()
+        available = allocator.available_size()
+
+        self._enqueue(cache, req, complete_lookup=False)
+
+        assert len(backend.lookup_futures) == 1
+        assert not backend.lookup.called
+        assert not backend.prefetch_futures
+        assert allocator.available_size() == available
+        assert not cache.check_prefetch_progress(req.cache_request_handle)
+
+        backend.lookup_futures[0].set_result(list(backend.restorable))
+        cache.linker.check_prefetch_events()
+
+        assert len(backend.prefetch_futures) == 1
+        assert allocator.available_size() == available - 6
 
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
@@ -495,6 +557,22 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert match.host_hit_length == hit_tokens
                 assert not hit_tokens or hit_tokens // 2 in leased
                 assert reduced == reduced_sizes
+
+    def test_prefetch_starts_load_immediately_with_default_sync_lookup(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=False)
+        available = allocator.available_size()
+
+        self._enqueue(cache, req, complete_lookup=False)
+
+        assert backend.lookup.call_count == 1
+        assert not backend.lookup_futures
+        assert len(backend.prefetch_futures) == 1
+        assert allocator.available_size() == available - 6
+
+        backend.prefetch_futures[0].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        assert self._match(cache, req).device_prefix_len == 6
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
@@ -736,9 +814,13 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
     ):
-        for unavailable in ("miss", "refusal", "capacity"):
-            with self.subTest(unavailable=unavailable):
-                cache, backend, req, allocator = self._fixture()
+        for async_lookup, unavailable in product(
+            (False, True), ("miss", "refusal", "capacity")
+        ):
+            with self.subTest(async_lookup=async_lookup, unavailable=unavailable):
+                cache, backend, req, allocator = self._fixture(
+                    async_lookup=async_lookup
+                )
                 occupied = allocator.alloc(28) if unavailable == "capacity" else None
                 if unavailable == "miss":
                     backend.restorable = []
@@ -755,7 +837,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 backend.restorable = [1, 2, 3]
                 self._enqueue(cache, req)
                 self._enqueue(cache, req)
-                assert backend.lookup.call_count == 2
+                lookup = backend.submit_lookup if async_lookup else backend.lookup
+                assert lookup.call_count == 2
                 assert len(backend.prefetch_futures) == 1
                 backend.prefetch_futures[-1].set_result(True)
                 cache.check_hicache_events()
