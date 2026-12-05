@@ -6,6 +6,10 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import triton
+import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 from sglang.kernels.ops.attention.dsv4 import (
     compress_norm_rope_store,
@@ -16,10 +20,17 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids_triton,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    _fp4_index_k_tile,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
     fp4_index_logits_decode,
     fp4_index_logits_paged,
+)
+from sglang.kernels.ops.attention.dsv4.fp4_indexer_gluon import (
+    _decode_key_words,
+    _key_word_layout,
+    _tile_key_words,
+    fp4_index_logits_paged_gluon_supported,
 )
 from sglang.kernels.ops.attention.dsv4.rope import (
     apply_rotary_emb_triton,
@@ -602,6 +613,182 @@ def test_fp4_paged_logits_balanced_matches_per_row_replay(heads, ratio, masked):
         assert torch.equal(
             score(True)[visible].view(torch.int32), expected[visible].view(torch.int32)
         )
+
+
+@triton.jit
+def _decode_index_k_kernel(table, slots, valid, k_low, k_high, page_size, row_stride):
+    rows = tl.program_id(0) * 64 + tl.arange(0, 64)
+    cols = tl.arange(0, 64)
+    low, high = _fp4_index_k_tile(
+        table,
+        tl.load(slots + rows).to(tl.int64),
+        tl.load(valid + rows) != 0,
+        page_size,
+        row_stride,
+        64,
+        64,
+    )
+    tl.store(k_low + rows[:, None] * 64 + cols[None, :], low)
+    tl.store(k_high + rows[:, None] * 64 + cols[None, :], high)
+
+
+@gluon.jit
+def _decode_index_k_gluon_kernel(
+    table, slots, valid, k_low, k_high, row_stride, PAGE: gl.constexpr, WL: gl.constexpr
+):
+    MMA: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[2, 0], warps_per_cta=[1, 4], instr_shape=[16, 8]
+    )
+    KL: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=MMA, k_width=4)
+    rows = gl.program_id(0) * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, WL))
+    words = gl.arange(0, 16, layout=gl.SliceLayout(1, WL))
+    pay, exps = _tile_key_words(
+        table,
+        gl.load(slots + rows),
+        gl.load(valid + rows) != 0,
+        words,
+        PAGE,
+        row_stride,
+    )
+    low, high = _decode_key_words(
+        pay, exps, gl.expand_dims(8 * (words // 4), 1), KL, 128
+    )
+    cols = gl.arange(0, 64, layout=gl.SliceLayout(1, KL))
+    rows = gl.program_id(0) * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, KL))
+    offs = gl.expand_dims(rows, 0) * 64 + gl.expand_dims(cols, 1)
+    gl.store(k_low + offs, low)
+    gl.store(k_high + offs, high)
+
+
+@pytest.mark.skipif(_is_xpu, reason="Paged decode decodes keys with CUDA inline PTX")
+@pytest.mark.parametrize("decoder", ["triton", "gluon"])
+def test_fp4_index_k_tile_decodes_every_code_and_exponent(decoder):
+    """Every payload byte against every block exponent the quantizer writes (1..254),
+    in every block position and byte lane, decodes to the bits of the fp32 reference;
+    masked rows decode to +0. Both the Triton tile and the Gluon mma-operand decode."""
+    if decoder == "gluon" and not fp4_index_logits_paged_gluon_supported(32):
+        pytest.skip("Gluon paged Indexer needs SM80 / SM90")
+    device = get_device()
+    exponents = torch.arange(1, 255, device=device)
+    # Slot 16e + 4r + j holds bytes 64j..64j+63 as four 16-byte groups, rotated by
+    # r through the block positions and by r within each group (so through the
+    # byte lanes of a word). Block b of the slot has exponent exponents[(e + b) %
+    # 254]. Over (e, r, j), every block position sees every exponent with all 256
+    # bytes.
+    groups = torch.arange(256, device=device, dtype=torch.uint8).view(4, 4, 16)
+    groups = groups[:, :, torch.randperm(16, device=device)]
+    rows = torch.stack(
+        [groups.roll(-r, dims=1).roll(-r, dims=2).reshape(4, 64) for r in range(4)]
+    ).view(16, 64)
+    pages = triton.cdiv(exponents.numel() * 16, PAGE_SIZE)
+    payload = rows.repeat(pages * PAGE_SIZE // 16, 1)
+    block = torch.arange(pages * PAGE_SIZE, device=device)[:, None] // 16
+    exps = exponents[(block + torch.arange(4, device=device)) % exponents.numel()]
+    table = torch.empty(pages, PAGE_SIZE * 68, device=device, dtype=torch.uint8)
+    table[:, : PAGE_SIZE * 64] = payload.view(pages, -1)
+    table[:, PAGE_SIZE * 64 :] = exps.to(torch.uint8).view(pages, -1)
+    # Visit every slot once, plus two extra tiles' worth of masked rows, all in
+    # shuffled order.
+    extra = 128
+    slots = torch.cat(
+        [
+            torch.arange(pages * PAGE_SIZE, device=device),
+            torch.randint(pages * PAGE_SIZE, (extra,), device=device),
+        ]
+    )
+    valid = torch.ones_like(slots, dtype=torch.int32)
+    valid[-extra:] = 0
+    order = torch.randperm(slots.numel(), device=device)
+    slots, valid = slots[order].to(torch.int32), valid[order].contiguous()
+    k_low = torch.empty(slots.numel(), 64, device=device, dtype=torch.bfloat16)
+    k_high = torch.empty_like(k_low)
+    if decoder == "triton":
+        _decode_index_k_kernel[(slots.numel() // 64,)](
+            table, slots, valid, k_low, k_high, PAGE_SIZE, table.stride(0)
+        )
+    else:
+        _decode_index_k_gluon_kernel[(slots.numel() // 128,)](
+            table,
+            slots,
+            valid,
+            k_low,
+            k_high,
+            table.stride(0),
+            PAGE=PAGE_SIZE,
+            WL=_key_word_layout(128, 4),
+            num_warps=4,
+        )
+
+    # The visible rows hold the full sweep: per block position, all 254 x 256
+    # (exponent, byte) pairs; per byte lane, all 256 bytes.
+    shown = slots.long()[valid.bool()]
+    pairs = exps[shown].repeat_interleave(16, dim=-1) * 256 + payload[shown]
+    for b in range(4):
+        assert pairs[:, 16 * b : 16 * b + 16].unique().numel() == 254 * 256
+    for lane in range(4):
+        assert payload[shown][:, lane::4].unique().numel() == 256
+
+    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+    codes = payload[slots.long()].long()
+    scales = torch.ldexp(
+        torch.ones(codes.shape, device=device),
+        exps[slots.long()].repeat_interleave(16, dim=-1) - 127,
+    )
+
+    def reference(code):
+        value = torch.where((code & 8) != 0, -levels[code & 7], levels[code & 7])
+        value = (value * scales).to(torch.bfloat16)
+        return torch.where(valid.bool()[:, None], value, 0.0).view(torch.int16)
+
+    assert torch.equal(k_low.view(torch.int16), reference(codes & 15))
+    assert torch.equal(k_high.view(torch.int16), reference(codes >> 4))
+
+
+@pytest.mark.skipif(
+    not fp4_index_logits_paged_gluon_supported(32), reason="Gluon needs SM80 / SM90"
+)
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("ratio,masked", [(1, False), (2, False), (1, True)])
+def test_fp4_paged_logits_gluon_matches_triton(heads, ratio, masked):
+    """Quantized gaussian keys on shuffled pages, rows from empty to several shares
+    long: the Gluon balanced kernel gives the Triton balanced kernel's bits."""
+    from sglang.kernels.ops.attention.dsv4 import fp4_indexer
+
+    torch.manual_seed(5)
+    device = get_device()
+    lengths = [0, 1, 63, 64, 65, 127, 128, 129, 3000, 40000, 70001, 5]
+    batch, capacity = len(lengths), 70016
+    pages = sum(triton.cdiv(n, PAGE_SIZE) for n in lengths) + 1
+    table = torch.zeros(pages, PAGE_SIZE * 68, device=device, dtype=torch.uint8)
+    order = torch.randperm(pages, device=device)
+    req_table = torch.full(
+        (batch, capacity * ratio), -1, device=device, dtype=torch.int32
+    )
+    used = 0
+    for row, n in enumerate(lengths):
+        count = triton.cdiv(n, PAGE_SIZE)
+        loc = (
+            order[used : used + count, None] * PAGE_SIZE
+            + torch.arange(PAGE_SIZE, device=device)
+        ).flatten()[:n]
+        used += count
+        keys = torch.randn(n, HEAD_DIM, device=device, dtype=torch.bfloat16) * 3
+        store_fp4_index_k_cache(keys, table, loc, page_size=PAGE_SIZE, rne=True)
+        req_table[row, : n * ratio : ratio] = (loc * ratio).to(torch.int32)
+    q = torch.randn(batch, heads, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    weights = torch.randn(batch, heads, device=device, dtype=torch.bfloat16)
+    req = torch.arange(batch, device=device, dtype=torch.int32)
+    lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+    mask = torch.rand(batch, capacity, device=device) > 0.3 if masked else None
+    args = (q, weights, req, req_table, lens, table, PAGE_SIZE, capacity, ratio, mask)
+
+    actual = fp4_index_logits_paged(*args)
+    with patch.object(fp4_indexer, "_paged_gluon_supported", lambda heads: False):
+        expected = fp4_index_logits_paged(*args)
+    visible = torch.arange(capacity, device=device)[None, :] < lens[:, None]
+    assert torch.equal(
+        actual[visible].view(torch.int32), expected[visible].view(torch.int32)
+    )
 
 
 @pytest.mark.skipif(
