@@ -69,14 +69,12 @@ class HashTopK(nn.Module):
         )
         self._init_default_tid2eid()
 
+        # Folding scales the whole row, shared columns included, by the factor
+        # a later epilogue would apply. Per-rank and Waterfill shared slots read
+        # this flag to pick their weight.
         self.apply_routed_scaling_factor_on_output = (
             apply_routed_scaling_factor_on_output
         )
-        if apply_routed_scaling_factor_on_output and self.num_shared_topk_slots > 0:
-            raise NotImplementedError(
-                "HashTopK + apply_routed_scaling_factor_on_output is not supported "
-                "with fused shared experts; pass --disable-shared-experts-fusion."
-            )
 
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
