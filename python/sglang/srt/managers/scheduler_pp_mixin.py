@@ -24,8 +24,9 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import FlushCacheReqInput
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -71,6 +72,39 @@ if TYPE_CHECKING:
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
 
 
+_PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
+_PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
+
+
+def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
+    # Snapshot prepared lengths: Req fields may change during result processing.
+    return (
+        launch_seq,
+        tuple(
+            (req.rid, int(prefix), int(extend))
+            for req, prefix, extend in zip(
+                batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True
+            )
+        ),
+    )
+
+
+def _pp_validate_batch_layout(
+    proxy: PPProxyTensors, expected: tuple, batch: ScheduleBatch
+) -> None:
+    received = proxy.tensors.pop(_PP_BATCH_LAYOUT_KEY, None)
+    if received == expected:
+        return
+    boundaries = [
+        (req.rid, req.external_cache_hit_length, req.pp_external_boundary_frozen)
+        for req in batch.reqs
+    ]
+    raise RuntimeError(
+        f"PP batch layout mismatch: received={received!r}, expected={expected!r}, "
+        f"boundaries(rid,hit_len,frozen)={boundaries!r}"
+    )
+
+
 def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
     """Check if output send/recv can be skipped for this batch."""
     return (
@@ -80,6 +114,8 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and batch is not None
         and batch.forward_mode == ForwardMode.EXTEND
         and len(batch.reqs) == 1
+        # The output trip carries the linker load verdict back to every stage.
+        and not batch.pp_linker_load
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
     )
@@ -119,6 +155,8 @@ def _pp_exchange_outputs_before_forward(
 @dataclass
 class PPBatchMetadata:
     can_run_cuda_graph: bool
+    # Rows a linker verdict names, as launched.
+    linker_load_reqs: Optional[Tuple[Req, ...]] = None
     # PP+spec: forward-time snapshot of the microbatch (ScheduleBatch.copy()).
     # The live mb object can be merged/filtered in place before its relayed
     # result arrives, so relayed tensors must be applied against the
@@ -145,6 +183,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_layout_launch_seq: int = 0
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -335,7 +374,13 @@ class SchedulerPPMixin:
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
-                    last_batch=self.last_batch, running_batch=self.running_batch
+                    last_batch=self.last_batch,
+                    running_batch=self.running_batch,
+                    hold_chunk=(
+                        self.enable_unified_cache_external_linker
+                        and self.chunked_req is not None
+                        and self.chunked_req.pp_linker_verdict_pending
+                    ),
                 )
                 self._process_hicache_events()
                 batch = None
@@ -1026,6 +1071,8 @@ class SchedulerPPMixin:
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
+        if result.pp_failed_load_rids:
+            tensor_dict[_PP_FAILED_LOAD_KEY] = result.pp_failed_load_rids
 
         if self._pp_spec_relay and result.accept_lens is not None:
             # PP+spec verify round: earlier stages need the accept results to
@@ -1242,6 +1289,22 @@ class SchedulerPPMixin:
         event.record(stream)
         return event
 
+    def _pp_apply_linker_verdict(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        mb_metadata: PPBatchMetadata,
+        failed_rids: Tuple[str, ...],
+    ) -> None:
+        linker_load_reqs = mb_metadata.linker_load_reqs
+        if failed_rids:
+            rows = linker_load_reqs or tuple(batch.reqs)
+            failed = self.tree_cache.mark_failed_linker_loads(rows, failed_rids)
+            if self.chunked_req in failed:
+                # Stop the next chunk before it can cache or transfer failed KV.
+                self._pending_chunked_abort_req = self.chunked_req
+        for req in linker_load_reqs or ():
+            req.pp_linker_verdict_pending = False
+
     def _pp_prep_batch_result(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1252,6 +1315,10 @@ class SchedulerPPMixin:
         extend_input_len_per_req = None
         extend_logprob_start_len_per_req = None
         routed_experts_rows = pp_outputs.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
+        # Not popped: the outputs travel on to the next stage, which applies it too.
+        failed_load_rids = pp_outputs.tensors.get(_PP_FAILED_LOAD_KEY, ())
+        if failed_load_rids or mb_metadata.linker_load_reqs is not None:
+            self._pp_apply_linker_verdict(batch, mb_metadata, failed_load_rids)
 
         if (
             batch.return_logprob
@@ -1952,6 +2019,11 @@ class SchedulerPPMixin:
         mb_metadata: List[Optional[PPBatchMetadata]],
         last_rank_comm_queue: deque,
     ):
+        layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
+        verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
+        earlier_failures = ()
+        if pp_proxy_tensors is not None:
+            earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
                 self._pp_wait_forward_dependencies()
@@ -1967,6 +2039,14 @@ class SchedulerPPMixin:
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
+                if verdict_chunked_req is not None:
+                    # After run_batch, so this forward's own early send still runs.
+                    verdict_chunked_req.pp_linker_verdict_pending = True
+                if earlier_failures:
+                    result.pp_failed_load_rids = tuple(
+                        dict.fromkeys((*earlier_failures, *result.pp_failed_load_rids))
+                    )
+                self._pp_attach_proxy_metadata(result, layout)
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",
@@ -1977,6 +2057,9 @@ class SchedulerPPMixin:
                 event.record(self.device_module.current_stream())
                 mb_metadata[mb_id] = PPBatchMetadata(
                     can_run_cuda_graph=result.can_run_cuda_graph,
+                    linker_load_reqs=(
+                        tuple(cur_batch.reqs) if cur_batch.pp_linker_load else None
+                    ),
                     fwd_batch=_pp_snapshot_forward_batch(cur_batch),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
@@ -1997,6 +2080,61 @@ class SchedulerPPMixin:
                         (ready_event, PPProxyTensors(tensor_dict))
                     )
         return result, event
+
+    def _pp_check_batch_layout(
+        self: Scheduler,
+        cur_batch: ScheduleBatch,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> Optional[tuple]:
+        """With the external linker every stage admits from its own tree; an
+        extend's requests and prepared lengths must match the first stage's."""
+        if not self.enable_unified_cache_external_linker or (
+            cur_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            return None
+        self._pp_layout_launch_seq += 1
+        layout = _pp_batch_layout(cur_batch, self._pp_layout_launch_seq)
+        if not self.pp_group.is_first_rank:
+            _pp_validate_batch_layout(pp_proxy_tensors, layout, cur_batch)
+        return layout
+
+    def _pp_mark_linker_verdict_batch(
+        self: Scheduler, cur_batch: ScheduleBatch
+    ) -> Optional[Req]:
+        # The first forward covering a published boundary carries its load
+        # verdict; every stage picks the same one, whether or not it loaded.
+        cur_batch.pp_linker_load = False
+        if not (
+            self.enable_unified_cache_external_linker
+            and cur_batch.forward_mode.is_extend()
+        ):
+            return None
+        verdict_chunked_req = None
+        for req in cur_batch.reqs:
+            end = req.pp_linker_verdict_end
+            if end and req.extend_end >= end:
+                cur_batch.pp_linker_load = True
+                req.pp_linker_verdict_end = 0
+                if req is cur_batch.chunked_req:
+                    verdict_chunked_req = req
+        return verdict_chunked_req
+
+    def _pp_attach_proxy_metadata(
+        self: Scheduler, result: GenerationBatchResult, layout: Optional[tuple]
+    ) -> None:
+        if self.pp_group.is_last_rank:
+            return
+        metadata = {}
+        if layout is not None:
+            metadata[_PP_BATCH_LAYOUT_KEY] = layout
+        if result.pp_failed_load_rids:
+            metadata[_PP_FAILED_LOAD_KEY] = result.pp_failed_load_rids
+        if metadata:
+            # Attach to a private wrapper, never the graph's cached output.
+            proxy = result.pp_hidden_states_proxy_tensors
+            result.pp_hidden_states_proxy_tensors = PPProxyTensors(
+                {**proxy.tensors, **metadata}
+            )
 
     def get_rids(
         self: Scheduler, req_queue: List[Req], is_send: bool, *poll_statuses_group

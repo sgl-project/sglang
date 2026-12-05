@@ -30,13 +30,14 @@ import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import GenerateReqInput, ShutdownReq
+from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
 )
 from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.request_dump import (
     CRASH_DUMP_GRACE_SECS,
     crash_dump_hostname,
@@ -78,15 +79,16 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.flatten import (
     FlatPairColumns,
     NestedRowColumns,
+    OptionalArrayColumn,
     RaggedPairColumns,
 )
 from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.io_struct import AbortReq, BatchTokenIDOutput
+    from sglang.srt.managers.io_struct import BatchTokenIDOutput
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalProcessorOutput
-    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.rust_extensions._server import MmSpec, Server
     from sglang.srt.server_args import ServerArgs
@@ -102,6 +104,20 @@ _EXTRAS_HEADER_COLS = 12
 DRAIN_DRAINING = 1
 DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
+
+
+class EncoderHandoffPart(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    modality: str
+    items: int
+
+
+class EncoderHandoff(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """The ``encoder_handoff`` request field. The router has sent this encoder
+    one native encode request per part, under request ids
+    ``{rid}_local_part_{index}``, with ``num_parts=len(parts)``."""
+
+    encoder_url: str
+    parts: list[EncoderHandoffPart]
 
 
 def _is_loopback(host: str) -> bool:
@@ -219,6 +235,8 @@ class RustServer:
         self._multimodal_enabled = mm_spec is not None
         self._python_mm_fallback = False
         self._mm_cache_namespace: Optional[str] = None
+        self._external_encoder = False
+        self._allowed_encoder_urls: frozenset[str] = frozenset()
         self._max_per_poll = max_per_poll
         # The engine-level startup timings `/server_info` reports, set once
         # the scheduler finishes initializing (see `set_startup_time`).
@@ -256,7 +274,7 @@ class RustServer:
         # Set on the scheduler loop's first `drain`, from when the listener's
         # requests are served; the warmups wait for it.
         self._scheduler_loop_started = threading.Event()
-        # The launching process, which `_fail_startup` signals; looked up now,
+        # The launching process, which `_fail_fatally` signals; looked up now,
         # so a failure after it died cannot signal whoever adopted this one.
         self._launcher = psutil.Process().parent()
 
@@ -508,20 +526,27 @@ class RustServer:
         listen_port = get_serving().port + port_offset
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
 
+        external_encoder = envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get()
+        if external_encoder and (
+            get_disagg().encoder_transfer_backend != "zmq_to_scheduler"
+        ):
+            raise RuntimeError(
+                "External encoder handoff requires --encoder-transfer-backend "
+                f"zmq_to_scheduler, got {get_disagg().encoder_transfer_backend}."
+            )
+        # The router's encoder owns the media, so this worker starts no pipeline.
+        rust_mm = scheduler.model_config.is_multimodal and not external_encoder
+
         launch_cores, server_cores = cls._partition_cores(
             mm_workers=(
                 (get_mm().mm_processor_worker_num or RustMmProcessor.AUTO_MM_WORKERS)
-                if scheduler.model_config.is_multimodal
+                if rust_mm
                 else 0
             ),
             cpu_share=frontend_cpu_share,
         )
 
-        mm_spec = (
-            cls._resolve_multimodal(scheduler)
-            if scheduler.model_config.is_multimodal
-            else None
-        )
+        mm_spec = cls._resolve_multimodal(scheduler) if rust_mm else None
         mm_cache_namespace = (
             build_processor_fingerprint(
                 scheduler.processor,
@@ -531,7 +556,7 @@ class RustServer:
                     "rust_spec": mm_spec.rust_json() if mm_spec is not None else None,
                 },
             )
-            if scheduler.model_config.is_multimodal
+            if rust_mm
             else None
         )
 
@@ -563,8 +588,13 @@ class RustServer:
         instance.server_cores = server_cores
         instance.frontend_cpu_share = frontend_cpu_share
         instance._broadcasts_shutdown = get_parallel().tp_rank == 0
+        if external_encoder:
+            instance._external_encoder = True
+            instance._allowed_encoder_urls = frozenset(
+                url.rstrip("/") for url in get_disagg().encoder_urls
+            )
 
-        if scheduler.model_config.is_multimodal:
+        if rust_mm:
             # New threads inherit the spawning thread's affinity, and this launch
             # thread holds the full mask. Narrow it while the MM threads are
             # created below (the Rust MM workers, and any a model package's
@@ -603,7 +633,7 @@ class RustServer:
             dp_note,
         )
 
-        instance._watch_startup_failure()
+        instance._watch_fatal_failure()
         # The base server handle: a package's extension handle may wrap it, and
         # only the base server owns the custom-warmup readiness gate.
         instance.warmup_thread = start_rust_server_warmups(
@@ -617,39 +647,43 @@ class RustServer:
             is_draining=lambda: bool(
                 instance.drain_state() & (DRAIN_DRAINING | DRAIN_CLOSED)
             ),
-            on_failure=instance._fail_startup,
+            on_failure=instance._fail_fatally,
         )
 
         return instance
 
-    def _fail_startup(self, error: str) -> None:
-        """Take the server down after a failed startup warmup, as Python's
-        HTTP server does (``_execute_server_warmup``, or a failed lifespan for
-        ``--warmups``): signal the parent process the way a crashed scheduler
-        does (``run_scheduler_process``), and the parent kills the process
-        tree."""
-        logger.error("Rust server startup failed: %s", error)
+    def _fail_fatally(self, error: str) -> None:
+        """Take the server down after a fatal failure: a failed startup warmup,
+        as Python's HTTP server is taken down then (``_execute_server_warmup``,
+        or a failed lifespan for ``--warmups``), or the panic of a stage it
+        cannot serve without. As a crashed scheduler does
+        (``run_scheduler_process``): write the crash dump (bounded by
+        ``CRASH_DUMP_GRACE_SECS``), then signal the parent process, which
+        kills the process tree."""
+        logger.error("Rust server hit a fatal error: %s", error)
         try:
-            self._launcher.send_signal(signal.SIGQUIT)
-        except psutil.NoSuchProcess:
-            # The process tree is already going down.
-            logger.error("Rust server startup failed after the launcher exited")
+            self.dump_requests_before_crash()
+        finally:
+            # Even if the dump could not start (no thread left to run it).
+            try:
+                self._launcher.send_signal(signal.SIGQUIT)
+            except psutil.NoSuchProcess:
+                # The process tree is already going down.
+                logger.error("Rust server failed after the launcher exited")
 
-    def _watch_startup_failure(self) -> threading.Thread:
-        """Take the server down when its startup warmup fails
-        (``_fail_startup``). A watcher thread, so a hung scheduler loop cannot
-        hold the server up."""
+    def _watch_fatal_failure(self) -> threading.Thread:
+        """Take the server down when it fails fatally (``_fail_fatally``). A
+        watcher thread, so a hung scheduler loop cannot hold the server up."""
 
         def watch() -> None:
-            error = self.server.wait_startup_failure()
+            error = self.server.wait_fatal_failure()
             if error is None:
-                # Shut down, after a warmup that succeeded, was skipped, or
-                # never finished.
+                # Shut down without a fatal failure.
                 return
-            self._fail_startup(f"startup warmup failed: {error}")
+            self._fail_fatally(error)
 
         thread = threading.Thread(
-            target=watch, name="rust-server-startup-watch", daemon=True
+            target=watch, name="rust-server-failure-watch", daemon=True
         )
         thread.start()
         return thread
@@ -952,7 +986,25 @@ class RustServer:
                 type(e).__name__,
                 e,
             )
-            self.server.push_error(obj.rid, f"invalid request: {e}")
+            if "epd.handoff" in buffers and isinstance(
+                e, (ValueError, msgspec.DecodeError)
+            ):
+                # The descriptor is client input, so its faults are the caller's.
+                self._push_abort_frame(
+                    AbortReq(
+                        rid=obj.rid,
+                        finished_reason={
+                            "type": "abort",
+                            "message": f"invalid encoder_handoff: {e}",
+                            "status_code": 400,
+                        },
+                    ),
+                    prompt_tokens=len(obj.input_ids),
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                )
+            else:
+                self.server.push_error(obj.rid, f"invalid request: {e}")
             raise
         return obj
 
@@ -986,6 +1038,40 @@ class RustServer:
                 obj.mm_inputs.padded_input_ids = obj.mm_inputs.build_padded_input_ids(
                     obj.mm_inputs.input_ids, obj.mm_inputs.mm_items
                 )
+        handoff = buffers.get("epd.handoff")
+        if handoff is not None:
+            self._attach_encoder_handoff(obj, handoff)
+
+    def _attach_encoder_handoff(self, obj, handoff) -> None:
+        """Point the scheduler's receiver at the encoder a router already asked
+        to encode this request, as the tokenizer does for a native dispatch."""
+        if not self._external_encoder:
+            raise ValueError(
+                "encoder_handoff requires SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1"
+            )
+        selected = msgspec.json.decode(memoryview(handoff), type=EncoderHandoff)
+        url = selected.encoder_url.rstrip("/")
+        if self._allowed_encoder_urls and url not in self._allowed_encoder_urls:
+            raise ValueError("encoder_handoff names an encoder outside --encoder-urls")
+        limits = get_mm().limit_mm_data_per_request or {}
+        assigned = {}
+        for part in selected.parts:
+            modality = Modality.from_str(part.modality)
+            if part.items <= 0 or modality in assigned:
+                raise ValueError("encoder_handoff parts must be nonempty and distinct")
+            limit = limits.get(modality.name.lower())
+            if limit is not None and part.items > limit:
+                raise ValueError(
+                    f"{modality.name.lower()} count exceeds --limit-mm-data-per-request"
+                )
+            # One entry per encoder in encoder_urls, in the order the router
+            # numbered its encode parts.
+            assigned[modality] = [part.items]
+        if not assigned:
+            raise ValueError("encoder_handoff names no media")
+        obj.need_wait_for_mm_inputs = True
+        obj.num_items_assigned = assigned
+        obj.encoder_urls = [url]
 
     def push_control_output(self, recv_req, output) -> None:
         """Push a control-request response through the egress ring to the waiting
@@ -1026,6 +1112,20 @@ class RustServer:
         reset the ones a stream already reported. The frame is marked as ended
         outside the stream: like ``_handle_abort_req``, the frontend records no
         request metrics for it."""
+        self._push_abort_frame(
+            abort,
+            prompt_tokens=len(req.origin_input_ids),
+            cached_tokens=req.cached_tokens,
+            reasoning_tokens=req.reasoning_tokens,
+        )
+
+    def _push_abort_frame(
+        self,
+        abort: AbortReq,
+        prompt_tokens: int,
+        cached_tokens: int,
+        reasoning_tokens: int,
+    ) -> None:
         finish_reason = abort.finished_reason or {
             "type": "abort",
             "message": abort.abort_message or "Abort in waiting queue",
@@ -1033,10 +1133,10 @@ class RustServer:
         header_cols = [
             [abort.rid],
             [finish_reason],
-            [len(req.origin_input_ids)],
+            [prompt_tokens],
             [0],
-            [req.cached_tokens],
-            [req.reasoning_tokens],
+            [cached_tokens],
+            [reasoning_tokens],
         ]
         header_cols += [[]] * _EXTRAS_HEADER_COLS
         header_cols += [
@@ -1088,9 +1188,11 @@ class RustServer:
             ``cached_tokens_split`` (by row: the request's cached tokens per
             cache tier, ``(device, host, storage)``, when the cache has more
             tiers than the device), for the whole frame, the attached
-            ``storage_backend``, and ``request_stats`` (by row: a finished
+            ``storage_backend``, ``request_stats`` (by row: a finished
             request's ``meta_info`` keys from scheduler state, which the
-            frontend reports as they are).
+            frontend reports as they are), and the element counts of the
+            requests' input candidate weights (``None`` for a request without
+            a selector).
           - ``data``: the raw little-endian numeric buffer: the token ids
             first, as the 8-byte ``array("q")`` bytes the scheduler already
             holds, then every logprob / hidden column as 4-byte elements
@@ -1115,6 +1217,8 @@ class RustServer:
             or payload.output_token_ids_logprobs_val
             or payload.input_token_ids_logprobs_val
             or payload.output_hidden_states
+            or payload.input_top_logprobs_val_flat
+            or payload.input_top_logprobs_weights
         )
 
         # Runs on the scheduler's CUDA-launch thread every decode step, so each
@@ -1176,6 +1280,17 @@ class RustServer:
                     "input_top_logprobs",
                     payload.input_top_logprobs_val or [],
                     payload.input_top_logprobs_idx or [],
+                    # Rows the scheduler assembled as arrays
+                    # (return_flat_raw_top_logprobs) go out as their bytes.
+                    flat=(
+                        None
+                        if payload.input_top_logprobs_val_flat is None
+                        else (
+                            payload.input_top_logprobs_val_flat,
+                            payload.input_top_logprobs_idx_flat,
+                            payload.input_top_logprobs_flat_null_prefix,
+                        )
+                    ),
                 ),
                 RaggedPairColumns(
                     "output_token_ids_logprobs",
@@ -1219,6 +1334,16 @@ class RustServer:
             assert len(header_cols) - extras_start == _EXTRAS_HEADER_COLS, (
                 "_EXTRAS_HEADER_COLS no longer matches the extras families"
             )
+            # An input candidate selector's weights: their header column comes
+            # last (below), their bytes after the extras'.
+            weights = OptionalArrayColumn(
+                "input_top_logprobs_weights", payload.input_top_logprobs_weights
+            )
+            weights.fill(batch_size)
+            weights_lens = weights.lens
+            data_cols += weights.data_cols()
+        else:
+            weights_lens = []
 
         # After the extras: the finished requests' weight-version spans (None
         # for the others), a multimodal model's media token counts, the
@@ -1249,6 +1374,7 @@ class RustServer:
             cached_tokens_split or [],
             storage_backend,
             stats,
+            weights_lens,
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
@@ -1258,8 +1384,8 @@ class RustServer:
             header_cols += trailing
 
         header = msgspec.msgpack.encode(header_cols)
-        # Pass the raw column list; the Rust side concatenates it into the frame
-        # with the GIL released.
+        # Pass the raw column list; the Rust side concatenates it into the frame,
+        # with the GIL released for a large one.
         if not self.server.push_decode_result_batch(header, data_cols):
             logger.warning(
                 "Rust egress closed; dropped batch of %d requests during shutdown",
