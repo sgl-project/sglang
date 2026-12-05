@@ -828,10 +828,29 @@ def resolve_shared_experts_config(
         num_fused = 0
     else:
         num_fused = count_fusable(hf_config)
+    from sglang.srt.eplb.moe_load_balancer_glue import (
+        get_configured_moe_load_balancer_pipeline,
+    )
+
+    # A speculative draft keeps the native routing path.
+    pipeline = (
+        None if is_draft_moe_model() else get_configured_moe_load_balancer_pipeline()
+    )
+    routes_shared = pipeline is not None and pipeline.capabilities.routes_shared_expert
+    if pipeline is not None:
+        from evenmoe.adapters.sglang import to_deployment_config
+
+        from sglang.srt.runtime_context import get_context
+
+        reason = pipeline.is_applicable(
+            to_deployment_config(get_context(), routes_shared_expert=num_fused == 1)
+        )
+        if reason is not None:
+            raise ValueError(reason)
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
-        use_waterfill=num_fused > 0 and get_exec().moe.enable_waterfill,
+        routed_by_load_balancer=num_fused > 0 and routes_shared,
     )
 
 

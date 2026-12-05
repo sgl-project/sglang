@@ -48,7 +48,8 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
         "speculative decoding other than DFLY": cfg.speculative_algorithm
         not in (None, "DFLY"),
         "DP attention": attn_dp_enabled_of(cfg),
-        "--moe-a2a-backend": cfg.moe_a2a_backend != "none" or cfg.enable_waterfill,
+        "--moe-a2a-backend": cfg.moe_a2a_backend != "none",
+        "--moe-load-balancer-algorithm": cfg.moe_load_balancer_algorithm is not None,
         "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
         "--enable-hisparse": cfg.enable_hisparse,
         "two-batch overlap": cfg.enable_two_batch_overlap,

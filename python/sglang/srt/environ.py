@@ -1761,9 +1761,6 @@ class Envs:
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
-    # Force dynamic Waterfill with runtime EP all-reduce instead of the default
-    # static local-batch path.
-    SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
     SGLANG_SAIL_DEEPEP_RECV_HOOK = EnvBool(True)
     # Toggle for MNNVL FABRIC support in SAIL DeepEP.
     SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED = EnvBool(True)

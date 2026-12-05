@@ -59,10 +59,8 @@ _SHAPES = (
     {"disaggregation_mode": "prefill"},
     {"enable_lora": True, "max_lora_rank": 16},
     {"kv_cache_dtype": "fp8_e4m3", "page_size": 64},
-    # A pass and a handler both decide this one: waterfill forces `deepep`
-    # and the ascend handler wants `none`. Without this shape nothing in
-    # the set reaches a field two writers disagree about.
-    {"enable_waterfill": True, "moe_a2a_backend": "none"},
+    # Exercise backend-driven EP resolution alongside the handler declarations.
+    {"moe_a2a_backend": "deepep", "tp_size": 2},
 )
 
 # Which converted fields the shapes above reach; the rest need a device or an

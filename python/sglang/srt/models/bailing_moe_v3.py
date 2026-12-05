@@ -999,7 +999,9 @@ class BailingMoE(nn.Module):
         self.topk.topk_config.shared_experts = SharedExpertsConfig(
             fusion_disabled=self.num_fused_shared_experts == 0,
             num_fused_shared_experts=self.num_fused_shared_experts,
-            use_waterfill=self.topk.topk_config.shared_experts.use_waterfill,
+            routed_by_load_balancer=(
+                self.topk.topk_config.shared_experts.routed_by_load_balancer
+            ),
         )
         self.topk.topk_config.top_k = (
             self.top_k + self.topk.topk_config.shared_experts.num_shared_topk_slots
