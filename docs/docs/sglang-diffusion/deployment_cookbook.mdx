@@ -101,6 +101,48 @@ The resolved public name follows `--served-model-name`, then `--model-id`, then 
 
 See [OpenAI API: Served model name](/docs/sglang-diffusion/api/openai_api#served-model-name) for discovery and retrieval examples.
 
+## Cold Start
+
+A fresh container starts with nothing compiled: kernels are built on first use, and Python compiles every module it imports. A worker that starts with every traffic burst pays both on every start, unless the results outlive the container on a volume mounted into every container. Neither needs a change to the image. On MiniMax-H3 on one B200, a fresh server reached its first denoising step 102 s after it started with neither kept, 72 s with the kernel caches kept, 89 s with the bytecode kept, and 60 s with both.
+
+### Compiled kernels
+
+JIT CUDA, Triton and CuTe kernels are built on first use and cached on disk, so the first request waits for the compiler before its first denoising step. A startup warmup moves that wait from the first request to the server start; it does not remove it. Keep the cache directories on the volume:
+
+```bash
+export SGLANG_CACHE_DIR=/cache/sglang
+export SGLANG_JIT_CACHE_DIR=/cache/sglang/jit
+export TRITON_CACHE_DIR=/cache/triton
+export TORCHINDUCTOR_CACHE_DIR=/cache/inductor
+```
+
+The first start compiles into the volume and later starts load from it. `SGLANG_CACHE_DIR` holds the CuTe objects (`cute_aot/`) and the CUDA driver's cache (`nv/`), and `SGLANG_JIT_CACHE_DIR` holds SGLang's JIT kernels. Name the Triton and Inductor caches outside `SGLANG_CACHE_DIR`: when they are left at SGLang's defaults, a diffusion worker points them at `SGLANG_DIFFUSION_CACHE_ROOT`, which also holds model overlays that belong next to the Hugging Face cache. See [Environment Variables](/docs/references/environment_variables).
+
+- Fill the caches with one start before others start from them. Starts that compile at the same time can leave the CUDA driver's cache incomplete, and later starts then compile those kernels again.
+- An entry is reused only where it was built for: the same GPU architecture, driver and installed packages. After an upgrade the first start compiles again; a miss compiles as before.
+- A configuration no earlier start has served (task, resolution, frame count) compiles on its first request.
+
+### Python bytecode
+
+The official images ship almost no bytecode (the build removes `__pycache__` to keep its layers small), so every new container compiles each module it imports, thousands for a diffusion server. Point Python at a directory on local disk, and keep one archive of it on the volume:
+
+```bash
+export PYTHONPYCACHEPREFIX=/tmp/pycache
+ARCHIVE=/cache/pycache-<image tag>.tar
+mkdir -p "$PYTHONPYCACHEPREFIX"
+if [ -f "$ARCHIVE" ]; then tar -xf "$ARCHIVE" -C "$PYTHONPYCACHEPREFIX"; fi
+sglang serve ...
+```
+
+When a start without an archive has served its first request, save what it compiled:
+
+```bash
+tmp=$(mktemp "$ARCHIVE.XXXXXX") && tar -cf "$tmp" -C "$PYTHONPYCACHEPREFIX" . && mv "$tmp" "$ARCHIVE"
+```
+
+- Use an archive only with the image it was built from. Python checks a bytecode file against its source's size and modification time, not its content, so name the archive after the image.
+- Keep an archive, not the directory: on a network volume each file's first open is a round trip. MiniMax-H3's archive is about 210 MB and usually unpacks in under a second.
+
 ## Performance Modes
 
 `--performance-mode` applies safe presets without overriding explicit offload, FSDP, or parallelism flags. `auto` is the default. Use `manual` when you need to keep performance-related server args under explicit user control. `--mode` is a short alias.
