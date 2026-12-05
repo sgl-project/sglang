@@ -53,12 +53,15 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_cache_compatibility,
     handle_int8_kv_cache_compatibility,
     handle_kv4_compatibility,
+    handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
     handle_platform_kv_cache_dtype_compatibility,
     validate_prefill_only_disable_kv_cache_args,
 )
 from sglang.srt.arg_groups.kv_shard_hook import (
     handle_kv_cache_sharding,
+    kv_shard_storage_backend_supported,
+    register_kv_shard_storage_backend,
     validate_kv_shard_attention_backend,
 )
 from sglang.srt.arg_groups.lora_hook import check_lora_server_args
@@ -203,6 +206,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         checkpoint="modelopt_fp4",
         arch="MuseSparkForConditionalGeneration",
         draft_arch="DFlash2DraftModel",
+        env_out=None,
         **options,
     ):
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -240,6 +244,8 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             ),
         ):
             apply_muse_spark_env_defaults(args)
+            if env_out is not None:
+                env_out.update(os.environ)
         return resolving_view(args)
 
     def test_nvfp4_hardware_defaults_and_explicit_overrides(self):
@@ -335,10 +341,56 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     ).speculative_draft_attention_backend
                 )
 
-    def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
-        """Omitted flags must reach later validators for both ModelOpt formats."""
+    def test_hopper_env_defaults_follow_the_kill_switch(self):
+        """The Hopper path's environment defaults apply only to Muse Spark on SM90
+        with its Hopper kernels on."""
+        for options, kernels, expected in (
+            ({"platform": "hopper"}, True, True),
+            ({"platform": "hopper"}, False, False),
+            ({"platform": "blackwell"}, True, False),
+            ({"platform": "hopper", "arch": "LlamaForCausalLM"}, True, False),
+        ):
+            env = {}
+            with (
+                self.subTest(options=options, kernels=kernels),
+                patch.dict(os.environ),
+                envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.override(kernels),
+            ):
+                os.environ.pop("SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH", None)
+                self.resolve(env_out=env, **options)
+                self.assertEqual(
+                    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH" in env, expected
+                )
+
+    def test_deterministic_inference_keeps_the_stock_hopper_path(self):
+        """The Hopper kernels choose kernels and KV splits by batch shape, so
+        deterministic inference (also implied by an RL on-policy target) turns
+        the whole Hopper path off."""
+        for options in (
+            {"enable_deterministic_inference": True},
+            {"rl_on_policy_target": "fsdp"},
+        ):
+            env = {}
+            with self.subTest(options=options):
+                self.resolve(platform="hopper", env_out=env, **options)
+                self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
+
+    @staticmethod
+    def _write_nvfp4_checkpoint(target, standalone_quant_config=False):
         from sglang.srt.configs.muse_spark import MuseSparkConfig
 
+        quant = {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}
+        config = MuseSparkConfig(architectures=["MuseSparkForConditionalGeneration"])
+        if not standalone_quant_config:
+            config.quantization_config = quant
+        config.save_pretrained(target)
+        if standalone_quant_config:
+            (target / "hf_quant_config.json").write_text(
+                json.dumps({"quantization": quant})
+            )
+
+    def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
+        """Omitted flags must reach later validators for both ModelOpt formats."""
         for platform in ("blackwell", "hopper"):
             for standalone_quant_config in (False, True):
                 with (
@@ -347,21 +399,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     patch.dict(os.environ),
                 ):
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
-                    quant = {
-                        "quant_method": "modelopt",
-                        "quant_algo": "NVFP4",
-                        "group_size": 16,
-                    }
-                    config = MuseSparkConfig(
-                        architectures=["MuseSparkForConditionalGeneration"]
-                    )
-                    if not standalone_quant_config:
-                        config.quantization_config = quant
-                    config.save_pretrained(target)
-                    if standalone_quant_config:
-                        (target / "hf_quant_config.json").write_text(
-                            json.dumps({"quantization": quant})
-                        )
+                    self._write_nvfp4_checkpoint(target, standalone_quant_config)
                     draft.mkdir()
                     (draft / "config.json").write_text(
                         json.dumps(
@@ -433,6 +471,39 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                         self.assertTrue(
                             envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get()
                         )
+
+    def test_expert_lora_takes_precedence_over_the_nvfp4_runner_default(self):
+        """Expert LoRA must claim auto before Muse Spark selects FlashInfer."""
+        with (
+            tempfile.TemporaryDirectory() as model,
+            patch.dict(os.environ),
+            override_platform(
+                is_cuda=True,
+                is_hip=False,
+                is_sm100=True,
+                is_sm90=False,
+                is_blackwell=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=183000,
+            ),
+        ):
+            self._write_nvfp4_checkpoint(Path(model))
+            args = ServerArgs(
+                model_path=model,
+                device="cuda",
+                tp_size=4,
+                ep_size=4,
+                enable_lora=True,
+                lora_backend="triton_v2",
+                max_lora_rank=16,
+                lora_target_modules=["gate_up_proj", "down_proj"],
+            )
+            args.resolve_once()
+            self.assertEqual(
+                resolution_result(args, "moe_runner_backend"), "lora_marlin"
+            )
 
     def test_megamoe_cli_distinguishes_auto_from_explicit_disable(self):
         parser = argparse.ArgumentParser()
@@ -661,6 +732,69 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             with self.subTest(device=device, pool=pool):
                 self._check_with_custom_mem_pool(device, pool)
+
+    def test_mlu_disables_custom_all_reduce_by_default(self):
+        """MLU must not enable unsupported Custom AllReduce by default."""
+        from sglang.srt.environ import envs
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+        from sglang.srt.platforms.mlu import MluSRTPlatform
+        from sglang.srt.runtime_context import get_exec, publish, reset_context
+
+        self.addCleanup(reset_context)
+        with (
+            tempfile.TemporaryDirectory() as model_path,
+            patch.dict(os.environ),
+            envs.SGLANG_USE_HND_KVCACHE.override(None),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=None,
+            ),
+        ):
+            envs.SGLANG_USE_HND_KVCACHE.clear()
+            Path(model_path, "config.json").write_text(
+                json.dumps(
+                    {"model_type": "llama", "architectures": ["LlamaForCausalLM"]}
+                )
+            )
+            cases = (
+                (
+                    "mlu",
+                    True,
+                    {
+                        "is_mlu": True,
+                        "is_cuda": False,
+                        "is_hip": False,
+                        "is_sail": False,
+                    },
+                    MluSRTPlatform(),
+                ),
+                (
+                    "cuda",
+                    False,
+                    {
+                        "is_mlu": False,
+                        "is_cuda": True,
+                        "is_hip": False,
+                        "is_sail": False,
+                    },
+                    CudaSRTPlatform(),
+                ),
+            )
+            for device, disabled, platform_facts, platform_obj in cases:
+                with (
+                    self.subTest(device=device),
+                    override_platform(**platform_facts),
+                    patch(
+                        "sglang.srt.arg_groups.model_override_base.current_platform",
+                        platform_obj,
+                    ),
+                    patch("sglang.srt.platforms.current_platform", platform_obj),
+                ):
+                    args = ServerArgs(
+                        model_path=model_path, device=device, random_seed=42
+                    )
+                    publish(args, role="scheduler")
+                    self.assertIs(get_exec().comm.disable_custom_all_reduce, disabled)
 
     def test_enable_w4a4_mxfp4_megamoe_preserves_legacy_deepgemm_env(self):
         deepgemm_env = {
@@ -1126,8 +1260,8 @@ class TestPrepareServerArgs(CustomTestCase):
             )
 
     def test_draft_moe_runner_backend_explicitness(self):
-        # The draft's NVFP4 MoE layers take their own answer under
-        # speculative_moe_backend_context: a draft backend the user passed is
+        # The draft's NVFP4 MoE layers take their own answer from the draft's
+        # resolved MoE choices: a draft backend the user passed is
         # explicit, an unset one inherits the target's only when it keeps the
         # target's backend.
         def resolve(**kwargs):
@@ -1831,6 +1965,52 @@ class TestPlatformKVCacheDtypeCompatibility(CustomTestCase):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
                 self._resolve(
                     out_of_tree=True, declared={_PLATFORM_KV_CACHE_DTYPE}, **overrides
+                )
+
+
+class TestMxfp8KVCacheCompatibility(CustomTestCase):
+    """MXFP8 KV cache: Blackwell for any model; SM90 only for Inkling 2, whose
+    decode kernel is the only SM90 reader of MXFP8 pages."""
+
+    @staticmethod
+    def _resolve(*, sm, arch, **overrides):
+        args = ServerArgs(model_path="dummy", kv_cache_dtype="mxfp8", **overrides)
+        hf = SimpleNamespace(architectures=[arch])
+        args._model_config = SimpleNamespace(hf_config=hf)
+        with override_platform(
+            is_cuda=True,
+            device_sm=sm,
+            is_sm90=sm == 90,
+            is_sm120=sm == 120,
+            is_blackwell=sm >= 100,
+        ):
+            handle_mxfp8_kv_cache_compatibility(args)
+
+    def test_sm90_accepts_only_inkling2(self):
+        for arch in (
+            "Inkling2ForConditionalGeneration",
+            "Inkling2LoopForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch):
+                self._resolve(sm=90, arch=arch)
+        with self.assertRaisesRegex(ValueError, "only Inkling 2"):
+            self._resolve(sm=90, arch="LlamaForCausalLM")
+
+    def test_blackwell_accepts_any_model_and_older_gpus_reject(self):
+        self._resolve(sm=100, arch="LlamaForCausalLM")
+        with self.assertRaisesRegex(ValueError, "requires an SM90"):
+            self._resolve(sm=80, arch="Inkling2ForConditionalGeneration")
+
+    def test_bf16_copy_path_rejects_unified_memory(self):
+        for sm in (90, 120):
+            with (
+                self.subTest(sm=sm),
+                self.assertRaisesRegex(ValueError, "--enable-unified-memory"),
+            ):
+                self._resolve(
+                    sm=sm,
+                    arch="Inkling2ForConditionalGeneration",
+                    enable_unified_memory=True,
                 )
 
 
@@ -3115,6 +3295,33 @@ class TestHiCacheArgs(CustomTestCase):
                 expected_decode_backend,
             )
 
+    def test_host_memory_mode_default_on_shared_memory_gpu(self):
+        """On a GPU that shares memory with the host, an unset mode resolves
+        to buffer_only with a small staging buffer when a storage backend is
+        set; an explicit mode or size, no backend, or a discrete GPU keeps
+        the given or default sizing."""
+        file = {"hicache_storage_backend": "file"}
+        cases = [
+            # (integrated, overrides, expected mode, expected hicache_size)
+            (True, file, "buffer_only", 4),
+            (True, dict(file, hicache_size=8), "buffer_only", 8),
+            (True, {}, "cache", 0),
+            (True, dict(file, hicache_host_memory_mode="cache"), "cache", 0),
+            (False, file, "cache", 0),
+        ]
+        for integrated, overrides, expected, expected_size in cases:
+            with self.subTest(integrated=integrated, overrides=overrides):
+                with override_platform(is_integrated_gpu=integrated):
+                    args = self._make_args(enable_hierarchical_cache=True, **overrides)
+                self.assertEqual(
+                    resolution_result(args, "hicache_host_memory_mode"), expected
+                )
+                self.assertEqual(
+                    resolution_result(args, "hicache_ratio"),
+                    1.2 if expected == "buffer_only" else 2.0,
+                )
+                self.assertEqual(resolution_result(args, "hicache_size"), expected_size)
+
     def test_buffer_only_accepts_both_tree_cores(self):
         for backend in ("python", "rust"):
             args = self._make_args(
@@ -3255,6 +3462,17 @@ class TestHiCacheArgs(CustomTestCase):
                 "expected_mem_layout": "page_first_direct",
             },
             {
+                "name": "kvcr_kernel_with_layer_first",
+                "overrides": {
+                    "enable_hierarchical_cache": True,
+                    "hicache_storage_backend": "kvcr",
+                    "hicache_io_backend": "kernel",
+                    "hicache_mem_layout": "layer_first",
+                },
+                "expected_io_backend": "kernel",
+                "expected_mem_layout": "page_first",
+            },
+            {
                 "name": "dcp_mooncake_layer_first",
                 "overrides": {
                     "enable_hierarchical_cache": True,
@@ -3341,6 +3559,28 @@ class TestHiCacheArgs(CustomTestCase):
                     expected_mem_layout=case["expected_mem_layout"],
                     expected_decode_backend=case.get("expected_decode_backend"),
                 )
+
+    def test_kvcr_rejects_decode_offload_with_decode_radix_cache(self):
+        # Each would build a KVCR store binding the same rank-local ports.
+        base = dict(
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="kvcr",
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_offload_kvcache=True,
+            disaggregation_decode_enable_radix_cache=True,
+        )
+        with self.assertRaisesRegex(ValueError, "decode radix cache"):
+            handle_hicache(self._make_args(**base))
+
+        # Accepted: offload without the decode radix cache, the radix cache
+        # without offload, and other backends with both.
+        for override in (
+            {"disaggregation_decode_enable_radix_cache": False},
+            {"disaggregation_decode_enable_offload_kvcache": False},
+            {"hicache_storage_backend": "mooncake"},
+        ):
+            with self.subTest(override=override):
+                handle_hicache(self._make_args(**{**base, **override}))
 
     def test_hicache_kernel_keeps_implicit_fa3_decode_backend(self):
         args = self._make_args(
@@ -3668,14 +3908,19 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
             self._check()
 
     def test_the_reader_rope_width_and_compute_dtype_are_required(self):
-        """The sparse attention reading the INT8 record takes a 64-wide RoPE
-        and a BF16 query: a NoPE DSA model or an FP16 run fails at startup,
-        not on the first forward."""
-        with override_platform(is_npu=True):
-            with self.assertRaisesRegex(ValueError, "qk_rope_head_dim=0"):
-                self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
+        """The packed readers accept RoPE0 and RoPE64 with a BF16 query."""
+        with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(False):
+            self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
+            with self.assertRaisesRegex(ValueError, "qk_rope_head_dim=32"):
+                self._check(qk_rope_head_dim=32)
             with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
                 self._check(dtype=torch.float16)
+
+    def test_rope0_requires_the_regular_int8_kv_writer(self):
+        with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(True):
+            self._check()
+            with self.assertRaisesRegex(ValueError, "SGLANG_NPU_USE_MLAPO"):
+                self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
 
     def test_mlapo_is_accepted(self):
         """MLAProlog writes the INT8 record; it checks the projection weights
@@ -4181,7 +4426,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
 
     def test_multimodal_arch_disables_prefill_breakable(self):
         args = self._handled_args(
-            architectures=["Qwen3VLForConditionalGeneration"],
+            architectures=["Qwen2_5_VLForConditionalGeneration"],
             is_multimodal=True,
             allowlisted=False,
         )
@@ -4206,19 +4451,19 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
             is_multimodal_breakable_cuda_graph_supported,
         )
 
-        self.assertTrue(
-            is_multimodal_breakable_cuda_graph_supported(
-                ["Qwen3_5MoeForConditionalGeneration"]
-            )
-        )
-        self.assertTrue(
-            is_multimodal_breakable_cuda_graph_supported(
-                ["Qwen3_5ForConditionalGeneration"]
-            )
-        )
+        for arch in (
+            "Qwen3_5MoeForConditionalGeneration",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3VLForConditionalGeneration",
+            "Qwen3VLMoeForConditionalGeneration",
+            "Gemma4ForConditionalGeneration",
+            "Gemma4UnifiedForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch):
+                self.assertTrue(is_multimodal_breakable_cuda_graph_supported([arch]))
         self.assertFalse(
             is_multimodal_breakable_cuda_graph_supported(
-                ["Qwen3VLForConditionalGeneration"]
+                ["Qwen2_5_VLForConditionalGeneration"]
             )
         )
 
@@ -5183,24 +5428,83 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "does not support --enable-hisparse"):
             handle_kv_cache_sharding(args)
 
-    def test_hicache_host_offload_is_accepted_but_not_storage(self):
-        args = self._rounding_args(raw_mem_fraction=0.8, resolved_mem_fraction=0.8)
-        args.enable_hierarchical_cache = True
-        with envs.SGLANG_DISAGG_STAGING_BUFFER.override(False):
-            handle_kv_cache_sharding(args, 80 * 1024)
+    def test_hicache_storage_allowlist(self):
+        self.assertTrue(kv_shard_storage_backend_supported("file"))
+        self.assertTrue(kv_shard_storage_backend_supported("mooncake"))
+        with (
+            patch(
+                "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
+                {"file", "mooncake"},
+            ),
+            envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
+        ):
+            register_kv_shard_storage_backend("dynamic")
+            for backend, key_scheme in (
+                (None, "rank-suffix"),
+                ("file", "unified"),
+                ("mooncake", "unified"),
+                ("dynamic", "rank-suffix"),
+            ):
+                with self.subTest(backend=backend):
+                    args = self._rounding_args(
+                        raw_mem_fraction=0.8, resolved_mem_fraction=0.8
+                    )
+                    args.enable_hierarchical_cache = True
+                    args.hicache_storage_backend = backend
+                    args.hicache_host_memory_mode = "cache"
+                    args.hicache_storage_key_scheme = key_scheme
+                    handle_kv_cache_sharding(args, 80 * 1024)
 
-        args = self._args(
-            enable_hierarchical_cache=True, hicache_storage_backend="file"
-        )
-        with self.assertRaisesRegex(ValueError, "not --hicache-storage-backend"):
-            handle_kv_cache_sharding(args)
+        for backend in ("dynamic", "fast_file"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    enable_hierarchical_cache=True, hicache_storage_backend=backend
+                )
+                with self.assertRaisesRegex(ValueError, backend):
+                    handle_kv_cache_sharding(args)
+
+    def test_hicache_native_storage_requires_unified_keys_and_cache_mode(self):
+        for backend in ("file", "mooncake"):
+            for host_mode, key_scheme, error in (
+                ("cache", "rank-suffix", "requires .*key-scheme unified"),
+                ("buffer_only", "unified", "requires .*host-memory-mode cache"),
+            ):
+                with self.subTest(
+                    backend=backend, host_mode=host_mode, key_scheme=key_scheme
+                ):
+                    args = self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_host_memory_mode=host_mode,
+                        hicache_storage_backend=backend,
+                        hicache_storage_key_scheme=key_scheme,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_kv_cache_sharding(args)
+
+    def test_hicache_native_storage_rejects_dsa(self):
+        for backend in ("file", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    enable_hierarchical_cache=True,
+                    hicache_host_memory_mode="cache",
+                    hicache_storage_backend=backend,
+                    hicache_storage_key_scheme="unified",
+                )
+                args._model_config.hf_config = SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+                with self.assertRaisesRegex(ValueError, "for DSA models"):
+                    handle_kv_cache_sharding(args)
 
     def test_incompatible_cache_tree_modes_are_rejected(self):
         cases = (
             ({"radix_cache_backend": "custom"}, "built-in UnifiedRadixCache"),
             (
-                {"enable_unified_cache_external_linker": True},
-                "does not support --enable-unified-cache-external-linker",
+                {
+                    "enable_unified_cache_external_linker": True,
+                    "unified_cache_external_linker_backend": "mori",
+                },
+                "supports only the Mooncake external linker",
             ),
             (
                 {"enable_streaming_session": True},
@@ -6019,9 +6323,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
         "enable_ssl_refresh": ["--enable-ssl-refresh"],
-        "allowed_media_domains": ["--allowed-media-domains", "example.com"],
-        "allow_private_media_hosts": ["--allow-private-media-hosts"],
-        "media_url_max_file_size_mb": ["--media-url-max-file-size-mb", "0"],
+        "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
         "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
@@ -6051,6 +6353,29 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         # `override` leaves the variable set when its body raises.
         with patch.dict(os.environ), envs.SGLANG_RUST_SERVER.override(rust_server):
             args.resolve_once()
+        return args
+
+    def test_media_policy_reaches_rust_server_config(self):
+        from sglang.srt.multimodal.media_io import (
+            configure_media_url_security,
+            media_url_security_config,
+        )
+        from sglang.srt.runtime_context import create_context
+
+        self.addCleanup(configure_media_url_security, *media_url_security_config())
+        args = self._resolve(
+            [
+                "--allowed-media-domains",
+                "Media.Example.com.",
+                "--allow-private-media-hosts",
+                "--media-url-max-file-size-mb",
+                "8",
+            ]
+        )
+        mm = create_context(args, role="test").config_bag("mm")
+        self.assertEqual(list(mm.allowed_media_domains), ["media.example.com"])
+        self.assertTrue(mm.allow_private_media_hosts)
+        self.assertEqual(mm.media_url_max_file_size_mb, 8)
 
     def test_every_unsupported_arg_is_refused_by_name(self):
         self.assertEqual(
@@ -6080,6 +6405,38 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                 self._resolve([])
             self._resolve([], rust_server=False)
 
+    def test_external_encoder_handoff_allows_language_only_on_the_rust_server(self):
+        with envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.override(True):
+            self._resolve(["--language-only"])
+            self._resolve(
+                ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
+            )
+            for flags, rust, error in (
+                ([], True, "requires --language-only"),
+                (["--language-only"], False, "requires --language-only"),
+                (["--language-only", "--pp-size", "2"], True, "PP=1"),
+                (["--language-only", "--dp-size", "2"], True, "one DP rank"),
+                (
+                    [
+                        "--language-only",
+                        "--encoder-transfer-backend",
+                        "zmq_to_tokenizer",
+                    ],
+                    True,
+                    "zmq_to_scheduler",
+                ),
+                (
+                    ["--language-only", "--enable-adaptive-dispatch-to-encoder"],
+                    True,
+                    "incompatible",
+                ),
+            ):
+                with (
+                    self.subTest(flags=flags, rust=rust),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._resolve(flags, rust_server=rust)
+
     def test_args_a_model_package_honors_are_not_refused(self):
         args = prepare_server_args(
             [
@@ -6096,6 +6453,13 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             ),
             ["--return-output-ids"],
         )
+
+    def test_empty_local_media_allowlist_is_refused_in_rust_server_mode(self):
+        with self.assertRaisesRegex(
+            ValueError, "does not support --allowed-local-media-paths:"
+        ):
+            self._resolve(["--allowed-local-media-paths"])
+        self._resolve(["--allowed-local-media-paths"], rust_server=False)
 
     def test_supported_and_default_valued_args_pass(self):
         self._resolve(
@@ -6127,8 +6491,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                 "--gc-warning-threshold-secs",
                 "1",
                 # Refused arguments at their default values.
-                "--media-url-max-file-size-mb",
-                "64",
                 "--tokenizer-mode",
                 "auto",
                 "--tokenizer-backend",

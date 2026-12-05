@@ -99,6 +99,40 @@ def _swap_peft_swiglu_fc1_lora_b(
     return torch.cat([gate, value], dim=0)
 
 
+def _swap_diffusers_flux3_norm_out_lora_b(
+    source_name: str, target_name: str, weight: torch.Tensor
+) -> torch.Tensor:
+    # diffusers' FLUX.3 norm_out emits [scale; shift], the native final-layer
+    # adaLN [shift; scale] (convert_flux3_transformer_checkpoint_to_diffusers).
+    if (
+        weight.dim() != 2
+        or not source_name.endswith("norm_out.linear.lora_B")
+        or not target_name.endswith("final_layer.image.adaLN_modulation.1.lora_B")
+    ):
+        return weight
+    scale, shift = weight.chunk(2, dim=0)
+    return torch.cat([shift, scale], dim=0)
+
+
+def resolve_lora_target_name(
+    param_names_mapping_fn, name: str, lora_target_names: set[str] | None
+) -> tuple[str, Any, Any]:
+    """Map a LoRA weight name onto a layer this DiT has.
+
+    A mapping may end on an alias the DiT lacks, e.g. split to_q/to_k/to_v
+    weights routed to a fused QKV layer that only quantized builds create; keep
+    the incoming name when that layer exists instead.
+    """
+    target = param_names_mapping_fn(name)
+    if (
+        lora_target_names
+        and target[0] not in lora_target_names
+        and name in lora_target_names
+    ):
+        return name, None, None
+    return target
+
+
 def stack_or_compose_fused_lora(
     a_list: list[torch.Tensor],
     b_list: list[torch.Tensor],
@@ -190,6 +224,7 @@ def map_lora_state_dict_to_dit(
     device: torch.device | str,
     *,
     section_out_sizes: Callable[[str], list[int] | None] | None = None,
+    lora_target_names: set[str] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Rename a normalized LoRA state dict to the DiT's LoRA layer names.
 
@@ -203,10 +238,13 @@ def map_lora_state_dict_to_dit(
     for name, weight in lora_state_dict.items():
         name = name.replace("diffusion_model.", "")
         name = name.removesuffix(".weight")
+        source_name = name
         # misc-format -> HF-format
         name, _, _ = lora_param_names_mapping_fn(name)
         # HF-format (LoRA) -> SGLang-dit-format
-        target_name, merge_index, num_params_to_merge = param_names_mapping_fn(name)
+        target_name, merge_index, num_params_to_merge = resolve_lora_target_name(
+            param_names_mapping_fn, name, lora_target_names
+        )
         # for fuse B(out_dim, r) @ A(r, in_dim) -> (N, out_dim, r) @ (N, r, in_dim)
         # see param mapping in HunyuanVideoArchConfig
         if merge_index is not None:
@@ -226,6 +264,7 @@ def map_lora_state_dict_to_dit(
                 continue
 
         weight = _swap_peft_swiglu_fc1_lora_b(name, target_name, weight)
+        weight = _swap_diffusers_flux3_norm_out_lora_b(source_name, target_name, weight)
         if target_name in new_adapter:
             raise ValueError(
                 f"Dit target weight name {target_name} already exists in the adapter"
@@ -1069,6 +1108,25 @@ class LoRAPipeline(ComposedPipelineBase):
             return bool(self.cur_adapter_name)
         return target in self.cur_adapter_name
 
+    def _lora_target_param_names(self) -> set[str] | None:
+        """LoRA weight names (`<layer>.lora_A/lora_B/alpha`) of the converted layers."""
+        layer_names = [
+            name
+            for attr in (
+                "lora_layers",
+                "lora_layers_transformer_2",
+                "lora_layers_critic",
+            )
+            for name in getattr(self, attr, None) or ()
+        ]
+        if not layer_names:
+            return None
+        return {
+            f"{layer}.{suffix}"
+            for layer in layer_names
+            for suffix in ("lora_A", "lora_B", "alpha")
+        }
+
     def load_lora_adapter(
         self,
         lora_path: str,
@@ -1087,14 +1145,28 @@ class LoRAPipeline(ComposedPipelineBase):
 
         # Only rank 0 downloads to avoid race conditions where other ranks
         # try to load incomplete downloads
+        download_error = None
         if rank == 0:
-            lora_local_path = maybe_download_lora(lora_path, weight_name=weight_name)
+            try:
+                lora_local_path = maybe_download_lora(
+                    lora_path, weight_name=weight_name
+                )
+            except Exception as e:
+                download_error = e
         else:
             lora_local_path = None
 
-        # Synchronize all ranks after download completes
+        # Synchronize all ranks after download completes. Share rank 0's
+        # failure so the other ranks raise too instead of waiting forever.
         if dist.is_initialized():
-            dist.barrier()
+            status = [None if download_error is None else repr(download_error)]
+            dist.broadcast_object_list(status, src=0)
+            if rank != 0 and status[0] is not None:
+                raise RuntimeError(
+                    f"Failed to download LoRA {lora_path} on rank 0: {status[0]}"
+                )
+        if download_error is not None:
+            raise download_error
 
         # Non-rank-0 workers now download (will hit cache since rank 0 completed)
         if rank != 0:
@@ -1119,9 +1191,13 @@ class LoRAPipeline(ComposedPipelineBase):
 
         config = self.server_args.pipeline_config.dit_config.arch_config
 
+        # Map onto the layers this DiT actually has: e.g. split Q/K/V LoRA
+        # weights stay split on a bf16 DiT but stack into a fused QKV layer.
+        lora_target_names = self._lora_target_param_names()
         param_names_mapping_fn = get_param_names_mapping(
             config.param_names_mapping
-            or self.modules["transformer"].param_names_mapping
+            or self.modules["transformer"].param_names_mapping,
+            valid_target_names=lora_target_names,
         )
         lora_param_names_mapping_fn = get_param_names_mapping(
             config.lora_param_names_mapping
@@ -1136,6 +1212,7 @@ class LoRAPipeline(ComposedPipelineBase):
             adapter_lora_alpha,
             self.device,
             section_out_sizes=self._fused_section_out_sizes,
+            lora_target_names=lora_target_names,
         )
         transformer = self.modules["transformer"]
         if isinstance(transformer, BaseDiT):
