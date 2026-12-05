@@ -3,18 +3,19 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 from sglang.srt.hardware_backend.npu import stream_management as sm  # noqa: E402
 
 
 class TestNpuStreamManagement(unittest.TestCase):
     def setUp(self):
-        sm.cmo_stream = None
-        sm.share_stream = None
-        sm.indexer_weight_stream = None
+        sm.clear_npu_streams_for_test()
+
+    def tearDown(self):
+        sm.clear_npu_streams_for_test()
 
     def test_share_stream_lifecycle(self):
         fake = MagicMock(name="share_stream")
@@ -54,6 +55,16 @@ class TestNpuStreamManagement(unittest.TestCase):
 
     def test_shared_expert_alias(self):
         self.assertIs(sm.shared_expert_on_independent_stream, sm.process_shared_expert)
+
+    def test_streams_live_on_runtime_context(self):
+        fake = MagicMock(name="share_stream")
+        sm.set_share_stream(fake)
+        from sglang.srt.runtime_context import get_context
+
+        self.assertIs(
+            get_context().resources.streams.get(sm._STREAM_SHARE),
+            fake,
+        )
 
 
 if __name__ == "__main__":
