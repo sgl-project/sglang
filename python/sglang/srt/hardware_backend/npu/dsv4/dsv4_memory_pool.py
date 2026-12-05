@@ -1194,7 +1194,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         exponents = (words.to(torch.int32) >> 7).to(torch.uint8)
         compact = torch.cat((raw[:, :512], exponents), dim=1)
         flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
-        flat[slots[valid]] = compact[valid]
+        # Boolean-indexed scatter lowers to aclnnNonzeroV2, which faults on
+        # aicore in the prefill-sized batch. Park invalid rows on the last
+        # (sink) row and use index_copy_ so no nonzero is emitted.
+        sink = flat.shape[0] - 1
+        safe_slots = torch.where(
+            valid, slots, torch.full_like(slots, sink)
+        ).clamp_(0, sink)
+        flat.index_copy_(0, safe_slots, compact)
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
