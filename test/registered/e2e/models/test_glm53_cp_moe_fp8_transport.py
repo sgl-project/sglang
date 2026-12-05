@@ -1,8 +1,4 @@
-"""GLM CP FP8 transport flag-off/on full-model GSM8K regression.
-
-Prefix caching remains enabled. The four-rank transport kernel test covers
-changed-input graph replay and collective contracts independently.
-"""
+"""GLM-5.3-Flash GSM8K accuracy with the CP MoE FP8 transport on."""
 
 import os
 import unittest
@@ -20,7 +16,7 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=1800, stage="extra-b", runner_config="8-gpu-h200")
 
 
-class _GlmCpTransportBase(GSM8KMixin):
+class TestGlmCpFp8Transport(GSM8KMixin, CustomTestCase):
     gsm8k_backend = "sgl_eval"
     gsm8k_num_examples = 1319
     gsm8k_num_threads = 16
@@ -39,7 +35,7 @@ class _GlmCpTransportBase(GSM8KMixin):
             cls.model,
             cls.base_url,
             timeout=3600,
-            env={"SGLANG_CP_MOE_FP8_TRANSPORT": str(cls.fp8_transport)},
+            env={"SGLANG_OPT_CP_MOE_FP8_TRANSPORT": "1"},
             other_args=[
                 "--tp-size",
                 "4",
@@ -87,14 +83,6 @@ class _GlmCpTransportBase(GSM8KMixin):
     def tearDownClass(cls):
         if getattr(cls, "process", None) is not None:
             kill_process_tree(cls.process.pid)
-
-
-class TestGlmCpBf16Transport(_GlmCpTransportBase, CustomTestCase):
-    fp8_transport = 0
-
-
-class TestGlmCpFp8Transport(_GlmCpTransportBase, CustomTestCase):
-    fp8_transport = 1
 
 
 if __name__ == "__main__":

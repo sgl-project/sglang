@@ -1792,9 +1792,10 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
-    # GLM interleaved CP: route/quantize local rows before gathering the FP8
-    # payload. Resolved once per model; unsupported layers retain BF16 transport.
-    SGLANG_CP_MOE_FP8_TRANSPORT = EnvBool(False)
+    # Interleaved attention-CP prefill: route and FP8-quantize each rank's MoE
+    # rows, then gather one packed payload instead of BF16 hidden states.
+    # Ineligible layers and batches keep the BF16 gather.
+    SGLANG_OPT_CP_MOE_FP8_TRANSPORT = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM Mega MoE

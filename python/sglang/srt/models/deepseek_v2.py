@@ -128,6 +128,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import (
     TopK,
+    TopKOutput,
     TopKOutputFormat,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
@@ -1226,6 +1227,34 @@ class DeepseekV2MoE(nn.Module):
             )
         return self._finalize_normal_output(final_hidden_states, None)
 
+    def forward_gathered_prequant(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+        pre_quant_input: Tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Shared and routed experts on rows routed and FP8-quantized before a
+        gather. ``hidden_states`` gives only the rows' shape and dtype; its
+        values are never read. ``pre_quant_input`` holds row-major scales."""
+        q, scale = pre_quant_input
+        # The shared expert's FP8 linears take column-major scales.
+        shared_scale = (
+            scale.t().contiguous().t() if self.shared_experts is not None else scale
+        )
+        shared_output = self._forward_shared_experts(
+            hidden_states, pre_quant_input=(q, shared_scale)
+        )
+        final_hidden_states = self.experts(
+            hidden_states, topk_output, pre_quant_input=pre_quant_input
+        )
+        final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+            self.experts,
+            final_hidden_states,
+            None if self._shared_expert_tp1 else shared_output,
+            self.routed_scaling_factor,
+        )
+        return self._finalize_normal_output(final_hidden_states, shared_output)
+
     def forward_normal_dual_stream(
         self,
         hidden_states: torch.Tensor,
@@ -1401,12 +1430,12 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
-    def _gate_and_topk(
+    def gate_and_topk(
         self,
         hidden_states: torch.Tensor,
-        gemm_output_zero_allocator: BumpAllocator,
-        input_ids_global: Optional[torch.Tensor],
-        use_vision_topk: bool,
+        gemm_output_zero_allocator: Optional[BumpAllocator] = None,
+        input_ids_global: Optional[torch.Tensor] = None,
+        use_vision_topk: bool = False,
     ):
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
@@ -1487,7 +1516,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             )
             if topk_output is None:
-                topk_output = self._gate_and_topk(
+                topk_output = self.gate_and_topk(
                     hidden_states,
                     gemm_output_zero_allocator,
                     input_ids_global,
@@ -1906,10 +1935,10 @@ class DeepseekV2MoE(nn.Module):
         """Eligibility of the separate shared/routed quantize-once feature."""
         if not envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
             return False, "env off"
-        eligible, reason = self._compute_routed_moe_prequant_enabled()
+        eligible, reason = self.compute_routed_moe_prequant_eligible()
         if not eligible:
             return eligible, reason
-        eligible, reason = self._compute_shared_moe_prequant_enabled()
+        eligible, reason = self.compute_shared_moe_prequant_eligible()
         if not eligible:
             return eligible, reason
         runner = self.experts.quant_method.runner
@@ -1919,7 +1948,7 @@ class DeepseekV2MoE(nn.Module):
             return False, "triton fused func unavailable"
         return True, "ok"
 
-    def _compute_shared_moe_prequant_enabled(self) -> Tuple[bool, str]:
+    def compute_shared_moe_prequant_eligible(self) -> Tuple[bool, str]:
         """Whether the separate shared expert can consume group-128 FP8."""
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
         from sglang.srt.layers.quantization.fp8_utils import (
@@ -1955,7 +1984,7 @@ class DeepseekV2MoE(nn.Module):
             return False, f"w8a8 linear backend {backend_name} unsupported"
         return True, "ok"
 
-    def _compute_routed_moe_prequant_enabled(self) -> Tuple[bool, str]:
+    def compute_routed_moe_prequant_eligible(self) -> Tuple[bool, str]:
         """Shared routed-side checks, independent of either feature's opt-in."""
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
         from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
@@ -1986,42 +2015,6 @@ class DeepseekV2MoE(nn.Module):
             return False, "apply_router_weight_on_input"
         if experts.w13_input_scale is not None:
             return False, "static w13 input scale"
-        return True, "ok"
-
-    def _compute_cp_moe_fp8_transport_enabled(self) -> Tuple[bool, str]:
-        """CP transport eligibility, separate from SGLANG_OPT_MOE_QUANT_ONCE."""
-        if (
-            self.is_nextn
-            or self.reduce_results
-            or self.moe_ep_size != 1
-            or getattr(self, "is_hash", False)
-            or self.gate.e_score_correction_bias_vl is not None
-            or get_exec().moe.enable_eplb
-        ):
-            return False, "CP transport requires a standard, unreduced EP=1 target MoE"
-        eligible, reason = self._compute_routed_moe_prequant_enabled()
-        if not eligible:
-            return eligible, reason
-        if self.num_fused_shared_experts != 1:
-            eligible, reason = self._compute_shared_moe_prequant_enabled()
-            if not eligible:
-                return eligible, reason
-        runner = self.experts.quant_method.runner
-        if runner.runner_backend.is_triton():
-            if runner.fused_func is None:
-                return False, "triton fused func unavailable"
-        elif runner.runner_backend.is_deep_gemm():
-            from sglang.srt.layers import deep_gemm_wrapper
-            from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
-
-            if (
-                torch.cuda.get_device_capability() != (9, 0)
-                or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-                or not deep_gemm_sm120.use_swizzle()
-            ):
-                return False, "CP DeepGEMM prequant requires SM90 and FP32 scales"
-        else:
-            return False, "CP transport requires triton or deep_gemm"
         return True, "ok"
 
     def _maybe_quant_moe_input_once(

@@ -30,11 +30,6 @@ from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
-from sglang.srt.layers.cp.moe_fp8_transport import (
-    CpMoeFp8Binding,
-    cp_moe_row_transport,
-    resolve_cp_moe_fp8_transport,
-)
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     PLAIN_RESIDUAL_OPS,
@@ -48,7 +43,6 @@ from sglang.srt.layers.layer_boundary import (
     get_attn_tp_context,
     is_dense_ffn_fully_dp,
 )
-from sglang.srt.layers.layer_boundary.contracts import ExitRows
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -104,6 +98,11 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     apply_mhc_post_pre_boundary,
     is_cross_layer_mhc_fusion_enabled,
+)
+from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
+    CpMoeFp8Bind,
+    cp_moe_fp8_row_transport,
+    cp_moe_fp8_transport_enabled,
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
@@ -897,20 +896,13 @@ class Glm5NextDecoderLayer(nn.Module):
                 ),
                 is_last_layer=terminal,
             ).residual_ops()
-        self.cp_moe_transport = (
-            CpMoeFp8Binding(self.mlp)
-            if cp_moe_fp8_transport
-            and isinstance(self.mlp, Glm5NextMoE)
-            and not is_nextn
-            else None
-        )
         attn, ffn = self.stage_facts(
             config,
             layer_id,
             is_nextn=is_nextn,
             mhc=mhc,
             cp_moe_fp8_transport=cp_moe_fp8_transport,
-            cp_moe_bind=self.cp_moe_transport,
+            moe=self.mlp,
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
@@ -934,18 +926,25 @@ class Glm5NextDecoderLayer(nn.Module):
         is_nextn=False,
         mhc=None,
         cp_moe_fp8_transport=False,
-        cp_moe_bind=None,
+        moe=None,
     ):
         """The attention and FFN stages the layer at ``layer_id`` declares:
         the model's shared declaration function (see make_layers), which the
         layer declares itself with. The config selects the residual: a plain
         one, or hyper-connection streams, read and updated by ``mhc``, the
         layer's own reads and updates of them; without it, the stages
-        declare what those do."""
+        declare what those do. ``moe`` is the layer's MoE, which binds the
+        CP MoE FP8 transport when ``cp_moe_fp8_transport`` applies."""
         if config.mhc:
             residual = MHCState.facts() if mhc is None else mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
+        sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
+        row_transport = None
+        if cp_moe_fp8_transport and sparse and not is_nextn:
+            row_transport = cp_moe_fp8_row_transport(
+                CpMoeFp8Bind(moe) if moe is not None else None
+            )
         return (
             declare_attn(
                 read=residual.attn_readout,
@@ -956,18 +955,13 @@ class Glm5NextDecoderLayer(nn.Module):
                 else SumGroup.ATTN_TP,
             ),
             declare_ffn(
-                sparse=cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn),
+                sparse=sparse,
                 next_layer_sparse=cls._is_layer_sparse(
                     config, layer_id + 1, is_nextn=False
                 ),
                 read=residual.ffn_readout,
                 update=residual.ffn_update,
-                row_transport=cp_moe_row_transport(cp_moe_bind)
-                if cp_moe_fp8_transport
-                and cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
-                and not is_nextn
-                else None,
-                exit_rows=ExitRows.ATTENTION if cp_moe_fp8_transport else None,
+                row_transport=row_transport,
             ),
         )
 
@@ -1127,15 +1121,12 @@ class Glm5NextDecoderLayer(nn.Module):
             )
             return self.ffn_boundary.finish(hidden_states, forward_batch), topk_indices
 
-        # The boundary already selected the batch variant and bound exactly
-        # one transport. Do not re-derive CP activity here.
-        if self.ffn_boundary.declaration.row_transport is not None:
-            invocation = self.ffn_boundary.transport_context(forward_batch)
+        if self.ffn_boundary.uses_row_transport(forward_batch):
+            transport = self.ffn_boundary.transport_context(forward_batch)
             with self.ffn_boundary.exit(forward_batch) as output:
-                hidden_states = invocation.forward(
-                    forward_batch, gemm_output_zero_allocator
+                hidden_states = output.finish(
+                    transport.forward(gemm_output_zero_allocator)
                 )
-                hidden_states = output.finish(hidden_states)
             return (hidden_states, topk_indices)
 
         if (
@@ -1244,9 +1235,7 @@ class Glm5NextModel(nn.Module):
             else None
         )
 
-        # Keep stack facts and live layers on one model-local decision. Draft
-        # layers constructed independently keep the default (disabled) path.
-        cp_moe_fp8_transport = resolve_cp_moe_fp8_transport()
+        cp_moe_fp8_transport = cp_moe_fp8_transport_enabled()
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm5NextDecoderLayer(

@@ -86,6 +86,7 @@ else:
 
 
 _masked_standard_layout_memory_budget_bytes: Optional[int] = None
+_masked_standard_layout_budget_is_all_rank = False
 
 
 @lru_cache(maxsize=1)
@@ -122,30 +123,34 @@ def copy_list_to_gpu_no_ce(arr: List[int]):
 
 def set_masked_standard_layout_memory_budget(
     available_memory_bytes: int,
+    all_rank: bool = False,
 ) -> int:
-    """Cache the masked-layout share of free non-static device memory."""
+    """Cache the masked-layout share of free non-static device memory.
+    ``all_rank`` marks a budget every rank computed from the same value."""
     global _masked_standard_layout_memory_budget_bytes
+    global _masked_standard_layout_budget_is_all_rank
     fraction = envs.SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION.get()
     if not 0.0 < fraction <= 1.0:
         raise ValueError(
             "SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION must be in (0, 1]"
         )
     _masked_standard_layout_memory_budget_bytes = int(available_memory_bytes * fraction)
+    _masked_standard_layout_budget_is_all_rank = all_rank
     return _masked_standard_layout_memory_budget_bytes
 
 
 def _estimate_masked_standard_layout_peak_bytes(
     runner_config: MoeRunnerConfig,
     quant_info: DeepGemmMoeQuantInfo,
-    hidden_states: torch.Tensor,
+    num_rows: int,
+    hidden_size: int,
 ) -> int:
-    padded_m = (hidden_states.shape[0] // 256 + 1) * 256
+    padded_m = (num_rows // 256 + 1) * 256
     activation_dtype = (
         torch.bfloat16
         if quant_info.w13_weight.dtype == torch.bfloat16
         else torch.float8_e4m3fn
     )
-    hidden_size = hidden_states.shape[1]
     gateup_size = quant_info.w13_weight.shape[1]
     gateup_row_bytes = gateup_size * torch.bfloat16.itemsize
     down_output_row_bytes = quant_info.w2_weight.shape[1] * torch.bfloat16.itemsize
@@ -203,11 +208,15 @@ def _masked_activation_unsupported_reason(
     return None
 
 
-def _should_use_masked_standard_layout(
+def _masked_standard_layout_choice(
     runner_config: MoeRunnerConfig,
     quant_info: DeepGemmMoeQuantInfo,
-    hidden_states: torch.Tensor,
-) -> bool:
+    num_rows: int,
+    hidden_size: int,
+    require_all_rank_budget: bool,
+) -> Optional[bool]:
+    """Whether the standard layout of ``num_rows`` rows is masked; None while
+    the auto policy has no budget (or no all-rank one, if required)."""
     # Preserve the Oakhaven WideEP escape hatch while adopting upstream's
     # memory-budget-based auto policy. CUDA graph capture remains masked.
     if (
@@ -235,27 +244,59 @@ def _should_use_masked_standard_layout(
         )
     if mode != "auto":
         return mode == "masked"
-
-    global _masked_standard_layout_memory_budget_bytes
-    if _masked_standard_layout_memory_budget_bytes is None:
-        # Serving sets an all-rank budget before capture. Direct eager callers
-        # fall back to this rank's free memory without querying inside capture.
-        # Import lazily to avoid a module-initialization cycle through
-        # runner_utils -> DeepEP -> MoE -> this module.
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_is_capture_mode,
-        )
-
-        if get_is_capture_mode():
-            return False
-        free_memory, _ = torch.cuda.mem_get_info(hidden_states.device)
-        set_masked_standard_layout_memory_budget(free_memory)
-
+    if _masked_standard_layout_memory_budget_bytes is None or (
+        require_all_rank_budget and not _masked_standard_layout_budget_is_all_rank
+    ):
+        return None
     return (
         _estimate_masked_standard_layout_peak_bytes(
-            runner_config, quant_info, hidden_states
+            runner_config, quant_info, num_rows, hidden_size
         )
         <= _masked_standard_layout_memory_budget_bytes
+    )
+
+
+def rank_uniform_masked_layout_choice(
+    runner_config: MoeRunnerConfig,
+    quant_info: DeepGemmMoeQuantInfo,
+    num_rows: int,
+    hidden_size: int,
+) -> Optional[bool]:
+    """Whether the standard layout of ``num_rows`` rows is masked, as every rank
+    decides it; None until the all-rank memory budget is set."""
+    return _masked_standard_layout_choice(
+        runner_config, quant_info, num_rows, hidden_size, True
+    )
+
+
+def _should_use_masked_standard_layout(
+    runner_config: MoeRunnerConfig,
+    quant_info: DeepGemmMoeQuantInfo,
+    hidden_states: torch.Tensor,
+) -> bool:
+    num_rows, hidden_size = hidden_states.shape[0], hidden_states.shape[1]
+    masked = _masked_standard_layout_choice(
+        runner_config, quant_info, num_rows, hidden_size, False
+    )
+    if masked is not None:
+        return masked
+    # Serving sets an all-rank budget before capture; a direct eager caller
+    # uses this rank's free memory, which is never queried inside capture.
+    # Import lazily to avoid a module-initialization cycle through
+    # runner_utils -> DeepEP -> MoE -> this module.
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
+
+    if get_is_capture_mode():
+        return False
+    free_memory, _ = torch.cuda.mem_get_info(hidden_states.device)
+    budget = set_masked_standard_layout_memory_budget(free_memory)
+    return (
+        _estimate_masked_standard_layout_peak_bytes(
+            runner_config, quant_info, num_rows, hidden_size
+        )
+        <= budget
     )
 
 
@@ -1228,7 +1269,7 @@ def pre_permute_standard_to_deep_gemm(
         expert_alignment=block_e,
         expert_start=expert_start,
     )
-    # Borrowed operands may still be consumed by a separate shared expert.
+    # A prequantized input is borrowed: a separate shared expert may still read it.
     if pre_quant is None and packed_input_source is not hidden_states:
         dispose_tensor(packed_input_source)
     if pre_quant is None and packed_input_source_scale is not None:

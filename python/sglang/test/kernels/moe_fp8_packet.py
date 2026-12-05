@@ -27,7 +27,6 @@ def unpack_reference(payload, hidden, topk):
     weights_end = scale_end + topk * 4
     q = payload[:, :hidden].contiguous().view(torch.float8_e4m3fn)
     scale = payload[:, hidden:scale_end].contiguous().view(torch.float32)
-    scale = scale.t().contiguous().t()
     weights = payload[:, scale_end:weights_end].contiguous().view(torch.float32)
     ids = (
         payload[:, weights_end : weights_end + topk * 4].contiguous().view(torch.int32)

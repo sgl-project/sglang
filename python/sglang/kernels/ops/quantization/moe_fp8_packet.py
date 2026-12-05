@@ -16,7 +16,6 @@ def _pack(
     W,
     I,
     P,
-    M,
     H: tl.constexpr,
     K: tl.constexpr,
     SS0,
@@ -151,7 +150,6 @@ def pack_moe_fp8(q, scale, weights, ids):
             weights,
             ids,
             payload,
-            m,
             hidden,
             topk,
             *scale.stride(),
@@ -162,12 +160,8 @@ def pack_moe_fp8(q, scale, weights, ids):
     return payload
 
 
-def unpack_moe_fp8(payload, hidden, topk, *, column_major_scales=True):
-    """Restore exact values, emitting the scale layout required by its consumer.
-
-    Column-major scales retain TMA row alignment. Compact routed DeepGEMM
-    consumes row-major scales directly, without an extra contiguous copy.
-    """
+def unpack_moe_fp8(payload, hidden, topk):
+    """Restore exact values, with row-major scales."""
     if (
         payload.ndim != 2
         or not payload.is_cuda
@@ -182,16 +176,7 @@ def unpack_moe_fp8(payload, hidden, topk, *, column_major_scales=True):
     if width != triton.cdiv(hidden + hidden // 128 * 4 + topk * 8, 16) * 16:
         raise ValueError("Payload width does not match hidden/topk")
     q = torch.empty((m, hidden), device=payload.device, dtype=torch.float8_e4m3fn)
-    if column_major_scales:
-        scale = torch.empty(
-            (hidden // 128, triton.cdiv(m, 4) * 4),
-            device=payload.device,
-            dtype=torch.float32,
-        ).t()[:m]
-    else:
-        scale = torch.empty(
-            (m, hidden // 128), device=payload.device, dtype=torch.float32
-        )
+    scale = torch.empty((m, hidden // 128), device=payload.device, dtype=torch.float32)
     weights = torch.empty((m, topk), device=payload.device, dtype=torch.float32)
     ids = torch.empty_like(weights, dtype=torch.int32)
     if m:
