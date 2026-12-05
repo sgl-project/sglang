@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "create_log_targets",
     "log_json",
+    "resolve_log_level",
     "configure_hf_hub_logger",
     "suppress_noisy_warnings",
     "filter_noisy_warnings",
@@ -224,6 +225,24 @@ def rank0_log(msg: str):
         logger.info(msg)
 
 
+_STANDARD_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+_LOG_LEVEL_ALIASES = {"WARN": "WARNING", "FATAL": "CRITICAL"}
+
+
+def resolve_log_level(log_level: str) -> int:
+    """Return the logging module level for a user-provided name.
+
+    Raises ValueError for values that are not a standard logging level.
+    """
+    name = _LOG_LEVEL_ALIASES.get(log_level.upper(), log_level.upper())
+    if name not in _STANDARD_LOG_LEVELS:
+        raise ValueError(
+            "log_level must be one of "
+            f"{', '.join(_STANDARD_LOG_LEVELS)}; got {log_level!r}."
+        )
+    return getattr(logging, name)
+
+
 def configure_logger(server_args, prefix: str = ""):
     if SGLANG_LOGGING_CONFIG_PATH := os.getenv("SGLANG_LOGGING_CONFIG_PATH"):
         if not os.path.exists(SGLANG_LOGGING_CONFIG_PATH):
@@ -240,7 +259,7 @@ def configure_logger(server_args, prefix: str = ""):
     logging.basicConfig(
         # Runs before publish, and for multimodal_gen's ServerArgs, which
         # never publishes these bags -- so the record, not the bag.
-        level=getattr(logging, server_args.log_level.upper()),
+        level=resolve_log_level(server_args.log_level),
         format=format,
         datefmt="%Y-%m-%d %H:%M:%S",
         force=True,
