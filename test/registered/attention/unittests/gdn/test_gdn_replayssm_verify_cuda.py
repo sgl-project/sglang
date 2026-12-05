@@ -364,5 +364,28 @@ def test_other_layouts_keep_the_triton_verify():
     assert not _supported(case, 4, ssm_state_indices=torch.cat([rows, rows[:1]]))
 
 
+def test_small_batches_stay_on_triton():
+    """Up to the threshold the backend leaves the verify to the Triton kernel."""
+    from sglang.srt.layers.attention.linear import gdn_backend
+
+    backend = gdn_backend.GDNAttnBackend.__new__(gdn_backend.GDNAttnBackend)
+    batch = gdn_backend._REPLAYSSM_VERIFY_TRITON_MAX_BATCH
+    assert not backend._replayssm_target_verify_cuda(
+        layer=None,
+        q=None,
+        k=None,
+        v=None,
+        a=None,
+        b=None,
+        out=None,
+        mamba_pool=None,
+        layer_cache=None,
+        cache_indices=torch.zeros(batch, dtype=torch.int32, device=DEVICE),
+        replay_indices=None,
+        query_start_loc=None,
+        draft_token_num=4,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

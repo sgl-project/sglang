@@ -204,13 +204,8 @@ SGL_DEVICE float sum8(float x) {
 
 // Named barriers: 1 operands staged, 2 tables of head j written, 3 and 4 table buffer of an even or odd head free,
 // 5 checkpoint product read from TMEM.
-SGL_DEVICE void unit_body(
-    const Params& p,
-    uint8_t* const smem,
-    const uint32_t t_base,
-    const int tid,
-    const int h,
-    const int n) {
+SGL_DEVICE void
+unit_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int tid, const int h, const int n) {
   using Lay = Layout;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -1147,9 +1142,8 @@ struct GdnReplaySSMVerify {
     };
     const DLDevice dev = device.unwrap();
     const dim3 grid(static_cast<uint32_t>(num_h), static_cast<uint32_t>(rows));
-    const bool sets =
-        kernel == 2 ||
-        (kernel == 0 && num_hv > num_h && num_h * rows <= static_cast<int64_t>(runtime::get_sm_count(dev.device_id)));
+    const bool sets = kernel == 2 || (kernel == 0 && num_hv > num_h &&
+                                      num_h * rows <= static_cast<int64_t>(runtime::get_sm_count(dev.device_id)));
     if (sets) {
       constexpr auto k = verify_kernel_sets<kUsePDL, 3>;
       runtime::init_per_device<runtime::details::Tag<k>>(dev, [] {

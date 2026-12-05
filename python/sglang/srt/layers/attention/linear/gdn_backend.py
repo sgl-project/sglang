@@ -76,6 +76,8 @@ from sglang.srt.utils.device import (
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
+# Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
+_REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 if not is_cpu():
@@ -2088,7 +2090,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         query_start_loc: torch.Tensor,
         draft_token_num: int,
     ) -> bool:
-        """Runs the SM100 CUDA verify into ``out``; returns False for other layouts."""
+        """Runs the SM100 CUDA verify into ``out``; returns False for other layouts and
+        for batches small enough that the Triton verify is faster."""
+        if cache_indices.shape[0] <= _REPLAYSSM_VERIFY_TRITON_MAX_BATCH:
+            return False
         from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
             gdn_replayssm_verify_cuda,
             gdn_replayssm_verify_cuda_supported,
