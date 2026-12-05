@@ -3,10 +3,12 @@
 ``EngramEmbedding._load_rows`` fills a host table (one copy per node, or one
 shard per rank) straight from the file that backs the loaded weight instead of
 copying from the safetensors mmap. The file is the one the weight is mapped
-from, found in ``/proc/self/maps``. The rows must be byte-identical to the
-copy for any row range. A weight that isn't an unmodified mapping of that file
-(a tensor update, a file replaced on disk, a written page), and a read that
-fails or ends early, must give exactly the copy.
+from, found in ``/proc/self/maps`` and checked by inode on the opened fd. The
+rows must be byte-identical to the copy for any row range. A weight that isn't
+an unmodified mapping of that file (a tensor update, a file replaced on disk,
+even between finding and opening it, a written page), and a read that fails or
+ends early, must give exactly the copy. A file truncated under the mapping must
+give a load error, never a fault in the copy.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -16,6 +18,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -148,11 +151,22 @@ class TestEngramHostTablePread(CustomTestCase):
             torch.equal(_bytes(emb.scale.data[lo:hi]), _bytes(scale[start:end]))
         )
 
+    def _backing(self, t):
+        """(st_ino, offset) of ``t``'s backing file, or None; closes the fd."""
+        found = engram._open_file_backing(t)
+        if found is None:
+            return None
+        fd, offset = found
+        try:
+            return os.fstat(fd).st_ino, offset
+        finally:
+            os.close(fd)
+
     def test_file_backing_offset(self):
         weight, scale = self._loaded()
         for t in (weight, weight[250:501], scale[ROWS - 1 :]):
-            path, offset = engram._file_backing(t)
-            self.assertEqual(os.path.realpath(path), os.path.realpath(self.path))
+            ino, offset = self._backing(t)
+            self.assertEqual(ino, os.stat(self.path).st_ino)
             with open(self.path, "rb") as f:
                 f.seek(offset)
                 raw = f.read(t.numel() * t.element_size())
@@ -185,9 +199,9 @@ class TestEngramHostTablePread(CustomTestCase):
         _write_checkpoint(path, {"w": weight})
         with safetensors.safe_open(path, framework="pt", device="cpu") as f:
             loaded = f.get_tensor("w")
-        found = engram._file_backing(loaded[100:200])
+        found = self._backing(loaded[100:200])
         self.assertIsNotNone(found)
-        self.assertEqual(os.path.realpath(found[0]), os.path.realpath(path))
+        self.assertEqual(found[0], os.stat(path).st_ino)
 
     def test_in_memory_tensor_copies(self):
         # A tensor update, or a loader that read the file into memory.
@@ -199,6 +213,12 @@ class TestEngramHostTablePread(CustomTestCase):
         # A disk update: a new checkpoint lands at the path after the old one
         # was mapped. The rows are the mapped (loaded) ones, never the new file's.
         weight, scale = self._loaded()
+        os.replace(self._write_new_checkpoint(), self.path)
+        emb = _embedding(7, 100, 400, EngramReplication.PER_NODE)
+        self._load(emb, weight, scale, expect_pread=False)
+        self._assert_rows(emb, 100, 500)
+
+    def _write_new_checkpoint(self):
         new_w, new_s = _tables(seed=1)
         other = os.path.join(self.dir.name, "new.safetensors")
         _write_checkpoint(
@@ -209,10 +229,46 @@ class TestEngramHostTablePread(CustomTestCase):
                 "layers.7.engram.embed.scale": new_s,
             },
         )
-        os.replace(other, self.path)
+        return other
+
+    def test_file_replaced_before_open_copies(self):
+        # The new file lands at the path after /proc/self/maps is read but just
+        # before the path is opened: the fd's inode is checked, not the path's.
+        weight, scale = self._loaded()
+        other = self._write_new_checkpoint()
+        real_open = os.open
+
+        def open_after_replace(path, *args):
+            if os.path.exists(other):
+                os.replace(other, self.path)
+            return real_open(path, *args)
+
         emb = _embedding(7, 100, 400, EngramReplication.PER_NODE)
-        self._load(emb, weight, scale, expect_pread=False)
+        with patch.object(engram.os, "open", side_effect=open_after_replace):
+            self._load(emb, weight, scale, expect_pread=False)
+        self.assertFalse(os.path.exists(other))
         self._assert_rows(emb, 100, 500)
+
+    def _truncated_load(self, when):
+        # Run in a fresh interpreter, so a fault (SIGBUS) fails the test instead
+        # of killing the test process.
+        out = subprocess.run(
+            [sys.executable, __file__, "--truncated", when, self.path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+
+    def test_truncated_file_raises(self):
+        # Truncated under the mapping before the load: reading the missing pages
+        # through the mapping would fault, so it must be a load error.
+        self._truncated_load("before")
+
+    def test_truncated_during_read_raises(self):
+        # Truncated while preadv runs: the short read must not fall back to the
+        # copy, which would fault on the missing pages.
+        self._truncated_load("during")
 
     def test_written_mapping_copies(self):
         # A written (copy-on-write) page no longer matches the file.
@@ -228,7 +284,7 @@ class TestEngramHostTablePread(CustomTestCase):
         self.assertTrue(torch.equal(_bytes(emb.weight.data), _bytes(weight)))
         # The check covers the tensor's own pages: the scale, on other pages of
         # the same mapping, still reads from the file.
-        self.assertIsNotNone(engram._file_backing(scale))
+        self.assertIsNotNone(self._backing(scale))
 
     def test_short_read_falls_back_to_copy(self):
         weight, scale = self._loaded()
@@ -255,5 +311,33 @@ class TestEngramHostTablePread(CustomTestCase):
         self.assertFalse(emb._read_host_rows(emb.weight, weight, dst))
 
 
+def _truncated_child(when, path):
+    """Load the mapped weight with the file truncated before or during preadv.
+    Exits 0 on the load error, 1 if the load passed, or dies by SIGBUS."""
+    weight = _mapped(path)["layers.7.engram.embed.weight"]
+    real, calls = os.preadv, []
+
+    def preadv(fd, buffers, offset):
+        calls.append(offset)
+        if len(calls) == 2:
+            os.truncate(path, 4096)
+        return real(fd, buffers, offset)
+
+    if when == "before":
+        os.truncate(path, 4096)
+    emb = _embedding(7, 0, ROWS, EngramReplication.PER_NODE)
+    try:
+        with patch.object(engram, "_PREAD_CHUNK_BYTES", 4099), patch.object(
+            engram.os, "preadv", side_effect=preadv
+        ):
+            emb._load_rows(emb.weight, weight)
+    except RuntimeError as e:
+        print(e)
+        sys.exit(0 if "truncated" in str(e) else 2)
+    sys.exit(1)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--truncated"]:
+        _truncated_child(*sys.argv[2:4])
     unittest.main()

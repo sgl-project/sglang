@@ -679,15 +679,18 @@ def _pages_unwritten(lo: int, hi: int) -> bool:
     return True
 
 
-def _file_backing(t: torch.Tensor) -> Optional[tuple[str, int]]:
-    """(path, byte offset) of the file whose mapping holds the contiguous CPU
-    tensor ``t`` unchanged, or None.
+def _open_file_backing(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    """(fd, byte offset) of the file whose mapping holds the contiguous CPU
+    tensor ``t`` unchanged, or None. The caller closes the fd.
 
     safetensors' ``safe_open`` maps the whole file privately and slices its
     tensors from that mapping, so the mapping names the exact file behind a
-    loaded weight. None when ``t`` is not in a file mapping (a tensor update, a
-    loader that read the file into memory), when a page under ``t`` has been
-    written (copy-on-write), or when the path no longer names the mapped file."""
+    loaded weight. The path is opened once and the fd is checked with ``fstat``
+    against the mapping's device and inode, so reads through it come from the
+    mapped file even if another file is moved to the path. None when ``t`` is
+    not in a file mapping (a tensor update, a loader that read the file into
+    memory), when a page under ``t`` has been written (copy-on-write), or when
+    the path no longer names the mapped file."""
     if t.device.type != "cpu" or not t.is_contiguous() or t.numel() == 0:
         return None
     lo = t.data_ptr()
@@ -720,38 +723,50 @@ def _file_backing(t: torch.Tensor) -> Optional[tuple[str, int]]:
             return None
     if first[4] == 0 or any(r[3:6] != first[3:6] for r in regions):
         return None
-    path = first[5]
     try:
-        st = os.stat(path)
-        if (st.st_ino, os.major(st.st_dev), os.minor(st.st_dev)) != (
-            first[4],
-            *first[3],
-        ) or not _pages_unwritten(lo, hi):
-            return None
+        fd = os.open(first[5], os.O_RDONLY)
     except OSError:
         return None
-    return path, first[2] + (lo - first[0])
+    try:
+        st = os.fstat(fd)
+        if (st.st_ino, os.major(st.st_dev), os.minor(st.st_dev)) == (
+            first[4],
+            *first[3],
+        ) and _pages_unwritten(lo, hi):
+            return fd, first[2] + (lo - first[0])
+    except OSError:
+        pass
+    os.close(fd)
+    return None
 
 
-def _pread_into(path: str, offset: int, dst: torch.Tensor) -> None:
-    """Fill the contiguous host tensor ``dst`` from ``path`` at ``offset`` with
+def _pread_into(fd: int, offset: int, dst: torch.Tensor) -> None:
+    """Fill the contiguous host tensor ``dst`` from ``fd`` at ``offset`` with
     parallel preadv, without faulting the file in through an mmap."""
     view = memoryview(dst.view(-1).view(torch.uint8).numpy())
-    fd = os.open(path, os.O_RDONLY)
-    try:
 
-        def read(start: int) -> None:
-            done, end = start, min(start + _PREAD_CHUNK_BYTES, len(view))
-            while done < end:
-                n = os.preadv(fd, [view[done:end]], offset + done)
-                if n == 0:
-                    raise EOFError(f"short read: {path} at {offset + done}")
-                done += n
+    def read(start: int) -> None:
+        done, end = start, min(start + _PREAD_CHUNK_BYTES, len(view))
+        while done < end:
+            n = os.preadv(fd, [view[done:end]], offset + done)
+            if n == 0:
+                raise EOFError(f"short read at byte {offset + done}")
+            done += n
 
-        with ThreadPoolExecutor(_PREAD_THREADS) as pool:
-            list(pool.map(read, range(0, len(view), _PREAD_CHUNK_BYTES)))
-    finally:
-        os.close(fd)
+    with ThreadPoolExecutor(_PREAD_THREADS) as pool:
+        list(pool.map(read, range(0, len(view), _PREAD_CHUNK_BYTES)))
+
+
+def _check_covers(fd: int, end: int, name: str) -> None:
+    """Raise if the file behind ``fd`` no longer reaches byte ``end``: its
+    mapping would then fault (SIGBUS) on the missing pages, so neither preadv
+    nor a copy from the mapping can load the rows."""
+    size = os.fstat(fd).st_size
+    if size < end:
+        raise RuntimeError(
+            f"engram {name}: the checkpoint file is {size} bytes, but these rows "
+            f"end at byte {end}. Was it truncated during the load?"
+        )
 
 
 _page_cache_dropped = False
@@ -1579,23 +1594,33 @@ class EngramEmbedding(nn.Module):
         minutes for two 94 GiB tables on a network filesystem). Returns False
         when ``src`` isn't an unmodified file mapping whose bytes can be read as
         they are, or when the read fails or ends early; the caller then copies
-        all of ``src``, including rows a failed read already wrote."""
+        all of ``src``, including rows a failed read already wrote. Raises when
+        the file no longer covers the rows (truncated), before and after the
+        read, since a copy from the mapping would fault there."""
         if src.dtype != dst.dtype or src.shape != dst.shape or not dst.is_contiguous():
             return False
         if dst.numel() == 0:
             return True
-        found = _file_backing(src)
+        found = _open_file_backing(src)
         if found is None:
             return False
-        path, offset = found
+        fd, offset = found
         kind = "weight" if param is self.weight else "scale"
         name = f"layers.{self.layer_id}.engram.embed.{kind}"
+        end = offset + dst.nbytes
         start = time.perf_counter()
         try:
-            _pread_into(path, offset, dst)
-        except (OSError, EOFError) as e:
-            logger.warning("engram %s: preadv failed (%s), copying instead", name, e)
-            return False
+            _check_covers(fd, end, name)
+            try:
+                _pread_into(fd, offset, dst)
+            except (OSError, EOFError) as e:
+                _check_covers(fd, end, name)
+                logger.warning(
+                    "engram %s: preadv failed (%s), copying instead", name, e
+                )
+                return False
+        finally:
+            os.close(fd)
         logger.info(
             "engram %s: %.1f GiB read in %.1f s",
             name,
