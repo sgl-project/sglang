@@ -240,3 +240,15 @@ register_kernel(
         ),
     )
 )
+# E4M3 rows with one FP32 scale per (token, head), grouped by rank for a Ulysses
+# all-to-all (multimodal_gen's FP8 exchange).
+for _fn in ("quantize_records", "dequantize_records"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.ulysses_fp8_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
