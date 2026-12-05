@@ -150,9 +150,8 @@ def resolve_role_shared_experts(
     from sglang.srt.model_loader.loader import resolve_model_shared_experts
     from sglang.srt.runtime_context import get_device, get_model, get_spec
 
-    load_format = (
-        get_spec().speculative_draft_load_format if role is ModelRole.DRAFT else None
-    )
+    is_draft_worker = role is ModelRole.DRAFT
+    load_format = get_spec().speculative_draft_load_format if is_draft_worker else None
     # The runner builds the model in the dtype this device supports; its quant
     # config is validated against that dtype, so resolve with the same one.
     runner_dtype = legacy_gpu_dtype(get_device().device)
@@ -161,7 +160,10 @@ def resolve_role_shared_experts(
         model_config.dtype = runner_dtype
     with get_model().override(moe_backends=moe_backends):
         return resolve_model_shared_experts(
-            model_config, build_model_selection_load_config(load_format)
+            model_config,
+            build_model_selection_load_config(
+                load_format, is_draft_worker=is_draft_worker
+            ),
         )
 
 
