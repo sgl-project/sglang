@@ -22,10 +22,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.srt.distributed import (
-    divide,
-)
+from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -37,10 +36,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel, publish_role
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_xpu,
@@ -54,7 +53,24 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+
+
+# The jit act-and-mul kernel requires the per-rank hidden size to be a
+# multiple of the vector width (kMaxVecBytes/dtype: 32B on SM100+, else 16B --
+# RuntimeCheck "hidden size must be divisible by vector size" in
+# kernels/jit/csrc/elementwise/activation.cuh). Route unaligned shapes to the
+# sgl_kernel implementation (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at
+# tp8, 1368 % 16 != 0).
+_jit_act_max_vec_bytes: Optional[int] = None
+
+
+def _jit_act_supported(out: torch.Tensor) -> bool:
+    global _jit_act_max_vec_bytes
+    if _jit_act_max_vec_bytes is None:
+        _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
+    return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
+
 
 if _is_cuda:
     from sgl_kernel import gelu_and_mul as _sgl_gelu_and_mul
@@ -73,21 +89,6 @@ if _is_cuda:
     from sglang.kernels.ops.activation.activation import (
         silu_and_mul as _jit_silu_and_mul,
     )
-
-    # The jit act-and-mul kernel requires the per-rank hidden size to be a
-    # multiple of the vector width (kMaxVecBytes/dtype: 32B on SM100+, else 16B --
-    # RuntimeCheck "hidden size must be divisible by vector size" in
-    # kernels/jit/csrc/elementwise/activation.cuh). Route unaligned shapes to the
-    # sgl_kernel implementation (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at
-    # tp8, 1368 % 16 != 0).
-    _jit_act_max_vec_bytes: Optional[int] = None
-
-    def _jit_act_supported(out: torch.Tensor) -> bool:
-        global _jit_act_max_vec_bytes
-        if _jit_act_max_vec_bytes is None:
-            major, _ = torch.cuda.get_device_capability()
-            _jit_act_max_vec_bytes = 32 if major >= 10 else 16
-        return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
 
     def _act_and_mul(jit_fn, sgl_fn, input: torch.Tensor, out=None) -> torch.Tensor:
         if out is None:
@@ -121,8 +122,12 @@ elif _is_musa:
 if _use_aiter:
     from aiter import silu_and_mul as _aiter_silu_and_mul
 
-if is_npu():
-    import torch_npu
+
+if _is_npu:
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
+
+if is_mlu():
+    import torch_mlu_ops
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +169,7 @@ class SiluAndMul(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch_npu.npu_swiglu(x)
+        out = npu_activation_ops.swiglu(x)
         return out
 
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
@@ -182,6 +187,16 @@ class SiluAndMul(BaseFusedOp):
             # XXX (MUSA): nn.SwishGLU seems to have better performance than silu_and_mul on MUSA, we can switch to it for now. We can consider implementing a silu_and_mul kernel for MUSA in the future if needed.
             self._musa_swish_glu = nn.SwishGLU()
         return self._musa_swish_glu(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return torch_mlu_ops.active(input=x, act_mode="silu", is_gated=True)
+        return self.forward_native(x)
 
 
 class SituAndMul(BaseFusedOp):
@@ -218,6 +233,23 @@ class SituAndMul(BaseFusedOp):
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward_native(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return torch_mlu_ops.active(
+                input=x,
+                act_mode="situ",
+                is_gated=True,
+                active_coef=self.beta,
+                linear_beta=self.linear_beta,
+            )
+        else:
+            return self.forward_native(x)
 
 
 class GeluAndMul(BaseFusedOp):
@@ -258,13 +290,31 @@ class GeluAndMul(BaseFusedOp):
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
             return self.forward_native(x)
-        y_npu, gelu_npu = torch_npu.npu_geglu(
+        y_npu, gelu_npu = npu_activation_ops.geglu(
             x,
             dim=-1,
             approximate=1 if self.approximate == "tanh" else 0,
             activate_left=True,
         )
         return y_npu
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and self.approximate in ("none", "tanh")
+            and (x.dtype != torch.float32 or self.approximate != "none")
+        ):
+            return torch_mlu_ops.active(
+                input=x,
+                act_mode="gelu",
+                is_gated=True,
+                gelu_approximate=self.approximate,
+            )
+        else:
+            return self.forward_native(x)
 
 
 class NewGELU(BaseFusedOp):
@@ -275,6 +325,21 @@ class NewGELU(BaseFusedOp):
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         # TODO: Implement the CUDA kernel for NewGELU in sgl-kernel
         return self.forward_native(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            return torch_mlu_ops.active(
+                input=x,
+                act_mode="gelu",
+                is_gated=False,
+                gelu_approximate="tanh",
+            )
+        else:
+            return self.forward_native(x)
 
 
 class ReLU2(BaseFusedOp):
@@ -308,7 +373,17 @@ class QuickGELU(BaseFusedOp):
         return out
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        return torch_npu.npu_fast_gelu(x)
+        return npu_activation_ops.fast_gelu(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return torch_mlu_ops.active(input=x, act_mode="quick_gelu", is_gated=False)
+        else:
+            return self.forward_native(x)
 
 
 class XIELU(BaseFusedOp):
