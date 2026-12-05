@@ -582,7 +582,7 @@ def assign_extend_cache_locs_uniform(
         tl.store(draft_seq_lens_out + pid, kv_start)
     if draft_req_pool_out is not None:
         tl.store(draft_req_pool_out + pid, req_idx)
-    if anchor_out is not None and draft_mask_token_id < 0:
+    if anchor_out is not None and (draft_q_len <= 0 or draft_mask_token_id < 0):
         tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
 
     offs = tl.arange(0, BLOCK_SIZE)
@@ -699,6 +699,16 @@ def assign_extend_cache_locs_uniform_func(
                 draft_cache_loc_out.is_contiguous()
                 and draft_cache_loc_out.numel() >= batch_size * draft_q_len
             )
+    if draft_seq_lens_out is not None:
+        assert (
+            draft_seq_lens_out.is_contiguous()
+            and draft_seq_lens_out.numel() >= batch_size
+        )
+    if draft_req_pool_out is not None:
+        assert (
+            draft_req_pool_out.is_contiguous()
+            and draft_req_pool_out.numel() >= batch_size
+        )
     if _is_cuda or _is_hip or _is_musa or _is_xpu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
@@ -753,23 +763,24 @@ def assign_extend_cache_locs_uniform_func(
         device=device,
     )
     if draft_q_len > 0:
+        draft_nt = batch_size * draft_q_len
         if draft_positions_out is not None:
-            draft_positions_out.copy_(
+            draft_positions_out.reshape(-1)[:draft_nt].copy_(
                 (
                     start_offset.to(torch.int64).view(-1, 1)
                     + torch.arange(draft_q_len, device=start_offset.device)
                 ).reshape(-1)
             )
         if draft_cache_loc_out is not None:
-            draft_cache_loc_out.copy_(
+            draft_cache_loc_out.reshape(-1)[:draft_nt].copy_(
                 out_cache_loc.view(batch_size, draft_token_num)[
                     :, :draft_q_len
                 ].reshape(-1)
             )
     if draft_seq_lens_out is not None:
-        draft_seq_lens_out.copy_(start_offset)
+        draft_seq_lens_out.reshape(-1)[:batch_size].copy_(start_offset)
     if draft_req_pool_out is not None:
-        draft_req_pool_out.copy_(req_pool_indices)
+        draft_req_pool_out.reshape(-1)[:batch_size].copy_(req_pool_indices)
     return out_cache_loc
 
 
