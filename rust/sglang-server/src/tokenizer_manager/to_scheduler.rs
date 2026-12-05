@@ -601,15 +601,22 @@ impl Intake {
             RequestKind::Generate(g) if g.already_tokenized() => {
                 // Final here, and before the buffers take them.
                 g.report_prompt_token_ids();
-                g.encode_header()
-                    .map(|header| (header, g.take_buffers(), g.dispatch_finish_time.clone()))
+                let input_tokens = g.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+                g.encode_header().map(|header| {
+                    (
+                        header,
+                        g.take_buffers(),
+                        input_tokens,
+                        g.dispatch_finish_time.clone(),
+                    )
+                })
             }
             RequestKind::Generate(_) => Err(Error::Tokenize("empty input_ids".into())),
             _ => Err(Error::Internal(
                 "non-generate request reached push_to_channel".into(),
             )),
         };
-        let (header, buffers, dispatch_finish_time) = match serialized {
+        let (header, buffers, input_tokens, dispatch_finish_time) = match serialized {
             Ok(v) => v,
             Err(e) => {
                 self.fail(&mut req, e, true); // on the push path: registered
@@ -622,7 +629,7 @@ impl Intake {
         dispatch_finish_time.set_now();
         if !self
             .to_scheduler_tx
-            .try_push(SchedulerRequest { header, buffers })
+            .try_push_generation(SchedulerRequest { header, buffers }, input_tokens)
         {
             dispatch_finish_time.clear();
             self.fail(&mut req, Error::QueueFull(QueueStage::Scheduler), true); // registered
