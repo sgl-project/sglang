@@ -105,6 +105,7 @@ class TestValidateInputLength(CustomTestCase):
                 has_noncausal_attention=False,
                 is_encoder_decoder=False,
                 is_generation=True,
+                hf_config=SimpleNamespace(architectures=["Qwen2ForCausalLM"]),
             )
             for k, v in overrides.items():
                 setattr(cfg, k, v)

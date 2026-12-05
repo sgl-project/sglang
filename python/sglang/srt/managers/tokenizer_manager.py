@@ -66,6 +66,7 @@ from sglang.srt.beam_search.output import (
 from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
+    is_minimax_sparse,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
@@ -1922,6 +1923,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 "bidir_prefix_len requires a causal decoder generation model "
                 "without --dllm-algorithm."
+            )
+        if is_minimax_sparse(self.model_config.hf_config):
+            # Sparse layers run their own prefill kernel, which takes no block boundary.
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with MiniMax sparse attention."
             )
         if SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
