@@ -300,6 +300,7 @@ impl Preprocessor {
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
+        strict_lowering: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -327,6 +328,9 @@ impl Preprocessor {
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        if let (true, Err(reason)) = (strict_lowering, &lowered) {
+            return Err(ApiError::OpenAiLowering(reason));
+        }
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.

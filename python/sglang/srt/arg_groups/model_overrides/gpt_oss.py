@@ -69,10 +69,10 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
                 "enabling FlashInfer CUTLASS MXFP4 MOE kernel."
             )
         elif get_platform().is_sm90 and is_mxfp4_quant_format:
-            overrides["moe_runner_backend"] = "flashinfer_mxfp4"
+            overrides["moe_runner_backend"] = "marlin"
             logger.warning(
                 "Detected SM90 and MXFP4 quantization format for GPT-OSS model, "
-                "enabling FlashInfer CUTLASS MXFP4 MOE kernel."
+                "enabling Marlin MXFP4 MOE kernel."
             )
         elif (
             is_sail()
