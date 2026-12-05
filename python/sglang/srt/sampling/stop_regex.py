@@ -1,5 +1,7 @@
 """Admission checks for stop patterns matched by CPython on the decode path."""
 
+import regex
+
 try:
     import re._parser as sre_parse
 except ImportError:
@@ -51,6 +53,48 @@ def validate_stop_regex(pattern: str) -> sre_parse.SubPattern:
     except ValueError as error:
         raise ValueError(f"stop_regex {pattern!r} {error}") from error
     return parsed
+
+
+def search_partial(pattern: str, text: str) -> regex.Match | None:
+    """Search with stdlib-compatible syntax and third-party partial matching."""
+    compatible_pattern = []
+    in_char_class = False
+    class_can_close = False
+    allow_negation = False
+    index = 0
+
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            compatible_pattern.append(pattern[index : index + 2])
+            index += 2
+            if in_char_class:
+                class_can_close = True
+                allow_negation = False
+            continue
+
+        if in_char_class:
+            if char == "]" and class_can_close:
+                in_char_class = False
+            elif char == "[":
+                # stdlib treats nested openers literally; regex interprets them as
+                # nested sets or POSIX classes unless they are escaped.
+                compatible_pattern.append("\\")
+            compatible_pattern.append(char)
+            if allow_negation and char == "^":
+                allow_negation = False
+            else:
+                class_can_close = True
+                allow_negation = False
+        else:
+            compatible_pattern.append(char)
+            if char == "[":
+                in_char_class = True
+                class_can_close = False
+                allow_negation = True
+        index += 1
+
+    return regex.search("".join(compatible_pattern), text, partial=True)
 
 
 def _check_cost(

@@ -74,6 +74,7 @@ from sglang.srt.runtime_context import get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.stop_regex import search_partial
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -1237,7 +1238,10 @@ class Req(ReqDllmMixin):
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
-        if not self.sampling_params.stop_strs:
+        if (
+            not self.sampling_params.stop_strs
+            and not self.sampling_params.stop_regex_strs
+        ):
             return False
 
         tail_str = self.tail_str()
@@ -1259,6 +1263,12 @@ class Req(ReqDllmMixin):
             for i in range(1, min_len + 1):
                 if tail_str[-i:] == stop_str[:i]:
                     return True
+
+        for stop_regex_str in self.sampling_params.stop_regex_strs:
+            match = search_partial(stop_regex_str, tail_str)
+            # Empty partial matches consume no output, so there is nothing to hold.
+            if match is not None and (not match.partial or match.group()):
+                return True
 
         return False
 
