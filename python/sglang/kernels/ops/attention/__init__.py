@@ -864,3 +864,12 @@ register_kernel(
         ),
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="attention.build_dfly_sparse_indices_stacked",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dfly:build_dfly_sparse_indices_stacked",
+        capabilities=CUDA_ONLY,
+    )
+)

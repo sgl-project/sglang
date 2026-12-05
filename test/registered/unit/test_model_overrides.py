@@ -11,6 +11,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
@@ -26,7 +27,9 @@ from sglang.srt.arg_groups.overrides import (
     validate_declarations,
 )
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     get_context,
     get_server_args,
@@ -1388,6 +1391,322 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
+    def test_dsa_split_backend_resolution_pass(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _dsa_split_backend_resolution
+
+        def _view(arch="DeepseekV32ForCausalLM", learnable_sink=False, **kw):
+            hf = SimpleNamespace(architectures=[arch], learnable_sink=learnable_sink)
+            defaults = dict(
+                kv_cache_dtype="fp8_e4m3",
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+                enable_hisparse=False,
+                enable_prefill_cp=False,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(
+                    _model_config=SimpleNamespace(
+                        hf_config=hf, kv_lora_rank=512, qk_rope_head_dim=64
+                    ),
+                    **defaults,
+                )
+            )
+
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False),
+            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+        ):
+            # Hopper FP8 -> flashmla_kv both
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view()),
+                {
+                    "dsa_prefill_backend": "flashmla_kv",
+                    "dsa_decode_backend": "flashmla_kv",
+                },
+            )
+            # Hopper bf16 -> flashmla_sparse / fa3
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(kv_cache_dtype="bfloat16")),
+                {
+                    "dsa_prefill_backend": "flashmla_sparse",
+                    "dsa_decode_backend": "fa3",
+                },
+            )
+            # user-set prefill survives; only decode defaulted
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(dsa_prefill_backend="trtllm")),
+                {"dsa_decode_backend": "flashmla_kv"},
+            )
+            # hisparse arm takes precedence (CUDA fp8 -> flashmla_kv)
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(enable_hisparse=True)),
+                {
+                    "dsa_prefill_backend": "flashmla_kv",
+                    "dsa_decode_backend": "flashmla_kv",
+                },
+            )
+            for arch in ("HYV4ForCausalLM", "HYV4ForCausalLMNextN"):
+                sink_view = partial(
+                    _view, arch=arch, learnable_sink=True, kv_cache_dtype="bfloat16"
+                )
+                with self.subTest(arch=arch, backends="default"):
+                    self.assertEqual(
+                        _dsa_split_backend_resolution(sink_view()),
+                        {
+                            "dsa_prefill_backend": "flashmla_sparse",
+                            "dsa_decode_backend": "flashmla_sparse",
+                        },
+                    )
+                # DCP needs TRT-LLM-gen, which FlashInfer's fmhaRunner rejects on
+                # SM90 only once decode CUDA graph capture runs.
+                for kw in (dict(dcp_size=2), dict(dsa_decode_backend="trtllm")):
+                    with self.subTest(arch=arch, **kw):
+                        with self.assertRaisesRegex(ValueError, "Got SM90"):
+                            _dsa_split_backend_resolution(sink_view(**kw))
+                for field, value, dcp_size in (
+                    ("dsa_prefill_backend", "fa3", 1),
+                    ("dsa_decode_backend", "fa3", 1),
+                    ("dsa_prefill_backend", "flashmla_sparse", 2),
+                    ("dsa_decode_backend", "flashmla_sparse", 2),
+                ):
+                    with self.subTest(arch=arch, field=field, dcp_size=dcp_size):
+                        with self.assertRaisesRegex(
+                            ValueError, field.replace("_", "-")
+                        ):
+                            _dsa_split_backend_resolution(
+                                sink_view(dcp_size=dcp_size, **{field: value})
+                            )
+                with self.subTest(arch=arch, kv_cache_dtype="fp8_e4m3"):
+                    with self.assertRaisesRegex(ValueError, "SM100"):
+                        _dsa_split_backend_resolution(
+                            sink_view(kv_cache_dtype="fp8_e4m3")
+                        )
+            # non-family arch declares nothing
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(arch="LlamaForCausalLM")), {}
+            )
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False),
+            patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+        ):
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(arch="GlmMoeDsaForCausalLM")),
+                {
+                    "dsa_prefill_backend": "flashinfer_sparse_mla",
+                    "dsa_decode_backend": "flashinfer_sparse_mla",
+                },
+            )
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False),
+            patch("torch.cuda.get_device_capability", return_value=(10, 0)),
+        ):
+            # FP8 KV with sinks: only TRT-LLM both reads the FP8 pool and folds the sink.
+            sink_view = partial(
+                _view, arch="HYV4VLForConditionalGeneration", learnable_sink=True
+            )
+            self.assertEqual(
+                _dsa_split_backend_resolution(sink_view()),
+                {"dsa_prefill_backend": "trtllm", "dsa_decode_backend": "trtllm"},
+            )
+            for kw, pattern in (
+                (dict(dsa_prefill_backend="flashmla_sparse"), "dsa-prefill-backend"),
+                (dict(dsa_decode_backend="flashmla_sparse"), "dsa-decode-backend"),
+                (dict(dcp_size=2), "dcp_size=2"),
+                (dict(enable_prefill_cp=True), "enable-prefill-cp"),
+            ):
+                with self.subTest(**kw):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        _dsa_split_backend_resolution(sink_view(**kw))
+            # BF16 KV keeps the mixed flashmla_sparse/trtllm choice.
+            self.assertEqual(
+                _dsa_split_backend_resolution(
+                    sink_view(kv_cache_dtype="bfloat16", dsa_decode_backend="trtllm")
+                ),
+                {"dsa_prefill_backend": "flashmla_sparse"},
+            )
+            self.assertEqual(
+                _dsa_split_backend_resolution(
+                    sink_view(kv_cache_dtype="bfloat16", dcp_size=2)
+                ),
+                {"dsa_prefill_backend": "trtllm", "dsa_decode_backend": "trtllm"},
+            )
+        # SM12x is major >= 10 but has no TRT-LLM-gen runner.
+        for capability, supported in (
+            ((10, 3), True),
+            ((10, 7), True),
+            ((12, 0), False),
+            ((12, 1), False),
+        ):
+            with (
+                patch(
+                    "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True
+                ),
+                override_platform(is_npu=False),
+                override_platform(is_xpu=False),
+                override_platform(is_hip=False),
+                patch("torch.cuda.get_device_capability", return_value=capability),
+                self.subTest(capability=capability),
+            ):
+                if supported:
+                    self.assertEqual(
+                        _dsa_split_backend_resolution(sink_view()),
+                        {
+                            "dsa_prefill_backend": "trtllm",
+                            "dsa_decode_backend": "trtllm",
+                        },
+                    )
+                    continue
+                with self.assertRaisesRegex(ValueError, "Got SM12"):
+                    _dsa_split_backend_resolution(sink_view())
+                with self.assertRaisesRegex(ValueError, "Got SM12"):
+                    _dsa_split_backend_resolution(
+                        sink_view(kv_cache_dtype="bfloat16", dcp_size=2)
+                    )
+                self.assertEqual(
+                    _dsa_split_backend_resolution(sink_view(kv_cache_dtype="bfloat16")),
+                    {
+                        "dsa_prefill_backend": "flashmla_sparse",
+                        "dsa_decode_backend": "flashmla_sparse",
+                    },
+                )
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=True),
+            patch("torch.cuda.get_device_capability", return_value=(9, 4)),
+        ):
+            # ROCm with both unset -> Triton for FP8 and BF16 KV cache.
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(kv_cache_dtype="bfloat16")),
+                {
+                    "dsa_prefill_backend": "triton",
+                    "dsa_decode_backend": "triton",
+                },
+            )
+
+    def test_dsa_kv_cache_dtype_default_pass(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _dsa_kv_cache_dtype_default
+
+        def _view(learnable_sink=False, **kw):
+            hf = SimpleNamespace(
+                architectures=["DeepseekV32ForCausalLM"], learnable_sink=learnable_sink
+            )
+            defaults = dict(
+                kv_cache_dtype="auto",
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(_model_config=SimpleNamespace(hf_config=hf), **defaults)
+            )
+
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False),
+        ):
+            with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+                # Hopper: auto -> bfloat16
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view()),
+                    {"kv_cache_dtype": "bfloat16"},
+                )
+                # alias normalization
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="bf16")),
+                    {"kv_cache_dtype": "bfloat16"},
+                )
+                # explicit value survives (no declaration)
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="fp8_e4m3")), {}
+                )
+                # unsupported dtype rejected
+                with self.assertRaises(AssertionError):
+                    _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="fp8_e5m2"))
+            with patch("torch.cuda.get_device_capability", return_value=(10, 0)):
+                # Blackwell: auto -> fp8
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view()),
+                    {"kv_cache_dtype": "fp8_e4m3"},
+                )
+                # Sinks keep auto on bf16; FP8 KV is opt-in only.
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view(learnable_sink=True)),
+                    {"kv_cache_dtype": "bfloat16"},
+                )
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(
+                        _view(learnable_sink=True, kv_cache_dtype="fp8_e4m3")
+                    ),
+                    {},
+                )
+                with self.assertRaisesRegex(ValueError, "fp8_e4m3 KV cache"):
+                    _dsa_kv_cache_dtype_default(
+                        _view(learnable_sink=True, kv_cache_dtype="fp8_e5m2")
+                    )
+        # gfx950 reports capability 9.5.
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=True),
+            patch("torch.cuda.get_device_capability", return_value=(9, 5)),
+            patch(
+                "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                return_value=True,
+            ),
+            envs.SGLANG_USE_AITER.override(True),
+        ):
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(_view()),
+                {"kv_cache_dtype": "fp8_e4m3"},
+            )
+            for backend in ("triton", "tilelang"):
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(
+                        _view(dsa_prefill_backend=backend, dsa_decode_backend=backend)
+                    ),
+                    {"kv_cache_dtype": "fp8_e4m3"},
+                )
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(_view(learnable_sink=True)),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(
+                    _view(dsa_prefill_backend="aiter", dsa_decode_backend="aiter")
+                ),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+            with envs.SGLANG_USE_AITER.override(False):
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view()),
+                    {"kv_cache_dtype": "bfloat16"},
+                )
+            with patch(
+                "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                return_value=False,
+            ):
+                self.assertEqual(
+                    _dsa_kv_cache_dtype_default(_view()),
+                    {"kv_cache_dtype": "bfloat16"},
+                )
+
     def test_mamba_radix_cache_resolution_reads_registry_specs(self):
         """A spec registered by config predicate (archs=[]) drives the leaves
         exactly like an arch-registered one, and the spec's
@@ -1492,6 +1811,350 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )["mamba_radix_cache_strategy"],
                 "extra_buffer",
             )
+
+    def test_deepseek_family_order_safe_declarations(self):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _deepseek_family_overrides,
+        )
+
+        def _args(**kw):
+            defaults = dict(
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                enable_prefill_cp=False,
+                dcp_size=1,
+                attn_cp_size=1,
+                moe_dense_tp_size=None,
+                pp_size=1,
+                speculative_algorithm=None,
+                disaggregation_mode="null",
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=Backend.DISABLED)
+                ),
+            )
+            defaults.update(kw)
+            return SimpleNamespace(**defaults)
+
+        # DSA path on CUDA: dsa fill + page 64
+        with patch(
+            "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True
+        ):
+            with override_platform(is_npu=False):
+                with override_platform(is_xpu=False):
+                    with override_platform(is_hip=False):
+                        self.assertEqual(
+                            _deepseek_family_overrides(_args(), None),
+                            {"attention_backend": "dsa", "page_size": 64},
+                        )
+                        for arch in (
+                            "HYV4ForCausalLM",
+                            "HYV4ForCausalLMNextN",
+                            "HYV4VLForConditionalGeneration",
+                        ):
+                            hf_config = SimpleNamespace(architectures=[arch])
+                            with self.subTest(arch=arch, prefill_cp=True):
+                                with self.assertRaisesRegex(
+                                    ValueError, "--enable-prefill-cp.*HYV4"
+                                ):
+                                    _deepseek_family_overrides(
+                                        _args(enable_prefill_cp=True), hf_config
+                                    )
+                            interleave = dict(
+                                enable_prefill_cp=True,
+                                cp_strategy="interleave",
+                                tp_size=8,
+                                dp_size=1,
+                                attn_dp_size=1,
+                                ep_size=1,
+                                moe_a2a_backend="none",
+                                kv_cache_dtype="auto",
+                            )
+                            if arch == "HYV4VLForConditionalGeneration":
+                                with self.subTest(arch=arch, cp="interleave"):
+                                    result = _deepseek_family_overrides(
+                                        _args(**interleave, attn_cp_size=2), hf_config
+                                    )
+                                    self.assertEqual(result["attn_cp_size"], 2)
+                                    self.assertNotIn("attn_dp_size", result)
+                                    self.assertNotIn("dp_size", result)
+                                for field, value in (
+                                    ("cp_strategy", "zigzag"),
+                                    ("pp_size", 2),
+                                    ("speculative_algorithm", "EAGLE"),
+                                    ("attn_dp_size", 2),
+                                    ("disaggregation_mode", "prefill"),
+                                ):
+                                    with self.subTest(arch=arch, cp_with=field):
+                                        with self.assertRaisesRegex(
+                                            ValueError,
+                                            "--enable-prefill-cp for HYV4.*"
+                                            + (
+                                                "attention DP"
+                                                if field == "attn_dp_size"
+                                                else field
+                                            ),
+                                        ):
+                                            _deepseek_family_overrides(
+                                                _args(**{**interleave, field: value}),
+                                                hf_config,
+                                            )
+                            else:
+                                with self.subTest(arch=arch, cp="interleave"):
+                                    with self.assertRaisesRegex(
+                                        ValueError,
+                                        "--enable-prefill-cp for HYV4.*architecture",
+                                    ):
+                                        _deepseek_family_overrides(
+                                            _args(**interleave), hf_config
+                                        )
+                            dcp = dict(
+                                dcp_size=2,
+                                enable_hisparse=False,
+                                enable_hierarchical_cache=False,
+                                speculative_eagle_topk=None,
+                                dsa_prefill_backend=None,
+                                dsa_decode_backend=None,
+                                dcp_replicate_q_proj=None,
+                                dcp_comm_backend="ag_rs",
+                            )
+                            if arch == "HYV4VLForConditionalGeneration":
+                                with self.subTest(arch=arch, dcp_size=2):
+                                    result = _deepseek_family_overrides(
+                                        _args(**dcp), hf_config
+                                    )
+                                    self.assertEqual(
+                                        result["dsa_decode_backend"], "trtllm"
+                                    )
+                                for field, value, reason in (
+                                    ("pp_size", 2, "pp_size"),
+                                    ("attn_dp_size", 2, "attention DP"),
+                                ):
+                                    with self.subTest(arch=arch, dcp_with=field):
+                                        with self.assertRaisesRegex(
+                                            ValueError,
+                                            "--dcp-size > 1 for HYV4.*" + reason,
+                                        ):
+                                            _deepseek_family_overrides(
+                                                _args(**dcp, **{field: value}),
+                                                hf_config,
+                                            )
+                            else:
+                                with self.subTest(arch=arch, dcp_size=2):
+                                    with self.assertRaisesRegex(
+                                        ValueError,
+                                        "--dcp-size > 1 for HYV4.*architecture",
+                                    ):
+                                        _deepseek_family_overrides(
+                                            _args(**dcp), hf_config
+                                        )
+                            pp_spec = dict(pp_size=2, speculative_algorithm="EAGLE")
+                            for env, mode in (
+                                (False, "null"),
+                                (True, "prefill"),
+                                (False, "prefill"),
+                            ):
+                                with self.subTest(
+                                    arch=arch, pp_spec_env=env, mode=mode
+                                ):
+                                    with envs.SGLANG_ENABLE_PP_SPEC.override(env):
+                                        with self.assertRaisesRegex(
+                                            ValueError,
+                                            "--pp-size > 1 with speculative.*"
+                                            "SGLANG_ENABLE_PP_SPEC=1",
+                                        ):
+                                            _deepseek_family_overrides(
+                                                _args(
+                                                    **pp_spec, disaggregation_mode=mode
+                                                ),
+                                                hf_config,
+                                            )
+                            with self.subTest(arch=arch, pp_spec_env=True, mode="null"):
+                                with envs.SGLANG_ENABLE_PP_SPEC.override(True):
+                                    _deepseek_family_overrides(
+                                        _args(**pp_spec), hf_config
+                                    )
+                            graphed = SimpleNamespace(
+                                prefill=SimpleNamespace(backend=Backend.BREAKABLE)
+                            )
+                            for lm_only in (False, True):
+                                graphed_pp_spec = _args(
+                                    **pp_spec,
+                                    cuda_graph_config=graphed,
+                                    _model_config=SimpleNamespace(is_lm_only=lm_only),
+                                )
+                                with self.subTest(
+                                    arch=arch, prefill_graph=True, lm_only=lm_only
+                                ):
+                                    with envs.SGLANG_ENABLE_PP_SPEC.override(True):
+                                        if (
+                                            arch == "HYV4VLForConditionalGeneration"
+                                            and not lm_only
+                                        ):
+                                            with self.assertRaisesRegex(
+                                                ValueError,
+                                                "prefill CUDA graph.*HYV4 VL multimodal",
+                                            ):
+                                                _deepseek_family_overrides(
+                                                    graphed_pp_spec, hf_config
+                                                )
+                                        else:
+                                            _deepseek_family_overrides(
+                                                graphed_pp_spec, hf_config
+                                            )
+                            with self.subTest(arch=arch, pp_size=2, spec=False):
+                                _deepseek_family_overrides(_args(pp_size=2), hf_config)
+                    # HIP without the preshuffle path: page 1
+                    with override_platform(is_hip=True):
+                        with patch(
+                            "sglang.srt.layers.attention.dsa.utils.aiter_can_use_preshuffle_paged_mqa",
+                            return_value=False,
+                        ):
+                            self.assertEqual(
+                                _deepseek_family_overrides(_args(), None),
+                                {"attention_backend": "dsa", "page_size": 1},
+                            )
+        # DSA CP (zigzag): the coupled parallel-field declaration
+        with patch(
+            "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True
+        ):
+            with override_platform(is_npu=False):
+                with override_platform(is_xpu=False):
+                    with override_platform(is_hip=False):
+                        result = _deepseek_family_overrides(
+                            _args(
+                                enable_prefill_cp=True,
+                                cp_strategy="zigzag",
+                                tp_size=8,
+                                dp_size=1,
+                                attn_dp_size=1,
+                                ep_size=1,
+                                moe_a2a_backend="none",
+                                kv_cache_dtype="auto",
+                            ),
+                            None,
+                        )
+                        self.assertEqual(
+                            result,
+                            {
+                                "attention_backend": "dsa",
+                                "page_size": 64,
+                                "moe_dense_tp_size": 1,
+                                "moe_a2a_backend": "deepep",
+                                "ep_size": 8,
+                                "attn_cp_size": 8,
+                            },
+                        )
+                        # Interleave keeps attention DP and the configured dense TP.
+                        for attn_dp_size, dense_tp_size, cp_size, expected_cp in (
+                            (1, None, 1, 8),
+                            (2, 8, 1, 4),
+                            (2, 1, 1, 4),
+                            # An explicit CP2 leaves two attention-TP ranks
+                            # within each DP group; it must not become CP4.
+                            (2, 8, 2, 2),
+                        ):
+                            result = _deepseek_family_overrides(
+                                _args(
+                                    enable_prefill_cp=True,
+                                    cp_strategy="interleave",
+                                    tp_size=8,
+                                    dp_size=1,
+                                    attn_dp_size=attn_dp_size,
+                                    attn_cp_size=cp_size,
+                                    moe_dense_tp_size=dense_tp_size,
+                                    ep_size=1,
+                                    moe_a2a_backend="none",
+                                    kv_cache_dtype="auto",
+                                ),
+                                None,
+                            )
+                            self.assertEqual(result["attn_cp_size"], expected_cp)
+                            self.assertNotIn("moe_dense_tp_size", result)
+                            self.assertNotIn("ep_size", result)
+                            self.assertNotIn("moe_a2a_backend", result)
+                        # --dp-size N no longer means attention DP here.
+                        with self.assertRaisesRegex(ValueError, "use --attn-dp-size 2"):
+                            _deepseek_family_overrides(
+                                _args(
+                                    enable_prefill_cp=True,
+                                    cp_strategy="interleave",
+                                    tp_size=8,
+                                    dp_size=2,
+                                    attn_dp_size=1,
+                                ),
+                                None,
+                            )
+
+        # MLA path on sm100: trtllm_mla fill (all three backends unset)
+        with patch(
+            "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=False
+        ):
+            with override_platform(is_sm100=True):
+                self.assertEqual(
+                    _deepseek_family_overrides(_args(), None),
+                    {"attention_backend": "trtllm_mla"},
+                )
+                self.assertEqual(
+                    _deepseek_family_overrides(
+                        _args(decode_attention_backend="fa3"), None
+                    ),
+                    {},
+                )
+            with override_platform(is_sm100=False):
+                self.assertEqual(_deepseek_family_overrides(_args(), None), {})
+
+    def test_hyv4_dcp_rejects_an_explicit_prefill_cuda_graph(self):
+        """An explicit prefill graph skips the DCP auto-disable, and capture then
+        crashes on the DCP-gathered q; HYV4 DCP must refuse it at resolution."""
+        from sglang.srt.arg_groups.cuda_graph_hook import handle_cuda_graph_config
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _deepseek_family_overrides,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        hf_config = SimpleNamespace(architectures=["HYV4VLForConditionalGeneration"])
+
+        def _resolve(**kw):
+            args = ServerArgs(model_path="dummy", **kw)
+            args._model_config = SimpleNamespace(
+                is_multimodal=True,
+                is_multimodal_breakable_cuda_graph_supported=True,
+                is_multimodal_piecewise_cuda_graph_supported=True,
+                attention_arch=AttentionArch.MLA,
+                hf_config=hf_config,
+            )
+            handle_cuda_graph_config(args)
+            return _deepseek_family_overrides(args, hf_config)
+
+        explicit = {
+            "convenience flag": dict(cuda_graph_backend_prefill="breakable"),
+            "json": dict(cuda_graph_config={"prefill": {"backend": "breakable"}}),
+        }
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False),
+        ):
+            for form, kw in explicit.items():
+                with self.subTest(dcp_size=2, prefill_graph=form):
+                    with self.assertRaisesRegex(
+                        ValueError, "--dcp-size > 1 for HYV4.*prefill CUDA graph"
+                    ):
+                        _resolve(dcp_size=2, **kw)
+                with self.subTest(dcp_size=1, prefill_graph=form):
+                    _resolve(dcp_size=1, **kw)
+            for form, kw in {
+                "default": {},
+                "disabled": dict(cuda_graph_backend_prefill="disabled"),
+                "json disabled": dict(
+                    cuda_graph_config={"prefill": {"backend": "disabled"}}
+                ),
+            }.items():
+                with self.subTest(dcp_size=2, prefill_graph=form):
+                    result = _resolve(dcp_size=2, **kw)
+                    self.assertEqual(result["dsa_decode_backend"], "trtllm")
 
 
 class TestDeclarationValidation(CustomTestCase):
