@@ -26,7 +26,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -86,6 +86,14 @@ class Session:
                         (max(0, s - 1), max(0, e - 1)) for s, e in item.offsets
                     ]
 
+    @staticmethod
+    def _visible_output_ids(last_req: Req):
+        limit = last_req.sampling_params.max_new_tokens
+        finished_len = last_req.finished_len
+        if finished_len is not None:
+            limit = finished_len if limit is None else min(finished_len, limit)
+        return last_req.output_ids[:limit]
+
     def _share_token_arrays(self, last_req: Req, new_input_ids):
         """Plain streaming append: reuse last_req's token arrays in place.
 
@@ -96,7 +104,7 @@ class Session:
         new input. Returns (input_ids, input_ids_unpadded, carry_fill);
         carry_fill (== the new origin) spares the first fill_ids rebuild.
         """
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = self._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids
         del input_ids[self.committed_origin_len :]
@@ -136,7 +144,7 @@ class Session:
         last_req: Req, req: TokenizedGenerateReqInput, session_params
     ):
         """Copy-based assembly for non-streaming turns."""
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = Session._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids + out_tail
         if session_params.drop_previous_output:
@@ -165,6 +173,7 @@ class Session:
         eos_token_ids=None,
         disagg_mode: Optional[DisaggregationMode] = None,
         req_factory: Callable[..., Req] = Req,
+        dllm_config=None,
     ):
         assert req.session_params is not None
         session_params = req.session_params
@@ -172,11 +181,26 @@ class Session:
         last_req = None
         abort = False
         abort_message = ""
+        if isinstance(req, TokenizedGenerateReqInput):
+            token_indices_to_pool = req.token_indices_to_pool
+            multi_item_delimiter_indices = req.multi_item_delimiter_indices
+        else:
+            token_indices_to_pool = None
+            multi_item_delimiter_indices = None
         if session_params.replace:
             abort = True
             abort_message = (
                 "Session replace is not supported. To branch from a turn, append "
                 "with its rid; to stop a running turn first, abort it."
+            )
+        elif (
+            token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None
+        ):
+            abort = True
+            abort_message = (
+                "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                "are not supported with sessions."
             )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
@@ -256,6 +280,7 @@ class Session:
             return_sampling_mask=req.return_sampling_mask,
             sampling_logprobs_mode=req.sampling_logprobs_mode,
             vocab_size=vocab_size,
+            dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
             return_hidden_states=req.return_hidden_states,
@@ -275,8 +300,14 @@ class Session:
             time_stats=req.time_stats,
             filler_seed=req.filler_seed,
         )
+        if not abort and dllm_config is not None and not self.streaming:
+            if dllm_error := dllm_config.validate_request(new_req):
+                abort = True
+                abort_message = dllm_error
+
         if last_req is not None:
             new_req.multimodal_inputs = last_req.multimodal_inputs
+            new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
             if not abort and not session_params.offset:
@@ -287,6 +318,8 @@ class Session:
 
         if abort:
             new_req.set_finish_with_abort(abort_message)
+            if self.streaming:
+                new_req.session = None
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
@@ -358,14 +391,14 @@ class SessionController:
         session = self.sessions[session_id]
         if self._has_live_readers(session):
             # A request still reads what the close frees: a streaming turn
-            # decodes on the session's KV memory, or an unfinished turn holds
-            # the session's media. Mark the session for deferred cleanup: the
-            # request keeps its session reference so release_kv_cache takes
-            # the streaming path, and maybe_reap closes the session once no
-            # request reads it.
+            # decodes on the session's KV memory, or a turn that is unfinished
+            # or still carried by a step holds the session's media. Mark the
+            # session for deferred cleanup: the request keeps its session
+            # reference so release_kv_cache takes the streaming path, and
+            # maybe_reap closes the session once no request reads it.
             session.close_on_finish = True
             logger.info(
-                "Deferring session close for %s (unfinished request)",
+                "Deferring session close for %s (a request still reads it)",
                 session_id,
             )
             return
@@ -424,9 +457,11 @@ class SessionController:
     @staticmethod
     def _has_live_readers(session: Session) -> bool:
         """Whether a request still reads what closing `session` frees: the
-        streaming turn in flight, or an unfinished turn that holds media."""
+        streaming turn in flight, or a turn holding media that is unfinished or
+        still carried by a step in flight."""
         return session._inflight or any(
-            not turn.finished() and turn.multimodal_inputs is not None
+            (not turn.finished() or turn.inflight_steps > 0)
+            and turn.multimodal_inputs is not None
             for turn in session.turns.values()
         )
 
