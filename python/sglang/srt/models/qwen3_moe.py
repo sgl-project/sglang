@@ -1157,6 +1157,14 @@ class Qwen3MoeForCausalLM(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.num_experts,
         )
+        fused_expert_params_mapping = {
+            "gate_up_proj": "w13_weight",
+            "down_proj": "w2_weight",
+            "gate_up_proj_scale": "w13_weight_scale",
+            "down_proj_scale": "w2_weight_scale",
+            "gate_up_proj_scale_inv": "w13_weight_scale_inv",
+            "down_proj_scale_inv": "w2_weight_scale_inv",
+        }
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
@@ -1194,6 +1202,92 @@ class Qwen3MoeForCausalLM(nn.Module):
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
                     continue
+
+            prefix, separator, expert_name = name.removesuffix(".weight").rpartition(
+                ".mlp.experts."
+            )
+            if separator and expert_name in fused_expert_params_mapping:
+                target_name = (
+                    f"{prefix}{separator}{fused_expert_params_mapping[expert_name]}"
+                )
+                # Some checkpoints use _scale for block scales stored in _scale_inv.
+                if expert_name.endswith("_scale") and target_name not in params_dict:
+                    target_name += "_inv"
+                if target_name not in params_dict:
+                    continue
+
+                param = params_dict[target_name]
+                is_scale = "_scale" in expert_name
+                if (
+                    loaded_weight.ndim < 1
+                    or (not is_scale and loaded_weight.ndim != 3)
+                    or loaded_weight.shape[0] != self.config.num_experts
+                ):
+                    dimensions = "at least 1 dimension" if is_scale else "3 dimensions"
+                    raise ValueError(
+                        f"{name} must have {dimensions} and "
+                        f"{self.config.num_experts} experts, got {tuple(loaded_weight.shape)}"
+                    )
+
+                is_gate_up = expert_name.startswith("gate_up_proj")
+                is_shared_gate_up_scale = (
+                    is_scale
+                    and is_gate_up
+                    and (param.ndim == 1 or (param.ndim == 2 and param.shape[1] == 2))
+                    and (
+                        loaded_weight.ndim == 1
+                        or (loaded_weight.ndim == 2 and loaded_weight.shape[1] == 1)
+                    )
+                )
+                if is_shared_gate_up_scale:
+                    if loaded_weight.ndim == 2:
+                        loaded_weight = loaded_weight.squeeze(1)
+                elif is_scale:
+                    if (
+                        loaded_weight.ndim == 2
+                        and param.ndim == 3
+                        and param.shape[-1] == 1
+                    ):
+                        loaded_weight = loaded_weight.unsqueeze(-1)
+                    elif (loaded_weight.ndim, param.ndim) in (
+                        (2, 1),
+                        (3, 2),
+                    ) and loaded_weight.shape[-1] == 1:
+                        loaded_weight = loaded_weight.squeeze(-1)
+                    if loaded_weight.ndim != param.ndim:
+                        raise ValueError(
+                            f"{name} has scale shape {tuple(loaded_weight.shape)}, "
+                            f"incompatible with {target_name} shape {tuple(param.shape)}"
+                        )
+
+                if (
+                    is_gate_up
+                    and not is_shared_gate_up_scale
+                    and (loaded_weight.shape[1] == 0 or loaded_weight.shape[1] % 2)
+                ):
+                    raise ValueError(
+                        f"{name} must have equal, nonempty gate and up shards, "
+                        f"got {tuple(loaded_weight.shape)}"
+                    )
+
+                for expert_id, expert_weight in enumerate(loaded_weight):
+                    if is_shared_gate_up_scale:
+                        shards = (("w1", expert_weight), ("w3", expert_weight))
+                    elif is_gate_up:
+                        gate, up = expert_weight.chunk(2, dim=0)
+                        shards = (("w1", gate), ("w3", up))
+                    else:
+                        shards = (("w2", expert_weight),)
+                    for shard_id, shard in shards:
+                        param.weight_loader(
+                            param,
+                            shard,
+                            target_name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
+                        )
+                continue
+
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
