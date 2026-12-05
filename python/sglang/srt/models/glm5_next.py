@@ -1376,6 +1376,9 @@ class Glm5NextModel(nn.Module):
                 zero_allocator=zero_allocator,
             )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_a2a.join_pending()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
