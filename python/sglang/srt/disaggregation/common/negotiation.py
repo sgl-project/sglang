@@ -1,4 +1,4 @@
-"""PD control-plane version negotiation.
+"""PD control-plane version negotiation on the bootstrap ``/route``.
 
 Each prefill rank advertises on ``PUT /route`` its transfer backend and, as two
 parallel lists, the header layout versions (``Header Ver``) it speaks and
@@ -56,3 +56,22 @@ def negotiate_versions(
         if lowest <= highest:
             return header_ver, highest
     return None
+
+
+def cap_versions(
+    versions: SupportedVersions, max_header_ver: Optional[int]
+) -> SupportedVersions:
+    """Drop the Header Vers above ``max_header_ver`` (None keeps them all)."""
+    if max_header_ver is None:
+        return versions
+    capped = {
+        header_ver: span
+        for header_ver, span in versions.items()
+        if header_ver <= max_header_ver
+    }
+    if not capped:
+        raise ValueError(
+            f"SGLANG_DISAGGREGATION_MAX_HEADER_VER={max_header_ver} leaves "
+            f"no PD wire version of {versions}"
+        )
+    return capped

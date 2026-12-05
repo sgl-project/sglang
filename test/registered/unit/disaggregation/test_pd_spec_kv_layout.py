@@ -16,7 +16,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     PrefillServerInfo,
 )
-from sglang.srt.disaggregation.common.wire import negotiate_versions
+from sglang.srt.disaggregation.common.negotiation import negotiate_versions
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
