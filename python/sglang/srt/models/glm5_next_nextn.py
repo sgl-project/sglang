@@ -14,11 +14,25 @@
 
 import logging
 
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.utils import WeightsMapper
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
+
+_is_gfx95 = is_hip() and is_gfx95_supported()
+
+
+def _moe_runs_on_aiter() -> bool:
+    backend = get_moe_runner_backend()
+    return backend.is_aiter() or (
+        backend.is_auto() and get_moe_a2a_backend().supports_aiter()
+    )
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
@@ -48,6 +62,24 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             orig_to_new_substr=draft_rules,
         )
 
+    @classmethod
+    def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        if not _is_gfx95:
+            return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
+        return Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
+            hf_config, quant_config
+        )
+
+    @classmethod
+    def num_fusable_shared_experts(cls, hf_config) -> int:
+        if not _is_gfx95:
+            return super().num_fusable_shared_experts(hf_config)
+        text_config = getattr(hf_config, "text_config", hf_config)
+        assert text_config.n_shared_experts == 1, (
+            f"Only 1 fused shared expert is supported for {cls.__name__}"
+        )
+        return text_config.n_shared_experts
+
     def _resolve_nextn_quant_config(self, config, quant_config):
         """Mixed checkpoints list the BF16 NextN block in ``quantization_config.ignore``;
         inheriting global FP8 quantization would corrupt its QKV weights."""
@@ -67,7 +99,26 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
                 nextn_layer_pattern,
             )
             return None
-        return super()._resolve_nextn_quant_config(config, quant_config)
+        quant_config = super()._resolve_nextn_quant_config(config, quant_config)
+        if self._experts_as_mxfp4(config, quant_config):
+            logger.info("GLM5 NextN: block-FP8 experts run as MXFP4, as the target's")
+            quant_config = quant_config.with_block_fp8_moe_as_mxfp4()
+        return quant_config
+
+    @staticmethod
+    def _experts_as_mxfp4(config, quant_config) -> bool:
+        """Run the draft's block-FP8 experts as MXFP4 when the target's routed experts
+        are MXFP4 on AITER (gfx950)."""
+        return (
+            _is_gfx95
+            and envs.SGLANG_USE_AITER.get()
+            and quant_config is not None
+            and quant_config.get_name() == "quark"
+            and _moe_runs_on_aiter()
+            and quant_config.moe_layer_is_mx_fp4(
+                f"model.layers.{config.first_k_dense_replace}.mlp.experts"
+            )
+        )
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(
@@ -89,9 +140,31 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             for name, weight in weights
             if name.startswith(layer_prefixes)
         )
-        return Glm5NextForConditionalGeneration.load_weights(
+        result = Glm5NextForConditionalGeneration.load_weights(
             self, nextn_weights, is_nextn=True
         )
+        # Weight-loading unit tests run this unbound on a stand-in without lm_head.
+        if isinstance(self, Glm5NextForConditionalGenerationNextN):
+            self._refresh_fp8_lm_head()
+        return result
+
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        self._refresh_fp8_lm_head()
+
+    def set_embed_and_head(self, embed, head):
+        super().set_embed_and_head(embed, head)
+        self._refresh_fp8_lm_head()
+
+    def _refresh_fp8_lm_head(self):
+        weight = self.lm_head.weight
+        if (
+            _is_gfx95
+            and envs.SGLANG_USE_AITER.get()
+            and weight.dim() == 2
+            and weight.dtype == torch.bfloat16
+        ):
+            self.logits_processor.set_fp8_lm_head(weight)
 
 
 EntryClass = [Glm5NextForConditionalGenerationNextN]
