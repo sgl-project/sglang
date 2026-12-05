@@ -248,6 +248,14 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
+def _prefill_graph_max_tokens(cfg) -> int:
+    """Largest token bucket the prefill CUDA graph runner will capture."""
+    graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
+    if graph is None or graph.backend == "disabled":
+        return 0
+    return max(graph.bs) if graph.bs else (graph.max_bs or 0)
+
+
 def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -263,19 +271,31 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
         if model_label == ERNIE5_5_MOE_ARCH and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if (
-            model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
-            and request_cap is not None
-        ):
-            # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
-            # verify past the largest graph bucket has no fallback either.
+        if request_cap is not None:
             eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)
                 if cfg.speculative_algorithm
                 else 1
             )
-            decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
+            eager_decode_tokens = eager_requests * tokens_per_request
+            if model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH):
+                # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
+                # verify past the largest graph bucket has no fallback either.
+                decode_tokens = max(decode_tokens, eager_decode_tokens)
+            else:
+                # Other no-fallback models also run eager decode through MegaMoE;
+                # under DP + SP-MoE each rank routes its attn-TP shard.
+                attn_cp_size = getattr(cfg, "attn_cp_size", 1)
+                attn_tp_size = max(cfg.tp_size // cfg.attn_dp_size // attn_cp_size, 1)
+                if (
+                    cfg.attn_dp_size > 1
+                    and attn_cp_size == 1
+                    and attn_tp_size > 1
+                    and _gathered_buffer_required_of(cfg)
+                ):
+                    eager_decode_tokens = ceil_div(eager_decode_tokens, attn_tp_size)
+                decode_tokens = max(decode_tokens, eager_decode_tokens)
         if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
         if max_tokens_per_rank < decode_tokens:
@@ -314,12 +334,11 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
 
     kimi = model_label in KIMI_K3_ARCHS
     if kimi:
-        prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
-        graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
-        if graph is not None and graph.backend != "disabled":
-            prefill_tokens = max(
-                prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
-            )
+        prefill_tokens = max(
+            prefill_tokens,
+            getattr(cfg, "max_prefill_tokens", 0) or 0,
+            _prefill_graph_max_tokens(cfg),
+        )
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
@@ -351,18 +370,22 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
         local_chunked_prefill_size = cfg.chunked_prefill_size
         # CP has its own padding and layout; keep its existing budget.
         if cfg.attn_cp_size == 1 and token_alignment > 1:
-            graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
-            if graph is not None and graph.backend != "disabled":
-                local_chunked_prefill_size = max(
-                    local_chunked_prefill_size,
-                    graph.max_bs or 0,
-                    max(graph.bs or [0]),
-                )
-            token_partition_size, token_alignment = token_alignment, 1
-            token_partition_name = "attn_tp_size (after attention DP)"
-            local_chunked_prefill_size = ceil_div(
-                local_chunked_prefill_size, token_partition_size
+            local_chunked_prefill_size = max(
+                local_chunked_prefill_size,
+                _prefill_graph_max_tokens(cfg),
             )
+            if _gathered_buffer_required_of(cfg):
+                token_partition_size, token_alignment = token_alignment, 1
+                token_partition_name = "attn_tp_size (after attention DP)"
+                local_chunked_prefill_size = ceil_div(
+                    local_chunked_prefill_size, token_partition_size
+                )
+            elif model_label == ERNIE5_5_MOE_ARCH:
+                token_alignment = 1
+                token_partition_name = "none (unsharded ERNIE FFN)"
+                local_chunked_prefill_size = _ernie_moe_rows_per_rank(
+                    cfg, local_chunked_prefill_size, sharded=False
+                )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"
