@@ -4,7 +4,6 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -116,6 +115,7 @@ class MoeRowTransport(ComputeTransport):
         input_ids,
         input_ids_global,
         *,
+        boundary_reduction: str,
         cp_return_contiguous=False,
         use_cp=None,
         moe_gather=None,
@@ -149,10 +149,11 @@ class MoeRowTransport(ComputeTransport):
         dp_return = (
             select_dp_return(
                 forward_batch,
-                may_reduce_scatter=envs.SGLANG_DP_USE_REDUCE_SCATTER.get()
+                may_reduce_scatter=boundary_reduction in ("rs", "rs+rsv")
                 and parallel.tp_size == parallel.attn_dp_size,
-                may_reduce_scatterv=True,
-                reduce_scatterv=should_use_dp_reduce_scatterv(),
+                may_reduce_scatterv=boundary_reduction in ("rsv", "rs+rsv"),
+                reduce_scatterv=boundary_reduction in ("rsv", "rs+rsv")
+                and should_use_dp_reduce_scatterv(),
             )
             if _use_tp_moe_gather
             else None
