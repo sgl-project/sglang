@@ -86,6 +86,8 @@ def _build_page_interleaved_dcp_plan(
 
 
 class AscendKVManager(MooncakeKVManager):
+    reports_transfer_latency = False
+
     def __init__(
         self,
         args,

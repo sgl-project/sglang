@@ -7,7 +7,8 @@ Only the transfer worker can send that ACK after its write has drained.
 import threading
 import unittest
 from collections import defaultdict
-from unittest.mock import MagicMock
+from queue import SimpleQueue
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from test_deferred_decode_kv_release import (
@@ -20,8 +21,14 @@ from test_deferred_decode_kv_release import (
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+    TransferInfo,
+)
 from sglang.srt.disaggregation.utils import is_abort_failure_reason
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -196,6 +203,49 @@ class TestMooncakeAbortNotification(
         manager.transfer_worker(queue, MagicMock())
         self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
         self.assertEqual(manager._staging_outstanding.get(ROOM, 0), 0)
+
+    def test_transfer_metric_spans_all_chunks_without_poll_delay(self):
+        """The byte count covers both sends even when Success is polled late."""
+        manager = _manager()
+        self._prepare_worker(manager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.sender_trace_module = None
+        manager.enable_all_cp_ranks_for_transfer = False
+        manager.is_dummy_cp_rank = False
+        manager.kv_item_lens_sum = 128 * 1024**2
+        manager.state_item_lens_sum = 0
+        manager._kv_replica_factor = 1
+        target = next(iter(manager.transfer_infos[ROOM].values()))
+        target.dst_kv_indices = np.array([1, 2], dtype=np.int32)
+        queue = SimpleQueue()
+        manager._queue_transfer_chunk = queue.put
+
+        with patch("sglang.srt.disaggregation.common.conn.get_parallel") as parallel:
+            parallel.return_value.num_dp_ranks = 1
+            sender = MooncakeKVSender(manager, "unused", ROOM)
+        sender.init(2, aux_index=0)
+        manager.update_status(ROOM, KVPoll.WaitingForInput)
+        with patch("sglang.srt.disaggregation.common.conn.time.perf_counter") as clock:
+            clock.return_value = 1.0
+            sender.send(np.array([1], dtype=np.int32))
+            clock.return_value = 1.2
+            sender.send(np.array([2], dtype=np.int32))
+            queue.put(None)
+            clock.return_value = 1.3
+            manager.transfer_worker(queue, MagicMock())
+            clock.return_value = 2.0
+            self.assertEqual(sender.poll(), KVPoll.Success)
+
+        sender.clear()
+        stats = SchedulerReqTimeStats(enable_metrics=False)
+        stats.set_prefill_transfer_queue_entry_time(1.2)
+        stats.set_completion_time(2.0)
+        result = stats.compute_and_observe_kv_transfer_metrics(
+            sender.get_transfer_metric()
+        )
+        self.assertAlmostEqual(result["total_mb"], 256.0)
+        self.assertAlmostEqual(result["latency_ms"], 300.0)
+        self.assertAlmostEqual(result["speed_gb_s"], 0.25 / 0.3)
 
     def _abort_on_call(self, manager):
         """A failed send whose ABORT lands while its writes may be in flight."""
