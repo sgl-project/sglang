@@ -1305,7 +1305,10 @@ class Scheduler(
 
         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
 
-        if get_exec().moe.enable_paged_experts:
+        if (
+            get_exec().moe.enable_paged_experts
+            and get_disagg().disaggregation_mode != "decode"
+        ):
             # Every startup allocation is made: lower the prefill chunk if a step of the
             # configured size would not fit (init_chunked_prefill takes it).
             from sglang.srt.layers.moe.paged_experts.sizing import fit_prefill_chunk
