@@ -44,6 +44,7 @@ from sglang.srt.disaggregation.utils import (
     get_qsa_pending_state_indices,
     pp_sync_polls,
     should_send_replicated_state,
+    slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -2871,6 +2872,99 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+class TestAscendHybridPPCPTransfer(CustomTestCase):
+    def test_decode_waits_for_each_stages_kda_shards(self):
+        decode = object.__new__(CommonKVManager)
+        decode.kv_args = SimpleNamespace(engine_rank=1)
+        decode.attn_tp_size = 2
+        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
+        decode.is_mla_backend, decode.is_hybrid_mla_backend = False, True
+        decode.pp_size, decode.pp_rank = 1, 0
+        # CP4 is advertised as TP4 independently on both stages.
+        info = SimpleNamespace(
+            attn_tp_size=4, attn_cp_size=1, pp_size=2, enable_kv_cache_sharding=False
+        )
+        decode._resolve_rank_mapping(info)
+        self.assertEqual(info.target_tp_ranks, [2, 3])
+        self.assertEqual(info.target_pp_ranks, [0, 1])
+        self.assertEqual(info.required_prefill_response_num, 4)
+
+        senders = set()
+        with (
+            patch("sglang.srt.disaggregation.mooncake.conn.is_npu", return_value=True),
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+                return_value=SimpleNamespace(enable_dsa_cache_layer_split=False),
+            ),
+        ):
+            for stage in info.target_pp_ranks:
+                for rank in info.target_tp_ranks:
+                    prefill = object.__new__(MooncakeKVManager)
+                    prefill.kv_args = SimpleNamespace(engine_rank=rank)
+                    prefill.is_hybrid_mla_backend = True
+                    prefill.attn_tp_size, prefill.attn_tp_rank = 1, 0
+                    prefill.attn_cp_size, prefill.attn_cp_rank = 4, rank
+                    prefill.state_tp_size = 4
+                    prefill.pp_size, prefill.pp_rank = 2, stage
+                    prefill._should_skip_cp_replicated_state_transfer = Mock(
+                        return_value=False
+                    )
+                    self.assertEqual(
+                        prefill._get_dsa_cache_transfer_skip_flags(
+                            SimpleNamespace(dst_attn_tp_size=2)
+                        ),
+                        (rank == 3, False),
+                    )
+                    senders.add(prefill._prefill_unique_rank())
+        self.assertEqual(len(senders), info.required_prefill_response_num)
+
+    def test_tail_entries_follow_stage_layers_and_end_with_nextn(self):
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+        from sglang.srt.mem_cache.static_kv_storage import _static_state_entries
+
+        def npu_pool(ptrs):
+            pool = object.__new__(NPUMLATokenToKVPool)
+            pool.kpool_use_compress = True
+            pool.get_compress_tail_buf_infos = lambda: (
+                ptrs,
+                [512] * len(ptrs),
+                [64] * len(ptrs),
+            )
+            return pool
+
+        draft_pool = npu_pool([18, 28])
+
+        def tail_entries(target_ptrs, draft=None):
+            owner = npu_pool(target_ptrs)
+            hybrid = SimpleNamespace(
+                use_dsa=True,
+                full_kv_pool=owner,
+                layer_router=SimpleNamespace(
+                    sub_pool=lambda kind: None, wrapped_view=lambda: owner
+                ),
+                get_state_buf_infos=lambda: ([], [], []),
+                get_state_layer_ids=list,
+            )
+            entries = _static_state_entries(
+                hybrid,
+                draft_token_to_kv_pool=draft,
+                total_kv_layers=12,
+                state_pool=None,
+            )
+            self.assertEqual(
+                [entry.state_type for entry in entries.wire_entries],
+                [StateType.MAMBA, StateType.DSA_TAIL],
+            )
+            return list(entries.regions[entries.wire_entries[1].sub_pool].ptrs)
+
+        stage0 = tail_entries([10, 11, 20, 21])
+        stage1 = tail_entries([12, 22], draft_pool)
+        decode = tail_entries([10, 11, 12, 20, 21, 22], draft_pool)
+        self.assertEqual(decode, [10, 11, 12, 18, 20, 21, 22, 28])
+        self.assertEqual(stage0, slice_dsa_tail_dst_ptrs_for_pp(stage0, decode, 0, 2))
+        self.assertEqual(stage1, slice_dsa_tail_dst_ptrs_for_pp(stage1, decode, 2, 3))
 
 
 if __name__ == "__main__":

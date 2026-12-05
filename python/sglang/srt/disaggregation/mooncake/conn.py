@@ -104,6 +104,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -2650,6 +2651,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             f"Received AUX_DATA for bootstrap_room {room} with length:{len(data)}"
         )
 
+    def _uses_replicated_npu_pp_cp_kv(self) -> bool:
+        return (
+            is_npu()
+            and self.is_hybrid_mla_backend
+            and self.pp_size > 1
+            and self.state_tp_size != self.attn_tp_size
+            and self.kv_shard_size == 1
+            and not get_parallel().enable_dsa_cache_layer_split
+        )
+
     def _get_dsa_cache_transfer_skip_flags(
         self, info: Optional[KVArgsRegisterInfo]
     ) -> Tuple[bool, bool]:
@@ -2669,14 +2680,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.is_hybrid_mla_backend:
             return skip_kv, skip_state
 
-        if info is not None and self.attn_tp_size > info.dst_attn_tp_size:
-            sub_rank = (self.kv_args.engine_rank % self.attn_tp_size) % (
-                self.attn_tp_size // info.dst_attn_tp_size
+        # With PP+CP sharing the bootstrap exposes CP ranks as TP ranks.
+        # Elect a writer in that topology when several KDA shards feed one
+        # decode rank. Every shard still has to send its recurrent state.
+        transfer_tp_size = (
+            self.state_tp_size
+            if self._uses_replicated_npu_pp_cp_kv()
+            else self.attn_tp_size
+        )
+        if info is not None and transfer_tp_size > info.dst_attn_tp_size:
+            skip_kv = not should_send_replicated_state(
+                src_attn_tp_size=transfer_tp_size,
+                dst_attn_tp_size=info.dst_attn_tp_size,
+                local_tp_rank_in_group=self.kv_args.engine_rank % transfer_tp_size,
             )
-            if sub_rank != 0:
-                skip_kv = True
-                # Hybrid-MLA KV is replicated across these source ranks, but
-                # TP-sharded state needs every rank for the aggregation path.
 
         return skip_kv, skip_state
 
@@ -2717,6 +2734,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         prefill_state_indices: List,
         executor: concurrent.futures.ThreadPoolExecutor,
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+        *,
+        skip_dsa_tail: bool = False,
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
@@ -2835,6 +2854,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                if skip_dsa_tail or not src_keys:
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -3679,6 +3700,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     kv_chunk.state_indices,
                                     executor,
                                     target_rank_registration_info,
+                                    skip_dsa_tail=skip_kv,
                                 )
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
@@ -3709,8 +3731,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     )
                                     break
 
-                            # Only the last chunk we need to send the aux data;
-                            # a non-peer sends KV pages only.
+                            # The last PP stage produced the sampling metadata
+                            # and NEXTN seed. Give each decode slot one writer.
+                            send_aux = is_request_peer and (
+                                not self._uses_replicated_npu_pp_cp_kv()
+                                or (self.pp_rank == self.pp_size - 1 and not skip_kv)
+                            )
                             ret = (
                                 self.send_aux(
                                     req,
@@ -3718,7 +3744,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     target_rank_registration_info.dst_aux_ptrs,
                                     target_rank_registration_info.dst_aux_item_lens,
                                 )
-                                if is_request_peer
+                                if send_aux
                                 else 0
                             )
                             if ret != 0:
