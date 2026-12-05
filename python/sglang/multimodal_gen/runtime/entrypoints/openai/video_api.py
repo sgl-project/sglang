@@ -451,6 +451,8 @@ async def create_video(
     video_reference: Optional[UploadFile] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
+    # speech track for speech-to-video models; reaches the request as audio_path
+    audio_reference: Optional[UploadFile] = File(None),
     model: Optional[str] = Form(None),
     task_type: Optional[str] = Form(None),
     n: Optional[int] = Form(1),
@@ -571,6 +573,21 @@ async def create_video(
                     for key, value in extra_from_form.items()
                     if key not in request_field_names
                 }
+                if audio_reference is not None:
+                    try:
+                        extra_request_fields[
+                            "audio_path"
+                        ] = await save_first_input_image(
+                            audio_reference,
+                            # its own name, so it cannot replace the reference image
+                            f"{request_id}_audio",
+                            uploads_dir,
+                        )
+                    except Exception as e:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Failed to save audio_reference: {str(e)}",
+                        )
                 fps_val = form_value("fps", fps)
                 num_frames_val = form_value("num_frames", num_frames)
                 width_val = form_value("width", width)

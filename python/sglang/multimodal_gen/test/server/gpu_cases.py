@@ -1797,6 +1797,7 @@ STANDALONE_FILES = {
         "../unit/test_kandinsky6_sequence_parallel.py",
         "../unit/test_kandinsky6_sr_decode_parallel.py",
         "../unit/test_kandinsky6_sr_sequence_parallel.py",
+        "../unit/test_kandinsky_s2v_sequence_parallel.py",
         "../unit/test_nomas_parallel.py",
         "../unit/test_qwen3_encoder_graph_cuda.py",
         "../unit/test_qwen_image21_distributed.py",
@@ -1896,6 +1897,9 @@ STANDALONE_FILE_EST_TIMES = {
         # 2x GB300: 204 s, six spawned SR decode cases
         "../unit/test_kandinsky6_sr_decode_parallel.py": 240.0,
         "../unit/test_kandinsky6_sr_sequence_parallel.py": 90.0,
+        # H100: 111-122 s, three spawned launches (1 GPU, Ulysses 2, TP 2) on a
+        # tiny random-init transformer
+        "../unit/test_kandinsky_s2v_sequence_parallel.py": 130.0,
         # H200: TP/SP parity for SDPA and FA3 (55 s each), window decode (22 s)
         "../unit/test_nomas_parallel.py": 140.0,
         # 2x B300: 63 s, two spawned TP2 cases
