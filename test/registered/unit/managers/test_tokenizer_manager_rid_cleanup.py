@@ -745,6 +745,30 @@ class TestStoredRequestStats(CustomTestCase):
         self.assertEqual(reused.out_list, [])
         self.assertIs(tm.rid_to_state[rid], reused)
 
+    def test_embedding_rows_report_cached_tokens(self):
+        """An embedding output reports its prefix cache hit, as a generation does."""
+        tm = _make_tokenizer_manager(self)
+        rid = "embedding_request_stats_rid"
+        state = _make_req_state(rid)
+        state.obj = Mock(
+            spec=EmbeddingReqInput, rid=rid, stream=False, log_metrics=False
+        )
+        tm.rid_to_state[rid] = state
+        batch_output = BatchEmbeddingOutput(
+            rids=[rid],
+            finished_reasons=[{"type": "length"}],
+            embeddings=[[1.0]],
+            request_stats=[_request_stats(prompt_tokens=8, cached_tokens=5)],
+            placeholder_tokens_idx=None,
+            placeholder_tokens_val=None,
+        )
+        asyncio.run(tm._handle_batch_output(batch_output))
+
+        (out,) = state.out_list
+        self.assertEqual(out["meta_info"]["prompt_tokens"], 8)
+        self.assertEqual(out["meta_info"]["cached_tokens"], 5)
+        self.assertIsNone(out["meta_info"]["cached_tokens_details"])
+
 
 class TestRequestTpotGating(CustomTestCase):
     """Request TPOT is observed once, only for requests with a real decode
