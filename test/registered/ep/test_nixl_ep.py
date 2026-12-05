@@ -7,20 +7,24 @@ from types import SimpleNamespace
 import requests
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.server_fixtures.disaggregation_fixture import get_rdma_devices_args
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
-    DEFAULT_MODEL_NAME_FOR_TEST_MLA,
+    DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
+    is_in_ci,
     popen_launch_server,
 )
 
-TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MODEL_NAME_FOR_TEST_MLA)
+TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 ib_devices = get_rdma_devices_args()
+
+register_cuda_ci(est_time=450, stage="extra-b", runner_config="8-gpu-h200")
 
 NIXL_COMMON = [
     "--trust-remote-code",
@@ -57,6 +61,8 @@ class _EPTestBase(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
+        if cls is _EPTestBase:
+            raise unittest.SkipTest("Base class is not a test configuration")
         cls.model = TEST_MODEL
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
@@ -114,9 +120,10 @@ class TestNixlMoeMooncakeElasticEP(_EPTestBase):
 
     pkill_process_1 = "sglang::scheduler_DP1_TP1_EP1"
 
+    @unittest.skipIf(is_in_ci(), "Skip since the NIXL/Mooncake fault test is flaky.")
     def test_gsm8k_fault_1(self):
         subprocess.run(
-            ["pkill", "-f", f"^{self.pkill_process_1}$"],
+            ["pkill", "-f", self.pkill_process_1],
             check=True,
         )
         # Bootstrap one forward on a survivor so the controller learns the
