@@ -1,6 +1,7 @@
 import contextlib
 import logging
 import time
+from copy import copy
 from typing import Callable, List, Optional
 
 import torch
@@ -24,7 +25,10 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
-from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+from sglang.srt.layers.attention.triton_backend import (
+    TritonAttnBackend,
+    TritonMultiStepDraftBackend,
+)
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
@@ -811,7 +815,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ):
                     # Skip attention backend init for 1-step draft,
                     # `draft_forward` only does sample in this case.
-                    self.draft_attn_backend.init_forward_metadata(forward_batch)
+                    plan_batch = forward_batch
+                    if isinstance(self.draft_attn_backend, TritonMultiStepDraftBackend):
+                        plan_batch = self._prepare_eager_draft_metadata_batch(
+                            forward_batch
+                        )
+                    self.draft_attn_backend.init_forward_metadata(plan_batch)
                     forward_batch.mark_forward_metadata_ready()
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.draft_forward(
@@ -844,6 +853,51 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Returned rather than stashed on self so the caller owns lifetime.
             return verify_input, parent_list, top_scores_index
         return verify_input
+
+    def _prepare_eager_draft_metadata_batch(
+        self, forward_batch: ForwardBatch
+    ) -> ForwardBatch:
+        if forward_batch.global_num_tokens_cpu is None:
+            return forward_batch
+
+        _, _, num_tokens, bs, _ = forward_batch.resolve_mlp_sync_padding(
+            self.draft_runner
+        )
+        raw_bs = forward_batch.batch_size
+        if bs == raw_bs and num_tokens == forward_batch.positions.shape[0]:
+            return forward_batch
+
+        # The draft loop slices the raw tensors before ModelRunner pads each step.
+        plan_batch = copy(forward_batch)
+        plan_batch.spec_info = copy(forward_batch.spec_info)
+        plan_batch.batch_size = bs
+
+        attn_backend = self.draft_runner.attn_backend
+        seq_len_fill_value = (
+            attn_backend.get_cpu_graph_seq_len_fill_value()
+            if _is_cpu
+            else attn_backend.get_cuda_graph_seq_len_fill_value()
+        )
+        pad = forward_batch._pad_tensor_to_size
+        plan_batch.seq_lens = pad(forward_batch.seq_lens, bs, value=seq_len_fill_value)
+        if forward_batch.seq_lens_cpu is not None:
+            plan_batch.seq_lens_cpu = pad(
+                forward_batch.seq_lens_cpu, bs, value=seq_len_fill_value
+            )
+        if forward_batch.seq_lens_sum is not None:
+            plan_batch.seq_lens_sum += seq_len_fill_value * (bs - raw_bs)
+        plan_batch.req_pool_indices = pad(forward_batch.req_pool_indices, bs)
+        plan_batch.positions = pad(
+            forward_batch.positions, num_tokens, value=seq_len_fill_value
+        )
+        if forward_batch.out_cache_loc is not None:
+            # The iteration may own a wider verify window, but bind has already
+            # selected the draft columns from each request's row.
+            cache_cols_per_req = forward_batch.out_cache_loc.numel() // raw_bs
+            plan_batch.out_cache_loc = pad(
+                forward_batch.out_cache_loc, bs * cache_cols_per_req
+            )
+        return plan_batch
 
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args

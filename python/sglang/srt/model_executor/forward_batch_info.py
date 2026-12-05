@@ -1805,15 +1805,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
-    def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
-        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
-
+    def resolve_mlp_sync_padding(
+        self, model_runner: ModelRunner
+    ) -> tuple[List[int], DpPaddingMode, int, int, ForwardMode]:
         assert self.global_num_tokens_cpu is not None
-        assert self.global_num_tokens_for_logprob_cpu is not None
-
-        self._original_batch_size = self.batch_size
         global_num_tokens = list(self.global_num_tokens_cpu)
-        dp_real_rows = list(self.global_num_tokens_cpu)
         # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
         # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
         mega_moe_idle_materialize = _mega_moe_materializes_idle_rank(self)
@@ -1879,13 +1875,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
-        self.dp_padding_mode = dp_padding_mode
-        # Read once here, where dp_padding_mode is final: the idle-row branch
-        # below runs after another arm may have rewritten self.forward_mode.
-        materializes_dummy_extend = mega_moe_idle_materialize or (
-            self.is_extend_in_batch and dp_padding_mode.is_max_len()
-        )
-
         if dp_padding_mode.is_max_len():
             # when DP gather mode is all gather, we will use
             # all_gather_into_tensor to gather hidden states, where transferred
@@ -1893,28 +1882,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # reduce-scatter instead of all-reduce after MLP.
             max_num_tokens = max(global_num_tokens)
             global_num_tokens = [max_num_tokens] * sync_group_size
-            buffer_len = max_num_tokens * sync_group_size
-        else:
-            buffer_len = sum(global_num_tokens)
 
         num_tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
-
-        self.attn_tp_sequence_sharded = model_runner.attn_tp_sequence_sharded(
-            num_tokens
-        )
-
-        self.global_dp_buffer_len = buffer_len
-        self.global_num_tokens_padded_cpu = global_num_tokens
-        set_dp_buffer_len_from_batch(self)
-        set_is_extend_in_batch(self.is_extend_in_batch)
-
         bs = self.batch_size
-
+        forward_mode = self.forward_mode
         if (
-            self.forward_mode.is_decode()
-            or self.forward_mode.is_target_verify()
-            or self.forward_mode.is_draft_extend_v2()
-            or self.forward_mode.is_idle()
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or forward_mode.is_draft_extend_v2()
         ):
             # TARGET_VERIFY counts as extend; hybrid-SSM verify batches keep their
             # verify layout. MTP draft workers ("*E", no mamba layer) count as hybrid.
@@ -1932,14 +1907,49 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 and self.spec_info is not None
                 and not self.spec_info.is_draft_input()
             ):
-                if self.forward_mode.is_idle():
-                    self._original_forward_mode = self.forward_mode
-                    self.forward_mode = ForwardMode.TARGET_VERIFY
-                # Invert the spec_scale_global_num_tokens scaling.
-                bs = self.batch_size = num_tokens // self.spec_info.num_tokens_per_req
-            elif materializes_dummy_extend:
-                self._original_forward_mode = self.forward_mode
-                self.forward_mode = ForwardMode.EXTEND
+                if forward_mode.is_idle():
+                    forward_mode = ForwardMode.TARGET_VERIFY
+            elif mega_moe_idle_materialize or (
+                self.is_extend_in_batch and dp_padding_mode.is_max_len()
+            ):
+                forward_mode = ForwardMode.EXTEND
+                bs = 1 if self.seq_lens.shape[0] == 0 else bs
+                return global_num_tokens, dp_padding_mode, num_tokens, bs, forward_mode
+
+            # Invert the spec_scale_global_num_tokens scaling.
+            bs = (
+                num_tokens // self.spec_info.num_tokens_per_req
+                if self.spec_info is not None
+                else num_tokens
+            )
+        return global_num_tokens, dp_padding_mode, num_tokens, bs, forward_mode
+
+    def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
+        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+
+        assert self.global_num_tokens_cpu is not None
+        assert self.global_num_tokens_for_logprob_cpu is not None
+
+        self._original_batch_size = self.batch_size
+        dp_real_rows = list(self.global_num_tokens_cpu)
+        global_num_tokens, dp_padding_mode, num_tokens, bs, forward_mode = (
+            self.resolve_mlp_sync_padding(model_runner)
+        )
+        sync_group_size = len(global_num_tokens)
+        self.dp_padding_mode = dp_padding_mode
+        self.attn_tp_sequence_sharded = model_runner.attn_tp_sequence_sharded(
+            num_tokens
+        )
+
+        self.global_dp_buffer_len = sum(global_num_tokens)
+        self.global_num_tokens_padded_cpu = global_num_tokens
+        set_dp_buffer_len_from_batch(self)
+        set_is_extend_in_batch(self.is_extend_in_batch)
+
+        if forward_mode != self.forward_mode:
+            self._original_forward_mode = self.forward_mode
+            self.forward_mode = forward_mode
+            if forward_mode == ForwardMode.EXTEND:
                 # Fabricate a single dummy request covering num_tokens for an
                 # empty (idle) rank. Ranks reach this once MAX_LEN is forced for
                 # the prefill breakable CUDA graph (idle + prefill), which needs
@@ -1976,7 +1986,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_prefix_lens_cpu = [0]
                     self.extend_seq_lens_cpu = [int(num_tokens)]
                     self.extend_logprob_start_lens_cpu = [0]
-                    bs = self.batch_size = 1
                     # Keep idle fabricated rows masked. Bump the GLOBAL scalar;
                     # the LOCAL count is derived from it downstream.
                     # (global_num_token_non_padded is None unless
@@ -1999,18 +2008,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_prefix_lens_cpu = self.extend_prefix_lens.cpu().tolist()
                     self.extend_seq_lens_cpu = self.extend_seq_lens.cpu().tolist()
                     self.extend_logprob_start_lens_cpu = self.extend_prefix_lens_cpu
-            else:
-                if self.spec_info is not None:
-                    # Invert the spec_scale_global_num_tokens scaling.
-                    bs = self.batch_size = (
-                        num_tokens // self.spec_info.num_tokens_per_req
-                    )
-                else:
-                    bs = self.batch_size = num_tokens
-        elif self.forward_mode.is_extend():
+        elif forward_mode.is_extend_without_speculative():
             self.extend_num_tokens = num_tokens
 
         # padding
+        self.batch_size = bs
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
         self.use_pin_memory = not _is_cpu
