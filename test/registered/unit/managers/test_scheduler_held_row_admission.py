@@ -19,7 +19,10 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
 )
-from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler import ADMISSION_RETRY_DECAY_STEPS, Scheduler
+from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
+    NewTokenRatioTracker,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -291,6 +294,73 @@ class TestHeldRowAdmission(CustomTestCase):
         _, adder = self._build_batch(s, ScheduleBatch(reqs=running), False)
         self.assertEqual(adder.rem_input_tokens, 1024 + len(running))
         self.assertEqual(adder.rem_chunk_tokens, 1024 + len(running))
+
+
+class TestAdmissionRetryAsRatioDecays(CustomTestCase):
+    """A batch closed by NO_TOKEN reopens while the new token ratio decays (#52821)."""
+
+    def _scheduler(self, waiting, current=0.7):
+        return SimpleNamespace(
+            new_token_ratio_tracker=NewTokenRatioTracker(
+                init=0.7, min=0.1, decay=0.001, current=current
+            ),
+            waiting_queue=[object()] * waiting,
+            decays_since_admission_retry=0,
+        )
+
+    def _decay(self, s, batch, steps):
+        for _ in range(steps):
+            Scheduler._decay_new_token_ratio(s, batch)
+
+    def test_full_batch_reopens_after_the_retry_interval(self):
+        s = self._scheduler(waiting=1)
+        batch = SimpleNamespace(batch_is_full=True)
+        self._decay(s, batch, ADMISSION_RETRY_DECAY_STEPS - 1)
+        self.assertTrue(batch.batch_is_full)
+        self._decay(s, batch, 1)
+        self.assertFalse(batch.batch_is_full)
+
+    def test_empty_queue_keeps_the_batch_closed(self):
+        s = self._scheduler(waiting=0)
+        batch = SimpleNamespace(batch_is_full=True)
+        self._decay(s, batch, 4 * ADMISSION_RETRY_DECAY_STEPS)
+        self.assertTrue(batch.batch_is_full)
+
+    def test_ratio_at_its_floor_keeps_the_batch_closed(self):
+        s = self._scheduler(waiting=1, current=0.1)
+        batch = SimpleNamespace(batch_is_full=True)
+        self._decay(s, batch, 4 * ADMISSION_RETRY_DECAY_STEPS)
+        self.assertTrue(batch.batch_is_full)
+
+    def test_last_decay_step_reopens_the_batch(self):
+        s = self._scheduler(waiting=1, current=0.1005)
+        batch = SimpleNamespace(batch_is_full=True)
+        self._decay(s, batch, 1)
+        self.assertEqual(s.new_token_ratio_tracker.current, 0.1)
+        self.assertFalse(batch.batch_is_full)
+
+    def test_ratio_raised_to_its_floor_keeps_the_batch_closed(self):
+        s = self._scheduler(waiting=1, current=0.02)
+        batch = SimpleNamespace(batch_is_full=True)
+        self._decay(s, batch, 1)
+        self.assertEqual(s.new_token_ratio_tracker.current, 0.1)
+        self.assertTrue(batch.batch_is_full)
+
+    def test_decay_reopens_each_pipeline_microbatch(self):
+        # The last ratio decrease may happen on a batch already open.
+        for current, steps, first_full in (
+            (0.7, ADMISSION_RETRY_DECAY_STEPS, True),
+            (0.1005, 1, False),
+        ):
+            with self.subTest(current=current):
+                s = self._scheduler(waiting=1, current=current)
+                s.running_mbs = [
+                    ScheduleBatch(reqs=[_Req(holds_row=True)], batch_is_full=full)
+                    for full in (first_full, True)
+                ]
+                for step in range(steps):
+                    self._decay(s, s.running_mbs[step % 2], 1)
+                self.assertFalse(any(batch.batch_is_full for batch in s.running_mbs))
 
 
 if __name__ == "__main__":
