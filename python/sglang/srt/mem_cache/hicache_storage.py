@@ -193,6 +193,18 @@ def host_pool_name(name: str) -> HostPoolName:
     return str(name)
 
 
+def pool_is_rank_keyed(
+    pool_name: str, host_pool: Any, storage_config: HiCacheStorageConfig
+) -> bool:
+    """Whether a host pool's page bytes differ across attention-TP ranks,
+    so its legacy L3 keys carry the TP rank and every TP rank writes them."""
+    if pool_name == PoolName.KV:
+        return not storage_config.is_rank_replicated
+    from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+
+    return pool_name == PoolName.MAMBA or isinstance(host_pool, MHATokenToKVPoolHost)
+
+
 class PoolHitPolicy(str, Enum):
     """Hit policy for batch_exists_v2 per-pool prefix matching.
 
@@ -436,9 +448,9 @@ class HiCacheStorage(ABC):
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
     requires_rank_local_backup = False
-    # Where HiCache does elect one writer, the backend keys MHA draft and
-    # draft-SWA pools by rank, so every rank backs them up (see
-    # HybridCacheController.should_backup).
+    # Where HiCache does elect one writer, the backend keys every
+    # pool_is_rank_keyed side pool by rank, not only Mamba, so every rank
+    # backs them up (see HybridCacheController.should_backup).
     rank_keyed_mha_drafts = False
 
     # Opt-in: the backend reports its own residency as KV events, published
@@ -948,8 +960,13 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
+    rank_keyed_mha_drafts = True
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
+        self._storage_config = storage_config
+        # Mamba state is rank-keyed whether or not its host pool is registered.
+        self._rank_keyed_pools = {PoolName.MAMBA.value}
         self._unified_suffixes = None
         self._unified_chunk_sizes = {}
         self._unified_chunk_spans = storage_config.unified_chunk_spans
@@ -1124,6 +1141,8 @@ class HiCacheFile(HiCacheStorage):
                 self._validate_unified_page_bytes(
                     host_pool.page_unified_layout.bytes_per_page
                 )
+        if pool_is_rank_keyed(host_pool_name, host_pool, self._storage_config):
+            self._rank_keyed_pools.add(host_pool_name)
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
     def _page_chunks(self, key: str, page: torch.Tensor):
@@ -1136,8 +1155,8 @@ class HiCacheFile(HiCacheStorage):
         ]
 
     def _get_suffixed_key(self, key: str) -> str:
-        # Mamba state is TP-sharded even when the model's MLA KV is replicated.
-        if key.endswith(f".{PoolName.MAMBA.value}"):
+        # Side pool keys end in ".{pool name}" (see _log_key).
+        if key.rpartition(".")[2] in self._rank_keyed_pools:
             return key + self.tp_config_suffix
         return key + self.config_suffix
 
