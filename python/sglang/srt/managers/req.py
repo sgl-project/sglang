@@ -1565,18 +1565,31 @@ class Req(ReqDllmMixin):
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
-                for stop_str in self.sampling_params.stop_strs:
-                    if stop_str in tail_str:
-                        match = self._locate_str_stop_match(
-                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
+                tail_len = self._stop_match_tail_len(new_accepted_len)
+                start = len(self.output_ids) - tail_len
+                token_window = self.output_ids[start:]
+                for token_count in range(
+                    max(1, len(token_window) - new_accepted_len + 1),
+                    len(token_window) + 1,
+                ):
+                    if token_count == len(token_window):
+                        prefix = tail_str
+                    else:
+                        prefix = self.tokenizer.decode(token_window[:token_count])
+                    matched_stop = None
+                    matched_pos = len(prefix) + 1
+                    for stop_str in self.sampling_params.stop_strs:
+                        pos = prefix.find(stop_str)
+                        if 0 <= pos < matched_pos:
+                            matched_stop = stop_str
+                            matched_pos = pos
+                    if matched_stop is not None:
+                        self.finished_reason = FINISH_MATCHED_STR(
+                            matched=matched_stop,
+                            trim_suffix_len=len(prefix) - matched_pos - len(matched_stop),
                         )
-                        if match is not None:
-                            finished_len, _, suffix_len = match
-                            self.finished_reason = FINISH_MATCHED_STR(
-                                matched=stop_str, trim_suffix_len=suffix_len
-                            )
-                            self.finished_len = finished_len
-                            return True
+                        self.finished_len = start + token_count
+                        return True
 
             # Check stop regex
             if len(self.sampling_params.stop_regex_strs) > 0:
