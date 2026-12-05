@@ -1078,6 +1078,23 @@ def test_background_task_lifecycle(response_serving, outcome):
     asyncio.run(run())
 
 
+def test_parent_session_id_forwarded_to_engine(response_serving):
+    serving = response_serving()
+    asyncio.run(
+        serving.create_responses(
+            ResponsesRequest(
+                model="x",
+                input="child turn",
+                parent_session_id="parent-session",
+                store=False,
+            )
+        )
+    )
+
+    generated_request = serving.tokenizer_manager.generate_request.call_args.args[0]
+    assert generated_request.parent_session_id == "parent-session"
+
+
 INLINE_SYSTEM_TEMPLATE = (
     "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}{% endfor %}"
 )
