@@ -3252,6 +3252,26 @@ class TestHiCacheArgs(CustomTestCase):
                 else:
                     handle_hicache(args)
 
+    def test_mla_hicache_host_dedup_requires_direct_l2_only(self):
+        base = {
+            "enable_hierarchical_cache": True,
+            "enable_mla_hicache_host_dedup": True,
+            "hicache_io_backend": "direct",
+            "hicache_mem_layout": "page_first",
+        }
+        # Checked after layout resolution: direct + page_first is page_first_direct.
+        handle_hicache(self._make_args(**base))
+        for override in (
+            {"hicache_io_backend": "kernel"},
+            {"hicache_storage_backend": "file"},
+            {"pp_size": 2},
+        ):
+            with (
+                self.subTest(**override),
+                self.assertRaisesRegex(ValueError, "requires --hicache-io-backend"),
+            ):
+                handle_hicache(self._make_args(**(base | override)))
+
     def test_external_linker_rejects_the_hicache_storage_extra_config(self):
         for backend in ("mooncake", "mori"):
             with self.subTest(backend=backend):
