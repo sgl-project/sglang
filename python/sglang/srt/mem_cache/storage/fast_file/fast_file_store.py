@@ -685,7 +685,7 @@ class HiCacheFastFile(HiCacheFile):
         suffixed = self._get_suffixed_key(key)
         if self.metadata_cache is not None and self.metadata_cache.contains(suffixed):
             return True
-        if not os.path.exists(self._page_path(suffixed)):
+        if not os.path.isfile(self._page_path(suffixed)):
             return False
         if self.metadata_cache is not None:
             self.metadata_cache.add(suffixed)
@@ -695,7 +695,7 @@ class HiCacheFastFile(HiCacheFile):
         stem = filename[:-4]
         if self.metadata_cache is not None and self.metadata_cache.contains(stem):
             return filename
-        if not os.path.exists(os.path.join(self.file_path, filename)):
+        if not os.path.isfile(os.path.join(self.file_path, filename)):
             return None
         if self.metadata_cache is not None:
             self.metadata_cache.add(stem)

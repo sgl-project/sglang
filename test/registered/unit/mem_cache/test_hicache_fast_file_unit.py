@@ -796,5 +796,62 @@ class TestMetadataCacheIntegration(FastFileTestBase):
             self.assertTrue(b.set("k1", _t(50)))
 
 
+class TestRegularPageLookup(FastFileTestBase):
+    def test_legacy_prefix_stops_at_a_directory_named_like_a_page(self):
+        for enable_cache in (False, True):
+            with self.subTest(enable_metadata_cache=enable_cache):
+                backend = self.make_backend(
+                    read_workers=2, enable_metadata_cache=enable_cache
+                )
+                self.assertTrue(backend.set("first", _t(32, fill=1)))
+                self.assertTrue(backend.set("last", _t(32, fill=3)))
+                directory = backend._page_path(backend._get_suffixed_key("hole"))
+                os.mkdir(directory)
+
+                self.assertEqual(backend.batch_exists(["first", "hole", "last"]), 1)
+                self.assertFalse(backend.exists("hole"))
+                if backend.metadata_cache is not None:
+                    self.assertFalse(
+                        backend.metadata_cache.contains(
+                            backend._get_suffixed_key("hole")
+                        )
+                    )
+                self.assertTrue(os.path.isdir(directory))
+                os.rmdir(directory)
+                self.assertTrue(backend.set("hole", _t(32, fill=2)))
+                self.assertEqual(backend.batch_exists(["first", "hole", "last"]), 3)
+
+    def test_sidecar_prefix_stops_at_a_directory_named_like_a_page(self):
+        for enable_cache in (False, True):
+            with self.subTest(enable_metadata_cache=enable_cache):
+                backend = self.make_backend(
+                    read_workers=2, enable_metadata_cache=enable_cache
+                )
+                keys = ["first", "hole", "last"]
+                self.assertTrue(backend.batch_set(keys, [_t(32) for _ in keys]))
+                component = PoolName.SWA
+                for key in ("first", "last"):
+                    self.assertTrue(
+                        backend.set(backend._log_key(component, key), _t(16))
+                    )
+                missing_sidecar = backend._get_component_key("hole", component)
+                path = backend._page_path(missing_sidecar)
+                os.mkdir(path)
+                transfer = PoolTransfer(name=component, keys=keys)
+
+                result = backend.batch_exists_v2(keys, [transfer])
+                self.assertEqual(result.kv_hit_pages, 1)
+                if backend.metadata_cache is not None:
+                    self.assertFalse(backend.metadata_cache.contains(missing_sidecar))
+                self.assertTrue(os.path.isdir(path))
+                os.rmdir(path)
+                self.assertTrue(
+                    backend.set(backend._log_key(component, "hole"), _t(16))
+                )
+                self.assertEqual(
+                    backend.batch_exists_v2(keys, [transfer]).kv_hit_pages, 3
+                )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
