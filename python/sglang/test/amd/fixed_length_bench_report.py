@@ -16,6 +16,29 @@ POINT_HEADER = (
     "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
 )
 
+# What docker/rocm.Dockerfile pins for the MI35x image: name, GitHub repo,
+# and the pip distribution or git checkout the harness reads its version from.
+COMPONENTS = (
+    ("ROCm SDK", "", "rocm-sdk-core"),
+    ("torch", "", "torch"),
+    ("torchvision", "", "torchvision"),
+    ("torchaudio", "", "torchaudio"),
+    ("triton", "triton-lang/triton", "triton"),
+    ("triton-ext", "triton-lang/triton-ext", "/sgl-workspace/triton-ext"),
+    ("aiter", "ROCm/aiter", "/sgl-workspace/aiter"),
+    ("sgl-amd-mono", "sgl-project/sgl-amd-mono", "sgl-amd-mono"),
+    ("mori", "ROCm/mori", "/sgl-workspace/mori"),
+    ("Mooncake", "kvcache-ai/Mooncake", "/sgl-workspace/Mooncake"),
+    ("tilelang", "tile-ai/tilelang", "/opt/tilelang"),
+    (
+        "fast-hadamard-transform",
+        "jeffdaily/fast-hadamard-transform",
+        "/sgl-workspace/fast-hadamard-transform",
+    ),
+    ("ucx", "openucx/ucx", "/sgl-workspace/ucx"),
+    ("nixl", "ai-dynamo/nixl", "/sgl-workspace/nixl"),
+)
+
 
 def _workload(isl: int, osl: int) -> str:
     def short(n: int) -> str:
@@ -35,6 +58,18 @@ def _cell_text(text: str) -> str:
     return " ".join(text.split()).replace("|", "/")
 
 
+def _linked(text: str, url: str) -> str:
+    return f"[`{text}`]({url})" if text != "?" else "`?`"
+
+
+def _version_line(name: str, repo: str, version: str) -> str:
+    """A 40-character version is a commit, linked when its repo is known."""
+    if repo and len(version) == 40:
+        url = f"https://github.com/{repo}/commit/{version}"
+        return f"| {name} | {_linked(text=version[:10], url=url)} |\n"
+    return f"| {name} | `{version or '?'}` |\n"
+
+
 def _server_line(record: dict) -> str:
     gsm8k = record.get("gsm8k") or {}
     if record.get("error"):
@@ -42,11 +77,7 @@ def _server_line(record: dict) -> str:
     else:
         mark = "✅" if gsm8k.get("passed") else "❌"
         status = f"{mark} {_num(gsm8k.get('accuracy'), '.3f')}"
-    return (
-        f"| {record['cell']} | {status} | {_num(gsm8k.get('threshold'), '.2f')} "
-        f"| `{record.get('image') or '?'}` "
-        f"| `{(record.get('sglang_commit') or '?')[:10]}` |\n"
-    )
+    return f"| {record['cell']} | {status} | {_num(gsm8k.get('threshold'), '.2f')} |\n"
 
 
 def _point_line(record: dict, point: dict) -> str:
@@ -116,7 +147,7 @@ def _config_block(records: list) -> str:
     text = html.escape("\n".join(lines), quote=False)
     # <pre> after a blank line is a raw HTML block, so only HTML needs escaping.
     return (
-        "\n<details><summary>Server command</summary>\n\n"
+        "\n<details><summary>Server command and env</summary>\n\n"
         f"<pre>\n{text}\n</pre>\n\n</details>\n"
     )
 
@@ -128,20 +159,39 @@ def _server_order(record: dict) -> tuple:
 
 
 def render_markdown(records: list) -> str:
-    """The GSM8K gate and the command of each server, then one table per
-    workload with every concurrency, whichever server cell measured it."""
+    """The software versions, the GSM8K gate and the command of each server,
+    then one table per workload with every concurrency, whichever server cell
+    measured it."""
     if not records:
         return "No fixed-length results.\n"
     head = records[0]
-    revision = next(
-        (r["model_revision"] for r in records if r.get("model_revision")), "?"
-    )
+
+    def first(key: str) -> str:
+        return next((r[key] for r in records if r.get(key)), "?")
+
+    model, revision, image = head["model"], first("model_revision"), first("image")
+    image_repo, _, tag = image.partition(":")
+    # Only a plain Docker Hub name is linked; one with a registry host is not.
+    on_docker_hub = image_repo.count("/") == 1 and tag and "@" not in image
+    image_url = f"https://hub.docker.com/r/{image_repo}/tags?name={tag}"
+    revision_url = f"https://huggingface.co/{model}/tree/{revision}"
+    versions = next((r["versions"] for r in records if r.get("versions")), {})
     out = [
         "tok/s/user = 1000 / median TPOT. Per GPU = divided by the server's TP size.\n"
-        f"\n## {head['title']}\n\n`{head['model']}` @ `{revision[:10]}`\n\n"
-        "| server | GSM8K | threshold | image | sglang |\n"
-        "| --- | ---: | ---: | --- | --- |\n"
+        f"\n## {head['title']}\n\n[`{model}`](https://huggingface.co/{model}) @ "
+        f"{_linked(text=revision[:10], url=revision_url)}\n\n"
+        "| component | version |\n"
+        "| --- | --- |\n"
+        f"| image | {_linked(text=image, url=image_url) if on_docker_hub else f'`{image}`'} |\n",
+        _version_line(
+            name="sglang", repo="sgl-project/sglang", version=first("sglang_commit")
+        ),
     ]
+    out += [
+        _version_line(name=name, repo=repo, version=versions.get(name) or "")
+        for name, repo, _ in COMPONENTS
+    ]
+    out.append("\n| server | GSM8K | threshold |\n| --- | ---: | ---: |\n")
     by_server = sorted(records, key=_server_order)
     out += [_server_line(record) for record in by_server]
     out.append(_config_block(by_server))

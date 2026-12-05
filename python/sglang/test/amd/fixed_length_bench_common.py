@@ -23,6 +23,7 @@ gates on performance: the run fails only when a server, GSM8K or a benchmark
 point fails.
 """
 
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -38,7 +39,7 @@ import msgspec
 import requests
 
 from sglang.srt.utils import find_local_repo_dir
-from sglang.test.amd.fixed_length_bench_report import render_markdown
+from sglang.test.amd.fixed_length_bench_report import COMPONENTS, render_markdown
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
@@ -117,7 +118,8 @@ def run_cells(
         test_case.assertIn(SELECTED_CELL, cells, f"not a cell of {name}")
         cells = {SELECTED_CELL: cells[SELECTED_CELL]}
     deadline = time.monotonic() + RUN_BUDGET
-    commit, image = _sglang_commit(), os.environ.get("CI_IMAGE", "")
+    commit, image = _git_commit(Path(__file__).parent), os.environ.get("CI_IMAGE", "")
+    versions = {name: _component_version(source) for name, _, source in COMPONENTS}
     records = [
         _new_record(
             title=title,
@@ -126,6 +128,7 @@ def run_cells(
             cell=cell,
             commit=commit,
             image=image,
+            versions=versions,
         )
         for cell_name, cell in cells.items()
     ]
@@ -272,7 +275,13 @@ def _run_points(
 
 
 def _new_record(
-    title: str, model: str, cell_name: str, cell: Cell, commit: str, image: str
+    title: str,
+    model: str,
+    cell_name: str,
+    cell: Cell,
+    commit: str,
+    image: str,
+    versions: dict[str, str],
 ) -> dict:
     return {
         "title": title,
@@ -283,6 +292,7 @@ def _new_record(
         "server_args": cell.server_args,
         "server_env": cell.env,
         "sglang_commit": commit,
+        "versions": versions,
         "image": image,
         "error": "not run",
         "gsm8k": None,
@@ -307,13 +317,33 @@ def _new_point(workload: Workload, conc: int, error: str | None = None) -> dict:
     }
 
 
-def _sglang_commit() -> str:
+def _git_commit(path: Path) -> str:
     result = subprocess.run(
-        ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"],
+        ["git", "-C", str(path), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
     )
     return result.stdout.strip()
+
+
+def _component_version(source: str) -> str:
+    """Of a git checkout (a path), its commit; of a pip distribution, the
+    commit it was installed from, else its version. Empty when unknown."""
+    if source.startswith("/"):
+        return _git_commit(Path(source))
+    # Any failure is "unknown": the report must not stop a benchmark run.
+    try:
+        dist = importlib.metadata.distribution(source)
+        direct_url = json.loads(dist.read_text("direct_url.json") or "{}")
+        if "vcs_info" in direct_url:
+            return direct_url["vcs_info"]["commit_id"]
+        # An editable install: the commit of the checkout it points at.
+        if direct_url.get("url", "").startswith("file://"):
+            checkout = Path(direct_url["url"].removeprefix("file://"))
+            return _git_commit(checkout) or dist.version
+        return dist.version
+    except Exception:
+        return ""
 
 
 def _gsm8k(
