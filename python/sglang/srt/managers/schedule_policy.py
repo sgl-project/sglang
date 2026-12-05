@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+import time
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -149,8 +150,15 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 
 # Arbitrary; bounds per-round prefix work on the waiting queue.
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
-# peek-lpm's walk has no cutoff by default; passes without it use lpm's 128.
+# Walk-pass cutoff for peek-lpm / peek (0 = none); other passes use lpm's 128.
 PEEK_LPM_PREFIX_MATCH_MAX = envs.SGLANG_PEEK_LPM_PREFIX_MATCH_MAX.get()
+# peek's initial fairness-lane share; the dynamic lane adapts it within [0.1, 0.6].
+PEEK_INITIAL_FAIRNESS_SHARE = 0.3
+# Oldest-singleton wait, in seconds, at which the lane's age pressure saturates.
+PEEK_AGE_BUDGET_S = 2.0
+# Min shared prefix, in tokens, for a peek cluster, so a short chat template
+# forms none. Arbitrary; lpm's in-batch check threshold.
+PEEK_MIN_CLUSTER_DEPTH = 32
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
@@ -203,6 +211,23 @@ class CacheAwarePolicy(Enum):
     UNIBOOST = "uniboost"  # tail-aware admission boosting (UniBoost)
     # lpm's order, from one walk of a radix tree of the waiting queue
     PEEK_LPM = "peek-lpm"
+    # shared-prefix clusters admitted together, plus an adaptive fairness lane
+    PEEK = "peek"
+
+
+_PEEK_POLICIES = (CacheAwarePolicy.PEEK_LPM, CacheAwarePolicy.PEEK)
+
+
+def _is_permutation(order: List[int], n: int) -> bool:
+    """Whether ``order`` holds each of 0..n-1 exactly once. O(n)."""
+    if len(order) != n:
+        return False
+    seen = bytearray(n)
+    for i in order:
+        if not 0 <= i < n or seen[i]:
+            return False
+        seen[i] = 1
+    return True
 
 
 class CacheAgnosticPolicy(Enum):
@@ -232,6 +257,7 @@ class SchedulePolicy:
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
         shortest_prefill_load_scaling: Optional[ShortestPrefillLoadScaling] = None,
+        peek_rank_invariant: bool = False,
     ):
         self._lpm_gate_calls = 0
         self._on_bounded_state_change = None
@@ -272,20 +298,28 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
-        # peek-lpm: a radix tree of the waiting queue, walked against the cache.
-        # Outside the walk's scope (PendingQueueTree.attach_cache) it is lpm.
+        # peek-lpm / peek: a radix tree of the waiting queue, walked against the
+        # cache; outside the walk's scope (attach_cache) they run as lpm.
         self.pending_tree: Optional[PendingQueueTree] = None
-        if self.policy == CacheAwarePolicy.PEEK_LPM:
-            pending_tree = PendingQueueTree()
+        if self.policy in _PEEK_POLICIES:
+            name = self.policy.value
+            pending_tree = PendingQueueTree(
+                needs_cluster_order=self.policy == CacheAwarePolicy.PEEK
+            )
             why = pending_tree.attach_cache(tree_cache)
             if why is None:
                 self.pending_tree = pending_tree
-                logger.info("peek-lpm: ranking by the pending-tree walk")
+                logger.info("%s: ranking by the pending-tree walk", name)
             else:
                 logger.info(
-                    "peek-lpm: outside the walk's scope (%s); running as lpm", why
+                    "%s: outside the walk's scope (%s); running as lpm", name, why
                 )
                 self.policy = CacheAwarePolicy.LPM
+        # Carried across passes. Under TP/PP the lane's clock is processed prefill
+        # tokens, as uniboost's, so every rank admits the same batch.
+        self.peek_fairness_share = PEEK_INITIAL_FAIRNESS_SHARE
+        self.peek_rank_invariant = peek_rank_invariant
+        self._peek_logged_fallback = False
 
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
@@ -293,6 +327,12 @@ class SchedulePolicy:
             envs.SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN.get() / 1e6
         )
         self.uniboost_rank_invariant = uniboost_rank_invariant
+        # Positive, else every arrival reads as absent; 64e-6 is uniboost's default.
+        self.peek_s_per_token = (
+            self.uniboost_alpha_s_per_token
+            if self.uniboost_alpha_s_per_token > 0
+            else 64e-6
+        )
         self.uniboost_gamma_ada: Optional[GammaAdaController] = None
         if self.policy == CacheAwarePolicy.UNIBOOST:
             self._init_uniboost(enable_uniboost_gamma_ada, uniboost_step_clock)
@@ -373,10 +413,10 @@ class SchedulePolicy:
                 + [r for r in tail if id(r) not in next_ids]
             )
 
-        # peek-lpm syncs its tree every pass, but the co-walk runs only when
-        # this pass will use its order: the cutoff is checked first, so an
-        # oversized queue falls back to FCFS without paying for the walk.
-        # None means this pass matches per request, as lpm.
+        # peek-lpm / peek sync their tree every pass, but the co-walk runs only
+        # when this pass will use its order: the cutoff is checked first, so an
+        # oversized queue falls back to FCFS without paying for the walk. None
+        # means this pass matches per request, as lpm.
         walked = False
         if self.pending_tree is not None:
             self.pending_tree.sync(waiting_queue)
@@ -384,7 +424,7 @@ class SchedulePolicy:
         policy = self._determine_active_policy(waiting_queue, walked)
         resident_hits = (
             self.pending_tree.walk(waiting_queue)
-            if walked and policy == CacheAwarePolicy.PEEK_LPM
+            if walked and policy in _PEEK_POLICIES
             else None
         )
         touch_policy = policy
@@ -406,6 +446,14 @@ class SchedulePolicy:
                 )
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
+        elif policy == CacheAwarePolicy.PEEK:
+            # Walk passes only; the walk touches no cache node, so refresh as FCFS.
+            touch_policy = CacheAgnosticPolicy.FCFS
+            self._sort_by_peek(
+                waiting_queue=waiting_queue,
+                resident_hits=resident_hits,
+                processed_tokens=processed_tokens,
+            )
         elif isinstance(policy, CacheAwarePolicy):
             if resident_hits is not None:
                 # The walk touches no cache node: refresh recency as FCFS does.
@@ -585,9 +633,9 @@ class SchedulePolicy:
     def _determine_active_policy(
         self, waiting_queue: List[Req], walked: Optional[bool] = None
     ) -> Policy:
-        if self.policy == CacheAwarePolicy.PEEK_LPM:
+        if self.policy in _PEEK_POLICIES:
             # Walk passes: SGLANG_PEEK_LPM_PREFIX_MATCH_MAX (0 = no cutoff).
-            # Other passes: lpm's 128.
+            # Other passes: lpm's 128, and peek ranks them as lpm.
             if walked is None:
                 walked = self.pending_tree.walkable()
             cap = (
@@ -595,6 +643,8 @@ class SchedulePolicy:
             )
             if cap and len(waiting_queue) > cap:
                 return CacheAgnosticPolicy.FCFS
+            if not walked and self.policy != CacheAwarePolicy.PEEK_LPM:
+                return CacheAwarePolicy.LPM
             return self.policy
         if (
             self.policy
@@ -893,6 +943,64 @@ class SchedulePolicy:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def _sort_by_peek(
+        self,
+        waiting_queue: List[Req],
+        resident_hits: List[int],
+        processed_tokens: int,
+    ) -> None:
+        """Sort by PEEK's cluster order (PEEK section 3.2), from the pending tree."""
+        tok_lens = [len(r.origin_input_ids) + len(r.output_ids) for r in waiting_queue]
+        if self.peek_rank_invariant:
+            # Rank-invariant clock in seconds; +1 so a stamp of 0 is not "unset".
+            s_per_token = self.peek_s_per_token
+            arrival = [
+                s_per_token * (r.arrival_processed_tokens + 1) for r in waiting_queue
+            ]
+            now = s_per_token * (processed_tokens + 1)
+        else:
+            arrival = [r.time_stats.wait_queue_entry_time for r in waiting_queue]
+            now = time.perf_counter()
+        out = self.pending_tree.cluster_order(
+            waiting_queue,
+            # Uncapped, as lpm's in-batch check reads them; capping could mark a
+            # cached request cold.
+            resident_hits,
+            tok_lens,
+            arrival,
+            now,
+            check_threshold=IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD,
+            deprioritize_threshold=IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD,
+            fairness_share=self.peek_fairness_share,
+            age_budget_s=PEEK_AGE_BUDGET_S,
+            min_cluster_depth=PEEK_MIN_CLUSTER_DEPTH,
+        )
+        if out is None or not _is_permutation(out[0], len(waiting_queue)):
+            # Stale tree tokens or a bad permutation: rank this pass as lpm,
+            # including its FCFS fallback above the cutoff.
+            if not self._peek_logged_fallback:
+                self._peek_logged_fallback = True
+                logger.warning(
+                    "%s: native order unusable (%s); ranking this pass as lpm",
+                    self.policy.value,
+                    "stale tokens" if out is None else "malformed order",
+                )
+            if len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX:
+                return
+            deprioritized = self._compute_prefix_matches(
+                waiting_queue, CacheAwarePolicy.LPM, None
+            )
+            SchedulePolicy._sort_by_longest_prefix(waiting_queue, deprioritized)
+            return
+        order, share = out
+        for r, hit, tok_len in zip(waiting_queue, resident_hits, tok_lens):
+            # As peek-lpm's walk: a miss stays 0.
+            r.num_matched_prefix_tokens = hit and min(
+                hit, r._compute_max_prefix_len(tok_len)
+            )
+        self.peek_fairness_share = share
+        waiting_queue[:] = [waiting_queue[i] for i in order]
 
     @staticmethod
     def _sort_by_longest_prefix(

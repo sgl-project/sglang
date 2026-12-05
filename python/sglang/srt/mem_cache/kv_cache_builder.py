@@ -517,11 +517,11 @@ def build_kv_cache(
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names,
         enable_session_radix_cache=get_memory().enable_session_radix_cache,
-        # peek-lpm's mirror needs the Python tree core's change hooks; an
-        # explicit backend wins.
+        # The peek-lpm / peek mirror needs the Python tree core's hooks;
+        # an explicit backend wins.
         tree_core_backend=(
             "python"
-            if get_schedule().schedule_policy == "peek-lpm"
+            if get_schedule().schedule_policy in ("peek-lpm", "peek")
             and not envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.is_set()
             else None
         ),

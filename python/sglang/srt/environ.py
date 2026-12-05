@@ -851,7 +851,7 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
-    # Waiting-queue cap for peek-lpm's walk (lpm's is 128); above it, FCFS.
+    # Waiting-queue cap for the peek-lpm / peek walk (lpm's is 128); above it, FCFS.
     # 0 = no cap.
     SGLANG_PEEK_LPM_PREFIX_MATCH_MAX = EnvInt(0)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
