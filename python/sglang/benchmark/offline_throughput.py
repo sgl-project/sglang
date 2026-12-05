@@ -238,7 +238,7 @@ def throughput_test_once(
 ):
     measurement_results = {
         "backend": backend_name,
-        "successful_requests": len(reqs),
+        "successful_requests": 0,
         "total_latency": -1,
         "total_input_tokens": sum(r.prompt_len for r in reqs),
         "total_output_tokens": -1,
@@ -303,9 +303,19 @@ def throughput_test_once(
     server_info = backend.get_server_info()
 
     measurement_results["total_latency"] = latency
-    measurement_results["total_output_tokens"] = sum(
-        o["meta_info"]["completion_tokens"] for o in gen_out
-    )
+    successful_requests = 0
+    total_output_tokens = 0
+    for output in gen_out:
+        meta_info = output["meta_info"]
+        finish_reason = meta_info.get("finish_reason") or {}
+        if finish_reason.get("type") == "abort":
+            # Queued aborts may omit completion-token accounting.
+            total_output_tokens += meta_info.get("completion_tokens", 0)
+        else:
+            successful_requests += 1
+            total_output_tokens += meta_info["completion_tokens"]
+    measurement_results["successful_requests"] = successful_requests
+    measurement_results["total_output_tokens"] = total_output_tokens
     measurement_results["request_throughput"] = (
         measurement_results["successful_requests"] / latency
     )
