@@ -7,10 +7,13 @@ from typing import Optional, Tuple
 
 import torch
 
-import sglang.srt.layers.attention.dsa.dsa_fused_front_hip as dsa_fused_front_hip
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
-from sglang.srt.layers.attention.dsa import dsa_indexer_hip, dsa_prologue_hip
+from sglang.srt.layers.attention.dsa import (
+    dsa_fused_front_hip,
+    dsa_indexer_hip,
+    dsa_prologue_hip,
+)
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.runtime_context import get_exec
@@ -38,10 +41,14 @@ class RocmNoPEPrologue:
         self.mono_k_norm = mono_k_norm
         # (key, head gate) of this layer forward's merged front GEMM (dsa_prologue_hip)
         self.front_key_gate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        # one launch for k_norm + index-K store + query quant + head gate
+        # one launch for k_norm + index-K store + query quant + head gate: the layer's
+        # static plan (dsa_prologue_hip.index_layer), resolved on the first forward
         self.fused_index_prep = dsa_prologue_hip.part_enabled("index")
-        # the latent KV rows this layer forward also stores here (dsa_fused_front_hip)
+        self.index_layer: Optional[dsa_prologue_hip.IndexLayer] = None
+        # the fused verify front (dsa_fused_front_hip): the latent KV rows this layer
+        # forward also stores here; it shares index_layer, resolving it on its first arm
         self.front_kv: Optional[dsa_fused_front_hip.FrontKv] = None
+        self.front_layer_resolved = False
 
     def merge_k_gate(self, indexer) -> None:
         if not (
@@ -100,18 +107,24 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
-        if front_kv is not None:
+        if front_kv is not None and front_kv.on_arming_stream():
+            # the latent KV is stored here; None: the index plan declined, as
+            # index_qk_prep's would
             fused = dsa_fused_front_hip.index_kv_prep(
-                indexer, forward_batch, layer_id, query, gate, key, front_kv
+                self, forward_batch, layer_id, query, gate, key, front_kv
             )
             if fused is not None:
                 return fused
-        if self.fused_index_prep:
-            fused = dsa_prologue_hip.index_qk_prep(
-                indexer, forward_batch, layer_id, query, gate, key
-            )
-            if fused is not None:
-                return fused
+        else:
+            if self.fused_index_prep and self.index_layer is None:
+                self.index_layer = dsa_prologue_hip.index_layer(indexer)
+                self.fused_index_prep = self.index_layer is not None
+            if self.fused_index_prep:
+                fused = dsa_prologue_hip.index_qk_prep(
+                    self.index_layer, forward_batch, layer_id, query, gate, key
+                )
+                if fused is not None:
+                    return fused
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

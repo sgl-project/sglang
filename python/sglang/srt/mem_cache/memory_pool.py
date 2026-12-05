@@ -39,7 +39,6 @@ import torch
 import triton
 import triton.language as tl
 
-import sglang.srt.layers.attention.dsa.dsa_fused_front_hip as dsa_fused_front_hip
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
@@ -67,7 +66,6 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa import dsa_prologue_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, maybe_dcp_kernel_indices
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
@@ -81,6 +79,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
@@ -312,6 +311,8 @@ def _set_kv_buffer_prefix_valid_impl(
     commit_lens: torch.Tensor,
     row_dim: int,
     store_dtype: torch.dtype,
+    page_size: int = 1,
+    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -359,6 +360,8 @@ def _set_kv_buffer_prefix_valid_impl(
         int(loc_2d.shape[1]),
         ROW_BYTES=row_bytes,
         BYTES_PER_TILE=bytes_per_tile,
+        PAGE=page_size,
+        HEAD_BYTES=head_dim * store_dtype.itemsize,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -376,6 +379,8 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
     row_dim: int,
     k_scale_is_tensor: bool = False,
     v_scale_is_tensor: bool = False,
+    page_size: int = 1,
+    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -425,6 +430,8 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         FP8_MAX=torch.finfo(k_cache.dtype).max,
         K_SCALE_IS_TENSOR=k_scale_is_tensor,
         V_SCALE_IS_TENSOR=v_scale_is_tensor,
+        PAGE=page_size,
+        HEAD_ELEMS=head_dim,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -2099,6 +2106,8 @@ class KvBufferDesc:
 
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
+    # Only the MLA pool's own door can be written by an external kernel.
+    supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
     rows_are_dcp_collapsed: bool = False
 
@@ -2165,6 +2174,16 @@ class KVCache(abc.ABC):
         """How each token sub-pool of this pool names a slot when no allocator
         translates: by the pool's own id, keyed by sub-pool name."""
         return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
+
+    def reset_request_rows(self, rows: List[int]) -> None:
+        """Request rows ``rows`` were handed out to new requests: reset what the
+        pool keeps per request row. A static pool's storage calls this at the
+        next forward, on the forward stream, outside every CUDA graph: after
+        the previous owners' last forward, which may still be in flight when the
+        rows change hands, and before the new owners' first.
+
+        The default does nothing, and no pool overrides the call yet. A pool
+        made of other pools forwards it when a member pool overrides it."""
 
     @cached_property
     def layer_router(self) -> KVLayerRouter:
@@ -2356,6 +2375,8 @@ def _set_mha_kv_buffer_prefix_valid(
             f"head_dim={pool.head_dim} v_head_dim={pool.v_head_dim}."
         )
 
+    page_size = pool.page_size if pool.use_hnd else 1  # HND: address rows by page.
+
     # No scale on ROCm: the eager fallback below is a plain saturating cast, which the fused kernel does
     # bit-exactly at scale 1.0 (one launch instead of five per layer).
     fused_k_scale = (
@@ -2395,6 +2416,8 @@ def _set_mha_kv_buffer_prefix_valid(
             row_dim=pool.row_dim,
             k_scale_is_tensor=isinstance(k_scale, torch.Tensor) and k_scale.is_cuda,
             v_scale_is_tensor=isinstance(v_scale, torch.Tensor) and v_scale.is_cuda,
+            page_size=page_size,
+            head_dim=pool.head_dim,
         )
         return
 
@@ -2427,10 +2450,14 @@ def _set_mha_kv_buffer_prefix_valid(
         commit_lens,
         row_dim=pool.row_dim,
         store_dtype=pool.store_dtype,
+        page_size=page_size,
+        head_dim=pool.head_dim,
     )
 
 
 class MHATokenToKVPool(KVCache, MHAKVView):
+    _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
+
     def __init__(
         self,
         size: int,
@@ -2904,6 +2931,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         ]
                         self.k_buffer = [buf[0, :rows] for buf in fused]
                         self.v_buffer = [buf[1, :rows] for buf in fused]
+                        self._kv_fused, self._kv_rows = fused, rows
                     else:
                         self.k_buffer = [_zeros(k_shape) for _ in range(self.layer_num)]
                         self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
@@ -2957,6 +2985,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Map owner tensors (in ``_build_kv_buffer_descs`` order) to k/v_buffer."""
         self.k_buffer = tensors[: self.layer_num]
         self.v_buffer = tensors[self.layer_num :]
+        self._kv_fused = None
 
     def _alloc_post_capture_buffers(self):
         dev = torch.device(self.device)
@@ -3303,11 +3332,16 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
             return
 
+        k_cache, v_cache = self.k_buffer[layer_idx], self.v_buffer[layer_idx]
+        if self._kv_fused is not None and torch.compiler.is_compiling():
+            # Slice here: two pre-made views of one tensor make Inductor clone it.
+            fused = self._kv_fused[layer_idx]
+            k_cache, v_cache = fused[0, : self._kv_rows], fused[1, : self._kv_rows]
         _set_kv_buffer_impl(
             cache_k,
             cache_v,
-            self.k_buffer[layer_idx],
-            self.v_buffer[layer_idx],
+            k_cache,
+            v_cache,
             loc,
             row_dim=self.row_dim,
             store_dtype=self.store_dtype,
@@ -4128,7 +4162,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
                     for _ in range(self.layer_num)
                 ]
                 self.dq_k_buffer = self.dq_v_buffer = None
-                if self.layer_num and get_platform().is_sm120:
+                if self.layer_num and mxfp8_kv_via_bf16(platform=get_platform()):
                     self.dq_k_buffer = torch.zeros(
                         (m, n, k), dtype=torch.bfloat16, device=self.device
                     )
@@ -5053,7 +5087,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
-    fused_dsa_kv_store = False
 
     def __init__(
         self,
@@ -5090,12 +5123,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             use_dsa
             and dtype == torch.float8_e4m3fn
             and override_kv_cache_dim is not None
-        )
-        # gfx950 fused DSA prologue KV writer, chosen once (the switch is process-wide)
-        self.fused_dsa_kv_store = (
-            _is_hip
-            and self.dsa_kv_cache_store_fp8
-            and dsa_prologue_hip.part_enabled("kv")
         )
         # When override_kv_cache_dim is provided with dsa model, we assume the
         # override kv cache dim is correct and use it directly.
@@ -5242,6 +5269,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             return 1
         return get_parallel().attn_dcp_size
 
+    @property
+    def supports_external_mla_kv_write(self) -> bool:
+        """Whether an external kernel may write the rows this pool's MLA door writes."""
+        return (
+            type(self).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
+            and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
+            and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
+            and not self.requires_physical_write_loc
+            and self._write_loc_dcp_span == get_parallel().attn_dcp_size
+        )
+
+    def owned_write_rows(self, loc: torch.Tensor) -> torch.Tensor:
+        """``loc`` as this rank's rows, -1 at the reserved slot 0 or another rank's."""
+        span = self._write_loc_dcp_span
+        owned = (loc % span == get_parallel().attn_dcp_rank) & (loc != 0)
+        return torch.where(owned, loc // span, -1)
+
     def _scatter_mla_rows(
         self,
         dst_buffer: torch.Tensor,
@@ -5294,6 +5338,42 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         else:
             self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
 
+    @cached_property
+    def _fused_dsa_kv_store(self):
+        """The gfx950 fused DSA prologue's fp8_ds_mla write (Kimi-K3.1 rows: power-of-two
+        tile scales) when its kv part is on, else None; resolved on the first write, so
+        with the switch off nothing is imported."""
+        if not (
+            _is_hip
+            and self.use_dsa
+            and self.kv_scale_ue8m0
+            and envs.SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE.get()
+        ):
+            return None
+        from sglang.srt.layers.attention.dsa import dsa_prologue_hip
+
+        if not dsa_prologue_hip.part_enabled("kv"):
+            return None
+        return dsa_prologue_hip.fp8_ds_mla_store
+
+    @cached_property
+    def _fused_front_kv_capture(self):
+        """The gfx950 fused DSA verify front's record of a Kimi-K3.1 fp8_ds_mla write
+        (dsa_fused_front_hip.capture_kv_write) when the front is enabled, else None;
+        resolved on the first write, so with the switch off nothing is imported."""
+        if not (
+            _is_hip
+            and self.use_dsa
+            and self.kv_scale_ue8m0
+            and envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.get()
+        ):
+            return None
+        from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
+
+        if not dsa_fused_front_hip.front_enabled():  # gfx950 only
+            return None
+        return dsa_fused_front_hip.capture_kv_write
+
     def _write_mla_kv_buffer(
         self,
         dst_buffer: torch.Tensor,
@@ -5323,22 +5403,19 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
-        elif (
-            _is_hip
-            and self.dsa_kv_cache_store_fp8
-            and self.use_dsa
-            and dsa_fused_front_hip.capture_kv_write(
-                self, dst_buffer, loc, cache_k_nope, cache_k_rope
-            )
-        ):
-            # gfx950 DSA fused front: recorded, launched with the indexer prologue
-            pass
-        elif self.fused_dsa_kv_store and dsa_prologue_hip.fp8_ds_mla_store(
-            self, dst_buffer, loc, cache_k_nope, cache_k_rope
-        ):
-            # gfx950 fused DSA prologue: tile quant + DCP-owner scatter in one launch
-            pass
         elif self.dsa_kv_cache_store_fp8:
+            front_capture = self._fused_front_kv_capture
+            if front_capture is not None and front_capture(
+                self, dst_buffer, loc, cache_k_nope, cache_k_rope
+            ):
+                # gfx950 DSA fused verify front: recorded here, launched by the indexer
+                return
+            fused_store = self._fused_dsa_kv_store
+            if fused_store is not None and fused_store(
+                self, dst_buffer, loc, cache_k_nope, cache_k_rope
+            ):
+                # gfx950 fused DSA prologue: tile quant + DCP-owner scatter, one launch
+                return
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes

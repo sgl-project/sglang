@@ -1,6 +1,9 @@
 """GPU check of the fused Kimi-K3.1 DSA decode / verify prologue (dsa_prologue_hip) against
-SGLang's stock ROCm launches on TP8 / DCP8 shapes: exactness / max abs diff and per-call
-time (CUDA-graph replay). One gfx950 GPU, nothing else running on it:
+SGLang's stock ROCm launches on TP8 / DCP8 shapes, and per-call time (CUDA-graph replay).
+The index and kv parts must store the same bytes and return the same query codes and
+weights as the stock launches; the merged GEMM reports its max abs difference (one GEMM
+in place of three may round differently). Exits 1 on any byte difference or failed case.
+One gfx950 GPU, nothing else running on it:
 
     python test/manual/kernels/test_dsa_prologue.py [--rows 8,24,48,96,192,288] [--only gemm,index,fp4,kv,all]
 
@@ -288,26 +291,27 @@ def main():
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=1)
+    exact = (
+        "idx8_cache_bytes_diff",
+        "idx4_cache_bytes_diff",
+        "kv_bytes_diff",
+        "idx8_q_codes_diff",
+        "idx4_q_bytes_diff",
+        "idx8_weights_maxabs",
+        "idx4_weights_maxabs",
+    )
     bad = [
         r
         for r in results
-        if any(
-            r.get(k, 0)
-            for k in (
-                "idx8_cache_bytes_diff",
-                "idx4_cache_bytes_diff",
-                "kv_bytes_diff",
-                "idx8_q_codes_diff",
-                "idx4_q_bytes_diff",
-            )
-        )
+        if any(r.get(k, 0) for k in exact) or any(k.endswith("_error") for k in r)
     ]
     if bad:
+        rows = ", ".join(str(r["rows"]) for r in bad)
         print(
-            f"NOTE: {len(bad)} row counts differ in stored bytes; see README (LayerNorm "
-            "reduction order can move a key by 1 bf16 ulp)",
+            f"FAIL: rows {rows} differ from the stock launches or failed",
             file=sys.stderr,
         )
+        sys.exit(1)
 
 
 if __name__ == "__main__":
