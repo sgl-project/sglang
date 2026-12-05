@@ -21,10 +21,13 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
+from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -35,6 +38,17 @@ class BeamForwardInputs:
     trie_levels: Optional[torch.Tensor] = None
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
+    # The forward returns the logits as the LM head wrote them, without an fp32 copy.
+    logits_in_lm_head_dtype: bool = False
+
+
+def uses_fast_vocab_selection(model_config: ModelConfig) -> bool:
+    """Whether beam selection takes the row normalizer kernel path: the switch is
+    on and the model has no trie. That path reads logits in any dtype."""
+    return (
+        envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        and get_beam_trie_config(model_config) is None
+    )
 
 
 def build_beam_forward_inputs(
@@ -44,4 +58,10 @@ def build_beam_forward_inputs(
     attention_metadata = shared_context_attention.build_metadata(batch, model_runner)
     if trie_levels is None and attention_metadata is None:
         return None
-    return BeamForwardInputs(trie_levels, attention_metadata)
+    return BeamForwardInputs(
+        trie_levels=trie_levels,
+        attention_metadata=attention_metadata,
+        # Only a batch of beam requests has attention metadata; nothing samples it.
+        logits_in_lm_head_dtype=attention_metadata is not None
+        and uses_fast_vocab_selection(model_runner.model_config),
+    )
