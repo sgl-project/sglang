@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo, split_cached_prefix_by_tier
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InitLoadBackParams,
@@ -33,14 +34,19 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     _OngoingPrefetch,
 )
 from sglang.srt.mem_cache.utils import get_hash_str
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
 def _window_hit(req):
     """The one window's ``Req.window_host_hit_lengths`` entry, read off a
     stand-in request."""
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
@@ -149,6 +155,7 @@ def _staged_fixture(full_match=2):
         kv=ReqKvInfo(cache_protected_len=2),
         extra_key=None,
         cache_salt=None,
+        _user_cache_salt=None,
         host_hit_length=0,
         host_hit_is_storage=False,
         host_loaded_length=0,
@@ -317,6 +324,52 @@ def _two_rank_divergent_live_sets(rank, rendezvous):
 
 
 class TestWaitingStorageSpan(unittest.TestCase):
+    def test_media_identity_survives_prefetch_trim_and_staging(self):
+        cache, pipeline, req = _staged_fixture(full_match=4)
+        pipeline.staged_prefetches.clear()
+        identity = MediaPrefixIdentity.from_spans(
+            [MediaCacheSpan(1, 2, bytes(32)), MediaCacheSpan(6, 7, bytes([1]) * 32)]
+        )
+        cache.prefetch_from_storage(
+            _REQ,
+            0,
+            list(range(2, 8)),
+            matched_prefix_tokens=[0, 1],
+            media_identity=identity,
+        )
+        info = cache.ongoing_prefetch[_REQ]
+        self.assertEqual(info.prefetch_key.media_identity, identity.slice(2, 8))
+        self.assertEqual(
+            pipeline.prefetch_prefix_key(_REQ).media_identity, identity.slice(0, 2)
+        )
+        operation = info.operation
+        # Use the real trim path: the retained suffix must keep prior media history.
+        operation.hash_value = ["a", "b", "c"]
+        operation.all_hash_values = list(operation.hash_value)
+        info, hit_tokens, _ = cache._trim_buffer_prefetch_full_head(
+            _REQ, info, operation, 4, 6
+        )
+        self.assertEqual(info.prefetch_key.media_identity, identity.slice(4, 8))
+        self.assertEqual(
+            pipeline.prefetch_prefix_key(_REQ).media_identity, identity.slice(0, 4)
+        )
+        info = info._replace(host_indices=torch.arange(4))
+        staged = pipeline._build_staged_prefetch(
+            _REQ,
+            info,
+            list(range(4)),
+            hit_tokens,
+            ["b", "c"],
+            [],
+            4,
+            media_identity=identity,
+        )
+        self.assertEqual(staged.media_identity, identity)
+        pipeline.staged_prefetches[_REQ] = staged
+        self.assertTrue(pipeline.prepare_staged_prefetch(req))
+        matched_key = cache.tree_core.match_full_device_prefix.call_args.args[0]
+        self.assertEqual(matched_key.media_identity, identity)
+
     def test_query_result_waits_for_scheduler_acceptance(self):
         cache, pipeline, _ = _staged_fixture()
         pipeline.staged_prefetches.clear()
@@ -435,10 +488,8 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         prefetch sets; the next tick's ready-count sync fails loud on both
         ranks before the vote could be issued with mismatched lengths."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_divergent_live_sets,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
+            fork_ranks(
+                _two_rank_divergent_live_sets, args=(f"{tmpdir}/gloo",), nprocs=2
             )
 
 
@@ -640,11 +691,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
                 )
                 held = pipeline.staged_prefetches[req.cache_request_handle]
                 pipeline.anchor_lock_cap_tokens = 8
-                pipeline._prefetch_prefix_ctx[req.cache_request_handle] = (
-                    [0, 1],
-                    None,
-                    None,
-                )
+                pipeline.set_prefix_ctx(req.cache_request_handle, [0, 1])
                 self.assertEqual(
                     pipeline.try_lock_anchor(req.cache_request_handle, 0), ("locked", 2)
                 )

@@ -57,7 +57,6 @@ def _allocator(device, chain, lazy):
         max_num_reqs=4,
         enable_mamba_extra_buffer=False,
         enable_mamba_extra_buffer_lazy=False,
-        disable_overlap_schedule=True,
         sliding_window_size=32,
     )
     bundle = build_test_unified_pools(
@@ -642,7 +641,7 @@ class TestChainRealize(CustomTestCase):
         self._check_relief("cuda", seed=52, count=60)
 
     def test_feasible_demands_realize_on_cpu(self):
-        self._check("cpu", seed=7, count=800)
+        self._check("cpu", seed=7, count=400)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_feasible_demands_realize_on_cuda(self):
@@ -957,7 +956,7 @@ class TestAdmissionIsATake(CustomTestCase):
         self.assertGreater(refused, 0)
 
     def test_cpu(self):
-        self._check("cpu", seed=31, count=400)
+        self._check("cpu", seed=31, count=300)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda(self):

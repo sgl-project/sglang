@@ -10,18 +10,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.io_struct import (
     AbortReq,
     TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
@@ -99,7 +98,6 @@ def _queued_scheduler(req):
     if req is not None:
         move([req], scheduler.waiting_queue)
     scheduler.mm_receiver = None
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.tree_cache = MagicMock()
     scheduler.beam_coordinator = MagicMock()
     scheduler.ipc_channels = MagicMock()
@@ -231,6 +229,27 @@ def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
         assert recv.mm_inputs is None
     vmm_pool._recycle_chunks()
     assert not vmm_pool.occupied_chunks
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_materialization_errors_gather_only_across_peers(world_size):
+    """A one-rank group answers locally; a larger group still hears every peer."""
+
+    def gather(errors, local_error, group):
+        errors[:] = [local_error] + ["peer copy failed"] * (len(errors) - 1)
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.dp_tp_cpu_group = object()
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=world_size),
+        patch.object(
+            torch.distributed, "all_gather_object", side_effect=gather
+        ) as all_gather,
+    ):
+        errors = scheduler._gather_vmm_materialization_errors(None)
+    assert errors == [None] + ["peer copy failed"] * (world_size - 1)
+    assert all_gather.called == (world_size > 1)
 
 
 def test_repeated_cancellation_during_publication_does_not_leak(vmm_pool):

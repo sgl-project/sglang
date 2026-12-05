@@ -20,8 +20,16 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2StateDType,
     Mamba2StateShape,
 )
+from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import hybrid_linear_attn_backend as hlab
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.mem_cache.memory_pool import (
     MambaPool,
@@ -428,6 +436,18 @@ class TestLosslessVerifyDefault(CustomTestCase):
             rc.override_platform(**(platform or dict(is_cuda=True, is_hip=False))),
             envs.SGLANG_RAGGED_VERIFY_MODE.override(ragged),
         ):
+            # The target's verify kernel, as the scheduler resolves it.
+            rc.install_model_execution_configs(
+                {
+                    ModelRole.TARGET: ModelExecutionConfig(
+                        linear_attn_backends=select_linear_attn_backends(
+                            launch=LinearAttnLaunch.from_published(),
+                            model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+                            platform=LinearAttnPlatformFacts.probe(),
+                        )
+                    )
+                }
+            )
             return KVCacheConfigurator._linear_lossless_verify_enabled(fake)
 
     def test_on_for_linear_chain_triton_verify(self):
@@ -453,6 +473,7 @@ class TestLosslessVerifyDefault(CustomTestCase):
             ("flashinfer verify", dict(linear_attn_verify_backend="flashinfer")),
             ("unified memory", dict(enable_unified_memory=True)),
             ("ragged verify", dict(ragged="compact")),
+            ("amd monokernel", dict(enable_amd_monokernel=True)),
         ):
             with self.subTest(name):
                 self.assertFalse(self._enabled(**kwargs))
