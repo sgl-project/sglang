@@ -180,6 +180,14 @@ class PipelineConfig:
     vae_config: VAEConfig = field(default_factory=VAEConfig)
     vae_precision: str = "fp32"
     vae_decode_precision: str | None = None
+    # Optional light decoder loaded beside the VAE; requests pick one with
+    # SamplingParams.vae_decoder. Models set light_decoder_arch to the
+    # architecture that matches their latent space.
+    light_decoder_path: str | None = None
+    light_decoder_arch: str | None = None
+    default_vae_decoder: str = "full"
+    light_decoder_spatial_parallel: bool = False
+    light_decoder_temporal_chunking: bool = True
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
@@ -928,6 +936,46 @@ class PipelineConfig:
         )
 
         # VAE configuration
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-path",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_path",
+            default=PipelineConfig.light_decoder_path,
+            help="Weights of a light decoder (TAESD/TAEHV family) to load beside "
+            "the VAE. Requests opt in with vae_decoder='light'.",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-arch",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_arch",
+            default=None,
+            help="Light decoder architecture, e.g. taef1, taew2_1 or taeh3; "
+            "defaults to the model's own",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-temporal-chunking",
+            action=StoreBoolean,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_temporal_chunking",
+            default=None,
+            help="Split light video decode into memory-bounded temporal chunks "
+            "(default: true); false decodes all latent frames in one pass",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-spatial-parallel",
+            action=StoreBoolean,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_spatial_parallel",
+            default=None,
+            help="Distribute MiniMax H3 taeh3 light decode across decode ranks; "
+            "assemble output on rank 0 (default: false)",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}default-vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            dest=f"{prefix_with_dot.replace('-', '_')}default_vae_decoder",
+            default=None,
+            help="Decoder for requests that do not set vae_decoder (default: full)",
+        )
         parser.add_argument(
             f"--{prefix_with_dot}vae-precision",
             type=str,
