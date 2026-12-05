@@ -121,6 +121,9 @@ class PrefillBudget:
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
 
+    def reserve_running_decode(self, reqs: Sequence) -> None:
+        return
+
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
@@ -320,10 +323,29 @@ class PrefillBudget:
 class SWAPrefillBudget(PrefillBudget):
     """Separate FULL/SWA partitions, including per-request SWA rings."""
 
-    def __init__(self, *args, all_swa=False, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self, *args, all_swa=False, num_mixed_decode_tokens: int = 0, **kwargs
+    ):
+        super().__init__(
+            *args, num_mixed_decode_tokens=num_mixed_decode_tokens, **kwargs
+        )
         self.all_swa = all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+        self._num_mixed_decode_tokens = 0 if self.req_ring else num_mixed_decode_tokens
+        self._running_decode_swa_reserve = self._num_mixed_decode_tokens
+        self.swa_offset = self._num_mixed_decode_tokens
+
+    def reserve_running_decode(self, reqs: Sequence) -> None:
+        if self.req_ring:
+            return
+        from sglang.srt.mem_cache.allocation_sizing import decode_step_new_tokens
+
+        target = max(
+            self._num_mixed_decode_tokens,
+            decode_step_new_tokens(reqs, page_size=self.page_size),
+        )
+        self.swa_offset += target - self._running_decode_swa_reserve
+        self._running_decode_swa_reserve = target
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
