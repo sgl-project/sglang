@@ -518,7 +518,7 @@ class HiCacheFastFile(HiCacheFile):
             except OSError:
                 pass
             if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
+                self.metadata_cache.invalidate(suffixed)
             return False, 0
 
     # ----- staged (tensor copy) transfers for pools without direct I/O ------

@@ -9,6 +9,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import errno
 import os
 import shutil
 import tempfile
@@ -824,6 +825,53 @@ class TestMetadataCacheIntegration(FastFileTestBase):
                 self.assertTrue(metadata.contains(key))
                 self.assertTrue(
                     torch.equal(backend.get("page", _t(80)), _t(80, fill=7))
+                )
+
+    def test_failed_replacement_fences_delayed_positive_metadata(self):
+        for unlink in (False, True):
+            with self.subTest(unlink=unlink):
+                backend = self.make_backend(
+                    max_size=160, enable_metadata_cache=True, metadata_ttl=-1.0
+                )
+                old_page = _t(40, fill=3)
+                self.assertTrue(backend.set("page", old_page))
+                key = backend._get_suffixed_key("page")
+                path = backend._page_path(key)
+                metadata = backend.metadata_cache
+                add = metadata.add
+                reached_add = threading.Event()
+                resume = threading.Event()
+
+                def pause_add(stem, **kwargs):
+                    reached_add.set()
+                    if not resume.wait(timeout=5):
+                        raise TimeoutError("test did not resume the read")
+                    add(stem, **kwargs)
+
+                def fail_write(fd, buffers):
+                    if unlink:
+                        os.remove(path)
+                    raise OSError(errno.ENOSPC, "injected staging failure")
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_add),
+                    mock.patch.object(backend, "_writev_exact", side_effect=fail_write),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    reader = executor.submit(backend.get, "page", _t(40))
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        self.assertFalse(backend.set("page", _t(80, fill=9)))
+                        self.assertFalse(metadata.contains(key))
+                    finally:
+                        resume.set()
+                    self.assertTrue(torch.equal(reader.result(timeout=5), old_page))
+
+                self.assertEqual(backend.batch_exists(["page"]), int(not unlink))
+                self.assertEqual(metadata.contains(key), not unlink)
+                self.assertEqual(
+                    os.listdir(backend.file_path),
+                    [] if unlink else [os.path.basename(path)],
                 )
 
     def test_eviction_discards_only_the_evicted_pages_delayed_metadata(self):
