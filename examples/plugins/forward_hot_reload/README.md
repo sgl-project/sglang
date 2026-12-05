@@ -79,8 +79,9 @@ This plugin replaces the Core modifications of [#53817](https://github.com/sgl-p
 ## Experimental follow-up: Prefill graph recapture
 
 This experimental, opt-in extension is implemented on the `prefill-hot-reload-draft`
-branch, **not on upstream PR #53817**. It is a draft and has only CPU adapter
-tests. It is NOT proven safe on GPU or suitable for production serving.
+branch, **not on upstream PR #53817**. It is a draft, tested on GPU only with
+BREAKABLE prefill graphs, on DeepSeek-V4.1-Flash and Qwen2.5-0.5B-Instruct at
+TP2 (MI355X), and NOT suitable for production serving.
 
 ```python
 # Candidate module:
@@ -118,25 +119,30 @@ def make_layer_forward(original):
   uses the existing decode graph path.
 - The complete model, prefill backend and Candidate binding must remain stable
   across repeated calls; failed recapture requires full rollback or fail-stop.
-  Real MI355X TP2/DSpark full-graph experiments are required before promotion.
+  FULL prefill graphs are untested on GPU.
 
 
 ### BREAKABLE implementation update — plugin-side segmented release
 
 This draft now explicitly resets the old Breakable CUDA Graph segments before
 tearing down the backend, drops their eager-break callbacks, releases Decode
-graphs, and recaptures Prefill and Decode in the **same graph pool**, as
+graphs, and recaptures Prefill and Decode in a **fresh graph pool** with the
+device and host allocator caches emptied, as
 [#44296](https://github.com/sgl-project/sglang/pull/44296) does for segment
-release. A fresh pool generation with device/host cache housekeeping is opt-in
-(`SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL=1`) for PyTorch builds that hit
-[#44284](https://github.com/sgl-project/sglang/issues/44284). With custom
-all-reduce's registered capture under tensor parallelism it leaked: custom
-all-reduce registered every recapture's new buffer addresses as IPC handles,
-and the other ranks kept the freed ones mapped, so on DeepSeek-V4.1-Flash TP2
-(MI355X) each recapture of the default prefill shapes held about 3.8 GB outside
-PyTorch's accounting and the fourth cycle ran out of memory. With the pool
-kept, free memory stayed between 48.8 and 52.4 GiB per GPU over 16 cycles of
-the same shapes, in a pattern that repeats cycle for cycle across runs.
+release. Releasing every graph of a pool drains it, and PyTorch's host
+allocator asserts when a capture revives a drained pool (`use_count > 0` in
+`CachingHostAllocator`, [#44284](https://github.com/sgl-project/sglang/issues/44284)):
+Qwen2.5-0.5B-Instruct TP2 hit it on its first swap, and its rollback failed the
+same way. DeepSeek-V4.1-Flash did not, because its speculative draft graphs
+stay in the pool. The fresh pool leaks only under custom all-reduce's
+registered capture: custom all-reduce registered every recapture's new buffer
+addresses as IPC handles, the other ranks kept the freed ones mapped, and on
+DeepSeek-V4.1-Flash TP2 (MI355X) each recapture of the default prefill shapes
+held about 3.8 GB outside PyTorch's accounting until the fourth cycle ran out of
+memory. With the copy-in capture below, the same engine stayed between 45.9 and
+48.8 GiB free per GPU over 6 cycles. Under the registered capture, or with
+`SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1`, recapture keeps the pool
+instead.
 
 Prefill recapture captures custom all-reduce through its input buffer like any
 recapture (see **Custom all-reduce** above). With the registered capture, one
@@ -162,11 +168,18 @@ export SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--cuda-graph-backend-prefil
 python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_prefill.py -v -s
 ```
 
-The GPU test swaps the outer+inner forwards, checks that the inner forward
-was exercised during graph construction, checks baseline output consistency,
-restores, and repeats. It does **not** prove an optimized GPU Kernel was
-captured (a candidate must be separately profiled), and does not guarantee
-Graph Pool/Allocator robustness on other models or MI355X versions.
+Each cycle, the GPU test swaps the outer and inner forwards and checks that
+every rank captured the candidate (`calls`), that prefill replays the
+recaptured graph, and that restore removes it. Replay is read from latency: the
+test candidate adds valid matmuls on prefill only and logs only when it runs
+eagerly or is being captured, so a replayed candidate graph makes prefill
+slower by about that work without logging. Greedy tokens are compared with the
+baseline only if four baseline runs agree. On Qwen2.5-0.5B-Instruct TP2 they
+do, with and without `--enable-deterministic-inference`, and the test passes
+with the tokens equal through 5 cycles; DeepSeek-V4.1-Flash TP2 does not repeat
+them between runs of the unmodified engine. The test does **not** prove that an
+optimized kernel was captured (profile a candidate separately), and does not
+guarantee graph pool or allocator robustness on other models or GPUs.
 
 For **DeepSeek-V4.1-Flash + DSpark + decoder SWA bounded replay**, verify
 the runtime carefully: [#48148](https://github.com/sgl-project/sglang/pull/48148)
@@ -178,7 +191,6 @@ enable this combination blindly on upstream main.
 python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
 ```
 
-The CPU unit tests cover segment release, graph pool reuse and the fresh-pool
-opt-in, cleanup order,
-opt-in gating, and failure paths. The full plugin integration and MI355X E2E
-remain **unverified** until run in the target image.
+The CPU unit tests cover segment release, the fresh graph pool and when it is
+kept, cleanup order, opt-in gating, and failure paths. `test_e2e_prefill.py`
+passes on DeepSeek-V4.1-Flash and Qwen2.5-0.5B-Instruct TP2 (2 × MI355X).

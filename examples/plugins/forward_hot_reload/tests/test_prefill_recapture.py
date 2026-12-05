@@ -148,25 +148,8 @@ def _breakable_recapture(env):
     return runner, old_graph, cache
 
 
-def test_breakable_resets_segments_and_keeps_graph_pool():
+def test_breakable_resets_segments_into_a_fresh_graph_pool():
     runner, old_graph, cache = _breakable_recapture({})
-    assert runner.events == [
-        "cleanup-decode",
-        "dedup-close",
-        "reset-first",
-        "reset-second",
-        "cleanup-prefill",
-        "init-prefill",
-        "recapture-decode",
-    ]
-    assert cache == ["gc"]
-    assert old_graph._segments == []
-    assert old_graph._break_fns == []
-    assert old_graph._hicache_wait_nodes == []
-
-
-def test_fresh_graph_pool_is_opt_in():
-    runner, _, cache = _breakable_recapture({p.FRESH_POOL_OPT_IN: "1"})
     assert runner.events == [
         "cleanup-decode",
         "dedup-close",
@@ -178,6 +161,17 @@ def test_fresh_graph_pool_is_opt_in():
         "recapture-decode",
     ]
     assert cache == ["gc", "device", "host"]
+    assert old_graph._segments == []
+    assert old_graph._break_fns == []
+    assert old_graph._hicache_wait_nodes == []
+
+
+def test_graph_pool_kept_on_request_and_under_registered_custom_allreduce():
+    for env, mode in (({p.KEEP_POOL_OPT_IN: "1"}, None), ({}, "registered")):
+        with patch.object(p.custom_allreduce, "capture_mode", return_value=mode):
+            runner, _, cache = _breakable_recapture(env)
+        assert ("reset-pool", None) not in runner.events, (env, mode)
+        assert cache == ["gc"], (env, mode)
 
 
 def test_dedup_segments_already_reset_by_close():

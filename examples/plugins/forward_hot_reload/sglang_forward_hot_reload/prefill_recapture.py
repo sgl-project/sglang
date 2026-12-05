@@ -2,10 +2,8 @@
 
 BREAKABLE is a research adapter, not a production-safe serving API. Segment
 release follows the relevant steps of proposed upstream fix #44296 without
-changing Core; recapture keeps the graph pool unless
-SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL=1, for PyTorch builds that fail
-when reusing a drained graph-pool handle:
-https://github.com/sgl-project/sglang/issues/44284.
+changing Core; recapture starts a fresh graph pool, because PyTorch refuses to
+revive a drained one (https://github.com/sgl-project/sglang/issues/44284).
 """
 
 from __future__ import annotations
@@ -15,8 +13,10 @@ import os
 
 import torch
 
+from . import custom_allreduce
+
 BREAKABLE_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE"
-FRESH_POOL_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_FRESH_GRAPH_POOL"
+KEEP_POOL_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL"
 SUPPORTED_BACKENDS = frozenset(("full", "breakable"))
 
 
@@ -98,17 +98,22 @@ def _release_breakable_segments(backend) -> None:
 
 
 def _prepare_breakable_pool() -> None:
-    """Collect the released graphs before BCG recapture, keeping the graph pool.
+    """Collect the released graphs and give BCG recapture a fresh graph pool.
 
-    A fresh pool and an emptied allocator cache put each recapture's buffers at
-    new addresses, which custom all-reduce registers as new IPC handles while
-    the other ranks keep the freed ones mapped: the device memory behind them
-    is never returned, outside PyTorch's accounting. The fresh pool is only for
-    PyTorch builds that refuse to revive a drained pool (#44284), and leaks
-    that way under custom all-reduce.
+    Releasing every graph of a pool drains it, and PyTorch's host allocator
+    asserts when a capture revives a drained pool ("use_count > 0" in
+    CachingHostAllocator, #44284): a model without other graphs in the pool,
+    such as speculative draft graphs, cannot recapture into it. The fresh pool
+    only leaks under custom all-reduce's registered capture, which registers
+    every recapture's new buffer addresses as IPC handles that the other ranks
+    keep mapped, so the pool is kept then, and with
+    SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1.
     """
     gc.collect()
-    if os.getenv(FRESH_POOL_OPT_IN) != "1":
+    if (
+        os.getenv(KEEP_POOL_OPT_IN) == "1"
+        or custom_allreduce.capture_mode() == "registered"
+    ):
         return
     from sglang.srt.model_executor.runner_utils.pool import (
         set_global_graph_memory_pool,
