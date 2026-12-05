@@ -96,27 +96,14 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         )
         super().capture(layer_id=stream, topk_indices=topk_indices)
 
-    def mirror_previous_layer(self, layer_id: int, num_tokens: int) -> None:
-        """Mirror the previous stream's captured rows into layer_id's slot (skip_topk reuse)."""
-        if self.device_cache is None or layer_id <= 0 or num_tokens <= 0:
-            return
-        if self._stream_of_layer is None:
-            src_stream, dst_stream = layer_id - 1, layer_id
-        else:
-            dst_stream = self._stream_of_layer[layer_id]
-            if dst_stream <= 0:
-                return
-            src_stream = dst_stream - 1
-        self.device_cache.buffer[:num_tokens, dst_stream, :] = self.device_cache.buffer[
-            :num_tokens, src_stream, :
-        ]
-
 
 def get_global_indexer_capturer() -> Optional[IndexerTopkCapturer]:
+
     return get_resources().indexer_capturer
 
 
 def set_global_indexer_capturer(capturer: Optional[IndexerTopkCapturer]):
+
     get_resources().indexer_capturer = capturer
 
 
@@ -159,6 +146,7 @@ def create_indexer_capturer(
     max_running_requests: int,
     device: str,
 ) -> Optional[IndexerTopkCapturer]:
+
     enable = get_exec().features.enable_return_indexer_topk
     # Producer wiring is CUDA/NPU-only; other backends
     # would create a capturer but never feed it.

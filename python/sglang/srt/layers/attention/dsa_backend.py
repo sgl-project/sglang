@@ -2705,6 +2705,7 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -3132,6 +3133,7 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -4111,6 +4113,7 @@ class DeepseekSparseAttnBackend(
         cu_seqlens_k = metadata.cu_seqlens_k
         max_seqlen_k = metadata.max_seq_len_k
         causal = True
+
         # Verify batch sizes match (length of cu_seqlens should be batch_size + 1)
         assert len(cu_seqlens_q) == len(cu_seqlens_k), (
             f"batch_size mismatch: cu_seqlens_q has {len(cu_seqlens_q) - 1} requests, "

@@ -215,11 +215,6 @@ class DeepseekMHAForwardMixin:
                         positions=positions,
                         forward_batch=forward_batch,
                     )
-                elif (
-                    not self.is_nextn
-                    and (capturer := get_global_indexer_capturer()) is not None
-                ):
-                    capturer.mirror_previous_layer(self.layer_id, q_lora.shape[0])
             else:
                 q = self.q_a_layernorm(q)
                 q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)

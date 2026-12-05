@@ -216,11 +216,6 @@ if _is_cuda or _is_hip:
         scale_head_gate_graph,
     )
 
-    @register_custom_op(mutates_args=["topk_indices"])
-    @register_split_op()
-    def broadcast_indexer_topk_from_rank0_(topk_indices: torch.Tensor) -> None:
-        _broadcast_indexer_topk_from_rank0_impl(topk_indices)
-
 
 if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
@@ -230,6 +225,11 @@ if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_q import (
         fused_q_indexer_rope_first_quant,
     )
+
+    @register_custom_op(mutates_args=["topk_indices"])
+    @register_split_op()
+    def broadcast_indexer_topk_from_rank0_(topk_indices: torch.Tensor) -> None:
+        _broadcast_indexer_topk_from_rank0_impl(topk_indices)
 
 
 def _broadcast_indexer_topk_from_rank0_impl(topk_indices: torch.Tensor) -> None:
@@ -2694,7 +2694,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 x, q_lora, positions, forward_batch, layer_id, act_quant
             )
         elif self.rocm_nope_prologue is not None and self.rocm_nope_prologue.applies(
-            x, forward_batch, in_piecewise_or_breakable_cuda_graph, merged_k_gate_lora
+            x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
             q_fp8, weights = self.rocm_nope_prologue.forward(
                 self, x, q_lora, forward_batch, layer_id, act_quant

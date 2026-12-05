@@ -42,20 +42,7 @@ class RocmNoPEPrologue:
             and indexer.weights_proj.weight.dtype == torch.bfloat16
         ):
             return
-        merged = self.k_gate_weight
-        if merged is None:
-            merged = torch.cat(
-                [indexer.wk.weight.data, indexer.weights_proj.weight.data]
-            )
-        else:
-            # Keep the buffer address stable for graph replay after weight reloads;
-            # a reload normally writes through the views already.
-            for dst, src in (
-                (merged[: indexer.head_dim], indexer.wk.weight.data),
-                (merged[indexer.head_dim :], indexer.weights_proj.weight.data),
-            ):
-                if dst.data_ptr() != src.data_ptr():
-                    dst.copy_(src)
+        merged = torch.cat([indexer.wk.weight.data, indexer.weights_proj.weight.data])
         indexer.wk.weight.data = merged[: indexer.head_dim]
         indexer.weights_proj.weight.data = merged[indexer.head_dim :]
         self.k_gate_weight = merged
