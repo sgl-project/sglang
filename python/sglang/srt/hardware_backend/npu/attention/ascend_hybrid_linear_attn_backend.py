@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 from typing import Optional, Union
 
 import torch
@@ -251,7 +252,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         return 0  # Mamba attn does not use seq lens to index kv cache
 
 
-class AscendMamba2AttnBackend(Mamba2AttnBackend, AscendMambaAttnBackendBase):
+class AscendMamba2AttnBackend(Mamba2AttnBackend):
     """Mamba2 execution with Ascend's state metadata and cache handling."""
 
     def __init__(self, model_runner: ModelRunner):
@@ -259,9 +260,37 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend, AscendMambaAttnBackendBase):
         self.conv_history_len = config.mamba2_cache_params.shape.conv_kernel - 1
         super().__init__(model_runner)
 
+    def get_cuda_graph_seq_len_fill_value(self):
+        return 0  # Matches the Ascend full-attention graph padding.
+
+    def init_forward_metadata_out_graph(self, forward_batch, in_capture: bool = False):
+        if forward_batch.ragged_verify_layout is not None:
+            raise NotImplementedError("Ascend Mamba2 does not support ragged verify")
+        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+
     def _mixer_conv_state(self, conv_state: torch.Tensor) -> torch.Tensor:
         """Expose only the committed history to prefill and ordinary decode."""
         return conv_state[..., -self.conv_history_len :, :].transpose(-1, -2)
+
+    def _get_verify_causal_conv(self, mixer):
+        if not self.forward_metadata.is_target_verify:
+            return None
+
+        conv = mixer.conv1d
+        weight_t = getattr(conv, "_ascend_verify_weight", None)
+        if weight_t is None:
+            weight = conv.weight
+            weight_t = weight.data.squeeze(1).T.contiguous()
+            conv._ascend_verify_weight = weight_t
+            weight_loader = weight.weight_loader
+
+            def load_weight(param, loaded_weight, *args, **kwargs):
+                weight_loader(param, loaded_weight, *args, **kwargs)
+                # Keep the storage used by previously captured verify graphs.
+                weight_t.copy_(param.data.squeeze(1).T)
+
+            weight.weight_loader = load_weight
+        return partial(self.verify_causal_conv, weight_t=weight_t)
 
     def verify_causal_conv(
         self,
@@ -271,18 +300,29 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend, AscendMambaAttnBackendBase):
         bias: Optional[torch.Tensor],
         activation: str,
         metadata: Mamba2Metadata,
+        *,
+        weight_t: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if metadata.retrieve_parent_token is not None:
             raise NotImplementedError(
                 "Ascend causal convolution cannot consume tree parent indices"
             )
+        if weight.shape[-1] != 4:
+            raise NotImplementedError("Ascend Mamba2 MTP requires convolution width 4")
         if activation not in ("silu", "swish", None):
-            raise NotImplementedError(f"Unsupported Ascend Mamba2 activation: {activation}")
-        cache_indices = metadata.mamba_cache_indices[: metadata.num_decodes]
+            raise NotImplementedError(
+                f"Unsupported Ascend Mamba2 activation: {activation}"
+            )
+        start = metadata.num_prefills
+        cache_indices = metadata.mamba_cache_indices[
+            start : start + metadata.num_decodes
+        ]
+        if weight_t is None:
+            weight_t = weight.T.contiguous()
         num_accepted_tokens = torch.full_like(cache_indices, metadata.draft_token_num)
         return causal_conv1d(
             x.contiguous(),
-            weight.transpose(0, 1).contiguous(),
+            weight_t,
             conv_states=conv_state,
             bias=bias,
             query_start_loc=metadata.query_start_loc,

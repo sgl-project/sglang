@@ -1186,7 +1186,6 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
     """Attention backend wrapper for Mamba2Mixer kernels."""
 
     needs_cpu_seq_lens: bool = False
-    verify_causal_conv = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -1201,6 +1200,9 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             assert get_exec().mamba.mamba_track_interval >= self.mamba_chunk_size, (
                 f"mamba_track_interval ({get_exec().mamba.mamba_track_interval}) must be >= mamba_chunk_size ({self.mamba_chunk_size})"
             )
+
+    def _get_verify_causal_conv(self, mixer: MambaMixer2):
+        return None
 
     def _mixer_conv_state(self, conv_state: torch.Tensor) -> torch.Tensor:
         return conv_state
@@ -1271,7 +1273,7 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             mup_vector=mup_vector,
             use_triton_causal_conv=use_triton_causal_conv,
             conv_state=self._mixer_conv_state(layer_cache.conv[0]),
-            verify_causal_conv=self.verify_causal_conv,
+            verify_causal_conv=self._get_verify_causal_conv(mixer),
         )
 
         if forward_batch.mamba_track_mask is not None:
