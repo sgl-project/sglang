@@ -6,6 +6,20 @@ import test from "node:test";
 
 import { buildIndex, parseFrontmatter } from "../gen_cookbook_model_index.mjs";
 
+test("model families start collapsed under Overview and Browse Models stays last", () => {
+  const docs = JSON.parse(readFileSync(new URL("../../docs.json", import.meta.url), "utf8"));
+  const { groups } = docs.navigation.tabs.find((tab) => tab.tab === "Cookbook");
+  assert.equal(groups[0].group, "Overview");
+  const [intro, ...families] = groups[0].pages;
+  assert.equal(intro, "cookbook/intro");
+  assert.deepEqual(families.map((family) => family.group), ["Autoregressive Models", "Diffusion Models"]);
+  assert.ok(families.every((family) => !family.expanded));
+  assert.deepEqual(groups.at(-1), {
+    group: "Browse Models",
+    pages: ["cookbook/browse/by-modality", "cookbook/browse/by-use-case"],
+  });
+});
+
 test("the committed index matches the page tags", () => {
   const { source, failures } = buildIndex();
   assert.deepEqual(failures, []);
@@ -56,7 +70,10 @@ const fixture = (pages, browse) => {
       tabs: [{
         tab: "Cookbook",
         groups: [
-          { group: "Diffusion Models", pages: ["cookbook/diffusion/intro", vendor("Acme", "cookbook/diffusion/Acme/Policy"), vendor("Zed", "cookbook/diffusion/Zed/World")] },
+          { group: "Overview", pages: [
+            "cookbook/intro",
+            { group: "Diffusion Models", pages: ["cookbook/diffusion/intro", vendor("Acme", "cookbook/diffusion/Acme/Policy"), vendor("Zed", "cookbook/diffusion/Zed/World")] },
+          ] },
           { group: "Browse Models", pages: ["cookbook/browse/page"] },
         ],
       }],

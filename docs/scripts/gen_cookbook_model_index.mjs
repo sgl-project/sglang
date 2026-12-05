@@ -274,7 +274,7 @@ export const parseFrontmatter = (source) => {
 };
 
 // --------------------------------------------------------------------- sidebar
-// Cookbook tab -> sections (Autoregressive Models, ...) -> vendor groups -> pages.
+// Cookbook tab -> Overview -> model families -> vendor groups -> pages.
 // A section whose pages include a nested group is a model family; the pages in its
 // nested groups (at any depth) are model pages.
 const modelPagesFromSidebar = (docsJson) => {
@@ -287,9 +287,12 @@ const modelPagesFromSidebar = (docsJson) => {
   };
   for (const tab of docsJson.navigation?.tabs || []) {
     if (tab.tab !== COOKBOOK_TAB) continue;
-    for (const section of tab.groups || []) {
-      for (const vendor of section.pages || []) {
-        if (typeof vendor !== "string") collect(vendor, section.group, vendor.group);
+    for (const top of tab.groups || []) {
+      for (const section of top.pages || []) {
+        if (typeof section === "string") continue;
+        for (const vendor of section.pages || []) {
+          if (typeof vendor !== "string") collect(vendor, section.group, vendor.group);
+        }
       }
     }
   }

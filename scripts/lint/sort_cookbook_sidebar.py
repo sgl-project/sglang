@@ -29,9 +29,12 @@ def iter_family_sections(docs: dict):
     for tab in docs["navigation"]["tabs"]:
         if tab.get("tab") != COOKBOOK_TAB:
             continue
-        for section in tab.get("groups", []):
-            if any(isinstance(page, dict) for page in section.get("pages", [])):
-                yield section
+        for top_group in tab.get("groups", []):
+            for section in top_group.get("pages", []):
+                if isinstance(section, dict) and any(
+                    isinstance(p, dict) for p in section.get("pages", [])
+                ):
+                    yield section
 
 
 def sort_sections(docs: dict) -> list[str]:
