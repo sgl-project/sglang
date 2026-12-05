@@ -48,7 +48,7 @@ _GRAPH_PIN_FIELDS = (
 # Version of foundry.integration.sglang.api this adapter calls: same major,
 # at least this minor.
 FOUNDRY_INTEGRATION_API_MAJOR = 2
-FOUNDRY_INTEGRATION_API_MIN_MINOR = 4
+FOUNDRY_INTEGRATION_API_MIN_MINOR = 6
 FOUNDRY_INSTALL_HINT = (
     'Install it with `pip install "sglang[foundry]"` (package foundry-core; see '
     "docs/advanced_features/cuda_graph_persistence)."
@@ -99,6 +99,13 @@ class FoundryAdapter:
     def capture_one(self, *, shape_key: Any, forward_fn, pool: Any, stream: Any):
         """Returns ``(graph, output)`` for the backend to store;
         None: the backend captures the shape natively."""
+        return None
+
+    def capture_one_breakable(self, *, shape_key: Any, capture):
+        """Breakable backend (integration API 2.6): ``(graph, output)`` or None,
+        as :meth:`capture_one`. ``capture(segment_graph_factory=...)`` is the
+        backend's capture body (no warm-up forwards); LOAD restores without
+        calling it."""
         return None
 
     # End of the scheduler's init.
@@ -224,6 +231,13 @@ class _FoundryAdapterReal(FoundryAdapter):
             forward_fn=forward_fn,
             pool=pool,
             stream=stream,
+        )
+
+    def capture_one_breakable(self, *, shape_key, capture):
+        # Only reached when Foundry's pins accepted the breakable prefill
+        # backend, which they do only from integration API 2.6.
+        return self._guarded(
+            self._api.capture_one_breakable, shape_key=shape_key, capture=capture
         )
 
     def log_init_summary(self) -> None:
