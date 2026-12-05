@@ -15,10 +15,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
 
 
 class _FakeVAE(torch.nn.Module):
-    def __init__(self, use_tiling):
+    def __init__(self, use_tiling, use_framewise_encoding=False):
         super().__init__()
         self.use_tiling = use_tiling
+        self.use_framewise_encoding = use_framewise_encoding
         self.tiling_seen = []
+        self.framewise_seen = []
         self.register_buffer("latents_mean", torch.zeros(2))
         self.register_buffer("latents_std", torch.ones(2))
 
@@ -27,6 +29,7 @@ class _FakeVAE(torch.nn.Module):
 
     def encode(self, x):
         self.tiling_seen.append(self.use_tiling)
+        self.framewise_seen.append(self.use_framewise_encoding)
         latent = torch.ones(1, 2, 1, 1, 1)
         return SimpleNamespace(mode=lambda: latent)
 
@@ -46,9 +49,9 @@ def _module_dtype(module, dtype, enabled):
     yield module
 
 
-def _encode(vae_tiling, vae_use_tiling, tiling):
+def _encode(vae_tiling, vae_use_tiling, tiling, vae_framewise=False):
     stage = object.__new__(LTX2ImageEncodingStage)
-    vae = _FakeVAE(vae_use_tiling)
+    vae = _FakeVAE(vae_use_tiling, vae_framewise)
     stage.__dict__["vae"] = vae
     with (
         patch.object(ie, "resolve_precision", return_value=torch.float32),
@@ -76,9 +79,26 @@ def test_tiling_false_encodes_whole_frames_and_restores_state():
     assert vae.use_tiling is True
 
 
+def test_tiling_false_also_disables_framewise_encoding_and_restores_it():
+    vae = _encode(
+        vae_tiling=True, vae_use_tiling=True, tiling=False, vae_framewise=True
+    )
+    assert vae.tiling_seen == [False]
+    assert vae.framewise_seen == [False]
+    assert vae.use_tiling is True
+    assert vae.use_framewise_encoding is True
+
+
+def test_default_leaves_framewise_encoding_alone():
+    vae = _encode(
+        vae_tiling=True, vae_use_tiling=True, tiling="default", vae_framewise=True
+    )
+    assert vae.framewise_seen == [True]
+
+
 def test_tiling_false_restores_state_when_encode_raises():
     stage = object.__new__(LTX2ImageEncodingStage)
-    vae = _FakeVAE(True)
+    vae = _FakeVAE(True, use_framewise_encoding=True)
     vae.encode = lambda x: (_ for _ in ()).throw(RuntimeError("boom"))
     stage.__dict__["vae"] = vae
     with (
@@ -92,3 +112,4 @@ def test_tiling_false_restores_state_when_encode_raises():
             torch.zeros(1, 3, 1, 32, 32), _server_args(True), None, tiling=False
         )
     assert vae.use_tiling is True
+    assert vae.use_framewise_encoding is True
