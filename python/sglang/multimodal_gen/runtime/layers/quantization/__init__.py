@@ -10,6 +10,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 # Importing linear loads this package before LinearBase has been defined.
 # Resolve implementations only when requested, after that import can finish.
 _CONFIG_IMPORTS = {
+    "NPUOnlineW8A8DiffusionConfig": ("w8a8_int_npu", "NPUOnlineW8A8DiffusionConfig"),
     "AutoRoundConfig": ("auto_round", "AutoRoundConfig"),
     "BitsAndBytesConfig": ("bitsandbytes", "BitsAndBytesConfig"),
     "ConvRotInt8Config": ("configs.convrot_int8_config", "ConvRotInt8Config"),
@@ -48,18 +49,20 @@ QuantizationMethods = Literal[
     "mxfp4_npu",
     "convrot_int8",
     "nvfp4",
+    "w8a8_int",
 ]
 
 QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 
 # Methods whose no-argument config loads BF16/FP16 weights and quantizes them
 # after loading; these are the ones that take --quantization-ignored-layers.
-ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
+ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4", "w8a8_int"})
 
 # Formats supported for per-layer overrides.
 MIXED_PRECISION_FORMATS = frozenset({"fp8", "mxfp4", "convrot_int8"})
 
 _BUILTIN_CONFIG_NAMES = {
+    "w8a8_int": "NPUOnlineW8A8DiffusionConfig",
     "auto-round": "AutoRoundConfig",
     "bitsandbytes": "BitsAndBytesConfig",
     "modelopt": "ModelOptFp8DiffusionConfig",
