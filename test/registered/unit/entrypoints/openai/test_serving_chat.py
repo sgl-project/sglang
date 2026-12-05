@@ -1942,6 +1942,48 @@ class ServingChatTestCase(CustomTestCase):
                     )
                     self.assertEqual(served, ("", "Paris.", []))
 
+    def test_continue_final_message_parser_parity_across_template_formats(self):
+        """Serving and ReasoningParser agree on the selected continuation prefix."""
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = "rendered-prompt"
+        self.tm.tokenizer.encode.side_effect = (
+            lambda text, *a, **kw: [99] if text.startswith("<think>") else [1, 2]
+        )
+        self.tm.tokenizer.bos_token_id = None
+
+        img = {"type": "image_url", "image_url": {"url": "http://example.com/a.png"}}
+        mixed = [{"type": "text", "text": "<think>step"}, img]
+        text_only = [
+            {"type": "text", "text": "<think>step 1"},
+            {"type": "text", "text": "step 2"},
+        ]
+        cases = [
+            ("string", mixed, [1, 2, 99], "<think>step", True),
+            ("openai", mixed, [1, 2], "", False),
+            ("openai", text_only, [1, 2, 99], "<think>step 1 step 2", True),
+        ]
+        for fmt, content, exp_ids, exp_prefix, exp_in_reasoning in cases:
+            with self.subTest(fmt=fmt, exp_prefix=exp_prefix):
+                self.template_manager.jinja_template_content_format = fmt
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": content},
+                    ],
+                    continue_final_message=True,
+                )
+                processed = self.chat._process_messages(req, is_multimodal=False)
+                self.assertEqual(processed.prompt_ids, exp_ids)
+                self.assertEqual(req._continue_final_message_prefix, exp_prefix)
+                parser = ReasoningParser("qwen3", request=req)
+                self.assertEqual(parser.detector.in_reasoning, exp_in_reasoning)
+                if exp_in_reasoning:
+                    self.assertEqual(
+                        parser.parse_stream_chunk(" more</think>done"),
+                        (" more", "done"),
+                    )
+
     def test_jinja_uses_openai_tool_schema_first(self):
         """Ensure Jinja chat templates receive OpenAI-shaped tools by default."""
         self.template_manager.chat_template_name = None

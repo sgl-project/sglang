@@ -127,6 +127,7 @@ from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
     IQuestQ1ReasoningDetector,
     ReasoningParser,
+    extract_text_content_parts,
 )
 from sglang.srt.parser.response_template import (
     GRAMMAR_AFTER_REASONING,
@@ -554,7 +555,6 @@ class OpenAIServingChat(OpenAIServingBase):
         assistant_prefix = None
         if messages and messages[-1].get("role") == "assistant":
             last_content = messages[-1].get("content")
-            # Only process string content, ignore multimodal content (lists)
             if isinstance(last_content, str):
                 if request.continue_final_message:
                     # Extract content and remove the assistant message
@@ -563,6 +563,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 elif messages[-1].get("reasoning_content") is None:
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
+            elif request.continue_final_message and isinstance(last_content, list):
+                assistant_prefix = extract_text_content_parts(last_content)
+                if assistant_prefix is not None:
+                    messages = messages[:-1]
+        if request.continue_final_message:
+            request._continue_final_message_prefix = assistant_prefix or ""
         return messages, assistant_prefix
 
     def _append_assistant_prefix_to_prompt_ids(
