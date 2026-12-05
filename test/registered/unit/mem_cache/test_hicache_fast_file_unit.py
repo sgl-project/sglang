@@ -826,6 +826,66 @@ class TestMetadataCacheIntegration(FastFileTestBase):
                     torch.equal(backend.get("page", _t(80)), _t(80, fill=7))
                 )
 
+    def test_eviction_discards_only_the_evicted_pages_delayed_metadata(self):
+        for lookup_name in ("get", "exists", "batch_exists_v2"):
+            for evict_page in (True, False):
+                with self.subTest(lookup=lookup_name, evict_page=evict_page):
+                    backend = self.make_backend(
+                        max_size=80 if evict_page else 160,
+                        evict_high_watermark=1.0,
+                        enable_metadata_cache=True,
+                        metadata_ttl=-1.0,
+                    )
+                    victim = "page" if evict_page else "other"
+                    if not evict_page:
+                        self.assertTrue(backend.set("other", _t(80)))
+                    expected = _t(80, fill=3)
+                    self.assertTrue(backend.set("page", expected))
+                    page_stem = backend._get_suffixed_key("page")
+                    metadata = backend.metadata_cache
+                    metadata.remove(page_stem)
+                    reached_add = threading.Event()
+                    resume = threading.Event()
+                    add = metadata.add
+
+                    def pause_add(stem, **kwargs):
+                        if stem == page_stem:
+                            reached_add.set()
+                            if not resume.wait(timeout=5):
+                                raise TimeoutError("test did not resume metadata update")
+                        add(stem, **kwargs)
+
+                    def lookup():
+                        if lookup_name == "get":
+                            output = backend.get("page", _t(80))
+                            return output is not None and torch.equal(output, expected)
+                        if lookup_name == "exists":
+                            return backend.exists("page")
+                        return backend.batch_exists_v2(["page"]).kv_hit_pages == 1
+
+                    with (
+                        mock.patch.object(metadata, "add", side_effect=pause_add),
+                        ThreadPoolExecutor(max_workers=1) as executor,
+                    ):
+                        result = executor.submit(lookup)
+                        try:
+                            self.assertTrue(reached_add.wait(timeout=5))
+                            self.assertTrue(backend.set("incoming", _t(80)))
+                            victim_stem = backend._get_suffixed_key(victim)
+                            self.assertFalse(os.path.exists(backend._page_path(victim_stem)))
+                        finally:
+                            resume.set()
+                        self.assertTrue(result.result(timeout=5))
+
+                    self.assertEqual(metadata.contains(page_stem), not evict_page)
+                    self.assertEqual(backend.batch_exists(["page"]), int(not evict_page))
+                    self.assertTrue(backend.exists("incoming"))
+
+                    if evict_page:
+                        self.assertTrue(backend.set("page", expected))
+                        self.assertTrue(metadata.contains(page_stem))
+                        self.assertTrue(lookup())
+
     def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
         b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
         self.assertTrue(b.set("k1", _t(50, fill=1)))

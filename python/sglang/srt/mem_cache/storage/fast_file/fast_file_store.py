@@ -155,7 +155,9 @@ class HiCacheFastFile(HiCacheFile):
             is_mla_model=storage_config.is_mla_model,
             extra_config=extra_config,
             on_evict=(
-                self.metadata_cache.remove if self.metadata_cache is not None else None
+                self.metadata_cache.invalidate
+                if self.metadata_cache is not None
+                else None
             ),
         )
         if self.metadata_cache is not None:
