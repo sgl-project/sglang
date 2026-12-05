@@ -149,6 +149,22 @@ class TestNPUCudaGraphBackend(CustomTestCase):
         )
         graph.replay.assert_called_once_with()
 
+    def test_qsa_block_graph_reads_updated_device_lengths(self):
+        runner = _make_decode_runner()
+        runner.attn_backend = SimpleNamespace(
+            needs_cpu_seq_lens=True,  # Required by the hybrid linear attention.
+            full_attn_backend=SimpleNamespace(use_npu_qsa_block_path=True),
+        )
+        backend, _ = _make_backend(runner)
+        key = ShapeKey(size=2)
+        graph = mock.Mock()
+        backend._graphs[key] = graph
+        backend._outputs[key] = "output"
+
+        self.assertEqual(backend.replay(key, SimpleNamespace()), "output")
+        graph.update.assert_not_called()
+        graph.replay.assert_called_once_with()
+
     def test_replay_deepseek_dsa_bypasses_input_update(self):
         # DSA/DSV4 run a sync-free path: replay() must not rebind host
         # inputs (graph.update) and go straight to graph.replay().

@@ -20,9 +20,11 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.layers.dp_attention import ascend_allgather_row_sizes_for_batch  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.runtime_context import get_parallel  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=61, suite="base-a-test-cpu")
@@ -30,6 +32,99 @@ register_cpu_ci(est_time=61, suite="base-a-test-cpu")
 # The TP group's two process groups, told apart by identity.
 _DEVICE_GROUP = object()
 _CPU_GROUP = object()
+
+
+class TestDPAttnSchedulerMetadata(CustomTestCase):
+    def test_single_dp_prefill_uses_known_attention_tp_slices(self):
+        with get_parallel().override(
+            tp_size=8, moe_ep_size=8, attn_tp_size=8, attn_cp_size=1, attn_dp_size=1
+        ):
+            for mode, rows, sliced, expected in (
+                (ForwardMode.EXTEND, [8192], True, [1024] * 8),
+                (ForwardMode.EXTEND, [11], True, [2, 2, 2, 1, 1, 1, 1, 1]),
+                (ForwardMode.EXTEND, [8192], False, None),
+                (ForwardMode.EXTEND, [8192], None, None),
+                (ForwardMode.EXTEND, None, True, None),
+                (ForwardMode.EXTEND, [4096, 4096], True, None),
+                (ForwardMode.TARGET_VERIFY, [128], True, None),
+            ):
+                with self.subTest(mode=mode, rows=rows, sliced=sliced):
+                    batch = SimpleNamespace(
+                        forward_mode=mode, global_num_tokens_padded_cpu=rows
+                    )
+                    self.assertEqual(
+                        ascend_allgather_row_sizes_for_batch(
+                            batch, use_cp=False, use_tp_attn_a2a_scatter=sliced
+                        ),
+                        expected,
+                    )
+
+    def test_dp1_skip_preserves_local_tbo_metadata(self):
+        self._assert_replica_local_tbo_metadata(num_dp_ranks=1)
+
+    def test_two_independent_tp_replicas_keep_local_tbo_metadata(self):
+        self._assert_replica_local_tbo_metadata(num_dp_ranks=2)
+
+    def _assert_replica_local_tbo_metadata(self, num_dp_ranks):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 4,
+            spec_info=None,
+            reqs=[],
+            seq_lens_cpu=torch.ones(4, dtype=torch.int64),
+        )
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (
+            True,
+            ForwardMode.DECODE.value,
+        )
+        tbo_preparer.compute_output.return_value = (2, ForwardMode.DECODE)
+
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "dp_gather_width", return_value=1),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=num_dp_ranks,
+                    attn_tp_size=4,
+                    attn_cp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=object(), device="cpu", cpu_group=object()
+                    ),
+                ),
+            ),
+            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(dp_attn.MLPSyncBatchInfo, "all_gather") as all_gather,
+        ):
+            result = dp_attn.prepare_mlp_sync_batch_raw(
+                batch,
+                model_runner=SimpleNamespace(
+                    prefill_cuda_graph_runner=None,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                ),
+                get_idle_batch=Mock(
+                    side_effect=AssertionError("DP1 must not emit idle batch")
+                ),
+                disable_cuda_graph=False,
+                require_mlp_tp_gather=False,
+                disable_overlap_schedule=True,
+                offload_tags=set(),
+            )
+
+        all_gather.assert_not_called()
+        self.assertEqual(result.global_num_tokens, [4])
+        self.assertEqual(result.tbo_split_seq_index, 2)
+        self.assertEqual(result.global_forward_mode, ForwardMode.DECODE)
+        self.assertEqual(result.recv_skipper_forward_mode, ForwardMode.DECODE)
+        self.assertEqual(
+            tbo_preparer.compute_output.call_args.args[0].tolist(),
+            [[1, ForwardMode.DECODE.value]],
+        )
 
 
 class TestDPBalanceStats(CustomTestCase):
@@ -91,6 +186,7 @@ class TestDPBalanceStats(CustomTestCase):
             patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", True),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "dp_gather_width", return_value=2),
             patch.object(
                 dp_attn,
                 "get_parallel",
@@ -432,6 +528,7 @@ class TestDPShutdownVote(CustomTestCase):
             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "dp_gather_width", return_value=2),
             patch.object(
                 dp_attn,
                 "get_parallel",

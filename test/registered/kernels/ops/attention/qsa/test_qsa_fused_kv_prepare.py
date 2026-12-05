@@ -460,6 +460,7 @@ def test_defer_expansion_metadata(mode_name, ratio, budget, monkeypatch):
     pool = QSATokenToKVPool.__new__(QSATokenToKVPool)
     pool.full_kv_pool = storage
     pool.qsa_compress_ratio = ratio
+    pool.qsa_ring_size = ratio
     pool.qsa_block_topk = budget // ratio
     pool.qsa_compressed_page_size = 64 // ratio
     config = SimpleNamespace(
