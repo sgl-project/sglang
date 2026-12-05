@@ -112,6 +112,32 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         key_cache, _ = backend.get_paged_mha_kv_cache(layer)
         self.assertEqual(key_cache.shape, (slots, 1, H, D))
 
+    def test_dense_kv_slots_follow_each_request_through_its_pages(self):
+        # Both requests end mid-page; request 1 starts on a page below request 0's.
+        slots = flashattention_backend._dense_kv_slots(
+            page_table=torch.tensor([[5, 2, 0], [1, 6, 3]]),
+            seq_lens=torch.tensor([6, 9]),
+            cu_seqlens_k=torch.tensor([0, 6, 15]),
+            num_keys=15,
+            page_size=4,
+        )
+
+        self.assertEqual(
+            slots.tolist(),
+            [20, 21, 22, 23, 8, 9, 4, 5, 6, 7, 24, 25, 26, 27, 12],
+        )
+
+    def test_dense_extend_wins_only_while_the_attention_pays_for_the_copy(self):
+        # Qwen3-30B-A3B heads on one of four TP ranks.
+        heads = dict(num_q_heads=8, num_kv_heads=1, head_dim=128)
+        wins = flashattention_backend._dense_extend_wins
+
+        self.assertTrue(wins(extend_lens=[4096], prefix_lens=[8192], **heads))
+        # The work is too little for the copy's launch.
+        self.assertFalse(wins(extend_lens=[1536], prefix_lens=[2048], **heads))
+        # The copy would pass 256 MiB.
+        self.assertFalse(wins(extend_lens=[8192], prefix_lens=[600_000], **heads))
+
     def test_an_auto_draft_over_an_fp8_target_passes_no_descales(self):
         """BUG REGRESSION. A draft whose own `auto` KV cache dtype resolves to
         its compute dtype under an FP8 target holds a BF16 cache, and its layers
