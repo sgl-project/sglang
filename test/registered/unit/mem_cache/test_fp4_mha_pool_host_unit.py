@@ -608,6 +608,10 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             fast._pool_direct_io = {}
             fast.register_mem_pool_host(host)
             self.assertTrue(fast._pool_direct_io["kv"])
+            host.storage_format_tag = "nvfp4"
+            fast.registered_pools["draft"] = host
+            self.assertEqual(fast._log_key("draft", "k1"), "k1.draft.nvfp4")
+            self.assertEqual(fast._log_key("kv", "k1"), "k1")
             pages = fast._pool_page_buffers(
                 host, torch.arange(PAGE_SIZE, dtype=torch.int64), page_count=1
             )
