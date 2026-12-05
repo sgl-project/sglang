@@ -105,9 +105,9 @@ def get_moe_configs(
         version_dir,
         json_file_name,
     )
-    if required_path is not None and os.path.realpath(config_file_path) != os.path.realpath(
-        required_path
-    ):
+    if required_path is not None and os.path.realpath(
+        config_file_path
+    ) != os.path.realpath(required_path):
         raise ValueError(
             f"Resolved MoE config {config_file_path}, expected {required_path}"
         )
