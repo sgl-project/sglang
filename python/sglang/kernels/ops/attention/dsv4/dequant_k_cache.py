@@ -7,6 +7,10 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
@@ -63,7 +67,14 @@ def dequantize_k_cache_paged_dsv4(
     s_offset_bytes = page_size * NOPE_ROPE_BYTES
 
     # Three typed views over the same underlying bytes.
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_bf16 = quant_k_cache_u8.view(torch.bfloat16).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
@@ -117,10 +128,11 @@ def dequantize_k_cache_paged_v41(
     if is_hip_runtime():
         supported = is_gfx95_supported()
     else:
-        supported = current_arch().is_sm_at_least(9)
+        # Without FP8 types (SM80, SM86) the e4m3 bytes are decoded with integer ops.
+        supported = current_arch().is_sm_at_least(8)
     if not supported:
         raise RuntimeError(
-            "DeepSeek V4.1 KV cache dequantization requires CUDA SM90 or newer, or gfx950"
+            "DeepSeek V4.1 KV cache dequantization requires CUDA SM80 or newer, or gfx950"
         )
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
@@ -131,7 +143,14 @@ def dequantize_k_cache_paged_v41(
     assert bytes_per_page >= page_size * layout.bytes_per_token, (
         f"{bytes_per_page=} cannot hold {page_size} tokens of {layout}"
     )
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
     if out is None:
@@ -290,7 +309,14 @@ def _dequantize_k_cache_paged_kernel(
         + tiles[None, :, None] * TILE_SIZE
         + inner[None, None, :]
     )
-    fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(tl.float32)
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        fp8_vals = e4m3_from_byte(
+            tl.load(buf_uint8_ptr + fp8_off, mask=tile_mask, other=0)
+        )
+    else:
+        fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(
+            tl.float32
+        )
     scale_u8 = tl.load(
         buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
         mask=tmask[:, None],
@@ -377,9 +403,18 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
 
     offs = tl.arange(0, DATA_BYTES)
     mask = token_mask[:, None]
-    vals = tl.load(
-        buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
-    ).to(tl.float32)
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        vals = e4m3_from_byte(
+            tl.load(
+                buf_uint8_ptr + token_data_base[:, None] + offs[None, :],
+                mask=mask,
+                other=0,
+            )
+        )
+    else:
+        vals = tl.load(
+            buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
+        ).to(tl.float32)
     scale_u8 = tl.load(
         buf_uint8_ptr + token_scale_base[:, None] + (offs // TILE_SIZE)[None, :],
         mask=mask,
@@ -432,10 +467,11 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
         buf_uint8_ptr + token_data_base[:, None] + boffs[None, :], mask=mask, other=0
     )
     # Byte j holds elements 2j (low nibble) and 2j + 1, both in tile (2j) // 16.
-    scale = tl.load(
-        buf_fp8_ptr + token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :],
-        mask=mask,
-    ).to(tl.float32)
+    scale_off = token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :]
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        scale = e4m3_from_byte(tl.load(buf_uint8_ptr + scale_off, mask=mask, other=0))
+    else:
+        scale = tl.load(buf_fp8_ptr + scale_off, mask=mask).to(tl.float32)
     lo = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed & 0xF) * scale, IS_HIP)
     hi = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed >> 4) * scale, IS_HIP)
     cols = tl.arange(0, 2 * DATA_BYTES)
