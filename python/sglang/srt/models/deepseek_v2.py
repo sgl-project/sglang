@@ -1433,9 +1433,9 @@ class DeepseekV2MoE(nn.Module):
     def gate_and_topk(
         self,
         hidden_states: torch.Tensor,
-        gemm_output_zero_allocator: Optional[BumpAllocator] = None,
-        input_ids_global: Optional[torch.Tensor] = None,
-        use_vision_topk: bool = False,
+        gemm_output_zero_allocator: BumpAllocator,
+        input_ids_global: Optional[torch.Tensor],
+        use_vision_topk: bool,
     ):
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
@@ -1932,7 +1932,7 @@ class DeepseekV2MoE(nn.Module):
         return self._moe_quant_once
 
     def _compute_moe_quant_once_enabled(self) -> Tuple[bool, str]:
-        """Eligibility of the separate shared/routed quantize-once feature."""
+        """Returns (eligible, reason); reason names the first failing check."""
         if not envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
             return False, "env off"
         eligible, reason = self.compute_routed_moe_prequant_eligible()
@@ -1985,7 +1985,7 @@ class DeepseekV2MoE(nn.Module):
         return True, "ok"
 
     def compute_routed_moe_prequant_eligible(self) -> Tuple[bool, str]:
-        """Shared routed-side checks, independent of either feature's opt-in."""
+        """Whether the routed experts can consume group-128 FP8."""
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
         from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 

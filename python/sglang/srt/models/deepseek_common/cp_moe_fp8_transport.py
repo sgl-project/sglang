@@ -37,8 +37,7 @@ from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
 
 def cp_moe_fp8_transport_supported() -> bool:
-    """Whether the parallel topology and MoE backend support the transport. A
-    model resolves this once, before declaring its layers."""
+    """Whether the parallel topology and MoE backend support the transport."""
     p = get_parallel()
     return bool(
         p.enable_prefill_cp
@@ -77,7 +76,6 @@ def cp_moe_fp8_row_transport(bind=None) -> RowTransport:
 
 
 def _takes_fp8_rows(moe) -> bool:
-    """Whether this MoE layer can run on FP8 rows quantized before the gather."""
     if (
         moe.reduce_results
         or moe.is_hash
@@ -96,12 +94,10 @@ def _takes_fp8_rows(moe) -> bool:
         return runner.fused_func is not None
     if runner.runner_backend.is_deep_gemm():
         from sglang.srt.layers import deep_gemm_wrapper
-        from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
 
         return (
             torch.cuda.get_device_capability() == (9, 0)
             and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            and deep_gemm_sm120.use_swizzle()
         )
     return False
 
@@ -133,7 +129,6 @@ class CpMoeFp8Transport(ComputeTransport):
         self.runner_backend = bind.runner_backend
         self.rows = rows
         self.batch = forward_batch
-        self.source_rows = hidden_states.shape[0]
         self.input = hidden_states
         self.prepared = None
         if self._takes_fp8(hidden_states):
@@ -158,13 +153,10 @@ class CpMoeFp8Transport(ComputeTransport):
             return False
         if not self.runner_backend.is_deep_gemm():
             return True
-        from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
         from sglang.srt.layers.moe.moe_runner.deep_gemm import (
             rank_uniform_masked_layout_choice,
         )
 
-        if not deep_gemm_sm120.allows_masked_standard_layout():
-            return True
         # Prequantized rows take only the compact layout: keep BF16 where the
         # masked layout is chosen, or is not yet decided alike on every rank.
         experts = self.moe.experts
@@ -184,12 +176,15 @@ class CpMoeFp8Transport(ComputeTransport):
             pack_moe_fp8,
             unpack_moe_fp8,
         )
-        from sglang.srt.layers.moe.topk import TopKOutputChecker
 
         moe = self.moe
         # Route the BF16 rows, never their FP8 reconstruction.
-        topk = moe.gate_and_topk(hidden_states)
-        assert TopKOutputChecker.format_is_standard(topk)
+        topk = moe.gate_and_topk(
+            hidden_states,
+            gemm_output_zero_allocator=None,
+            input_ids_global=None,
+            use_vision_topk=False,
+        )
         q, scale = sglang_per_token_group_quant_fp8(hidden_states, 128)
         payload = pack_moe_fp8(q, scale, topk.topk_weights, topk.topk_ids)
         return unpack_moe_fp8(
@@ -223,10 +218,7 @@ class CpMoeFp8Transport(ComputeTransport):
         )
 
     def return_output(self, output):
-        output = attn_cp_interleave_reduce_scatter(output)
-        if output.shape[0] != self.source_rows:
-            raise ValueError("CP MoE transport did not return its source rows")
-        return output
+        return attn_cp_interleave_reduce_scatter(output)
 
     def release(self):
         self.input = self.prepared = None

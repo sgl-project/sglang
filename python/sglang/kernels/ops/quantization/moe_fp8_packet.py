@@ -1,7 +1,7 @@
 """Bit-preserving pack/unpack of FP8 activations, FP32 scales and routing.
 
-This is a local format conversion, with no process-group/runtime dependency.
-The byte packet stores q, scales, weights and int32 IDs per row, padded to 16B.
+Each packet row holds q, then the scales, routing weights and int32 expert ids,
+zero-padded to a multiple of 16 bytes.
 """
 
 import torch

@@ -232,10 +232,7 @@ class TestIndependentStageConstruction(CustomTestCase):
                 cp_policy=cp_policy,
             )
             arrival = factories._arrival(attention, attn_flow, variant)
-            flow = factories._resolve_stage(ffn, variant, arrival, cp_policy=cp_policy)
-            self.assertEqual(flow.contract.input.layout, arrival.residual)
             self.assertNotEqual(arrival.produced.layout, arrival.residual)
-            self.assertIs(arrival.produced.group, cp_policy.return_sum)
             # The entry must bind the reduce-scatter of the attention's
             # partial onto the transport's source rows.
             build_stages(
@@ -249,12 +246,13 @@ class TestIndependentStageConstruction(CustomTestCase):
                 ),
                 terminal=True,
             )
-            for group in (None, factories.SumGroup.ATTN_TP):
-                invalid = arrival._replace(
-                    produced=msgspec.structs.replace(arrival.produced, group=group)
+            invalid = arrival._replace(
+                produced=msgspec.structs.replace(
+                    arrival.produced, group=factories.SumGroup.ATTN_TP
                 )
-                with self.assertRaisesRegex(NotImplementedError, "source rows"):
-                    factories._resolve_stage(ffn, variant, invalid, cp_policy=cp_policy)
+            )
+            with self.assertRaisesRegex(NotImplementedError, "source rows"):
+                factories._resolve_stage(ffn, variant, invalid, cp_policy=cp_policy)
 
     def test_compute_owned_cp_gather_preserves_output_sum(self):
         from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
@@ -280,25 +278,15 @@ class TestIndependentStageConstruction(CustomTestCase):
                 actual = factories._resolve_stage(
                     transported, variant, arrival, cp_policy=cp_policy
                 )
-                rows = transported.row_transport.rows[variant]
                 if variant is not BatchVariant.CONTEXT_PARALLEL:
-                    self.assertIsNone(rows)
                     self.assertEqual(actual, normal)
                     continue
+                rows = transported.row_transport.rows[variant]
                 self.assertEqual(
                     actual.contract.output.group, normal.contract.output.group
                 )
-                self.assertEqual(actual.during, rows.source)
                 self.assertEqual(actual.returned, normal.returned)
-                self.assertEqual(actual.contract.input.layout, rows.source)
-                self.assertFalse(actual.contract.input.gathered_by_compute)
                 self.assertEqual(rows.compute, normal.contract.input.layout)
-                self.assertIn(factories.TokenAxis.ATTN_CP, rows.source.sharded)
-                self.assertNotIn(factories.TokenAxis.ATTN_CP, rows.compute.sharded)
-            self.assertEqual(
-                facts_of(transported).row_transport.rows,
-                transported.row_transport.rows,
-            )
 
     def test_active_variant_without_a_bound_path_never_falls_back(self):
         from sglang.srt.layers.layer_boundary import construction

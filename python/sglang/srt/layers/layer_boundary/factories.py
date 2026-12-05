@@ -1236,12 +1236,6 @@ def _handed_off(declaration):
     written stream and the receiver knows it from this declaration."""
     if declaration is None or declaration.kind is not StageKind.FFN:
         return declaration
-    transport = declaration.row_transport
-    if transport is not None and None in transport.rows.values():
-        raise NotImplementedError(
-            "a stage handing off to another pipeline rank cannot leave a batch "
-            "variant on its own rows under a row transport"
-        )
     return replace(
         declaration,
         exit_rows=ExitRows.ATTENTION,

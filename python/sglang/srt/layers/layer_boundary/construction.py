@@ -328,9 +328,9 @@ def _bind_stage(
                 "an update applied at the stage's exit with a gather over attention CP"
             )
         attn_input_adapter = None
-        if declaration.kind is StageKind.ATTENTION and (
-            declaration.row_transport is None
-            or declaration.row_transport.rows[variant] is None
+        if (
+            declaration.kind is StageKind.ATTENTION
+            and declaration.row_transport is None
         ):
             # On an input-scattered batch the step gathers the rows itself for
             # an attention whose QKV hook does not gather them after the

@@ -265,7 +265,7 @@ def rank_uniform_masked_layout_choice(
     """Whether the standard layout of ``num_rows`` rows is masked, as every rank
     decides it; None until the all-rank memory budget is set."""
     return _masked_standard_layout_choice(
-        runner_config, quant_info, num_rows, hidden_size, True
+        runner_config, quant_info, num_rows, hidden_size, require_all_rank_budget=True
     )
 
 
@@ -276,12 +276,12 @@ def _should_use_masked_standard_layout(
 ) -> bool:
     num_rows, hidden_size = hidden_states.shape[0], hidden_states.shape[1]
     masked = _masked_standard_layout_choice(
-        runner_config, quant_info, num_rows, hidden_size, False
+        runner_config, quant_info, num_rows, hidden_size, require_all_rank_budget=False
     )
     if masked is not None:
         return masked
-    # Serving sets an all-rank budget before capture; a direct eager caller
-    # uses this rank's free memory, which is never queried inside capture.
+    # Serving sets an all-rank budget before capture. Direct eager callers
+    # fall back to this rank's free memory without querying inside capture.
     # Import lazily to avoid a module-initialization cycle through
     # runner_utils -> DeepEP -> MoE -> this module.
     from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -1080,21 +1080,6 @@ def pre_permute_standard_to_deep_gemm(
     )
     topk_weights, topk_ids, _ = topk_output
     pre_quant = dispatch_output.hidden_states_pre_quant
-    if pre_quant is not None:
-        q, scale = pre_quant
-        if (
-            not deep_gemm_sm120.use_swizzle()
-            or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            or quant_info.use_mxfp8
-            or quant_info.block_shape != [128, 128]
-            or quant_info.w13_weight.dtype != torch.float8_e4m3fn
-            or q.dtype != torch.float8_e4m3fn
-            or not q.is_contiguous()
-            or q.shape != hidden_states.shape
-            or scale.dtype != torch.float32
-            or scale.shape != (q.shape[0], q.shape[1] // 128)
-        ):
-            raise ValueError("Unsupported pre-quantized DeepGEMM MoE input")
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
     # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D).
@@ -1209,8 +1194,7 @@ def pre_permute_standard_to_deep_gemm(
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
         if pre_quant is not None:
-            packed_input_source = pre_quant[0]
-            packed_input_source_scale = pre_quant[1].contiguous()
+            packed_input_source, packed_input_source_scale = pre_quant
         else:
             packed_input_source, packed_input_source_scale = (
                 sglang_per_token_group_quant_fp8(

@@ -3,18 +3,18 @@
 import torch
 
 
+def row_bytes(tensor):
+    flat = tensor.reshape(-1).contiguous()
+    if flat.stride(-1) != 1:
+        flat = torch.empty(tensor.numel(), device=tensor.device, dtype=tensor.dtype)
+        flat.copy_(tensor.reshape(-1))
+    return flat.view(torch.uint8).reshape(
+        tensor.shape[0], tensor.shape[1] * tensor.element_size()
+    )
+
+
 def pack_reference(q, scale, weights, ids):
     rows, hidden = q.shape
-
-    def row_bytes(tensor):
-        flat = tensor.reshape(-1).contiguous()
-        if flat.stride(-1) != 1:
-            flat = torch.empty(tensor.numel(), device=tensor.device, dtype=tensor.dtype)
-            flat.copy_(tensor.reshape(-1))
-        return flat.view(torch.uint8).reshape(
-            rows, tensor.shape[1] * tensor.element_size()
-        )
-
     pieces = [q.view(torch.uint8), row_bytes(scale), row_bytes(weights), row_bytes(ids)]
     padding = (-(hidden + scale.shape[1] * 4 + weights.shape[1] * 8)) % 16
     if padding:

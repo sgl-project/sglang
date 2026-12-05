@@ -941,7 +941,7 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = PLAIN_RESIDUAL_OPS
         sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
         row_transport = None
-        if cp_moe_fp8_transport and sparse and not is_nextn:
+        if cp_moe_fp8_transport and sparse:
             row_transport = cp_moe_fp8_row_transport(
                 CpMoeFp8Bind(moe) if moe is not None else None
             )

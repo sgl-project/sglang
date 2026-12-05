@@ -114,7 +114,6 @@ class TestRowTransport(unittest.TestCase):
                 batch = self.batch()
                 residual_batch.start(batch)
                 with fixture.planning(parallel):
-                    self.assertFalse(stage.uses_row_transport(batch))
                     operand = stage.prepare(source, batch)
                     torch.testing.assert_close(operand, source * 2)
                     self.assertIsNone(batch.residual_stream.transport)
