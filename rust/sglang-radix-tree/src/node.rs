@@ -274,6 +274,10 @@ pub struct Node<K: ChildKeyType> {
     pub tlru_history_len: usize,
     /// Eviction priority; the root uses `i64::MIN` and is never a leaf.
     pub priority: i64,
+    /// Within-tier eviction rank: prompts carry 1 so they outlive the same
+    /// request's output tail under equal priority, without inflating the
+    /// sort key across tiers. Max-propagated like `priority`.
+    pub priority_boost: i64,
     /// This node's external handle; minted once, never recycled.
     pub id: NodeId,
 }
@@ -529,6 +533,7 @@ impl<K: ChildKeyType> Node<K> {
             tlru_cached_prefix_len: 0,
             tlru_history_len: 0,
             priority: i64::MIN,
+            priority_boost: 0,
             id,
             idx: NodeIdx_(id),
         }
@@ -559,6 +564,7 @@ impl<K: ChildKeyType> Node<K> {
             tlru_cached_prefix_len: 0,
             tlru_history_len: 0,
             priority,
+            priority_boost: 0,
             id,
             idx: NodeIdx_(id),
         }

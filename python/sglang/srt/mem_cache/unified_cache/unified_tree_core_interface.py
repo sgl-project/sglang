@@ -673,9 +673,16 @@ class UnifiedTreeCoreInterface(ABC):
         host_value: torch.Tensor,
         hash_value: list[str],
         *,
+        priority: Optional[int] = None,
         rotation_base: Optional[int] = None,
     ) -> InsertResult:
-        """Insert a host-side (backuped) tree path descending from the given node."""
+        """Insert a host-side path, stamping new suffixes with an eviction key.
+
+        If priority is omitted, new suffixes inherit the parent's key.
+        Matched nodes and anchor ancestors take max(existing, priority).
+        Unmatched suffixes retain their priorities.
+        A rotation_base that conflicts with an existing child declines the insert.
+        """
         ...
 
     @abstractmethod

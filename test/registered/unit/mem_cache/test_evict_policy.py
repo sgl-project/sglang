@@ -25,6 +25,7 @@ def _make_node(**kwargs):
     node.hit_count = kwargs.get("hit_count", 0)
     node.creation_time = kwargs.get("creation_time", 0.0)
     node.priority = kwargs.get("priority", 0)
+    node.priority_boost = kwargs.get("priority_boost", 0)
     return node
 
 
@@ -113,6 +114,19 @@ class TestPriorityStrategy(unittest.TestCase):
         new = _make_node(priority=3, last_access_time=10.0)
         self.assertLess(
             self.strategy.get_priority(old), self.strategy.get_priority(new)
+        )
+
+    def test_boost_ranks_within_a_tier_only(self):
+        """The prompt boost outranks the same request's tail under equal
+        priority, but never the next tier up."""
+        tail = _make_node(priority=5, priority_boost=0, last_access_time=10.0)
+        prompt = _make_node(priority=5, priority_boost=1, last_access_time=1.0)
+        self.assertLess(
+            self.strategy.get_priority(tail), self.strategy.get_priority(prompt)
+        )
+        higher_tier = _make_node(priority=6, priority_boost=0, last_access_time=10.0)
+        self.assertLess(
+            self.strategy.get_priority(prompt), self.strategy.get_priority(higher_tier)
         )
 
 

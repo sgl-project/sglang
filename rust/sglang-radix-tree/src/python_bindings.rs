@@ -606,13 +606,14 @@ pub struct InsertParamsBinding {
     pub swa_branching_seqlen: Option<usize>,
     pub inserted_len: usize,
     pub priority: i64,
+    pub priority_boost: i64,
     pub track_adopted_ranges: bool,
 }
 
 #[pymethods]
 impl InsertParamsBinding {
     #[new]
-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
+    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, priority_boost = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
@@ -625,6 +626,7 @@ impl InsertParamsBinding {
         swa_branching_seqlen: Option<usize>,
         inserted_len: usize,
         priority: i64,
+        priority_boost: i64,
         mamba_value: Option<Py<PyAny>>,
         track_adopted_ranges: bool,
         rotation_base: Option<i64>,
@@ -654,6 +656,7 @@ impl InsertParamsBinding {
             swa_branching_seqlen,
             inserted_len,
             priority,
+            priority_boost,
             track_adopted_ranges,
         })
     }
@@ -1245,6 +1248,7 @@ macro_rules! tree_core_methods {
                     swa_branching_seqlen: params.swa_branching_seqlen,
                     inserted_len: params.inserted_len,
                     priority: params.priority,
+                    priority_boost: params.priority_boost,
                     track_adopted_ranges: params.track_adopted_ranges,
                 };
                 let result = py
@@ -1287,6 +1291,7 @@ macro_rules! tree_core_methods {
                     swa_branching_seqlen: params.swa_branching_seqlen,
                     inserted_len: params.inserted_len,
                     priority: params.priority,
+                    priority_boost: params.priority_boost,
                     track_adopted_ranges: params.track_adopted_ranges,
                 };
                 let step = py
@@ -1780,6 +1785,7 @@ macro_rules! tree_core_methods {
                 cache_salt: Option<String>,
                 request_cache_salt: Option<String>,
                 has_request_cache_salt: bool,
+                priority: Option<i64>,
                 rotation_base: Option<i64>,
                 media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
@@ -1806,6 +1812,7 @@ macro_rules! tree_core_methods {
                             key,
                             host_value,
                             hash_value,
+                            priority,
                             rotation_base,
                         )
                     })
@@ -3277,7 +3284,7 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, rotation_base = None, media_boundaries = Vec::new()))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, priority = None, rotation_base = None, media_boundaries = Vec::new()))]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3289,6 +3296,7 @@ macro_rules! tree_core_binding {
                 cache_salt: Option<String>,
                 request_cache_salt: Option<String>,
                 has_request_cache_salt: bool,
+                priority: Option<i64>,
                 rotation_base: Option<i64>,
                 media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
@@ -3303,6 +3311,7 @@ macro_rules! tree_core_binding {
                         cache_salt,
                         request_cache_salt,
                         has_request_cache_salt,
+                        priority,
                         rotation_base,
                         media_boundaries,
                     )

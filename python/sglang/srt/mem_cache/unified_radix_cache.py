@@ -228,6 +228,8 @@ class _OngoingPrefetch(NamedTuple):
     operation: PrefetchOperation
     anchor_lock_params: DecLockRefParams
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    # Already converted eviction key; independent of the anchor's priority.
+    priority: Optional[int] = None
     rotation_base: Optional[int] = None
 
 
@@ -273,6 +275,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.disable = params.disable
+        self.eviction_policy = params.eviction_policy.lower()
+        # See BasePrefixCache._priority_sort_key for how the sign is used.
+        self.priority_sign = -1 if params.schedule_low_priority_values_first else 1
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -1824,7 +1829,11 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             inserted_len=req.kv.cache_inserted_len,
-            priority=req.priority or 0,
+            priority=(
+                self._priority_sort_key(req.priority)
+                if self.eviction_policy == "priority" and self.priority_sign < 0
+                else req.priority or 0
+            ),
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
@@ -1910,7 +1919,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
-        # from being freed as duplicates.
+        # from being freed as duplicates. The prompt preference is a within-tier
+        # rank: boosting the sort key by +1 would rank the prompt above the
+        # next tier up and, saturating at INT64_MAX, collide the two most
+        # urgent tiers under --schedule-low-priority-values-first.
         prompt_key = RadixKey.from_req(
             req,
             req.origin_input_ids,
@@ -1928,9 +1940,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     value=values[: len(prompt_key)],
                     prev_prefix_len=len(prompt_key),
                     inserted_len=len(prompt_key),
-                    priority=min(
-                        insert_params.priority + 1, torch.iinfo(torch.int64).max
-                    ),
+                    priority=insert_params.priority,
+                    priority_boost=1,
                 )
             )
 
@@ -2023,7 +2034,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.checkpoint(req, up_to=branch_end)
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
-            priority=req.priority or 0,
+            priority=(
+                self._priority_sort_key(req.priority)
+                if self.eviction_policy == "priority" and self.priority_sign < 0
+                else req.priority or 0
+            ),
             rotation_base=req.kv_rotation_base,
         )
         effective_cache_len = len(token_ids)
@@ -2945,6 +2960,7 @@ class UnifiedRadixCache(BasePrefixCache):
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        priority: Optional[int] = None,
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -3121,6 +3137,11 @@ class UnifiedRadixCache(BasePrefixCache):
             operation,
             anchor_lock_params,
             comp_xfers,
+            priority=(
+                self._priority_sort_key(priority)
+                if self.eviction_policy == "priority" and self.priority_sign < 0
+                else priority or 0
+            ),
         )
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
@@ -3400,6 +3421,7 @@ class UnifiedRadixCache(BasePrefixCache):
             _,
             anchor_lock_params,
             comp_xfers,
+            priority,
             rotation_base,
         ) = self.ongoing_prefetch[request]
 
@@ -3437,6 +3459,7 @@ class UnifiedRadixCache(BasePrefixCache):
             prefetch_key[:completed_tokens],
             host_indices[:completed_tokens],
             hash_value[: completed_tokens // self.page_size],
+            priority=priority,
             rotation_base=rotation_base,
         )
 
