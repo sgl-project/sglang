@@ -2639,6 +2639,13 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
     error_code: int
 
 
+class EncoderPartMovedReq(BaseReq, kw_only=True):
+    """Tokenizer-to-scheduler notice that one EPD part moved to another encoder."""
+
+    part_idx: int
+    encoder_url: str
+
+
 class ActiveRanksOutput(BaseReq, kw_only=True):
     status: List[bool]
 
