@@ -602,6 +602,81 @@ class TestShardConfig(unittest.TestCase):
                     f"changing {field} must change the cache subfolder name",
                 )
 
+    def test_w4afp8_flashinfer_layout_changes_cache_key(self):
+        # FlashInfer W4AFP8 keeps native shapes but stores reordered,
+        # interleaved rows, so a native cache must not be reused.
+        from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+
+        loader = object.__new__(PreshardedModelLoader)
+        parallel = SimpleNamespace(
+            tp_size=8,
+            moe_ep_size=1,
+            pp_size=1,
+            moe_dense_tp_size=None,
+            moe_dp_size=1,
+            enable_dp_lm_head=False,
+        )
+        exec_ = SimpleNamespace(
+            features=SimpleNamespace(enable_fp32_lm_head=False),
+            moe=SimpleNamespace(
+                ep_num_redundant_experts=0,
+                enable_eplb=False,
+                init_expert_location="trivial",
+            ),
+        )
+        configs = {}
+        for quantization in ("w4afp8", "fp8"):
+            for backend in (
+                MoeRunnerBackend.CUTLASS,
+                MoeRunnerBackend.FLASHINFER_CUTLASS,
+            ):
+                with (
+                    mock.patch(
+                        "sglang.srt.model_loader.loader.get_parallel",
+                        return_value=parallel,
+                    ),
+                    mock.patch(
+                        "sglang.srt.model_loader.loader.get_exec",
+                        return_value=exec_,
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.dp_attention.get_moe_cp_size",
+                        return_value=1,
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                        return_value=backend,
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                        return_value=MoeA2ABackend.NONE,
+                    ),
+                    mock.patch.object(
+                        PreshardedModelLoader,
+                        "_compute_structural_signature",
+                        return_value="sig",
+                    ),
+                ):
+                    model_config = SimpleNamespace(
+                        quantization=quantization, dtype=torch.bfloat16
+                    )
+                    configs[quantization, backend] = loader._collect_shard_config(
+                        model_config
+                    )
+        native = configs["w4afp8", MoeRunnerBackend.CUTLASS]
+        flashinfer = configs["w4afp8", MoeRunnerBackend.FLASHINFER_CUTLASS]
+        self.assertNotIn("w4afp8_moe_layout", native)
+        self.assertEqual(flashinfer["w4afp8_moe_layout"], "flashinfer_sm90")
+        self.assertNotEqual(
+            loader._build_subfolder_name(native),
+            loader._build_subfolder_name(flashinfer),
+        )
+        # Other quantizations keep their existing cache keys.
+        self.assertEqual(
+            configs["fp8", MoeRunnerBackend.CUTLASS],
+            configs["fp8", MoeRunnerBackend.FLASHINFER_CUTLASS],
+        )
+
     def test_shard_config_matches_equality_and_missing(self):
         # Match must require exact stored equality; missing/mismatched
         # shard_config is a cache miss (never raises) so reload re-dumps.

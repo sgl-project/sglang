@@ -31,6 +31,12 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 
 logger = logging.getLogger(__name__)
 
+_FLASHINFER_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported with FlashInfer W4AFP8 MoE: "
+    "its expert weights are reordered and interleaved after loading. "
+    "Restart with --moe-runner-backend cutlass to use online weight updates."
+)
+
 
 class W4AFp8Config(QuantizationConfig):
     """Config class for MIXED_PRECISION W4AFp8."""
@@ -74,6 +80,15 @@ class W4AFp8Config(QuantizationConfig):
     def get_config_filenames(cls) -> List[str]:
         return []
 
+    @property
+    def derived_weight_cache_error(self) -> Optional[str]:
+        """Why the model this config builds rejects online weight updates."""
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        if get_moe_runner_backend().is_flashinfer_cutlass():
+            return _FLASHINFER_WEIGHT_UPDATE_ERROR
+        return None
+
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> W4AFp8Config:
         quant_method = cls.get_from_keys(config, ["quant_method"])
@@ -82,12 +97,14 @@ class W4AFp8Config(QuantizationConfig):
         linear_activation_scheme = "dynamic"
         moe_activation_scheme = "static"
         weight_block_size = [128, 128]
+        group_size = cls.get_from_keys_or(config, ["group_size"], 128)
         return cls(
             is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized,
             is_checkpoint_w4afp8_serialized=is_checkpoint_w4afp8_serialized,
             linear_activation_scheme=linear_activation_scheme,
             moe_activation_scheme=moe_activation_scheme,
             weight_block_size=weight_block_size,
+            group_size=group_size,
         )
 
     def get_quant_method(
@@ -128,6 +145,7 @@ def interleave_scales(scales: torch.Tensor) -> torch.Tensor:
 class W4AFp8MoEMethod(FusedMoEMethodBase):
     def __init__(self, quant_config: W4AFp8Config):
         self.quant_config = quant_config
+        self.use_flashinfer = False
 
     def create_weights(
         self,
@@ -141,6 +159,25 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         assert "weight_loader" in extra_weight_attrs
+        # Both the native and FlashInfer kernels use group-128 weight scales.
+        if self.quant_config.group_size != 128:
+            raise ValueError(
+                "W4AFP8 MoE supports group_size 128 only, "
+                f"got {self.quant_config.group_size}."
+            )
+
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        self.use_flashinfer = get_moe_runner_backend().is_flashinfer_cutlass()
+        self.load_up_proj_weight_first = self.use_flashinfer
+        if self.use_flashinfer:
+            self._validate_flashinfer_config()
+            if params_dtype != torch.bfloat16:
+                raise ValueError("FlashInfer W4AFP8 requires BF16 model activations.")
+            if hidden_size % 128 or intermediate_size_per_partition % 128:
+                raise ValueError(
+                    "FlashInfer W4AFP8 requires group-128 aligned GEMM dimensions."
+                )
 
         # Fused gate_up_proj (column parallel)
         w13_weight = torch.nn.Parameter(
@@ -210,6 +247,9 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_input_scale", w2_input_scale)
         set_weight_attrs(w2_input_scale, extra_weight_attrs)
 
+        if self.use_flashinfer:
+            return
+
         # Pre-populate the strides
         device = layer.w13_weight.device
 
@@ -255,6 +295,10 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         return
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if self.use_flashinfer:
+            self._process_flashinfer_weights(layer)
+            return
+
         dtype = torch.bfloat16
         device = layer.w2_weight.device
 
@@ -298,12 +342,196 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if self.use_flashinfer:
+            from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
+                flashinfer_cutlass,
+            )
+            from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+            from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+            if (
+                moe_runner_config.activation != "silu"
+                or not moe_runner_config.is_gated
+                or moe_runner_config.apply_router_weight_on_input
+                or moe_runner_config.no_combine
+                or any(
+                    getattr(moe_runner_config, name) is not None
+                    for name in (
+                        "gemm1_alpha",
+                        "gemm1_beta",
+                        "gemm1_clamp_limit",
+                        "swiglu_limit",
+                    )
+                )
+            ):
+                raise ValueError(
+                    "FlashInfer W4AFP8 requires gated SiLU with output router weights "
+                    "and no activation overrides."
+                )
+            self.runner = MoeRunner(
+                MoeRunnerBackend.FLASHINFER_CUTLASS, moe_runner_config
+            )
+
+    def _validate_flashinfer_config(self) -> None:
+        import inspect
+
+        from packaging.version import Version
+
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+        from sglang.srt.runtime_context import get_exec
+        from sglang.srt.utils import is_flashinfer_available
+
+        a2a = get_moe_a2a_backend()
+        if not a2a.is_none():
+            raise ValueError(
+                "FlashInfer W4AFP8 supports only --moe-a2a-backend none. "
+                "For DeepEP, use --moe-runner-backend cutlass."
+            )
+        # KTransformers scales the combined CPU + GPU output itself.
+        if get_exec().moe.kt_weight_path is not None:
+            raise ValueError(
+                "FlashInfer W4AFP8 does not support KTransformers CPU experts."
+            )
+        if self.quant_config.moe_activation_scheme != "static":
+            raise ValueError("FlashInfer W4AFP8 requires static activation scales.")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            9,
+            0,
+        ):
+            raise ValueError("FlashInfer W4AFP8 requires an SM90 GPU.")
+        if not is_flashinfer_available():
+            raise RuntimeError(
+                "FlashInfer W4AFP8 requires flashinfer-python >= 0.6.18."
+            )
+        import flashinfer
+        from flashinfer import fused_moe
+
+        if Version(flashinfer.__version__) < Version("0.6.18") or not all(
+            callable(getattr(fused_moe, name, None))
+            for name in (
+                "cutlass_fused_moe",
+                "interleave_moe_weights_for_sm90_mixed_gemm",
+                "interleave_moe_scales_for_sm90_mixed_gemm",
+            )
+        ):
+            raise RuntimeError(
+                "FlashInfer W4AFP8 requires the mixed-GEMM APIs from flashinfer-python >= 0.6.18."
+            )
+
+        required_kwargs = {
+            "use_w4_group_scaling",
+            "use_packed_weights",
+            "use_fused_finalize",
+        }
+        if not required_kwargs.issubset(
+            inspect.signature(fused_moe.cutlass_fused_moe).parameters
+        ):
+            raise RuntimeError(
+                "FlashInfer cutlass_fused_moe lacks the packed W4AFP8 API."
+            )
+
+    def _process_flashinfer_weights(self, layer: Module) -> None:
+        if getattr(layer, "_flashinfer_w4afp8_prepared", False):
+            return
+
+        from flashinfer.fused_moe import (
+            interleave_moe_scales_for_sm90_mixed_gemm,
+            interleave_moe_weights_for_sm90_mixed_gemm,
+        )
+
+        # The loader already placed FC1 in [up; gate] order, including scales.
+        hidden = layer.w13_weight.shape[-1] * 2
+        intermediate = layer.w2_weight.shape[-1] * 2
+        experts = layer.w2_weight.shape[0]
+        for name in ("w13_weight", "w2_weight"):
+            packed = getattr(layer, name).data.view(torch.uint8)
+            setattr(
+                layer,
+                name,
+                Parameter(
+                    interleave_moe_weights_for_sm90_mixed_gemm(packed, "int4"),
+                    requires_grad=False,
+                ),
+            )
+        for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
+            scales = getattr(layer, name).to(torch.bfloat16)
+            setattr(
+                layer,
+                name,
+                Parameter(
+                    interleave_moe_scales_for_sm90_mixed_gemm(scales, 128),
+                    requires_grad=False,
+                ),
+            )
+        # Match the native path: one static scale per GEMM over loaded experts.
+        for name in ("w13_input_scale", "w2_input_scale"):
+            scale = getattr(layer, name).max().float().reshape(1)
+            if not bool(torch.isfinite(scale).all() & (scale > 0).all()):
+                raise ValueError(
+                    "FlashInfer W4AFP8 activation scales must be finite and positive."
+                )
+            # Rank-wide: with one local expert its shape still matches EPLB's
+            # per-expert filter, so keep it out of expert migration.
+            param = Parameter(scale, requires_grad=False)
+            param._sglang_require_global_experts = True
+            setattr(layer, name, param)
+        # Derived scales are registered parameters so presharded loads restore
+        # them in place and CPU offload stages them with the weights. They are
+        # rank-wide, not per local expert, so EPLB must not migrate them.
+        a1, a2 = layer.w13_input_scale, layer.w2_input_scale
+        for name, value in (
+            ("w13_act_scale_inv", a1.reciprocal().to(torch.bfloat16).expand(hidden)),
+            (
+                "w2_act_scale_inv",
+                a2.reciprocal().to(torch.bfloat16).expand(intermediate),
+            ),
+            ("w13_alpha", a1.expand(experts)),
+            ("w2_alpha", a2.expand(experts)),
+        ):
+            # Copy: expand() to the same size returns the input's own storage.
+            param = Parameter(
+                value.clone(memory_format=torch.contiguous_format),
+                requires_grad=False,
+            )
+            param._sglang_require_global_experts = True
+            layer.register_parameter(name, param)
+        self._flashinfer_no_zeros = torch.empty(
+            0, dtype=torch.bfloat16, device=a1.device
+        )
+        layer._flashinfer_w4afp8_prepared = True
+
+    def _flashinfer_quant_info(self, layer: Module):
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            FlashInferCutlassMoeQuantInfo,
+        )
+
+        # Read from the layer on every call: CPU offload swaps in staged copies.
+        return FlashInferCutlassMoeQuantInfo(
+            quant_type="w4afp8",
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+            quant_scales=[
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+                layer.w13_act_scale_inv,
+                layer.w2_act_scale_inv,
+                self._flashinfer_no_zeros,
+                self._flashinfer_no_zeros,
+                layer.w13_alpha,
+                layer.w2_alpha,
+            ],
+            apply_routed_scaling_factor=not getattr(
+                layer, "should_fuse_routed_scaling_factor_in_topk", False
+            ),
+        )
 
     def apply(
         self,
         layer: Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if self.use_flashinfer:
+            return self.runner.run(dispatch_output, self._flashinfer_quant_info(layer))
 
         from sglang.srt.layers.moe.cutlass_w4a8_moe import cutlass_w4a8_moe
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
