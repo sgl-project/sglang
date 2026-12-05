@@ -1508,6 +1508,9 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Opt in to SM120 B12x W4A4 on eligible flashinfer_cutlass MoE layers.
+    # 0 disables it. Use 1 for all supported sizes or 256 for larger batches.
+    SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS = EnvInt(0)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every

@@ -2889,6 +2889,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
+        if getattr(layer, "_b12x_moe", None) is not None:
+            raise RuntimeError(
+                "B12x MoE caches weight views. Disable SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS before reloading weights."
+            )
         if self._implicit_cutlass and layer.moe_runner_config.is_gated:
             _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
         if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
@@ -3286,6 +3290,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 if layer._cutedsl_wrapper is not None:
                     refresh_cutedsl_standard_scales_for_weight_update(layer)
 
+            min_tokens = envs.SGLANG_FLASHINFER_B12X_MOE_MIN_TOKENS.get()
+            if (
+                min_tokens > 0
+                and self.enable_flashinfer_cutlass_moe
+                and get_moe_a2a_backend().is_none()
+                and not use_dispatch_fp4
+                and not get_exec().deterministic.enable_deterministic_inference
+            ):
+                from sglang.srt.layers.moe.moe_runner.flashinfer_b12x import B12xMoE
+
+                layer._b12x_moe = B12xMoE.maybe_create(layer, min_tokens)
+
     @property
     def load_up_proj_weight_first(self) -> bool:
         # Only weights and block scales follow the kernel's physical row order;
@@ -3513,6 +3529,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
                 FlashInferCutlassMoeQuantInfo,
             )
+
+            b12x = getattr(layer, "_b12x_moe", None)
+            if b12x is not None:
+                output = b12x.try_run(layer, dispatch_output)
+                if output is not None:
+                    from sglang.srt.layers.moe.token_dispatcher.standard import (
+                        StandardCombineInput,
+                    )
+
+                    return StandardCombineInput(hidden_states=output)
 
             swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
             slot = getattr(layer, "_nvfp4_layout_slot", None)
