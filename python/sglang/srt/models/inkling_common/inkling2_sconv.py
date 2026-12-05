@@ -5,6 +5,7 @@ from torch import nn
 
 from sglang.kernels.ops.gemm.inkling2_linear import linear
 from sglang.kernels.ops.mamba.inkling2_sconv import (
+    prefill_sconv_epilogue,
     routed_sconv_epilogue,
     short_convolution,
 )
@@ -145,3 +146,30 @@ class ShortConvolution(InklingShortConvolution):
             window=self._intermediate_window() if verify else None,
             round_bf16=routed.rows.dtype == torch.float32,
         )
+
+    def prefill_epilogue(self, hidden_states, attention, partial, forward_batch):
+        """Extend: prepare/update sconv cache on raw pre-conv hidden_states while
+        fusing the non-dynamic short convolution with finalize_layer residual add."""
+        assert not self.is_dynamic
+        meta = self._conv_state(forward_batch)
+        cache = self._sconv_cache()
+        self._prepare_extend_sconv_cache(
+            forward_batch, cache, hidden_states, meta.track_conv_indices
+        )
+        out = prefill_sconv_epilogue(
+            hidden_states,
+            self._weight_2d(),
+            cache,
+            meta.precomputed,
+            attention,
+            partial,
+            use_residual=self.use_residual,
+        )
+        update_sconv_cache(
+            x=hidden_states,
+            sconv_cache=cache,
+            cache_indices=meta.cache_indices,
+            has_initial_state=meta.has_initial_state,
+            query_start_loc=meta.query_start_loc,
+        )
+        return out

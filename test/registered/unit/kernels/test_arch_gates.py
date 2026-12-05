@@ -16,6 +16,8 @@ from sglang.kernels.ops.attention import (
     inkling2_rel_verify_mxfp8_sm120,
 )
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
+from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm90
+from sglang.kernels.ops.mamba import inkling2_sconv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -176,6 +178,54 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", True),
+        ("sm100", False),
+        ("sm120", False),
+        ("sm121", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_inkling2_sm90_kernels_are_sm90_only(fake_arch, arch, expected):
+    """Hopper-specific norm/controller, global decode interior tiles, and prefill
+    sconv kernels must remain strictly gated to SM90."""
+    fake_arch(arch)
+    if expected:
+        inkling2_norm_ctrl_sm90._require_sm90()
+        assert inkling2_decode_attention_sm90._verify_path(1, 3, None, False, 128) == (
+            128,
+            False,
+        )
+    else:
+        with pytest.raises(RuntimeError, match="SM90"):
+            inkling2_norm_ctrl_sm90._require_sm90()
+        with pytest.raises(RuntimeError, match="SM90"):
+            inkling2_sconv._sconv_prefill_sm90_module(
+                0, True, torch.bfloat16, torch.bfloat16
+            )
+        assert inkling2_decode_attention_sm90._verify_path(1, 3, None, False, 128) == (
+            0,
+            False,
+        )
+    # Non-global, MXFP8, and 32-key tiles never enter the 128-key interior path.
+    assert inkling2_decode_attention_sm90._verify_path(1, 3, 1023, False, 128) == (
+        0,
+        False,
+    )
+    assert inkling2_decode_attention_sm90._verify_path(1, 3, None, True, 128) == (
+        0,
+        False,
+    )
+    assert inkling2_decode_attention_sm90._verify_path(1, 3, None, False, 32) == (
+        0,
+        False,
+    )
 
 
 if __name__ == "__main__":

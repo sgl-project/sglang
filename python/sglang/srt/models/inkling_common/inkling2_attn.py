@@ -27,6 +27,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.moe.utils import is_draft_moe_model
 from sglang.srt.layers.quantization.unquant import (
+    Bf16GemmBackend,
     UnquantizedLinearMethod,
     get_bf16_gemm_backend,
 )
@@ -548,7 +549,11 @@ class Inkling2Attention(nn.Module):
         projected, _ = self.kvqr(x)
         return self._split_qkvr(projected)
 
-    def _can_use_qkvr_fast_path(self) -> bool:
+    def _can_use_qkvr_fast_path(self, *, allow_torch_backend: bool = False) -> bool:
+        backend = get_bf16_gemm_backend()
+        backend_ok = backend.is_auto() or (
+            allow_torch_backend and backend == Bf16GemmBackend.TORCH
+        )
         return not (
             type(self.kvqr) is not MergedColumnParallelLinear
             or type(self.kvqr.quant_method) is not UnquantizedLinearMethod
@@ -567,7 +572,7 @@ class Inkling2Attention(nn.Module):
             or torch.compiler.is_compiling()
             or is_batch_invariant_mode_enabled()
             or get_exec().deterministic.enable_deterministic_inference
-            or not get_bf16_gemm_backend().is_auto()
+            or not backend_ok
         )
 
     def _can_slice_qkvr_prefill(self, *, sources, weight, bias, v_lo, q_lo) -> bool:
@@ -612,21 +617,37 @@ class Inkling2Attention(nn.Module):
             torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
         return projected
 
+    def _project_qkvr_3src_contiguous(self, *, sources, weight, v_lo, q_lo):
+        k = torch.mm(sources.k, weight[:v_lo].t())
+        v = torch.mm(sources.v, weight[v_lo:q_lo].t())
+        qrgs = torch.mm(sources.q, weight[q_lo:].t())
+        q, r, gate, sinks = qrgs.split(self.split_sizes[QKVR_SHARD_Q:], dim=-1)[:4]
+        return q, k, v, r, gate, sinks
+
     def _project_sources(self, sources, forward_mode=None):
         if (
             sources.q.shape[0] > 0
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            platform = get_platform()
+            is_sm120 = platform.is_sm120
+            is_sm90 = platform.is_sm90
+            if (is_sm120 or is_sm90) and self._can_use_qkvr_fast_path(
+                allow_torch_backend=is_sm90
+            ):
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
-                if get_is_capture_mode() and (
-                    forward_mode is None
-                    or forward_mode.is_decode()
-                    or forward_mode.is_target_verify()
+                if (
+                    is_sm120
+                    and get_is_capture_mode()
+                    and (
+                        forward_mode is None
+                        or forward_mode.is_decode()
+                        or forward_mode.is_target_verify()
+                    )
                 ):
                     from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
                         sm12x_bf16_gemv_3src,
@@ -655,6 +676,21 @@ class Inkling2Attention(nn.Module):
                     v_lo=v_lo,
                     q_lo=q_lo,
                 ):
+                    if (
+                        is_sm90
+                        and forward_mode is not None
+                        and forward_mode.is_extend()
+                        and not forward_mode.is_target_verify()
+                        and v_lo % 8 == 0
+                        and q_lo % 8 == 0
+                        and (weight.shape[0] - q_lo) % 8 == 0
+                    ):
+                        return self._project_qkvr_3src_contiguous(
+                            sources=sources,
+                            weight=weight,
+                            v_lo=v_lo,
+                            q_lo=q_lo,
+                        )
                     projected = self._project_qkvr_3src_sliced(
                         sources=sources,
                         weight=weight,
