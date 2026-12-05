@@ -355,6 +355,7 @@ class NonCudaDecoderMixin:
             forward_batch,
             input_ids,
             input_ids_global,
+            boundary_reduction=self.boundary_reduction,
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
         )
         with prepared.scope():
