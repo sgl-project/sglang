@@ -131,6 +131,33 @@ IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
 )
 
 
+def _in_batch_dedup_tokens(tree_cache: BasePrefixCache) -> int:
+    """Minimum leading tokens two waiting requests must share before in-batch
+    prefix caching defers one of them: IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD,
+    rounded up to the cache's reuse unit (the radix page; for a hybrid Mamba
+    cache with extra buffer, the Mamba checkpoint grid). A follower that shares
+    less cannot reuse what its leader caches, so deferring it only reorders the
+    queue, and a chat template that opens every prompt with a shared preamble
+    would otherwise collapse unrelated requests into one group."""
+    raw_page = getattr(tree_cache, "page_size", 1)
+    unit = (
+        raw_page
+        if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page > 0
+        else 1
+    )
+    supports_mamba = getattr(tree_cache, "supports_mamba", None)
+    ctx = get_context()
+    if (
+        callable(supports_mamba)
+        and supports_mamba() is True
+        and getattr(tree_cache, "enable_mamba_extra_buffer", True)
+        and ctx.is_config_namespace_published("exec")
+        and get_exec().mamba.enable_mamba_extra_buffer
+    ):
+        unit = mamba_checkpoint_grid(unit)
+    return ceil_align(max(1, IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD), unit)
+
+
 IGNORE_EOS_RESERVE_TOKENS = 1
 # AMD/HIP-only: the prefill tile-budget admission control is part of the AMD
 # compact extend-attention work and is gated on HIP (see _check_prefill_tile_budget),
@@ -373,7 +400,7 @@ class SchedulePolicy:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
+                waiting_queue, policy, processed_tokens
             )
             if policy == CacheAwarePolicy.LPM:
                 SchedulePolicy._sort_by_longest_prefix(
@@ -593,19 +620,24 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
     def _compute_prefix_matches(
-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+        self,
+        waiting_queue: List[Req],
+        policy: CacheAwarePolicy,
+        processed_tokens: int = 0,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
+        min_shared = _in_batch_dedup_tokens(self.tree_cache)
         candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                # Only the first min_shared tokens can decide a match.
+                threshold = min_shared
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # the temporary tree compares single tokens, so require an
                     # entire cache page before counting a media match
@@ -622,6 +654,12 @@ class SchedulePolicy:
                 key=lambda c: self._uniboost_phi(
                     c[0], self._shortest_prefill_work(c[0])
                 )
+            )
+        elif policy == CacheAwarePolicy.HRRN:
+            # Likewise, the group's leader is the member HRRN ranks first, not
+            # whichever member sat first in stale queue order.
+            candidates.sort(
+                key=lambda c: SchedulePolicy._hrrn_key(c[0], processed_tokens)
             )
 
         for r, key_ids, threshold in candidates:
@@ -854,23 +892,43 @@ class SchedulePolicy:
           - Snapshot `req.arrival_processed_tokens = counter` when the req enters waiting_queue
             (move_bootstrapped for disagg prefill, _add_request_to_queue for unified).
 
-        Call sites that omit `processed_tokens` (dllm, disagg decode)
-        degrade to rid-lexicographic order; those queues carry no prefill work.
+        In-batch prefix caching followers (`temporary_deprioritized`) go after
+        every other request but keep their HRRN order among themselves, so they
+        age like any other request. Their leader is the group's highest-ranked
+        member (`_compute_prefix_matches`), so the head of the queue is always
+        the request HRRN ranks first; only the rest of one pass is reordered.
+
+        Call sites that omit `processed_tokens` (dllm, disagg decode) degrade
+        to arrival-counter order, then uncached length, then rid; those queues
+        carry no prefill work.
         """
 
         def _key(r: Req):
-            rid = r.rid
-            if rid in temporary_deprioritized:
-                return (float("inf"), rid)
-            uncached = SchedulePolicy._uncached_len(r)
-            if uncached <= 0:
-                # No prefill work; drain immediately.
-                return (-float("inf"), rid)
-            waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
-            ratio_delta = waited_tokens / uncached
-            return (-ratio_delta, rid)
+            return (
+                r.rid in temporary_deprioritized,
+                *SchedulePolicy._hrrn_key(r, processed_tokens),
+            )
 
         waiting_queue.sort(key=_key)
+
+    @staticmethod
+    def _hrrn_key(r: Req, processed_tokens: int) -> tuple:
+        """HRRN rank, lower first: -(waited / uncached), both in prefill tokens.
+        An equal ratio goes to the earlier arrival, then the shorter request (the
+        order the next pass gives requests that arrived together), then by rid.
+        Every TP rank computes the same key: it reads only the processed-token
+        clock, the request's tokens, and rid."""
+        uncached = SchedulePolicy._uncached_len(r)
+        if uncached <= 0:
+            # No prefill work; drain immediately.
+            return (-float("inf"), r.arrival_processed_tokens, 0, r.rid)
+        waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
+        return (
+            -(waited_tokens / uncached),
+            r.arrival_processed_tokens,
+            uncached,
+            r.rid,
+        )
 
     @staticmethod
     def _sort_by_dfs_weight(
