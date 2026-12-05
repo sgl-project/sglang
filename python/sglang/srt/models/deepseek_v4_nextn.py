@@ -302,6 +302,38 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             hidden_states_before_norm=pre_hc_head,
         )
 
+    def filter_checkpoint_weight_names(
+        self, weight_names: Iterable[str]
+    ) -> Optional[set[str]]:
+        """Return checkpoint tensor names consumed by NextN/MTP loading so
+        streaming loaders skip target layers and CPU Engram tables.
+
+        Mirrors the ``is_nextn`` name filtering in
+        ``DeepseekV4ForCausalLM.load_weights``; keep the two in sync.
+        """
+        if not hasattr(self.config, "num_nextn_predict_layers"):
+            return None
+        nextn_layer_id = (
+            0 if self.config.num_hidden_layers == 1 else self.config.num_hidden_layers
+        )
+        nextn_layer_prefix = f"model.layers.{nextn_layer_id}."
+        kept: set[str] = set()
+        for raw_name in weight_names:
+            remapped = self.remap_weight_name_to_dpsk_hf_format(
+                raw_name,
+                is_nextn=True,
+                num_hidden_layers=self.config.num_hidden_layers,
+            )
+            if (
+                not remapped.startswith(nextn_layer_prefix)
+                or "shared_head.head" in remapped
+                or "embed_tokens" in remapped
+                or "rotary_emb.inv_freq" in remapped
+            ):
+                continue
+            kept.add(raw_name)
+        return kept or None
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
 

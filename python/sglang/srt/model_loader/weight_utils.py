@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Collection,
     Dict,
     Generator,
     Iterable,
@@ -1932,53 +1933,92 @@ def composed_weight_loader(
     return composed_loader
 
 
+def is_runai_distributed_enabled(
+    is_distributed: bool, load_group: Optional[LoadGroup]
+) -> bool:
+    """Return whether RunAI's world-wide distributed streaming can be used.
+
+    RunAI's distributed mode spans the entire torch.distributed world, so a
+    stage-local load group (e.g. a PP draft model) must stream independently.
+    """
+    if not is_distributed or load_group is None:
+        return False
+    return not (
+        load_group is not _DEFAULT_LOAD_GROUP
+        and torch.distributed.is_initialized()
+        and load_group.world_size != torch.distributed.get_world_size()
+    )
+
+
 def runai_safetensors_weights_iterator(
     hf_weights_files: List[str],
     is_distributed: bool = False,
     device: str = "cpu",
-    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    load_group: Optional[LoadGroup] = _DEFAULT_LOAD_GROUP,
+    *,
+    tensor_names: Optional[Collection[str]] = None,
+    exclude_tensor_names: Optional[Collection[str]] = None,
+    tensor_slices: Optional[Dict[str, Tuple[int, int]]] = None,
+    tensor_dsts: Optional[Dict[str, torch.Tensor]] = None,
+    disable_tqdm: bool = False,
+    before_close: Optional[Callable[[], None]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    When ``before_close`` is provided, it runs inside the ``SafetensorsStreamer``
+    context right before closing (both on normal drain and on error), allowing
+    callers to keep the native streamer alive until a concurrent streamer finishes.
+    """
     from runai_model_streamer import SafetensorsStreamer
 
-    # RunAI's distributed mode spans the whole world; a stage-local draft load
-    # must stream independently to avoid waiting for the other PP stages.
-    if load_group is None or (
-        load_group is not _DEFAULT_LOAD_GROUP
-        and torch.distributed.is_initialized()
-        and load_group.world_size != torch.distributed.get_world_size()
-    ):
-        is_distributed = False
-    enable_tqdm = (
+    is_distributed = is_runai_distributed_enabled(is_distributed, load_group)
+    enable_tqdm = (not disable_tqdm) and (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
     device = device if is_distributed and is_cuda_alike() else "cpu"
 
+    stream_kwargs: Dict[str, object] = {
+        "device": device,
+        "is_distributed": is_distributed,
+    }
+    for key, value in (
+        ("tensor_names", tensor_names),
+        ("exclude_tensor_names", exclude_tensor_names),
+        ("tensor_slices", tensor_slices),
+        ("tensor_dsts", tensor_dsts),
+    ):
+        if value is not None:
+            stream_kwargs[key] = value
+
     with SafetensorsStreamer() as streamer:
-        streamer.stream_files(
-            hf_weights_files,
-            device=device,
-            is_distributed=is_distributed,
-        )
-        total_tensors = sum(
-            len(tensors_meta)
-            for tensors_meta in streamer.files_to_tensors_metadata.values()
-        )
+        try:
+            streamer.stream_files(hf_weights_files, **stream_kwargs)
+            total_tensors = sum(
+                len(tensors_meta)
+                for tensors_meta in streamer.files_to_tensors_metadata.values()
+            )
 
-        tensor_iter = tqdm(
-            streamer.get_tensors(),
-            total=total_tensors,
-            desc="Loading safetensors using Runai Model Streamer",
-            bar_format=BAR_FORMAT,
-            disable=not enable_tqdm,
-            mininterval=2,
-        )
+            tensor_iter = tqdm(
+                streamer.get_tensors(),
+                total=total_tensors,
+                desc="Loading safetensors using Runai Model Streamer",
+                bar_format=BAR_FORMAT,
+                disable=not enable_tqdm,
+                mininterval=2,
+            )
 
-        for name, tensor in tensor_iter:
-            setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
-            # Views and detach() share storage but do not inherit tensor attributes.
-            setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
-            yield name, tensor
+            # Direct-dst tensors are written straight into caller-owned CPU memory
+            # rather than RunAI's reused staging ring.
+            mark_streamed = tensor_dsts is None
+            for name, tensor in tensor_iter:
+                if mark_streamed:
+                    setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+                    # Views and detach() share storage but do not inherit tensor attributes.
+                    setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
+                yield name, tensor
+        finally:
+            if before_close is not None:
+                before_close()
 
 
 def set_runai_streamer_env(load_config: LoadConfig):
@@ -2003,6 +2043,19 @@ def set_runai_streamer_env(load_config: LoadConfig):
     aws_endpoint_url = os.getenv("AWS_ENDPOINT_URL")
     if runai_streamer_s3_endpoint is None and aws_endpoint_url is not None:
         os.environ["RUNAI_STREAMER_S3_ENDPOINT"] = aws_endpoint_url
+
+    # Avoid ~5s EC2 IMDS region lookups per client against custom S3/OSS endpoints.
+    # Restrict to static keys so instance-role credentials via IMDS keep working.
+    if os.getenv("AWS_ACCESS_KEY_ID") and (
+        os.getenv("RUNAI_STREAMER_S3_ENDPOINT")
+        or os.getenv("AWS_ENDPOINT_URL")
+        or os.getenv("AWS_ENDPOINT_URL_S3")
+    ):
+        os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
+
+    # Enable application-level retries for transient object-storage errors (5xx/429/reset)
+    # unless explicitly configured by the user.
+    os.environ.setdefault("RUNAI_STREAMER_S3_TIMEOUT", "60")
 
 
 @torch.no_grad()
