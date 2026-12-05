@@ -360,6 +360,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             check_pending=MagicMock(return_value=False)
         )
         scheduler.external_corpus_manager = None
+        scheduler.enable_unified_cache_external_linker = False
 
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):

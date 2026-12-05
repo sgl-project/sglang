@@ -88,6 +88,39 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
 
+    def test_corrector_window_then_draft_ring_follow_the_storage(self):
+        allocator = SimpleNamespace(
+            storage=None, state=None, get_kvcache=lambda: self.target
+        )
+        storage = StaticKVStorage(None, allocator, num_hidden_layers=NUM_LAYERS)
+        ring = SimpleNamespace(
+            paged=False,
+            ring_buf_infos=lambda: (["ring"], [64], [8]),
+            floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
+        )
+        corrector = SimpleNamespace(
+            buf_infos=lambda: (["window"], [128], [32]),
+            floor_buf_infos=lambda: (["window_floor"], [16], [4]),
+        )
+        tail = [
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
+        for kwargs, ptrs in (
+            (
+                dict(draft_kv_ring=ring, corrector_context=corrector),
+                [["window"], ["window_floor"], ["ring"], ["ring_floor"]],
+            ),
+            (dict(empty_draft_kv_ring=True, empty_corrector_context=True), [[]] * 4),
+        ):
+            kv_args = KVArgs()
+            setup_state_kv_args(kv_args, storage, total_kv_layers=NUM_LAYERS, **kwargs)
+            self.assertEqual(kv_args.state_types[-4:], tail)
+            self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
+            self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
+
 
 if __name__ == "__main__":
     unittest.main()

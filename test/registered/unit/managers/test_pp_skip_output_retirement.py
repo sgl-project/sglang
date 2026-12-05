@@ -73,6 +73,7 @@ class _Stage(SchedulerPPMixin):
     def __init__(self):
         self.device = "cpu"
         self.device_module = _Device()
+        self.enable_unified_cache_external_linker = False
 
 
 def _batch():
@@ -99,6 +100,7 @@ def _forward_result(unified_forward_done=None):
         forward_launch=None,
         unified_forward_done=unified_forward_done,
         routed_experts_output=None,
+        pp_failed_load_rids=(),
     )
 
 

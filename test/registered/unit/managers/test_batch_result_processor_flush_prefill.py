@@ -12,7 +12,6 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskStatus,
@@ -105,7 +104,6 @@ def _processor_kwargs(**kwargs):
     )
     fixed.update(
         is_generation=True,
-        disaggregation_mode=DisaggregationMode.NULL,
         model_config=SimpleNamespace(
             self_opened_think_start_ids=None, think_end_ids=None
         ),
@@ -248,7 +246,6 @@ class TestPrebuiltFirstToken(CustomTestCase):
                 streamer = Mock()
                 processor = SchedulerBatchResultProcessor(
                     **_processor_kwargs(
-                        disaggregation_mode=DisaggregationMode.DECODE,
                         request_retirer=Mock(),
                         output_streamer=streamer,
                     )
@@ -257,6 +254,7 @@ class TestPrebuiltFirstToken(CustomTestCase):
                     reqs=reqs, spec_algorithm=SpeculativeAlgorithm.NONE
                 )
                 with get_context().override_server_args(
+                    disaggregation_mode="decode",
                     disaggregation_decode_enable_radix_cache=False,
                     disaggregation_decode_first_token_stream=mode,
                 ):

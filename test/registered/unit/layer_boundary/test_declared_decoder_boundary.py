@@ -285,7 +285,7 @@ class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
             is_plain_add=True,
             fusions=(),
             residual_joins_sum=False,
-            cp_moves=None,
+            cp_policy=None,
             enters_stack=False,
         )
         reduced = []
@@ -361,7 +361,7 @@ class TestInputScatteredAttention(CustomTestCase):
             is_plain_add=True,
             fusions=(),
             residual_joins_sum=False,
-            cp_moves=None,
+            cp_policy=None,
             enters_stack=False,
         )
         self.assertIs(step.func, comm_ops._attn_tp_slice_update_read)

@@ -26,6 +26,65 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@torch.no_grad()
+def test_anima_gated_residual_norm_matches_eager_and_observes_hooks():
+    from unittest.mock import patch
+
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+
+    torch.manual_seed(41)
+    hidden = 2048
+    norm = anima.AnimaAdaLayerNorm(hidden, rank=16).cuda().bfloat16().eval()
+    residual = torch.randn(1, 37, hidden, device="cuda", dtype=torch.bfloat16)
+    update = torch.randn_like(residual)
+    gate, shift, scale, next_gate = torch.randn(
+        1, 1, 4 * hidden, device="cuda", dtype=residual.dtype
+    ).chunk(4, dim=-1)
+    values = (shift, scale, next_gate)
+    expected_residual = residual + gate * update
+    expected, _ = norm(expected_residual, None, None, values=values)
+    args = (norm, residual, update, gate, None, None, values)
+    with patch.object(
+        anima, "try_anima_gated_resnorm", wraps=anima.try_anima_gated_resnorm
+    ) as fused:
+        actual, result, returned_gate = anima._residual_then_norm(*args)
+        fused.assert_called_once()
+        assert torch.equal(actual, expected)
+        assert torch.equal(result, expected_residual)
+        assert returned_gate is next_gate
+
+        def zero_norm(_module, _args, out):
+            return torch.zeros_like(out)
+
+        with norm.norm.register_forward_hook(zero_norm):
+            actual, _, _ = anima._residual_then_norm(*args)
+            hooked, _ = norm(expected_residual, None, None, values=values)
+            assert torch.equal(actual, hooked)
+            fused.assert_called_once()
+
+    # A contiguous but misaligned residual must fall back for this call only.
+    storage = torch.empty(
+        residual.numel() + 1, device=residual.device, dtype=residual.dtype
+    )
+    unaligned = storage[1:].view_as(residual).copy_(residual)
+    assert (
+        anima.try_anima_gated_resnorm(
+            unaligned, update, gate, scale, shift, norm.norm.eps
+        )
+        is None
+    )
+    actual, result, _ = anima._residual_then_norm(
+        norm, unaligned, update, gate, None, None, values
+    )
+    assert torch.equal(result, expected_residual) and torch.equal(actual, expected)
+    with patch.object(
+        anima, "try_anima_gated_resnorm", wraps=anima.try_anima_gated_resnorm
+    ) as fused:
+        actual, _, _ = anima._residual_then_norm(*args)
+        fused.assert_called_once()
+        assert torch.equal(actual, expected)
+
+
 def test_flux2_token_cat_nvfp4_matches_flashinfer():
     import flashinfer
 
@@ -76,6 +135,73 @@ def test_qwen21_high_upsample_view_and_weight_lifetime():
     gate.high = True
     assert torch.count_nonzero(wrapper.forward_no_bias(x)).item() == 0
     assert wrapper.state_dict().keys() == {"1.weight", "1.bias"}
+
+
+@torch.inference_mode()
+def test_flux2_high_vae_softmax_workspace():
+    from sglang.kernels.ops.diffusion.attention.flux2_vae import _scaled_softmax_bf16
+
+    cols = 65536
+    scores = torch.randn(3, cols, device="cuda", dtype=torch.float32)
+    original = scores.clone()
+    probs = scores.view(torch.bfloat16)[:, :cols]
+    scale = 512**-0.5
+    _scaled_softmax_bf16[(len(scores),)](scores, probs, cols, scale, num_warps=8)
+    expected = (original * scale).softmax(-1).to(torch.bfloat16)
+    torch.testing.assert_close(probs, expected, rtol=0.008, atol=0)
+    # Each row retains the unused half, including the final row in a short tile.
+    assert torch.equal(scores[:, cols // 2 :], original[:, cols // 2 :])
+
+
+@torch.inference_mode()
+def test_flux2_high_vae_full_context_attention(monkeypatch):
+    from unittest.mock import Mock
+
+    from diffusers.models.attention_processor import Attention
+
+    from sglang.kernels.ops.diffusion.attention import flux2_vae
+    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+        register_vae_fast_path_gate,
+        use_vae_fast_path,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
+        _attn_fast_forward,
+    )
+
+    attention = Attention(query_dim=512, heads=1, dim_head=512, bias=True)
+    attention = attention.to(device="cuda", dtype=torch.bfloat16).eval()
+    gate = VaeFastPathGate()
+    attention._sgl_gate = gate
+    attention._sgl_folded_v = None
+    attention._sgl_wide_attention = True
+    register_vae_fast_path_gate(attention, gate)
+    kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
+    monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
+    x = torch.randn(1, 512, 256, 256, device="cuda", dtype=torch.bfloat16)
+    x = x.contiguous(memory_format=torch.channels_last)
+    with use_vae_fast_path(attention, True):
+        reference = _attn_fast_forward(attention, x)
+    with use_vae_fast_path(attention, True, high=True):
+        _attn_fast_forward(attention, x[:, :, :128, :128])
+        kernel.assert_not_called()
+        actual = _attn_fast_forward(attention, x)
+        kernel.assert_called_once()
+        error = (actual.float() - reference.float()).norm() / reference.float().norm()
+        assert error.item() < 0.01
+
+        # An unavailable workspace must preserve the original SDPA output.
+        empty = torch.empty
+
+        def limited_empty(shape, *args, **kwargs):
+            if shape == (768, 65536) and kwargs.get("dtype") == torch.float32:
+                raise torch.OutOfMemoryError("insufficient score workspace")
+            return empty(shape, *args, **kwargs)
+
+        with monkeypatch.context() as limited:
+            limited.setattr(torch, "empty", limited_empty)
+            assert torch.equal(_attn_fast_forward(attention, x), reference)
+        assert kernel.call_count == 2
+    assert not gate.high
 
 
 if __name__ == "__main__":

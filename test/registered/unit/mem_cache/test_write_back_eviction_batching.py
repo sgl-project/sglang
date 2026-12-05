@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -242,7 +241,6 @@ class _WriteBackBatchingSuite:
         scheduler.pause_state = SimpleNamespace(paused=False)
         scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)
         scheduler.uocr_runtime = None
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.decode_offload_manager = None
         scheduler.enable_hierarchical_cache = True
         scheduler.enable_lmcache = False

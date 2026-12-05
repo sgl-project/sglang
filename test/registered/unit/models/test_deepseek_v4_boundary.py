@@ -234,6 +234,7 @@ class TestMoeSourceRows(unittest.TestCase):
 
         layer = SimpleNamespace(
             boundary_mhc_fusions=False,
+            boundary_reduction="rsv",
             mlp=SimpleNamespace(),
             config=SimpleNamespace(model_type="deepseek_v4"),
         )

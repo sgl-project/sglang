@@ -35,6 +35,7 @@ class TestPipelineCompletion(unittest.TestCase):
                         config=config,
                         boundary_pre_from_prev=lagged,
                         boundary_mhc_fusions=fused,
+                        boundary_reduction="rsv",
                         use_fused_mhc_post_pre=False,
                         _can_fuse_ffn_mhc=fused,
                         _can_fuse_attn_mhc=False,

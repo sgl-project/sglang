@@ -42,6 +42,7 @@ def _scheduler(rust_server):
     scheduler._request_dispatcher = MagicMock(return_value=None)
     scheduler.flush_wrapper = SimpleNamespace(check_pending=MagicMock())
     scheduler.external_corpus_manager = None
+    scheduler.enable_unified_cache_external_linker = False
     scheduler.rust_server = rust_server
     scheduler.ipc_channels = MagicMock()
     scheduler._event_loop_should_restart = False

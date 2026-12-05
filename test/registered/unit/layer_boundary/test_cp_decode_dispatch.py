@@ -138,15 +138,9 @@ class TestCpDecodeDispatch(CustomTestCase):
                     self.assertEqual(
                         getattr(cp_edge, field), getattr(original_cp_edge, field)
                     )
-                for field in ("gather", "take_back", "reduce_scatter"):
-                    self.assertIs(
-                        getattr(cp_edge.cp_moves, field),
-                        getattr(original_cp_edge.cp_moves, field),
-                    )
-                # Each construction creates a fresh group accessor closure.
+                self.assertIs(cp_edge.incoming.cp_policy, cp_edge.outgoing.cp_policy)
                 self.assertIs(
-                    cp_edge.cp_moves.reduce_scatter_group(),
-                    original_cp_edge.cp_moves.reduce_scatter_group(),
+                    cp_edge.incoming.cp_policy, original_cp_edge.incoming.cp_policy
                 )
 
                 for mode in (
@@ -219,7 +213,8 @@ class TestCpDecodeDispatch(CustomTestCase):
                         )
                         # Ordinary rows must never take the CP MoE gather.
                         self.assertEqual(
-                            ffn.plan.edges[variant].cp_moves is not None, cp_rows
+                            ffn.plan.edges[variant].incoming.cp_policy is not None,
+                            cp_rows,
                         )
                         with ctx.maybe_use_decode_attn_tp(
                             fb, [layer], defer_all_reduce=True

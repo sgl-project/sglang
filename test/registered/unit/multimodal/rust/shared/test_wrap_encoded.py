@@ -393,8 +393,6 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         """An item the Python processor leaves unhashed must get the identity
         the Python frontend gives it (bind the processor namespace, then hash),
         so caches keyed by identity agree across the two servers."""
-        from types import MethodType
-
         import torch
 
         from sglang.srt.multimodal.processors.base_processor import (
@@ -405,17 +403,16 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         def unhashed_item():
             return MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(2, 3))
 
-        async def process_mm_data_async(**kwargs):
-            return MultimodalProcessorOutput(mm_items=[unhashed_item()])
+        class StubProcessor(BaseMultimodalProcessor):
+            prefer_tokenized_input = True
 
-        processor = SimpleNamespace(
-            processor_fingerprint="sha256:" + "ab" * 32,
-            prefer_tokenized_input=True,
-            process_mm_data_async=process_mm_data_async,
-        )
-        for name in ("_bind_cache_namespaces", "finalize_cache_identities"):
-            method = getattr(BaseMultimodalProcessor, name)
-            setattr(processor, name, MethodType(method, processor))
+            def __init__(self):
+                self.processor_fingerprint = "sha256:" + "ab" * 32
+
+            async def process_mm_data_async(self, **kwargs):
+                return MultimodalProcessorOutput(mm_items=[unhashed_item()])
+
+        processor = StubProcessor()
         with (
             patch(
                 "sglang.srt.managers.multimodal_processor.get_mm_processor",
@@ -437,9 +434,9 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         expected = unhashed_item()
         expected.bind_processor_fingerprint(processor.processor_fingerprint)
         expected.set_pad_value()
-        (item,) = PythonMmFallback.unwrap(
-            {"mm.feature.0": ring_words(payload)}
-        ).mm_items
+        output = PythonMmFallback.unwrap({"mm.feature.0": ring_words(payload)})
+        self.assertFalse(output.causal_media_prefix)
+        (item,) = output.mm_items
         self.assertEqual(item.identity, expected.identity)
 
     def test_python_fallback_payload_rebuilds_tensors_in_the_ring_buffer(self):

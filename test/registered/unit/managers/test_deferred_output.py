@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -51,7 +50,6 @@ def _req(rid, return_logprob=False):
 
 def _scheduler():
     scheduler = object.__new__(Scheduler)
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     empty_request_lists(scheduler)
     scheduler.collect_inflight_reqs = lambda: set()
     scheduler.ipc_channels = Mock()
@@ -210,7 +208,6 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler = MagicMock()
     scheduler.output_streamer = _scheduler().output_streamer
     scheduler.deferred_responses = DeferredResponses(
-        disaggregation_mode=DisaggregationMode.NULL,
         output_streamer=scheduler.output_streamer,
         request_retirer=leaving_retirer(),
         send_abort=None,
@@ -220,7 +217,6 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler._last_stall_publish_ts = float("inf")
     scheduler.enable_hicache_storage = False
     scheduler.enable_lmcache = False
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.enable_hisparse = True  # skips the pool accounting checks
 
     def poll():

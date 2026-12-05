@@ -145,7 +145,7 @@ def test_dp_leaders_reuse_node_local_ports(
         patch.object(rust_server, "_partition_cores", return_value=(None, None)),
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
+        patch.object(rust_server.RustServer, "_watch_fatal_failure"),
     ):
         parallel = get_parallel()
         ports = []
@@ -179,7 +179,7 @@ def test_plain_dp_replicas_bind_their_own_ports():
         patch.object(rust_server, "_partition_cores", return_value=(None, None)),
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
+        patch.object(rust_server.RustServer, "_watch_fatal_failure"),
     ):
         scheduler = SimpleNamespace(
             server_args=SimpleNamespace(),
@@ -241,7 +241,7 @@ def test_node_listeners_name_every_listener_on_the_node(server_args, leaders):
         patch.object(rust_server, "_partition_cores", return_value=(None, None)),
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
+        patch.object(rust_server.RustServer, "_watch_fatal_failure"),
     ):
         parallel = get_parallel()
         reported = []
@@ -305,7 +305,7 @@ def test_node_listener_ports_match_what_each_listener_binds(
         patch.object(rust_server, "_partition_cores", return_value=(None, None)),
         patch.object(rust_server, "_build_server_args"),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
+        patch.object(rust_server.RustServer, "_watch_fatal_failure"),
     ):
         for node_rank, listeners in enumerate(listeners_by_node):
             with get_context().override_server_args(
