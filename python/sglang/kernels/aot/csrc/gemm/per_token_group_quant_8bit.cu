@@ -125,9 +125,10 @@ void sgl_per_token_group_quant_8bit(
   CHECK_INPUT(input);
   CHECK_INPUT(output_q);
 
-  const int num_groups = input.numel() / group_size;
-
+  // group_size == 0 faults in both this division and the modulo below (SIGFPE).
+  TORCH_CHECK(group_size > 0, "sgl_per_token_group_quant_8bit: group_size must be positive");
   CHECK_EQ(input.numel() % group_size, 0);
+  const int num_groups = input.numel() / group_size;
   CHECK_EQ(output_s.dim(), 2);
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
