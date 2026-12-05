@@ -1,0 +1,89 @@
+Vidu S3 inference code for SGLang
+
+This product is based on Vidu S3. The Shengshu inference code contributed to
+SGLang is licensed under Apache-2.0. The separately licensed Audio VAE includes
+MIT-licensed code. LICENSE.model.txt reproduces the community agreement for the
+Vidu model release. The following upstream notices refer to paths in the Vidu
+source distribution.
+
+# Third-party notices
+
+See THIRD_PARTY_NOTICES.md for the model component notices referenced by the
+Vidu S3 Community Model License Agreement. This file also covers code adapted
+for this repository and the libraries used to run it.
+
+## Model components
+
+- **Text encoder** — `google/t5gemma-9b-9b-prefixlm-it`
+  Copyright Google. Gemma Terms of Use: https://ai.google.dev/gemma/terms
+  The quick start downloads the encoder from Google after the user accepts
+  the applicable access terms. See section V.4 of LICENSE.model.txt for downstream use.
+
+- **Video VAE code** — copied from Wan-Video/Wan2.2 (`wan/modules/vae2_2.py`)
+  Copyright 2024-2025 The Alibaba Wan Team Authors. Apache-2.0.
+  Includes the adapted implementation in `engine/video_vae/wvae/wan2_2.py`.
+  See `engine/video_vae/LICENSE.Apache-2.0` and
+  `engine/video_vae/NOTICE` for upstream attribution and modifications.
+
+- **Video VAE encoder weights** — `Wan-AI/Wan2.2-TI2V-5B` (`Wan2.2_VAE.pth`)
+  The runtime front and four-GPU validation use Wan for encoding and the
+  team's separately trained LightVAE decoder for decoding.
+  Apache-2.0. The quick start downloads the weights from the upstream model repository.
+
+- **wav2vec2** — `facebook/wav2vec2-base-960h`
+  Avatar uses the original checkpoint published by Meta under Apache-2.0.
+
+- **Audio VAE code and architecture** — based on Descript Audio Codec (DAC)
+  https://github.com/descriptinc/descript-audio-codec
+  DAC-derived code: Copyright (c) 2023-present, Descript. MIT.
+  Original code and modifications: Copyright (c) 2026 Shengshu Vidu S team. MIT.
+  See `engine/audio_vae/LICENSE.DAC-MIT`,
+  `engine/audio_vae/LICENSE` and `engine/audio_vae/NOTICE`.
+
+- **Audio VAE weights** — trained from scratch by Shengshu Vidu S team
+  Copyright (c) 2026 Shengshu Vidu S team. MIT.
+  No upstream DAC pretrained weights were used for initialization or fine-tuning.
+  See `engine/audio_vae/LICENSE` and `engine/audio_vae/NOTICE`.
+
+- **Avatar / editing transformer weights**
+  Copyright (c) 2026 Shengshu Vidu S team.
+  Consult the license and model card accompanying the specific weight download.
+  LICENSE.model.txt reproduces the agreement accompanying the Vidu model release.
+
+- **LightVAE decoder weights** — `lightvae/decoder.safetensors`
+  The LightVAE decoder was initialized from pretrained Wan VAE weights and
+  trained by the Shengshu Vidu S team. The pruned decoder is used with the
+  Wan2.2 encoder. The Wan-derived portions retain their Apache-2.0 terms.
+  Consult the accompanying license and model card for the decoder weights.
+
+## Runtime dependencies
+
+Python dependencies are listed in `pyproject.toml`; each keeps its own license
+and third-party notices. Installed wheels may also contain native libraries
+with separate licenses. A release that bundles dependencies must retain their
+license files and notices, including the transitive and native dependencies.
+
+- **SageAttention 2.2.0** — Apache-2.0 at the commit used to build the release wheel.
+  https://github.com/thu-ml/SageAttention/blob/cd00653e84f8ad2e456c71d8ce1a915b13a960f3/LICENSE
+
+- **FlashAttention** — BSD-3-Clause at the `v2.8.3.post2` release pinned in
+  `pyproject.toml`. Retain the upstream copyright, conditions and disclaimer.
+  https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/LICENSE
+
+- **imageio-ffmpeg** — the Python wrapper is BSD-2-Clause; its bundled FFmpeg
+  binary has its own license. In the audited Python 3.14 environment on
+  2026-11-29, imageio-ffmpeg 0.8.1's Linux x86_64 binary reports FFmpeg
+  `n9.0.2-17-g2a571b6068-20260930`, built with `--enable-gpl --enable-version3`,
+  and identifies its license as GPL-3.0-or-later (`ffmpeg -L`).
+  Check the exact binary selected for each release, including an override via
+  `IMAGEIO_FFMPEG_EXE`. If redistributing that binary, provide its license,
+  copyright notices and corresponding source under the applicable GPL terms;
+  a link to the generic FFmpeg homepage alone does not establish compliance.
+  https://ffmpeg.org/legal.html
+
+- **SoundFile** — the Python package is BSD-3-Clause; its libsndfile library
+  has separate LGPL terms. The audited SoundFile 0.14.0 wheel includes
+  `_soundfile_data/COPYING` (LGPL-2.1) and `licensing/license_notes.md` with
+  notices and source references for its bundled audio libraries. Retain these
+  and satisfy the applicable native-library obligations when redistributing.
+  https://github.com/bastibe/python-soundfile
