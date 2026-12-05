@@ -13,7 +13,6 @@ from sglang.srt.layers.dp_attention import (
     get_eager_max_batch_size,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
@@ -180,6 +179,25 @@ class NgramEmbeddingManager:
             verify_ids_2d, req_pool_indices, accept_lens
         )
 
+    def _write_table_tokens(
+        self,
+        all_tokens: list[int],
+        row_indices: torch.Tensor,
+        column_starts: list[int],
+        request_lengths: list[int],
+    ) -> None:
+        if not all_tokens:
+            return
+        dtype = self.table.dtype
+        device = self.table.device
+        _update_token_table(
+            ne_token_table=self.table,
+            tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
+            row_indices=row_indices,
+            column_starts=torch.tensor(column_starts, dtype=torch.int32, device=device),
+            req_lens=torch.tensor(request_lengths, dtype=torch.int32, device=device),
+        )
+
     def prepare_for_forward(
         self,
         batch: Optional[ScheduleBatch],
@@ -196,7 +214,22 @@ class NgramEmbeddingManager:
         if not self.enabled:
             return batch
         batch.ne_token_table = self.table
-        if batch.forward_mode == ForwardMode.EXTEND:
+        if batch.forward_mode.is_prebuilt():
+            all_tokens = []
+            column_starts = []
+            request_lengths = []
+            for req in batch.reqs:
+                # Slice the tail first: origin_input_ids can be ~100k tokens.
+                tail = (req.origin_input_ids[-self.n :] + req.output_ids)[-self.n :]
+                total_len = len(req.origin_input_ids) + len(req.output_ids)
+                all_tokens.extend(tail)
+                column_starts.append(total_len - len(tail))
+                request_lengths.append(len(tail))
+            self._write_table_tokens(
+                all_tokens, batch.req_pool_indices, column_starts, request_lengths
+            )
+            return batch
+        if batch.forward_mode.is_extend_without_speculative():
             all_tokens = []
             column_starts = []
             request_lengths = []
@@ -217,19 +250,10 @@ class NgramEmbeddingManager:
                     column_starts.append(start - self.n + 1)
                 all_tokens.extend(tokens)
                 request_lengths.append(len(tokens))
-            dtype = self.table.dtype
-            device = self.table.device
-            _update_token_table(
-                ne_token_table=self.table,
-                tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
-                row_indices=batch.req_pool_indices,
-                column_starts=torch.tensor(
-                    column_starts, dtype=torch.int32, device=device
-                ),
-                req_lens=torch.tensor(
-                    request_lengths, dtype=torch.int32, device=device
-                ),
+            self._write_table_tokens(
+                all_tokens, batch.req_pool_indices, column_starts, request_lengths
             )
+            device = self.table.device
             # Mark the chunked (not-yet-finished) prefill request so sample()
             # skips writing its pseudo next-token into the ngram token table.
             # Use self.chunked_req identity (not req.is_chunked) to avoid
