@@ -3796,6 +3796,11 @@ class Scheduler(
             )
             return
 
+        error_msg = current_platform.validate_request(req, self)
+        if error_msg is not None:
+            self._reject_bad_request(req, error_msg)
+            return
+
         if self.spec_algorithm.uses_block_verify():
             error_msg = validate_dflash_request(
                 req,
