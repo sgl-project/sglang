@@ -541,10 +541,13 @@ _VIDEO_META_TENSOR_ATTRS = ("video_audio_feature_lens", "video_audio_embedding")
 
 
 def video_meta_attrs_for(model_type: Optional[str]) -> tuple:
-    """Video-meta attrs for model_type. MiMo appends its audio-in-video fields."""
+    """Resolve optional video metadata fields for the model."""
     attrs = _GENERAL_VIDEO_META_ATTRS
-    if model_type and "mimo" in model_type.lower():
+    model_type = (model_type or "").lower()
+    if "mimo" in model_type:
         attrs = attrs + _MIMO_VIDEO_AUDIO_META_ATTRS
+    elif model_type == "glm5_next":
+        attrs = attrs + ("glm_video_metadata",)
     return attrs
 
 
@@ -641,7 +644,7 @@ class MultiModalEmbeddingData(EmbeddingData):
         getattr(self, attr_name)[part_idx] = value
 
     def _set_video_meta_for_part(self, part_idx, source):
-        """Copy video_timestamps and second_per_grid_ts from source (dict or object)."""
+        """Copy the model's video metadata from a part (dict or object)."""
         for attr_name in self.video_meta_attrs:
             val = (
                 source.get(attr_name)
