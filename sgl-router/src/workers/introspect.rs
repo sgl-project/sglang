@@ -87,6 +87,11 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    /// `ServerArgs.disaggregation_transfer_backend` (e.g. `"mooncake"`,
+    /// `"nixl"`, `"ascend"`, `"mori"`, `"fake"`), trimmed of whitespace.
+    /// `None` when `/server_info` did not answer, predates the field, or
+    /// reports `null` or an empty string.
+    pub disaggregation_transfer_backend: Option<String>,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -220,6 +225,9 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            disaggregation_transfer_backend: crate::workers::worker::normalize_transfer_backend(
+                parsed.disaggregation_transfer_backend,
+            ),
         }
     }
 
@@ -451,6 +459,10 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    /// `ServerArgs.disaggregation_transfer_backend`. Absent on older SGLang
+    /// versions that predate the field.
+    #[serde(default)]
+    disaggregation_transfer_backend: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -999,5 +1011,50 @@ mod tests {
         .await;
         let got = fast_introspector().fetch(&url).await;
         assert!(got.disaggregation_role.is_none());
+    }
+
+    /// `disaggregation_transfer_backend` is trimmed of whitespace; absent,
+    /// `null`, empty, or whitespace-only values read as `None` (unknown) so
+    /// older workers stay compatible.
+    #[tokio::test]
+    async fn fetch_reads_disaggregation_transfer_backend() {
+        for (body, want) in [
+            (
+                json!({"disaggregation_transfer_backend": "nixl"}),
+                Some("nixl"),
+            ),
+            (
+                json!({"disaggregation_transfer_backend": "mooncake"}),
+                Some("mooncake"),
+            ),
+            (
+                json!({"disaggregation_transfer_backend": "  nixl \t\n"}),
+                Some("nixl"),
+            ),
+            (
+                json!({"disaggregation_transfer_backend": "ascend"}),
+                Some("ascend"),
+            ),
+            (
+                json!({"disaggregation_transfer_backend": "mori"}),
+                Some("mori"),
+            ),
+            (
+                json!({"disaggregation_transfer_backend": "fake"}),
+                Some("fake"),
+            ),
+            (json!({}), None),
+            (json!({"disaggregation_transfer_backend": null}), None),
+            (json!({"disaggregation_transfer_backend": ""}), None),
+            (json!({"disaggregation_transfer_backend": "   \t "}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(
+                info.disaggregation_transfer_backend.as_deref(),
+                want,
+                "body={body}",
+            );
+        }
     }
 }
