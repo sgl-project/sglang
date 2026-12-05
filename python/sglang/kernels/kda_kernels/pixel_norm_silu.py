@@ -44,7 +44,7 @@ def _pixel_norm_silu(
     tl.store(Y + p[None, :] * C + c[:, None], result, mask)
 
 
-def pixel_norm_silu(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+def pixel_norm_silu_kda(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """Fuse ``silu(x / sqrt(mean(x**2, dim=1) + eps))`` for NCDHW input.
 
     Keep the input-dtype rounding between operators. Channel reduction order
