@@ -124,6 +124,17 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                     block_size: source.block_size,
                 })
                 .collect(),
+            // The relayed stream; an empty endpoint is this gRPC server.
+            grpc_kv_event_sources: deployment_info
+                .kv_event_relay_endpoint
+                .iter()
+                .map(|_| api::KvEventSource {
+                    dp_rank: deployment_info.dp_rank.unwrap_or(0),
+                    endpoint: String::new(),
+                    topic: String::new(),
+                    block_size: deployment_info.page_size.unwrap_or(1) * deployment_info.dcp_size,
+                })
+                .collect(),
             node_listeners: deployment_info
                 .node_listeners
                 .into_iter()

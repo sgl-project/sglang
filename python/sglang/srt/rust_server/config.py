@@ -131,6 +131,8 @@ def _build_server_args(
         "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
             scheduler.page_size * get_parallel().dcp_size
         ),
+        # Private to this process: the listener reports only the gRPC stream.
+        "kv_event_relay_endpoint": scheduler.kv_events_publisher.local_kv_event_relay_endpoint(),
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
         "node_listeners": _node_listeners(grpc_port=get_serving().grpc_port),

@@ -220,6 +220,18 @@ pub fn build_models(pool: &DescriptorPool, package: &str) -> Vec<MessageModel> {
 
 fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
     let rust_name = msg.name().to_string();
+    // A file that imports no `sglang.json.v1` options declares no HTTP JSON
+    // contract (e.g. kv_events.proto): its messages are gRPC-only.
+    if !msg
+        .parent_file()
+        .dependencies()
+        .any(|file| file.name() == "sglang/json/v1/options.proto")
+    {
+        return MessageModel {
+            rust_name,
+            kind: MessageKind::Skip,
+        };
+    }
     let options = msg.options();
     let mopts = options.get_extension(&ext.message_json);
     let mopts = mopts.as_message();
