@@ -108,7 +108,9 @@ Adding one = a `MmFamilyProcessor` impl in `src/<model>/mod.rs` plus a
 `common::fetch` matches the Python `get_image_bytes` semantics
 (`REQUEST_TIMEOUT` env, `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY` including
 IPv4-CIDR and `host:port` entries) with deliberate safety bounds: every media
-source contributes to a shared 1.25 GiB request budget, and each remote I/O
+source contributes to a shared request budget (1.25 GiB unless
+`SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB; `0` removes it, as Python has
+none; any other non-integer stops the server at startup), and each remote I/O
 stream has an additional 64 MiB cap. As in Python, there is no fixed item-count
 cap. `file://` URLs also work (the Python helper passes the un-stripped URL to
 `open()`).
