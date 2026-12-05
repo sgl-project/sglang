@@ -193,7 +193,7 @@ def init_parallel_runtime(
         and parallel.pp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
     ):
-        _prewarm_eplb_p2p()
+        _prewarm_eplb_p2p(p2p=not get_exec().moe.eplb_async_rebalance)
 
     # Account for NPU EPLB's TP transports before sizing the KV cache.
     if (
@@ -399,8 +399,9 @@ def _prewarm_nccl() -> None:
     )
 
 
-def _prewarm_eplb_p2p() -> None:
-    """Materialize EPLB's default-group NCCL transports before KV sizing."""
+def _prewarm_eplb_p2p(p2p: bool = True) -> None:
+    """Materialize EPLB's default-group NCCL transports before KV sizing. The async
+    rebalance moves experts without NCCL, so it only needs the count all-reduce."""
     warmup_start = time.perf_counter()
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -408,28 +409,31 @@ def _prewarm_eplb_p2p() -> None:
     # Exercise bulk transfers as well as communicator creation.
     bytes_per_peer = 4 << 20
     send = torch.empty(bytes_per_peer, dtype=torch.uint8, device="cuda")
-    recv = torch.empty(
-        (world_size - 1, bytes_per_peer), dtype=torch.uint8, device="cuda"
-    )
-    ops = []
-    for slot, peer in enumerate(p for p in range(world_size) if p != rank):
-        ops.extend(
-            [
-                dist.P2POp(dist.isend, send, peer),
-                dist.P2POp(dist.irecv, recv[slot], peer),
-            ]
+    if p2p:
+        recv = torch.empty(
+            (world_size - 1, bytes_per_peer), dtype=torch.uint8, device="cuda"
         )
-    for work in dist.batch_isend_irecv(ops):
-        work.wait()
+        ops = []
+        for slot, peer in enumerate(p for p in range(world_size) if p != rank):
+            ops.extend(
+                [
+                    dist.P2POp(dist.isend, send, peer),
+                    dist.P2POp(dist.irecv, recv[slot], peer),
+                ]
+            )
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
+        del ops, recv
     # The rebalance also all-reduces the recorded expert counts on this group.
     dist.all_reduce(send.view(torch.int32))
     current_platform.synchronize()
-    del ops, send, recv
+    del send
     current_platform.empty_cache()
     free_after, _ = torch.cuda.mem_get_info()
     logger.info(
-        "EPLB default-group P2P and all-reduce warmup completed in %.3fs "
+        "EPLB default-group %s warmup completed in %.3fs "
         "(world_size=%d, free memory delta=%.2f MiB)",
+        "P2P and all-reduce" if p2p else "all-reduce",
         time.perf_counter() - warmup_start,
         world_size,
         (free_before - free_after) / (1 << 20),
