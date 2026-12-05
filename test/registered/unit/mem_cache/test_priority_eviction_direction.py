@@ -68,6 +68,7 @@ class TestPriorityEvictionDirection(CustomTestCase):
             extra_key=None,
             cache_salt=None,
             _user_cache_salt=None,
+            media_prefix_identity=None,
             kv=SimpleNamespace(
                 req_pool_idx=0,
                 cache_inserted_len=0,
