@@ -264,6 +264,29 @@ def qkv_proj_qk_norm_rope_cache(
     assert x.is_contiguous() and weight.is_contiguous()
     assert cache_k.dtype == cache_v.dtype == torch.float8_e4m3fn
     assert cache_k.is_contiguous() and cache_v.is_contiguous()
+    from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
+
+    if fused_splitk_enabled(x):
+        from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
+            qkv_proj_qk_norm_rope_cache_fused,
+        )
+
+        return qkv_proj_qk_norm_rope_cache_fused(
+            x,
+            weight,
+            positions,
+            cos_sin,
+            cache_k,
+            cache_v,
+            locations,
+            mapping,
+            eps,
+            q_scale,
+            k_scale,
+            v_scale,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+        )
     # Tuned at N 2304 (TP8); not re-tuned for N 4608.
     block_n, block_k, split_k, warps, stages = next(
         cfg for rows, cfg in QKV_BF16_LAUNCH if m <= rows
