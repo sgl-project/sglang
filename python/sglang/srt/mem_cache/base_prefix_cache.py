@@ -82,6 +82,8 @@ class MatchPrefixParams:
     # matched state, and the slot is bound with the request's row.
     defer_cow_slot: bool = False
     req: Optional[Req] = None
+    # Whether a match with a req also probes the external KV store (linker).
+    probe_external: bool = True
 
 
 @dataclasses.dataclass
@@ -482,10 +484,15 @@ def _dfs_weight_order(
 class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
+    supports_media_prefix = False
+
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache
     )
     cache_controller: Optional[HiCacheController] = None
+    # Whether an attached storage backend publishes its own residency as KV
+    # events (HiCacheStorage.publishes_kv_events) through this cache.
+    storage_kv_events_enabled: bool = False
     buffer_pipeline: Optional[BufferModePipeline] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches with an L3 storage backend and storage metrics enabled.
@@ -540,6 +547,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         pass
 
     def supports_fast_match_prefix(self) -> bool:
+        return False
+
+    def probes_external_store(self) -> bool:
+        """Whether a match with a req looks up an external KV store."""
         return False
 
     def touch_prefix(self, key: RadixKey) -> None:
