@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
+    resolve_sm90_decode_index_k,
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
@@ -2199,6 +2200,10 @@ class KVCacheConfigurator:
             kv_layout_kwargs = dict(
                 kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
             )
+            if not self.model_config.mla_layer_ids:
+                kv_layout_kwargs["sm90_decode_index_k"] = resolve_sm90_decode_index_k(
+                    self
+                )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (
                     Ernie5_5TokenToKVPool,

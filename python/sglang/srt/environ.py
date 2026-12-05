@@ -2337,6 +2337,10 @@ class Envs:
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
+    # Hopper decode and target verify: use producer-scaled E4M3 Q with packed FP4 K.
+    SGLANG_OPT_DSV41_SM90_FP8_INDEX_DECODE = EnvBool(False)
+    # Use a persistent E4M3 copy of candidate-source K for ordinary SM90 decode.
+    SGLANG_OPT_DSV41_SM90_INDEX_K_MODE = EnvStr("bf16")
     # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
