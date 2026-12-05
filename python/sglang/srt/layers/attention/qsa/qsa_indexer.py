@@ -34,6 +34,11 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.quantization.fp8_utils import (
+    Fp8LinearInput,
+    linear_input_num_rows,
+    narrow_linear_input,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
@@ -172,7 +177,7 @@ class QSAIndexer(MultiPlatformOp):
 
     def project_qk(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         pool=None,
         cache_loc: torch.Tensor | None = None,
@@ -183,6 +188,9 @@ class QSAIndexer(MultiPlatformOp):
         if query_slice is not None and isinstance(
             self.index_qk_proj.quant_method, UnquantizedLinearMethod
         ):
+            assert not isinstance(hidden_states, tuple), (
+                "unquantized QSA query slicing requires ordinary tensor input"
+            )
             k_width = self.index_kv_heads * self.index_head_dim
             q_weight, k_weight = self.index_qk_proj.weight.split(
                 (q_width, k_width), dim=0
@@ -648,7 +656,7 @@ class QSAIndexer(MultiPlatformOp):
 
     def forward_cuda_cp(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
@@ -684,7 +692,7 @@ class QSAIndexer(MultiPlatformOp):
         local_sequence_ids = cp_shard_hidden_states(
             indexer_metadata.get_token_to_batch_idx(), forward_batch
         )[:num_local]
-        hidden_states = hidden_states[:num_local]
+        hidden_states = narrow_linear_input(hidden_states, num_local)
         positions = (
             positions[:, :num_local] if positions.ndim == 2 else positions[:num_local]
         )
@@ -737,7 +745,7 @@ class QSAIndexer(MultiPlatformOp):
 
     def _forward_impl(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
@@ -780,10 +788,11 @@ class QSAIndexer(MultiPlatformOp):
                 "QSA logical positions are shorter than the request mapping: "
                 f"positions={logical_positions.numel()}, mapping={num_valid_tokens}"
             )
-        if hidden_states.shape[0] < num_valid_tokens:
+        num_hidden_tokens = linear_input_num_rows(hidden_states)
+        if num_hidden_tokens < num_valid_tokens:
             raise ValueError(
                 "QSA hidden states are shorter than the request mapping: "
-                f"hidden={hidden_states.shape[0]}, mapping={num_valid_tokens}"
+                f"hidden={num_hidden_tokens}, mapping={num_valid_tokens}"
             )
         position_tokens = (
             positions.shape[-1] if positions.ndim == 2 else positions.numel()
@@ -795,7 +804,7 @@ class QSAIndexer(MultiPlatformOp):
             )
 
         logical_positions = logical_positions[:num_valid_tokens]
-        hidden_states = hidden_states[:num_valid_tokens]
+        hidden_states = narrow_linear_input(hidden_states, num_valid_tokens)
         positions = (
             positions[:, :num_valid_tokens]
             if positions.ndim == 2
@@ -892,7 +901,7 @@ class QSAIndexer(MultiPlatformOp):
 
     def forward_cuda(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
@@ -908,7 +917,7 @@ class QSAIndexer(MultiPlatformOp):
 
     def forward_xpu(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
@@ -919,7 +928,7 @@ class QSAIndexer(MultiPlatformOp):
 
     def forward_npu(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
