@@ -1134,6 +1134,16 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+class VisionAttentionBackend(nn.Module):
+    """A caller-owned kernel passed to `VisionAttention` as `qkv_backend`.
+
+    `forward` takes the `QKV_BACKEND_IMPL` arguments; server args never replace it.
+    """
+
+    # True when forward reads q/k/v through strides, like STRIDED_QKV_BACKENDS.
+    accepts_strided_qkv: bool = False
+
+
 class VisionAttention(nn.Module):
     r"""
         Multi-headed attention without any cache, mostly used for multimodal transformers.
@@ -1155,7 +1165,7 @@ class VisionAttention(nn.Module):
         use_qkv_parallel: bool,
         num_kv_heads: Optional[int] = None,
         head_dim: Optional[int] = None,
-        qkv_backend: Optional[str] = None,
+        qkv_backend: Optional[str | VisionAttentionBackend] = None,
         quant_config: Optional[QuantizationConfig] = None,
         dropout: float = 0.0,
         softmax_in_single_precision: bool = False,
@@ -1178,9 +1188,11 @@ class VisionAttention(nn.Module):
         workspace_buffer: Optional[torch.Tensor] = None,
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
+        eager_rotary: bool = False,
         **kwargs,
     ):
         super().__init__()
+        self.eager_rotary = eager_rotary
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
         self.dropout = dropout
@@ -1216,29 +1228,35 @@ class VisionAttention(nn.Module):
                 self.head_size, layer_norm_eps
             )
 
-        # Select attention backend via a unified method
-        _passed_backend = qkv_backend
-        qkv_backend = self._determine_attention_backend(_passed_backend)
-        if _passed_backend is None and get_mm().mm_attention_backend is None:
-            print_info_once(f"Multimodal attention backend not set. Use {qkv_backend}.")
-        print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
-
-        self.qkv_backend_name: str = qkv_backend
-
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
-        self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
-            head_dim=self.head_size,
-            num_heads=self.num_attention_heads_per_partition,
-            num_kv_heads=self.num_attention_kv_heads_per_partition,
-            dropout=dropout,
-            flatten_batch=flatten_batch,
-            softmax_in_single_precision=softmax_in_single_precision,
-            softmax_scale=softmax_scale,
-            use_data_parallel=use_data_parallel,
-            workspace_buffer=workspace_buffer,
-        )
+        if isinstance(qkv_backend, VisionAttentionBackend):
+            self.qkv_backend_name: str = type(qkv_backend).__name__
+            self.qkv_backend = qkv_backend
+            backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
+        else:
+            _passed_backend = qkv_backend
+            qkv_backend = self._determine_attention_backend(_passed_backend)
+            if _passed_backend is None and get_mm().mm_attention_backend is None:
+                print_info_once(
+                    f"Multimodal attention backend not set. Use {qkv_backend}."
+                )
+            print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
+
+            self.qkv_backend_name = qkv_backend
+            backend_accepts_strided_qkv = qkv_backend in STRIDED_QKV_BACKENDS
+            self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
+                head_dim=self.head_size,
+                num_heads=self.num_attention_heads_per_partition,
+                num_kv_heads=self.num_attention_kv_heads_per_partition,
+                dropout=dropout,
+                flatten_batch=flatten_batch,
+                softmax_in_single_precision=softmax_in_single_precision,
+                softmax_scale=softmax_scale,
+                use_data_parallel=use_data_parallel,
+                workspace_buffer=workspace_buffer,
+            )
 
         self.use_qkv_parallel = use_qkv_parallel
         # `qkv_proj` writes q, k and v interleaved into a single buffer, so slicing
@@ -1250,7 +1268,7 @@ class VisionAttention(nn.Module):
         # model-supplied position embedding appliers, which reshape q/k freely.
         self.pass_strided_qkv = (
             use_qkv_parallel
-            and self.qkv_backend_name in STRIDED_QKV_BACKENDS
+            and backend_accepts_strided_qkv
             and not qk_normalization
             and customized_position_embedding_applier is None
         )
@@ -1548,10 +1566,11 @@ class VisionAttention(nn.Module):
             # is being captured, which makes Inductor attempt an illegal
             # CPU-to-CUDA copy. The eager version is captured as part of the
             # graph, so its pointwise work is still replayed without launch
-            # overhead.
+            # overhead. `eager_rotary` callers need the unfused transformers
+            # arithmetic bit for bit; Inductor's fused kernel may round differently.
             rotary_fn = (
                 apply_rotary_pos_emb_native_eager
-                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                if self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)

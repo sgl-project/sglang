@@ -106,20 +106,16 @@ def apply_rotary_pos_emb_native_eager(
     sin: torch.Tensor,
     unsqueeze_dim=1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    orig_q_dtype = q.dtype
-    orig_k_dtype = k.dtype
-    q, k = q.float(), k.float()
-
     # embedding is performed in float
     cos = cos.unsqueeze(unsqueeze_dim).float()
     sin = sin.unsqueeze(unsqueeze_dim).float()
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
+    # q's float copy is freed before k's is made, so only one is alive at a time
+    return _rotate_in_float(q, cos, sin), _rotate_in_float(k, cos, sin)
 
-    q_embed = q_embed.to(orig_q_dtype)
-    k_embed = k_embed.to(orig_k_dtype)
 
-    return q_embed, k_embed
+def _rotate_in_float(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+    x_float = x.float()
+    return ((x_float * cos) + (rotate_half(x_float) * sin)).to(x.dtype)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend())

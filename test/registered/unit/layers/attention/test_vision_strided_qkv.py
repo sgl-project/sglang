@@ -1,11 +1,11 @@
-"""CPU coverage for handing the packed qkv projection output to the backend uncopied."""
+"""CPU coverage for what VisionAttention hands its backend: strided qkv, a
+caller-owned backend module, and eager rotary."""
 
 import os
 import socket
 
 import pytest
 import torch
-import torch.nn as nn
 
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
@@ -18,7 +18,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 EMBED_DIM = 32
 NUM_HEADS = 4
@@ -26,7 +26,7 @@ TOKENS = 6
 CU_SEQLENS = torch.tensor([0, TOKENS], dtype=torch.int32)
 
 
-class _RecordingBackend(nn.Module):
+class _RecordingBackend(vision.VisionAttentionBackend):
     """stands in for a real backend to observe what the layer hands it"""
 
     def __init__(self, **kwargs):
@@ -134,6 +134,57 @@ def test_strided_qkv_keeps_attention_output_bit_identical(monkeypatch, single_ra
         dense_output = dense(x, cu_seqlens=CU_SEQLENS)
 
     torch.testing.assert_close(strided_output, dense_output, rtol=0, atol=0)
+
+
+class _StridedRecordingBackend(_RecordingBackend):
+    accepts_strided_qkv = True
+
+
+@pytest.mark.parametrize("backend_cls", [_RecordingBackend, _StridedRecordingBackend])
+def test_caller_backend_module_is_used_as_given(monkeypatch, single_rank, backend_cls):
+    def no_selection(self, passed_backend):
+        raise AssertionError("a caller-owned backend skips backend selection")
+
+    monkeypatch.setattr(
+        vision.VisionAttention, "_determine_attention_backend", no_selection
+    )
+    backend = backend_cls()
+    layer = _build(backend)
+    assert layer.qkv_backend is backend
+    assert layer.qkv_backend_name == backend_cls.__name__
+    assert layer.pass_strided_qkv is backend_cls.accepts_strided_qkv
+
+    x = torch.randn(1, TOKENS, EMBED_DIM)
+    with torch.no_grad():
+        layer(x, cu_seqlens=CU_SEQLENS)
+    v = backend.received[2]
+    assert v.is_contiguous() is not backend_cls.accepts_strided_qkv
+
+
+def test_eager_rotary_keeps_transformers_arithmetic(monkeypatch, single_rank):
+    def compiled_rotary(*args, **kwargs):
+        raise AssertionError("eager_rotary must not take the compiled rotary")
+
+    monkeypatch.setattr(vision, "apply_rotary_pos_emb", compiled_rotary)
+    torch.manual_seed(0)
+    layer = _build(_RecordingBackend(), eager_rotary=True)
+    head_dim = EMBED_DIM // NUM_HEADS
+    x = torch.randn(1, TOKENS, EMBED_DIM).bfloat16()
+    layer.bfloat16()
+    angles = torch.randn(TOKENS, head_dim // 2)
+    angles = torch.cat((angles, angles), dim=-1)
+    cos, sin = angles.cos(), angles.sin()
+
+    with torch.no_grad():
+        layer(x, cu_seqlens=CU_SEQLENS, position_embeddings=(cos, sin))
+        qkv, _ = layer.qkv_proj(x)
+    query = qkv[0, :, :EMBED_DIM].reshape(TOKENS, NUM_HEADS, head_dim).float()
+    first, second = query.chunk(2, dim=-1)
+    rotated = torch.cat((-second, first), dim=-1)
+    expected = query * cos[:, None] + rotated * sin[:, None]
+    torch.testing.assert_close(
+        layer.qkv_backend.received[0], expected.bfloat16(), rtol=0, atol=0
+    )
 
 
 if __name__ == "__main__":
