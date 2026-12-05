@@ -36,6 +36,40 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def handle_native_mtp(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    if not cfg.enable_native_mtp:
+        return
+
+    logger.warning(
+        "--enable-native-mtp is experimental. Native MTP draft CUDA graph "
+        "capture for decode/extend is temporarily disabled and may affect "
+        "decode performance."
+    )
+    if cfg.speculative_draft_model_path is not None:
+        raise ValueError(
+            "--enable-native-mtp loads the MTP block from the target model; "
+            "do not set --speculative-draft-model-path."
+        )
+
+    try:
+        model_override_args = json.loads(cfg.json_model_override_args)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            "--json-model-override-args must be valid JSON when "
+            "--enable-native-mtp is set."
+        ) from e
+    if not isinstance(model_override_args, dict):
+        raise ValueError("--json-model-override-args must decode to a JSON object.")
+
+    model_override_args["enable_native_mtp"] = True
+    declare_resolution(
+        server_args,
+        "handle_native_mtp",
+        json_model_override_args=json.dumps(model_override_args, separators=(",", ":")),
+    )
+
+
 def _should_auto_enable_hip_rejection_sampling(
     *,
     is_hip: bool,

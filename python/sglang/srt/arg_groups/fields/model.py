@@ -183,7 +183,10 @@ class Model(msgspec.Struct):
     ] = "auto"
     json_model_override_args: A[
         str,
-        "A dictionary in JSON string format used to override default model configurations.",
+        Arg(
+            help="A dictionary in JSON string format used to override default model configurations.",
+            resolvable=True,
+        ),
     ] = "{}"
     inkling2_loop_num_passes: A[
         Optional[int],

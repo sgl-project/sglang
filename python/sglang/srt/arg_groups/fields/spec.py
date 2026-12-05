@@ -33,6 +33,16 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
+    enable_native_mtp: A[
+        bool,
+        Arg(
+            help=(
+                "Enable native MTP inside the target model instead of loading "
+                "the MTP block as a separate draft model."
+            ),
+            aliases=["--enable_native_mtp"],
+        ),
+    ] = False
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
         Optional[str],
