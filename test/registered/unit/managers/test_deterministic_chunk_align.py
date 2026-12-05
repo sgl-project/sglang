@@ -12,7 +12,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import chunk_granule
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 _MOD = "sglang.srt.managers.scheduler"
 

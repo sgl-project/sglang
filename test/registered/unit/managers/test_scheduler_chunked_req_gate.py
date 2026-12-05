@@ -27,7 +27,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _make_req(
@@ -47,6 +47,7 @@ def _make_req(
     req.host_hit_length = 0
     req.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
     req.skip_radix_cache_insert = False
+    req.pp_linker_verdict_pending = False
     req.finished_reason = None
     req.last_node = None
     req.lock = None
