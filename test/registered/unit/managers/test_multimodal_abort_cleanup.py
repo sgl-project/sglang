@@ -36,7 +36,7 @@ from sglang.test.scheduler_test_utils import (
     idle_sampling_params_pool,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture
@@ -229,6 +229,27 @@ def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
         assert recv.mm_inputs is None
     vmm_pool._recycle_chunks()
     assert not vmm_pool.occupied_chunks
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_materialization_errors_gather_only_across_peers(world_size):
+    """A one-rank group answers locally; a larger group still hears every peer."""
+
+    def gather(errors, local_error, group):
+        errors[:] = [local_error] + ["peer copy failed"] * (len(errors) - 1)
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.dp_tp_cpu_group = object()
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=world_size),
+        patch.object(
+            torch.distributed, "all_gather_object", side_effect=gather
+        ) as all_gather,
+    ):
+        errors = scheduler._gather_vmm_materialization_errors(None)
+    assert errors == [None] + ["peer copy failed"] * (world_size - 1)
+    assert all_gather.called == (world_size > 1)
 
 
 def test_repeated_cancellation_during_publication_does_not_leak(vmm_pool):
