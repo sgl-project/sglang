@@ -217,6 +217,11 @@ def build_kv_host_pool(
         pool_label=pool_label,
         **kwargs,
     )
+    wrapper_fn = getattr(kv_pool, "get_host_pool_wrapper", None)
+    if wrapper_fn is not None:
+        wrapped = wrapper_fn(host_pool)
+        if wrapped is not None:
+            return wrapped
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
         return PageInterleaveHostPool(host_pool, kv_pool.placement)
     return host_pool
