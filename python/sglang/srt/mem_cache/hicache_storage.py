@@ -1107,7 +1107,17 @@ class HiCacheFile(HiCacheStorage):
                     f"Unified chunk spans cover {expected} bytes, but the page has {page_bytes}."
                 )
 
+    def _supports_multi_buffer_host_pool(self, host_pool: HostKVCache) -> bool:
+        del host_pool
+        return False
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
+        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+        if isinstance(
+            mem_pool_host, MHATokenToKVPoolFP4Host
+        ) and not self._supports_multi_buffer_host_pool(mem_pool_host):
+            raise mem_pool_host._storage_pages_unsupported()
         if self._unified_chunk_spans is not None:
             self._validate_unified_page_bytes(
                 mem_pool_host.page_unified_layout.bytes_per_page
@@ -1115,6 +1125,12 @@ class HiCacheFile(HiCacheStorage):
         super().register_mem_pool_host(mem_pool_host)
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
+        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+        if isinstance(
+            host_pool, MHATokenToKVPoolFP4Host
+        ) and not self._supports_multi_buffer_host_pool(host_pool):
+            raise host_pool._storage_pages_unsupported()
         if self._unified_suffixes is not None:
             if host_pool_name != PoolName.KV:
                 raise NotImplementedError(

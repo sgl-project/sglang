@@ -220,11 +220,20 @@ class MHATokenToKVPoolHost(HostKVCache):
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
             )
+        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
-            if info.scales is not None and info.scales.layout not in (
-                KVScaleLayout.MXFP8_INTERLEAVED,
-                KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+            if info.scales is not None and (
+                info.scales.layout
+                not in (
+                    KVScaleLayout.MXFP8_INTERLEAVED,
+                    KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+                )
+                and not (
+                    info.scales.layout == KVScaleLayout.TOKEN
+                    and isinstance(self, MHATokenToKVPoolFP4Host)
+                )
             ):
                 raise ValueError(
                     f"{pool_label}: MHA host transfers do not support "
@@ -1851,6 +1860,14 @@ def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
         if scale_layout == KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL:
             return NPUModelSlimMXFP8KDynamicVPerChannelHost
         return MHATokenToKVPoolMXFP8Host
+    if scale_layout == KVScaleLayout.TOKEN:
+        if buffer_info.head_dim != buffer_info.v_head_dim:
+            raise NotImplementedError(
+                "Token-scaled FP4 HiCache does not support asymmetric K/V head dimensions."
+            )
+        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+        return MHATokenToKVPoolFP4Host
     if buffer_info.head_dim != buffer_info.v_head_dim:
         return AsymmetricMHATokenToKVPoolHost
     return MHATokenToKVPoolHost
