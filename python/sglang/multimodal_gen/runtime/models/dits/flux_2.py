@@ -1699,6 +1699,21 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 total,
             )
 
+    def lora_wrapping_changes_base_path(self) -> bool:
+        # the fused FP8 paths read quantization attributes LoRA wrappers hide
+        return any(
+            block._fp8_img_attn_norm_quant
+            or block._fp8_txt_attn_norm_quant
+            or block._fp8_img_ff_norm_quant
+            or block._fp8_txt_ff_norm_quant
+            for block in self.transformer_blocks
+        ) or any(
+            block._fp8_norm_quant
+            or block.attn._enable_fp8_token_cat
+            or block.attn._enable_nvfp4_token_cat
+            for block in self.single_transformer_blocks
+        )
+
     def revalidate_fp8_fast_paths(self) -> None:
         """Recheck FP8 fast paths after LoRA (or other) submodule replacement.
 
