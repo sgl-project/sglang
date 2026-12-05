@@ -48,6 +48,14 @@ def _attention_is_tensor_parallel(cfg) -> bool:
     return attn_tp_size > 1
 
 
+def _lora_requested(cfg) -> bool:
+    # --lora-paths becomes enable_lora only later, in check_lora_server_args
+    enable_lora = getattr(cfg, "enable_lora", False)
+    return bool(enable_lora) or (
+        enable_lora is None and bool(getattr(cfg, "lora_paths", None))
+    )
+
+
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -428,6 +436,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        # LoRA's segments cover every row of the extend; the late layers run its tail.
+        ("LoRA", _lora_requested(cfg)),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
