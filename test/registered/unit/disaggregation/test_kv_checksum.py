@@ -2,14 +2,20 @@
 
 import ctypes
 import random
+import re
 import unittest
 import zlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
-from sglang.kernels.ops.memory.adler32 import adler32_strided_checksum
+from sglang.kernels.ops.memory.adler32 import (
+    _check_item_args,
+    adler32_items_checksum,
+    adler32_strided_checksum,
+)
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
@@ -339,6 +345,152 @@ class TestKvChecksumComputer(unittest.TestCase):
 
 
 _ROWS = 64
+
+
+class _Launched(Exception):
+    """Stands in for the kernel module a valid input reaches."""
+
+
+def _fake_on(mode: FakeTensorMode, tensor: torch.Tensor, device: str) -> FakeTensor:
+    """A fake of ``tensor``'s shape and type that reports ``device``, so device checks run on the CPU."""
+    return FakeTensor(
+        mode, torch.empty_like(tensor, device="meta"), torch.device(device)
+    )
+
+
+class TestAdler32ItemsChecksumInputs(unittest.TestCase):
+    """The items entry point refuses inputs its kernel would misread, before any launch, on the CPU."""
+
+    def test_refuses_each_input_its_kernel_would_misread(self):
+        ptrs = torch.arange(4, dtype=torch.int64)
+        lens = torch.ones(4, dtype=torch.int32)
+        fakes = FakeTensorMode()
+        for case, args, text in [
+            # A stride-2 slice of item pointers hashes other rows' bytes.
+            (
+                "a stride-2 slice of pointers",
+                (torch.arange(8, dtype=torch.int64)[::2], lens),
+                "ptrs must be 1-D and contiguous, got a non-contiguous 1-D tensor",
+            ),
+            (
+                "a stride-2 slice of lengths",
+                (ptrs, torch.ones(8, dtype=torch.int32)[::2]),
+                "lens must be 1-D and contiguous",
+            ),
+            (
+                "2-D pointers",
+                (ptrs.view(2, 2), lens),
+                "ptrs must be 1-D and contiguous, got a 2-D tensor",
+            ),
+            ("2-D lengths", (ptrs, lens.view(2, 2)), "lens must be 1-D and contiguous"),
+            (
+                "a 0-D pointer",
+                (ptrs[0], lens[:1]),
+                "ptrs must be 1-D and contiguous, got a 0-D tensor",
+            ),
+            # A strided nested tensor has no sizes or strides to read.
+            (
+                "nested pointers",
+                (
+                    torch.nested.nested_tensor(
+                        [ptrs[:2], ptrs[2:3]], layout=torch.strided
+                    ),
+                    lens[:3],
+                ),
+                "ptrs must be 1-D and contiguous, got a 2-D tensor",
+            ),
+            (
+                "sparse pointers",
+                (ptrs.to_sparse(), lens),
+                "ptrs must be a strided tensor, got torch.sparse_coo",
+            ),
+            (
+                "int32 pointers",
+                (ptrs.to(torch.int32), lens),
+                "ptrs must be torch.int64",
+            ),
+            ("int64 lengths", (ptrs, lens.to(torch.int64)), "lens must be torch.int32"),
+            # A lazily negated view hands the kernel its stored, negated values.
+            (
+                "lazily negated pointers",
+                (torch._neg_view(-ptrs), lens),
+                "ptrs must not be a lazily negated view",
+            ),
+            (
+                "lazily negated lengths",
+                (ptrs, torch._neg_view(-lens)),
+                "lens must not be a lazily negated view",
+            ),
+            ("unequal lengths", (ptrs, lens[:3]), "equal lengths, got 4 and 3"),
+            ("an extra length", (ptrs[:3], lens), "equal lengths, got 3 and 4"),
+            ("two devices", (ptrs, lens.to("meta")), "on one device, got cpu and meta"),
+            (
+                "two CUDA devices",
+                (_fake_on(fakes, ptrs, "cuda:0"), _fake_on(fakes, lens, "cuda:1")),
+                "on one device, got cuda:0 and cuda:1",
+            ),
+            ("a host pair", (ptrs, lens), "on a CUDA device, got cpu"),
+            (
+                "a meta pair",
+                (ptrs.to("meta"), lens.to("meta")),
+                "on a CUDA device, got meta",
+            ),
+            (
+                "an empty input of the wrong type",
+                (ptrs[:0].to(torch.int32), lens[:0]),
+                "ptrs must be torch.int64",
+            ),
+        ]:
+            with (
+                self.subTest(case),
+                patch("sglang.kernels.ops.memory.adler32._jit_adler32_module") as jit,
+            ):
+                with self.assertRaisesRegex(ValueError, re.escape(text)):
+                    adler32_items_checksum(*args)
+                jit.assert_not_called()
+
+    def test_an_empty_input_of_the_right_types_hashes_to_one_with_no_launch(self):
+        with patch("sglang.kernels.ops.memory.adler32._jit_adler32_module") as jit:
+            self.assertEqual(
+                adler32_items_checksum(
+                    torch.empty(0, dtype=torch.int64), torch.empty(0, dtype=torch.int32)
+                ),
+                1,
+            )
+        jit.assert_not_called()
+
+    def test_a_pair_on_one_cuda_device_reaches_the_kernel_module(self):
+        fakes = FakeTensorMode()
+        ptrs = _fake_on(fakes, torch.empty(2, dtype=torch.int64), "cuda:0")
+        lens = _fake_on(fakes, torch.empty(2, dtype=torch.int32), "cuda:0")
+        with patch(
+            "sglang.kernels.ops.memory.adler32._jit_adler32_module",
+            side_effect=_Launched,
+        ) as jit:
+            with self.assertRaises(_Launched):
+                adler32_items_checksum(ptrs, lens)
+        jit.assert_called_once_with()
+
+    def test_the_strided_entry_hands_2_d_and_0_d_indices_over_in_flattened_order(self):
+        with patch(
+            "sglang.kernels.ops.memory.adler32.adler32_items_checksum", return_value=7
+        ) as items:
+            index = torch.arange(4).view(2, 2)
+            # A one-element 0-D index hands over its one item.
+            scalar = torch.tensor(3)
+            self.assertEqual(
+                adler32_strided_checksum([0x1000, 0x8000], [64, 32], [index, scalar]),
+                7,
+            )
+        ((ptrs, lens),) = [call.args for call in items.call_args_list]
+        self.assertEqual(
+            ptrs.tolist(), [0x1000 + 64 * row for row in range(4)] + [0x8000 + 32 * 3]
+        )
+        self.assertEqual(lens.tolist(), [64] * 4 + [32])
+
+    def test_an_item_tables_items_pass_the_check(self):
+        table = _ItemTable([0x1000, 0x2000], [64, 128], torch.device("cpu"))
+        _check_item_args(*table.items(torch.tensor([3, 0, 2])))
 
 
 class TestKvChecksumItemTables(unittest.TestCase):
