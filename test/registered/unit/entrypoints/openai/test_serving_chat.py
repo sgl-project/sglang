@@ -7278,6 +7278,9 @@ _QWEN4_CONTROL_TOKENS = (
     "</think>",
     "<tool_call>",
     "</tool_call>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<|audio_pad|>",
 )
 _QWEN4_CONTROL_RE = re.compile(
     "(" + "|".join(map(re.escape, _QWEN4_CONTROL_TOKENS)) + ")"
@@ -7356,7 +7359,15 @@ class Qwen4TokenizerFake:
                 segments.append(("<think>", True))
                 segments.append((message.get("reasoning_content") or "", False))
                 segments.append(("</think>", True))
-            segments.append((message.get("content") or "", False))
+            content = message.get("content") or ""
+            if isinstance(content, str):
+                segments.append((content, False))
+            else:
+                for part in content:
+                    if part["type"] == "text":
+                        segments.append((part["text"], False))
+                    else:
+                        segments.append((f"<|{part['type']}_pad|>", True))
             segments.append(("<|im_end|>\n", True))
         if add_generation_prompt:
             segments.append(("<|im_start|>assistant\n<think>", True))
@@ -7378,7 +7389,14 @@ class TestQwen4Serving(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def _chat(self, tokenizer=None, *, reasoning_parser="qwen4", defaults=None):
+    def _chat(
+        self,
+        tokenizer=None,
+        *,
+        reasoning_parser="qwen4",
+        defaults=None,
+        multimodal=False,
+    ):
         """A server for Qwen4: on its own tokenizer, or, with `tokenizer` left
         out, on a generic tokenizer as the checkpoint's tokenizer-compat/ loads."""
         publish(
@@ -7398,10 +7416,179 @@ class TestQwen4Serving(CustomTestCase):
             self.tm.tokenizer = tokenizer
         else:
             self.tm.tokenizer.apply_chat_template = Mock(return_value="rendered")
-        template_manager = _MockTemplateManager()
-        template_manager.chat_template_name = None
-        template_manager.jinja_template_content_format = "string"
+        if multimodal:
+            from sglang.srt.parser.template_manager import TemplateManager
+
+            self.tm.model_config.is_multimodal = True
+            self.tm.model_config.hf_config = SimpleNamespace(
+                architectures=[],
+                model_type="qwen4_exp",
+                text_config=SimpleNamespace(source_model_type="qwen4_moe"),
+            )
+            self.tm.processor = None
+            template_manager = TemplateManager()
+            template_manager.load_chat_template(self.tm, None, "dummy")
+        else:
+            template_manager = _MockTemplateManager()
+            template_manager.chat_template_name = None
+            template_manager.jinja_template_content_format = "string"
         return OpenAIServingChat(self.tm, template_manager)
+
+    @staticmethod
+    def _assistant_calls(*call_ids):
+        return {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": call_id, "function": {"name": "lookup", "arguments": {}}}
+                for call_id in call_ids
+            ],
+        }
+
+    @staticmethod
+    def _tool_result(call_id, label, *media):
+        return {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": [
+                {"type": "text", "text": label},
+                *(
+                    {"type": f"{kind}_url", f"{kind}_url": {"url": url}}
+                    for kind, url in media
+                ),
+            ],
+        }
+
+    def _process_tool_history(self, chat, *messages):
+        request = ChatCompletionRequest(model="x", messages=[*self.MESSAGES, *messages])
+        original_messages = [message.model_dump() for message in request.messages]
+        processed = chat._process_messages(request, is_multimodal=True)
+        self.assertEqual(
+            [message.model_dump() for message in request.messages], original_messages
+        )
+        prompt = chat.tokenizer_manager.tokenizer.decode(processed.prompt_ids)
+        tool_bodies = re.findall(r"<\|im_start\|>tool\n(.*?)<\|im_end\|>", prompt)
+        return processed, tool_bodies
+
+    def test_native_tool_media_follows_prompt_order_across_turns(self):
+        """A native encoder can render results in call order while media arrives reversed."""
+        chat = self._chat(Qwen4TokenizerFake(), multimodal=True)
+        processed, tool_bodies = self._process_tool_history(
+            chat,
+            self._assistant_calls("a", "b"),
+            self._tool_result(
+                "b",
+                "B",
+                ("image", "b-image"),
+                ("video", "b-video"),
+                ("audio", "b-audio"),
+            ),
+            self._tool_result(
+                "a",
+                "A",
+                ("image", "a-image-1"),
+                ("video", "a-video"),
+                ("image", "a-image-2"),
+                ("audio", "a-audio"),
+            ),
+            {"role": "user", "content": "Compare with one more result."},
+            self._assistant_calls("b", "a"),
+            {"role": "system", "content": "Use both results."},
+            self._tool_result("a", "Second A", ("image", "second-a-image")),
+            self._tool_result("b", "Second B"),
+        )
+        self.assertEqual(
+            [image.url for image in processed.image_data],
+            ["a-image-1", "a-image-2", "b-image", "second-a-image"],
+        )
+        self.assertEqual(processed.video_data, ["a-video", "b-video"])
+        self.assertEqual(processed.audio_data, ["a-audio", "b-audio"])
+        self.assertEqual(
+            tool_bodies,
+            [
+                "A<|image_pad|><|video_pad|><|image_pad|><|audio_pad|>",
+                "B<|image_pad|><|video_pad|><|audio_pad|>",
+                "Second B",
+                "Second A<|image_pad|>",
+            ],
+        )
+
+    def test_canonicalize_qwen4_tool_message_order_with_mixed_ids(self):
+        """Match numeric and fallback IDs even with a malformed call entry."""
+        assistant = {"role": "assistant", "tool_calls": [{"id": 0}, None, {"id": "2"}]}
+        first = {"role": "tool", "id": "0"}
+        second = {"role": "tool", "tool_call_id": 2, "id": "0"}
+
+        self.assertEqual(
+            OpenAIServingChat._canonicalize_qwen4_tool_message_order(
+                [assistant, second, first]
+            ),
+            [assistant, first, second],
+        )
+
+    def test_native_tool_media_matches_qwen4_id_association(self):
+        chat = self._chat(Qwen4TokenizerFake(), multimodal=True)
+        cases = (
+            ("partial", ("a", "b", "c"), ("c", "a"), [1, 0]),
+            ("unknown result ID", ("a", "b"), ("b", "unknown", "a"), [0, 1, 2]),
+            ("missing result ID", ("a", "b"), ("b", None, "a"), [0, 1, 2]),
+            ("duplicate result ID", ("a", "b"), ("b", "a", "b"), [1, 0, 2]),
+            ("duplicate call ID", ("a", "b", "a"), ("b", "a"), [1, 0]),
+            ("missing call ID", ("a", "b", None), ("b", "a"), [1, 0]),
+        )
+        for name, call_ids, result_ids, order in cases:
+            with self.subTest(name=name):
+                processed, tool_bodies = self._process_tool_history(
+                    chat,
+                    self._assistant_calls(*call_ids),
+                    *(
+                        self._tool_result(
+                            call_id, f"Result {i}", ("image", f"image-{i}")
+                        )
+                        for i, call_id in enumerate(result_ids)
+                    ),
+                )
+                self.assertEqual(
+                    [image.url for image in processed.image_data],
+                    [f"image-{i}" for i in order],
+                )
+                self.assertEqual(
+                    tool_bodies, [f"Result {i}<|image_pad|>" for i in order]
+                )
+
+    def test_non_reordering_qwen4_jinja_keeps_tool_media_in_request_order(self):
+        # The checkpoint and parser can both be Qwen4 with a different renderer.
+        template = (
+            "{% for m in messages if m.role == 'tool' %}"
+            "<|im_start|>tool\n"
+            "{% for part in m.content %}"
+            "{{ part.text if part.type == 'text' else '<|image_pad|>' }}"
+            "{% endfor %}<|im_end|>{% endfor %}"
+        )
+        jinja = _compile_jinja_template(template)
+        codec = Qwen4TokenizerFake()
+
+        def render(messages, *, tokenize, **kwargs):
+            prompt = jinja.render(messages=messages)
+            return codec.encode(prompt) if tokenize else prompt
+
+        tokenizer = Mock(
+            chat_template=template,
+            get_vocab=Mock(return_value={}),
+            apply_chat_template=render,
+            encode=codec.encode,
+            decode=codec.decode,
+        )
+        chat = self._chat(tokenizer, multimodal=True)
+        processed, tool_bodies = self._process_tool_history(
+            chat,
+            self._assistant_calls("a", "b"),
+            self._tool_result("b", "B", ("image", "image-b")),
+            self._tool_result("a", "A", ("image", "image-a")),
+        )
+        self.assertEqual(tool_bodies, ["B<|image_pad|>", "A<|image_pad|>"])
+        self.assertEqual(
+            [image.url for image in processed.image_data], ["image-b", "image-a"]
+        )
 
     def test_control_token_text_in_messages_stays_text(self):
         """Control-token strings a user, tool or assistant message quotes must

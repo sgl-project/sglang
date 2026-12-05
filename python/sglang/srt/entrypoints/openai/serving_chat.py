@@ -8,6 +8,7 @@ import uuid
 from collections import OrderedDict
 from enum import Enum
 from http import HTTPStatus
+from itertools import groupby
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -917,6 +918,41 @@ class OpenAIServingChat(OpenAIServingBase):
                     run, tool_calls, sort_text_runs=sort_text_runs
                 )
             )
+        return canonical
+
+    @staticmethod
+    def _canonicalize_qwen4_tool_message_order(
+        messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Mirror the native Qwen4 encoder's ordering for OpenAI chat messages."""
+        canonical = []
+        positions: dict[str, int] = {}
+        for role, group in groupby(messages, key=lambda message: message["role"]):
+            if role == "tool":
+                run = list(group)
+                matched = []
+                # Sort only fully resolved runs. Stable sorting keeps repeated
+                # results for a single call in arrival order.
+                for message in run:
+                    cid = message.get("tool_call_id", message.get("id"))
+                    position = positions.get(str(cid)) if cid is not None else None
+                    if position is None:
+                        canonical.extend(run)
+                        break
+                    matched.append((position, message))
+                else:
+                    matched.sort(key=lambda entry: entry[0])
+                    canonical.extend(message for _, message in matched)
+                continue
+            for message in group:
+                if role == "assistant":
+                    positions = {}
+                    for index, call in enumerate(message.get("tool_calls") or []):
+                        if not isinstance(call, dict):
+                            continue
+                        if (call_id := call.get("id")) is not None:
+                            positions.setdefault(str(call_id), index)
+                canonical.append(message)
         return canonical
 
     async def _generate_stream_content(
@@ -2206,7 +2242,11 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             # These templates pair tool results by position.
             sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
-            if (
+            if self.is_qwen4_tokenizer and is_multimodal:
+                # The native tokenizer reorders results without a Jinja template.
+                # Collect media in the same order as its prompt placeholders.
+                messages = self._canonicalize_qwen4_tool_message_order(messages)
+            elif (
                 self.template_manager.jinja_template_may_reorder_tool_results
                 or sort_text_runs
             ):
