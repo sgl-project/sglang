@@ -236,12 +236,17 @@ def plan_unified_kv(
     is_final_stage: bool,
     head_group: int | None = None,
     layer_partition: int | None = None,
+    object_tag: str = "",
 ) -> UnifiedKVPlan:
     """Derive the namespace and this rank's chunk plan from deployment facts.
 
     Raises rather than degrading: a rank whose shard does not tile the declared
     grid would write objects a reader cannot reassemble, and the symptom would
     be silently wrong KV rather than a miss.
+
+    ``object_tag`` names a hybrid sidecar pool (e.g. ``swa``): its layer
+    coordinates index that pool's own layers, so the tag keeps them apart from
+    the primary KV pool's.
     """
     # Prefill CP replicates full KV pages across its ranks. Its size does not
     # change object identity; the controller elects CP rank 0 to write each
@@ -273,6 +278,8 @@ def plan_unified_kv(
         namespace.layer_partition, start_layer, end_layer, is_final_stage
     )
     digest = namespace_digest(namespace)
+    if object_tag:
+        digest = f"{digest}_{object_tag}"
     if rank_replicated:
         return UnifiedKVPlan(
             namespace=namespace,

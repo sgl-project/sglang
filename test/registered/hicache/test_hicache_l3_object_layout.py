@@ -75,6 +75,7 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         store.should_split_heads = False
         store.unified_suffixes = None
         store.unified_chunk_spans = None
+        store.unified_sidecar_chunks = {}
         store.enable_storage_metrics = False
         store._use_group_semantics = False
         return store

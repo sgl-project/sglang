@@ -579,7 +579,7 @@ class HybridCacheController(BaseHiCacheController):
             )
 
         for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+            self._register_storage_pool(entry)
         self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
@@ -603,7 +603,19 @@ class HybridCacheController(BaseHiCacheController):
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+            self._register_storage_pool(entry)
+
+    def _register_storage_pool(self, entry: PoolEntry) -> None:
+        if self._uses_unified_keys() and entry is not self.mem_pool_host.anchor_entry:
+            suffixes, chunk_spans = self._unified_sidecar_chunks(
+                entry,
+                model_name=self.storage_config.model_name,
+                attn_cp_size=self.storage_config.attn_cp_size,
+            )
+            self.storage_backend.register_unified_sidecar(
+                str(entry.name), suffixes, chunk_spans
+            )
+        self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
 
     @staticmethod
     def parse_storage_backend_extra_config(

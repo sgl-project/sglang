@@ -86,6 +86,10 @@ def storage_model_name(
     return "-".join(part for part in parts if part)
 
 
+# Hybrid sidecar pools the unified key scheme can name.
+_UNIFIED_SIDECAR_POOLS = (PoolName.SWA,)
+
+
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
@@ -1027,6 +1031,8 @@ class HiCacheController:
             # consecutively in key order.
             layout = self.storage_host_pool.page_unified_layout
             unified_chunk_spans = unified_plan.chunk_spans(layout)
+            for entry in self._unified_sidecar_entries():
+                self._check_unified_sidecar(entry)
 
         return HiCacheStorageConfig(
             tp_rank=tp_rank,
@@ -1057,24 +1063,8 @@ class HiCacheController:
         self, model_name: Optional[str], attn_cp_size: int
     ) -> Optional[UnifiedKVPlan]:
         """Pair topology-free chunk coordinates with local page ranges."""
-        memory = get_memory()
-        if memory.hicache_storage_key_scheme != "unified":
+        if not self._uses_unified_keys():
             return None
-        parallel = get_parallel()
-        host_pool = self.storage_host_pool
-        if (
-            len(getattr(self.mem_pool_host, "entries", [])) > 1
-            or getattr(host_pool, "page_unified_layout", None) is None
-        ):
-            raise NotImplementedError(
-                "The unified key scheme requires a single page_unified KV pool; "
-                "composite and sidecar pools are not supported."
-            )
-        if host_pool.layer_num != host_pool.end_layer - host_pool.start_layer:
-            raise NotImplementedError(
-                "The unified key scheme requires contiguous model layers "
-                "without packed draft layers."
-            )
         # Host pools retain physical buffer descriptors, not the device pool.
         # A hybrid controller can wrap a different pool than its storage anchor.
         anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
@@ -1083,6 +1073,88 @@ class HiCacheController:
             if anchor_entry is not None
             else self.mem_pool_device
         )
+        return self._plan_unified_pool(
+            self.storage_host_pool,
+            device_pool,
+            model_name,
+            attn_cp_size,
+            hybrid_entry=anchor_entry if self._is_hybrid_pool_group() else None,
+        )
+
+    @staticmethod
+    def _uses_unified_keys() -> bool:
+        return get_memory().hicache_storage_key_scheme == "unified"
+
+    def _is_hybrid_pool_group(self) -> bool:
+        return len(getattr(self.mem_pool_host, "entries", [])) > 1
+
+    def _unified_sidecar_entries(self) -> list:
+        if not self._is_hybrid_pool_group():
+            return []
+        anchor_entry = self.mem_pool_host.anchor_entry
+        return [
+            entry for entry in self.mem_pool_host.entries if entry is not anchor_entry
+        ]
+
+    def _check_unified_sidecar(self, entry) -> None:
+        """Refuse a sidecar pool the unified key scheme cannot name."""
+        if get_parallel().pp_size > 1:
+            # Hybrid sub-pools number their own layers from 0 on every stage.
+            raise NotImplementedError(
+                "The unified key scheme does not support hybrid pools with "
+                "pipeline parallelism."
+            )
+        if entry.name not in _UNIFIED_SIDECAR_POOLS:
+            raise NotImplementedError(
+                "The unified key scheme supports page_unified SWA sidecar pools "
+                f"only; got {entry.name}."
+            )
+
+    def _unified_sidecar_chunks(
+        self, entry, *, model_name: Optional[str], attn_cp_size: int
+    ) -> tuple[list[str], list[tuple[int, int]]]:
+        """One sidecar pool's unified suffixes and their byte spans in its page."""
+        self._check_unified_sidecar(entry)
+        plan = self._plan_unified_pool(
+            entry.host_pool,
+            entry.device_pool,
+            model_name,
+            attn_cp_size,
+            hybrid_entry=entry,
+            object_tag=str(entry.name),
+        )
+        return plan.suffixes, plan.chunk_spans(entry.host_pool.page_unified_layout)
+
+    def _plan_unified_pool(
+        self,
+        host_pool,
+        device_pool,
+        model_name: Optional[str],
+        attn_cp_size: int,
+        hybrid_entry=None,
+        object_tag: str = "",
+    ) -> UnifiedKVPlan:
+        memory = get_memory()
+        parallel = get_parallel()
+        if getattr(host_pool, "page_unified_layout", None) is None:
+            raise NotImplementedError(
+                "The unified key scheme requires page_unified KV pools."
+            )
+        if hybrid_entry is not None:
+            if hybrid_entry.packed_draft_device_pools:
+                raise NotImplementedError(
+                    "The unified key scheme does not support packed draft layers."
+                )
+            # A hybrid sub-pool's layer axis is compact and pool-local; its
+            # PoolEntry maps model layers onto it.
+            start_layer, end_layer = 0, host_pool.layer_num
+        else:
+            start_layer, end_layer = host_pool.start_layer, host_pool.end_layer
+            if host_pool.layer_num != end_layer - start_layer:
+                raise NotImplementedError(
+                    "The unified key scheme requires contiguous model layers "
+                    "without packed draft layers."
+                )
         if getattr(host_pool, "dcp_size", 1) > 1:
             raise NotImplementedError(
                 "The unified key scheme does not support decode context "
@@ -1099,11 +1171,12 @@ class HiCacheController:
             attn_tp_rank=parallel.attn_tp_rank,
             attn_tp_size=parallel.attn_tp_size,
             attn_cp_size=attn_cp_size,
-            start_layer=host_pool.start_layer,
-            end_layer=host_pool.end_layer,
+            start_layer=start_layer,
+            end_layer=end_layer,
             is_final_stage=parallel.pp_rank == parallel.pp_size - 1,
             head_group=memory.hicache_storage_head_partition,
             layer_partition=memory.hicache_storage_layer_partition,
+            object_tag=object_tag,
         )
         logger.info(
             "HiCache unified L3 keys: namespace=%s chunks=%s",

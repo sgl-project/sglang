@@ -1713,17 +1713,24 @@ class TestShardedStorageAttach(CustomTestCase):
             pool = pool.host_pool
         controller = object.__new__(HiCacheController)
         controller.mem_pool_host = pool
-        if sidecar:
-            controller.mem_pool_host = SimpleNamespace(
-                entries=[
-                    SimpleNamespace(name=PoolName.KV, host_pool=pool),
-                    SimpleNamespace(name=PoolName.INDEXER, host_pool=object()),
-                ]
-            )
         controller.storage_host_pool = pool
         device_pool_type = MLATokenToKVPool if is_mla else MHATokenToKVPool
         controller.mem_pool_device = object.__new__(device_pool_type)
         controller.mem_pool_device.dtype = pool.dtype
+        if sidecar:
+            anchor = SimpleNamespace(
+                name=PoolName.KV,
+                host_pool=pool,
+                device_pool=controller.mem_pool_device,
+                packed_draft_device_pools=(),
+            )
+            controller.mem_pool_host = SimpleNamespace(
+                entries=[
+                    anchor,
+                    SimpleNamespace(name=PoolName.INDEXER, host_pool=object()),
+                ],
+                anchor_entry=anchor,
+            )
         controller.page_size = PS
         controller.host_memory_mode = host_memory_mode
         controller.enable_storage = False
@@ -1821,7 +1828,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 "layer_first",
                 "unified",
                 NotImplementedError,
-                "single page_unified KV pool",
+                "requires page_unified KV pools",
             ),
         ):
             with (
@@ -1975,9 +1982,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 unittest.mock.patch.object(
                     StorageBackendFactory, "create_backend"
                 ) as create_backend,
-                self.assertRaisesRegex(
-                    NotImplementedError, "composite and sidecar pools"
-                ),
+                self.assertRaisesRegex(NotImplementedError, "SWA sidecar pools only"),
             ):
                 self._attach(self._controller(0, sidecar=True), storage_backend=backend)
             create_backend.assert_not_called()
@@ -2001,7 +2006,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 {"layout": "page_first", "is_mla": False},
                 {},
                 NotImplementedError,
-                "single page_unified KV pool",
+                "requires page_unified KV pools",
             ),
         ):
             with (
