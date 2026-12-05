@@ -21,9 +21,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 
-def _fake_arch(is_sm10: bool = True, num_sms: int = 148):
+def _fake_arch(is_sm10: bool = True, minor: int = 3, num_sms: int = 148):
     return SimpleNamespace(
-        is_sm=lambda major, minor=None: is_sm10 and major == 10,
+        is_sm=lambda major, m=None: is_sm10 and major == 10 and (m is None or m == minor),
         num_sms=num_sms,
     )
 
@@ -161,14 +161,17 @@ class TestHcMixSm100Gating(CustomTestCase):
                 hc_sm100.hc_mix_sm100_supported(x, w_down, w_up, 4, 2560, w_inj[:2])
             )
 
-        # Non-SM100 hardware must be rejected.
-        with (
-            patch.object(hc_sm100, "current_arch", return_value=_fake_arch(False)),
-            patch.object(
-                hc_sm100, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-        ):
-            self.assertFalse(hc_sm100.hc_mix_sm100_supported(x, w_down, w_up, 4, 2560))
+        # Non-SM100/103 hardware (including SM107) must be rejected.
+        for bad_arch in (_fake_arch(False), _fake_arch(True, minor=7)):
+            with (
+                patch.object(hc_sm100, "current_arch", return_value=bad_arch),
+                patch.object(
+                    hc_sm100, "is_batch_invariant_mode_enabled", return_value=False
+                ),
+            ):
+                self.assertFalse(
+                    hc_sm100.hc_mix_sm100_supported(x, w_down, w_up, 4, 2560)
+                )
 
     def test_pack_weights_in_place_preserves_data_ptr(self):
         torch.manual_seed(0)
@@ -212,7 +215,7 @@ class TestHcMixSm100Cuda(CustomTestCase):
     def _require_sm100(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")
-        if torch.cuda.get_device_capability()[0] != 10:
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             self.skipTest("Blackwell SM100/SM103 required")
 
     def test_parity_across_decode_and_prefill_shapes(self):

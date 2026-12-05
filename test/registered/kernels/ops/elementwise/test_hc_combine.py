@@ -240,6 +240,21 @@ def test_hc_mix_up_gate_correctness(dtype, lowrank, num_tokens, padded_down, fus
         .to(dtype)
     )
     torch.testing.assert_close(out, ref, **_TOLERANCES[dtype])
+    if num_tokens == 48 and not padded_down:
+        strided = torch.empty(
+            num_tokens, HIDDEN_SIZE * 2, dtype=dtype, device="cuda"
+        )[:, ::2]
+        with pytest.raises(ValueError, match="contiguous"):
+            hc_mix_up_gate(
+                x,
+                down_proj,
+                w_up,
+                HC_COUNT,
+                HIDDEN_SIZE,
+                lowrank,
+                out=strided,
+                fuse_silu=fuse_silu,
+            )
 
 
 def test_hc_combine_logits_non_split_shape():
