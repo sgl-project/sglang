@@ -1,24 +1,8 @@
 """CP router-row alignment for the MoE token ids.
 
-Regression test for https://github.com/sgl-project/sglang/issues/52215.
-
-The a2a-none CP fast path expands hidden rows into the rank-major router view
-(`attn_cp_interleave_gather`, rows *= attn_cp_size), and `moe_fused_gate`
-indexes the per-token vision bias by those same rows. Two id geometries reach
-the transport in practice, both observed on 8xH20 DeepSeek-V4.1-Flash CP8:
-
-* already aligned (`global == local * cp_size`): `cp_shard_model_inputs`
-  attached the full view before the model body ran - 18849 of 27074 sampled
-  batches in the v19 trace;
-* rank-local (`global == local`): DSpark prefill never enters that context
-  manager, so the model-level `getattr` falls back to the local ids - the
-  remaining 25944 batches, and the shape that crashed the fused gate.
-
-`_align_cp_router_ids` must reuse the first and rebuild the second from the
-local operand. Rebuilding both produces `local * cp_size * cp_size` router rows
-(the 65536-row regression); rebuilding neither leaves the crash in place, which
-is why the old gate fell back to `input_ids=None` and silently disabled the
-per-token bias.
+With CP and a2a-none, the router sees padded hidden rows in rank order. Reuse
+an attached full view, or rebuild from the local IDs when that view is stale.
+DSpark next-token layers can legitimately supply no IDs.
 """
 
 import unittest
@@ -27,6 +11,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
 from sglang.srt.models import deepseek_v2
 from sglang.srt.models.deepseek_common import moe_transport
 from sglang.srt.models.deepseek_v2 import _check_router_row_ids
@@ -88,6 +73,42 @@ class TestAlignCpRouterIds(CustomTestCase):
         local_ids = torch.arange(16)
         aligned = self._align(local_ids, None, 16, 16 * CP)
         torch.testing.assert_close(aligned, _rank_major_view(local_ids))
+
+    def test_bounded_tail_uses_local_model_ids_including_padding(self):
+        # Before compaction the two rank-major shards are [11, 33, 55] and
+        # [22, image, 66]. Keeping original positions 1..3 leaves [33, pad]
+        # and [22, image]. A rank-local selector cannot index the full view.
+        image = 99
+        model_ids = torch.tensor([11, 22, 33, image, 55, 66])
+        full = model_ids.view(-1, 2).T.flatten()
+        tails = [
+            LateLayerTail(
+                token_indices=torch.tensor(indices),
+                positions=torch.tensor(positions),
+                extend_seq_lens=torch.tensor([3]),
+                extend_seq_lens_cpu=[3],
+                swa_out_cache_loc=torch.arange(3),
+                pad_rows=pad,
+            )
+            for indices, positions, pad in (([1], [2, 0], 1), ([0, 1], [1, 3], 0))
+        ]
+        shards = [tail.rows(model_ids[r::2]) for r, tail in enumerate(tails)]
+        for rank, tail in enumerate(tails):
+            with self.subTest(rank=rank):
+                stale = tail.rows(full)
+
+                def gather(out, inp):
+                    torch.testing.assert_close(inp, shards[rank])
+                    out.copy_(torch.cat(shards))
+
+                with patch.object(
+                    moe_transport, "attn_cp_all_gather_into_tensor", side_effect=gather
+                ) as collective:
+                    actual = moe_transport._align_cp_router_ids(
+                        shards[rank], stale, 2, 4
+                    )
+                collective.assert_called_once()
+                self.assertEqual(actual.tolist(), [33, 0, 22, image])
 
     def test_no_ids_path_stays_none(self):
         # DSpark next-token layers are not hash-routed.
@@ -175,7 +196,12 @@ class TestMoeRowTransportCpIds(CustomTestCase):
             ),
         ):
             transport = moe_transport.MoeRowTransport(
-                SimpleNamespace(), hidden, batch, ids, ids_global
+                SimpleNamespace(),
+                hidden,
+                batch,
+                ids,
+                ids_global,
+                boundary_reduction="ar",
             )
         return transport, gather_calls
 
