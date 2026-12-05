@@ -32,12 +32,20 @@
 //    8. pipelined fused kernel (fused)
 //    9. kernel entry points
 //   10. host: path selection and launch
-//   11. torch binding
+//   11. JIT binding
+
+#include <sgl_kernel/ffi.h>
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
 
 #include <hip/hip_runtime.h>
 
 #include <stddef.h>
 #include <stdint.h>
+
+namespace sglang {
 
 // =====================================================================================================================
 // 1. Common helpers
@@ -53,15 +61,15 @@ typedef float f32x2 __attribute__((ext_vector_type(2)));
 #define DEVM __device__ __forceinline__  // member functions (staging policies)
 
 // two fp32 -> packed bf16 pair (round to nearest even), one packed-convert instruction on gfx950
-typedef __bf16 bf16x2_t __attribute__((ext_vector_type(2)));
+typedef __bf16 bf16x2_vec __attribute__((ext_vector_type(2)));
 DEVI uint32_t pk_bf16(float lo, float hi) {
   f32x2 f;
   f[0] = lo;
   f[1] = hi;
-  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_t));
+  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_vec));
 }
 DEVI uint32_t pk2(f32x2 f) {
-  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_t));
+  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_vec));
 }
 DEVI float bf_lo(uint32_t u) {
   return __uint_as_float(u << 16);
@@ -2851,84 +2859,64 @@ static void kda_fwd_launch(
 }
 
 // =====================================================================================================================
-// 11. Torch binding
+// 11. JIT binding
 // =====================================================================================================================
 
-#include <ATen/hip/HIPContext.h>
-#include <torch/extension.h>
-
 // ssm_states[cache_indices[n]] holds the initial state of sequence n and is overwritten with its final state
-torch::Tensor kda_prefill_gfx950(
-    torch::Tensor q,
-    torch::Tensor k,
-    torch::Tensor v,
-    torch::Tensor g,
-    torch::Tensor beta,
-    torch::Tensor A_log,
-    torch::Tensor dt_bias,
-    torch::Tensor ssm_states,
-    torch::Tensor cache_indices,
-    torch::Tensor cu_seqlens,
+void kda_prefill_gfx950(
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView k,
+    tvm::ffi::TensorView v,
+    tvm::ffi::TensorView g,
+    tvm::ffi::TensorView beta,
+    tvm::ffi::TensorView A_log,
+    tvm::ffi::TensorView dt_bias,
+    tvm::ffi::TensorView ssm_states,
+    tvm::ffi::TensorView cache_indices,
+    tvm::ffi::TensorView cu_seqlens,
     int64_t max_seqlen,
-    torch::Tensor track_state,
-    torch::Tensor track_chunk_idx,
+    tvm::ffi::TensorView track_state,
+    tvm::ffi::TensorView track_chunk_idx,
     double scale,
-    int64_t path_seqs) {
-  TORCH_CHECK(q.is_cuda(), "q must be on a GPU");
-  TORCH_CHECK(q.scalar_type() == at::ScalarType::BFloat16, "q must be bf16");
-  TORCH_CHECK(
-      k.sizes() == q.sizes() && v.sizes() == q.sizes() && g.sizes() == q.sizes(),
-      "q, k, v, and g must have the same shape");
-  TORCH_CHECK(q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128, "q must have shape [1, T, H, 128]");
-  TORCH_CHECK(
-      beta.dim() == 3 && beta.size(0) == 1 && beta.size(1) == q.size(1) && beta.size(2) == q.size(2),
-      "beta must have shape [1, T, H]");
-  const bool bf16_state = ssm_states.scalar_type() == at::ScalarType::BFloat16;
-  TORCH_CHECK(bf16_state || ssm_states.scalar_type() == at::ScalarType::Float, "ssm_states must be fp32 or bf16");
-  TORCH_CHECK(
-      ssm_states.dim() == 4 && ssm_states.size(1) == q.size(2) && ssm_states.size(2) == 128 &&
-          ssm_states.size(3) == 128,
-      "ssm_states must have shape [S, H, 128, 128]");
-  TORCH_CHECK(
-      cache_indices.scalar_type() == at::ScalarType::Int && cache_indices.dim() == 1,
-      "cache_indices must be int32 and one-dimensional");
-  TORCH_CHECK(
-      cu_seqlens.scalar_type() == at::ScalarType::Int && cu_seqlens.dim() == 1,
-      "cu_seqlens must be int32 and one-dimensional");
-  TORCH_CHECK(
-      A_log.scalar_type() == at::ScalarType::Float && A_log.numel() == q.size(2), "A_log must be fp32 with H elements");
-  TORCH_CHECK(
-      dt_bias.scalar_type() == at::ScalarType::Float && dt_bias.numel() == q.size(2) * 128,
-      "dt_bias must be fp32 with H*128 elements");
-  TORCH_CHECK(
-      q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && g.is_contiguous() && beta.is_contiguous() &&
-          A_log.is_contiguous() && dt_bias.is_contiguous() && ssm_states.is_contiguous() &&
-          cache_indices.is_contiguous() && cu_seqlens.is_contiguous(),
-      "all inputs must be contiguous");
+    int64_t path_seqs,
+    tvm::ffi::TensorView output) {
+  using namespace host;
+  auto device = SymbolicDevice{};
+  auto tokens = SymbolicSize{"tokens"};
+  auto heads = SymbolicSize{"heads"};
+  auto slots = SymbolicSize{"slots"};
+  auto seqs = SymbolicSize{"sequences"};
+  TensorMatcher({1, tokens, heads, 128})
+      .with_dtype<bf16_t>()
+      .with_device<kDLGPU>(device)
+      .verify(q)
+      .verify(k)
+      .verify(v)
+      .verify(g)
+      .verify(output);
+  TensorMatcher({1, tokens, heads}).with_dtype<bf16_t>().with_device(device).verify(beta);
+  TensorMatcher({slots, heads, 128, 128}).with_dtype<float, bf16_t>().with_device(device).verify(ssm_states);
+  TensorMatcher({seqs}).with_dtype<int32_t>().with_device(device).verify(cache_indices);
 
-  const int64_t T = q.size(1);
-  const int64_t H = q.size(2);
-  const int64_t N = cache_indices.numel();
-  TORCH_CHECK(cu_seqlens.numel() == N + 1, "cu_seqlens must contain N+1 offsets");
+  const auto T = tokens.unwrap();
+  const auto H = heads.unwrap();
+  const auto N = seqs.unwrap();
+  TensorMatcher({N + 1}).with_dtype<int32_t>().with_device(device).verify(cu_seqlens);
+  CHECK_HOST(is_type<float>(A_log.dtype()) && A_log.numel() == H && A_log.IsContiguous())
+      << "A_log must be contiguous fp32 with H elements";
+  CHECK_HOST(is_type<float>(dt_bias.dtype()) && dt_bias.numel() == H * 128 && dt_bias.IsContiguous())
+      << "dt_bias must be contiguous fp32 with H*128 elements";
   const bool tracking = track_state.numel() != 0;
-  TORCH_CHECK(tracking == (track_chunk_idx.numel() != 0), "track_state and track_chunk_idx must be passed together");
+  CHECK_HOST(tracking == (track_chunk_idx.numel() != 0)) << "tracking tensors must be passed together";
   if (tracking) {
-    TORCH_CHECK(
-        track_state.scalar_type() == at::ScalarType::Float &&
-            track_state.sizes() == at::IntArrayRef({N, H, 128, 128}) && track_state.is_contiguous(),
-        "track_state must be contiguous fp32 [N, H, 128, 128]");
-    TORCH_CHECK(
-        track_chunk_idx.scalar_type() == at::ScalarType::Long && track_chunk_idx.numel() == N &&
-            track_chunk_idx.is_contiguous(),
-        "track_chunk_idx must be contiguous int64 [N]");
+    TensorMatcher({N, heads, 128, 128}).with_dtype<float>().with_device(device).verify(track_state);
+    TensorMatcher({N}).with_dtype<int64_t>().with_device(device).verify(track_chunk_idx);
   }
 
-  auto output = torch::empty_like(q);
-  const int ncu = at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+  const int ncu = host::runtime::get_sm_count(device.unwrap().device_id);
   const int64_t gbuf_bytes = (T / KC + N) * H * GB_BYTES;
-  auto workspace =
-      torch::empty({gbuf_bytes + 4096 + kda_grp_state_bytes(T, H, N, ncu)}, q.options().dtype(at::ScalarType::Byte));
-  const hipStream_t stream = at::hip::getCurrentHIPStream();
+  auto workspace = ffi::alloc_workspace_tensor(gbuf_bytes + 4096 + kda_grp_state_bytes(T, H, N, ncu), q.device());
+  const hipStream_t stream = LaunchKernel::resolve_device(q.device());
 
   const auto launch = [&](auto* state) {
     kda_fwd_launch(
@@ -2937,14 +2925,14 @@ torch::Tensor kda_prefill_gfx950(
         reinterpret_cast<const uint16_t*>(v.data_ptr()),
         reinterpret_cast<const uint16_t*>(g.data_ptr()),
         reinterpret_cast<const uint16_t*>(beta.data_ptr()),
-        A_log.data_ptr<float>(),
-        dt_bias.data_ptr<float>(),
+        static_cast<float*>(A_log.data_ptr()),
+        static_cast<float*>(dt_bias.data_ptr()),
         state,
-        cu_seqlens.data_ptr<int>(),
-        cache_indices.data_ptr<int>(),
+        static_cast<int*>(cu_seqlens.data_ptr()),
+        static_cast<int*>(cache_indices.data_ptr()),
         reinterpret_cast<uint16_t*>(output.data_ptr()),
-        tracking ? track_state.data_ptr<float>() : nullptr,
-        tracking ? reinterpret_cast<const long long*>(track_chunk_idx.data_ptr<int64_t>()) : nullptr,
+        tracking ? static_cast<float*>(track_state.data_ptr()) : nullptr,
+        tracking ? reinterpret_cast<const long long*>(track_chunk_idx.data_ptr()) : nullptr,
         reinterpret_cast<char*>(workspace.data_ptr()),
         (int)T,
         (int)H,
@@ -2955,13 +2943,10 @@ torch::Tensor kda_prefill_gfx950(
         ncu,
         stream);
   };
-  if (bf16_state)
+  if (is_type<bf16_t>(ssm_states.dtype()))
     launch(reinterpret_cast<uint16_t*>(ssm_states.data_ptr()));
   else
-    launch(ssm_states.data_ptr<float>());
-  return output;
+    launch(static_cast<float*>(ssm_states.data_ptr()));
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("kda_prefill_gfx950", &kda_prefill_gfx950, "gfx950 KDA prefill forward");
-}
+}  // namespace sglang
