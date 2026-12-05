@@ -249,7 +249,8 @@ impl LoadGuard {
     /// Also counts `load` on the worker's in-flight tokens until dropped.
     pub fn with_tokens(mut self, load: TokenLoad) -> Self {
         self.token_load.add(load);
-        self.charged = load;
+        self.charged.input_tokens += load.input_tokens;
+        self.charged.output_tokens += load.output_tokens;
         self
     }
 }

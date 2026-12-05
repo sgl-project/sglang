@@ -124,6 +124,18 @@ mod tests {
     }
 
     #[test]
+    fn repeated_with_tokens_releases_every_charge() {
+        let w = worker("a", WorkerMode::Plain);
+        let guard = w
+            .load_guard()
+            .with_tokens(load(100, 10))
+            .with_tokens(load(20, 5));
+        assert_eq!(w.router_inflight_tokens(), load(120, 15));
+        drop(guard);
+        assert_eq!(w.router_inflight_tokens(), load(0, 0));
+    }
+
+    #[test]
     fn equal_load_scores_equal() {
         let ws = [
             worker("a", WorkerMode::Plain),
