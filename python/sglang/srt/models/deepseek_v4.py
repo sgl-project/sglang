@@ -5007,11 +5007,13 @@ class DeepseekV4ForCausalLM(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
         self.pp_group = get_parallel().pp_group
+        lm_head_vp_enabled = False
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
                 vp_group = get_lm_head_vp_group()
+                lm_head_vp_enabled = vp_group is not None
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
@@ -5024,7 +5026,9 @@ class DeepseekV4ForCausalLM(
                 )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(
+            config, lm_head_vp_enabled=lm_head_vp_enabled
+        )
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
 

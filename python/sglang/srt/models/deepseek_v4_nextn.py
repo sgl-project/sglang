@@ -292,8 +292,16 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             ),
             tp_group=vp_group,
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(
+            config, lm_head_vp_enabled=vp_group is not None
+        )
         self.capture_aux_hidden_states = False
+
+    def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+        self.lm_head = target_lm_head
+        if self.logits_processor._is_lm_head_vp(target_lm_head):
+            self.logits_processor._sharded_verify_eligible = False
+            self.logits_processor.sharded_verify = False
 
     @torch.no_grad()
     def forward(

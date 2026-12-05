@@ -559,6 +559,7 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        lm_head_vp_enabled: bool = False,
     ):
         super().__init__()
         self.config = config
@@ -600,6 +601,7 @@ class LogitsProcessor(nn.Module):
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not return_full_logits
+            and not lm_head_vp_enabled
         )
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_vocab_shard``.

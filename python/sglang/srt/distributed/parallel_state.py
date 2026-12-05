@@ -3005,10 +3005,14 @@ def initialize_model_parallel(
     assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
     vp_size = envs.SGLANG_LM_HEAD_VP_SIZE.get()
     if vp_size > 1:
+        aligned_with_attn_tp = (
+            vp_size % attn_tp_size == 0 or attn_tp_size % vp_size == 0
+        )
         if (
             tensor_model_parallel_size >= vp_size
             and tensor_model_parallel_size % vp_size == 0
             and world_size % vp_size == 0
+            and aligned_with_attn_tp
         ):
             vp_group_ranks = [
                 list(range(start, start + vp_size))
@@ -3025,16 +3029,21 @@ def initialize_model_parallel(
                 rank_offset=rank_offset,
                 max_world_size=max_world_size,
             )
-            from sglang.srt.layers.nvlink_vocab_gather import init_lm_head_vp_gather
+            if attn_dp_size > 1 and vp_size > attn_tp_size:
+                from sglang.srt.layers.nvlink_vocab_gather import (
+                    init_lm_head_vp_gather,
+                )
 
-            init_lm_head_vp_gather(_LM_HEAD_VP)
+                init_lm_head_vp_gather(_LM_HEAD_VP)
         else:
             logger.warning(
-                "Ignoring SGLANG_LM_HEAD_VP_SIZE=%d: requires tp_size (%d) >= vp_size "
-                "and both tp_size and world_size (%d) divisible by vp_size.",
+                "Ignoring SGLANG_LM_HEAD_VP_SIZE=%d: requires tp_size (%d) >= vp_size, "
+                "both tp_size and world_size (%d) divisible by vp_size, and "
+                "vp_size aligned with attn_tp_size (%d).",
                 vp_size,
                 tensor_model_parallel_size,
                 world_size,
+                attn_tp_size,
             )
 
     global _SHARED_EXPERTS_TP

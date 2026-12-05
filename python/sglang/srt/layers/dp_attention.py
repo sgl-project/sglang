@@ -1612,6 +1612,16 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # the trim saves. With uniform buckets the per-tier fan-in is exact.
             # Scoped to the opt-in gate so the default path is untouched.
             return True
+        from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
+
+        lm_head_vp_group = get_lm_head_vp_group()
+        if (
+            lm_head_vp_group is not None
+            and lm_head_vp_group.world_size > get_parallel().attn_tp_size
+        ):
+            # Cross-DP vocab-parallel LM head gathers hidden states across VP
+            # peers in fixed-size CUDA graphs and requires uniform DP buckets.
+            return True
         else:
             return (
                 get_parallel().moe_dense_tp_size
