@@ -2,85 +2,54 @@ from __future__ import annotations
 
 import torch
 
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
-from sglang.srt.kv_canary.pool_patcher.buf_info_splice import (
-    patch_buf_info_method,
-    patch_kv_layer_ids_method,
-)
-from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
-    alloc_canary_buf,
-    make_row_source,
-)
+from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
+from sglang.srt.kv_canary.pool_patcher.adapters.mha import make_mha_canary_group
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 
 
 def attach_hybrid_linear(
     *,
-    pool: object,
+    pool: HybridLinearKVPool,
     device: torch.device,
     read_bytes: int,
     kv_token_id_vs_position_offset: int,
 ) -> tuple[CanaryBufferGroup, ...]:
-    """Attach canary buffers to the full-attention sub-pool of a HybridLinearKVPool.
+    """Attach canaries to token slots in the full-attention pool.
 
-    Linear/Mamba state buffers in ``pool.mamba_pool`` are per-request recurrent states
-    rather than per-token KV slots, so only ``pool.full_kv_pool`` is protected by
-    canary buffers and ``get_state_buf_infos`` is left untouched.
+    Linear-attention state is allocated per request and uses a separate pool.
     """
     sub_pool = pool.full_kv_pool
-    if (
-        getattr(pool, "use_mla", False)
-        or not hasattr(sub_pool, "k_buffer")
-        or not hasattr(sub_pool, "v_buffer")
-    ):
-        raise NotImplementedError(
-            "kv-canary: HybridLinearKVPool with "
-            f"full_kv_pool={type(sub_pool).__name__} is not supported; "
-            "only MHA full_kv_pool is supported"
+    if pool.use_mla or not isinstance(sub_pool, MHATokenToKVPool):
+        raise ValueError(
+            "kv-canary: HybridLinearKVPool requires an MHA full-attention pool, "
+            f"got {type(sub_pool).__name__}"
         )
-    layout = getattr(sub_pool, "kv_cache_layout", "nhd")
-    if layout != "nhd":
-        raise NotImplementedError(
-            "kv-canary: HybridLinearKVPool with "
-            f"kv_cache_layout={layout!r} is not supported; "
-            "only 'nhd' layout is supported"
-        )
-    if len(sub_pool.k_buffer) == 0 or len(sub_pool.v_buffer) == 0:
-        raise NotImplementedError(
+    if not len(sub_pool.k_buffer) or not len(sub_pool.v_buffer):
+        raise ValueError(
             "kv-canary: HybridLinearKVPool has no full-attention layers on this rank"
         )
 
-    num_slots = int(sub_pool.k_buffer[0].shape[0])
-    k_head = alloc_canary_buf(num_slots=num_slots, device=device)
-    k_tail = alloc_canary_buf(num_slots=num_slots, device=device)
-    v_head = alloc_canary_buf(num_slots=num_slots, device=device)
-    v_tail = alloc_canary_buf(num_slots=num_slots, device=device)
-
-    group = CanaryBufferGroup(
-        kind=PoolKind.FULL,
-        k_head=k_head,
-        k_tail=k_tail,
-        v_head=v_head,
-        v_tail=v_tail,
-        real_kv_sources_k=make_row_source(
-            layer_buffer=sub_pool.k_buffer[0], read_bytes=read_bytes
-        ),
-        real_kv_sources_v=make_row_source(
-            layer_buffer=sub_pool.v_buffer[0], read_bytes=read_bytes
-        ),
-        swa_index_lut=None,
-        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
-    )
-    patch_buf_info_method(
-        pool,
-        method_name="get_contiguous_buf_infos",
-        group=group,
-        has_v_half=True,
-        page_size=pool.page_size,
-    )
-    if hasattr(pool, "get_kv_layer_ids"):
-        patch_kv_layer_ids_method(
-            pool,
-            method_name="get_kv_layer_ids",
-            has_v_half=True,
+    k_buffer = sub_pool.k_buffer[0]
+    v_buffer = sub_pool.v_buffer[0]
+    # Some platform pools inherit the NHD label but store paged tensors.
+    if (
+        sub_pool.kv_cache_layout != "nhd"
+        or k_buffer.ndim != 3
+        or v_buffer.ndim != 3
+        or k_buffer.shape[0] != v_buffer.shape[0]
+    ):
+        raise ValueError(
+            "kv-canary: HybridLinearKVPool requires NHD full-attention buffers "
+            f"with matching token capacity, got layout={sub_pool.kv_cache_layout!r}, "
+            f"K shape={tuple(k_buffer.shape)}, V shape={tuple(v_buffer.shape)}"
         )
-    return (group,)
+
+    return (
+        make_mha_canary_group(
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            device=device,
+            read_bytes=read_bytes,
+            kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+        ),
+    )
