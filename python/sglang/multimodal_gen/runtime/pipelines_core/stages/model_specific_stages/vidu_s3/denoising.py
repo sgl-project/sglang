@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+from dataclasses import replace
+
+import torch
+
+from sglang.multimodal_gen.runtime.distributed import get_replica_group
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    ComponentUse,
+)
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.requests import (
+    ViduS3AvatarBackboneRequest,
+    ViduS3AvatarRefinerRequest,
+    ViduS3EditingBackboneRequest,
+    ViduS3EditingRefinerRequest,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+
+
+class ViduS3BackboneStage(PipelineStage):
+    def __init__(self, model, avatar):
+        super().__init__()
+        self.model, self.avatar = model, avatar
+
+    def component_uses(self, server_args, stage_name=None):
+        return [
+            ComponentUse(
+                self._component_stage_name(stage_name),
+                "transformer",
+                allow_prefetch=False,
+                release_after_use=True,
+            )
+        ]
+
+    def forward(self, batch, server_args):
+        extra = batch.extra
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        if self.avatar:
+            duration = (extra["valid_frames"] - 1) / 24
+            req = ViduS3AvatarBackboneRequest(
+                resolution=(batch.height // 2, batch.width // 2),
+                duration=duration,
+                seed=seed,
+                cond_video_latent=batch.latents,
+                audio_ref=extra["audio_ref"],
+                speech_cond=extra.pop("speech_cond"),
+            )
+            chunks = 1 + round(duration * 2)
+        else:
+            req = ViduS3EditingBackboneRequest(
+                source_latent=batch.latents,
+                reference_latents=tuple(extra.pop("reference_latents")),
+                seed=seed,
+            )
+            chunks = batch.latents.size(2)
+        outputs = []
+        intervals = extra["caption_intervals"]
+        last = None
+        idx = 0
+        with self.use_declared_component(
+            component_name="transformer", module=self.model
+        ):
+            self.model.reset()
+            try:
+                for i in range(chunks):
+                    self.check_cancelled(batch)
+                    t = max(0, i - 1) * 0.5 if self.avatar else 0
+                    while idx + 1 < len(intervals) and intervals[idx + 1][0] <= t:
+                        idx += 1
+                    if not intervals[idx][0] <= t < intervals[idx][1]:
+                        raise ValueError(f"Prompt timeline does not cover {t} seconds")
+                    supply = not self.avatar or idx != last
+                    r = replace(
+                        req,
+                        mode="decode" if i else "prefill",
+                        prompt=batch.prompt_embeds[idx] if supply else None,
+                        prompt_mask=batch.prompt_attention_mask[idx]
+                        if supply
+                        else None,
+                    )
+                    with set_forward_context(i, None, batch, quality=batch.quality):
+                        outputs.append(
+                            self.model.infer(
+                                r, on_step=lambda: self.check_cancelled(batch)
+                            )
+                        )
+                    last = idx
+            finally:
+                self.model.reset()
+        extra["windows"] = (
+            [torch.cat(outputs[:2], dim=2), *outputs[2:]] if self.avatar else outputs
+        )
+        return batch
+
+
+class ViduS3RefineDecodeStage(PipelineStage):
+    def __init__(self, model, vae, avatar):
+        super().__init__()
+        self.model, self.vae, self.avatar = model, vae, avatar
+
+    def component_uses(self, server_args, stage_name=None):
+        stage = self._component_stage_name(stage_name)
+        return [
+            ComponentUse(stage, "transformer_2", allow_prefetch=False),
+            ComponentUse(stage, "vae"),
+        ]
+
+    def forward(self, batch, server_args):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
+            EncodeWhileDecoding,
+            streamed_video_output_path,
+        )
+
+        from .presentation import marked_video
+
+        extra = batch.extra
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        windows = extra.pop("windows")
+        reference = extra.pop("reference_latents")[0] if self.avatar else None
+        output_rank = get_replica_group().rank_in_group == 0
+        batch.num_frames = extra["valid_frames"]
+        path = streamed_video_output_path(batch, server_args, 1)
+        audio = extra.get("soundtrack")
+        writer = (
+            EncodeWhileDecoding(
+                path,
+                batch,
+                audio=audio,
+                audio_sample_rate=48000 if self.avatar else None,
+            )
+            if path
+            else None
+        )
+        runs = []
+        remaining = batch.num_frames
+        start = 0
+        with self.use_declared_component(
+            component_name="transformer_2", module=self.model
+        ):
+            manager = self._component_residency_manager
+            if manager is not None:
+                manager.ensure_ready(
+                    self._declared_component_use(component_name="vae"), module=self.vae
+                )
+            self.model.reset()
+            self.vae.decoder.reset_causal_decode_state()
+            try:
+                for i, lr in enumerate(windows):
+                    self.check_cancelled(batch)
+                    if self.avatar:
+                        a = 8 + 25 * i
+                        req = ViduS3AvatarRefinerRequest(
+                            lr,
+                            extra["audio_ref"][..., a : a + 25],
+                            reference,
+                            start,
+                            seed,
+                        )
+                    else:
+                        req = ViduS3EditingRefinerRequest(lr, reference, start, seed)
+                    with set_forward_context(i, None, batch, quality=batch.quality):
+                        z = self.model.infer(req)
+                    frames = self.vae.decode_chunk(z)
+                    if i + 1 < len(windows):
+                        reference = self.vae.encode(frames[:, :, -1:], image=True)
+                    if output_rank and remaining:
+                        run = marked_video(frames[:, :, :remaining])
+                        if writer is not None:
+                            writer(run)
+                        runs.append(run.cpu())
+                        remaining -= run.size(2)
+                    start += lr.size(2)
+            except BaseException:
+                if writer is not None:
+                    writer.abort()
+                raise
+            finally:
+                self.vae.decoder.reset_causal_decode_state()
+                self.model.reset()
+        paths = writer.finish() if writer is not None else None
+        return OutputBatch(
+            output=torch.cat(runs, 2) if output_rank and paths is None else None,
+            output_file_paths=paths,
+            audio=extra["soundtrack"][None] if self.avatar else None,
+            audio_sample_rate=48000 if self.avatar else None,
+            fps=24,
+            metrics=batch.metrics,
+        )

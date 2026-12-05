@@ -1749,6 +1749,7 @@ FILE_SUITES = {
     ],
     "1-gpu-b200": [
         "test_server_b200.py",
+        "../single_test_file/test_vidu_s3_offline.py",
     ],
     "4-gpu-h100": [
         "test_server_4_gpu_h100.py",

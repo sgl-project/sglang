@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Wan2.2 encoder and EMA LightVAE decoder used by Vidu S3."""
+
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+
+from sglang.multimodal_gen.configs.models.vaes.base import (
+    VAEConfig,
+    is_spatial_shard_parallel_decode_mode,
+)
+from sglang.multimodal_gen.configs.models.vaes.vidu_s3 import ViduS3VAEArchConfig
+from sglang.multimodal_gen.configs.models.vaes.wanvae import WanVAEConfig
+from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
+    load_vidu_s3_vae_weights,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseOffloadableModuleMixin,
+)
+from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
+
+
+class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["encoder.encoder.down_blocks", "decoder.decoder.up_blocks"]
+    layerwise_offload_dit_group_enabled = False
+
+    def __init__(
+        self,
+        teacher: Path,
+        student: Path,
+        group,
+        config: VAEConfig | None = None,
+        *,
+        encode_dtype: torch.dtype = torch.bfloat16,
+        decode_dtype: torch.dtype | None = None,
+    ):
+        super().__init__()
+        self.group = group
+        config = config or VAEConfig()
+        self.use_tiling = config.use_tiling
+        self.tile_decode = (
+            config.use_parallel_decode
+            and not is_spatial_shard_parallel_decode_mode(config.parallel_decode_mode)
+        )
+        state = load_vidu_s3_vae_weights(teacher, student)
+        unused = set(state)
+        arch = ViduS3VAEArchConfig()
+        # Feedback encoding between chunks must not clear the decoder's causal cache.
+        for side, dtype in (
+            ("encoder", encode_dtype),
+            ("decoder", decode_dtype or encode_dtype),
+        ):
+            cfg = WanVAEConfig(
+                arch_config=arch,
+                load_encoder=side == "encoder",
+                load_decoder=side == "decoder",
+                use_parallel_encode=False,
+                use_parallel_decode=side == "decoder"
+                and config.use_parallel_decode
+                and not self.tile_decode,
+                parallel_decode_mode=config.parallel_decode_mode,
+            )
+            with torch.device("meta"):
+                model = AutoencoderKLWan(cfg)
+            weights = {name: state[name].to(dtype) for name in model.state_dict()}
+            model.load_state_dict(weights, strict=True, assign=True)
+            unused.difference_update(weights)
+            setattr(self, side, model.eval().requires_grad_(False))
+            mean = torch.tensor(arch.latents_mean, dtype=dtype).view(
+                1, arch.z_dim, 1, 1, 1
+            )
+            std = torch.tensor(arch.latents_std, dtype=dtype).view_as(mean)
+            self.register_buffer(f"{side}_mean", mean, persistent=False)
+            self.register_buffer(f"{side}_inv_std", 1 / std, persistent=False)
+        if unused:
+            raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
+
+    def _encode_tile(self, pixels):
+        posterior = self.encoder.encode(pixels.contiguous())
+        return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
+
+    def _encode_tiles(self, pixels):
+        rows = [
+            [
+                self._encode_tile(pixels[..., y : y + 256, x : x + 256])
+                for x in range(0, pixels.size(-1), 192)
+            ]
+            for y in range(0, pixels.size(-2), 192)
+        ]
+        for i, row in enumerate(rows):
+            for j, tile in enumerate(row):
+                for dim, previous in (
+                    (-2, rows[i - 1][j] if i else None),
+                    (-1, row[j - 1] if j else None),
+                ):
+                    if previous is None:
+                        continue
+                    overlap = min(4, tile.size(dim), previous.size(dim))
+                    shape = [1] * tile.ndim
+                    shape[dim] = overlap
+                    w = torch.linspace(
+                        0, 1, overlap, device=tile.device, dtype=tile.dtype
+                    ).view(shape)
+                    head = tile.narrow(dim, 0, overlap)
+                    head.copy_(
+                        previous.narrow(dim, previous.size(dim) - overlap, overlap)
+                        * (1 - w)
+                        + head * w
+                    )
+        return torch.cat(
+            [torch.cat([tile[..., :12, :12] for tile in row], dim=-1) for row in rows],
+            dim=-2,
+        )
+
+    def encode(self, pixels, *, image=False):
+        pixels = pixels.to(self.encoder_mean)
+        rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
+        h, w = pixels.shape[-2:]
+        pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
+        axis = -1 if pad_w <= pad_h else -2
+        pad = min(pad_h, pad_w)
+        original = pixels.size(axis) // 16
+        pixels = F.pad(
+            pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad)
+        )
+        width = pixels.size(axis) // (16 * size)
+        start = rank * width
+        left = min(max(start - 1, 0), max(0, width * size - width - 2))
+        end = min(left + width + 2, width * size)
+        local = pixels.narrow(axis, left * 16, (end - left) * 16)
+        if not self.use_tiling or (
+            image and local.size(-2) * local.size(-1) <= 1376 * 224
+        ):
+            z = self._encode_tile(local)
+        else:
+            z = self._encode_tiles(local)
+        z = z.narrow(axis, start - left, width).contiguous()
+        parts = [torch.empty_like(z) for _ in range(size)]
+        dist.all_gather(parts, z, group=self.group)
+        return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
+
+    def decode_chunk(self, z):
+        rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
+        axis = -2 if z.size(-2) >= z.size(-1) else -1
+        total = z.size(axis)
+        if not self.tile_decode or size == 1 or total < size:
+            return self.decoder.causal_decode(
+                z.to(self.decoder_mean) / self.decoder_inv_std + self.decoder_mean
+            )
+        halo = 4
+        if size >= 3 and total - 2 * halo >= size:
+            base, rem = divmod(total - 2 * halo, size)
+            widths = [base] * size
+            widths[0] += halo
+            widths[-1] += halo
+            for i in range(rem):
+                widths[1 + i % (size - 2)] += 1
+        else:
+            base, rem = divmod(total, size)
+            widths = [base + int(i < rem) for i in range(size)]
+        start = sum(widths[:rank])
+        left = max(0, start - halo)
+        end = min(total, start + widths[rank] + halo)
+        local = (
+            z.narrow(axis, left, end - left).to(self.decoder_mean)
+            / self.decoder_inv_std
+            + self.decoder_mean
+        )
+        pixels = self.decoder.causal_decode(local)
+        pixels = pixels.narrow(
+            axis, (start - left) * 16, widths[rank] * 16
+        ).contiguous()
+        pad = (max(widths) - widths[rank]) * 16
+        padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
+        parts = [torch.empty_like(padded) for _ in widths]
+        dist.all_gather(parts, padded, group=self.group)
+        return torch.cat(
+            [part.narrow(axis, 0, width * 16) for part, width in zip(parts, widths)],
+            dim=axis,
+        )

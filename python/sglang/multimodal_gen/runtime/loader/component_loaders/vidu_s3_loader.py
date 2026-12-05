@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+from pathlib import Path
+
+import torch
+from huggingface_hub import hf_hub_download
+from transformers import AutoConfig
+
+from sglang.multimodal_gen.runtime.distributed import (
+    get_decode_parallel_group_coordinator,
+    get_local_torch_device,
+    get_replica_group,
+    get_sp_group,
+    get_tp_group,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    ComponentLoader,
+)
+
+
+class ViduS3TransformerLoader(ComponentLoader):
+    expected_library = "diffusers"
+
+    def load_customized(self, component_model_path, server_args, component_name):
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_backbone import (
+            ViduS3DenseBackbone,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_refiner import (
+            ViduS3DenseRefiner,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.moe_backbone import (
+            ViduS3MoEBackbone,
+        )
+
+        task, variant = server_args.model_variant.split("-")
+        kwargs = {
+            "path": component_model_path,
+            "task": task,
+            "device": get_local_torch_device(),
+        }
+        group = get_replica_group().device_group
+        if variant == "mini":
+            group = get_sp_group().device_group
+            kwargs["tp_group"] = (
+                get_tp_group() if get_tp_group().world_size > 1 else None
+            )
+        if component_name == "transformer_2":
+            return ViduS3DenseRefiner(**kwargs, cp_group=group)
+        if variant == "mini":
+            return ViduS3DenseBackbone(**kwargs, cp_group=group)
+        return ViduS3MoEBackbone(**kwargs, tp_group=group)
+
+
+class ViduS3VAELoader(ComponentLoader):
+    expected_library = "diffusers"
+
+    def load_customized(self, component_model_path, server_args, component_name):
+        from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import ViduS3VideoCodec
+        from sglang.multimodal_gen.runtime.utils.precision_types import (
+            PRECISION_TO_TYPE,
+        )
+
+        config = server_args.pipeline_config
+        root = Path(component_model_path)
+        filename = "Wan2.2_VAE.pth"
+        teacher = root / "local/video_vae" / filename
+        if not teacher.is_file():
+            teacher = Path(hf_hub_download("Wan-AI/Wan2.2-TI2V-5B", filename))
+        return ViduS3VideoCodec(
+            teacher,
+            root / "lightvae/decoder.safetensors",
+            get_decode_parallel_group_coordinator().device_group,
+            config.vae_config,
+            encode_dtype=PRECISION_TO_TYPE[config.vae_precision],
+            decode_dtype=PRECISION_TO_TYPE[
+                config.vae_decode_precision or config.vae_precision
+            ],
+        )
+
+
+class ViduS3TextLoader(ComponentLoader):
+    expected_library = "transformers"
+
+    def load_customized(self, component_model_path, server_args, component_name):
+        from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_text import (
+            ViduS3TextEncoder,
+        )
+
+        fold = server_args.encoder_parallel == "fold" and server_args.num_gpus > 1
+        self._native_load_manages_placement = (
+            not fold and server_args.explicit_residency_mode(component_name) is None
+        )
+        config = AutoConfig.from_pretrained(component_model_path)
+        config.is_encoder_decoder = False
+        model = ViduS3TextEncoder.from_pretrained(
+            component_model_path,
+            config=config,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+        )
+        if fold:
+            model.shard_projections(get_replica_group())
+        return model
+
+
+class ViduS3AudioLoader(ComponentLoader):
+    expected_library = ("diffusers", "transformers")
+
+    def load_customized(self, component_model_path, server_args, component_name):
+        self._native_load_manages_placement = (
+            server_args.explicit_residency_mode(component_name) is None
+        )
+        if component_name == "audio_vae":
+            from sglang.multimodal_gen.runtime.models.vaes.vidu_s3_audio.dac import (
+                DacAudioVAE,
+            )
+
+            model = DacAudioVAE(component_model_path, device="cpu", dtype="fp32")
+        else:
+            from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_speech import (
+                Wav2Vec2Encoder,
+            )
+
+            model = Wav2Vec2Encoder(component_model_path, device="cpu", dtype="bf16")
+        return model

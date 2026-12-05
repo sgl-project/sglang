@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Vidu S3 engine/pipeline.py.
+from __future__ import annotations
+
+import itertools
+from collections.abc import Sequence
+
+import torch
+import torch.nn.functional as F
+
+_HEAD_SECONDS = 1 / 6
+_AUDIO_SAMPLE_RATE = 48000
+_CHUNK_SAMPLES = 24000
+_CHUNK_TOKENS = 25
+_AUDIO_LATENT_CHANNELS = 64
+
+
+def _fit_audio(audio: torch.Tensor, duration: float) -> torch.Tensor:
+    """Trim/pad source audio to whole 0.5 s chunks covering ``duration``."""
+    if audio.ndim != 3 or audio.shape[0] != 1:
+        raise ValueError(f"audio must be [1, C, T], got {tuple(audio.shape)}")
+    if audio.shape[1] == 1:
+        audio = audio.repeat(1, 2, 1)
+    elif audio.shape[1] > 2:
+        audio = audio[:, :2]
+    target = max(1, int(duration * _AUDIO_SAMPLE_RATE))
+    target = -(-target // _CHUNK_SAMPLES) * _CHUNK_SAMPLES
+    audio = audio.clamp(-1, 1)[..., :target]
+    return F.pad(audio, (0, max(0, target - audio.shape[-1])))
+
+
+def _encode_audio_chunks(
+    audio_vae,
+    waveform: torch.Tensor,
+    token_boundaries: Sequence[int],
+    *,
+    overlap_tokens: int = 0,
+) -> torch.Tensor:
+    """Encode token intervals independently, cropping any added overlap context."""
+    stride = audio_vae.downsampling_ratio
+    pieces = []
+    for start, stop in itertools.pairwise(token_boundaries):
+        left = max(0, (start - overlap_tokens) * stride)
+        right = min(waveform.shape[-1], (stop + overlap_tokens) * stride)
+        latent = audio_vae.encode(waveform[..., left:right])
+        drop = start - left // stride
+        pieces.append(latent[..., drop : drop + stop - start])
+    return torch.cat(pieces, dim=2)
+
+
+def _build_avatar_audio(
+    audio: torch.Tensor,
+    duration: float,
+    audio_vae,
+    wav2vec,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build ``[1, 832, 8 + 50 * duration]`` avatar audio conditioning (fp32)."""
+    if abs(duration * 2 - round(duration * 2)) > 1e-6:
+        raise ValueError("avatar audio requires duration in 0.5 s steps")
+    if (audio_vae.sample_rate, audio_vae.downsampling_ratio) != (48000, 960):
+        raise ValueError("avatar audio requires the 48 kHz / 960 DAC grid")
+    body = _fit_audio(audio, duration)
+    head = body.new_zeros(1, body.shape[1], round(_AUDIO_SAMPLE_RATE * _HEAD_SECONDS))
+    boundaries = range(
+        0, body.shape[-1] // audio_vae.downsampling_ratio + 1, _CHUNK_TOKENS
+    )
+    latents = torch.cat(
+        [
+            audio_vae.encode(head),
+            _encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5),
+        ],
+        dim=2,
+    )
+    speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
+    if latents.shape[-1] != speech.shape[-1]:
+        raise ValueError(
+            f"audio condition length mismatch: {latents.shape[-1]} != {speech.shape[-1]}"
+        )
+    return torch.cat([latents.to(device), speech.to(device)], dim=1)

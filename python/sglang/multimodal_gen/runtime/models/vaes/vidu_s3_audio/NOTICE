@@ -1,0 +1,24 @@
+Vidu S3 Audio VAE
+
+Code and architecture
+---------------------
+The encoder/decoder architecture and portions of the implementation are based
+on Descript Audio Codec (DAC):
+https://github.com/descriptinc/descript-audio-codec
+
+DAC-derived code: Copyright (c) 2023-present, Descript.
+Licensed under the MIT License reproduced in LICENSE.DAC-MIT. Retain the
+upstream copyright and permission notice when distributing copies or
+substantial portions of that code.
+
+Original code and modifications: Copyright (c) 2026 Shengshu Vidu S team.
+Licensed under the MIT License; see LICENSE.
+The custom audio VAE uses 48 kHz stereo audio, 64-dimensional latents and a
+downsampling ratio of 960, with custom projection and latent normalization.
+
+Model weights
+-------------
+The model weights were trained from scratch by Shengshu Vidu S team. No
+upstream DAC pretrained weights were used for initialization or fine-tuning.
+Copyright (c) 2026 Shengshu Vidu S team.
+The model weights are licensed under the MIT License; see LICENSE.

@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Vidu S3 (transformer/modules/quantized.py).
+"""Final inference weight formats. These layers never quantize or repack weights."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
+
+
+class Int8Linear(nn.Module):
+    """Groupwise W8A8 with [out_features, in_features / group_size] FP32 scales."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        group_size: int = 64,
+        bias: bool = False,
+        dtype: torch.dtype | None = None,
+    ):
+        super().__init__()
+        if (
+            in_features <= 0
+            or out_features <= 0
+            or group_size <= 0
+            or in_features % group_size
+        ):
+            raise ValueError(
+                "INT8 dimensions must be positive and in_features divisible by group_size"
+            )
+        self.register_buffer(
+            "weight", torch.empty(out_features, in_features, dtype=torch.int8)
+        )
+        self.register_buffer(
+            "weight_scale",
+            torch.empty(out_features, in_features // group_size, dtype=torch.float32),
+        )
+        self.bias = (
+            nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_linear
+
+        out = int8_linear(x, self.weight, self.weight_scale)
+        return out if self.bias is None else out + self.bias
+
+
+class W4A8Linear(nn.Module):
+    """Sign-magnitude W4, G16 integer scales, per-channel scale and input smoothing.
+
+    Each K128 block stores its first 64 columns in low nibbles and the next
+    64 columns in high nibbles. The input dimension is padded to 128 in storage.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        bias: bool = False,
+        dtype: torch.dtype | None = None,
+    ):
+        super().__init__()
+        if in_features <= 0 or out_features <= 0:
+            raise ValueError("W4A8 dimensions must be positive")
+        self.in_features = in_features
+        padded = (in_features + 127) // 128 * 128
+        self.register_buffer(
+            "weight", torch.empty(out_features, padded // 2, dtype=torch.uint8)
+        )
+        self.register_buffer(
+            "group_scale", torch.empty(out_features, padded // 16, dtype=torch.uint8)
+        )
+        self.register_buffer(
+            "channel_scale", torch.empty(out_features, dtype=torch.float32)
+        )
+        self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
+        self.bias = (
+            nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_linear
+
+        if x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"Expected {self.in_features} input channels, got {x.shape[-1]}"
+            )
+        out = w4a8_linear(
+            x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth
+        )
+        return out if self.bias is None else out + self.bias
+
+
+class GroupedW4A8Linear(nn.Module):
+    """Complete expert matrices with a leading expert axis in the final state dict."""
+
+    def __init__(self, num_experts: int, in_features: int, out_features: int):
+        super().__init__()
+        if min(num_experts, in_features, out_features) <= 0:
+            raise ValueError("Grouped W4A8 dimensions must be positive")
+        self.in_features = in_features
+        padded = (in_features + 127) // 128 * 128
+        self.register_buffer(
+            "weight",
+            torch.empty(num_experts, out_features, padded // 2, dtype=torch.uint8),
+        )
+        self.register_buffer(
+            "group_scale",
+            torch.empty(num_experts, out_features, padded // 16, dtype=torch.uint8),
+        )
+        self.register_buffer(
+            "channel_scale", torch.empty(num_experts, out_features, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "inv_smooth", torch.empty(num_experts, padded, dtype=torch.float32)
+        )
+
+    def forward(self, x: Tensor, routing, *, gather: bool = False) -> Tensor:
+        from sglang.kernels.ops.moe.vidu_s3_moe import grouped_w4a8_linear
+
+        if x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"Expected {self.in_features} input channels, got {x.shape[-1]}"
+            )
+        return grouped_w4a8_linear(
+            x,
+            self.weight,
+            self.group_scale,
+            self.channel_scale,
+            self.inv_smooth,
+            routing,
+            gather=gather,
+        )

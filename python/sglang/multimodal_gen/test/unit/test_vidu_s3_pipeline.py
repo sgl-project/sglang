@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan_Animate_2_14B_Config
+from sglang.multimodal_gen.configs.sample.vidu_s3 import ViduS3SamplingParams
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.registry import (
+    get_model_info,
+    is_registered_diffusion_model_path,
+)
+from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+    RequestCancelledError,
+)
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_backbone import (
+    ViduS3DenseBackbone,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
+    denoising,
+)
+
+
+def test_native_root_without_diffusers_metadata(tmp_path):
+    (tmp_path / "refiner").mkdir()
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    info = get_model_info(str(tmp_path))
+    assert info.pipeline_cls.pipeline_name == "ViduS3Pipeline"
+    assert info.sampling_param_cls is ViduS3SamplingParams
+    assert info.pipeline_config_cls is ViduS3PipelineConfig
+
+
+@pytest.mark.parametrize(
+    ("variant", "mode", "resolutions"),
+    [
+        ("editing-mini", "server", None),
+        ("avatar-mini", "server", None),
+        ("editing-mini", "request", ["128x128"]),
+    ],
+)
+def test_synthetic_warmup_rejected_before_building_request(variant, mode, resolutions):
+    """Synthetic startup requests lack the task media and caption segments."""
+    args = SimpleNamespace(
+        model_variant=variant,
+        warmup_mode=mode,
+        warmup_resolutions=resolutions,
+        nnodes=1,
+        dp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
+        ring_degree=1,
+        encoder_parallel=None,
+        num_gpus=1,
+    )
+    config = ViduS3PipelineConfig()
+    with pytest.raises(ValueError, match="--warmup-mode off"):
+        config.validate_server_args(args)
+    args.warmup_mode = "off"
+    args.warmup_resolutions = None
+    config.validate_server_args(args)
+
+
+def test_vidu_repo_requires_the_publisher_id():
+    assert is_registered_diffusion_model_path("GensPI/Vidu-S3")
+    assert not is_registered_diffusion_model_path("other/Vidu-S3")
+    assert not is_registered_diffusion_model_path("other/my-vidu-s3-adapter")
+
+
+@pytest.mark.parametrize("directory", ["vidu-s3", "ViduS3Pipeline"])
+def test_wan_snapshot_with_vidu_directory_name_selects_wan(
+    tmp_path, monkeypatch, directory
+):
+    snapshot = tmp_path / directory
+    (snapshot / "transformer").mkdir(parents=True)
+    (snapshot / "vae").mkdir()
+    (snapshot / "model_index.json").write_text(
+        json.dumps(
+            {"_class_name": "WanAnimate2Pipeline", "_diffusers_version": "0.40.0"}
+        )
+    )
+    monkeypatch.chdir(tmp_path)
+    info = get_model_info(directory)
+    assert info.pipeline_cls.pipeline_name == "WanAnimate2Pipeline"
+    assert info.pipeline_config_cls is Wan_Animate_2_14B_Config
+
+
+@pytest.mark.parametrize("refs", [[], ["one", "two", "three"]])
+def test_editing_requires_one_or_two_references(refs):
+    params = ViduS3SamplingParams(video_path="source.mp4", reference_images=refs)
+    with pytest.raises(ValueError, match="one or two"):
+        params._validate_with_pipeline_config(ViduS3PipelineConfig())
+
+
+def test_avatar_half_second_grid():
+    config = ViduS3PipelineConfig(task_type=ModelTaskType.S2V)
+    params = ViduS3SamplingParams(
+        image_path="portrait.png", audio_path="speech.wav", num_frames=48
+    )
+    with pytest.raises(ValueError, match="frames"):
+        params._validate_with_pipeline_config(config)
+    params.num_frames = 49
+    params._validate_with_pipeline_config(config)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "error"),
+    [
+        ({"width": 640, "height": 900}, "multiples of 32"),
+        ({"video_path": ["first.mp4", "second.mp4"]}, "one source video"),
+        ({"save_output": True, "output_file_name": "output.png"}, "MP4"),
+    ],
+)
+def test_rejects_invalid_editing_inputs_before_scheduling(inputs, error):
+    kwargs = {"video_path": "source.mp4", "reference_images": ["reference.png"]}
+    params = ViduS3SamplingParams(**(kwargs | inputs))
+    with pytest.raises(ValueError, match=error):
+        params._validate_with_pipeline_config(ViduS3PipelineConfig())
+
+
+def test_refiner_receives_previous_unmarked_frame(monkeypatch):
+    monkeypatch.setattr(
+        denoising, "get_replica_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages import (
+        encode_while_decoding,
+    )
+
+    monkeypatch.setattr(
+        encode_while_decoding, "streamed_video_output_path", lambda *args: None
+    )
+
+    class Refiner:
+        def reset(self):
+            pass
+
+        def infer(self, request):
+            if request.latent_start == 0:
+                assert request.reference_latent is None
+            else:
+                torch.testing.assert_close(
+                    request.reference_latent, torch.full((1, 3, 1, 128, 128), -0.5)
+                )
+            return request.video_latent
+
+    class Codec:
+        decoder = SimpleNamespace(reset_causal_decode_state=lambda: None)
+
+        def decode_chunk(self, z):
+            return z
+
+        def encode(self, x, *, image):
+            return x.clone()
+
+    refiner = Refiner()
+    stage = denoising.ViduS3RefineDecodeStage(refiner, Codec(), False)
+    req = SimpleNamespace(
+        seed=5,
+        quality="exact",
+        metrics=None,
+        extra={
+            "valid_frames": 3,
+            "windows": [
+                torch.full((1, 3, 1, 128, 128), -0.5),
+                torch.full((1, 3, 4, 128, 128), 1.0),
+            ],
+        },
+    )
+    monkeypatch.setattr(stage, "check_cancelled", lambda batch: None)
+    output = stage.forward(req, None)
+    assert output.output.shape == (1, 3, 3, 128, 128)
+    assert output.output[0, 0, 0, 0, 0] == 0.25
+    assert output.output[0, 0, 2, 0, 0] == 1
+
+
+def test_cancel_between_editing_steps():
+    evaluated = []
+
+    def editing_step(video, source, step, pos, cache, **kwargs):
+        evaluated.append(step)
+        return torch.zeros_like(video), ()
+
+    def cancel():
+        raise RequestCancelledError(["editing"])
+
+    model = SimpleNamespace(
+        timesteps=(0.0, 0.75, 1.0), dtype=torch.float32, editing_step=editing_step
+    )
+    with pytest.raises(RequestCancelledError):
+        ViduS3DenseBackbone.editing_denoise(
+            model, torch.zeros(1), None, None, (), cache_sink=False, on_step=cancel
+        )
+    assert evaluated == [2]

@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+from dataclasses import dataclass, field
+
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
+
+
+@dataclass
+class ViduS3SamplingParams(SamplingParams):
+    fps: int = 24
+    num_frames: int = 49
+    guidance_scale: float = 1.0
+    adjust_frames: bool = False
+    negative_prompt: str | None = None
+    reference_images: list[str] = field(default_factory=list)
+
+    @classmethod
+    def video_request_extra_fields(cls):
+        return frozenset({"audio_path", "reference_images"})
+
+    @classmethod
+    def lower_video_request_kwargs(cls, request, kwargs):
+        # The generic video endpoint derives frames from a default four seconds.
+        # Editing uses the whole source by default; Avatar counts its portrait.
+        if request.fps is None:
+            kwargs.pop("fps", None)
+        if request.num_frames is None:
+            if "seconds" in request.model_fields_set and request.seconds is not None:
+                kwargs["num_frames"] = request.seconds * (request.fps or 24) + int(
+                    bool(kwargs.get("audio_path"))
+                )
+            else:
+                kwargs.pop("num_frames", None)
+        return kwargs
+
+    def prepare_video_request_for_queue(self, req):
+        from pathlib import Path
+
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.media import (
+            image_size,
+            probe_source,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.timeline import (
+            parse_prompt_timeline,
+        )
+
+        avatar = self.task_type == ModelTaskType.S2V
+        duration = (self.num_frames - 1) / 24 if avatar else None
+        segments = parse_prompt_timeline(req.prompt, duration)
+        if not avatar and len(segments) != 1:
+            raise ValueError("Editing requires one static prompt")
+        if avatar:
+            import soundfile as sf
+
+            try:
+                metadata = sf.info(str(Path(self.audio_path).resolve(strict=True)))
+            except (OSError, RuntimeError) as exc:
+                raise ValueError("Avatar requires a readable local audio file") from exc
+            if metadata.frames < duration * metadata.samplerate:
+                raise ValueError("Driving audio is shorter than requested Avatar video")
+        # Saved outputs provide their exact count during final validation. Only a
+        # memory-only full-clip request needs a complete count before dispatch.
+        probe_limit = 1 if self.save_output else None
+        if "num_frames" in req.extra.get("explicit_fields", ()):
+            probe_limit = self.num_frames
+        for index, path in enumerate(self.reference_images, start=1):
+            image_size(path, f"Editing reference image {index}")
+        (self.width, self.height), frames = probe_source(
+            self.image_path if avatar else self.video_path,
+            avatar=avatar,
+            frame_limit=probe_limit,
+            requested=(self.width, self.height) if self.width is not None else None,
+        )
+        if not avatar and probe_limit is None:
+            self.num_frames = frames
+        req.extra["vidu_caption_segments"] = segments
+
+    def validate_video_final_outputs(self, output_paths, req):
+        import av
+
+        with av.open(output_paths[0]) as container:
+            video = container.streams.video[0]
+            audio = container.streams.audio
+            avatar = self.task_type == ModelTaskType.S2V
+            if (video.width, video.height) != (
+                self.width,
+                self.height,
+            ) or video.average_rate != 24:
+                raise ValueError("Unexpected Vidu S3 output canvas or frame rate")
+            if len(audio) != int(avatar) or (
+                avatar and (audio[0].rate, audio[0].channels) != (48000, 2)
+            ):
+                raise ValueError("Unexpected Vidu S3 output audio streams")
+            exact_duration = avatar or "num_frames" in req.extra.get(
+                "explicit_fields", ()
+            )
+            if video.frames < 1 or (exact_duration and video.frames != self.num_frames):
+                raise ValueError("Unexpected Vidu S3 output duration")
+            if avatar:
+                track = audio[0]
+                # MP4 edit lists and AAC padding can round a track by one AAC frame.
+                tolerance = 1024 / track.rate
+                if track.duration is None or track.start_time is None:
+                    raise ValueError(
+                        "Missing Vidu S3 output audio duration or start time"
+                    )
+                audio_start = track.start_time * track.time_base
+                audio_end = audio_start + track.duration * track.time_base
+                video_start = (video.start_time or 0) * video.time_base
+                if (
+                    abs(audio_start - video_start) > tolerance
+                    or abs(audio_end - video_start - video.frames / 24) > tolerance
+                ):
+                    raise ValueError(
+                        "Unexpected Vidu S3 output audio duration or start time"
+                    )
+            if not exact_duration:
+                self.num_frames = video.frames
+            return {
+                "size": f"{video.width}x{video.height}",
+                "seconds": f"{video.frames / 24:g}",
+            }
+
+    def _adjust(self, server_args):
+        config = server_args.pipeline_config
+        if config.task_type == ModelTaskType.V2V and self.image_path:
+            if self.reference_images:
+                raise ValueError("Supply Editing references only once")
+            self.reference_images = (
+                [self.image_path]
+                if isinstance(self.image_path, str)
+                else list(self.image_path)
+            )
+            self.image_path = None
+        steps = 3 if config.task_type == ModelTaskType.S2V else 2
+        if (
+            "num_inference_steps" in getattr(self, "_explicit_fields", ())
+            and self.num_inference_steps != steps
+        ):
+            raise ValueError(f"This Vidu S3 variant uses {steps} denoising steps")
+        self.num_inference_steps = steps
+        super()._adjust(server_args)
+
+    def _validate_with_pipeline_config(self, config):
+        super()._validate_with_pipeline_config(config)
+        if self.enable_frame_interpolation or self.enable_upscaling:
+            raise ValueError(
+                "Vidu S3 uses its built-in refiner and does not support "
+                "--enable-frame-interpolation or --enable-upscaling"
+            )
+        if self.fps != 24 or self.guidance_scale != 1:
+            raise ValueError("Vidu S3 requires 24 fps and guidance_scale=1")
+        if self.num_outputs_per_prompt != 1 or (
+            isinstance(self.seed, list) and len(self.seed) != 1
+        ):
+            raise ValueError("Vidu S3 produces one clip per request")
+        if self.negative_prompt:
+            raise ValueError("Vidu S3 distillation does not use a negative prompt")
+        if (
+            self.save_output
+            and self.output_file_name
+            and not self.output_file_name.endswith(".mp4")
+        ):
+            raise ValueError("Vidu S3 saves video and audio in an MP4 container")
+        if (self.width is None) != (self.height is None):
+            raise ValueError(
+                "Provide both output width and height, or let Vidu S3 infer the aspect ratio"
+            )
+        if self.width is not None and any(
+            value <= 0 or value % 32 for value in (self.width, self.height)
+        ):
+            raise ValueError(
+                "Vidu S3 output dimensions must be positive multiples of 32"
+            )
+        if config.task_type == ModelTaskType.V2V:
+            if isinstance(self.video_path, list) and len(self.video_path) != 1:
+                raise ValueError("Editing takes one source video")
+            if (
+                not isinstance(self.reference_images, list)
+                or not 1 <= len(self.reference_images) <= 2
+                or not all(
+                    isinstance(ref, str) and ref for ref in self.reference_images
+                )
+            ):
+                raise ValueError("Editing requires one or two ordered reference images")
+        elif (
+            self.reference_images
+            or (isinstance(self.image_path, list) and len(self.image_path) != 1)
+            or self.video_path
+            or self.num_frames < 25
+            or (self.num_frames - 1) % 12
+        ):
+            raise ValueError(
+                "Avatar requires portrait, audio and 1+12k frames (k >= 2)"
+            )
