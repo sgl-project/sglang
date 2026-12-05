@@ -21,11 +21,15 @@ build), so this makes a robust per-commit gate on MI35x hardware.
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention import decode_attention as decode_attention_mod
 from sglang.kernels.ops.attention.decode_attention import (
     _LEAN_BLOCK_M,
+    _lean_arch_ok,
     _lean_decode_launch_params,
     decode_attention_fwd,
     decode_attention_fwd_grouped,
@@ -445,6 +449,34 @@ class TestLeanCapturePolicy(CustomTestCase):
             lean_capture_policy(2, 1, batch=32, is_mla=False),
             "heavy TP shard (tiles<4) must never bake under capture",
         )
+
+
+class TestLeanArchGate(CustomTestCase):
+    """Lean Attention must only activate on CDNA3/CDNA4 GPUs (gfx94x/gfx95x)."""
+
+    def test_arch_gate(self):
+        cases = (
+            (True, "gfx942", True),
+            (True, "gfx950", True),
+            (True, "gfx1100", False),
+            (True, "gfx1151", False),
+            (True, "gfx1201", False),
+            (True, "gfx90a", False),
+            (True, None, False),
+            (False, "gfx950", False),
+        )
+        for is_hip, gcn_arch, expected in cases:
+            hip = SimpleNamespace(gcn_arch=gcn_arch) if gcn_arch is not None else None
+            with (
+                self.subTest(is_hip=is_hip, gcn_arch=gcn_arch),
+                patch.object(decode_attention_mod, "_is_hip", is_hip),
+                patch.object(
+                    decode_attention_mod,
+                    "current_arch",
+                    return_value=SimpleNamespace(hip=hip),
+                ),
+            ):
+                self.assertEqual(_lean_arch_ok(), expected)
 
 
 if __name__ == "__main__":
