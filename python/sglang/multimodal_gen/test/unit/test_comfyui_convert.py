@@ -287,6 +287,40 @@ def test_weight_dtype_from_a_primitive_is_disconnected() -> None:
     assert any("input link was removed" in r for r in report.reminders)
 
 
+def test_linked_model_name_overrides_the_saved_loader_widget() -> None:
+    b = _Builder()
+    selector = b.node("PrimitiveNode", [LTX], outputs=["COMBO"])
+    loader = b.node("UNETLoader", [H3, "default"], [("unet_name", "COMBO")], ["MODEL"])
+    loader["inputs"][0]["widget"] = {"name": "unet_name"}
+    b.link(selector, 0, loader, 0)
+    _model_chain(b, loader, ("LoraLoaderModelOnly", ["style.safetensors", 0.8]))
+
+    out, report = convert_workflow(b.wf)
+    assert out == b.wf
+    assert not report.changes
+    assert any("unet_name" in note for note in report.reminders)
+
+
+def test_linked_model_name_on_subgraph_instance_overrides_promoted_widget() -> None:
+    wf = _subgraph_workflow()
+    instance = wf["nodes"][0]
+    instance["inputs"][0]["link"] = 12
+    wf["nodes"].append({
+        "id": 8, "type": "PrimitiveNode", "widgets_values": [LTX],
+        "outputs": [{"name": "COMBO", "type": "COMBO", "links": [12]}],
+    })  # fmt: skip
+    wf["links"].append({
+        "id": 12, "origin_id": 8, "origin_slot": 0,
+        "target_id": instance["id"], "target_slot": 0, "type": "COMBO",
+    })  # fmt: skip
+    wf["state"].update(lastNodeId=8, lastLinkId=12)
+
+    out, report = convert_workflow(wf)
+    assert out == wf
+    assert not report.changes
+    assert any("unet_name" in note for note in report.reminders)
+
+
 def _promoted_dtype_workflow(proxy):
     """The loader subgraph with weight_dtype promoted as well, used twice."""
     wf = _subgraph_workflow()
