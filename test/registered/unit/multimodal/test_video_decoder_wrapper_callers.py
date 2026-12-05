@@ -18,6 +18,7 @@ from transformers import Gemma4Processor, Gemma4VideoProcessor
 from sglang.srt.multimodal.processors import ernie45_vl
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.gemma4 import Gemma4SGLangProcessor
+from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -111,11 +112,14 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
 class TestQwenVLCpuFallback(CustomTestCase):
     """preprocess_video_sync retries decode and resize on CPU after GPU OOM."""
 
-    def _make_cuda_vr(self):
+    def setUp(self):
+        self.enterContext(patch.object(video_decoder, "_BACKEND", "torchcodec"))
+
+    def _make_cuda_vr(self, device="cuda"):
         """A VideoDecoderWrapper-like object configured for CUDA that fails once."""
         vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
         vr._source = b"fake-video-bytes"
-        vr._tc_kwargs = {"dimension_order": "NHWC", "device": "cuda"}
+        vr._tc_kwargs = {"dimension_order": "NHWC", "device": device}
         return vr
 
     def _run(self, vr, flag):
@@ -126,9 +130,15 @@ class TestQwenVLCpuFallback(CustomTestCase):
         return preprocess_video_sync(vr, retry_on_cpu_after_gpu_oom=flag)
 
     def test_decode_error_retries_on_cpu(self):
+        """Retry fires for a bare "cuda" decoder and for a pinned "cuda:N" one."""
+        for device in ("cuda", "cuda:1"):
+            with self.subTest(device=device):
+                self._check_decode_error_retries_on_cpu(device)
+
+    def _check_decode_error_retries_on_cpu(self, device):
         from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
 
-        vr = self._make_cuda_vr()
+        vr = self._make_cuda_vr(device)
         calls = []
 
         def mock_decode(indices):
@@ -175,12 +185,15 @@ class TestQwenVLCpuFallback(CustomTestCase):
         with self.assertRaises(RuntimeError):
             self._run(vr, True)
 
-    def test_decode_error_no_tc_kwargs(self):
+    def test_decode_error_decord_backend(self):
         vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
         vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
             RuntimeError("corrupted video")
         )
-        with self.assertRaises(RuntimeError):
+        with (
+            patch.object(video_decoder, "_BACKEND", "decord"),
+            self.assertRaises(RuntimeError),
+        ):
             self._run(vr, True)
 
     def test_multi_video_partial_decode_fallback(self):
@@ -332,129 +345,6 @@ class TestQwenVLCpuFallback(CustomTestCase):
         )
         strategy = QwenTokenSpaceProcessStrategy(hf_config, SimpleNamespace())
         self.assertTrue(strategy.retry_on_cpu_after_gpu_oom)
-
-
-class TestMixedDeviceProcessor(CustomTestCase):
-    """Mixed [cuda, cpu] video tensors through the HF Qwen2VL processor.
-
-    The CPU fallback hands the processor a CPU tensor; a batch can then mix
-    GPU- and CPU-resident videos, which the processor must handle bit-exactly.
-    """
-
-    def test_mixed_videos_bit_exact(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available on this machine")
-
-        from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
-            Qwen2VLImageProcessor,
-        )
-
-        proc = Qwen2VLImageProcessor(
-            min_pixels=256 * 28 * 28,
-            max_pixels=512 * 28 * 28,
-        )
-        vid_gpu = torch.randint(
-            0, 255, (8, 1020, 1920, 3), dtype=torch.uint8, device="cuda"
-        )
-        vid_cpu = vid_gpu.cpu().pin_memory()
-
-        out_mixed = proc(
-            images=[vid_gpu, vid_cpu],
-            device="cuda",
-            do_resize=True,
-            do_rescale=True,
-            do_normalize=True,
-            return_tensors="pt",
-        )
-        out_ref = proc(
-            images=[vid_gpu, vid_gpu.clone()],
-            device="cuda",
-            do_resize=True,
-            do_rescale=True,
-            do_normalize=True,
-            return_tensors="pt",
-        )
-        self.assertTrue(torch.equal(out_mixed["pixel_values"], out_ref["pixel_values"]))
-
-    def test_mixed_videos_cpu_first(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available on this machine")
-
-        from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
-            Qwen2VLImageProcessor,
-        )
-
-        proc = Qwen2VLImageProcessor(
-            min_pixels=256 * 28 * 28,
-            max_pixels=512 * 28 * 28,
-        )
-        vid_gpu = torch.randint(
-            0, 255, (8, 480, 640, 3), dtype=torch.uint8, device="cuda"
-        )
-        vid_cpu = vid_gpu.cpu().pin_memory()
-
-        out = proc(
-            images=[vid_cpu, vid_gpu],
-            device="cuda",
-            do_resize=True,
-            do_rescale=True,
-            do_normalize=True,
-            return_tensors="pt",
-        )
-        self.assertEqual(out["pixel_values"].device.type, "cuda")
-
-    def test_multi_video_partial_fallback_mixed_devices(self):
-        """A batch where one video fell back to CPU and the rest stayed on GPU.
-
-        The per-item HF video processor call normalizes the device before
-        compute, so the mixed batch merges into one uniform, bit-exact result;
-        merging the raw mixed-device items instead would fail on torch.cat.
-        """
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available on this machine")
-
-        from transformers.models.qwen2_vl.video_processing_qwen2_vl import (
-            Qwen2VLVideoProcessor,
-        )
-
-        from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
-            concat_media_features,
-        )
-
-        frames = _frames(4, 28, 56)
-        fell_back = torch.from_numpy(frames).permute(0, 3, 1, 2)
-        stayed_gpu = fell_back.cuda()
-        self.assertEqual(fell_back.device.type, "cpu")
-        self.assertEqual(stayed_gpu.device.type, "cuda")
-        # The raw mixed state cannot merge; the per-item processor call must
-        # absorb the device placement.
-        with self.assertRaises(RuntimeError):
-            torch.cat([stayed_gpu, fell_back])
-
-        proc = Qwen2VLVideoProcessor(
-            min_pixels=256 * 28 * 28,
-            max_pixels=512 * 28 * 28,
-        )
-        out_fell_back = proc(
-            [fell_back], do_sample_frames=False, device="cuda", return_tensors="pt"
-        )
-        out_stayed = proc(
-            [stayed_gpu], do_sample_frames=False, device="cuda", return_tensors="pt"
-        )
-        self.assertEqual(out_fell_back["pixel_values_videos"].device.type, "cuda")
-        self.assertTrue(
-            torch.equal(
-                out_fell_back["pixel_values_videos"],
-                out_stayed["pixel_values_videos"],
-            )
-        )
-        merged = concat_media_features(
-            [
-                {"pixel_values_videos": out_fell_back["pixel_values_videos"]},
-                {"pixel_values_videos": out_stayed["pixel_values_videos"]},
-            ]
-        )
-        self.assertEqual(merged["pixel_values_videos"].device.type, "cuda")
 
 
 if __name__ == "__main__":

@@ -161,9 +161,7 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
     try:
         return vr.get_frames_as_tensor(indices)
     except RuntimeError as e:
-        if not retry_on_cpu_after_gpu_oom or (
-            getattr(vr, "_tc_kwargs", {}).get("device") != "cuda"
-        ):
+        if not retry_on_cpu_after_gpu_oom or not vr.decodes_on_cuda:
             raise
         logger.warning(
             "CUDA video decoding failed, falling back to CPU. error=%s, frames=%d",
