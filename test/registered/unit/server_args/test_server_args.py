@@ -921,6 +921,10 @@ class TestPrepareServerArgs(CustomTestCase):
                 (PhaseConfig(backend=Backend.DISABLED, bs=[8192, 16384]), 1024),
                 (PhaseConfig(backend=Backend.BREAKABLE, bs=[8192, 16384]), 2048),
                 (PhaseConfig(backend=Backend.BREAKABLE, max_bs=16384), 2048),
+                (
+                    PhaseConfig(backend=Backend.BREAKABLE, bs=[8192], max_bs=16384),
+                    1024,
+                ),
             ):
                 with self.subTest(prefill_cfg=prefill_cfg):
                     declare_resolution(
@@ -944,6 +948,128 @@ class TestPrepareServerArgs(CustomTestCase):
                         validate_mega_moe_token_budget(
                             args, "KimiK31ForConditionalGeneration"
                         )
+
+    def test_megamoe_sp_moe_budget_edge_cases(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            # 1. Qwen3 MoE TP4/DP2: eager decode from max_running_requests must be
+            # bounded when admitting the smaller SP-MoE prefill cap.
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
+                max_running_requests=1024,
+            )
+            declare_resolution(
+                args,
+                "test_qwen3_eager_decode",
+                chunked_prefill_size=256,
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=64)
+                ),
+            )
+            with (
+                cap.override(128),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 256"
+                ),
+            ):
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+            with cap.override(256):
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+            declare_resolution(
+                args,
+                "test_qwen3_prefill_only",
+                disaggregation_mode="prefill",
+            )
+            with cap.override(128):
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+
+            # 2. Unsharded DP layout (disable_attn_tp_gather + DP LM head + dense TP1):
+            # must not divide by attn_tp_size, and ERNIE uses its unsharded layout.
+            unsharded = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
+                disable_attn_tp_gather=True,
+                enable_dp_lm_head=True,
+                moe_dense_tp_size=1,
+                disaggregation_mode="prefill",
+            )
+            declare_resolution(
+                unsharded,
+                "test_unsharded_prefill",
+                chunked_prefill_size=2048,
+            )
+            with (
+                cap.override(1024),
+                self.assertRaisesRegex(ValueError, "required_per_rank=4096"),
+            ):
+                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+            with (
+                cap.override(2048),
+                self.assertRaisesRegex(ValueError, "required_per_rank=4096"),
+            ):
+                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+            with cap.override(4096):
+                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+
+            with (
+                cap.override(1024),
+                self.assertRaisesRegex(ValueError, "required_per_rank=2048"),
+            ):
+                validate_mega_moe_token_budget(unsharded, "Qwen3MoeForCausalLM")
+            with cap.override(2048):
+                validate_mega_moe_token_budget(unsharded, "Qwen3MoeForCausalLM")
+
+            # With gathered buffer enabled, ERNIE shards prefill rows by attn_tp_size.
+            declare_resolution(
+                unsharded,
+                "test_ernie_sharded_prefill",
+                disable_attn_tp_gather=False,
+            )
+            with cap.override(1024):
+                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+
+            # 3. Materialized prefill bs=[1024] takes precedence over stale max_bs=8192.
+            materialized = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
+                ep_size=4,
+                disaggregation_mode="prefill",
+            )
+            declare_resolution(
+                materialized,
+                "test_materialized_prefill_bs",
+                chunked_prefill_size=1024,
+                max_prefill_tokens=1024,
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(
+                        backend=Backend.BREAKABLE,
+                        bs=[1024],
+                        max_bs=8192,
+                    )
+                ),
+            )
+            for arch in ("Qwen3MoeForCausalLM", "KimiK31ForConditionalGeneration"):
+                with self.subTest(arch=arch):
+                    with cap.override(512):
+                        validate_mega_moe_token_budget(materialized, arch)
+                    with (
+                        cap.override(511),
+                        self.assertRaisesRegex(ValueError, "required_per_rank=512"),
+                    ):
+                        validate_mega_moe_token_budget(materialized, arch)
 
     def test_megamoe_token_budget_gate_by_arch_and_nvfp4(self):
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_needs_token_budget
