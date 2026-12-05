@@ -101,7 +101,7 @@ def _launch(
     **overrides,
 ):
     """`RustServer.launch` (or a subclass's) with the extension stubbed; returns
-    the stub server class and the `_fail_startup` mock after the warmups
+    the stub server class and the `_fail_fatally` mock after the warmups
     finished. `drain_state` is the listener's `DRAIN_*` bits, or a callable
     returning them. With `loop_starts`, the scheduler loop's first `drain`
     follows the launch."""
@@ -123,11 +123,11 @@ def _launch(
         patch.object(rust_extensions, "load_rust_extension") as extension,
         patch.object(rust_server, "_partition_cores", return_value=(None, None)),
         patch.object(rust_server, "_build_server_args"),
-        # The stub server's startup failure is a truthy Mock: the watcher would
+        # The stub server's fatal failure is a truthy Mock: the watcher would
         # SIGQUIT pytest's parent.
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
+        patch.object(rust_server.RustServer, "_watch_fatal_failure"),
         # Would SIGQUIT pytest's parent.
-        patch.object(rust_server.RustServer, "_fail_startup") as fail_startup,
+        patch.object(rust_server.RustServer, "_fail_fatally") as fail_startup,
         patch.object(
             rust_server.RustServer,
             "drain_state",
