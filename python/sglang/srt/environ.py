@@ -625,6 +625,9 @@ class Envs:
     SGLANG_DSPARK_LOG_SPS_PRED_INTERVAL = EnvInt(0)
     SGLANG_DSPARK_STS_COLLECT_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH = EnvStr("")
+    # Rollout Anchor Replay (RAR): log per-request draft anchor / rejection
+    # positions for draft co-training. One JSON object per verify step (JSONL).
+    SGLANG_DSPARK_ANCHOR_REPLAY_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
