@@ -296,7 +296,17 @@ def maybe_register_debug_tensor_dump_hook(
         )
 
 
-def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
+def resolve_model_loader_extra_config(*, is_draft_worker: bool) -> str | dict | None:
+    if is_draft_worker:
+        draft_config = get_spec().speculative_draft_model_loader_extra_config
+        if draft_config is not None:
+            return draft_config
+    return get_model().model_loader_extra_config
+
+
+def _model_selection_load_fields(
+    load_format: str | None, *, is_draft_worker: bool
+) -> dict[str, Any]:
     """The load settings that decide which loader builds a model and the quant
     config it builds it with; every LoadConfig a model is built from starts
     from these."""
@@ -305,7 +315,9 @@ def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
     return dict(
         load_format=load_format or get_model().load_format,
         download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+        model_loader_extra_config=resolve_model_loader_extra_config(
+            is_draft_worker=is_draft_worker
+        ),
         remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
         modelopt_config=ModelOptConfig(
             quant=get_model().modelopt_quant,
@@ -317,10 +329,14 @@ def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
     )
 
 
-def build_model_selection_load_config(load_format: str | None) -> LoadConfig:
+def build_model_selection_load_config(
+    load_format: str | None, *, is_draft_worker: bool
+) -> LoadConfig:
     """The load settings that decide which loader builds a model and the quant
     config it builds it with, available before any runner exists."""
-    return LoadConfig(**_model_selection_load_fields(load_format))
+    return LoadConfig(
+        **_model_selection_load_fields(load_format, is_draft_worker=is_draft_worker)
+    )
 
 
 def build_load_config(
@@ -328,6 +344,7 @@ def build_load_config(
     server_args: ServerArgs,
     tp_rank: int,
     load_format: str | None = None,
+    is_draft_worker: bool,
     remote_instance_weight_transporter_engine: Any,
     remote_instance_weight_transporter_session_id: str,
     draft_model_idx: int | None,
@@ -337,7 +354,7 @@ def build_load_config(
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> LoadConfig:
     return LoadConfig(
-        **_model_selection_load_fields(load_format),
+        **_model_selection_load_fields(load_format, is_draft_worker=is_draft_worker),
         tp_rank=tp_rank,
         remote_instance_weight_loader_seed_instance_ip=get_model().remote_instance_weight_loader_seed_instance_ip,
         remote_instance_weight_loader_seed_instance_service_port=get_model().remote_instance_weight_loader_seed_instance_service_port,

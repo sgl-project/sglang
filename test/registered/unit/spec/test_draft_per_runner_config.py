@@ -8,6 +8,7 @@ its load format is `--speculative-draft-load-format`, and both are consumed by
 one constructor each — so they travel as arguments to the runner that owns them.
 """
 
+import argparse
 import unittest
 from types import SimpleNamespace
 
@@ -19,11 +20,17 @@ from sglang.srt.model_executor.model_runner import (
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     resolve_attention_backend_strs,
 )
+from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+    build_load_config,
+    build_model_selection_load_config,
+)
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.runtime_context import (
     get_context,
     get_model,
     remote_instance_transfer_engine_enabled,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -61,6 +68,68 @@ class TestDraftPerRunnerConfig(CustomTestCase):
 
         with runner._load_format_scope(runner._resolve_draft_load_format()):
             self.assertEqual(get_model().load_format, "auto")
+
+    def test_draft_loader_extra_config(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for draft_flags, draft_format, expected in (
+            (["--speculative-draft-model-loader-extra-config", "{}"], "auto", {}),
+            (
+                ["--speculative-draft-model-loader-extra-config", '{"num_threads": 2}'],
+                "auto",
+                {"num_threads": 2},
+            ),
+            ([], "fastsafetensors", {"enable_gds": False}),
+        ):
+            with self.subTest(draft_flags=draft_flags):
+                args = ServerArgs.from_cli_args(
+                    parser.parse_args(
+                        [
+                            "--model",
+                            "dummy",
+                            "--load-format",
+                            "fastsafetensors",
+                            "--model-loader-extra-config",
+                            '{"enable_gds": false}',
+                            "--speculative-draft-load-format",
+                            draft_format,
+                            *draft_flags,
+                        ]
+                    )
+                )
+                with get_context().override_server_args(
+                    load_format=args.load_format,
+                    model_loader_extra_config=args.model_loader_extra_config,
+                    speculative_draft_load_format=args.speculative_draft_load_format,
+                    speculative_draft_model_loader_extra_config=(
+                        args.speculative_draft_model_loader_extra_config
+                    ),
+                ) as server_args:
+                    for is_draft_worker in (False, True):
+                        load_format = self._load_format_of(
+                            is_draft_worker=is_draft_worker
+                        )
+                        config = build_load_config(
+                            server_args=server_args,
+                            tp_rank=0,
+                            load_format=load_format,
+                            is_draft_worker=is_draft_worker,
+                            remote_instance_weight_transporter_engine=None,
+                            remote_instance_weight_transporter_session_id=None,
+                            draft_model_idx=None,
+                            weight_cache_mode="off",
+                            weight_cache_socket=None,
+                        )
+                        selection_config = build_model_selection_load_config(
+                            load_format,
+                            is_draft_worker=is_draft_worker,
+                        )
+                        for loader_config in (config, selection_config):
+                            loader = DefaultModelLoader(loader_config)
+                            self.assertEqual(
+                                loader.load_config.model_loader_extra_config,
+                                expected if is_draft_worker else {"enable_gds": False},
+                            )
 
     def test_the_transfer_engine_gate_answers_for_the_runner(self):
         """The engine is initialized at the top of initialize(), long before the
