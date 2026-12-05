@@ -60,6 +60,7 @@ from sglang.srt.multimodal.processors.kimi_common import (
     kimi_image_identity,
 )
 from sglang.srt.multimodal.processors.kimi_k3 import (
+    KimiK3GPUProcessorWrapper,
     KimiK3ImageProcessor,
     _expand_k3_image_prompt_text,
     _expand_k3_image_prompt_token_ids,
@@ -170,6 +171,34 @@ def test_kimi_cpu_fallback_keeps_the_request_tokens():
     )
 
     # Not the [99, 99, 99] the HF processor returned.
+    assert out["input_ids"].flatten().tolist() == [1, 7, 7, 7, 2]
+
+
+def test_kimi_cpu_device_runs_the_checkpoint_processor_on_a_gpu_host():
+    """A retry with device="cpu" takes the checkpoint processor, with GPU-decoded pixels as PIL."""
+    hf_processor = Mock()
+    hf_processor.media_processor.media_tokens_calculator = Mock(return_value=3)
+    hf_processor.return_value = {"input_ids": torch.tensor([[99, 99, 99]])}
+    wrapper = KimiGPUProcessorWrapper.__new__(KimiGPUProcessorWrapper)
+    wrapper._hf_processor = hf_processor
+    wrapper._image_token = "<|media_pad|>"
+    wrapper._image_token_id = 7
+    image = torch.arange(3 * 4 * 2, dtype=torch.uint8).reshape(3, 4, 2)
+
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_k25.is_cuda", return_value=True),
+        patch.object(wrapper, "_gpu_call", side_effect=AssertionError("GPU path")),
+    ):
+        out = wrapper(
+            text=["a<|media_pad|>b"],
+            images=[image],
+            sglang_original_input_ids=[1, 7, 2],
+            device="cpu",
+        )
+
+    (media,) = hf_processor.call_args.kwargs["medias"]
+    assert isinstance(media["image"], Image.Image)
+    assert np.array_equal(np.array(media["image"]), image.permute(1, 2, 0).numpy())
     assert out["input_ids"].flatten().tolist() == [1, 7, 7, 7, 2]
 
 
@@ -327,6 +356,75 @@ def _k3_preprocess_config(
         image_std=(0.5, 0.5, 0.5),
         transparent_bg_config=None,
     )
+
+
+class _CheckpointProcessor(_HFProcessor):
+    """The checkpoint processor's CPU entry point, recording what it is given."""
+
+    def __init__(self):
+        super().__init__()
+        self.medias = []
+        self.media_processor.media_tokens_calculator = lambda media: 8
+
+    def __call__(self, text, medias, **kwargs):
+        self.medias.append(medias)
+        return {
+            "input_ids": torch.tensor([[0]]),
+            "pixel_values": torch.ones(8, 588),
+            "grid_thws": torch.tensor([[1, 2, 4]]),
+        }
+
+
+def _k3_wrapper():
+    hf = _CheckpointProcessor()
+    wrapper = KimiK3GPUProcessorWrapper(
+        hf,
+        image_token="<|media_pad|>",
+        image_token_id=99,
+        config=_k3_preprocess_config(),
+    )
+    return wrapper, hf
+
+
+def test_kimi_k3_gpu_oom_redoes_the_images_on_the_checkpoint_processor():
+    """A GPU OOM in K3's own preprocessing (the preprocess-cache path, and
+    images in video requests) failed the request; it must redo the batch on
+    the checkpoint CPU processor, from host copies of the decoded pixels."""
+    wrapper, hf = _k3_wrapper()
+    decoded = torch.randint(0, 256, (3, 56, 28), dtype=torch.uint8)
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True),
+        patch.object(
+            wrapper,
+            "_gpu_preprocess",
+            side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory"),
+        ),
+    ):
+        features, sizes, _, grids = wrapper.prepare_image_features([decoded])
+
+    ((media,),) = hf.medias
+    assert isinstance(media["image"], Image.Image)
+    assert np.array_equal(np.asarray(media["image"]), decoded.permute(1, 2, 0).numpy())
+    assert sizes == [(28, 56)] and grids == [(1, 2, 4)]
+    assert features[0].shape == (8, 588)
+
+
+def test_kimi_k3_cpu_device_runs_the_checkpoint_processor_on_a_gpu_host():
+    """A retry with device="cpu" takes the checkpoint processor, not the GPU path."""
+    wrapper, hf = _k3_wrapper()
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True),
+        patch.object(wrapper, "_gpu_call", side_effect=AssertionError("GPU path")),
+    ):
+        out = wrapper(
+            text=["a<|media_pad|>b"],
+            images=[torch.zeros(3, 56, 28, dtype=torch.uint8)],
+            sglang_original_input_ids=[1, 99, 2],
+            device="cpu",
+        )
+
+    assert len(hf.medias) == 1
+    assert out["image_grid_thw"].tolist() == [[1, 2, 4]]
 
 
 def test_kimi_k3_expands_image_placeholders_with_original_dimensions():

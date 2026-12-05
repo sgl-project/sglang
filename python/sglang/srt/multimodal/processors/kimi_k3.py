@@ -33,6 +33,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
     composite_transparent_bg,
     k3_source_hwc,
     to_chw_uint8,
+    to_pil_image,
 )
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
@@ -64,6 +65,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     navit_resize_config,
     normalization_lut,
 )
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
@@ -354,7 +356,8 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
     def __call__(self, text=None, images=None, **kwargs):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
-        if images and is_cuda():
+        # device="cpu" is the base processor's retry after a GPU OOM.
+        if images and is_cuda() and kwargs.get("device") != "cpu":
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -409,6 +412,23 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         if not images:
             return self._hf_processor(text=[input_text], **kwargs)
 
+        out, image_token_counts, image_sizes = self._run_checkpoint_processor(
+            input_text, images, **kwargs
+        )
+        out["input_ids"] = self._prepare_input_ids(
+            input_text,
+            [{"num_tokens": count} for count in image_token_counts],
+            original_input_ids,
+            image_sizes,
+        )
+        return out
+
+    def _run_checkpoint_processor(self, input_text, images, **kwargs):
+        # A GPU-decoded image reaches here when a GPU OOM is retried on CPU.
+        images = [
+            to_pil_image(image) if isinstance(image, torch.Tensor) else image
+            for image in images
+        ]
         image_sizes = [_get_image_dimensions(image) for image in images]
         image_token_counts = [
             self._hf_processor.media_processor.media_tokens_calculator(
@@ -424,16 +444,18 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         )
         kwargs["medias"] = [{"type": "image", "image": image} for image in images]
         out = self._hf_processor(text=[expanded_text], **kwargs)
-        out["input_ids"] = self._prepare_input_ids(
-            input_text,
-            [{"num_tokens": count} for count in image_token_counts],
-            original_input_ids,
-            image_sizes,
-        )
         grid_thws = out.pop("grid_thws", None)
         if grid_thws is not None:
             out["image_grid_thw"] = grid_thws
-        return out
+        return out, image_token_counts, image_sizes
+
+    def _checkpoint_preprocess(self, images):
+        # The checkpoint processor takes a prompt with the images; the features
+        # do not depend on it, and its tokens are discarded.
+        out, _, _ = self._run_checkpoint_processor(
+            self._image_token * len(images), images
+        )
+        return out["pixel_values"], out["image_grid_thw"]
 
     def prepare_deferred(self, text, images, original_input_ids=None):
         input_text = text[0] if isinstance(text, list) else text
@@ -481,14 +503,14 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         ]
 
         if images and is_cuda():
-            pixel_values, grid_thws = self._gpu_preprocess(images, resize_configs)
+            pixel_values, grid_thws = retry_on_cpu_after_gpu_oom(
+                lambda: self._gpu_preprocess(images, resize_configs),
+                lambda: self._checkpoint_preprocess(images),
+                device="cuda",
+                what=f"Kimi-K3 preprocessing of {len(images)} image(s)",
+            )
         else:
-            # The checkpoint CPU processor couples prompt composition with media
-            # preprocessing. A synthetic prompt keeps that API but is discarded;
-            # image features and grids are independent of its text.
-            output = self._cpu_call(self._image_token * len(images), images)
-            pixel_values = output["pixel_values"]
-            grid_thws = output["image_grid_thw"]
+            pixel_values, grid_thws = self._checkpoint_preprocess(images)
 
         grids = [tuple(int(value) for value in grid) for grid in grid_thws.tolist()]
         patch_counts = [math.prod(grid) for grid in grids]
