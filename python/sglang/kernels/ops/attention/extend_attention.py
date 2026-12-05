@@ -117,7 +117,8 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
         if arch.is_sm(12):
             # sm120 workstation Blackwell architecture (RTX Pro 6000) has a much smaller shared memory size (100K)
             if Lq <= 128:
-                BLOCK_M, BLOCK_N = (64, 128)
+                # Measured on RTX 5060 at head_dim 64 and 128, together with num_stages=3.
+                BLOCK_M, BLOCK_N = (128, 64)
             elif Lq <= 256:
                 BLOCK_M, BLOCK_N = (64, 64)
             else:
@@ -143,7 +144,8 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             # sm86/sm89 has a much smaller shared memory size (100K) than sm80 (160K)
             if arch.is_sm(8, 9) or arch.is_sm(8, 6):
                 if Lq <= 128:
-                    BLOCK_M, BLOCK_N = (64, 128)
+                    # Measured on L40S and RTX A5000 at head_dim 64 and 128, together with num_stages=3.
+                    BLOCK_M, BLOCK_N = (128, 64)
                 elif Lq <= 256:
                     BLOCK_M, BLOCK_N = (64, 64)
                 else:
@@ -176,6 +178,12 @@ def _get_num_stages_for_extend_attention(
         and (block_n == 32 or (block_n is None and _is_triton_ge_37))
     ):
         return 2
+    if not _is_hip and Lq <= 128 and Lv <= 128:
+        arch = current_arch()
+        if arch.is_sm(12) or arch.is_sm(8, 9) or arch.is_sm(8, 6):
+            # Pairs with the (128, 64) tile: the K/V loads of the next tiles overlap the dots.
+            # Head dims above 128 do not fit a second stage in the 99 KB shared memory.
+            return 3
     return 1
 
 
@@ -1174,7 +1182,9 @@ def extend_attention_fwd(
     else:
         grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
     num_stages = (
-        _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
+        _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
+        if kimi_k3_shape or not _is_hip
+        else 1
     )
 
     extra_kargs = {}
@@ -1699,7 +1709,7 @@ def extend_attention_fwd_unified(
         window_start_pos = torch.zeros(batch_size, dtype=torch.int32, device=q.device)
 
     grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-    num_stages = 1
+    num_stages = 1 if _is_hip else _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
 
     extra_kargs = {}
     if _is_hip:
