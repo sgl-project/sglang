@@ -32,7 +32,7 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         self.dispatch.initialize_mamba_selective_state_update_backend(
             SimpleNamespace(
                 mamba_backend=name,
-                device="npu",
+                device="npu:0",
                 enable_mamba_cache_stochastic_rounding=False,
                 mamba_cache_philox_rounds=0,
             )
@@ -140,6 +140,88 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                 expected = reference(initial.cpu() if warm else None)
                 torch.testing.assert_close(actual, expected, atol=5e-3, rtol=1e-2)
 
+    def test_conv_history_view_with_speculative_extra_window(self):
+        from sgl_kernel_npu.operators.mamba import (
+            causal_conv1d_fn,
+            causal_conv1d_update,
+        )
+
+        from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
+            AscendMamba2AttnBackend,
+        )
+
+        pool, channels, history, extra = 6, 128, 3, 3
+        conv = self.rand(pool, history + extra, channels)
+        conv_before = conv.cpu()
+        expected = conv_before.clone()
+        history_view = AscendMamba2AttnBackend._mixer_conv_state(
+            SimpleNamespace(conv_history_len=history), conv
+        )
+        self.assertFalse(history_view.is_contiguous())
+        self.assertEqual(
+            history_view.stride(), ((history + extra) * channels, 1, channels)
+        )
+        weights = self.rand(channels, history + 1)
+        bias = self.rand(channels)
+        prefill = self.rand(7, channels)
+        weights_cpu, bias_cpu = weights.cpu().float(), bias.cpu().float()
+        prefill_cpu = prefill.cpu()
+
+        def reference(sequence):
+            out = torch.nn.functional.conv1d(
+                sequence.T[None].float(),
+                weights_cpu[:, None, :],
+                bias_cpu,
+                groups=channels,
+            )
+            return torch.nn.functional.silu(out[0].T).bfloat16()
+
+        # The public operator writes directly through the strided view when
+        # run with one kind of request per batch.
+        for slot, start, end, warm in ((4, 0, 2, True), (1, 2, 7, False)):
+            initial = (
+                expected[slot, -history:]
+                if warm
+                else torch.zeros_like(expected[slot, -history:])
+            )
+            sequence = torch.cat((initial, prefill_cpu[start:end]))
+            actual = causal_conv1d_fn(
+                prefill[start:end].T,
+                weights,
+                bias,
+                query_start_loc=torch.tensor([0, end - start], dtype=torch.int32).npu(),
+                cache_indices=torch.tensor([slot], dtype=torch.int32).npu(),
+                has_initial_state=torch.tensor([warm]).npu(),
+                conv_states=history_view,
+                activation="silu",
+            )
+            torch.testing.assert_close(
+                actual.T.cpu(), reference(sequence), atol=2e-3, rtol=1e-2
+            )
+            expected[slot, -history:] = sequence[-history:]
+        torch.testing.assert_close(conv.cpu(), expected, atol=0, rtol=0)
+
+        decode = self.rand(2, channels)
+        expected_output = []
+        for row, slot in enumerate((1, 4)):
+            sequence = torch.cat(
+                (expected[slot, -history:], decode[row : row + 1].cpu())
+            )
+            expected_output.append(reference(sequence))
+            expected[slot, -history:] = sequence[-history:]
+        actual = causal_conv1d_update(
+            decode,
+            history_view,
+            weights,
+            bias,
+            "silu",
+            conv_state_indices=torch.tensor([1, 4], dtype=torch.int32).npu(),
+        )
+        torch.testing.assert_close(
+            actual.cpu(), torch.cat(expected_output), atol=2e-3, rtol=1e-2
+        )
+        torch.testing.assert_close(conv.cpu(), expected, atol=0, rtol=0)
+
     def test_linear_ssu_verify_and_commit(self):
         from sgl_kernel_npu.operators import mamba
 
@@ -149,7 +231,6 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         )
 
         batch, heads, dim, state, draft, history = 3, 16, 64, 128, 4, 3
-        from_context = SimpleNamespace(pad_slot_id=-1)
         channels = heads * dim + 2 * state
         slots = torch.tensor([3, 1, 2], dtype=torch.int32).npu()
         committed = (1, 2, draft)  # Mandatory target token plus 0, 1, or 3 drafts.
@@ -199,22 +280,45 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         conv = self.rand(4, history + draft - 1, channels)
         initial_conv = conv.cpu().clone()
         draft_input = self.rand(batch, draft, channels)
-        AscendMamba2AttnBackend.verify_causal_conv(
-            from_context,
+        conv_weight = torch.nn.Parameter(
+            self.rand(channels, 1, history + 1), requires_grad=False
+        )
+
+        def load_weight(param, loaded_weight):
+            param.copy_(loaded_weight)
+
+        conv_weight.weight_loader = load_weight
+        mixer = SimpleNamespace(conv1d=SimpleNamespace(weight=conv_weight))
+        backend = object.__new__(AscendMamba2AttnBackend)
+        backend.pad_slot_id = -1
+        metadata = SimpleNamespace(
+            is_target_verify=True,
+            num_prefills=1,
+            num_decodes=batch,
+            mamba_cache_indices=torch.cat((slots.new_tensor([0]), slots)),
+            draft_token_num=draft,
+            retrieve_parent_token=None,
+            query_start_loc=torch.arange(
+                0, (batch + 1) * draft, draft, dtype=torch.int32
+            ).npu(),
+        )
+        backend.forward_metadata = metadata
+        verify = backend._get_verify_causal_conv(mixer)
+        cached = mixer.conv1d._ascend_verify_weight
+        self.assertIs(
+            backend._get_verify_causal_conv(mixer).keywords["weight_t"], cached
+        )
+        replacement = self.rand(channels, 1, history + 1)
+        conv_weight.weight_loader(conv_weight, replacement)
+        self.assertIs(mixer.conv1d._ascend_verify_weight, cached)
+        torch.testing.assert_close(cached.cpu(), replacement.squeeze(1).T.cpu())
+        verify(
             draft_input.flatten(0, 1),
             conv,
-            self.rand(channels, history + 1),
+            conv_weight.squeeze(1),
             None,
             "silu",
-            SimpleNamespace(
-                mamba_cache_indices=slots,
-                num_decodes=batch,
-                draft_token_num=draft,
-                retrieve_parent_token=None,
-                query_start_loc=torch.arange(
-                    0, (batch + 1) * draft, draft, dtype=torch.int32
-                ).npu(),
-            ),
+            metadata,
         )
         cache = SimpleNamespace(
             conv=[conv[None]],
