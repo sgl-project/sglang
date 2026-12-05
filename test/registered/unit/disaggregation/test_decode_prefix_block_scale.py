@@ -2,6 +2,7 @@
 prefix, as it sends their KV: the decode radix cache's prefix pages keep their
 own scales."""
 
+import sys
 from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -80,3 +81,7 @@ def test_block_scales_cover_only_the_pages_past_the_decode_prefix(cached_pages):
     np.testing.assert_array_equal(kv_pages, suffix)
     assert len(state_indices) == 1
     np.testing.assert_array_equal(state_indices[0], suffix)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

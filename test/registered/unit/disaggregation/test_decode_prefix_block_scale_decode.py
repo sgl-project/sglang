@@ -3,6 +3,7 @@ cached prefix, page for page with what prefill sends
 (test_decode_prefix_block_scale.py): a whole-prompt list would shift every
 scale by the prefix."""
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -82,3 +83,7 @@ def test_block_scale_destinations_cover_only_the_pages_past_the_prefix(cached_pa
     assert queue.published_destinations == 1
     assert queue.prefix_destinations == int(cached_pages > 0)
     assert queue.prefix_destination_tokens == prefix_len
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
