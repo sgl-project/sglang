@@ -1417,6 +1417,7 @@ class EngramEmbedding(nn.Module):
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
         self.host_table: Optional[_HostTable] = None
+        self.npu_host_table = None
         self._offload_backend: Optional[EngramTableBackend] = None
         # Engram.forward reads it before every lookup; the offload route never
         # stages (enable_scheduler_staging asserts a host_table).
@@ -1424,6 +1425,12 @@ class EngramEmbedding(nn.Module):
         config = resolve_engram_config(len(column_bounds) - 1)
         npu_offload = config.placement == EngramPlacement.CPU and is_npu()
         int8_storage = storage is not None
+        npu_host = (
+            npu_offload
+            and int8_storage
+            and config.replication == EngramReplication.NONE
+            and config.pool is None
+        )
         if int8_storage:
             if mxfp4:
                 raise ValueError("INT8 Engram storage cannot also use MXFP4 tables")
@@ -1449,7 +1456,7 @@ class EngramEmbedding(nn.Module):
                 and not (npu_offload and is_npu_arch22())
             ) or config.lookup == EngramLookup.PEER_READ:
                 raise ValueError("INT8 Engram requires device-local table shards")
-        if npu_offload:
+        if npu_offload and not npu_host:
             self._init_offload_backend(config, layout, dim, layer_id, storage)
             return
         tp_rank = get_parallel().tp_rank
@@ -1486,7 +1493,27 @@ class EngramEmbedding(nn.Module):
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        elif config.placement == EngramPlacement.CPU:
+        # A presharded checkpoint's structural-signature pass needs only meta tensors.
+        elif npu_host and torch.get_default_device().type != "meta":
+            from sglang.srt.hardware_backend.npu.dsv4.engram_host_uva import (
+                NpuHostInt8Engram,
+            )
+
+            self.npu_host_table = NpuHostInt8Engram(self.rows, dim)
+            self.weight = nn.Parameter(self.npu_host_table.weight, requires_grad=False)
+            self.scale = nn.Parameter(self.npu_host_table.scale, requires_grad=False)
+            # The gather reads the registered host addresses even inside functional_call.
+            self.weight._sglang_host_mapped = True
+            self.scale._sglang_host_mapped = True
+            logger.info(
+                "NPU Engram HOST_UVA layer=%s TP=%s/%s rows=%s bytes=%s",
+                layer_id,
+                tp_rank,
+                self.tp_size,
+                self.rows,
+                self.weight.nbytes + self.scale.nbytes,
+            )
+        elif config.placement == EngramPlacement.CPU and not npu_host:
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
             self.weight = nn.Parameter(
@@ -1721,6 +1748,8 @@ class EngramEmbedding(nn.Module):
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
             return self.new_rows(indices).zero_()
+        if self.npu_host_table is not None:
+            return self.npu_host_table.lookup(indices, self.row_start)
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)

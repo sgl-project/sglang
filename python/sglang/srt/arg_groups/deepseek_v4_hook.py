@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
-    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -82,7 +81,7 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
     if config.pool is not None and not is_npu():
         raise ValueError("--engram-config: pool requires an NPU server")
-    if config.placement == EngramPlacement.CPU and is_npu():
+    if config.replication == EngramReplication.PER_NODE and is_npu():
         config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
