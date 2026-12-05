@@ -261,7 +261,11 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
 
 def _prefill_graph_max_tokens(cfg) -> int:
     """Largest token bucket the prefill CUDA graph runner will capture."""
-    graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
+    graph = (
+        getattr(cfg.cuda_graph_config, "prefill", None)
+        if cfg.cuda_graph_config
+        else None
+    )
     if graph is None or graph.backend == "disabled":
         return 0
     return max(graph.bs) if graph.bs else (graph.max_bs or 0)
@@ -357,7 +361,37 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
     if cfg.disaggregation_mode == "decode":
-        # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
+        # Decode nodes ignore --chunked-prefill-size, but an explicitly enabled
+        # prefill CUDA graph still captures EXTEND buckets through MegaMoE.
+        prefill_graph_tokens = _prefill_graph_max_tokens(cfg)
+        if prefill_graph_tokens > 0:
+            if getattr(cfg, "enable_prefill_cp", False):
+                attn_cp_size = getattr(cfg, "attn_cp_size", 1)
+                prefill_graph_rows = ceil_div(prefill_graph_tokens, attn_cp_size)
+            elif model_label == ERNIE5_5_MOE_ARCH:
+                prefill_graph_rows = _ernie_moe_rows_per_rank(
+                    cfg,
+                    prefill_graph_tokens,
+                    sharded=_gathered_buffer_required_of(cfg),
+                )
+            elif _sparse_ffn_shards_over_attn_tp(cfg):
+                prefill_graph_rows = ceil_div(
+                    prefill_graph_tokens, cfg.tp_size // cfg.attn_dp_size
+                )
+            else:
+                prefill_graph_rows = prefill_graph_tokens
+            if max_tokens_per_rank < prefill_graph_rows:
+                raise ValueError(
+                    f"{model_label} with MegaMoE requires "
+                    "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to "
+                    "cover the largest enabled prefill CUDA graph bucket on "
+                    f"one rank. Current values: largest prefill graph rows on "
+                    f"one rank = {prefill_graph_rows}, "
+                    "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
+                    f"{max_tokens_per_rank}. Raise the env var to at least "
+                    f"{prefill_graph_rows} or lower the prefill CUDA graph "
+                    "bucket sizes."
+                )
         return
 
     if cfg.pp_size > 1 and cfg.enable_dynamic_chunking:
