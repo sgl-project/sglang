@@ -22,14 +22,12 @@ import msgspec
 from sglang.srt.layers.layer_boundary.adapters.attention import get_attn_tp_context
 from sglang.srt.layers.layer_boundary.boundary import (
     ExitMove,
-    _cp_moves,
     bind_entry,
     bind_exit,
     input_rows,
 )
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
-    CpMoves,
     EdgeContract,
     EntryPath,
     ExitFacts,
@@ -43,9 +41,9 @@ from sglang.srt.layers.layer_boundary.fusions.allreduce import (
     ffn_input_fusions,
 )
 from sglang.srt.layers.layer_boundary.layout import (
+    CpTransportPolicy,
     TokenAxis,
     _batch_shards_over_cp,
-    _cp_gathers_over_attn_cp,
 )
 from sglang.srt.layers.layer_boundary.prepare import (
     _attn_input_default,
@@ -75,7 +73,6 @@ class VariantEdges:
         incoming: Consumer-side contract used to bind prepare.
         outgoing: Producer-side contract used to bind exit transport.
         attn_input_adapter: Optional attention adapter run after input preparation/movement.
-        cp_moves: Strategy-specific context-parallel gather and return operations.
 
     No executable neighbouring stage or neighbouring norm is required.
     """
@@ -83,7 +80,6 @@ class VariantEdges:
     incoming: EdgeContract
     outgoing: EdgeContract
     attn_input_adapter: Optional[Callable] = None
-    cp_moves: Optional[CpMoves] = None
 
 
 def _requires_branch_input(*args, **kwargs):
@@ -175,7 +171,6 @@ class StagePlan:
                     edges.incoming,
                     fusions=fused,
                     carried_fusions=carried,
-                    cp_moves=edges.cp_moves,
                     enters_stack=enters_stack,
                     attn_input_adapter=edges.attn_input_adapter,
                     attn_tp_gather=attn_tp_gather,
@@ -190,7 +185,6 @@ class StagePlan:
                 if finishes_directly
                 else bind_exit(
                     edges.outgoing,
-                    cp_moves=edges.cp_moves,
                     attn_tp_gather=exit_gather,
                 )
             )
@@ -326,7 +320,7 @@ def _bind_stage(
             declaration.update.applied_at_exit
             and TokenAxis.ATTN_CP
             in edge.produced.layout.sharded - edge.need.layout.sharded
-            and not _cp_gathers_over_attn_cp()
+            and edge.cp_policy is CpTransportPolicy.MOE_CP_PADDED
             # CP-TP group sharing is the MoE-CP gather MHC has been run with.
             and not get_parallel().enable_cp_tp_group_sharing
         ):
@@ -346,9 +340,8 @@ def _bind_stage(
                 if variant is BatchVariant.INPUT_SCATTERED
                 else _attn_input_default
             )
-        moves = _cp_moves() if variant is BatchVariant.CONTEXT_PARALLEL else None
         variants[variant] = VariantEdges(
-            edge, outgoing.exits[variant], attn_input_adapter, moves
+            edge, outgoing.exits[variant], attn_input_adapter
         )
     plan = StagePlan(
         declaration.kind,
