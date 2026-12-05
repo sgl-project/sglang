@@ -124,7 +124,7 @@ fastokens = [
 
 # Monokernels for gfx950 (--enable-amd-monokernel); the ROCm image checks out this pin too.
 monokernels_hip = [
-  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@b444319cecf484e6eb4d08499750a13d7fff206f",
+  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@f7dbb64e7a3bb5b5d5f5d5b59a9910a82ad17daa",
 ]
 
 # HIP (Heterogeneous-computing Interface for Portability) for AMD
@@ -190,6 +190,7 @@ srt_sail = [
 
 # Keep vendor pins in sync with scripts/ci/mlu/component_versions.properties.
 srt_mlu = [
+  "torch_memory_saver @ git+https://github.com/fzyzcjy/torch_memory_saver.git@f67956841b39ffc1ab3103f23a717d7fcdc36222",
   "sglang[runtime_common]",
   "torch-mlu==1.35.1+torch2.14.0",
   "torch-mlu-ops==1.15.1+torch2.14.0",
