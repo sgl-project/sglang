@@ -147,17 +147,23 @@ class HiCacheFileLRUTestBase(CustomTestCase):
 
 class TestShardedEviction(HiCacheFileLRUTestBase):
     def test_kv_sharded_store_refuses_eviction_before_scanning_files(self):
-        config = replace(
-            _make_config(extra_config={"max_size": 1}),
-            kv_sharded_store=True,
-            unified_suffixes=["ukv1-test_L0-1_H0"],
-        )
-        with (
-            mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
-            self.assertRaisesRegex(ValueError, "eviction"),
-        ):
-            HiCacheFile(config, file_path=self.tmpdir)
-        scan.assert_not_called()
+        for limit in ("max_size", "min_free_space"):
+            config = replace(
+                _make_config(extra_config={limit: 1, "enable_metadata_cache": True}),
+                kv_sharded_store=True,
+                unified_suffixes=["ukv1-test_L0-1_H0"],
+            )
+            with self.subTest(limit=limit):
+                with (
+                    mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
+                    mock.patch(
+                        "os.scandir", side_effect=PermissionError("cannot list cache")
+                    ) as metadata_scan,
+                    self.assertRaisesRegex(ValueError, "eviction"),
+                ):
+                    HiCacheFile(config, file_path=self.tmpdir)
+                scan.assert_not_called()
+                metadata_scan.assert_not_called()
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
@@ -249,6 +255,27 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
         keys = list(b._evictor._lru.keys())
         self.assertEqual(keys[0], f"old{suffix}")
         self.assertEqual(keys[1], f"new{suffix}")
+
+    def test_scan_ignores_directory_when_admitting_a_write(self):
+        cfg = _make_config(
+            model="seedmodel",
+            extra_config={"max_size": "100", "min_free_space": "0"},
+        )
+        directory = os.path.join(self.tmpdir, "directory_seedmodel_0_1.bin")
+        os.mkdir(directory)
+        old_time = time.time() - 100
+        os.utime(directory, (old_time, old_time))
+        existing = os.path.join(self.tmpdir, "existing_seedmodel_0_1.bin")
+        with open(existing, "wb") as f:
+            f.write(b"x" * 80)
+
+        storage = HiCacheFile(cfg, file_path=self.tmpdir)
+
+        self.assertTrue(storage.set("new", _t(80)))
+        self.assertFalse(os.path.exists(existing))
+        self.assertTrue(os.path.isdir(directory))
+        self.assertEqual(list(storage._evictor._lru), ["new_seedmodel_0_1"])
+        self.assertEqual(storage._evictor._total_bytes, 80)
 
 
 class TestCPSuffix(HiCacheFileLRUTestBase):
@@ -434,6 +461,30 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
         # It should be found in metadata cache on startup
         self.assertTrue(b.metadata_cache.contains(f"k1{suffix}"))
 
+    def test_startup_scan_skips_an_entry_with_an_unreadable_type(self):
+        directory = tempfile.mkdtemp(dir=self.tmpdir)
+        cfg = _make_config(extra_config={"enable_metadata_cache": True})
+        suffix = "_testmodel_0_1"
+        unreadable = mock.Mock()
+        unreadable.name = f"unreadable{suffix}.bin"
+        unreadable.is_file.side_effect = PermissionError("controlled startup stat")
+        healthy_name = f"healthy{suffix}.bin"
+        with open(os.path.join(directory, healthy_name), "wb") as out:
+            out.write(bytes(8))
+        with os.scandir(directory) as real_entries:
+            healthy = next(
+                entry for entry in real_entries if entry.name == healthy_name
+            )
+        entries = mock.MagicMock()
+        entries.__enter__.return_value = iter((unreadable, healthy))
+
+        with mock.patch("os.scandir", return_value=entries):
+            backend = HiCacheFile(cfg, file_path=directory)
+
+        self.assertFalse(backend.metadata_cache.contains(f"unreadable{suffix}"))
+        self.assertTrue(backend.metadata_cache.contains(f"healthy{suffix}"))
+        self.assertEqual(backend.batch_exists_v2(["healthy"]).kv_hit_pages, 1)
+
     def test_write_and_read_populates_cache(self):
         b = self.make_backend(metadata_ttl=5.0, enable_metadata_cache=True)
         suffix = b.config_suffix
@@ -478,26 +529,19 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
         b.set("k1", _t(50))
         b.set("k2", _t(50))
 
-        # Now patch os.scandir and os.path.exists
         with (
             mock.patch("os.scandir") as mock_scandir,
-            mock.patch("os.path.exists") as mock_exists,
+            mock.patch("os.path.isfile", return_value=True) as mock_isfile,
         ):
-            mock_exists.return_value = True
-
-            # batch_exists_v2 for k1 and k2 should hit the metadata cache and NOT call os.scandir or os.path.exists
             res = b.batch_exists_v2(["k1", "k2"])
             self.assertEqual(res.kv_hit_pages, 2)
             mock_scandir.assert_not_called()
-            mock_exists.assert_not_called()
+            mock_isfile.assert_not_called()
 
-            # Querying "k3" (miss) should fall back to os.path.exists once but still NOT call os.scandir
             res = b.batch_exists_v2(["k3"])
-            self.assertEqual(
-                res.kv_hit_pages, 1
-            )  # since mock_exists returns True, k3 exists physically
+            self.assertEqual(res.kv_hit_pages, 1)
             mock_scandir.assert_not_called()
-            mock_exists.assert_called_once()
+            mock_isfile.assert_called_once()
 
 
 def _dcp_config(rank=0, tp=4, dcp=2, **overrides):
@@ -787,6 +831,40 @@ class TestDcpStorage(unittest.TestCase):
 
 
 class TestUncachedBatchExists(HiCacheFileLRUTestBase):
+    def test_directory_is_not_a_cached_file_prefix(self):
+        for existed_at_startup in (True, False):
+            with self.subTest(existed_at_startup=existed_at_startup):
+                root = tempfile.mkdtemp(dir=self.tmpdir)
+                config = _make_config(extra_config={"enable_metadata_cache": True})
+                colliding_path = os.path.join(root, "gap_testmodel_0_1.bin")
+                if existed_at_startup:
+                    os.mkdir(colliding_path)
+                backend = HiCacheFile(config, file_path=root)
+                if not existed_at_startup:
+                    os.mkdir(colliding_path)
+                for key in ("first", "later"):
+                    self.assertTrue(backend.set(key, _t(8)))
+                hits = backend.batch_exists_v2(["first", "gap", "later"])
+                self.assertEqual(hits.kv_hit_pages, 1)
+                self.assertFalse(backend.exists("gap"))
+                self.assertFalse(backend.metadata_cache.contains("gap_testmodel_0_1"))
+
+    def test_directory_is_not_a_unified_file_prefix(self):
+        for caching in (False, True):
+            with self.subTest(enable_metadata_cache=caching):
+                root = tempfile.mkdtemp(dir=self.tmpdir)
+                cfg = _make_config(extra_config={"enable_metadata_cache": caching})
+                cfg.unified_suffixes = ("unit-test",)
+                backend = HiCacheFile(cfg, file_path=root)
+                gap_stem = backend._get_component_keys("gap")[0]
+                os.mkdir(os.path.join(root, f"{gap_stem}.bin"))
+                for key in ("first", "later"):
+                    self.assertTrue(backend.set(key, _t(8)))
+                self.assertEqual(
+                    backend.batch_exists_v2(["first", "gap", "later"]).kv_hit_pages, 1
+                )
+                self.assertFalse(backend.exists("gap"))
+
     def test_lookup_only_checks_requested_component_files(self):
         b = self.make_backend(enable_metadata_cache=False)
         for key in ("k1", "k2", "k1.mamba"):
