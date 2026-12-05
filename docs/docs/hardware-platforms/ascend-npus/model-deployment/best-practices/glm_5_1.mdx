@@ -336,8 +336,7 @@ sgl-router \
     --host 127.0.0.1 \
     --port 6688 \
     --request-timeout-secs 1800 \
-    --stale-request-timeout-secs 1800 \
-    --policy round_robin
+    --stale-request-timeout-secs 1800
 ```
 
 #### Benchmark
@@ -545,7 +544,6 @@ sgl-router \
     --port 6688 \
     --request-timeout-secs 7200 \
     --stale-request-timeout-secs 7200 \
-    --policy round_robin \
     --disable-circuit-breaker
 ```
 
@@ -752,8 +750,7 @@ sgl-router \
     --host 127.0.0.1 \
     --port 6688 \
     --request-timeout-secs 1800 \
-    --stale-request-timeout-secs 1800 \
-    --policy round_robin
+    --stale-request-timeout-secs 1800
 ```
 
 #### Benchmark
@@ -959,8 +956,7 @@ sgl-router \
     --host 127.0.0.1 \
     --port 6688 \
     --request-timeout-secs 1800 \
-    --stale-request-timeout-secs 1800 \
-    --policy round_robin
+    --stale-request-timeout-secs 1800
 ```
 
 #### Benchmark
@@ -1164,8 +1160,7 @@ sgl-router \
     --host 127.0.0.1 \
     --port 6688 \
     --request-timeout-secs 1800 \
-    --stale-request-timeout-secs 1800 \
-    --policy round_robin
+    --stale-request-timeout-secs 1800
 ```
 
 #### Benchmark
