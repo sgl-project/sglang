@@ -26,6 +26,7 @@ import torch
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
+    InitLoadBackParams,
     InsertParams,
     MatchPrefixParams,
 )
@@ -523,6 +524,175 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                 self.assertEqual(
                     core.node_by_id(inherited.inserted_host_node).priority, high_key
                 )
+
+
+class TestFlexKVRestoredPriority(CustomTestCase):
+    """Both FlexKV load paths must stamp the restored suffix with the
+    restoring request's eviction sort key instead of inheriting the
+    anchor's: with low values first, a priority-100 restore under a
+    priority-0 anchor would otherwise keep the anchor's key and a
+    priority-50 leaf would be evicted before it."""
+
+    @staticmethod
+    def _import_flexkv():
+        import sys
+
+        # The connector module requires the native FlexKV package; the
+        # restore paths under test only need its name resolvable.
+        connector = unittest.mock.Mock(FlexKVConnector=object)
+        with unittest.mock.patch.dict(
+            sys.modules,
+            {"sglang.srt.mem_cache.storage.flexkv.flexkv_connector": connector},
+        ):
+            from sglang.srt.mem_cache.storage.flexkv import flexkv_radix_cache
+            from sglang.srt.mem_cache.storage.flexkv.flexkv_radix_cache import (
+                FlexKVMode,
+                FlexKVRadixCache,
+                _LoadBackMarker,
+            )
+        return FlexKVMode, FlexKVRadixCache, _LoadBackMarker, flexkv_radix_cache
+
+    @staticmethod
+    def _make_cache(low_first: bool) -> RadixCache:
+        return TestPriorityEvictionDirection._make_cache(low_first)
+
+    @staticmethod
+    def _insert_req(cache: RadixCache, tokens, priority) -> None:
+        TestPriorityEvictionDirection._insert_req(None, cache, tokens, priority)
+
+    @staticmethod
+    def _present(cache, tokens) -> bool:
+        return TestPriorityEvictionDirection._present(cache, tokens)
+
+    @staticmethod
+    def _as_flexkv(cache: RadixCache, FlexKVRadixCache) -> "FlexKVRadixCache":
+        """A FlexKVRadixCache view over the RadixCache's state: the restore
+        methods resolve through the FlexKV class while sharing the tree."""
+        flexkv = FlexKVRadixCache.__new__(FlexKVRadixCache)
+        flexkv.__dict__.update(cache.__dict__)
+        return flexkv
+
+    @staticmethod
+    def _restoring_allocator():
+        """Allocator double for _allocate_and_load: enough capacity, and
+        absorbs every free call the evict/insert paths can make."""
+        return SimpleNamespace(
+            device=torch.device("cpu"),
+            page_size=1,
+            available_size=lambda: 64,
+            alloc=lambda n: torch.arange(n, dtype=torch.int64),
+            free=lambda slots: None,
+            free_segment=lambda *args, **kwargs: None,
+        )
+
+    def test_mp_load_back_stamps_restoring_request_key(self):
+        FlexKVMode, FlexKVRadixCache, _LoadBackMarker, module = self._import_flexkv()
+        assert FlexKVMode  # imported for the IP test below
+
+        for low_first in (False, True):
+            with self.subTest(low_first=low_first):
+                cache = self._make_cache(low_first)
+                self._insert_req(cache, [1, 2], priority=0)
+                self._insert_req(cache, [5, 6, 7, 8], priority=50)
+                anchor = cache.root_node.children[1]
+
+                handle = CacheRequestHandle("restore", 0)
+                cache._load_markers = {
+                    handle: _LoadBackMarker(
+                        key=RadixKey(array("q", [1, 2, 3, 4])), value_numel=2
+                    )
+                }
+                cache.flexkv_connector = unittest.mock.Mock()
+                cache.flexkv_connector.retrieve_kv.return_value = 2
+                cache.token_to_kv_pool_allocator = self._restoring_allocator()
+                req = SimpleNamespace(priority=100, cache_request_handle=handle)
+                with unittest.mock.patch.object(
+                    module, "shares_memory", return_value=False
+                ):
+                    num, node = self._as_flexkv(cache, FlexKVRadixCache).init_load_back(
+                        InitLoadBackParams(
+                            best_match_node=anchor, host_hit_length=2, req=req
+                        )
+                    )
+                self.assertEqual(num, 2)
+                suffix = anchor.children[3]
+                expected = ~100 if low_first else 100
+                self.assertEqual(suffix.priority, expected)
+                self.assertNotEqual(suffix.priority, anchor.priority)
+
+                # The restoring request's own checkpoint cannot repair an
+                # inherited key (max() only raises), so the stamp decides
+                # the eviction order.
+                cache.evict(EvictParams(num_tokens=2))
+                if low_first:
+                    # Bot scenario: the priority-100 suffix goes before the
+                    # priority-50 leaf; an inherited anchor key (-1) would
+                    # have kept the suffix and evicted the leaf first.
+                    self.assertFalse(self._present(cache, [1, 2, 3, 4]))
+                    self.assertTrue(self._present(cache, [5, 6, 7, 8]))
+                else:
+                    # Normal direction: 50 is the lower priority, so the
+                    # leaf goes first; an inherited anchor key (0) would
+                    # have evicted the suffix before the leaf.
+                    self.assertFalse(self._present(cache, [5, 6, 7, 8]))
+                    self.assertTrue(self._present(cache, [1, 2, 3, 4]))
+                self.assertTrue(self._present(cache, [1, 2]))
+
+    def test_ip_match_prefix_stamps_restoring_request_key(self):
+        FlexKVMode, FlexKVRadixCache, _LoadBackMarker, module = self._import_flexkv()
+
+        for low_first in (False, True):
+            with self.subTest(low_first=low_first):
+                cache = self._make_cache(low_first)
+                self._insert_req(cache, [1, 2], priority=0)
+                anchor = cache.root_node.children[1]
+
+                cache._mode = FlexKVMode.IP
+                cache.flexkv_connector = unittest.mock.Mock()
+                cache.flexkv_connector.lookup_kv.return_value = (0, 2)
+                cache.flexkv_connector.start_load_kv_layerwise.return_value = (2, None)
+                cache.token_to_kv_pool_allocator = self._restoring_allocator()
+                req = SimpleNamespace(priority=100)
+                with unittest.mock.patch.object(
+                    module, "shares_memory", return_value=False
+                ):
+                    result = self._as_flexkv(cache, FlexKVRadixCache).match_prefix(
+                        MatchPrefixParams(
+                            key=RadixKey(array("q", [1, 2, 3, 4])), req=req
+                        )
+                    )
+                self.assertEqual(result.device_prefix_len, 4)
+                suffix = anchor.children[3]
+                expected = ~100 if low_first else 100
+                self.assertEqual(suffix.priority, expected)
+                self.assertEqual(result.last_device_node, suffix)
+                self.assertEqual(result.device_prefix_len, 4)
+                suffix = anchor.children[3]
+                expected = ~100 if low_first else 100
+                self.assertEqual(suffix.priority, expected)
+                self.assertEqual(result.last_device_node, suffix)
+
+    def test_ip_match_prefix_without_req_inherits_anchor_key(self):
+        FlexKVMode, FlexKVRadixCache, _LoadBackMarker, module = self._import_flexkv()
+
+        cache = self._make_cache(low_first=True)
+        self._insert_req(cache, [1, 2], priority=0)
+        anchor = cache.root_node.children[1]
+
+        cache._mode = FlexKVMode.IP
+        cache.flexkv_connector = unittest.mock.Mock()
+        cache.flexkv_connector.lookup_kv.return_value = (0, 2)
+        cache.flexkv_connector.start_load_kv_layerwise.return_value = (2, None)
+        cache.token_to_kv_pool_allocator = self._restoring_allocator()
+        with unittest.mock.patch.object(module, "shares_memory", return_value=False):
+            result = self._as_flexkv(cache, FlexKVRadixCache).match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", [1, 2, 3, 4])), req=None)
+            )
+        # Legacy callers without a request keep the documented fallback:
+        # the suffix inherits the anchor's key.
+        suffix = anchor.children[3]
+        self.assertEqual(suffix.priority, anchor.priority)
+        self.assertEqual(result.device_prefix_len, 4)
 
 
 if __name__ == "__main__":
