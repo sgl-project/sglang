@@ -875,6 +875,7 @@ class USPAttention(nn.Module):
         skip_sequence_parallel: bool = False,
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
+        compute_dtype: torch.dtype | None = None,
         capture_dense_attention: bool = False,
         global_num_heads: int | None = None,
         **extra_impl_args,
@@ -898,6 +899,9 @@ class USPAttention(nn.Module):
             is_cross_attention:
               sparse backend preferences may select a compatible dense backend
               for cross-attention while remaining strict for self-attention.
+            compute_dtype:
+              explicit attention compute precision when it differs from the
+              ambient model-loading mixed precision policy.
         """
         super().__init__()
         self.capture_dense_attention = capture_dense_attention
@@ -909,7 +913,7 @@ class USPAttention(nn.Module):
         if num_kv_heads is None:
             num_kv_heads = num_heads
 
-        dtype = get_compute_dtype()
+        dtype = compute_dtype or get_compute_dtype()
         attn_backend = get_attn_backend(
             head_size,
             dtype,
