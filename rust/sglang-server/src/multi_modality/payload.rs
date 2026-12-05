@@ -36,10 +36,9 @@ pub fn resolve_media_work(
     resolve_media_work_with_budget(input_ids, mm, None)
 }
 
-pub(crate) fn effective_byte_limit(limit: Option<u64>) -> u64 {
-    use sglang_mm::driver::MAX_REQUEST_BYTES;
-
-    limit.unwrap_or(MAX_REQUEST_BYTES).min(MAX_REQUEST_BYTES)
+pub(crate) fn effective_byte_limit(limit: Option<u64>) -> Result<u64, MediaError> {
+    let server_limit = sglang_mm::driver::max_request_bytes().map_err(MediaError::Server)?;
+    Ok(limit.unwrap_or(server_limit).min(server_limit))
 }
 
 /// Resolve inline and prefetched sources under the same whole-request budget.
@@ -59,7 +58,7 @@ pub fn resolve_media_work_with_budget(
         cancellation: _,
     } = mm;
     let mut prefetched = prefetched.into_iter();
-    let budget = ByteBudget::new(effective_byte_limit(max_request_bytes));
+    let budget = ByteBudget::new(effective_byte_limit(max_request_bytes)?);
     let (images, image_hints) = collect_media(image_data, &mut prefetched, "image_data", &budget)?;
     let (videos, video_hints) = collect_media(video_data, &mut prefetched, "video_data", &budget)?;
     let (audios, audio_hints) = collect_media(audio_data, &mut prefetched, "audio_data", &budget)?;
@@ -232,12 +231,12 @@ mod tests {
 
     #[test]
     fn public_media_budget_cannot_exceed_server_limit() {
-        use sglang_mm::driver::MAX_REQUEST_BYTES;
+        use sglang_mm::driver::DEFAULT_MAX_REQUEST_BYTES;
 
         // Shared allocations let the request exceed the aggregate limit without
         // allocating one buffer per item.
         let chunk = Bytes::from(vec![0; 1 << 20]);
-        let count = MAX_REQUEST_BYTES as usize / chunk.len() + 1;
+        let count = DEFAULT_MAX_REQUEST_BYTES as usize / chunk.len() + 1;
         let work = MmData {
             audio_data: vec![src("file:///sample.wav"); count],
             prefetched: vec![chunk; count],

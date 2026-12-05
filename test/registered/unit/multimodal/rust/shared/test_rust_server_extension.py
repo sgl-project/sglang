@@ -743,7 +743,7 @@ def launch_context(server_cls, cores=(None, None), disagg=None):
         ),
         patch.object(server_cls, "_partition_cores", return_value=cores),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(server_cls, "_watch_startup_failure"),
+        patch.object(server_cls, "_watch_fatal_failure"),
         patch.object(
             server_module,
             "get_mm",

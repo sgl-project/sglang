@@ -45,7 +45,7 @@ static PERMITS: LazyLock<Arc<Semaphore>> =
 /// (`TokenizerManager._validate_mm_limits`). Unset means no per-modality limit,
 /// as in Python. Python has no fixed item cap, and neither does this.
 ///
-/// The global [`sglang_mm::driver::MAX_REQUEST_BYTES`] or a lower processor
+/// The global [`sglang_mm::driver::max_request_bytes`] or a lower processor
 /// limit is enforced while fetching. In `sglang_mm::driver::process` every
 /// source would already be resident.
 /// It bounds buffered media bytes regardless of the item count. The driver
@@ -104,7 +104,7 @@ pub async fn prefetch_all(
         .iter()
         .map(|r| plan(r.mm.as_deref(), r.input_ids.as_deref()))
         .collect::<Result<Vec<_>, MediaError>>()?;
-    let byte_limit = effective_byte_limit(processor.and_then(|p| p.media_byte_limit()));
+    let byte_limit = effective_byte_limit(processor.and_then(|p| p.media_byte_limit()))?;
     let fetches = plans.into_iter().map(|sources| async {
         let started = Instant::now();
         let fetched =
@@ -259,8 +259,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use sglang_mm::driver::MAX_REQUEST_BYTES;
-
     use super::*;
 
     fn fixture_policy() -> MediaPolicy {
@@ -629,7 +627,7 @@ mod tests {
                 let sources = vec![(source, MmModality::Image)];
                 let fetched = fetch_ordered(
                     sources,
-                    MAX_REQUEST_BYTES,
+                    u64::MAX,
                     Some(processor),
                     &permits,
                     &fixture_policy(),
@@ -865,7 +863,7 @@ mod tests {
             format!("http://{addr}/a.png"),
             format!("http://{addr}/b.png"),
         ];
-        let fetched = fetch_for_test(sources, MAX_REQUEST_BYTES).await.unwrap();
+        let fetched = fetch_for_test(sources, u64::MAX).await.unwrap();
         assert_eq!(fetched.iter().map(|b| b.len()).sum::<usize>(), 8192);
     }
 

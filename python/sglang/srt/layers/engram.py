@@ -64,6 +64,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
     is_dp_gatherv_active,
+    note_dp_exchange_in_prefill_graph,
     world_dp_gather_enabled,
 )
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -1718,6 +1719,9 @@ class EngramEmbedding(nn.Module):
             return self._dp_global_buffer_lookup(indices, forward_batch)
         if sum(sizes) == 0:
             return self.new_rows(indices)
+        # A graph that captures this exchange cannot replay next to an idle,
+        # eager DP rank (prefill_graph_tolerates_sum_len).
+        note_dp_exchange_in_prefill_graph()
         ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
         get_parallel().tp_group.all_gatherv(
             indices.contiguous(), sizes=sizes, output=ids
