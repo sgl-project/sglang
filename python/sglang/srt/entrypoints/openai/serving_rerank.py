@@ -1,7 +1,8 @@
 import heapq
 import logging
 import math
-from typing import Any, Dict, List, Optional, Union
+from functools import lru_cache
+from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
@@ -135,6 +136,60 @@ def _get_jinja_env():
     )
 
 
+class _RoleDecisions(NamedTuple):
+    by_role: bool
+    adds_system: bool
+
+
+@lru_cache(maxsize=32)
+def _role_decisions(chat_template: str) -> _RoleDecisions:
+    env = _get_jinja_env()
+    from jinja2 import nodes
+    from jinja2.exceptions import TemplateSyntaxError
+
+    # A template that does not parse keeps the user roles; rendering reports the syntax error.
+    try:
+        ast = env.parse(chat_template)
+    except TemplateSyntaxError:
+        return _RoleDecisions(False, False)
+    # A template that binds `messages` itself may filter a list other than the request's.
+    macro_params = {
+        id(arg) for macro in ast.find_all(nodes.Macro) for arg in macro.args
+    }
+    bound_names = [
+        node.name
+        for node in ast.find_all(nodes.Name)
+        if node.ctx != "load" and id(node) not in macro_params
+    ]
+    # Macro and import statements bind plain strings rather than `Name` nodes.
+    bound_names += [node.name for node in ast.find_all(nodes.Macro)]
+    bound_names += [node.target for node in ast.find_all(nodes.Import)]
+    for node in ast.find_all(nodes.FromImport):
+        bound_names += [n[1] if isinstance(n, tuple) else n for n in node.names]
+    if "messages" in bound_names:
+        return _RoleDecisions(False, False)
+    roles = set()
+    # A macro parameter may still be named `messages`, so only top-level statements count.
+    for stmt in ast.body:
+        if not isinstance(stmt, (nodes.Assign, nodes.Output)):
+            continue
+        # Output expressions may read the system message, never the query or document.
+        is_output = isinstance(stmt, nodes.Output)
+        for node in stmt.find_all(nodes.Filter):
+            if node.name != "selectattr" or len(node.args) != 3:
+                continue
+            if not (isinstance(node.node, nodes.Name) and node.node.name == "messages"):
+                continue
+            attr, test, value = node.args
+            if not all(isinstance(arg, nodes.Const) for arg in (attr, test, value)):
+                continue
+            if attr.value != "role" or test.value not in ("eq", "equalto", "=="):
+                continue
+            if not is_output or value.value == "system":
+                roles.add(value.value)
+    return _RoleDecisions({"query", "document"} <= roles, "system" in roles)
+
+
 def _render_jinja_chat_template(
     chat_template: str,
     *,
@@ -152,12 +207,19 @@ def _render_jinja_chat_template(
         document if isinstance(document, str) else _extract_text_from_content(document)
     )
 
-    render_kwargs = {
-        "messages": [
-            {"role": "user", "content": query_text},
-            {"role": "user", "content": doc_text},
-        ]
-    }
+    # Checkpoints pick the two inputs by role; custom templates filter on "user".
+    by_role, adds_system = _role_decisions(chat_template)
+    query_role, document_role = ("query", "document") if by_role else ("user", "user")
+    messages = [
+        {"role": query_role, "content": query_text},
+        {"role": document_role, "content": doc_text},
+    ]
+    # The checkpoint template takes the instruction from a system message.
+    # The example template reads the `instruct` variable and indexes messages[0]/messages[1].
+    if instruct and by_role and adds_system:
+        messages.insert(0, {"role": "system", "content": instruct})
+
+    render_kwargs = {"messages": messages}
     # Only pass instruct when explicitly provided; template uses `default(...)`
     # which works only when the variable is undefined (not None).
     if instruct:
