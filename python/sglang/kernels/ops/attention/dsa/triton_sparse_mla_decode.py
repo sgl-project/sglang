@@ -43,16 +43,18 @@ _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
 
 @functools.lru_cache(maxsize=1)
 def _fp8_lengths_split_pipe_stages() -> int:
-    """PIPE_STAGES of the split-K tile loop for an FP8 launch with ``lengths``.
+    """PIPE_STAGES for an FP8 split-K launch with ``lengths`` (DCP decode).
 
-    With ``lengths`` and three stages (the kernel default), Triton 3.9.0 places
-    the 64-wide tail MFMA four instructions after the 128-wide score MFMA whose
-    result it accumulates onto. Its LLVM puts no wait states between two
-    different MFMAs that share an accumulator (llvm/llvm-project#218363 does,
-    and is not in 3.9.0), so on gfx950 the tail read the accumulator too early:
-    from three tiles per split up, the partial LSEs were wrong and changed from
-    run to run. Two stages keep the two MFMAs apart. Triton 3.8.0 keeps the
-    default: there it is two stages that are wrong (16 heads, 2 rows).
+    Workaround for a compiler bug; the kernel itself is correct. On gfx950,
+    Triton 3.9.0 compiles this launch with three stages (the default) into
+    code that returns wrong results, different on every run: two chained MFMA
+    instructions of different kinds end up too close together, without the
+    wait the hardware needs between them. With two stages they end up far
+    enough apart.
+
+    The real fix is in the compiler (llvm/llvm-project#218363), which Triton
+    3.9.0 does not include; remove this once the Triton we build has it.
+    Triton 3.8.0 keeps three stages, because there two stages hit the same bug.
     """
     if not is_gfx95_supported():
         return 3
