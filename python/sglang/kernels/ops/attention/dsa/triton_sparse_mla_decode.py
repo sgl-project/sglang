@@ -49,8 +49,9 @@ def _fp8_lengths_split_pipe_stages() -> int:
     Triton 3.9.0 compiles this launch with three stages (the default) into
     code that returns wrong results, different on every run: two chained MFMA
     instructions of different kinds end up too close together, without the
-    wait the hardware needs between them. With two stages they end up far
-    enough apart.
+    wait the hardware needs between them. Two stages only change the order in
+    which the compiler emits the loop; in that order the two are far enough
+    apart. That is checked in the generated assembly, not guaranteed.
 
     The real fix is in the compiler (llvm/llvm-project#218363), which Triton
     3.9.0 does not include; remove this once the Triton we build has it.
