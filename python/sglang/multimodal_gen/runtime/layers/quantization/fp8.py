@@ -131,6 +131,17 @@ def _quantize_block_fp8_activation(x, block_size=(128, 128), scale_min=1e-4):
     block_m, block_k = block_size
     if k % block_k:
         raise ValueError("FP8 activation channels must align to the block size")
+    if (
+        _is_cuda
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and (block_m, block_k) == (128, 128)
+        and x.numel() > 0
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    ):
+        from sglang.kernels.ops.diffusion import quantize_block_fp8_activation
+
+        return quantize_block_fp8_activation(x, scale_min)
     blocks = (
         F.pad(x, (0, 0, 0, (-m) % block_m))
         .float()
@@ -659,9 +670,7 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
         if not torch.isfinite(scales).all() or not (scales > 0).all():
             raise ValueError("FP8 scales must be finite and positive")
 
-    def apply(self, layer, x, bias=None):
-        from sglang.kernels import KernelBackend, get_kernel
-
+    def prepare_input(self, layer, x):
         if layer.training or torch.is_grad_enabled():
             raise RuntimeError("Block FP8 requires eval and no_grad inference")
         if x.shape[-1] != layer.input_size_per_partition:
@@ -677,12 +686,24 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
                 )
             x = x.to(layer.orig_dtype)
         if x.numel() == 0:
-            return x.new_empty((*x.shape[:-1], layer.output_size_per_partition))
-        quantized, scales = _quantize_block_fp8_activation(
+            return None
+        return _quantize_block_fp8_activation(
             x.reshape(-1, layer.input_size_per_partition),
             self.activation_block_size,
             self.quant_config.activation_scale_min,
         )
+
+    def apply(self, layer, x, bias=None):
+        return self.apply_prepared(layer, x, self.prepare_input(layer, x), bias)
+
+    def apply_prepared(self, layer, x, prepared, bias=None):
+        from sglang.kernels import KernelBackend, get_kernel
+
+        if prepared is None:
+            return x.new_empty(
+                (*x.shape[:-1], layer.output_size_per_partition), dtype=layer.orig_dtype
+            )
+        quantized, scales = prepared
         output = get_kernel("gemm.w8a8_block_fp8_matmul_triton", KernelBackend.TRITON)(
             quantized,
             layer.weight,

@@ -35,8 +35,8 @@ Some models may require `--trust-remote-code`.
     <tr>
       <td><strong>Qwen3-Reranker (decoder-only yes/no)</strong></td>
       <td><code>Qwen/Qwen3-Reranker-8B</code></td>
-      <td><code>examples/chat_template/qwen3_reranker.jinja</code></td>
-      <td>Decoder-only reranker using next-token logprob scoring for labels (yes/no). Launch <strong>without</strong> <code>--is-embedding</code>.</td>
+      <td><code>examples/chat_template/qwen3_reranker.jinja</code> for older revisions; current checkpoints ship their own</td>
+      <td>Decoder-only reranker using next-token logprob scoring for labels (yes/no). The checkpoint's own chat template is used when it is a reranker prompt. Launch <strong>without</strong> <code>--is-embedding</code>.</td>
     </tr>
     <tr>
       <td><strong>Qwen3-VL-Reranker (multimodal yes/no)</strong></td>
@@ -95,7 +95,7 @@ for item in response_json:
 
 - `query` (required): The query text to rank documents against
 - `documents` (required): List of documents to be ranked
-- `model` (required): Model to use for reranking
+- `model` (optional): Accepted for client compatibility and ignored; the server reranks with the model it was launched with
 - `top_n` (optional): Maximum number of documents to return. Defaults to returning all documents. If specified value is greater than the total number of documents, all documents will be returned.
 - `return_documents` (optional): Whether to return documents in the response. Defaults to `True`.
 
@@ -109,13 +109,15 @@ python3 -m sglang.launch_server \
   --trust-remote-code \
   --disable-radix-cache \
   --host 0.0.0.0 \
-  --port 8001 \
-  --chat-template examples/chat_template/qwen3_reranker.jinja
+  --port 8001
 ```
 
 <Note>
 Qwen3-Reranker uses decoder-only logprob scoring (yes/no). Do NOT launch it with `--is-embedding`.
 </Note>
+
+Current checkpoints ship their own reranker chat template and need no extra flag. For an older revision, or a
+checkpoint whose template is not a reranker prompt, add `--chat-template examples/chat_template/qwen3_reranker.jinja`.
 
 ### Example Client Request (supports optional instruct, top_n, and return_documents)
 
@@ -140,7 +142,7 @@ curl -X POST http://127.0.0.1:8001/v1/rerank \
 
 - `query` (required): The query text to rank documents against
 - `documents` (required): List of documents to be ranked
-- `model` (required): Model to use for reranking
+- `model` (optional): Accepted for client compatibility and ignored; the server reranks with the model it was launched with
 - `instruct` (optional): Instruction text for the reranker
 - `top_n` (optional): Maximum number of documents to return. Defaults to returning all documents. If specified value is greater than the total number of documents, all documents will be returned.
 - `return_documents` (optional): Whether to return documents in the response. Defaults to `True`.
@@ -187,7 +189,7 @@ Example (with `top_n: 2`):
 
 ### Common Pitfalls
 
-- **`--chat-template` is required.** Without `--chat-template examples/chat_template/qwen3_reranker.jinja`, the server does not recognize the model as a decoder-only reranker and returns a 400 error: `"This model does not appear to be an embedding model by default. Please add `--is-embedding`..."`. The fix is to add the chat template flag, NOT `--is-embedding`.
+- **HTTP 400 `"This model does not appear to be an embedding model by default. Please add `--is-embedding`..."`.** The checkpoint's chat template is not a reranker prompt, so the server does not recognize the model as a decoder-only reranker. Add `--chat-template examples/chat_template/qwen3_reranker.jinja`: `--chat-template` is needed only when the checkpoint's template is not a reranker prompt. Do NOT add `--is-embedding`.
 - If you launch Qwen3-Reranker with `--is-embedding`, `/v1/rerank` cannot compute yes/no logprob scores. Relaunch **without** `--is-embedding`.
 - If you see a validation error like "score should be a valid number" and the backend returned a list, upgrade to a version that coerces `embedding[0]` into `score` for rerank responses.
 
@@ -330,7 +332,7 @@ for item in results:
 - `documents` (required): List where each document can be a string or list of content parts (same format as query)
 - `instruct` (optional): Instruction text for the reranker
 - `top_n` (optional): Maximum number of documents to return
-- `return_documents` (optional): Whether to return documents in the response (default: `false`)
+- `return_documents` (optional): Whether to return documents in the response (default: `true`)
 
 ### Common Pitfalls
 
