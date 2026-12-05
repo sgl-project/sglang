@@ -86,12 +86,13 @@ class SchedulerDllmMixin:
         forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
 
         can_run_list = adder.can_run_list
+        # Preempted requests are released already, admitted or not.
+        self._update_state_for_batch(adder)
         if not can_run_list:
             return None
 
-        # Record metrics and update state
+        # Record metrics
         set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(adder)
 
         # Create and prepare batch
         new_batch = self._create_dllm_batch(
@@ -303,6 +304,7 @@ class SchedulerDllmMixin:
             self.priority_scheduling_preemption_threshold,
             prefill_max_requests=get_schedule().prefill_max_requests,
             dllm_config=self.dllm_config,
+            can_requeue=self.can_requeue_preempted,
         )
 
     def _process_dllm_batches(
@@ -360,9 +362,7 @@ class SchedulerDllmMixin:
     def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
         """Update state for the batch."""
 
-        if adder.preempt_list:
-            for req in adder.preempt_list:
-                self._add_request_to_queue(req)
+        self.requeue_preempted(adder)
 
     def _create_dllm_batch(
         self: Scheduler,
@@ -409,20 +409,32 @@ class SchedulerDllmMixin:
             # Check if batch is full
             running_bs = len(running_batch.reqs)
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            if self.enable_priority_preemption and adder.preempts_by_demand:
+                running_batch.batch_is_full = False
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs, num_held_rows=num_held_rows
             ):
                 running_batch.batch_is_full = True
 
             # Try preemption if batch is full
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
+            needs_row = running_batch.batch_is_full
+            if needs_row:
+                if (
+                    not self.enable_priority_preemption
+                    or not adder.preempt_before_matching(req, self.request_retirer)
                 ):
                     break
 
             # Prepare and add request
             req.init_next_round_input(self.tree_cache)
+            if self.enable_priority_preemption and not adder.preempt_after_matching(
+                req,
+                self.request_retirer,
+                needs_row=needs_row,
+                has_chunked_req=True,
+                truncation_align_size=self.truncation_align_size,
+            ):
+                break
             res = adder.add_one_req(
                 req,
                 has_chunked_req=True,

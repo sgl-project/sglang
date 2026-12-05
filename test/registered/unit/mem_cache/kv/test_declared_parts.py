@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import msgspec
 import torch
@@ -32,6 +33,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_parallel, mamba_cache_chunk_size
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -986,13 +988,44 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(units[request.name], 2)
         self.assertEqual(reclaim[request.name], 0)
 
+    def test_every_released_request_unit_frees_room(self):
+        """Preempted requests give their request units back, also those beyond
+        the one the incoming request takes, and that room serves tokens."""
+        storage, plan, _ = _build(state=True, gamma=3, replay=_GDN_SPEC_REPLAY)
+        allocator = storage.allocator
+        victims = [SimpleNamespace(rid=f"r{i}", kv=_StateRequestKV()) for i in range(2)]
+        storage.acquire(victims)
+        tree_cache = MagicMock()
+        tree_cache.full_evictable_size.return_value = 0
+        tree_cache.window_evictable_size.return_value = 0
+        tree_cache.mamba_evictable_size.return_value = 0
+        tree_cache.window_retain_size.return_value = 16
+        tree_cache.window_checkpoint_interval.return_value = 0
+        tree_cache.supports_prefix_sharing.return_value = False
+        budget = ChainPrefillBudget(allocator, tree_cache)
+
+        def largest_demand(released_rows):
+            with budget.crediting_release(
+                tokens=0, state_slots=0, request_rows=released_rows
+            ):
+                return max(
+                    (
+                        tokens
+                        for tokens in range(0, 4096)
+                        if budget._admits(KVDemand(full_tokens=tokens, request_rows=1))
+                    ),
+                    default=-1,
+                )
+
+        self.assertGreater(largest_demand(2), largest_demand(1))
+
     def test_reclaim_guard_prices_request_rows(self):
         """The prefix tree evicts only for a demand that fits once everything
         evictable is gone: that check prices the request rows the demand binds,
         as the fit checks that stop the eviction do. Without them, a demand
         whose state alone fits but whose request units do not evicts every
         cached entry and still fails."""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import patch
 
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
