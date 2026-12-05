@@ -132,6 +132,50 @@ class TestSM90MegaMHC(unittest.TestCase):
                 mhc._can_use_mega_mhc(self.cfg._replace(cp_prefill=False), True)
             )
 
+    def test_disabled_boundary_skips_phase_platform_and_flag_checks(self):
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+
+        norm = SimpleNamespace(
+            cast_x_before_out_mul=False,
+            variance_size_override=None,
+            weight=torch.ones(5120, dtype=torch.bfloat16),
+        )
+        layer = SimpleNamespace(
+            boundary_mhc_fusions=True,
+            engram=None,
+            attn_hc=SimpleNamespace(cfg=self.cfg),
+            input_layernorm=norm,
+            self_attn=SimpleNamespace(
+                accepts_mxfp8_swizzled_input=lambda: False,
+                accepts_deepgemm_mxfp8_input=lambda: False,
+            ),
+            mega_mhc_enabled_phases=(False, False),
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        r = torch.empty(2, 4, 5120, dtype=torch.bfloat16)
+        y = torch.empty(2, 5120, dtype=torch.bfloat16)
+        coeff = (torch.empty(2, 4), torch.empty(2, 4), torch.empty(2, 4, 4))
+        with (
+            patch.object(
+                mhc,
+                "mega_mhc_is_decode",
+                side_effect=AssertionError("phase check in disabled layer loop"),
+            ),
+            patch.object(
+                mhc,
+                "_can_use_mega_mhc",
+                side_effect=AssertionError("capability check in disabled layer loop"),
+            ),
+            patch.object(mhc, "_can_use_decode_post_combine", return_value=False),
+            patch.object(mhc, "post", return_value=r),
+        ):
+            read = boundary.HcRead(layer, True).bind(batch, boundary.LayerCall())
+            for _ in range(3):
+                nxt = read.next_boundary
+                self.assertIs(nxt.mega_mhc_enabled, False)
+                state = mhc._post_fusion(layer.attn_hc, y, r, coeff, nxt)
+                self.assertIs(state.residual, r)
+
     def test_zero_rows_do_not_enter_megamhc(self):
         r = torch.empty(0, 4, 5120, dtype=torch.bfloat16)
         y = torch.empty(0, 5120, dtype=torch.bfloat16)
@@ -197,7 +241,9 @@ class TestSM90MegaMHC(unittest.TestCase):
             envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.override(True),
         ):
             for rows in (32, 4096):
-                boundary = boundary._replace(is_decode=rows == 32)
+                boundary = boundary._replace(
+                    is_decode=rows == 32, mega_mhc_enabled=True
+                )
                 y = torch.randn(rows, 5120, device="cuda", dtype=torch.bfloat16)
                 r = torch.randn(rows, 4, 5120, device="cuda", dtype=torch.bfloat16)
                 coeff = (

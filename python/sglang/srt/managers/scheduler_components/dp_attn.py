@@ -47,6 +47,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
@@ -457,6 +458,14 @@ def _local_prefill_cuda_graph_vote(
         # Conversion replays the breakable graphs only; full's fixed
         # request-slot geometry does not cover converted decode tails.
         and breakable_prefill
+        # Conversion loses the decode phase before ForwardBatch saves its mode.
+        # Veto the min-reduced graph vote when SM90's phase policies differ;
+        # every DP rank must choose the same replay/eager path.
+        and not (
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL.get()
+            != envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.get()
+            and get_platform().is_sm90
+        )
         # decode->extend conversion eligibility; needs the captured-graph
         # prefill runner, not the eager fallback.
         and isinstance(prefill_graph_runner, PrefillCudaGraphRunner)
