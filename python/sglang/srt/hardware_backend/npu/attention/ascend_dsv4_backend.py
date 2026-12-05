@@ -4642,11 +4642,12 @@ class DeepseekV4AscendAttnBackend(
         # Sizes come from the V4 kernels' ABI rather than from probing synthetic
         # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
         # buffers through the ds41 probes.
-        attention_metadata_size = (
-            npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
-            if is_npu_arch35()
-            else npu_attention_ops.get_sparse_flash_mla_metadata_size()
-        )
+        if self._dsv4_has_c4 or self.is_draft_worker:
+            attention_metadata_size = (
+                npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
+                if is_npu_arch35()
+                else npu_attention_ops.get_sparse_flash_mla_metadata_size()
+            )
         if self._dsv4_has_c4:
             for key in (
                 "kernel_metadata_c1a",

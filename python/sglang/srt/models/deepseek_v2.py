@@ -1026,6 +1026,28 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_ascend_ops()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        self._fuse_ascend_shared_expert = False
+        if _is_npu and get_moe_a2a_backend().is_ascend_ops():
+            modes = self.experts.dispatcher.moe_ascend_ops_config
+            self._fuse_ascend_shared_expert = (
+                not getattr(self.experts, "is_draft", False)
+                and modes.uses_deepgemm_shared_expert
+            )
+            if self._fuse_ascend_shared_expert:
+                if not (
+                    self._shared_expert_tp1
+                    and self.shared_experts is not None
+                    and config.n_shared_experts == 1
+                    and not self._fuse_shared_experts_inside_sbo
+                ):
+                    raise ValueError(
+                        "DeepGEMM shared fusion requires one replicated shared expert"
+                    )
+                from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+                    require_deepgemm_shared_expert,
+                )
+
+                require_deepgemm_shared_expert()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1594,6 +1616,23 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
+        if (
+            self._fuse_ascend_shared_expert
+            and getattr(self.experts, "_ascend_shared_weights", None) is None
+        ):
+            # The shared linears must reach their final NPU layout before packing.
+            from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+                pack_shared_weights,
+            )
+
+            routed_post_scale = (
+                1.0
+                if self.routed_scaling_factor_fused_in_topk
+                else self.routed_scaling_factor
+            )
+            self.experts._ascend_shared_weights = pack_shared_weights(
+                self.shared_experts, routed_post_scale
+            )
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1622,7 +1661,11 @@ class DeepseekV2MoE(nn.Module):
                     routing = run_mega_gate(
                         self, hidden_states, input_ids_global, gate_buf, forward_batch
                     )
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+            if (
+                not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and not self._fuse_ascend_shared_expert
+            ):
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
@@ -1641,8 +1684,8 @@ class DeepseekV2MoE(nn.Module):
         if routing is not None:
             if routing.in_buffer:
                 # run_mega_gate wrote the physical ids/weights straight into the
-                # AscendOps DeepGEMM SymmBuffer; hand those views to the
-                # dispatcher so run_deepgemm_prefill can skip its copy.
+                # AscendOps DeepGEMM SymmBuffer; pass the views to the dispatcher
+                # so the MegaMoE adapter can skip that copy.
                 rows = hidden_states.shape[0]
                 topk_output = StandardTopKOutput(
                     gate_buf.topk_weights[:rows],
@@ -1824,6 +1867,9 @@ class DeepseekV2MoE(nn.Module):
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if self._fuse_ascend_shared_expert:
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0

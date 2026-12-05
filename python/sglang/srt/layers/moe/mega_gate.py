@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.ops.moe.mega_gate import bf16_mega_gate
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import has_deepgemm_mega_gate
 from sglang.srt.layers.moe.topk import (
     TopKConfig,
     _post_process_topk_ids,
@@ -38,6 +39,8 @@ def mega_gate_supported(moe) -> bool:
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
     ):
+        return False
+    if _is_npu and not has_deepgemm_mega_gate():
         return False
     weight = moe.gate.weight
     num_experts, hidden = weight.shape
@@ -180,7 +183,7 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
 def ascend_ops_mega_moe_buffer(moe):
     """The AscendOps DeepGEMM MegaMoE SymmBuffer, if this layer will use it.
 
-    ``run_deepgemm_prefill`` copies the routing results into this buffer today.
+    The DeepGEMM MegaMoE adapter normally copies the routing results into this buffer.
     When it already exists (after the first forward), the gate can write the
     top-k ids/weights there directly and skip that copy.
     """

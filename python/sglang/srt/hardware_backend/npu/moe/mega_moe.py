@@ -68,8 +68,13 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
     )
     capacity = state.buffer_capacity
     key = state.group
-    if state.provider == "deepgemm" and getattr(layer, "is_draft", False):
-        key = (state.group, "deepgemm_draft")
+    if state.provider == "deepgemm":
+        # Match the shared weight pairs passed to this model's vendor call.
+        geometry["num_shared_experts"] = int(
+            getattr(layer, "_ascend_shared_weights", None) is not None
+        )
+        if getattr(layer, "is_draft", False):
+            key = (state.group, "deepgemm_draft")
     registered = buffers.get(key)
     if registered is None:
         # The CANN provider looks up an initialized HCCL communicator.
@@ -89,6 +94,7 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
                 num_topk=geometry["num_topk"],
                 hidden=geometry["hidden"],
                 intermediate_hidden=geometry["intermediate_hidden"],
+                num_shared_experts=geometry["num_shared_experts"],
             )
         else:
             _, create_buffer = _mega_moe_ops()
@@ -348,7 +354,7 @@ def run_mega_moe(
 ) -> torch.Tensor:
     if state.provider == "deepgemm":
         from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
-            run_deepgemm_prefill,
+            run_deepgemm_mega_moe,
         )
 
         if (
@@ -361,7 +367,7 @@ def run_mega_moe(
         buffer = _get_symm_buffer(
             config.layer, x, config, state, 4, torch.float8_e4m3fn, True
         )
-        return run_deepgemm_prefill(x, config, state, buffer)
+        return run_deepgemm_mega_moe(x, config, state, buffer)
 
     mega_moe, _ = _mega_moe_ops()
 
