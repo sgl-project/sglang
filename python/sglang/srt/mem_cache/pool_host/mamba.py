@@ -182,6 +182,7 @@ class MambaPoolHost(HostKVCache):
             self.get_mapping_lengths(),
             self.allocator,
             self._buffer_device,
+            pin_memory=self.pin_memory,
         )
         from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_mamba_pool
 
