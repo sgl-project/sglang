@@ -250,21 +250,22 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     if get_is_capture_mode():
         return True
 
+    parallel = get_parallel()
     global_num_tokens = get_dp_global_num_tokens()
-    if global_num_tokens and not is_dsa_enable_prefill_cp():
+    if (
+        parallel.attn_dp_size > 1
+        and global_num_tokens
+        and not is_dsa_enable_prefill_cp()
+    ):
         max_tokens_per_rank = max(global_num_tokens)
-        parallel = get_parallel()
-        if parallel.attn_dp_size > 1:
-            dp_synced = len(global_num_tokens) > 1
-            if not dp_synced:
-                dp_max_num_tokens = get_dp_max_num_tokens()
-                if dp_max_num_tokens is not None:
-                    max_tokens_per_rank = dp_max_num_tokens
-                    dp_synced = True
-            if dp_synced and parallel.attn_cp_size == 1:
-                max_tokens_per_rank = ceil_div(
-                    max_tokens_per_rank, parallel.attn_tp_size
-                )
+        dp_synced = len(global_num_tokens) > 1
+        if not dp_synced:
+            dp_max_num_tokens = get_dp_max_num_tokens()
+            if dp_max_num_tokens is not None:
+                max_tokens_per_rank = dp_max_num_tokens
+                dp_synced = True
+        if dp_synced and parallel.attn_cp_size == 1:
+            max_tokens_per_rank = ceil_div(max_tokens_per_rank, parallel.attn_tp_size)
     else:
         max_tokens_per_rank = hidden_states.shape[0]
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
