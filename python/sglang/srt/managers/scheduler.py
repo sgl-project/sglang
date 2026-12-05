@@ -80,7 +80,6 @@ try:
     )
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
-import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -396,6 +395,7 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
+from sglang.srt.observability.log_redaction import redact_exception_logs
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
@@ -7896,6 +7896,8 @@ def run_scheduler_process(
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 
+        redact_exception_logs()
+
         # Ex-joiner: server_args is read-only, so override; the offset must stay.
         if scheduler.server_args.ep_join_mode in ("recover", "scale"):
             get_context().override("elastic_ep.joined", ep_join_mode=None)
@@ -7904,7 +7906,7 @@ def run_scheduler_process(
         scheduler.run_event_loop()
 
     except Exception:
-        logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
+        logger.exception("Scheduler hit an exception")
         hit_exception = True
         if scheduler is not None:
             scheduler.dump_requests_before_crash()
