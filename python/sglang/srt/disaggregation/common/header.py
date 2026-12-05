@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import enum
 import struct
-from typing import Dict, List, Optional, Sequence, Tuple, Type
+from typing import Dict, List, NoReturn, Optional, Sequence, Tuple, Type
 
 import msgspec
 import numpy as np
@@ -107,6 +107,13 @@ class WireCodec:
             for version in self._accepted.values()
             if version.transport_ver == transport_ver
         }
+        # Decode's one lookup: every header this codec accepts, less the
+        # marker byte (is_hv1 checks it), to its version and body decoder.
+        # A header that passes every check in _reject is exactly one of these.
+        self._by_header = {
+            header[1:]: (version, self._decoders[(header[3], version.transport_ver)])
+            for (_, version), header in self._headers.items()
+        }
 
     def encode(
         self,
@@ -123,6 +130,18 @@ class WireCodec:
     def decode(self, frames: Sequence[bytes]) -> Inbound:
         """Raises WireError or msgspec.DecodeError on a message to drop."""
         frame0 = frames[0]
+        entry = self._by_header.get(frame0[1:HEADER_SIZE])
+        if entry is None:
+            self._reject(frame0)
+        version, decoder = entry
+        # The body is small (blobs travel as their own frames), so a bytes
+        # slice is cheaper than a memoryview.
+        body = decoder.decode(frame0[HEADER_SIZE:])
+        return Inbound(version, body, frames[1:])
+
+    def _reject(self, frame0: bytes) -> NoReturn:
+        """Raises the WireError naming why decode found no entry for frame0's
+        header."""
         if len(frame0) < HEADER_SIZE:
             raise WireError(f"header of {len(frame0)} bytes")
         _, header_ver, transport, msg_type, transport_ver, reserved = (
@@ -140,10 +159,4 @@ class WireCodec:
                 f"unsupported version {(header_ver, transport_ver)}, "
                 f"speaks {self.versions}"
             )
-        decoder = self._decoders.get((msg_type, transport_ver))
-        if decoder is None:
-            raise WireError(f"unknown message type {msg_type:#x} at {version}")
-        # The body is small (blobs travel as their own frames), so a bytes
-        # slice is cheaper than a memoryview.
-        body = decoder.decode(frame0[HEADER_SIZE:])
-        return Inbound(version, body, frames[1:])
+        raise WireError(f"unknown message type {msg_type:#x} at {version}")
