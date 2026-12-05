@@ -425,6 +425,20 @@ class TestEncoderPreprocessorKimiGrid(CustomTestCase):
         torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
 
 
+class TestEncoderOnlyModels(CustomTestCase):
+    def test_qwen4_encoder_only_skips_the_language_model_prewarm(self):
+        """An encoder-only Qwen4 server builds no language model, so the
+        post-load precompile must not reach for one."""
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+        model = SimpleNamespace(config=SimpleNamespace(encoder_only=True))
+        with patch(
+            "sglang.srt.layers.quantization.unquant.precompile_splitk_tactics",
+            return_value=False,
+        ):
+            Qwen4ExpForConditionalGeneration.precompile_kernels_after_loading(model)
+
+
 class TestEncoderHealth(CustomTestCase):
     def test_a_busy_encoder_answers_health_at_once(self):
         """/health on an encoder in the middle of a long encode answers at once,

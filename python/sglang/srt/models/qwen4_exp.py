@@ -2988,7 +2988,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         if precompile_splitk_tactics():
             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
-        self.model.prewarm_fused_hc()
+        # An EPD encoder-only server builds no language model.
+        if not self.config.encoder_only:
+            self.model.prewarm_fused_hc()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
