@@ -2216,9 +2216,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if not self.backend.prepare_replay(forward_batch):
                 self.load_batch(forward_batch, pp_proxy_tensors)
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
+                variant = self._replay_graph_key.variant_label
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "
-                    "attention=%s%s",
+                    "attention=%s%s%s",
                     "draft" if self.model_runner.is_draft_worker else "target",
                     self._replay_graph_key.size,
                     "num_tokens" if self.ragged_verify_mode else "bs",
@@ -2230,6 +2231,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         if self.ragged_verify_mode
                         else ""
                     ),
+                    f" variant={variant}" if variant is not None else "",
                 )
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
