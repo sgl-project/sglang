@@ -256,6 +256,20 @@ def _prefill_graph_max_tokens(cfg) -> int:
     return max(graph.bs) if graph.bs else (graph.max_bs or 0)
 
 
+def _sparse_ffn_shards_over_attn_tp(cfg) -> bool:
+    """Whether a layer_boundary sparse FFN slices rows over attention TP.
+
+    Matches ``layer_boundary.layout.batches_are_unpadded``: attention DP always
+    pads and slices over attention TP (even with --disable-attn-tp-gather),
+    while attn_dp_size == 1 leaves rows whole when --disable-attn-tp-gather.
+    """
+    attn_cp_size = getattr(cfg, "attn_cp_size", 1)
+    attn_tp_size = max(cfg.tp_size // cfg.attn_dp_size // attn_cp_size, 1)
+    if attn_cp_size != 1 or attn_tp_size <= 1:
+        return False
+    return cfg.attn_dp_size > 1 or not getattr(cfg, "disable_attn_tp_gather", False)
+
+
 def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -268,7 +282,7 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     )
     if cfg.disaggregation_mode != "prefill":
         request_cap = cfg.max_running_requests
-        if model_label == ERNIE5_5_MOE_ARCH and request_cap is None:
+        if model_label != "KimiK31ForConditionalGeneration" and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if request_cap is not None:
@@ -285,17 +299,12 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
                 decode_tokens = max(decode_tokens, eager_decode_tokens)
             else:
                 # Other no-fallback models also run eager decode through MegaMoE;
-                # under DP + SP-MoE each rank routes its attn-TP shard.
-                attn_cp_size = getattr(cfg, "attn_cp_size", 1)
-                attn_tp_size = max(cfg.tp_size // cfg.attn_dp_size // attn_cp_size, 1)
-                if (
-                    cfg.attn_dp_size > 1
-                    and attn_cp_size == 1
-                    and attn_tp_size > 1
-                    and _gathered_buffer_required_of(cfg)
-                ):
-                    eager_decode_tokens = ceil_div(eager_decode_tokens, attn_tp_size)
+                # shard DP-group decode rows across attention TP when layer_boundary
+                # slices sparse FFN inputs.
                 decode_tokens = max(decode_tokens, eager_decode_tokens)
+                if _sparse_ffn_shards_over_attn_tp(cfg):
+                    attn_tp_size = cfg.tp_size // cfg.attn_dp_size
+                    decode_tokens = ceil_div(decode_tokens, attn_tp_size)
         if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
         if max_tokens_per_rank < decode_tokens:
@@ -374,17 +383,19 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
                 local_chunked_prefill_size,
                 _prefill_graph_max_tokens(cfg),
             )
-            if _gathered_buffer_required_of(cfg):
-                token_partition_size, token_alignment = token_alignment, 1
-                token_partition_name = "attn_tp_size (after attention DP)"
-                local_chunked_prefill_size = ceil_div(
-                    local_chunked_prefill_size, token_partition_size
-                )
-            elif model_label == ERNIE5_5_MOE_ARCH:
+            if model_label == ERNIE5_5_MOE_ARCH and not _gathered_buffer_required_of(
+                cfg
+            ):
                 token_alignment = 1
                 token_partition_name = "none (unsharded ERNIE FFN)"
                 local_chunked_prefill_size = _ernie_moe_rows_per_rank(
                     cfg, local_chunked_prefill_size, sharded=False
+                )
+            else:
+                token_partition_size, token_alignment = token_alignment, 1
+                token_partition_name = "attn_tp_size (after attention DP)"
+                local_chunked_prefill_size = ceil_div(
+                    local_chunked_prefill_size, token_partition_size
                 )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
