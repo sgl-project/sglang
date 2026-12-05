@@ -10,6 +10,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -114,7 +115,20 @@ class TestMxfp8LinearBelowFlashinferMin(CustomTestCase):
             ) as prepare_gemm_scale:
                 method.process_weights_after_loading(layer)
             prepare_gemm_scale.assert_called_once()
-            self.assertIsNone(layer.mxfp8_dequant_weight)
+
+    def test_layer_prepared_outside_the_loader_keeps_the_mxfp8_gemm(self):
+        """A projection that builds its own layer object and never goes through
+        process_weights_after_loading must still reach the MXFP8 GEMM."""
+        method = _serialized_mxfp8_method(Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS)
+        layer = SimpleNamespace(
+            weight=torch.zeros(128, 256, dtype=torch.float8_e4m3fn),
+            weight_scale_inv_swizzled=torch.zeros(128 * 8, dtype=torch.uint8),
+        )
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+        with patch.object(method, "w8a8_mxfp8_linear", return_value=x) as gemm:
+            out = method.apply(layer, x, None)
+        gemm.assert_called_once()
+        self.assertIs(out, x)
 
 
 if __name__ == "__main__":

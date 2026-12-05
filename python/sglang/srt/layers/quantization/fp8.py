@@ -1348,7 +1348,6 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.input_scale = None
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer.mxfp8_dequant_weight = None
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
@@ -1534,15 +1533,16 @@ class Fp8LinearMethod(LinearMethodBase):
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
 
-        if layer.mxfp8_dequant_weight is not None:
+        # Set at load time for a narrow linear only; fused and stacked projections
+        # that prepare their own layer object never carry it.
+        mxfp8_dequant_weight = getattr(layer, "mxfp8_dequant_weight", None)
+        if mxfp8_dequant_weight is not None:
             if not isinstance(x, torch.Tensor):
                 raise ValueError(
                     "an MXFP8 linear below FlashInfer's CUTLASS minimum takes an "
                     "unquantized input"
                 )
-            return F.linear(
-                input=x, weight=layer.mxfp8_dequant_weight.to(x.dtype), bias=bias
-            )
+            return F.linear(input=x, weight=mxfp8_dequant_weight.to(x.dtype), bias=bias)
 
         mxfp8_view = self.use_mxfp8 or (
             self.block_fp8_as_mxfp8 and layer.block_fp8_mxfp8_ready
