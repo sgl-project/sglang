@@ -941,6 +941,39 @@ def test_normalized_float_image_is_not_normalized_twice():
     )
 
 
+def test_pi05_int8_components_reject_action_heads_and_unknown_names():
+    # FP32 action/time heads are a stability set and must never be INT8.
+    for components in (
+        ["action_heads"],
+        ["paligemma", "lm_head"],
+        ["vision", "vision"],
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(int8_components=components)
+    assert Pi05PipelineConfig(
+        int8_components=["paligemma", "vision"]
+    ).int8_components == [
+        "paligemma",
+        "vision",
+    ]
+
+
+def test_pi05_fp8_components_validate_and_exclude_int8():
+    assert Pi05PipelineConfig(
+        fp8_components=["paligemma", "vision"]
+    ).fp8_components == [
+        "paligemma",
+        "vision",
+    ]
+    for kwargs in (
+        {"fp8_components": ["action_heads"]},
+        {"fp8_components": ["vision", "vision"]},
+        {"fp8_components": ["vision"], "int8_components": ["vision"]},
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(**kwargs)
+
+
 class _RecordingLayer(nn.Module):
     def __init__(self, index: int, calls: list):
         super().__init__()
