@@ -110,6 +110,7 @@ _AITER_ACTIVATIONS = {
     "silu": "Silu",
     "swiglu": "Swiglu",
     "situ": "Situv2",
+    "gelu_tanh": "GeluTanh",
 }
 
 
