@@ -50,6 +50,11 @@ class _FakeScene:
     SHARED = 1
 
 
+class _FakeExecutor:
+    MTE = 0
+    AICPU = 1
+
+
 class _FakeOffloadConfig:
     def __init__(self):
         self.device_id = 0
@@ -58,6 +63,7 @@ class _FakeOffloadConfig:
         self.world_size = 1
         self.rank_id = 0
         self.scene = _FakeScene.LOCAL
+        self.executor = _FakeExecutor.MTE
         self.flags = 0
         self.store_url = ""
 
@@ -66,6 +72,7 @@ class _FakeOffloadEntity:
     """In-process pool using the native slot-segmented row addresses."""
 
     Scene = _FakeScene
+    Executor = _FakeExecutor
     OffloadConfig = _FakeOffloadConfig
 
     def __init__(self):
@@ -78,8 +85,10 @@ class _FakeOffloadEntity:
         self.owners = None
         self.join = Mock(side_effect=self._join)
         self.synchronize = Mock(return_value=0)
+        self.register_memory = Mock(return_value=0)
 
-    def _join(self, config, contribute, identity, timeout_seconds):
+    def _join(self, config, contribute, timeout_seconds):
+        self.joined_executor = config.executor
         return self.rank, self.owners if self.owners is not None else list(
             range(config.world_size)
         )
@@ -106,6 +115,12 @@ class _FakeOffloadEntity:
     def entry_gather(self, dst, ids, count, device):
         entry_bytes, rows = self._tables[0]
         n = int(count) if not torch.is_tensor(count) else int(count.item())
+        if self._config.executor == _FakeExecutor.AICPU:
+            assert any(
+                base <= dst.data_ptr()
+                and dst.data_ptr() + n * entry_bytes <= base + size
+                for base, size in (c.args for c in self.register_memory.call_args_list)
+            ), "URMA destination must be registered"
         dst_np = dst.numpy()
         for j, row in enumerate(ids[:n].to(torch.int64).cpu().tolist()):
             slot_i, in_slot = divmod(row, rows)
@@ -254,6 +269,8 @@ class TestPoolConfig(CustomTestCase):
             {"contribute": "false"},
             {"contribute": False},
             {"timeout_seconds": 0},
+            {"executor": "auto"},
+            {"executor": True},
             {"store_url": "http://127.0.0.1:8500"},
             {"store_url": "tcp://127.0.0.1"},
         ):
@@ -270,17 +287,20 @@ class TestPoolConfig(CustomTestCase):
 class TestPoolCoords(CustomTestCase):
     @patch.object(engram_offload, "_GIB", 1 << 16)
     def test_explicit_pool_passes_membership_to_native_join(self):
-        for tp_size in (4, 8):
+        for tp_size, executor in ((4, "mte"), (8, "aicpu")):
             with (
                 self.subTest(tp_size=tp_size),
                 _OffloadHarness(
                     parallel=_default_parallel(tp_size=tp_size),
                     joined_rank=17,
                     owners=[3, 17],
-                    pool=EngramPoolConfig(
-                        store_url="tcp://127.0.0.1:18500",
-                        world_size=20,
-                        timeout_seconds=90,
+                    pool=EngramPoolConfig.from_dict(
+                        {
+                            "store_url": "tcp://127.0.0.1:18500",
+                            "world_size": 20,
+                            "timeout_seconds": 90,
+                            "executor": executor,
+                        }
                     ),
                 ) as h,
             ):
@@ -290,9 +310,11 @@ class TestPoolCoords(CustomTestCase):
                 self.assertIs(manager._entity, h.module.offload.Offload.return_value)
                 self.assertEqual(h.entity._config.store_url, "tcp://127.0.0.1:18500")
                 self.assertEqual(h.entity._config.scene, _FakeScene.SHARED)
-                h.entity.join.assert_called_once_with(
-                    h.entity._config, True, repr(_LAYOUT), 90
+                self.assertEqual(
+                    h.entity.joined_executor,
+                    _FakeExecutor.AICPU if executor == "aicpu" else _FakeExecutor.MTE,
                 )
+                h.entity.join.assert_called_once_with(h.entity._config, True, 90)
 
     @patch.object(engram_offload, "_GIB", 1 << 16)
     def test_default_pool_counts_local_workers_without_assigning_ranks(self):
@@ -310,7 +332,8 @@ class TestPoolCoords(CustomTestCase):
                 self.assertEqual((manager.world_size, manager.rank), (world, world - 1))
                 self.assertEqual(h.entity.join.call_args.args[0].world_size, world)
                 self.assertEqual(h.entity._config.store_url, "tcp://127.0.0.1:8500")
-                self.assertEqual(h.entity.join.call_args.args[3], 1800)
+                self.assertEqual(h.entity.joined_executor, _FakeExecutor.MTE)
+                self.assertEqual(h.entity.join.call_args.args[2], 1800)
                 manager.finish_load(0)
                 h.entity.synchronize.assert_called_once_with("table/0")
 
@@ -376,10 +399,21 @@ class TestPoolCoords(CustomTestCase):
 
 
 class TestFailFastSurface(CustomTestCase):
+    def test_a3_rejects_aicpu_before_join(self):
+        with (
+            _OffloadHarness(pool=EngramPoolConfig(executor="aicpu")) as h,
+            patch.object(engram_offload, "is_npu_arch22", return_value=True),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "A3 Engram pools use executor 'mte'"
+            ):
+                _open_manager()
+            h.entity.join.assert_not_called()
+
     def test_join_and_load_sync_failures_are_propagated(self):
         with _OffloadHarness() as h:
-            h.entity.join.side_effect = RuntimeError("pool layout mismatch")
-            with self.assertRaisesRegex(RuntimeError, "pool layout mismatch"):
+            h.entity.join.side_effect = RuntimeError("pool join failed")
+            with self.assertRaisesRegex(RuntimeError, "pool join failed"):
                 _open_manager()
             self.assertTrue(h.entity.uninitialized)
         with _OffloadHarness() as h:
@@ -524,6 +558,7 @@ class TestBackendLifecycle(CustomTestCase):
                 backend.finish_load("capture")
                 buffers = backend._buffers
                 self.assertEqual(buffers.capacity, tokens * _N_HASH_COLS)
+                backend._manager._entity.register_memory.assert_not_called()
                 backend.finish_load("capture")
                 self.assertIs(backend._buffers, buffers)
                 with patch.object(
@@ -608,6 +643,89 @@ class TestBackendLifecycle(CustomTestCase):
 
 
 class TestGatherEquivalence(CustomTestCase):
+    @patch.object(engram_offload, "_GIB", 1 << 16)
+    def test_aicpu_registered_buffers_reused_for_oversized_eager_gather(self):
+        with _OffloadHarness(
+            joined_rank=1,
+            owners=[4, 6],
+            chunked_prefill_size=2,
+            decode_max_bs=1,
+            pool=EngramPoolConfig(
+                store_url="tcp://127.0.0.1:18500",
+                world_size=8,
+                contribute=False,
+                executor="aicpu",
+            ),
+        ) as h:
+            backend = engram_offload.NpuEngramOffloadBackend(
+                _LAYOUT, _HEAD_DIM, 5, {"format": "int8_sym"}
+            )
+            holder = nn.Module()
+            backend.install_params(holder)
+            self.assertEqual(h.entity._config.alloc_size, 0)
+            weight = (
+                torch.arange(_NUM_EMBEDDINGS * _HEAD_DIM, dtype=torch.int32)
+                .reshape(_NUM_EMBEDDINGS, _HEAD_DIM)
+                .to(torch.int8)
+            )
+            _write_all_chunks(
+                h.entity, backend._manager, backend._table, weight.numpy()
+            )
+            holder.scale.data.view(torch.uint8).fill_(127)
+            backend.finish_load("aicpu")
+            buffers = backend._buffers
+            h.entity.register_memory.assert_called_once_with(
+                buffers.staging.data_ptr(), buffers.staging.numel()
+            )
+            ids = torch.tensor(
+                [[0, 249, 250, 999], [500, 501, 749, 750], [17, 18, 19, 20]]
+            )
+            for request in (ids[:2], ids.flip(0)[:2], ids, ids):
+                torch.testing.assert_close(
+                    backend.gather(request),
+                    weight[request].to(torch.bfloat16),
+                    rtol=0,
+                    atol=0,
+                )
+            self.assertIs(backend._buffers, buffers)
+            self.assertEqual(h.entity.register_memory.call_count, 1)
+            with patch.object(
+                engram_offload, "is_device_stream_capturing", return_value=True
+            ):
+                with self.assertRaisesRegex(RuntimeError, "undersized"):
+                    backend.gather(ids)
+            registered = backend._manager._registered_buffers
+            self.assertIs(registered[0], buffers.staging)
+            with patch.object(
+                h.entity,
+                "uninitialize",
+                side_effect=lambda: self.assertTrue(registered),
+            ):
+                backend._manager.uninitialize()
+            self.assertEqual(registered, [])
+
+    def test_aicpu_registration_failure_and_first_capture(self):
+        with _OffloadHarness(
+            chunked_prefill_size=0,
+            decode_max_bs=0,
+            pool=EngramPoolConfig(executor="aicpu"),
+        ) as h:
+            backend = _make_backend(nn.Module())
+            backend.finish_load("aicpu")
+            with patch.object(
+                engram_offload, "is_device_stream_capturing", return_value=True
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "registered before graph capture"
+                ):
+                    backend._ensure_buffers(4, torch.device("cpu"))
+            h.entity.register_memory.assert_not_called()
+            h.entity.register_memory.return_value = -1
+            with self.assertRaisesRegex(RuntimeError, "register_memory failed"):
+                backend._ensure_buffers(4, torch.device("cpu"))
+            self.assertIsNone(backend._buffers)
+            self.assertEqual(len(backend._manager._registered_buffers), 1)
+
     def test_int8_codes_use_modelslim_format_without_fp8_conversion(self):
         with _OffloadHarness(joined_rank=1):
             storage = {"format": "int8_sym"}

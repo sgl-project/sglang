@@ -1330,7 +1330,8 @@ class ExecOffload(msgspec.Struct):
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "
-            "'timeout_seconds' (default 1800). MemFabric assigns ranks and "
+            "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
+            "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
             "discovers contributors. Omit 'pool' to use a node-local pool. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,

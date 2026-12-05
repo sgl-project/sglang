@@ -41,9 +41,10 @@ sglang serve --model-path deepseek-ai/DeepSeek-V4.1-Flash --tp-size 4 \
 
 On Linux Ascend servers, install `memfabric-hybrid` with `Offload.join()` and
 `Offload.synchronize()` support and matching acc_offload kernels before enabling host
-offload. A3 uses mapped codes/scales with fused lookup and dequantization; A5 uses
-`entry_gather` with device-resident scales. Pool configuration does not change these
-lookup paths or their graph behavior.
+offload. A3 uses mapped codes/scales with fused lookup and dequantization. A5 uses
+`entry_gather` with device-resident scales: MTE by default within a node, or AICPU-driven
+URMA for a cross-node pool. The URMA path also requires MemFabric's `Executor.AICPU`
+and `Offload.register_memory()` support, with matching device kernels.
 
 For one serving instance per node, keep a complete table on each node with:
 
@@ -67,6 +68,7 @@ To share one table across independent P/D instances, set `pool` in each instance
 | `world_size` | `0` | Total participating workers across all instances, including consumers. Set it explicitly for cross-instance pools. `0` uses the local worker count; it does not discover remote instances. |
 | `contribute` | `true` | Whether this instance's workers contribute Engram DRAM. `false` reserves the virtual pool but allocates no Engram table storage locally. Rows are evenly sharded across all contributing workers. |
 | `timeout_seconds` | `1800` | Native pool join and group synchronization timeout in seconds. All participants should use the same value. |
+| `executor` | `"mte"` | Keep `mte` for A3 mapped pools and A5 node-local pools. Set `aicpu` on every member of an A5 cross-node pool to use URMA. Worker count alone does not select the transport. |
 
 For example, use two P instances with four workers each and one D instance with eight
 workers. D contributes the entire table. Add these arguments to the respective P/D commands:
@@ -86,17 +88,30 @@ may have different worker counts. Count actual participating processes in `world
 attention DP does not multiply TP workers again.
 
 To let P and D both contribute, set `contribute=true` on both. For independent complete
-replicas, use separate pools and endpoints with their own `world_size`. There are no
-`rank_offset`, `owner_ranks` or `local_world_size` settings: MemFabric returns the assigned
-rank and ordered contributor list, and SGLang uses that list for table sharding.
+replicas, use separate pools and endpoints with their own `world_size`. MemFabric
+automatically assigns pool ranks and discovers contributors for table sharding.
 
-All members must use the same endpoint, world size, checkpoint and table layout. Start
+All members must use the same endpoint, world size, executor, checkpoint and table layout. Start
 participants within `timeout_seconds` of the first join. Table readiness also waits for
-all members through MemFabric's native ConfigStore; no extra Python TCPStore or `port + 1`
-is used. The layout identity checks table structure, not checkpoint tensor contents, so
-use the same immutable checkpoint on all instances. Membership remains fixed: contributor
+all members through MemFabric's native ConfigStore. Membership remains fixed: contributor
 loss requires coordinated pool reinitialization, and independent restart/rejoin is not
 supported. A3 cross-node mapped reads require a supported shared-memory fabric.
+
+For an A5 cross-node pool, add `"executor":"aicpu"` on both contributors and consumers.
+For example, with eight P workers and eight D workers, D contributing all table rows:
+
+```bash
+# P: consume D's table over AICPU-driven URMA.
+--engram-config '{"placement":"cpu","pool":{"store_url":"tcp://POOL_HOST:18500","world_size":16,"contribute":false,"executor":"aicpu"}}'
+
+# D: contribute the table and use the same executor as P.
+--engram-config '{"placement":"cpu","pool":{"store_url":"tcp://POOL_HOST:18500","world_size":16,"contribute":true,"executor":"aicpu"}}'
+```
+
+All A5 pool members must have working URMA connectivity in a supported UB domain.
+SGLang registers the receive buffers before graph capture and reuses them for
+`entry_gather`; oversized eager requests reuse the same buffers in chunks. A5 node-local
+MTE requires no additional setting. A3 pools, including cross-node pools, keep `mte`.
 
 Configure the pool through `--engram-config`. Startup logs show the effective endpoint,
 world size, assigned pool rank and contributors. Older wheels without the native join and
