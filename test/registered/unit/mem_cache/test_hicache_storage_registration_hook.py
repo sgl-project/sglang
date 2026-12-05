@@ -260,7 +260,11 @@ class TestRegistrationBurstOrder(CustomTestCase):
         backend = RecordingBackend(order)
 
         _attach(controller, backend, order, host_pools=group.entries)
-        controller.register_host_pool_entry(_entry(PoolName.SWA, _fake_pool("swa")))
+        with mock.patch(
+            "sglang.srt.managers.cache_controller.get_memory",
+            return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
+        ):
+            controller.register_host_pool_entry(_entry(PoolName.SWA, _fake_pool("swa")))
 
         self.assertEqual(
             order,
