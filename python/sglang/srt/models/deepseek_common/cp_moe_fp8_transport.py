@@ -6,14 +6,11 @@ attention CP replaces the BF16 gather. The residual stays on the source rows,
 and the output returns to them with the reduce-scatter of the BF16 path.
 """
 
-import logging
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
-from typing import Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
@@ -38,25 +35,10 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.models.deepseek_common.moe_transport import every_row_routed
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
-logger = logging.getLogger(__name__)
 
-_bf16_fallback_logged = False
-
-
-def _log_bf16_fallback(reason: str) -> None:
-    global _bf16_fallback_logged
-    if not _bf16_fallback_logged:
-        _bf16_fallback_logged = True
-        logger.info(
-            "SGLANG_OPT_CP_MOE_FP8_TRANSPORT: keeping the BF16 gather: %s", reason
-        )
-
-
-def cp_moe_fp8_transport_enabled() -> bool:
-    """Whether the opt-in is set and the parallel topology supports it. A
+def cp_moe_fp8_transport_supported() -> bool:
+    """Whether the parallel topology and MoE backend support the transport. A
     model resolves this once, before declaring its layers."""
-    if not envs.SGLANG_OPT_CP_MOE_FP8_TRANSPORT.get():
-        return False
     p = get_parallel()
     runner = get_moe_runner_backend()
     supported = (
@@ -78,8 +60,6 @@ def cp_moe_fp8_transport_enabled() -> bool:
         # The gather and the return are the equal-shard attention-CP pair.
         and resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL
     )
-    if not supported:
-        _log_bf16_fallback("unsupported parallel topology or MoE backend")
     return supported
 
 
@@ -95,39 +75,34 @@ def cp_moe_fp8_row_transport(bind=None) -> RowTransport:
     return RowTransport(rows, bind)
 
 
-def _fp8_ineligible_reason(moe) -> Optional[str]:
-    """Why this MoE layer cannot take FP8 rows, or None when it can."""
+def _takes_fp8_rows(moe) -> bool:
+    """Whether this MoE layer can run on FP8 rows quantized before the gather."""
     if (
         moe.reduce_results
         or moe.is_hash
         or moe.gate.e_score_correction_bias_vl is not None
         or get_exec().moe.enable_eplb
+        or not moe.compute_routed_moe_prequant_eligible()[0]
     ):
-        return "requires a standard, unreduced MoE"
-    eligible, reason = moe.compute_routed_moe_prequant_eligible()
-    if not eligible:
-        return reason
-    if moe.num_fused_shared_experts != 1:
-        eligible, reason = moe.compute_shared_moe_prequant_eligible()
-        if not eligible:
-            return reason
+        return False
+    if (
+        moe.num_fused_shared_experts != 1
+        and not moe.compute_shared_moe_prequant_eligible()[0]
+    ):
+        return False
     runner = moe.experts.quant_method.runner
     if runner.runner_backend.is_triton():
-        if runner.fused_func is None:
-            return "triton fused func unavailable"
-    elif runner.runner_backend.is_deep_gemm():
+        return runner.fused_func is not None
+    if runner.runner_backend.is_deep_gemm():
         from sglang.srt.layers import deep_gemm_wrapper
         from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
 
-        if (
-            torch.cuda.get_device_capability() != (9, 0)
-            or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            or not deep_gemm_sm120.use_swizzle()
-        ):
-            return "DeepGEMM prequant requires SM90 and FP32 scales"
-    else:
-        return "requires the triton or deep_gemm MoE runner"
-    return None
+        return (
+            torch.cuda.get_device_capability() == (9, 0)
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and deep_gemm_sm120.use_swizzle()
+        )
+    return False
 
 
 class CpMoeFp8Bind:
@@ -138,9 +113,7 @@ class CpMoeFp8Bind:
     def runner_backend(self):
         """The routed runner backend that takes FP8 rows, or None. Read at the
         first forward: weight loading finalizes the runner."""
-        reason = _fp8_ineligible_reason(self.moe)
-        if reason is not None:
-            _log_bf16_fallback(reason)
+        if not _takes_fp8_rows(self.moe):
             return None
         return self.moe.experts.quant_method.runner.runner_backend
 

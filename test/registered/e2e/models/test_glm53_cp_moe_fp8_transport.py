@@ -35,7 +35,6 @@ class TestGlmCpFp8Transport(GSM8KMixin, CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=3600,
-            env={"SGLANG_OPT_CP_MOE_FP8_TRANSPORT": "1"},
             other_args=[
                 "--tp-size",
                 "4",

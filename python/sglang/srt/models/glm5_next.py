@@ -102,7 +102,7 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
 from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
     CpMoeFp8Bind,
     cp_moe_fp8_row_transport,
-    cp_moe_fp8_transport_enabled,
+    cp_moe_fp8_transport_supported,
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
@@ -1235,7 +1235,7 @@ class Glm5NextModel(nn.Module):
             else None
         )
 
-        cp_moe_fp8_transport = cp_moe_fp8_transport_enabled()
+        cp_moe_fp8_transport = cp_moe_fp8_transport_supported()
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm5NextDecoderLayer(
