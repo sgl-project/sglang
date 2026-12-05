@@ -39,6 +39,7 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_page_major_kv_layout,
 )
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -110,8 +111,6 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
     PER_LAYER_VIEW_MHA_BACKENDS = ("fa3", "fa4", "flashinfer", "trtllm_mha")
     # MLA-family kernels that must never leak into the MHA arm.
     MLA_ONLY_BACKENDS = ("trtllm_mla", "cutedsl_mla", "flashmla")
-    # No virtual-to-physical id wiring anywhere: must stay rejected until they get one.
-    UNWIRED_BACKENDS = ("aiter",)
 
     def test_triton_allowed_on_every_arm(self):
         """Triton reads both view families, so it is the one backend neither
@@ -139,13 +138,44 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
                     f"{backend} must stay rejected without --enable-unified-memory",
                 )
 
-    def test_unwired_backends_always_rejected(self):
-        for backend in self.UNWIRED_BACKENDS:
-            for use_mla in (True, False):
-                self.assertFalse(
-                    _accepts(backend, use_mla=use_mla),
-                    f"{backend} has no virtual-to-physical id wiring and must be rejected",
-                )
+    def test_aiter_arena_requires_explicit_opt_in(self):
+        with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(False):
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.clear()
+            self.assertFalse(_accepts("aiter", use_mla=False))
+        with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override("0"):
+            self.assertFalse(_accepts("aiter", use_mla=False))
+            self.assertFalse(
+                _accepts("triton", use_mla=False, decode_attention_backend="aiter")
+            )
+            self.assertTrue(_accepts("triton", use_mla=False))
+
+    def test_aiter_arena_allowed_contracts(self):
+        cases = (
+            {"dtype": "bfloat16", "kv_cache_dtype": "bf16"},
+            {"dtype": "bfloat16", "kv_cache_dtype": "fp8_e4m3"},
+            {"dtype": "bfloat16", "kv_cache_dtype": "fp8_e5m2"},
+            {"decode_attention_backend": "aiter"},
+        )
+        with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True):
+            for case in cases:
+                backend = "triton" if "decode_attention_backend" in case else "aiter"
+                with self.subTest(backend=backend, case=case):
+                    self.assertTrue(_accepts(backend, use_mla=False, **case))
+
+    def test_aiter_rejects_unimplemented_arena_contracts(self):
+        cases = [
+            {"use_mla": True},
+            {"has_asymmetric_kv": True},
+            {"unified": False},
+            {"dtype": "float16"},
+            {"kv_cache_dtype": "mxfp8"},
+            {"kv_cache_dtype": "nvfp4"},
+            {"speculative_algorithm": "EAGLE"},
+        ]
+        with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True):
+            for case in cases:
+                with self.subTest(case=case):
+                    self.assertFalse(_accepts("aiter", **{"use_mla": False, **case}))
 
 
 if __name__ == "__main__":
