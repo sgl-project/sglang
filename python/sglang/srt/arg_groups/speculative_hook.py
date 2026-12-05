@@ -52,6 +52,30 @@ def handle_native_mtp(server_args: ServerArgs) -> None:
             "do not set --speculative-draft-model-path."
         )
 
+    if (cfg.speculative_algorithm or "").upper() not in ("EAGLE", "NEXTN"):
+        raise ValueError(
+            "--enable-native-mtp requires --speculative-algorithm NEXTN or EAGLE."
+        )
+    if cfg.enable_multi_layer_eagle:
+        raise ValueError(
+            "--enable-native-mtp does not support --enable-multi-layer-eagle."
+        )
+    if cfg.speculative_adaptive:
+        raise ValueError(
+            "--enable-native-mtp does not support --speculative-adaptive: adaptive "
+            "decoding captures draft CUDA graphs, which have not been adapted to native MTP."
+        )
+    if cfg.speculative_draft_kv_cache_dtype is not None:
+        raise ValueError(
+            "--enable-native-mtp does not support --speculative-draft-kv-cache-dtype; "
+            "the draft uses the target KV cache dtype."
+        )
+    if cfg.speculative_draft_model_quantization is not None:
+        raise ValueError(
+            "--enable-native-mtp does not support --speculative-draft-model-quantization; "
+            "the draft uses the target quantization configuration."
+        )
+
     try:
         model_override_args = json.loads(cfg.json_model_override_args)
     except json.JSONDecodeError as e:
@@ -217,6 +241,17 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             kwargs=kwargs,
         ),
     )
+
+    if cfg.enable_native_mtp:
+        architectures = model_config_of(server_args).hf_config.architectures or []
+        if (
+            cfg.speculative_algorithm != "EAGLE"
+            or "Qwen3NextForCausalLM" not in architectures
+        ):
+            raise ValueError(
+                "--enable-native-mtp currently supports only Qwen3NextForCausalLM "
+                "with --speculative-algorithm NEXTN or EAGLE."
+            )
 
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.

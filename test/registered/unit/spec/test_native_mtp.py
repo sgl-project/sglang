@@ -10,16 +10,19 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
     get_forward_context,
     has_forward_context,
 )
-from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
+from sglang.srt.runtime_context import get_flags, get_model, get_parallel, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.native_mtp_worker import (
@@ -55,6 +58,7 @@ class TestNativeMTPConfig(CustomTestCase):
         raw_override = '{"rope_theta":123,"enable_native_mtp":false}'
         with published_topology(
             enable_native_mtp=True,
+            speculative_algorithm="EAGLE",
             json_model_override_args=raw_override,
         ) as server_args:
             self.assertTrue(get_spec().enable_native_mtp)
@@ -76,6 +80,29 @@ class TestNativeMTPConfig(CustomTestCase):
         for fields, error in cases:
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, error):
                 ServerArgs(
+                    model_path="dummy",
+                    enable_native_mtp=True,
+                    speculative_algorithm="NEXTN",
+                    **fields,
+                ).resolve_once()
+
+    def test_incompatible_native_mtp_options_fail_before_model_loading(self):
+        cases = (
+            ({"speculative_algorithm": None}, "requires --speculative-algorithm"),
+            ({"speculative_algorithm": "EAGLE3"}, "requires --speculative-algorithm"),
+            ({"speculative_algorithm": "NGRAM"}, "requires --speculative-algorithm"),
+            ({"speculative_adaptive": True}, "captures draft CUDA graphs"),
+            ({"enable_multi_layer_eagle": True}, "multi-layer-eagle"),
+            ({"speculative_draft_kv_cache_dtype": "fp8_e4m3"}, "draft-kv-cache-dtype"),
+            (
+                {"speculative_draft_model_quantization": "unquant"},
+                "draft-model-quantization",
+            ),
+        )
+        for overrides, error in cases:
+            fields = {"speculative_algorithm": "NEXTN", **overrides}
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, error):
+                ServerArgs(
                     model_path="dummy", enable_native_mtp=True, **fields
                 ).resolve_once()
 
@@ -87,13 +114,106 @@ class TestNativeMTPConfig(CustomTestCase):
                     SpeculativeAlgorithm.EAGLE.create_worker(server_args), expected
                 )
 
+    def test_unsupported_model_is_rejected(self):
+        server_args = ServerArgs(
+            model_path="dummy", enable_native_mtp=True, speculative_algorithm="NEXTN"
+        )
+        server_args.resolve_once()
+        config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["OtherModel"])
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.model_config_of",
+                return_value=config,
+            ),
+            self.assertRaisesRegex(ValueError, "only Qwen3NextForCausalLM"),
+        ):
+            handle_speculative_decoding(server_args)
+
 
 class TestNativeMTPInitialization(CustomTestCase):
+    def test_mtp_block_uses_and_restores_draft_moe_context(self):
+        observed = []
+
+        class FakeMTPBlock:
+            def __init__(self, config, quant_config, prefix):
+                moe = get_flags().moe
+                observed.append((moe.in_speculative_scope, moe.runner_backend))
+
+            def set_embed_and_head(self, embed, head):
+                pass
+
+        with published_topology(
+            speculative_algorithm="EAGLE",
+            moe_runner_backend="triton",
+            speculative_moe_runner_backend="triton",
+        ):
+            initialize_moe_config()
+            moe = get_flags().moe
+            target_backend, draft_backend = (
+                moe.runner_backend,
+                moe.speculative_runner_backend,
+            )
+            target = SimpleNamespace(
+                model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=object())),
+                lm_head=SimpleNamespace(weight=object()),
+            )
+            with patch("sglang.srt.models.qwen3_next.Qwen3NextMTPBlock", FakeMTPBlock):
+                Qwen3NextForCausalLM.maybe_enable_native_mtp(
+                    target, SimpleNamespace(enable_native_mtp=True), None, ""
+                )
+            self.assertEqual(observed, [(True, draft_backend)])
+            self.assertFalse(moe.in_speculative_scope)
+            self.assertEqual(moe.runner_backend, target_backend)
+
+    def test_different_draft_moe_backend_is_rejected(self):
+        with published_topology(
+            speculative_algorithm="EAGLE",
+            moe_runner_backend="triton",
+            speculative_moe_runner_backend="flashinfer_trtllm",
+        ):
+            initialize_moe_config()
+            with self.assertRaisesRegex(ValueError, "same target and draft MoE"):
+                Qwen3NextForCausalLM.maybe_enable_native_mtp(
+                    SimpleNamespace(), SimpleNamespace(enable_native_mtp=True), None, ""
+                )
+
+    def test_partial_weight_loads_preserve_startup_mtp_detection(self):
+        model = Qwen3NextForCausalLM.__new__(Qwen3NextForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_experts=0)
+        model.enable_shared_expert_fusion = False
+        model.num_fused_shared_experts = 0
+        model.mtp = torch.nn.Module()
+        model.mtp.fc = torch.nn.Linear(2, 1, bias=False)
+        model.target = torch.nn.Linear(2, 1, bias=False)
+        model._native_mtp_weights_loaded = False
+
+        model.load_weights([("target.weight", torch.ones(1, 2))])
+        self.assertFalse(model._native_mtp_weights_loaded)
+        model.load_weights([("mtp.fc.weight", torch.full((1, 2), 2.0))])
+        self.assertTrue(model._native_mtp_weights_loaded)
+        model.load_weights([("target.weight", torch.full((1, 2), 3.0))])
+        self.assertTrue(model._native_mtp_weights_loaded)
+        torch.testing.assert_close(model.target.weight, torch.full((1, 2), 3.0))
+        torch.testing.assert_close(model.mtp.fc.weight, torch.full((1, 2), 2.0))
+
+    def test_missing_mtp_checkpoint_weights_fail_draft_initialization(self):
+        worker = NativeMTPDraftWorker.__new__(NativeMTPDraftWorker)
+        worker.target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model=SimpleNamespace(mtp=object(), _native_mtp_weights_loaded=False)
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "checkpoint weights"):
+            worker._build_draft_runner()
+
     def _target_runner(self):
         config = Qwen3NextConfig(num_hidden_layers=1, full_attention_interval=1)
         mtp = SimpleNamespace(model=SimpleNamespace(config=config))
         return SimpleNamespace(
-            model=SimpleNamespace(mtp=mtp),
+            model=SimpleNamespace(mtp=mtp, _native_mtp_weights_loaded=True),
             model_config=SimpleNamespace(
                 num_hidden_layers=48,
                 num_attention_layers=12,

@@ -184,6 +184,11 @@ class NativeMTPDraftWorker(EagleDraftWorker):
                 "--enable-native-mtp requires the target model to initialize "
                 "an embedded mtp block."
             )
+        if not target_runner.model._native_mtp_weights_loaded:
+            raise ValueError(
+                "--enable-native-mtp requires checkpoint weights with the 'mtp.' "
+                "prefix, but none were found."
+            )
 
         with draft_pp_context(), draft_tp_context(self.parallel_layout):
             return NativeMTPModelRunner(target_runner, self.server_args)

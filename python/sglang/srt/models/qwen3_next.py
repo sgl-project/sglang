@@ -48,6 +48,15 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import (
+    draft_model_build_scope,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+    get_speculative_moe_a2a_backend,
+    get_speculative_moe_runner_backend,
+    speculative_moe_a2a_backend_context,
+    speculative_moe_backend_context,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -1306,6 +1315,14 @@ class Qwen3NextForCausalLM(nn.Module):
         self.capture_aux_hidden_states = False
 
         self.num_fused_shared_experts = self._get_num_fused_shared_experts()
+        if self.mtp is not None and (
+            self._get_num_fused_shared_experts(self.mtp.model)
+            != self.num_fused_shared_experts
+        ):
+            raise ValueError(
+                "Native MTP requires the same shared-expert fusion layout for "
+                "the target and draft MoE backends."
+            )
         if self.num_fused_shared_experts > 1:
             raise ValueError(
                 "Qwen3-Next shared expert fusion currently supports exactly one "
@@ -1333,14 +1350,30 @@ class Qwen3NextForCausalLM(nn.Module):
         prefix: str,
     ) -> None:
         self.mtp = None
+        self._native_mtp_weights_loaded = False
         if not getattr(config, "enable_native_mtp", False):
             return
 
-        self.mtp = Qwen3NextMTPBlock(
-            config,
-            quant_config,
-            prefix=add_prefix("mtp", prefix),
-        )
+        # Target and embedded draft weights share one loader/postprocessing pass.
+        if (
+            get_moe_runner_backend() != get_speculative_moe_runner_backend()
+            or get_moe_a2a_backend() != get_speculative_moe_a2a_backend()
+        ):
+            raise ValueError(
+                "Native MTP currently requires the same target and draft MoE "
+                "runner and A2A backends for weight loading and postprocessing."
+            )
+
+        with (
+            speculative_moe_backend_context(),
+            speculative_moe_a2a_backend_context(),
+            draft_model_build_scope(),
+        ):
+            self.mtp = Qwen3NextMTPBlock(
+                config,
+                quant_config,
+                prefix=add_prefix("mtp", prefix),
+            )
         self.mtp.set_embed_and_head(self.model.embed_tokens.weight, self.lm_head.weight)
 
     def _remap_native_mtp_weight_name(self, name: str) -> Optional[str]:
@@ -1364,10 +1397,11 @@ class Qwen3NextForCausalLM(nn.Module):
             return name.replace("mtp.norm.", "mtp.model.norm.", 1)
         return name
 
-    def _get_num_fused_shared_experts(self) -> int:
-        if not hasattr(self.model, "layers"):
+    def _get_num_fused_shared_experts(self, model=None) -> int:
+        model = self.model if model is None else model
+        if not hasattr(model, "layers"):
             return 0
-        for layer in self.model.layers:
+        for layer in model.layers:
             if isinstance(layer.mlp, Qwen2MoeSparseMoeBlock):
                 return layer.mlp.num_fused_shared_experts
         return 0
@@ -1454,7 +1488,9 @@ class Qwen3NextForCausalLM(nn.Module):
 
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
-        expect_native_mtp_weights = not is_mtp and self.mtp is not None
+        expect_native_mtp_weights = (
+            not is_mtp and getattr(self, "mtp", None) is not None
+        )
         found_native_mtp_weight = False
         for name, loaded_weight in weights:
             if expect_native_mtp_weights and name.startswith(
@@ -1575,11 +1611,8 @@ class Qwen3NextForCausalLM(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
-        if expect_native_mtp_weights and not found_native_mtp_weight:
-            raise ValueError(
-                "--enable-native-mtp requires checkpoint weights with the 'mtp.' "
-                "prefix, but none were found."
-            )
+        if found_native_mtp_weight:
+            self._native_mtp_weights_loaded = True
         return loaded_params
 
     @classmethod
