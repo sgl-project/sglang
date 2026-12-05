@@ -272,6 +272,12 @@ def hc_mix_up_gate(
     if out is None:
         out_2d = x_2d.new_empty((num_tokens, hidden_size))
     else:
+        if out.shape != (*x.shape[:-1], hidden_size) or out.dtype != x.dtype:
+            raise ValueError(
+                f"out must have shape {(*x.shape[:-1], hidden_size)} and dtype {x.dtype}"
+            )
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
         out_2d = out.reshape(-1, hidden_size)
     if num_tokens == 0:
         return out_2d.reshape(*x.shape[:-1], hidden_size)
@@ -280,6 +286,11 @@ def hc_mix_up_gate(
     use_single_kernel = (
         fuse_silu if fuse_silu is not None else (num_tokens <= _FUSED_UP_MAX_TOKENS)
     )
+    if not use_single_kernel:
+        if down_2d.stride(1) != 1:
+            down_2d = down_2d.contiguous()
+        if x_2d.stride(1) != 1:
+            x_2d = x_2d.contiguous()
     if use_single_kernel:
         # B300-measured tile defaults for packed w_up (H=2560, HC=4, LR=320):
         # M=256 (c=64 verify): (64, 128, 64, 4, 4) = 22.8 us

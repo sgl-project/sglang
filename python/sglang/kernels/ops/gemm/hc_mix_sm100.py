@@ -44,9 +44,14 @@ def _select_down_split_k(m: int, k_tiles: int, sm_count: int = 148) -> int:
     return 1
 
 
+def _is_sm100_or_sm103() -> bool:
+    arch = current_arch()
+    return arch.is_sm(10, 0) or arch.is_sm(10, 3)
+
+
 @cache_once
 def _jit_hc_mix_sm100_module(k_chunks: int) -> Module:
-    if not current_arch().is_sm(10):
+    if not _is_sm100_or_sm103():
         raise RuntimeError("hc_mix_sm100 requires NVIDIA Blackwell (SM100/SM103)")
     if not (1 <= k_chunks <= _MAX_K_CHUNKS):
         raise ValueError(
@@ -165,7 +170,7 @@ def hc_mix_sm100_weights_supported(
     hidden_size: int,
 ) -> bool:
     """Whether Blackwell tcgen05 fused HC mix supports these weights and arch."""
-    if not current_arch().is_sm(10) or is_batch_invariant_mode_enabled():
+    if not _is_sm100_or_sm103() or is_batch_invariant_mode_enabled():
         return False
     if hc_count != 4 or hidden_size <= 0 or hidden_size % 512 != 0:
         return False

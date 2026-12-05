@@ -1124,6 +1124,17 @@ __global__ __launch_bounds__(352, 1) void hc_up_gate_mix_prefill_sm100_kernel(
 // Host Launchers
 // ============================================================================
 
+inline CUtensorMap make_bf16_2d_tmap(
+    const void* ptr, uint32_t cols, uint32_t rows, uint32_t tile_rows) {
+  return host::tma::make_map(
+      ptr,
+      CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+      {static_cast<cuuint64_t>(cols), static_cast<cuuint64_t>(rows)},
+      {static_cast<cuuint64_t>(cols * sizeof(bf16_t))},
+      {64u, tile_rows},
+      {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+}
+
 template <uint32_t kCtaM, bool kUsePDL>
 inline void launch_hc_down_prefill(
     const void* w_ptr,
@@ -1142,20 +1153,8 @@ inline void launch_hc_down_prefill(
   static_assert(kSmemBytes <= kMaxDynamicSmemBytes);
   host::runtime::set_max_dynamic_smem_per_device<kKernel>(device, kSmemBytes);
 
-  const CUtensorMap tmap_w = host::tma::make_map(
-      w_ptr,
-      CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-      {static_cast<cuuint64_t>(K), static_cast<cuuint64_t>(npad)},
-      {static_cast<cuuint64_t>(K * sizeof(bf16_t))},
-      {64u, 128u},
-      {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-  const CUtensorMap tmap_x = host::tma::make_map(
-      x_ptr,
-      CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-      {static_cast<cuuint64_t>(K), static_cast<cuuint64_t>(M)},
-      {static_cast<cuuint64_t>(K * sizeof(bf16_t))},
-      {64u, kCtaM},
-      {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+  const CUtensorMap tmap_w = make_bf16_2d_tmap(w_ptr, K, npad, 128u);
+  const CUtensorMap tmap_x = make_bf16_2d_tmap(x_ptr, K, M, kCtaM);
 
   const uint32_t grid_m = host::div_ceil(M, kCtaM);
   host::LaunchKernel(dim3(grid_m, 1, 1), dim3(192, 1, 1), device, kSmemBytes)
@@ -1250,20 +1249,8 @@ struct HcDownSiluSm100Kernel {
     CHECK_HOST(partials.numel() >= needed_partials)
         << "partials numel " << partials.numel() << " < required " << needed_partials;
 
-    const CUtensorMap tmap_w = host::tma::make_map(
-        w_down_padded.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {static_cast<cuuint64_t>(k_val), static_cast<cuuint64_t>(npad_val)},
-        {static_cast<cuuint64_t>(k_val * sizeof(bf16_t))},
-        {64u, 128u},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-    const CUtensorMap tmap_x = host::tma::make_map(
-        x_normed.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {static_cast<cuuint64_t>(k_val), static_cast<cuuint64_t>(m_val)},
-        {static_cast<cuuint64_t>(k_val * sizeof(bf16_t))},
-        {64u, kCtaM},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+    const CUtensorMap tmap_w = make_bf16_2d_tmap(w_down_padded.data_ptr(), k_val, npad_val, 128u);
+    const CUtensorMap tmap_x = make_bf16_2d_tmap(x_normed.data_ptr(), k_val, m_val, kCtaM);
 
     auto* partials_ptr = static_cast<float*>(partials.data_ptr());
     const uint32_t grid_m = host::div_ceil(m_val, kCtaM);
@@ -1340,20 +1327,8 @@ struct HcUpGateMixSm100Kernel {
       constexpr std::size_t kPrefillSmem = sizeof(HcUpPrefillSmem<kKChunks>);
       host::runtime::set_max_dynamic_smem_per_device<kPrefillKernel>(dev, kPrefillSmem);
 
-      const CUtensorMap tmap_t = host::tma::make_map(
-          lowrank_in.data_ptr(),
-          CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-          {static_cast<cuuint64_t>(r_val), static_cast<cuuint64_t>(m_val)},
-          {static_cast<cuuint64_t>(r_val * sizeof(bf16_t))},
-          {64u, kPrefillM},
-          {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-      const CUtensorMap tmap_w = host::tma::make_map(
-          w_up_interleaved.data_ptr(),
-          CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-          {static_cast<cuuint64_t>(r_val), static_cast<cuuint64_t>(k_val)},
-          {static_cast<cuuint64_t>(r_val * sizeof(bf16_t))},
-          {64u, 128u},
-          {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+      const CUtensorMap tmap_t = make_bf16_2d_tmap(lowrank_in.data_ptr(), r_val, m_val, kPrefillM);
+      const CUtensorMap tmap_w = make_bf16_2d_tmap(w_up_interleaved.data_ptr(), r_val, k_val, 128u);
       const CUtensorMap tmap_x = host::tma::make_map(
           x_normed.data_ptr(),
           CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
@@ -1386,20 +1361,8 @@ struct HcUpGateMixSm100Kernel {
     constexpr std::size_t kSmemBytes = sizeof(HcUpPersistentSmem<kCtaM, kKChunks>);
     host::runtime::set_max_dynamic_smem_per_device<kKernel>(dev, kSmemBytes);
 
-    const CUtensorMap tmap_w = host::tma::make_map(
-        w_up_interleaved.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {static_cast<cuuint64_t>(r_val), static_cast<cuuint64_t>(k_val)},
-        {static_cast<cuuint64_t>(r_val * sizeof(bf16_t))},
-        {64u, 128u},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-    const CUtensorMap tmap_t = host::tma::make_map(
-        lowrank_in.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {static_cast<cuuint64_t>(r_val), static_cast<cuuint64_t>(m_val)},
-        {static_cast<cuuint64_t>(r_val * sizeof(bf16_t))},
-        {64u, kCtaM},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+    const CUtensorMap tmap_w = make_bf16_2d_tmap(w_up_interleaved.data_ptr(), r_val, k_val, 128u);
+    const CUtensorMap tmap_t = make_bf16_2d_tmap(lowrank_in.data_ptr(), r_val, m_val, kCtaM);
     // View X[M, 4*H] as 3D [M, 4, H] (innermost first: H, 4, M) with exact 64B L2 promotion.
     const CUtensorMap tmap_x = host::tma::make_map(
         x_normed.data_ptr(),

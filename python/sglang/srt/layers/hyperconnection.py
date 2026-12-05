@@ -176,6 +176,7 @@ class GatedResidual(nn.Module):
             )
             self._sm100_mix_ok = (
                 self._jit_mix_ok
+                and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
                 and self.hc_count == 4
                 and self.hidden_size > 0
                 and self.hidden_size % 512 == 0
@@ -404,10 +405,6 @@ class GatedResidual(nn.Module):
         )
         return True
 
-    def refresh_sm100_hc_weights(self) -> bool:
-        """Force an in-place refresh of SM100 packed weights after reload."""
-        return self.prepare_sm100_hc_weights(force=True)
-
     def _get_sm100_hc_weights(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         if not self.prepare_sm100_hc_weights():
             return None
@@ -426,8 +423,8 @@ class GatedResidual(nn.Module):
             return self._mix_up_weight_padded
         capturing = torch.cuda.is_current_stream_capturing()
         if capturing:
-            if self._mix_up_weight_padded is not None:
-                return self._mix_up_weight_padded
+            # Cache key did not match above: never return a stale buffer or
+            # overwrite self._mix_up_weight_padded (earlier graphs may reference it).
             return permute_pad_up_weight(w_up, self.hc_count)
         with torch.inference_mode(False), torch.no_grad():
             self._mix_up_weight_padded = permute_pad_up_weight(
