@@ -653,26 +653,46 @@ class LTX2ImageEncodingStage(PipelineStage):
         video_condition: torch.Tensor,
         server_args: ServerArgs,
         generator: torch.Generator | None,
+        *,
+        tiling: bool | None = None,
     ) -> torch.Tensor:
-        """VAE encode → sample → per-channel normalize (LTX-2 convention)."""
+        """VAE encode → sample → per-channel normalize (LTX-2 convention).
+
+        tiling=None follows ``pipeline_config.vae_tiling``; False encodes whole.
+        """
         vae_dtype = resolve_precision(
             server_args, "vae", precision_attr="vae_precision"
         )
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
+        if tiling is None:
+            tiling = server_args.pipeline_config.vae_tiling
 
         with autocast_context(vae_dtype, server_args.disable_autocast):
             try:
-                if server_args.pipeline_config.vae_tiling:
+                if tiling:
                     self.vae.enable_tiling()
             except Exception:
                 pass
+            # LTX-2 checks spatial tiling and framewise (temporal) encoding separately
+            previous_flags = {
+                flag: getattr(self.vae, flag)
+                for flag in ("use_tiling", "use_framewise_encoding")
+                if hasattr(self.vae, flag)
+            }
+            if not tiling:
+                for flag in previous_flags:
+                    setattr(self.vae, flag, False)
             should_cast_vae = not vae_autocast_enabled
             if not vae_autocast_enabled:
                 video_condition = video_condition.to(vae_dtype)
-            with temporary_module_dtype(
-                self.vae, vae_dtype, enabled=should_cast_vae
-            ) as vae:
-                latent_dist = vae.encode(video_condition)
+            try:
+                with temporary_module_dtype(
+                    self.vae, vae_dtype, enabled=should_cast_vae
+                ) as vae:
+                    latent_dist = vae.encode(video_condition)
+            finally:
+                for flag, value in previous_flags.items():
+                    setattr(self.vae, flag, value)
             if isinstance(latent_dist, AutoencoderKLOutput):
                 latent_dist = latent_dist.latent_dist
 
