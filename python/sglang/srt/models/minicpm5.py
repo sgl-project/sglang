@@ -74,7 +74,7 @@ _is_npu = is_npu()
 _use_aiter = _is_hip and get_bool_env_var("SGLANG_USE_AITER")
 
 if _is_npu:
-    from sglang.srt.hardware_backend.npu.utils import (
+    from sglang.srt.hardware_backend.npu.stream_management import (
         process_shared_expert,
         wait_share_stream,
     )
