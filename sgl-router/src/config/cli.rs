@@ -136,6 +136,11 @@ pub struct ServerArgs {
     #[arg(long)]
     pub grpc_port: Option<u16>,
 
+    /// Require the router to lower OpenAI generation requests to /generate locally.
+    /// Reject requests that would otherwise be sent to a worker's OpenAI route.
+    #[arg(long)]
+    pub strict_openai_lowering: bool,
+
     /// Keep serving after SIGTERM with /readyz returning 503 before stopping accepts.
     /// Leave time in the pod grace period for in-flight requests; cover readiness
     /// probe failureThreshold * periodSeconds when probe-driven. 0 disables the pause.
@@ -693,6 +698,7 @@ impl Cli {
                 host: self.server.host,
                 port: self.server.port,
                 grpc_port: self.server.grpc_port,
+                strict_openai_lowering: self.server.strict_openai_lowering,
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
