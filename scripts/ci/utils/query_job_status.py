@@ -14,6 +14,8 @@ Usage:
     python scripts/ci/utils/query_job_status.py --runner-report --workflow "pr-test-amd-rocm720.yml,nightly-test-amd-rocm720.yml" --hours 24
     python scripts/ci/utils/query_job_status.py --runner-report --workflow "pr-test-amd.yml,nightly-test-amd.yml,pr-test-amd-rocm720.yml,nightly-test-amd-rocm720.yml" --summary
     python scripts/ci/utils/query_job_status.py --workflow "pr-test-amd.yml,nightly-test-amd.yml,pr-test-amd-rocm720.yml,nightly-test-amd-rocm720.yml" --dump-data-file actions-job-snapshot.json
+    # A workflow written as owner/repo:file.yml is read from that repo instead of --repo
+    python scripts/ci/utils/query_job_status.py --runner-report --workflow "pr-test-amd.yml,radixark/miles:pr-test-rocm.yml"
 
 Requirements:
     pip install tabulate
@@ -146,6 +148,7 @@ def _record_skipped_run(
     fetch_metadata["skipped_runs"].append(
         {
             "workflow": workflow,
+            "repo": run.get("_repo", fetch_metadata["repo"]),
             "run_id": run["id"],
             "created_at": run.get("created_at", ""),
             "status": run.get("status", "unknown"),
@@ -202,6 +205,14 @@ def get_workflow_runs(repo: str, workflow: str, hours: int = 24) -> list[dict]:
         if page > 20:
             break
     return runs
+
+
+def split_workflow(default_repo: str, workflow: str) -> tuple[str, str]:
+    """Split an ``owner/repo:file.yml`` workflow entry into (repo, file)."""
+    if ":" in workflow:
+        repo, workflow = workflow.split(":", 1)
+        return repo, workflow
+    return default_repo, workflow
 
 
 def get_jobs_for_run(repo: str, run_id: int) -> list[dict]:
@@ -288,8 +299,9 @@ def fetch_all_jobs_snapshot(
 
     for workflow in workflows:
         print(f"Fetching runs for {workflow}...", file=sys.stderr)
+        run_repo, workflow_file = split_workflow(repo, workflow)
         try:
-            runs = get_workflow_runs(repo, workflow, hours)
+            runs = get_workflow_runs(run_repo, workflow_file, hours)
         except Exception as e:
             error = str(e)
             print(
@@ -303,13 +315,15 @@ def fetch_all_jobs_snapshot(
         fetch_metadata["workflow_stats"][workflow]["total_runs_seen"] = len(runs)
         for run in runs:
             run["_workflow"] = workflow
+            run["_repo"] = run_repo
         all_runs.extend(runs)
 
     seen_run_ids = set()
     unique_runs = []
     for run in all_runs:
-        if run["id"] not in seen_run_ids:
-            seen_run_ids.add(run["id"])
+        run_key = (run["_repo"], run["id"])
+        if run_key not in seen_run_ids:
+            seen_run_ids.add(run_key)
             unique_runs.append(run)
 
     fetch_metadata["total_runs_seen"] = len(unique_runs)
@@ -325,11 +339,16 @@ def fetch_all_jobs_snapshot(
 
         workflow_name = run.get("_workflow", "-")
         try:
-            jobs = get_jobs_for_run(repo, run["id"])
+            # A fork PR run waiting for approval has no jobs yet; most runs of
+            # the PR workflows are in this state, so skip the API call.
+            if run.get("conclusion") == "action_required":
+                jobs = []
+            else:
+                jobs = get_jobs_for_run(run["_repo"], run["id"])
         except Exception as e:
             error = str(e)
             print(
-                f"Warning: Failed to get jobs for run {run['id']}: {error}",
+                f"Warning: Failed to get jobs for {run['_repo']} run {run['id']}: {error}",
                 file=sys.stderr,
             )
             _record_skipped_run(fetch_metadata, workflow_name, run, error)
@@ -389,6 +408,7 @@ def fetch_all_jobs_snapshot(
                     "html_url": job.get("html_url", ""),
                     "is_stuck": is_stuck,
                     "workflow": workflow_name,
+                    "repo": run["_repo"],
                 }
             )
             jobs_added += 1
@@ -522,9 +542,17 @@ def _format_duration_seconds(seconds: Optional[float]) -> str:
     return f"{minutes}m{secs}s"
 
 
+# Labels GitHub gives every self-hosted runner; they do not name a pool.
+_GENERIC_RUNNER_LABELS = {"self-hosted", "linux", "x64", "arm64"}
+
+
 def _get_runner_label(job: dict) -> str:
     """Extract the primary runner label from a job's labels list."""
-    labels = job.get("labels", [])
+    labels = [
+        label
+        for label in job.get("labels", [])
+        if label.lower() not in _GENERIC_RUNNER_LABELS
+    ]
     if not labels:
         return "unknown"
     for label in labels:
@@ -995,7 +1023,8 @@ def process_results(
         processed["duration"] = calculate_duration(r["started_at"], r["completed_at"])
         # Use the job's html_url for direct link to the specific job
         processed["url"] = (
-            r.get("html_url") or f"https://github.com/{repo}/actions/runs/{r['run_id']}"
+            r.get("html_url")
+            or f"https://github.com/{r.get('repo') or repo}/actions/runs/{r['run_id']}"
         )
 
         if r["pr_number"]:
@@ -1108,7 +1137,15 @@ def append_fetch_metadata_notice(
         )
 
     if skipped_runs:
-        skipped_ids = ", ".join(f"`{run['run_id']}`" for run in skipped_runs[:10])
+        default_repo = fetch_metadata.get("repo")
+        skipped_ids = ", ".join(
+            (
+                f"`{run['repo']}@{run['run_id']}`"
+                if run.get("repo") not in (None, default_repo)
+                else f"`{run['run_id']}`"
+            )
+            for run in skipped_runs[:10]
+        )
         remaining = len(skipped_runs) - 10
         suffix = f", and {remaining} more" if remaining > 0 else ""
         lines.append(f"> Missing run IDs: {skipped_ids}{suffix}.")
@@ -1722,7 +1759,8 @@ def main():
     parser.add_argument(
         "--workflow",
         default="pr-test-amd-rocm720.yml",
-        help="Workflow file name, or comma-separated list for --runner-report (default: pr-test-amd-rocm720.yml)",
+        help="Workflow file name, or comma-separated list for --runner-report; "
+        "owner/repo:file.yml reads that workflow from another repo (default: pr-test-amd-rocm720.yml)",
     )
     parser.add_argument(
         "--hours",
