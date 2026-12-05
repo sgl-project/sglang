@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -44,6 +45,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
+from sglang.srt.mem_cache.pool_host import rocm_budget
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -1097,6 +1099,95 @@ class TestHostLoadEvictsTheTargetWindowOnly(CustomTestCase):
         # The cache measures the shortfall on the target's own room.
         self.assertEqual(len(evicted), 1)
         self.assertEqual(evicted[0].window_tokens, {"window_4096": 16})
+
+
+class TestMambaHostRatioScale(CustomTestCase):
+    def test_ratio_scale_shares_the_absolute_ratio_gate(self):
+        for gfx950 in (False, True):
+            for absolute_ratio in (None, 3.0):
+                with (
+                    self.subTest(gfx950=gfx950, absolute_ratio=absolute_ratio),
+                    envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(absolute_ratio),
+                    envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25),
+                    patch.object(
+                        rocm_budget, "is_gfx95_supported", return_value=gfx950
+                    ),
+                ):
+                    overridden = gfx950 and absolute_ratio is not None
+                    self.assertEqual(
+                        rocm_budget.mamba_host_ratio(2.0), 3.0 if overridden else 2.0
+                    )
+                    self.assertEqual(
+                        rocm_budget.mamba_host_ratio_scale(),
+                        1.0 if overridden else 1.25,
+                    )
+                    self.assertEqual(rocm_budget.mamba_host_ratio_scale_raw(), 1.25)
+
+    def test_hicache_size_budget_is_kept_while_the_mamba_share_scales(self):
+        rebalance = hybrid_pool_assembler._rebalance_mamba_host_size
+        self.assertEqual(rebalance(80.0, 20.0), (80.0, 20.0))
+        # Below 1 the Mamba share shrinks and the KV host pool gets the bytes (a
+        # path cap that also counts host copies needs fewer host states).
+        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(0.65):
+            kv, mamba = rebalance(80.0, 20.0)
+        self.assertAlmostEqual(mamba, 13.0)
+        self.assertAlmostEqual(kv + mamba, 100.0)
+        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25):
+            kv, mamba = rebalance(80.0, 20.0)
+        self.assertAlmostEqual(mamba, 25.0)
+        self.assertAlmostEqual(kv + mamba, 100.0)
+        # A zero KV share would fall back to ratio sizing and exceed the budget.
+        for scale in (5.0, 10.0):
+            with (
+                self.subTest(scale=scale),
+                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
+            ):
+                with self.assertRaises(ValueError):
+                    rebalance(80.0, 20.0)
+        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(0.0):
+            with self.assertRaises(ValueError):
+                rebalance(80.0, 20.0)
+
+    def test_default_scale_keeps_a_zero_kv_host_share(self):
+        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.0):
+            self.assertEqual(
+                hybrid_pool_assembler._rebalance_mamba_host_size(0.0, 20.0),
+                (0.0, 20.0),
+            )
+
+    def test_hicache_ratio_path_scales_the_mamba_host_ratio(self):
+        memory = MagicMock(hicache_ratio=2.0)
+        with (
+            envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25),
+            patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
+            patch.object(hybrid_pool_assembler, "MambaPoolHost") as host,
+            patch.object(hybrid_pool_assembler, "_device_capacity_tokens"),
+            patch.object(hybrid_pool_assembler, "_get_allocator_type"),
+        ):
+            hybrid_pool_assembler.build_mamba_host_pool(
+                MagicMock(), MagicMock(), host_size=0, layout="layer_first"
+            )
+        self.assertEqual(host.call_args.args[1], 2.5)
+
+    def test_gfx950_mamba_ratio_override_takes_precedence_over_scale(self):
+        memory = MagicMock(hicache_ratio=2.0)
+        for scale in (1.0, 1.25):
+            with (
+                self.subTest(scale=scale),
+                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(3.0),
+                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
+                patch.object(
+                    rocm_budget, "_mamba_host_ratio_override", return_value=3.0
+                ),
+                patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
+                patch.object(hybrid_pool_assembler, "MambaPoolHost") as host,
+                patch.object(hybrid_pool_assembler, "_device_capacity_tokens"),
+                patch.object(hybrid_pool_assembler, "_get_allocator_type"),
+            ):
+                hybrid_pool_assembler.build_mamba_host_pool(
+                    MagicMock(), MagicMock(), host_size=0, layout="layer_first"
+                )
+            self.assertEqual(host.call_args.args[1], 3.0)
 
 
 if __name__ == "__main__":
