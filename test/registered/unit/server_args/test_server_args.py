@@ -147,7 +147,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 register_cpu_ci(est_time=11, suite="extra-test-cpu-intel")
 
 # Mock get_device() so all tests run on CPU-only CI runners
@@ -1778,6 +1778,16 @@ class TestKV4Compatibility(unittest.TestCase):
             decode_attention_backend="flashinfer",
         )
         with self.assertRaisesRegex(ValueError, "NVFP4 decode requires"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_prefill_kv_dequant_dtype_rejects_deterministic_inference(self):
+        """NVFP4 decode is trtllm_mha only; this resolver runs after the
+        deterministic backend check, so it must not switch decode silently."""
+        args = self._make_unrouted_nvfp4_args(
+            enable_deterministic_inference=True, attention_backend="flashinfer"
+        )
+        with self.assertRaisesRegex(ValueError, "deterministic inference"):
             handle_nvfp4_prefill_kv_dequant_dtype(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
