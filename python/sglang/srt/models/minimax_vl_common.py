@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionMetadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.conv import Conv3dLayer
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     reject_attn_tp_shard_with_tp_reduce,
@@ -250,7 +251,9 @@ class CLIPVisionEmbeddings(nn.Module):
             "temporal_patch_size", 2
         )
 
-        self.patch_embedding = nn.Conv3d(
+        # These non-overlapping patches are equivalent to unfold + linear and
+        # avoid MIOpen's per-batch-size convolution search on ROCm.
+        self.patch_embedding = Conv3dLayer(
             in_channels=self.input_num_channels,
             out_channels=self.embed_dim,
             kernel_size=(self.temporal_patch_size, self.patch_size, self.patch_size),
