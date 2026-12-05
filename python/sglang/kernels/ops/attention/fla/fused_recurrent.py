@@ -9,6 +9,13 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
+from sglang.kernels.ops.attention.fla.sr_store import (
+    SR_BF16,
+    SR_FP16,
+    SR_OFF,
+    _as_int32,
+    sr_convert_tile,
+)
 from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
 from sglang.srt.utils import is_cuda
 
@@ -184,7 +191,7 @@ def fused_recurrent_gated_delta_rule_fwd(
 
 
 # Adapted from vllm project.
-@triton.jit
+@triton.jit(do_not_specialize=["layer_id", "seed", "hv_offset"])
 def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     mixed_qkv,
     a,
@@ -196,6 +203,12 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     ht,
     ssm_state_indices,
     scale,
+    sr_key,
+    positions,
+    layer_id,
+    seed,
+    hv_offset,
+    sr_dbg,
     stride_mixed_qkv_tok: tl.constexpr,
     stride_a_tok: tl.constexpr,
     stride_b_tok: tl.constexpr,
@@ -210,6 +223,10 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    SR_MODE: tl.constexpr = 0,
+    SR_ROUNDS: tl.constexpr = 10,
+    SR_RAND_FROM_PTR: tl.constexpr = False,
+    SR_DUMP_X: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -264,7 +281,37 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
 
     p_ht = ht + state_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+    if SR_MODE == 0:
+        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+    else:
+        # Stochastic rounding keyed by (request key, server seed, position, layer, element).
+        key_req = (tl.load(sr_key + i_n).to(tl.int64) & 0xFFFFFFFF).to(tl.uint32)
+        pos = tl.load(positions + i_n)
+        e_row = ((hv_offset + i_hv).to(tl.int64) * V + o_v) * K
+        y = sr_convert_tile(
+            b_h,
+            e_row,
+            BV,
+            BK,
+            key_req,
+            seed,
+            pos,
+            layer_id,
+            sr_dbg + i_n * (HV * V * K),
+            SR_MODE,
+            SR_ROUNDS,
+            SR_RAND_FROM_PTR,
+        )
+        tl.store(p_ht, y, mask=mask_h)
+        if SR_DUMP_X:  # debug only: the exact fp32 value this compilation rounded
+            p_x = (
+                sr_dbg
+                + state_idx * (HV * V * K)
+                + i_hv * V * K
+                + o_v[:, None] * K
+                + o_k[None, :]
+            )
+            tl.store(p_x, b_h, mask=mask_h)
 
 
 def fused_recurrent_gated_delta_rule_packed_decode(
@@ -278,7 +325,20 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
+    sr_key: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    layer_id: int = 0,
+    sr_seed: int = 0,
+    sr_rounds: int = 0,
+    hv_offset: int = 0,
+    sr_debug: Optional[torch.Tensor] = None,
+    sr_debug_mode: Optional[str] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed T=1 GDN decode. With ``sr_key`` and ``positions`` given and a bf16/fp16
+    state pool, the state store uses stochastic rounding (Philox, position-keyed; see
+    ``sr_store.py``). ``sr_key`` holds one request key per row (int32 or int64; the
+    low 32 bits are used), e.g. ``forward_batch.rids_int``. ``sr_debug``
+    and ``sr_debug_mode`` ("rand_from_ptr" or "dump_x") are test-only."""
     if mixed_qkv.ndim != 2:
         raise ValueError(
             f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim})."
@@ -376,6 +436,31 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     num_stages = 3
     num_warps = 1
 
+    sr_mode = SR_OFF
+    if sr_key is not None:
+        if positions is None:
+            raise ValueError("Stochastic rounding needs `positions`.")
+        if initial_state.dtype == torch.bfloat16:
+            sr_mode = SR_BF16
+        elif initial_state.dtype == torch.float16:
+            sr_mode = SR_FP16
+        else:
+            raise ValueError(
+                f"Stochastic rounding needs a bf16/fp16 state pool (got {initial_state.dtype})."
+            )
+        if sr_key.dtype not in (torch.int32, torch.int64) or sr_key.shape[0] < B:
+            raise ValueError(
+                "`sr_key` must be an int32/int64 tensor with one key per row."
+            )
+        if positions.shape[0] < B:
+            raise ValueError("`positions` must have one entry per row.")
+        # The Philox store is ALU-bound at BV=32 with one warp; BV=16 restores RN speed.
+        BV = min(BV, 16)
+    else:
+        sr_key = positions = ssm_state_indices
+    if sr_debug is None:
+        sr_debug = ssm_state_indices
+
     stride_mixed_qkv_tok = mixed_qkv.stride(0)
     stride_a_tok = a.stride(0)
     stride_b_tok = b.stride(0)
@@ -396,6 +481,12 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         ht=initial_state,
         ssm_state_indices=ssm_state_indices,
         scale=scale,
+        sr_key=sr_key,
+        positions=positions,
+        layer_id=layer_id,
+        seed=_as_int32(sr_seed),
+        hv_offset=hv_offset,
+        sr_dbg=sr_debug,
         stride_mixed_qkv_tok=stride_mixed_qkv_tok,
         stride_a_tok=stride_a_tok,
         stride_b_tok=stride_b_tok,
@@ -410,6 +501,10 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        SR_MODE=sr_mode,
+        SR_ROUNDS=sr_rounds if sr_rounds > 0 else 10,
+        SR_RAND_FROM_PTR=sr_debug_mode == "rand_from_ptr",
+        SR_DUMP_X=sr_debug_mode == "dump_x",
         num_warps=num_warps,
         num_stages=num_stages,
     )

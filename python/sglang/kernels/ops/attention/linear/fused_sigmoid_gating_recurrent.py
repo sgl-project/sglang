@@ -6,6 +6,13 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.sr_store import (
+    SR_BF16,
+    SR_FP16,
+    SR_OFF,
+    _as_int32,
+    sr_convert_tile,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_sm,
@@ -116,6 +123,12 @@ def _select_recurrent_launch_config(
     return min(triton.next_power_of_2(v), 32), 1
 
 
+# V tile of the target-verify launch when the intermediate buffer is SR-stored.
+# Fixed at 8 (the default tile is up to 32): see the launch below. The RN launch
+# keeps the default tile.
+_SR_VERIFY_BV = 8
+
+
 @functools.lru_cache(maxsize=8)
 def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -199,7 +212,7 @@ def _cutedsl_qk_sum_squares(x, BK: tl.constexpr):
     return tl.sum(lane_sum, axis=0)
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "sr_layer_id", "sr_seed", "sr_hv_offset"])
 def fused_sigmoid_gating_delta_rule_update_kernel(
     A_log,
     a,
@@ -276,6 +289,17 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     k_states_buffer=None,
     g_states_buffer=None,
     CACHE_U_TUPLES: tl.constexpr = False,
+    # Stochastic rounding of the final state store (see fla/sr_store.py).
+    sr_key=None,
+    sr_positions=None,
+    sr_layer_id=0,
+    sr_seed=0,
+    sr_hv_offset=0,
+    sr_dbg=None,
+    SR_MODE: tl.constexpr = 0,
+    SR_ROUNDS: tl.constexpr = 10,
+    SR_RAND_FROM_PTR: tl.constexpr = False,
+    SR_DUMP_X: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -586,7 +610,43 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + o_v[None, :] * K
                     + o_k[:, None]
                 )
-                tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+                if SR_MODE == 0:
+                    tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+                else:
+                    # Per-step SR with this token's position; same element map
+                    # as packed decode ([BV, BK] transpose). The tree path reloads
+                    # the parent from this buffer, so it rounds every step.
+                    b_ht = tl.trans(b_h)
+                    mask_ht = mask_v[:, None] & mask_k[None, :]
+                    key_req = (tl.load(sr_key + i_n).to(tl.int64) & 0xFFFFFFFF).to(
+                        tl.uint32
+                    )
+                    pos = tl.load(sr_positions + bos + step_idx)
+                    e_row = ((sr_hv_offset + i_hv).to(tl.int64) * V + o_v) * K
+                    y = sr_convert_tile(
+                        b_ht,
+                        e_row,
+                        BV,
+                        BK,
+                        key_req,
+                        sr_seed,
+                        pos,
+                        sr_layer_id,
+                        sr_dbg,
+                        SR_MODE,
+                        SR_ROUNDS,
+                        False,
+                    )
+                    inter_off = (
+                        cache_idx * cache_steps * HV * K * V
+                        + step_offset
+                        + i_hv * K * V
+                        + o_v[:, None] * K
+                        + o_k[None, :]
+                    )
+                    tl.store(intermediate_states_buffer + inter_off, y, mask=mask_ht)
+                    if SR_DUMP_X:  # debug only: [slot, step, HV, V, K] fp32 dump
+                        tl.store(sr_dbg + inter_off, b_ht, mask=mask_ht)
 
         # Lossless-verify tuple cache: store the corrected value u (=b_v here) per
         # position. k (l2-normed) and g are also kept, so any accepted S_p can be
@@ -648,7 +708,49 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + o_v[None, :] * K
                     + o_k[:, None]
                 )
-                tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+                if SR_MODE == 0:
+                    tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+                else:
+                    # Same element map as the packed decode kernel: round the
+                    # [BV, BK] transpose, e = hv_global*V*K + v*K + k.
+                    b_ht = tl.trans(b_h)
+                    mask_ht = mask_v[:, None] & mask_k[None, :]
+                    key_req = (tl.load(sr_key + i_n).to(tl.int64) & 0xFFFFFFFF).to(
+                        tl.uint32
+                    )
+                    pos = tl.load(sr_positions + eos - 1)
+                    e_row = ((sr_hv_offset + i_hv).to(tl.int64) * V + o_v) * K
+                    y = sr_convert_tile(
+                        b_ht,
+                        e_row,
+                        BV,
+                        BK,
+                        key_req,
+                        sr_seed,
+                        pos,
+                        sr_layer_id,
+                        sr_dbg + i_n * (HV * V * K),
+                        SR_MODE,
+                        SR_ROUNDS,
+                        SR_RAND_FROM_PTR,
+                    )
+                    p_ht = (
+                        h0_source
+                        + idx * stride_h0_source
+                        + i_hv * K * V
+                        + o_v[:, None] * K
+                        + o_k[None, :]
+                    )
+                    tl.store(p_ht, y, mask=mask_ht)
+                    if SR_DUMP_X:  # debug only: the fp32 value this compilation rounded
+                        p_x = (
+                            sr_dbg
+                            + idx * (HV * V * K)
+                            + i_hv * V * K
+                            + o_v[:, None] * K
+                            + o_k[None, :]
+                        )
+                        tl.store(p_x, b_ht, mask=mask_ht)
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -696,6 +798,15 @@ def fused_sigmoid_gating_delta_rule_update(
     u_states_buffer: Optional[torch.Tensor] = None,
     k_states_buffer: Optional[torch.Tensor] = None,
     g_states_buffer: Optional[torch.Tensor] = None,
+    # Stochastic rounding of the final state (decode only; see fla/sr_store.py).
+    sr_key: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    layer_id: int = 0,
+    sr_seed: int = 0,
+    sr_rounds: int = 0,
+    hv_offset: int = 0,
+    sr_debug: Optional[torch.Tensor] = None,
+    sr_debug_mode: Optional[str] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -819,6 +930,86 @@ def fused_sigmoid_gating_delta_rule_update(
     # KDA and GDN recurrent paths.
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if use_pdl else {}
 
+    sr_mode = SR_OFF
+    if sr_key is not None and intermediate_states_buffer is not None:
+        # Target verify: SR on the per-step intermediate buffer only.
+        if (
+            positions is None
+            or is_kda
+            or not disable_state_update
+            or cache_ring
+            or u_states_buffer is not None
+            or match_cutedsl_decode
+            or NK != 1
+        ):
+            raise ValueError(
+                "Stochastic rounding in target verify supports the GDN "
+                "intermediate-state buffer only (positions given, "
+                "disable_state_update, no ring/tuple caches, no KDA, NK == 1)."
+            )
+        if intermediate_states_buffer.dtype == torch.bfloat16:
+            sr_mode = SR_BF16
+        elif intermediate_states_buffer.dtype == torch.float16:
+            sr_mode = SR_FP16
+        else:
+            raise ValueError(
+                "Stochastic rounding needs a bf16/fp16 intermediate buffer "
+                f"(got {intermediate_states_buffer.dtype})."
+            )
+        if sr_debug_mode == "rand_from_ptr":
+            raise ValueError("sr_debug_mode='rand_from_ptr' is decode-only.")
+        # The SR store's [BV, BK] transpose and Philox-word interleave cost far more
+        # per program than the RN store; at the default BV=32 single-warp launch it
+        # made the verify kernel about 3x slower at batch 1 (measured on sm_86).
+        # Narrower V tiles spread that work over 4x the programs. The off path
+        # keeps the upstream tile, so its bits are unchanged.
+        if BV > _SR_VERIFY_BV:
+            BV = _SR_VERIFY_BV
+            NV = triton.cdiv(V, BV)
+            grid = (NV, N, HV) if split_n_hv_grid else (NK, NV, N * HV)
+    elif sr_key is not None:
+        if (
+            positions is None
+            or is_kda
+            or disable_state_update
+            or intermediate_states_buffer is not None
+            or cache_ring
+            or u_states_buffer is not None
+            or match_cutedsl_decode
+            or initial_state_source is None
+            or NK != 1
+        ):
+            raise ValueError(
+                "Stochastic rounding in fused_sigmoid_gating_delta_rule_update "
+                "supports the GDN decode store only (positions given, no verify "
+                "caches, no KDA, NK == 1)."
+            )
+        if initial_state_source.dtype == torch.bfloat16:
+            sr_mode = SR_BF16
+        elif initial_state_source.dtype == torch.float16:
+            sr_mode = SR_FP16
+        else:
+            raise ValueError(
+                "Stochastic rounding needs a bf16/fp16 state pool "
+                f"(got {initial_state_source.dtype})."
+            )
+    sr_kwargs = (
+        dict(
+            sr_key=sr_key,
+            sr_positions=positions,
+            sr_layer_id=layer_id,
+            sr_seed=_as_int32(sr_seed),
+            sr_hv_offset=hv_offset,
+            sr_dbg=sr_debug if sr_debug is not None else sr_key,
+            SR_MODE=sr_mode,
+            SR_ROUNDS=sr_rounds if sr_rounds > 0 else 10,
+            SR_RAND_FROM_PTR=sr_debug_mode == "rand_from_ptr",
+            SR_DUMP_X=sr_debug_mode == "dump_x",
+        )
+        if sr_mode != SR_OFF
+        else {}
+    )
+
     # CuTeDSL specializes on the persisted state dtype. Its BF16 decode path
     # writes BF16 after every token and reloads FP32 for the next recurrence;
     # its FP32 path has no such rounding boundary. Keep CuTe math parity and
@@ -901,6 +1092,7 @@ def fused_sigmoid_gating_delta_rule_update(
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,
+        **sr_kwargs,
     )
     o = o.squeeze(0)
     return o
