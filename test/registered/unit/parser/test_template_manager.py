@@ -1,7 +1,9 @@
+import json
+import os
 import sys
 import tempfile
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import msgspec
@@ -986,6 +988,41 @@ class TestResolveAutoParsers(CustomTestCase):
 
         self.assertEqual(_declared(args, "reasoning_parser"), "deepseek-v3")
         self.assertEqual(_declared(args, "tool_call_parser"), "deepseekv32")
+
+
+class TestChatTemplateFromModelConfig(CustomTestCase):
+    def _template_name(self, auto_model, model_path):
+        from sglang.srt.parser.template_manager import TemplateManager
+
+        tokenizer_manager = Mock(tokenizer=None)
+        tokenizer_manager.model_config.hf_config = SimpleNamespace(
+            auto_map={"AutoModel": auto_model}
+        )
+        templates = TemplateManager()
+        templates.load_chat_template(tokenizer_manager, None, model_path)
+        return templates.chat_template_name
+
+    def test_renamed_unlimited_svg_checkpoint_gets_unlimited_ocr_template(self):
+        """A local Unlimited-SVG copy whose directory name lacks the model name must not
+        fall through to the deepseek-vl2 template that its model_type maps to."""
+        with tempfile.TemporaryDirectory() as checkpoint:
+            with open(os.path.join(checkpoint, "config.json"), "w") as f:
+                json.dump({"model_type": "deepseek_vl_v2"}, f)
+            self.assertEqual(
+                self._template_name(
+                    "modeling_unlimitedsvg.UnlimitedSVGForCausalLM", checkpoint
+                ),
+                "unlimited-ocr",
+            )
+
+    def test_deepseek_ocr_template_still_comes_from_the_model_path(self):
+        self.assertEqual(
+            self._template_name(
+                "modeling_deepseekocr.DeepseekOCRForCausalLM",
+                "deepseek-ai/DeepSeek-OCR",
+            ),
+            "deepseek-ocr",
+        )
 
 
 if __name__ == "__main__":
