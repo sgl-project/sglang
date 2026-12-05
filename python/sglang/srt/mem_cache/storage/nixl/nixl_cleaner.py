@@ -13,7 +13,10 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.storage.nixl.nixl_routing import BUCKET_HEX_CHARS
+from sglang.srt.mem_cache.storage.nixl.nixl_routing import (
+    BUCKET_HEX_CHARS,
+    CLEANER_LOCK_FILENAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +73,26 @@ def _parse_group_key(name: str) -> str:
 
 
 def _try_lock_dirs(paths: list[str]) -> Optional[list[int]]:
-    """Hold an exclusive flock on every storage dir; None if another process holds one."""
+    """Lock the reserved writable file in each storage directory."""
     fds: list[int] = []
     try:
         for path in paths:
             os.makedirs(path, exist_ok=True)
-            fds.append(os.open(path, os.O_RDONLY))
+            fds.append(
+                os.open(
+                    os.path.join(path, CLEANER_LOCK_FILENAME),
+                    os.O_CREAT | os.O_RDWR,
+                    0o660,
+                )
+            )
             fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         for fd in fds:
             os.close(fd)
+        if not isinstance(exc, BlockingIOError):
+            logger.warning(
+                "Cannot lock NIXL cleaner storage directories %s: %s", paths, exc
+            )
         return None
     return fds
 
@@ -137,7 +150,6 @@ class HiCacheL3Cleaner:
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._lock_fds: list[int] = []
 
     def start(self) -> None:
         """Start the cleaner thread on TP rank 0, once per set of storage dirs."""
@@ -150,15 +162,23 @@ class HiCacheL3Cleaner:
         lock_fds = _try_lock_dirs(self.storage_dirs)
         if lock_fds is None:
             logger.info(
-                "HiCacheL3Cleaner not started: another process cleans %s",
+                "HiCacheL3Cleaner not started: storage directory lock is unavailable in %s",
                 self.storage_dirs,
             )
             return
-        self._lock_fds = lock_fds
         self._thread = threading.Thread(
-            target=self._loop, name="hicache-l3-cleaner", daemon=True
+            target=self._run_with_locks,
+            args=(lock_fds,),
+            name="hicache-l3-cleaner",
+            daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._thread = None
+            for fd in lock_fds:
+                os.close(fd)
+            raise
         logger.info(
             "HiCacheL3Cleaner started: dirs=%s high=%.1f%% low=%.1f%% "
             "interval=%.1fs unlink_workers=%d",
@@ -174,10 +194,15 @@ class HiCacheL3Cleaner:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
-            self._thread = None
-        for fd in self._lock_fds:
-            os.close(fd)
-        self._lock_fds = []
+            if not self._thread.is_alive():
+                self._thread = None
+
+    def _run_with_locks(self, lock_fds: list[int]) -> None:
+        try:
+            self._loop()
+        finally:
+            for fd in lock_fds:
+                os.close(fd)
 
     def _disk_usage_pct(self, path: str) -> float:
         try:

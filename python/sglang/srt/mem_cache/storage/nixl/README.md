@@ -56,7 +56,7 @@ The current implementation performs per-transfer registration for file / object 
 ### L3 Cleaner (`nixl_cleaner.py`)
 For FILE-backed plugins, TP rank 0 starts a best-effort background cleaner that scans the bucketed storage directories and deletes the oldest logical cache-key groups when disk usage exceeds the configured high watermark. Deleted files are handled by the cache layer as ordinary storage misses and can be recomputed.
 
-When several processes have a TP rank 0 (pipeline-parallel stages or DP replicas), the cleaner takes an exclusive `flock` on the storage directories, so only one of them cleans a given set of directories. On hosts with local disks, each host still gets its own cleaner. Whether the lock is shared across hosts on a network filesystem depends on that filesystem's `flock` support.
+When several processes have a TP rank 0 (pipeline-parallel stages or DP replicas), the cleaner takes an exclusive `flock` on a lock file, `.sglang-nixl-cleaner.lock`, at the root of each storage directory, so only one of them cleans a given set of directories. The cleaner thread holds the lock until it exits, and `clear()` keeps the lock file. On hosts with local disks, each host still gets its own cleaner. Whether the lock is shared across hosts on a network filesystem depends on that filesystem's `flock` support.
 
 Set the top-level `l3_cleaner_enabled` config key to `false` when an external cleaner is responsible for L3 cache eviction.
 

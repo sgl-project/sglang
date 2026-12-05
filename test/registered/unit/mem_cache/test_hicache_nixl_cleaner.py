@@ -7,6 +7,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -14,6 +15,7 @@ from sglang.srt.mem_cache.storage.nixl.nixl_cleaner import (
     HiCacheL3Cleaner,
     _parse_group_key,
 )
+from sglang.srt.mem_cache.storage.nixl.nixl_routing import CLEANER_LOCK_FILENAME
 from sglang.srt.mem_cache.storage.nixl.nixl_utils import (
     NixlBackendConfig,
     NixlFileManager,
@@ -211,6 +213,76 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         first.start()
         second.start()
         self.assertIsNotNone(first._thread)
+        self.assertIsNone(second._thread)
+
+        first.stop()
+        second.start()
+        self.assertIsNotNone(second._thread)
+
+    def test_cleaner_retains_storage_locks_after_stop_times_out(self):
+        first = HiCacheL3Cleaner(self.base_dirs, tp_rank=0)
+        second = HiCacheL3Cleaner(self.base_dirs, tp_rank=0)
+        self.addCleanup(second.stop)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_tick():
+            entered.set()
+            return release.wait(5)
+
+        with mock.patch.object(first, "_tick", side_effect=slow_tick):
+            first.start()
+            worker = first._thread
+            try:
+                self.assertTrue(entered.wait(5))
+                join = worker.join
+                with mock.patch.object(
+                    worker, "join", side_effect=lambda timeout: join(timeout=0.01)
+                ):
+                    first.stop()
+                self.assertTrue(worker.is_alive())
+                second.start()
+                self.assertIsNone(second._thread)
+            finally:
+                release.set()
+                worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+
+        second.start()
+        self.assertIsNotNone(second._thread)
+
+    def test_cleaner_releases_storage_locks_when_worker_cannot_start(self):
+        first = HiCacheL3Cleaner(self.base_dirs, tp_rank=0)
+        second = HiCacheL3Cleaner(self.base_dirs, tp_rank=0)
+        self.addCleanup(second.stop)
+        with (
+            mock.patch.object(
+                threading.Thread,
+                "start",
+                side_effect=RuntimeError("worker unavailable"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "worker unavailable"),
+        ):
+            first.start()
+        self.assertIsNone(first._thread)
+        second.start()
+        self.assertIsNotNone(second._thread)
+
+    def test_clear_preserves_a_live_cleaner_lock(self):
+        payload = self._write_key("page-a_model_0_8_2_0", mtime=1.0)
+        options = dict(tp_rank=0, high_watermark=100.0, low_watermark=99.0)
+        first = HiCacheL3Cleaner(self.base_dirs, **options)
+        second = HiCacheL3Cleaner(self.base_dirs, **options)
+        self.addCleanup(first.stop)
+        self.addCleanup(second.stop)
+        first.start()
+
+        lock = os.path.join(self.base_dirs[0], CLEANER_LOCK_FILENAME)
+        inode = os.stat(lock).st_ino
+        self.file_manager.clear()
+        self.assertFalse(os.path.exists(payload))
+        self.assertEqual(os.stat(lock).st_ino, inode)
+        second.start()
         self.assertIsNone(second._thread)
 
         first.stop()
