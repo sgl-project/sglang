@@ -2449,7 +2449,16 @@ class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
 
 
 class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
-    """Open a weight-update session: restore in-place-packed weights so new ones can load."""
+    """Open a weight-update session, restoring packed weights before loading.
+
+    With native MTP, ``all`` updates the combined model once. ``target``
+    excludes checkpoint names under ``mtp.``, and ``draft`` includes those
+    names plus the target embedding and lm_head. These two parameters are
+    shared, so updating either affects both roles. Role-specific tensor updates
+    support checkpoint-format and flattened-bucket loads; plugin transports
+    that write weights directly require selector="all". Direct P2P/RDMA writers
+    must respect the session's selected role themselves.
+    """
 
     selector: Literal["target", "draft", "all"] = "all"
 

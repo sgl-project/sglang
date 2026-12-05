@@ -58,6 +58,7 @@ from sglang.srt.layers.moe.utils import (
     speculative_moe_backend_context,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -1375,6 +1376,14 @@ class Qwen3NextForCausalLM(nn.Module):
                 prefix=add_prefix("mtp", prefix),
             )
         self.mtp.set_embed_and_head(self.model.embed_tokens.weight, self.lm_head.weight)
+        if any(
+            not isinstance(layer.quant_method, UnquantizedEmbeddingMethod)
+            for layer in (self.model.embed_tokens, self.lm_head)
+        ):
+            self._derived_weight_cache_error = (
+                "Native MTP online weight updates do not support quantized shared "
+                "embeddings or lm_head: postprocessing can replace shared weights."
+            )
 
     def _remap_native_mtp_weight_name(self, name: str) -> Optional[str]:
         if self.mtp is None:

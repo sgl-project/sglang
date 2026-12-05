@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
+from types import SimpleNamespace
+
+from torch import nn
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.layers.moe.utils import (
@@ -232,6 +236,17 @@ class NativeMTPDraftWorker(EagleDraftWorker):
 class NativeMTPWorkerV2(EAGLEWorkerV2):
     """EAGLE v2 orchestration with native embedded MTP as the draft side."""
 
+    def weight_update_runners_for_selector(self, selector):
+        target = self.target_worker.model_runner
+        if selector == "all":
+            return [("target", target)]
+        if selector == "draft" and self._draft_worker is None:
+            return []
+
+        model_view = NativeMTPWeightView(target.model, selector)
+        updater = replace(target.weight_updater, get_model=lambda: model_view)
+        return [(selector, SimpleNamespace(weight_updater=updater))]
+
     def _build_draft_worker(
         self,
         server_args: ServerArgs,
@@ -245,3 +260,80 @@ class NativeMTPWorkerV2(EAGLEWorkerV2):
             nccl_port,
             target_worker,
         )
+
+
+class NativeMTPWeightView(nn.Module):
+    """Expose only one role to weight loading and quantization postprocessing.
+
+    Embedding and lm_head parameters are shared: either role can update them.
+    Names passed to load_weights use the target checkpoint's naming convention.
+    """
+
+    def __init__(self, model: nn.Module, role: str):
+        super().__init__()
+        if role not in ("target", "draft"):
+            raise ValueError(f"Unsupported native MTP weight role: {role}")
+        # This is a view, not a second owner of the model's parameters.
+        object.__setattr__(self, "_model", model)
+        self.role = role
+
+    @property
+    def _derived_weight_cache_error(self):
+        return getattr(self._model, "_derived_weight_cache_error", None)
+
+    def named_modules(self, memo=None, prefix="", remove_duplicate=True):
+        if memo is None:
+            memo = set()
+        if self in memo:
+            return
+        if remove_duplicate:
+            memo.add(self)
+        yield prefix, self
+
+        for name, module in self._model.named_modules(remove_duplicate=False):
+            if not name:
+                continue
+            is_draft = name == "mtp" or name.startswith("mtp.")
+            if self.role == "draft":
+                # The target modules own the shared parameters and their quant
+                # metadata. Do not process the draft aliases a second time.
+                shared = ("model.embed_tokens", "lm_head")
+                draft_aliases = ("mtp.model.embed_tokens", "mtp.lm_head")
+                is_shared = any(name == p or name.startswith(p + ".") for p in shared)
+                is_alias = any(
+                    name == p or name.startswith(p + ".") for p in draft_aliases
+                )
+                include = (is_draft and not is_alias) or is_shared
+            else:
+                include = not is_draft
+            if not include:
+                continue
+            if remove_duplicate and module in memo:
+                continue
+            if remove_duplicate:
+                memo.add(module)
+            yield f"{prefix}.{name}" if prefix else name, module
+
+    def load_weights(self, weights):
+        def selected_weights():
+            for name, weight in weights:
+                if self.role == "target":
+                    if not name.startswith("mtp."):
+                        yield name, weight
+                    continue
+
+                # The MTP embedding and head alias the target's parameters.
+                for source, target in (
+                    ("mtp.model.embed_tokens.", "model.embed_tokens."),
+                    ("mtp.embed_tokens.", "model.embed_tokens."),
+                    ("mtp.model.shared_head.head.", "lm_head."),
+                    ("mtp.shared_head.head.", "lm_head."),
+                    ("mtp.lm_head.", "lm_head."),
+                ):
+                    if name.startswith(source):
+                        name = target + name[len(source) :]
+                        break
+                if name.startswith(("mtp.", "model.embed_tokens.", "lm_head.")):
+                    yield name, weight
+
+        return self._model.load_weights(selected_weights())

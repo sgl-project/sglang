@@ -185,7 +185,7 @@ class SchedulerWeightUpdaterManager:
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
+            for role, runner in self._select_weight_update_runners():
                 success, message = runner.weight_updater.update_weights_from_disk(
                     recv_req.model_path,
                     recv_req.load_format,
@@ -229,6 +229,32 @@ class SchedulerWeightUpdaterManager:
             runners += self.draft_worker.weight_update_runners()
         return runners
 
+    def _select_weight_update_runners(self, selector: str = "all"):
+        _parse_runner_selector(selector)
+        select = getattr(self.draft_worker, "weight_update_runners_for_selector", None)
+        if select is not None:
+            return select(selector)
+        return self._select_runners(selector)
+
+    def _native_update_rejection(
+        self, selector: str, *, load_format=None, plugin=False
+    ):
+        if not hasattr(self.draft_worker, "weight_update_runners_for_selector"):
+            return None
+        if self._session.selector != "all" and self._session.selector != selector:
+            return (
+                f"The native MTP weight-update session selected {self._session.selector!r}; "
+                f"it cannot update {selector!r}."
+            )
+        if plugin and (selector != "all" or self._session.selector != "all"):
+            return "Native MTP role-specific plugin weight updates are not supported."
+        if selector != "all" and load_format not in (None, "flattened_bucket"):
+            return (
+                "Native MTP role-specific weight updates support only the default "
+                "and flattened_bucket load formats."
+            )
+        return None
+
     def update_weights_from_distributed(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
@@ -239,6 +265,11 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="update_weights_from_distributed must run between "
                 "begin_weight_update() and end_weight_update()",
+            )
+        rejection = self._native_update_rejection(recv_req.selector)
+        if rejection:
+            return UpdateWeightsFromDistributedReqOutput(
+                success=False, message=rejection
             )
         with self._observe_weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
@@ -276,7 +307,7 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Load tensors the target runner received into every selected runner."""
         success, message = True, "Succeeded to update parameter online."
-        for _, runner in self._select_runners(selector):
+        for _, runner in self._select_weight_update_runners(selector):
             success, message = runner.weight_updater.load_weights_from_distributed(
                 weights
             )
@@ -292,12 +323,17 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_tensor must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        rejection = self._native_update_rejection(
+            recv_req.selector, load_format=recv_req.load_format
+        )
+        if rejection:
+            return UpdateWeightsFromTensorReqOutput(success=False, message=rejection)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
             named_tensors = self.tp_worker.deserialize_own_rank(
                 recv_req.serialized_named_tensors
             )
-            runners = self._select_runners(recv_req.selector)
+            runners = self._select_weight_update_runners(recv_req.selector)
             # A PP stage hosting none of the selected runners must not open the handles.
             if runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(
@@ -332,7 +368,7 @@ class SchedulerWeightUpdaterManager:
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
+            for role, runner in self._select_weight_update_runners():
                 success, message = runner.weight_updater.update_weights_from_ipc(
                     recv_req
                 )
@@ -383,7 +419,7 @@ class SchedulerWeightUpdaterManager:
             _unsupported_derived_weight_cache_error,
         )
 
-        runners = self._select_runners(recv_req.selector)
+        runners = self._select_weight_update_runners(recv_req.selector)
         # Restoring packed weights already mutates storage. Check every runner
         # before touching any of them, including sessions used by P2P/RDMA
         # writers which bypass update_weights_from_tensor/distributed.
@@ -410,7 +446,7 @@ class SchedulerWeightUpdaterManager:
         run_post_load = not self._session.loaded_weights
         self.scheduler.wait_for_launched_forward()
         errors = []
-        for role, runner in self._select_runners(self._session.selector):
+        for role, runner in self._select_weight_update_runners(self._session.selector):
             error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
             if error is not None:
                 errors.append(f"{role}: {error}")
@@ -435,13 +471,16 @@ class SchedulerWeightUpdaterManager:
                 message="plugin_weight_update must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        rejection = self._native_update_rejection(recv_req.selector, plugin=True)
+        if rejection:
+            return PluginWeightUpdateReqOutput(success=False, message=rejection)
         handler = current_platform.get_weight_update_handlers().get(recv_req.handler)
         if handler is None:
             return PluginWeightUpdateReqOutput(
                 success=False,
                 message=f"this platform has no weight-update handler {recv_req.handler!r}",
             )
-        runners = self._select_runners(recv_req.selector)
+        runners = self._select_weight_update_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
         for _, runner in runners:
