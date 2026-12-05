@@ -130,6 +130,9 @@ them:
   rows, or a GQA group above 16 in any full-attention or sliding-window layer.
 - Attention sinks at a head dimension other than 64, or together with
   `--page-size 1`.
+- A nonzero attention logit soft cap at a head dimension other than 128 or 256.
+- Bidirectional image-block attention (multimodal Gemma 3 and Gemma 4) together
+  with `--page-size 1`.
 - `--page-size 1` together with CUDA graph capture.
 - `--enable-unified-memory` or `--enable-page-major-kv-layout`.
 - Grok's attention temperature scaling.

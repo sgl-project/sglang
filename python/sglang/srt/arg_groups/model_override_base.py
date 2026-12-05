@@ -403,13 +403,37 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
-# Limits of the paged MHA kernels behind intel_xpu, from sgl-kernel-xpu v0.6.0:
-# the generated paged prefill/decode head-dim sets (src/FMHAPrefillXe20.cmake,
-# src/FMHADecodeXe20.cmake), the decode dispatch's q_group_size check, and the
-# sink assert in the generated decode kernels.
+# Limits of the paged MHA kernels behind intel_xpu, read off the generated
+# prefill/decode head-dim sets (src/FMHAPrefillXe20.cmake, src/FMHADecodeXe20.cmake)
+# and the decode dispatch's q_group_size check in sgl-kernel-xpu v0.6.0. v0.7.0
+# instantiates its "sink is only supported for head_size == 64, got N" message for
+# exactly the other six sizes, so both sets still hold there.
 _INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 80, 96, 128, 192, 256, 512)
 _INTEL_XPU_MAX_Q_GROUP_SIZE = 16
 _INTEL_XPU_SINK_HEAD_SIZE = 64
+# Every paged and no-page prefill/decode library of v0.6.0 and v0.7.0 carries
+# "logit soft-cap is only compiled for head_dim 128 and 256", so the soft-cap
+# variants are a subset of the head sizes above, on every page size.
+_INTEL_XPU_SOFT_CAP_HEAD_SIZES = (128, 256)
+
+# grok.py caps attention logits at 30.0 when attn_logit_softcapping is absent;
+# gemma2.py and flashattention_backend's has_softcap read an absent key as no
+# cap, so the architecture decides what absence means.
+_SOFT_CAP_WITHOUT_CONFIG_ARCHS = frozenset(
+    {"Grok1ForCausalLM", "Grok1ModelForCausalLM"}
+)
+
+# The archs whose prepare_attn_masks hands the XPU backend per-token image-block
+# ids: gemma3_mm.py, gemma4_mm.py (and its Gemma4Unified subclass) and
+# gemma4_diffusion.py, which calls Gemma4's.
+_BIDIRECTIONAL_IMAGE_BLOCK_ARCHS = frozenset(
+    {
+        "Gemma3ForConditionalGeneration",
+        "Gemma4ForConditionalGeneration",
+        "Gemma4UnifiedForConditionalGeneration",
+        "DiffusionGemmaForBlockDiffusion",
+    }
+)
 
 
 def _standalone_hf_quant_config(model_config) -> dict:
@@ -538,6 +562,34 @@ def _needs_xai_temperature_scaling(model_config) -> bool:
     return isinstance(length, (int, float)) and length > 0
 
 
+def _needs_logit_soft_cap(model_config) -> bool:
+    """Whether attention will hand the kernel a nonzero logit soft-cap.
+
+    Mirrors flashattention_backend's has_softcap, plus the two archs that cap
+    without being told to. A zero or absent cap leaves the kernel's soft-cap
+    path unused, so those configs are not restricted.
+    """
+    cap = getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
+    if cap is None:
+        return model_config.hf_config.architectures[0] in _SOFT_CAP_WITHOUT_CONFIG_ARCHS
+    return isinstance(cap, (int, float)) and cap > 0.0
+
+
+def _needs_bidirectional_image_blocks(model_config) -> bool:
+    """Whether image prefill will hand the backend a bidirectional-block mask.
+
+    prepare_attn_masks only sets bidirectional_block_ids on an EXTEND batch
+    carrying images, and only for the archs that implement it, so a text-only
+    checkpoint or a Gemma 3 served without --enable-multimodal never does.
+    Whether the mask covers the sliding layers alone is decided per forward and
+    does not change that the kernel receives it.
+    """
+    return (
+        model_config.is_multimodal
+        and model_config.hf_config.architectures[0] in _BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
+    )
+
+
 def _intel_xpu_page_major_kv_layout(cfg: Any) -> bool:
     """Whether the KV pool will be page-major, which no XPU kernel reads.
 
@@ -602,10 +654,20 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     head_dims = {qk for qk, _vo in _attn_head_dim_pairs(model_config)}
     if not head_dims.issubset(_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES):
         return False
+    # sgl_kernel generates the soft-cap FMHA variants for two head sizes only;
+    # any other size raises inside torch.ops.sgl_kernel.fwd on the first forward.
+    if _needs_logit_soft_cap(model_config) and not head_dims.issubset(
+        _INTEL_XPU_SOFT_CAP_HEAD_SIZES
+    ):
+        return False
     if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
         return False
     # page_size 1 routes through mha_fwd_nopage, which takes no sink pointer.
     if model_config.has_attention_sinks and cfg.page_size == 1:
+        return False
+    # The same no-page path carries no block mask either: "bidirectional_block_ids
+    # (bidirectional-block mask) requires page_size > 1". The paged sizes keep it.
+    if cfg.page_size == 1 and _needs_bidirectional_image_blocks(model_config):
         return False
     if _needs_xai_temperature_scaling(model_config):
         return False

@@ -1678,17 +1678,21 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         compression_config=None,
         text_config=None,
         attn_temperature_len=None,
+        attn_logit_softcapping=None,
+        architecture="LlamaForCausalLM",
+        is_multimodal=False,
         model_path="sglang-test/not-a-real-repo",
     ):
         v_head_dim = head_dim if v_head_dim is None else v_head_dim
         # resolve_checkpoint_quant_spec reads the HF config itself, and only sees
         # a key that is actually absent as absent, so unset keys stay off.
-        hf_config_fields = {"architectures": ["LlamaForCausalLM"]}
+        hf_config_fields = {"architectures": [architecture]}
         for key, value in (
             ("quantization_config", hf_quant_config),
             ("compression_config", compression_config),
             ("text_config", text_config),
             ("attn_temperature_len", attn_temperature_len),
+            ("attn_logit_softcapping", attn_logit_softcapping),
             ("swa_num_attention_heads", swa_q_heads),
         ):
             if value is not None:
@@ -1706,6 +1710,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             swa_v_head_dim=v_head_dim,
             has_asymmetric_kv=head_dim != v_head_dim,
             has_attention_sinks=sinks,
+            is_multimodal=is_multimodal,
             dtype=dtype,
             hf_quant_config={} if hf_quant_config is None else hf_quant_config,
             # The standalone-hf_quant_config.json probe reads these; the default
@@ -2200,6 +2205,113 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         model_config = self._model_config()
         model_config.get_swa_num_kv_heads = lambda _tp: None
         self.assertEqual(self._default(model_config=model_config), "triton")
+
+    def test_logit_soft_cap_outside_head_dim_128_256_keeps_triton(self):
+        # Gemma2ForCausalLM at head_dim 64 with attn_logit_softcapping 50.0 was
+        # admitted by the paged head-dim clause and then raised inside
+        # torch.ops.sgl_kernel.fwd: "logit soft-cap is only compiled for head_dim
+        # 128 and 256". That limit holds on the paged and no-page kernels alike.
+        for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+            expected = (
+                "intel_xpu"
+                if head_dim in base_module._INTEL_XPU_SOFT_CAP_HEAD_SIZES
+                else "triton"
+            )
+            with self.subTest(f"head_dim {head_dim}"):
+                self.assertEqual(
+                    self._default(
+                        model_config=self._model_config(
+                            head_dim,
+                            architecture="Gemma2ForCausalLM",
+                            attn_logit_softcapping=50.0,
+                        )
+                    ),
+                    expected,
+                )
+
+    def test_models_without_logit_soft_cap_stay_eligible(self):
+        # The soft-cap clause must not cost every small-head model its default,
+        # so an absent or zero cap leaves the unused kernel path out of it.
+        cases = {
+            "absent": dict(),
+            "disabled with 0.0": dict(attn_logit_softcapping=0.0),
+            "disabled with 0": dict(attn_logit_softcapping=0),
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(model_config=self._model_config(64, **fields)),
+                    "intel_xpu",
+                )
+        # grok.py is the exception: it caps at 30.0 when the key is absent, so
+        # absence cannot be read as "no cap" for that architecture.
+        self.assertEqual(
+            self._default(
+                model_config=self._model_config(64, architecture="Grok1ForCausalLM")
+            ),
+            "triton",
+        )
+
+    def test_bidirectional_image_blocks_with_page_size_1_keep_triton(self):
+        # Gemma3ForConditionalGeneration image prefill hands the backend
+        # bidirectional_block_ids, and flash_attn_with_kvcache gathers page_size 1
+        # into the no-page varlen kernel, which carries no block mask:
+        # "bidirectional_block_ids (bidirectional-block mask) requires page_size
+        # > 1". origin/main picked triton here and served the request.
+        for architecture in sorted(base_module._BIDIRECTIONAL_IMAGE_BLOCK_ARCHS):
+            with self.subTest(architecture):
+                self.assertEqual(
+                    self._default(
+                        page_size=1,
+                        model_config=self._model_config(
+                            architecture=architecture, is_multimodal=True
+                        ),
+                    ),
+                    "triton",
+                )
+
+    def test_bidirectional_image_blocks_stay_eligible_on_paged_sizes(self):
+        # Only page_size 1 loses the mask, so the paged sizes keep the default,
+        # and an unset page size resolves to 128 later rather than to 1.
+        for page_size in (None, 64, 128):
+            with self.subTest(f"page_size {page_size}"):
+                self.assertEqual(
+                    self._default(
+                        page_size=page_size,
+                        model_config=self._model_config(
+                            architecture="Gemma3ForConditionalGeneration",
+                            is_multimodal=True,
+                        ),
+                    ),
+                    "intel_xpu",
+                )
+
+    def test_text_only_gemma3_keeps_page_size_1(self):
+        # prepare_attn_masks sets the block ids only for an image batch, and
+        # Gemma3ForConditionalGeneration is multimodal-disabled unless the server
+        # passes --enable-multimodal, so a text-only run never loses the mask.
+        self.assertEqual(
+            self._default(
+                page_size=1,
+                model_config=self._model_config(
+                    architecture="Gemma3ForConditionalGeneration"
+                ),
+            ),
+            "intel_xpu",
+        )
+
+    def test_other_multimodal_models_keep_page_size_1(self):
+        # A multimodal checkpoint whose attention never builds the block mask is
+        # unaffected; only the archs implementing prepare_attn_masks are.
+        self.assertEqual(
+            self._default(
+                page_size=1,
+                model_config=self._model_config(
+                    architecture="Qwen2VLForConditionalGeneration", is_multimodal=True
+                ),
+            ),
+            "intel_xpu",
+        )
 
     def test_explicit_backend_is_not_overridden(self):
         # The eligibility guard only picks a default; an explicit intel_xpu
