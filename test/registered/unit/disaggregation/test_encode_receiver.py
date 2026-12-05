@@ -13,6 +13,7 @@ from sglang.srt.disaggregation.encoder.receiver import (
     MultiModalEmbeddingData,
     WaitingMMRequestStatus,
     WaitingRDMARequest,
+    queue_group,
 )
 from sglang.srt.managers.io_struct import AbortReq, TokenizedGenerateReqInput
 from sglang.srt.managers.scheduler import Scheduler
@@ -21,6 +22,20 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+class TestReceiverQueueGroup(CustomTestCase):
+    def test_dp_attention_agrees_within_the_dp_rank(self):
+        """Under DP attention each DP rank has its own requests, so the
+        receiver's per-tick agreement and receive count span only that rank's
+        attention-TP group: across the TP group, a rank with an image request
+        pairs its collective with another rank's unrelated one."""
+        attn_tp, tp = object(), object()
+        for dp_attention, expected in ((True, attn_tp), (False, tp)):
+            parallel = SimpleNamespace(
+                attn_dp_enabled=dp_attention, attn_tp_group=attn_tp, tp_group=tp
+            )
+            self.assertIs(queue_group(parallel), expected)
 
 
 class TestWaitingRequestTimeout(CustomTestCase):
