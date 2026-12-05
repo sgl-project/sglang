@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax H3 image output resize: the device path must equal Pillow byte for byte.
-
-The algorithm (integer tap matrices + float64 matmuls) also runs on the CPU, so
-most checks are CPU-runnable; the same checks run on a CUDA/ROCm device when one
-is present.
-"""
+"""MiniMax H3 image output resize: the device path must equal Pillow byte for byte."""
 
 import numpy as np
+import PIL
 import pytest
 import torch
 from PIL import Image
@@ -19,6 +15,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+# mm.resize_rgb reproduces Pillow 12, which python/pyproject.toml pins.
+requires_pillow12_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or not PIL.__version__.startswith("12."),
+    reason="needs CUDA and Pillow 12",
+)
 
 # (input h, input w, output h, output w): the production tier (2.02x down), an
 # integral and non-integral down-scale, an upscale, one identity axis, odd sizes.
@@ -50,12 +51,6 @@ def _natural_like(h: int, w: int) -> np.ndarray:
     return np.clip(np.rint(img), 0, 255).astype(np.uint8)
 
 
-def _skip_big_on_cpu(device, geometry):
-    # The production-size canvas needs ~40 GFLOP of float64 matmul: too slow on CPU.
-    if device == "cpu" and geometry[0] * geometry[1] > 600_000:
-        pytest.skip("production-size geometry is only run on an accelerator")
-
-
 def _pillow(array: np.ndarray, width: int, height: int) -> np.ndarray:
     return np.asarray(
         Image.fromarray(array).resize((width, height), Image.Resampling.LANCZOS)
@@ -69,76 +64,55 @@ def _clear_verdicts():
     image_canvas._GPU_RESIZE_VERDICT.clear()
 
 
-@pytest.mark.parametrize(
-    "in_size,out_size", [(2720, 1344), (97, 53), (64, 64), (50, 120)]
-)
-def test_tap_matrix_rows_are_normalized_fixed_point(in_size, out_size):
-    mat = image_canvas._pil_lanczos_coeffs(in_size, out_size)
-    assert mat.shape == (out_size, in_size)
-    # Rows sum to 1.0 in 22-bit fixed point up to the per-tap rounding error.
-    row_sums = mat.sum(axis=1)
-    assert np.abs(row_sums - (1 << 22)).max() <= 16
+def _pillow_chw(q: torch.Tensor, width: int, height: int) -> torch.Tensor:
+    array = q.permute(1, 2, 0).cpu().numpy()
+    return torch.from_numpy(_pillow(array, width, height)).permute(2, 0, 1)
 
 
-@pytest.mark.parametrize("geometry", GEOMETRIES[1:])
-def test_tap_matrices_reproduce_pillow_with_integer_math(geometry):
-    # CPU-only check of the coefficient construction against Pillow: apply the
-    # integer taps with int64 numpy exactly as Pillow's 8 bpc code does.
-    in_h, in_w, out_h, out_w = geometry
-    array = _natural_like(in_h, in_w)
-    kx = image_canvas._pil_lanczos_coeffs(in_w, out_w)
-    ky = image_canvas._pil_lanczos_coeffs(in_h, out_h)
-
-    def clip8(acc):
-        return np.clip((acc + (1 << 21)) >> 22, 0, 255)
-
-    tmp = clip8(np.einsum("hwc,ow->hoc", array.astype(np.int64), kx))
-    out = clip8(np.einsum("hoc,yh->yoc", tmp, ky)).astype(np.uint8)
-    np.testing.assert_array_equal(out, _pillow(array, out_w, out_h))
-
-
-@pytest.mark.parametrize("device", DEVICES)
+@requires_pillow12_cuda
 @pytest.mark.parametrize("geometry", GEOMETRIES)
 @pytest.mark.parametrize("kind", ["noise", "natural"])
-def test_matmul_resize_equals_pillow(device, geometry, kind):
-    _skip_big_on_cpu(device, geometry)
+def test_device_resize_equals_pillow(geometry, kind):
     in_h, in_w, out_h, out_w = geometry
     array = _noise(in_h, in_w, seed=7) if kind == "noise" else _natural_like(in_h, in_w)
-    q = torch.from_numpy(array).to(device).permute(2, 0, 1).contiguous()
-    got = image_canvas._gpu_lanczos_resize_chw(q, out_w, out_h)
+    q = torch.from_numpy(array).cuda().permute(2, 0, 1)
+    got = image_canvas._device_lanczos_resize(q, out_w, out_h)
     assert got.dtype == torch.uint8 and got.shape == (3, out_h, out_w)
+    assert got.is_contiguous()
     np.testing.assert_array_equal(
         got.permute(1, 2, 0).cpu().numpy(), _pillow(array, out_w, out_h)
     )
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@requires_pillow12_cuda
 @pytest.mark.parametrize("geometry", GEOMETRIES[:3])
-def test_self_check_accepts_exact_resize_and_caches_verdict(device, geometry):
-    _skip_big_on_cpu(device, geometry)
+def test_self_check_accepts_exact_resize_and_caches_verdict(geometry):
     in_h, in_w, out_h, out_w = geometry
-    dev = torch.device(device)
+    dev = torch.device("cuda")
     assert image_canvas._gpu_resize_is_exact(in_h, in_w, out_h, out_w, dev)
     assert (in_h, in_w, out_h, out_w, dev.type) in image_canvas._GPU_RESIZE_VERDICT
 
 
-def test_self_check_rejects_a_resize_that_differs_from_pillow(monkeypatch):
-    real = image_canvas._gpu_lanczos_resize_chw
+def test_self_check_accepts_a_resize_equal_to_pillow(monkeypatch):
+    monkeypatch.setattr(image_canvas, "_device_lanczos_resize", _pillow_chw)
+    assert image_canvas._gpu_resize_is_exact(64, 96, 32, 48, torch.device("cpu"))
 
+
+def test_self_check_rejects_a_resize_that_differs_from_pillow(monkeypatch):
     def off_by_one(q, width, height):
-        out = real(q, width, height)
+        out = _pillow_chw(q, width, height)
         out[0, 0, 0] ^= 1
         return out
 
-    monkeypatch.setattr(image_canvas, "_gpu_lanczos_resize_chw", off_by_one)
+    monkeypatch.setattr(image_canvas, "_device_lanczos_resize", off_by_one)
     assert not image_canvas._gpu_resize_is_exact(64, 96, 32, 48, torch.device("cpu"))
 
 
 def test_self_check_rejects_a_resize_that_raises(monkeypatch):
     def boom(q, width, height):
-        raise RuntimeError("no float64 matmul on this device")
+        raise RuntimeError("the kernel does not run on this device")
 
-    monkeypatch.setattr(image_canvas, "_gpu_lanczos_resize_chw", boom)
+    monkeypatch.setattr(image_canvas, "_device_lanczos_resize", boom)
     assert not image_canvas._gpu_resize_is_exact(64, 96, 32, 48, torch.device("cpu"))
 
 
