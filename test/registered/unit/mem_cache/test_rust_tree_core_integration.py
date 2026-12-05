@@ -5,6 +5,7 @@ import math
 import random
 import sys
 from array import array
+from contextlib import ExitStack
 from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1830,6 +1831,107 @@ def test_insert_emits_block_stored_events():
         ),
     ]
     assert core.take_events() == []
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_session_store_uses_labels_from_the_complete_turn(backend, monkeypatch):
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.managers import scheduler as scheduler_module
+    from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
+    from sglang.srt.session.session_controller import Session
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
+    monkeypatch.setattr(
+        scheduler_module,
+        "get_serving",
+        lambda: SimpleNamespace(allow_auto_truncate=False),
+    )
+    monkeypatch.setattr(
+        scheduler_module,
+        "get_device",
+        lambda: SimpleNamespace(mlx_enable_sampling=False),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.managers.req.get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    first = Session(0, session_id="first", streaming=True)
+    fresh = Session(0, session_id="fresh", streaming=True)
+    scheduler = Mock(
+        session_controller={"first": first, "fresh": fresh},
+        enable_session_radix_cache=False,
+        disaggregation_mode=DisaggregationMode.NULL,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        tokenizer=None,
+        dllm_config=None,
+        uocr_runtime=None,
+        max_req_input_len=256,
+    )
+    scheduler._create_generation_req.side_effect = lambda recv, *a, **kw: Req(*a, **kw)
+    scheduler._get_multimodal_inputs.side_effect = lambda mm: mm
+    scheduler._try_apply_padded_mm_input_ids.return_value = True
+    scheduler._lacks_decode_peer.return_value = False
+    scheduler.validate_dllm_request.return_value = None
+    scheduler.metrics_reporter.enable_metrics = False
+    scheduler.grammar_manager.process_req_with_grammar.return_value = False
+    cache = _tree_core(
+        backend, page_size=4, enable_kv_cache_events=True, dynamo_kv_event_format=True
+    )
+    cache.take_events()
+
+    def turn(session, rid, salt, image=None, label=None):
+        tokens = array("q", [1, 2, 3, 4])
+        mm = None
+        if image is not None:
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE, hash=image, routing_label=label
+            )
+            item.set_pad_value()
+            tokens = array("q", item.padding_sequence(4))
+            mm = MultimodalInputs(mm_items=[item])
+        recv = TokenizedGenerateReqInput(
+            rid=rid,
+            input_text="",
+            input_ids=tokens,
+            input_embeds=None,
+            mm_inputs=mm,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_port=1,
+            cache_salt=salt,
+            session_params=SessionParams(id=session.session_id),
+        )
+        with ExitStack() as cleanup:
+            scheduler_module.Scheduler._handle_generate_request(
+                scheduler, recv, cleanup
+            )
+        req = scheduler._add_request_to_queue.call_args.args[0]
+        assert req.rid == rid
+        session.finish_req(req)
+        params = InsertParams(
+            key=RadixKey.from_req(req, req.origin_input_ids),
+            value=torch.arange(len(req.origin_input_ids)),
+        )
+        _pump_insert(cache, params)
+        return [
+            span[2]
+            for event in cache.take_events()
+            if isinstance(event, BlockStored)
+            for block in event.mm_routing_spans or []
+            for span in block
+        ]
+
+    assert turn(first, "first-image", "p", 71, "A") == ["A"]
+    assert turn(first, "append", "q", 72, "J") == ["A", "J"]
+    assert turn(fresh, "fresh-image", "q", 71, "B") == ["B"]
+    # A text-only turn still publishes all inherited media under its new salt.
+    assert turn(first, "inherited", "r") == ["A", "J"]
 
 
 def test_salted_events_match_python_hash_and_metadata_contract():

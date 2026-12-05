@@ -941,7 +941,6 @@ class Req(ReqDllmMixin):
                     self.cache_salt = MM_PAGE_PROOF_NAMESPACE + (
                         self._user_cache_salt or ""
                     )
-                    register_mm_routing_labels(items, self.cache_salt)
                     return
             identities = media_kv_namespace_identities(
                 input_ids=self.origin_input_ids, mm_items=items
@@ -958,8 +957,12 @@ class Req(ReqDllmMixin):
                 "sglang-mm-v1:"
                 + structured_digest((self._user_cache_salt, identities)).hex()
             )
-        if items:
-            register_mm_routing_labels(items, self.cache_salt)
+
+    def register_mm_routing_labels(self) -> None:
+        # Session history can bind an intermediate namespace before the scheduler
+        # appends this turn's media.
+        if self.multimodal_inputs is not None:
+            register_mm_routing_labels(self.multimodal_inputs.mm_items, self.cache_salt)
 
     def _extend_session_image_inputs(self, image_inputs):
         """Append media while preserving the saved session and its position history."""

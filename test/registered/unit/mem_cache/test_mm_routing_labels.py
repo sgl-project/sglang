@@ -130,6 +130,7 @@ class TestMmRoutingLabels(CustomTestCase):
             cache_salt="caller",
         )
         request.extend_image_inputs(mm_inputs)
+        request.register_mm_routing_labels()
         labeled, unlabeled = mm_inputs.mm_items
         self.assertEqual(labeled.routing_label, LABEL_U)
         self.assertEqual(labeled.processor_fingerprint, fingerprint)
@@ -209,6 +210,7 @@ class TestMmRoutingLabels(CustomTestCase):
                 cache_salt=label,
             )
             request.extend_image_inputs(inputs)
+            request.register_mm_routing_labels()
             key = RadixKey.from_req(request, tokens)
             node = cache.insert(InsertParams(key=key)).last_device_node
             nodes.append(node)
@@ -239,6 +241,7 @@ class TestMmRoutingLabels(CustomTestCase):
         request.extend_image_inputs(
             MultimodalInputs(mm_items=[item]), cache_page_size=16
         )
+        request.register_mm_routing_labels()
         self.assertIsNotNone(request.mm_cache_proof)
         self.assertNotEqual(request.cache_salt, "caller")
         self.assertEqual(

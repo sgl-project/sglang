@@ -4021,6 +4021,7 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        req.register_mm_routing_labels()
         self._bind_pp_arrival_prefetch(req, recv_req)
 
         # Expected here too: the grammar queue holds it before it is queued.
@@ -4467,6 +4468,8 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
+
+        req.register_mm_routing_labels()
 
         # Copy more attributes
         req.logprob_start_len = -1

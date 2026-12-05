@@ -359,6 +359,7 @@ class TestFeatureIdentity(CustomTestCase):
                     cache_salt=user_salt,
                 )
                 req.extend_image_inputs(mm_inputs)
+                req.register_mm_routing_labels()
                 if force_namespace:
                     self.assertNotEqual(req.cache_salt, user_salt)
                 else:
