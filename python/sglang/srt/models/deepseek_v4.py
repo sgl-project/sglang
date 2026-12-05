@@ -1912,6 +1912,7 @@ class MQALayer(MqaAttentionBase):
     def _use_fused_flashmla_decode(self, forward_batch) -> bool:
         return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
             forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
         )
 
     def _forward_prepare_v41f_qkv_lora(
