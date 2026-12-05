@@ -132,6 +132,8 @@ class GenerationBatchResult:
     # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
     # to validate that skipped output is never consumed.
     skipped_output_comm: bool = False
+    # Requests whose external-linker load failed on this or an earlier PP stage.
+    pp_failed_load_rids: tuple[str, ...] = ()
 
     # For output processing
     extend_input_len_per_req: Optional[List[int]] = None
@@ -144,10 +146,8 @@ class GenerationBatchResult:
     # The unified pool's record of this forward; processing the result retires
     # it, so page moves stop treating its pages as in flight.
     unified_forward_done: Optional[torch.cuda.Event] = None
-    delay_sample_func: Optional[callable] = None
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
-    future_indices: Optional[torch.Tensor] = None
     speculative_num_draft_tokens: Optional[int] = None
     # Padded row width in flattened speculative output. Existing algorithms
     # default to speculative_num_draft_tokens; linear UNO emits F + 1 columns.
