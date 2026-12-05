@@ -1331,6 +1331,14 @@ class VisionAttention(nn.Module):
         else:
             self.sinks = None
 
+    @staticmethod
+    def _uses_rl_on_policy_target() -> bool:
+        # Diffusion also uses this layer, without publishing SRT execution settings.
+        return (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.rl_on_policy_target is not None
+        )
+
     def _init_qk_norm(
         self, norm_dim: int, eps: float, var_hidden_size: Optional[int] = None
     ):
@@ -1339,7 +1347,7 @@ class VisionAttention(nn.Module):
                 weight_dtype=torch.float32,
                 cast_x_before_out_mul=True,
             )
-            if get_exec().deterministic.rl_on_policy_target is not None
+            if self._uses_rl_on_policy_target()
             else {}
         )
         q_norm = RMSNorm(
@@ -1481,10 +1489,7 @@ class VisionAttention(nn.Module):
         if x.dim() == 2:
             x = x.unsqueeze(0)
         assert x.dim() == 3, x.shape
-        if (
-            get_exec().deterministic.rl_on_policy_target is not None
-            and position_embeddings is not None
-        ):
+        if position_embeddings is not None and self._uses_rl_on_policy_target():
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"
                 f"but got {type(position_embeddings)}, change if needed"
