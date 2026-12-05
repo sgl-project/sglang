@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from typing import TYPE_CHECKING, Any
@@ -122,6 +123,105 @@ _arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] if _is_hip
 _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 _use_triton_w4a16 = _is_consumer_rdna
 _TRITON_W4A16_NUM_WARPS = 8
+
+# gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
+# (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
+# triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
+# which leaves most of the CUs idle on gfx942. Swept on MI325X for
+# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768); each entry matches
+# the default output. Prefill buckets (> 512 tokens) keep block_k <= 128 at the
+# default block_m=128, since block_k=256 there exceeds gfx942's 64 KiB LDS.
+_GFX942_W4A16_OPT_FLAGS = {
+    (128, 6144, 1536): {
+        "w13": {
+            1: dict(block_m=64, block_n=128, block_k=128, num_warps=8, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=128, block_k=256),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            512: dict(block_k=256, num_warps=8),
+            1024: dict(block_m=64, block_n=128, num_warps=4),
+            2048: dict(block_m=64, block_n=128, block_k=128, num_warps=4),
+            4096: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
+            8192: dict(block_m=64, block_n=128, num_warps=4),
+            16384: dict(block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            512: dict(block_k=256),
+            1024: dict(block_m=64, block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_n=128, block_k=64, num_warps=4),
+        },
+    },
+    (128, 6144, 768): {
+        "w13": {
+            1: dict(block_m=64, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=64, block_n=64, block_k=128, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            512: dict(block_m=32, block_k=256, num_warps=8),
+            1024: dict(block_m=64, block_n=128, num_warps=4),
+            2048: dict(block_n=128, num_warps=4, split_k=1),
+            4096: dict(block_n=128, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_k=64, num_warps=8),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: {},
+            128: dict(block_m=16, block_n=64, block_k=128, num_warps=4, split_k=1),
+            512: dict(block_m=32, block_n=128, block_k=128, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+    },
+}
+# (largest num_tokens in the bucket, bucket key); larger calls use the 16384 entry.
+_GFX942_W4A16_TOKEN_BUCKETS = (
+    (4, 1),
+    (16, 8),
+    (64, 32),
+    (256, 128),
+    (512, 512),
+    (1536, 1024),
+    (3072, 2048),
+    (6144, 4096),
+    (12288, 8192),
+)
+
+
+def _w4a16_opt_flags(shape_key, gemm: str, num_tokens: int) -> dict:
+    if _arch != "gfx942":
+        return {}
+    table = _GFX942_W4A16_OPT_FLAGS.get(shape_key)
+    if table is None:
+        return {}
+    for upper, bucket in _GFX942_W4A16_TOKEN_BUCKETS:
+        if num_tokens <= upper:
+            return table[gemm][bucket]
+    return table[gemm][16384]
+
+
+def _w4a16_opt_flags_scope(shape_key, gemm: str, num_tokens: int):
+    flags = _w4a16_opt_flags(shape_key, gemm, num_tokens)
+    if not flags:
+        return contextlib.nullcontext()
+    try:
+        from triton_kernels.matmul_details.opt_flags import (
+            scoped_opt_flags_constraints,
+        )
+    except ImportError:
+        return contextlib.nullcontext()
+    return scoped_opt_flags_constraints(flags)
 
 
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
@@ -1271,27 +1371,30 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
         gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        gate_up = matmul(
-            x,
-            self.w13_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            gather_indx=gather,
-            precision_config=self.w13_precision_config,
-        )
+        shape_key = (self.num_experts, x.shape[-1], self.intermediate_size)
+        with _w4a16_opt_flags_scope(shape_key, "w13", num_tokens):
+            gate_up = matmul(
+                x,
+                self.w13_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                gather_indx=gather,
+                precision_config=self.w13_precision_config,
+            )
         act = torch.empty(
             (gate_up.shape[0], self.intermediate_size), dtype=x.dtype, device=x.device
         )
         silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = matmul(
-            act,
-            self.w2_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            scatter_indx=combine,
-            gammas=gammas,
-            precision_config=self.w2_precision_config,
-        )
+        with _w4a16_opt_flags_scope(shape_key, "w2", num_tokens):
+            out = matmul(
+                act,
+                self.w2_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                scatter_indx=combine,
+                gammas=gammas,
+                precision_config=self.w2_precision_config,
+            )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so do the reduction here.
         out = out.view(num_tokens, top_k, -1)
