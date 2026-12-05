@@ -7,6 +7,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.gemm import dual_gemm_swiglu, linear_add_rmsnorm
+from sglang.kernels.ops.gemm.deepgemm_fused_linear import fused_linear_supported
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
@@ -16,11 +19,26 @@ from sglang.srt.layers.attention.vision import (
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import print_info_once
 
 
-def _rms_norm(dim: int) -> RMSNorm:
-    # The fused CUDA kernels do not take an fp32 weight with a bf16 input.
-    return RMSNorm(dim, eps=1e-6, weight_dtype=torch.float32, force_native=True)
+def _use_fused_linears(args) -> bool:
+    return (
+        # The model is built with its dtype as the default dtype.
+        torch.get_default_dtype() == torch.bfloat16
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and fused_linear_supported(
+            hidden_size=args.vision_dim, intermediate_size=args.vision_inter_dim
+        )
+        # On-policy RL must match the trainer's unfused BF16 rounding bit for bit.
+        and get_exec().deterministic.rl_on_policy_target is None
+    )
+
+
+def _rms_norm(dim: int, weight_dtype: torch.dtype) -> RMSNorm:
+    # The CUDA rmsnorm kernels do not take an fp32 weight with a bf16 input; the
+    # native path also keeps the same arithmetic when the weight is bf16.
+    return RMSNorm(dim, eps=1e-6, weight_dtype=weight_dtype, force_native=True)
 
 
 @lru_cache(4)
@@ -99,9 +117,17 @@ class Attention(VisionAttention):
         )
 
     def forward(
-        self, x: torch.Tensor, rope: VisionRope, metadata: VisionAttentionMetadata
+        self,
+        x: torch.Tensor,
+        rope: VisionRope,
+        metadata: VisionAttentionMetadata,
+        apply_proj: bool = True,
     ) -> torch.Tensor:
-        return super().forward(x, rope=rope, forward_metadata=metadata).squeeze(0)
+        return (
+            super()
+            .forward(x, rope=rope, forward_metadata=metadata, apply_proj=apply_proj)
+            .squeeze(0)
+        )
 
 
 class MLP(nn.Module):
@@ -116,11 +142,11 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, args):
+    def __init__(self, args, norm_weight_dtype: torch.dtype):
         super().__init__()
-        self.norm1 = _rms_norm(args.vision_dim)
+        self.norm1 = _rms_norm(args.vision_dim, norm_weight_dtype)
         self.attn = Attention(args)
-        self.norm2 = _rms_norm(args.vision_dim)
+        self.norm2 = _rms_norm(args.vision_dim, norm_weight_dtype)
         self.mlp = MLP(args)
 
     def forward(
@@ -128,6 +154,32 @@ class Block(nn.Module):
     ) -> torch.Tensor:
         x = x + self.attn(self.norm1(x), rope, metadata)
         return x + self.mlp(self.norm2(x))
+
+    def forward_fused(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        rope: VisionRope,
+        metadata: VisionAttentionMetadata,
+        next_norm_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Map this block's normed input to the next norm's output; updates ``residual`` in place."""
+        x = self.attn(x, rope, metadata, apply_proj=False)
+        x = linear_add_rmsnorm(
+            x=x,
+            weight=self.attn.proj.weight,
+            bias=self.attn.proj.bias,
+            norm_weight=self.norm2.weight,
+            residual=residual,
+        )
+        x = dual_gemm_swiglu(x, self.mlp.w1.weight)
+        return linear_add_rmsnorm(
+            x=x,
+            weight=self.mlp.w2.weight,
+            bias=None,
+            norm_weight=next_norm_weight,
+            residual=residual,
+        )
 
 
 class ViT(nn.Module):
@@ -138,8 +190,15 @@ class ViT(nn.Module):
         self.rope_dim = args.vision_dim // args.vision_n_heads // 2
         self.rope_theta = args.vision_rope_theta
         self.patch_embed = PatchEmbed(args)
-        self.blocks = nn.ModuleList([Block(args) for _ in range(args.vision_n_layers)])
-        self.norm = _rms_norm(args.vision_dim)
+        self.use_fused_linears = _use_fused_linears(args)
+        if self.use_fused_linears:
+            print_info_once("DeepSeek-V4.1 ViT uses the DeepGEMM fused linears.")
+        # The fused linears read BF16 norm weights, which is what the checkpoint stores.
+        norm_weight_dtype = torch.bfloat16 if self.use_fused_linears else torch.float32
+        self.blocks = nn.ModuleList(
+            [Block(args, norm_weight_dtype) for _ in range(args.vision_n_layers)]
+        )
+        self.norm = _rms_norm(args.vision_dim, norm_weight_dtype)
 
     def forward(
         self, patches: torch.Tensor, grids: list[tuple[int, int]]
@@ -165,9 +224,25 @@ class ViT(nn.Module):
     def forward_prepared(
         self, x: torch.Tensor, inputs: tuple[VisionRope, VisionAttentionMetadata]
     ) -> torch.Tensor:
+        if self.use_fused_linears:
+            return self._forward_fused(x, *inputs)
         for block in self.blocks:
             x = block(x, *inputs)
         return self.norm(x)
+
+    def _forward_fused(
+        self,
+        residual: torch.Tensor,
+        rope: VisionRope,
+        metadata: VisionAttentionMetadata,
+    ) -> torch.Tensor:
+        """Each block's last linear also applies the next norm, ending with ``self.norm``."""
+        x = self.blocks[0].norm1(residual)
+        last = len(self.blocks) - 1
+        for i, block in enumerate(self.blocks):
+            next_norm = self.blocks[i + 1].norm1 if i < last else self.norm
+            x = block.forward_fused(x, residual, rope, metadata, next_norm.weight)
+        return x
 
 
 class Aligner(nn.Module):

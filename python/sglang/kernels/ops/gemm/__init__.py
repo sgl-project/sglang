@@ -314,6 +314,22 @@ register_kernel(
         capabilities=_SM10X,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="gemm.dual_gemm_swiglu",
+        backend=KernelBackend.DEEPGEMM,
+        target="sglang.kernels.ops.gemm.deepgemm_fused_linear:dual_gemm_swiglu",
+        capabilities=_SM10X,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.linear_add_rmsnorm",
+        backend=KernelBackend.DEEPGEMM,
+        target="sglang.kernels.ops.gemm.deepgemm_fused_linear:linear_add_rmsnorm",
+        capabilities=_SM10X,
+    )
+)
 # Same contract as gemm.dual_gemm_swiglu; a separate op because the registry holds one spec per (op, backend).
 register_kernel(
     KernelSpec(
@@ -424,8 +440,22 @@ def dual_gemm_swiglu(
     gate_up_weight: torch.Tensor,
 ) -> torch.Tensor:
     """Fuse BF16/FP16 gate/up projections followed by SwiGLU."""
-    return get_kernel("gemm.dual_gemm_swiglu", KernelBackend.CUTE_DSL)(
-        x, gate_up_weight
+    # CuTe DSL takes 1 to 16 rows of any 128-multiple shape; DeepGEMM takes any
+    # row count of the (5632, 1024) BF16 weight.
+    backend = KernelBackend.CUTE_DSL if x.shape[0] <= 16 else KernelBackend.DEEPGEMM
+    return get_kernel("gemm.dual_gemm_swiglu", backend)(x, gate_up_weight)
+
+
+def linear_add_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    norm_weight: torch.Tensor,
+    residual: torch.Tensor,
+) -> torch.Tensor:
+    """Add a BF16 linear to ``residual`` in place and return its RMSNorm."""
+    return get_kernel("gemm.linear_add_rmsnorm", KernelBackend.DEEPGEMM)(
+        x, weight, bias, norm_weight, residual
     )
 
 
@@ -500,6 +530,7 @@ __all__ = [
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
     "kimi_k3_tiny_gemm",
+    "linear_add_rmsnorm",
     "npu_w8a8_block_fp8_grouped_matmul",
     "npu_w8a8_block_fp8_linear",
     "try_qwen3x_nvfp4_gemm",

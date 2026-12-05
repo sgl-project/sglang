@@ -1521,6 +1521,7 @@ class VisionAttention(nn.Module):
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         full_attn: bool = True,
         rope: Optional[VisionRope] = None,
+        apply_proj: bool = True,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -1529,6 +1530,7 @@ class VisionAttention(nn.Module):
             cu_seqlens: [b]
             rope: rotates q and k in place on the packed QKV output, so strided
                 backends read q, k and v without copies
+            apply_proj: if False, return the attention output before ``proj``
         Returns:
              [s, b, head * head_size]
         """
@@ -1695,6 +1697,10 @@ class VisionAttention(nn.Module):
         )
 
         assert output.dim() == 3, output.shape
+
+        if not apply_proj:
+            # [b * s, h, head_size] --> [b, s, h * head_size]
+            return output.reshape(bsz, s, -1)
 
         if self.use_qkv_parallel:
             # [b * s, h, head_size] --> [b, s, h * head_size]
