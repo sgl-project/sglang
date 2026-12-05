@@ -35,6 +35,11 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.prims_ts import (
+    PrimsTSSparseDecode,
+    prims_ts_supports,
+    resolve_prims_ts,
+)
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -57,7 +62,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -71,6 +76,14 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+
+
+def _qsa_decode_backend() -> str:
+    """``--qsa-decode-backend``, or 'auto' when no server config is published."""
+    try:
+        return str(get_exec().kernel.qsa_decode_backend)
+    except ValueError:  # no published exec config (bare unit-test construction)
+        return "auto"
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -399,6 +412,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
+        self._qsa_decode_backend = _qsa_decode_backend()
+        self._prims_ts: Optional[PrimsTSSparseDecode] = None
+        self._prims_ts_resolved = False
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1561,13 +1577,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         return torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
 
     @staticmethod
-    def _supports_fused_kv_pool(pool):
+    def _fused_kv_storage_of(pool):
         if type(pool) in (HybridLinearKVPool, QSATokenToKVPool):
-            storage = pool.full_kv_pool
-        elif type(pool) is MHATokenToKVPool:
-            storage = pool
-        else:
-            return False
+            return pool.full_kv_pool
+        return pool
+
+    @staticmethod
+    def _supports_fused_kv_pool(pool):
+        storage = QwenSparseAttnBackend._fused_kv_storage_of(pool)
         return (
             type(storage) is MHATokenToKVPool
             and not storage.is_quantized_kv_cache
@@ -1666,6 +1683,167 @@ class QwenSparseAttnBackend(AttentionBackend):
             indices.to(torch.int32).contiguous(),
             trtllm_decode,
             new_kv=(k, v, loc, width),
+        )
+
+    def _prims_ts_decline_reason(self, *, layer, k_buffer) -> Optional[str]:
+        if self.runner is not None and self.runner.is_draft_worker:
+            # Draft decode steps reuse the draft-extend selection as token ids;
+            # without index sharing they carry block ids, which is untested.
+            return "speculative draft workers are not supported yet"
+        if not self._fused_kv_pool_eligible:
+            return "the KV pool is not an unquantized BF16/FP8 MHATokenToKVPool"
+        if self._kv_shard_pool is not None:
+            return "KV pool sharding is enabled"
+        if self.qsa_profile is None:
+            return "the model has no QSA profile"
+        if k_buffer.dtype != torch.bfloat16:
+            return (
+                f"the KV pool is {k_buffer.dtype}; only BF16 pools are supported "
+                "for now (FP8 pools follow with FlashInfer's BF16-query / FP8-KV route)"
+            )
+        if resolve_prims_ts() is None:
+            return "it needs an SM100, SM103 or SM107 GPU and flashinfer.attention.prims_ts"
+        storage = self._fused_kv_storage_of(self.token_to_kv_pool)
+        # Unwritten open-block slots reach P@V with zero weight, so must be finite;
+        # these two modes back pool memory without filling it.
+        if storage.post_capture_active:
+            return (
+                "post-capture KV sizing (SGLANG_ENABLE_POST_CAPTURE_KV_SIZING) backs "
+                "the KV pool without zero-filling it"
+            )
+        if storage.memory_saver_adapter.enabled:
+            return (
+                "--enable-memory-saver re-backs the KV pool on resume without "
+                "zero-filling it"
+            )
+        page_size = storage.page_size
+        if not prims_ts_supports(
+            compress_ratio=self.compress_ratio,
+            block_topk=self.qsa_profile.block_topk,
+            head_dim=layer.head_dim,
+            page_size=page_size,
+        ):
+            return (
+                f"unsupported geometry: compress_ratio={self.compress_ratio}, "
+                f"block_topk={self.qsa_profile.block_topk}, "
+                f"head_dim={layer.head_dim}, page_size={page_size}"
+            )
+        if k_buffer.shape[0] % page_size:
+            return (
+                f"the KV pool has {k_buffer.shape[0]} slots, not a multiple of its "
+                f"page size {page_size}"
+            )
+        return None
+
+    def _resolve_prims_ts(self, *, layer, k_buffer) -> Optional[PrimsTSSparseDecode]:
+        """Build the FlashInfer sparse decode state on first use.
+
+        None when ``--qsa-decode-backend prims_ts`` does not
+        apply here; the reason is logged once and the default path is kept.
+        """
+        if self._prims_ts_resolved:
+            return self._prims_ts
+        self._prims_ts_resolved = True
+        reason = self._prims_ts_decline_reason(layer=layer, k_buffer=k_buffer)
+        if reason is not None:
+            logger.warning(
+                "--qsa-decode-backend prims_ts does not apply: "
+                "%s; QSA decode keeps the default path",
+                reason,
+            )
+            return None
+        page_size = self._fused_kv_storage_of(self.token_to_kv_pool).page_size
+        self._prims_ts = PrimsTSSparseDecode(
+            num_qo_heads=layer.tp_q_head_num,
+            num_kv_heads=k_buffer.shape[1],
+            head_dim=layer.head_dim,
+            page_size=page_size,
+            compress_ratio=self.compress_ratio,
+            block_topk=self.qsa_profile.block_topk,
+            # The widest request the pool addresses, in tokens; the planner's
+            # page table and workspace are sized from it.
+            max_context_len=self.req_to_token_pool.row_width,
+            device=k_buffer.device,
+            dtype=torch.bfloat16,
+        )
+        logger.info(
+            "QSA decode attention uses FlashInfer prims-ts sparse attention "
+            "(kv dtype %s, page size %d)",
+            k_buffer.dtype,
+            page_size,
+        )
+        return self._prims_ts
+
+    def _try_prims_ts_decode(self, *, q, k, v, layer, forward_batch, indices):
+        """FlashInfer prims-ts sparse attention straight over the paged pool, or None.
+
+        Decode rows with deferred block ids only; the new K/V is stored to the
+        pool first, as on the default path. Everything it declines falls through
+        unchanged.
+        """
+        if (
+            self._qsa_decode_backend != "prims_ts"
+            or not forward_batch.forward_mode.is_decode()
+            or not q.is_cuda
+            or k is None
+            or v is None
+        ):
+            return None
+        pool = self.token_to_kv_pool
+        kc = pool.layer_router.read(layer.layer_id).key()
+        vc = pool.layer_router.read(layer.layer_id).value()
+        if (
+            kc.ndim != 3
+            or vc.shape != kc.shape
+            or vc.dtype != kc.dtype
+            or not kc.is_contiguous()
+            or not vc.is_contiguous()
+            or kc.shape[2] != layer.head_dim
+        ):
+            return None
+        # Resolve before the per-call gates so an ineligible pool logs its
+        # reason once even when the indexer never defers block ids for it.
+        sparse = self._resolve_prims_ts(layer=layer, k_buffer=kc)
+        if (
+            sparse is None
+            or q.dtype != torch.bfloat16
+            or kc.shape[1] != sparse.num_kv_heads
+            or kc.dtype != sparse.dtype
+            or layer.tp_q_head_num != sparse.num_qo_heads
+            or not self._uses_block_indices(indices)
+        ):
+            return None
+        rows = indices.shape[0]
+        if (
+            rows == 0
+            or q.shape[0] != rows
+            or rows != forward_batch.req_pool_indices.numel()
+        ):
+            return None
+        metadata = self._resolve_metadata(forward_batch)
+        if metadata.sequence_lengths.numel() != rows:
+            return None
+        indexer = metadata.indexer_metadata
+        page_table = (
+            indexer.graph_compressed_page_table
+            if metadata.is_cuda_graph
+            else indexer.decode_page_table
+        )
+        if page_table is None:
+            return None
+        self.kv_layers.layer(layer.layer_id).store(
+            layer, forward_batch.out_cache_loc, k, v
+        )
+        return sparse.forward(
+            q=q.reshape(rows, layer.tp_q_head_num, layer.head_dim).contiguous(),
+            k_buffer=kc,
+            v_buffer=vc,
+            page_table=page_table,
+            block_ids=indices.to(torch.int32).contiguous(),
+            seq_lens=metadata.sequence_lengths,
+            sm_scale=layer.scaling,
+            layer_id=layer.layer_id,
+            exact_rows=metadata.is_cuda_graph,
         )
 
     def forward_extend(
@@ -2241,6 +2419,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         if save_kv_cache:
+            sparse_output = self._try_prims_ts_decode(
+                q=q,
+                k=k,
+                v=v,
+                layer=layer,
+                forward_batch=forward_batch,
+                indices=topk_indices,
+            )
+            if sparse_output is not None:
+                return sparse_output
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices
             )
