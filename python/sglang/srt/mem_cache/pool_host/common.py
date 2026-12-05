@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import resource
+import threading
 import time
 import weakref
 from collections import defaultdict
@@ -734,3 +735,65 @@ def device_uses_allocator(device: Union[str, torch.device]) -> bool:
     else:
         key = str(device).partition(":")[0]
     return ALLOC_MEMORY_FUNCS[key] is alloc_with_host_register
+
+
+_hicache_jit_prewarm: Optional[threading.Thread] = None
+
+
+def start_hicache_jit_prewarm(server_args, device: Optional[int]) -> None:
+    """Build the HiCache JIT kernel in a side thread. Call before weight load.
+
+    A failure only logs a warning: the host pools then build or skip the
+    kernel on first use, as without the prewarm.
+    """
+    global _hicache_jit_prewarm
+    if (
+        _hicache_jit_prewarm is not None
+        or not server_args.enable_hierarchical_cache
+        or not envs.SGLANG_HICACHE_JIT_PREWARM.get()
+        or not torch.cuda.is_available()
+        or torch.version.hip
+    ):
+        return
+
+    def run() -> None:
+        try:
+            tic = time.perf_counter()
+            if device is not None:
+                # The CUDA current device is per thread.
+                torch.cuda.set_device(device)
+            from sglang.kernels.ops.kvcache.hicache import (
+                prewarm_hicache_jit_kernels,
+            )
+
+            prewarm_hicache_jit_kernels()
+            logger.info(
+                "HiCache JIT kernel prewarm done in %.2f s.",
+                time.perf_counter() - tic,
+            )
+        except Exception:
+            logger.warning(
+                "HiCache JIT kernel prewarm failed; the host pools build it on "
+                "first use.",
+                exc_info=True,
+            )
+
+    _hicache_jit_prewarm = threading.Thread(
+        target=run, name="hicache-jit-prewarm", daemon=True
+    )
+    _hicache_jit_prewarm.start()
+
+
+def wait_hicache_jit_prewarm() -> None:
+    """Join the prewarm thread. Call on the main thread before the host pools exist.
+
+    The JIT module cache (cache_once) is not thread-safe, so the pools must
+    not load a kernel while the prewarm thread can still write it.
+    """
+    global _hicache_jit_prewarm
+    thread, _hicache_jit_prewarm = _hicache_jit_prewarm, None
+    if thread is None:
+        return
+    tic = time.perf_counter()
+    thread.join()
+    logger.info("HiCache JIT kernel prewarm wait: %.2f s.", time.perf_counter() - tic)

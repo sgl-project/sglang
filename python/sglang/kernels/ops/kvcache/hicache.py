@@ -151,6 +151,17 @@ def use_hicache_tma_kernel(
     return bool(module.fits_device(torch.cuda.current_device()))
 
 
+def prewarm_hicache_jit_kernels() -> None:
+    """Build the HiCache TMA kernel, the one variant that does not depend on the row size.
+
+    The host pool constructors load it; building it before weight load takes
+    the compile off the critical path. Other variants still build on first use.
+    """
+    if _is_hip or not current_arch().is_sm_at_least(9):
+        return
+    _jit_hicache_tma_module(block_quota=TMA_BLOCK_QUOTA)
+
+
 def can_use_hicache_jit_kernel(
     *,
     element_size: int,
