@@ -60,9 +60,17 @@ static_assert(SGL_TOPK_MODE >= 0 && SGL_TOPK_MODE <= 2, "SGL_TOPK_MODE must be 0
 #define SGL_TOPK_CONCAT_IMPL(a, b) a##b
 #define SGL_TOPK_CONCAT(a, b) SGL_TOPK_CONCAT_IMPL(a, b)
 #ifdef SGL_TOPK_SCORE_BF16
-#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE), _bf16)
+#define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE), _bf16)
 #else
-#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
+#define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
+#endif
+// The entry-trigger module (topk_v2.cuh SGL_TOPK_TRIGGER_AT_ENTRY) too: otherwise its launchers share the default
+// module's once-per-device init flags (runtime::init_per_device static variables unify across the loaded modules) and
+// its cluster kernels launch without their attributes when the default module initialised first.
+#ifdef SGL_TOPK_TRIGGER_AT_ENTRY
+#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_MODE_NAMESPACE_BASE, _entry)
+#else
+#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_MODE_NAMESPACE_BASE
 #endif
 
 namespace sglang {
