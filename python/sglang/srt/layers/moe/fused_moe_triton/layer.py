@@ -1307,6 +1307,205 @@ class FusedMoE(torch.nn.Module):
                 expert_id=local_expert_id,
             )
 
+    def _supports_batched_weight_load(self) -> bool:
+        if (
+            getattr(self, "use_padded_loading", False)
+            or getattr(self, "use_flashinfer_trtllm_moe", False)
+            or getattr(self, "use_flashinfer_mxfp4_moe", False)
+            or getattr(self, "_mega_moe_w4a4", False)
+            or getattr(self, "scheme", None) is not None
+        ):
+            return False
+        if not self.moe_runner_config.is_gated:
+            return False
+        try:
+            if uses_per_rank_fused_shared_slots():
+                return False
+            runner_backend = get_moe_runner_backend()
+            if (
+                runner_backend.is_hpc_ops()
+                or get_moe_a2a_backend().is_megamoe()
+                or get_moe_a2a_backend().is_flashinfer_megamoe()
+            ):
+                return False
+        except Exception:
+            pass
+        method = _weight_layout_method(self)
+        if isinstance(method, Fp8MoEMethod) and not getattr(method, "use_mxfp8", False):
+            return True
+        return isinstance(method, UnquantizedFusedMoEMethod)
+
+    def weight_loader_batched(
+        self,
+        pending_loads: List[
+            Tuple[torch.nn.Parameter, torch.Tensor, str, str, Optional[int]]
+        ],
+        flush_batch_size: int = 256,
+    ) -> None:
+        """Load multiple expert weights with minimal CUDA copy kernel launches.
+
+        Safely falls back to ``weight_loader`` for quantization schemes, padded
+        layouts, cross-device H2D copies, or SM90 runners that repack on load.
+        """
+        if not pending_loads:
+            return
+        if not self._supports_batched_weight_load():
+            for param, loaded_weight, weight_name, shard_id, expert_id in pending_loads:
+                self.weight_loader(
+                    param, loaded_weight, weight_name, shard_id, expert_id
+                )
+            return
+
+        method = _weight_layout_method(self)
+        switch_w13 = getattr(method, "load_up_proj_weight_first", False)
+        grouped: Dict[
+            Tuple[torch.device, torch.dtype], Tuple[List[torch.Tensor], List[torch.Tensor]]
+        ] = {}
+        fallback_items: List[
+            Tuple[torch.nn.Parameter, torch.Tensor, str, str, Optional[int]]
+        ] = []
+        allowed_scale_methods = (
+            FusedMoeWeightScaleSupported.GROUP.value,
+            FusedMoeWeightScaleSupported.BLOCK.value,
+        )
+
+        for item in pending_loads:
+            param, loaded_weight, weight_name, shard_id, expert_id = item
+            if (
+                expert_id is None
+                or shard_id not in ("w1", "w2", "w3")
+                or getattr(param, "is_transposed", False)
+                or loaded_weight.dim() != 2
+            ):
+                fallback_items.append(item)
+                continue
+
+            is_scale_like = (
+                "scale" in weight_name
+                or "zero" in weight_name
+                or "offset" in weight_name
+            )
+            if is_scale_like and (
+                "weight_scale_inv" not in weight_name
+                or getattr(param, "quant_method", None) not in allowed_scale_methods
+            ):
+                fallback_items.append(item)
+                continue
+
+            local_ids = list(self._weight_loader_expert_ids(param, expert_id))
+            if not local_ids:
+                continue
+
+            load_full_w2 = getattr(param, "load_full_w2", False)
+            staged: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            can_batch = True
+            for local_expert_id in local_ids:
+                expert_data = param.data[local_expert_id]
+                if (
+                    expert_data.dim() != 2
+                    or expert_data.device != loaded_weight.device
+                    or expert_data.dtype != loaded_weight.dtype
+                ):
+                    can_batch = False
+                    break
+
+                if shard_id == "w2":
+                    shard_dim = 1
+                    dst_slice = expert_data
+                    if load_full_w2 or self.use_presharded_weights:
+                        src_slice = loaded_weight
+                    else:
+                        loaded_shard_size = (
+                            loaded_weight.shape[shard_dim] // self.moe_tp_size
+                        )
+                        src_slice = loaded_weight.narrow(
+                            shard_dim,
+                            loaded_shard_size * self.moe_tp_rank,
+                            loaded_shard_size,
+                        )
+                else:
+                    shard_dim = 0
+                    shard_size = expert_data.shape[shard_dim] // 2
+                    start = (
+                        shard_size
+                        if (
+                            (switch_w13 and shard_id == "w1")
+                            or (not switch_w13 and shard_id == "w3")
+                        )
+                        else 0
+                    )
+                    dst_slice = expert_data.narrow(shard_dim, start, shard_size)
+                    if self.use_presharded_weights:
+                        src_slice = loaded_weight
+                    else:
+                        loaded_shard_size = (
+                            loaded_weight.shape[shard_dim] // self.moe_tp_size
+                        )
+                        src_slice = loaded_weight.narrow(
+                            shard_dim,
+                            loaded_shard_size * self.moe_tp_rank,
+                            loaded_shard_size,
+                        )
+
+                if dst_slice.shape != src_slice.shape or not dst_slice.is_contiguous():
+                    can_batch = False
+                    break
+                staged.append((dst_slice, src_slice.contiguous()))
+
+            if not can_batch:
+                fallback_items.append(item)
+                continue
+
+            for dst_slice, src_c in staged:
+                key_dtype = (
+                    torch.uint8
+                    if dst_slice.dtype == torch.float8_e4m3fn
+                    else dst_slice.dtype
+                )
+                dst_v = (
+                    dst_slice.view(torch.uint8)
+                    if key_dtype == torch.uint8
+                    else dst_slice
+                )
+                src_v = src_c.view(torch.uint8) if key_dtype == torch.uint8 else src_c
+                dst_list, src_list = grouped.setdefault(
+                    (dst_v.device, key_dtype), ([], [])
+                )
+                dst_list.append(dst_v)
+                src_list.append(src_v)
+
+        for _, (dst_list, src_list) in grouped.items():
+            for i in range(0, len(dst_list), flush_batch_size):
+                torch._foreach_copy_(
+                    dst_list[i : i + flush_batch_size],
+                    src_list[i : i + flush_batch_size],
+                )
+
+        for item in fallback_items:
+            self.weight_loader(*item)
+
+    def apply_packed_expert_weights(
+        self,
+        w13_packed: torch.Tensor,
+        w2_packed: torch.Tensor,
+        *,
+        local_start: int = 0,
+        w13_scale_inv: Optional[torch.Tensor] = None,
+        w2_scale_inv: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Bulk-copy contiguous 3D ``[K, ...]`` expert batches into FusedMoE slots."""
+        if not self._supports_batched_weight_load():
+            raise RuntimeError(
+                "Packed expert apply is unsupported for this quantization/runner config."
+            )
+        k = w13_packed.shape[0]
+        local_end = local_start + k
+        self.w13_weight.data[local_start:local_end].copy_(w13_packed)
+        self.w2_weight.data[local_start:local_end].copy_(w2_packed)
+        if w13_scale_inv is not None and w2_scale_inv is not None:
+            self.w13_weight_scale_inv.data[local_start:local_end].copy_(w13_scale_inv)
+            self.w2_weight_scale_inv.data[local_start:local_end].copy_(w2_scale_inv)
+
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""
         global_expert_location_metadata = (
