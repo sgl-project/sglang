@@ -36,10 +36,13 @@ def _qwen3_5_hybrid_overrides(server_args: Any, hf_config: Any) -> dict:
         use_mla_backend=use_mla_backend(server_args),
         model_config=model_config_of(server_args),
     )
+    # PD decode never keeps a radix cache, but its KV pages must match the
+    # prefill's, which keeps one by default.
+    radix_cache = not cfg.disable_radix_cache or cfg.disaggregation_mode == "decode"
     # The Mamba radix-cache pass has already resolved the strategy.
     if default_attn_backend == "trtllm_mha" and not (
         not mamba_extra_buffer_of(resolved_view(server_args))
-        and not cfg.disable_radix_cache
+        and radix_cache
         and cfg.speculative_algorithm is None
     ):
         sm100_default_attn_backend = "trtllm_mha"
