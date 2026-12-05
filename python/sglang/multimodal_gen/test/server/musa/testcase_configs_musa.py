@@ -123,6 +123,8 @@ ONE_GPU_NIGHTLY_MUSA_CASES: list[DiffusionTestCase] = (
     ONE_GPU_MUSA_CASES + NIGHTLY_1_GPU_MUSA_CASES
 )
 
+TI2V_IMAGE_UPLOAD_PARAMS = replace(TI2V_sampling_params, direct_url_test=False)
+
 
 TWO_GPU_MUSA_CASES: list[DiffusionTestCase] = [
     DiffusionTestCase(
@@ -132,8 +134,14 @@ TWO_GPU_MUSA_CASES: list[DiffusionTestCase] = [
             modality="video",
             custom_validator="video",
             num_gpus=2,
+            extras=[
+                "--model-id",
+                "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
+                "--served-model-name",
+                hf_cached_model("Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"),
+            ],
         ),
-        TI2V_sampling_params,
+        TI2V_IMAGE_UPLOAD_PARAMS,
         run_consistency_check=False,
     ),
 ]

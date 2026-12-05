@@ -114,8 +114,8 @@ struct PrintAbleSpan {
 };
 
 // define DLDataType comparison and printing in root namespace
-inline constexpr auto kDeviceStringMap = [] {
-  constexpr auto map = std::array<std::pair<DLDeviceType, const char*>, 16>{
+inline const auto kDeviceStringMap = [] {
+  const auto map = std::array<std::pair<DLDeviceType, const char*>, 16>{
       std::pair{DLDeviceType::kDLCPU, "cpu"},
       std::pair{DLDeviceType::kDLCUDA, "cuda"},
       std::pair{DLDeviceType::kDLCUDAHost, "cuda_host"},
@@ -133,10 +133,10 @@ inline constexpr auto kDeviceStringMap = [] {
       std::pair{DLDeviceType::kDLMAIA, "maia"},
       std::pair{DLDeviceType::kDLTrn, "trn"},
   };
-  constexpr auto max_type = stdr::max(map | stdv::keys);
+  constexpr auto max_type = DLDeviceType::kDLTrn;
   auto result = std::array<std::string_view, max_type + 1>{};
-  for (const auto& [code, name] : map) {
-    result[static_cast<std::size_t>(code)] = name;
+  for (const auto& entry : map) {
+    result[static_cast<std::size_t>(entry.first)] = entry.second;
   }
   return result;
 }();

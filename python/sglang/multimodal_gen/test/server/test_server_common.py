@@ -169,6 +169,8 @@ def diffusion_server(
 
     default_port = get_dynamic_server_port()
     port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
+    scheduler_port = port + 10
+    master_port = port + 20
     extra_args = "--model-type diffusion"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
@@ -204,7 +206,9 @@ def diffusion_server(
 
     # Strict ports: fail immediately if port is occupied instead of silently
     # picking another one (which causes the test client to connect to the wrong server).
-    extra_args += " --strict-ports"
+    extra_args += (
+        f" --scheduler-port {scheduler_port} --master-port {master_port} --strict-ports"
+    )
 
     for arg in server_args.extras:
         extra_args += f" {arg}"

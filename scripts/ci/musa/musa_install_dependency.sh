@@ -34,9 +34,10 @@ readonly MUSA_TRITON_VERSION="3.2.0"
 # MUSA stack required by dev_musa; constraints preserve the installed versions.
 readonly MUSA_TRITON_SHA256="9dbf79ce4437b34d3b9681436e7ed3d37c957b787b140384cb5b4cc2f60a7c3e"
 readonly MUSA_TRITON_INDEX_URL="https://dl.mthreads.com/repo/api/pypi/pypi/simple"
-readonly MUSA_TORCHADA_VERSION="0.1.112"
-readonly MUSA_TORCHADA_SHA256="3795ee0d021a024a9552673569370ea1ed803eaee9ff4846324371bc845f8524"
+readonly MUSA_TORCHADA_VERSION="0.1.115"
+readonly MUSA_TORCHADA_SHA256="aea5662f7d014d957153e65e3fa8616b89da77ef41da5f05a4dca911942424f0"
 readonly MUSA_TORCHADA_INDEX_URL="https://pypi.org/simple"
+readonly MUSA_PACKAGING_SPEC="packaging>=23.2"
 readonly MUSA_SETUPTOOLS_SPEC="setuptools<82"
 MUSA_CI_SCRATCH="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sglang-musa-ci.XXXXXX")"
 MUSA_CI_ISOLATED_USERBASE=""
@@ -54,28 +55,29 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     echo "Using task-local Python user base: ${PYTHONUSERBASE}"
 fi
 
+if [ -z "${TORCH_EXTENSIONS_DIR:-}" ]; then
+    if [ -n "${PYTHONUSERBASE:-}" ]; then
+        TORCH_EXTENSIONS_DIR="${PYTHONUSERBASE}/torch_extensions"
+    else
+        TORCH_EXTENSIONS_DIR="${HOME}/.cache/torch_extensions"
+    fi
+fi
+export TORCH_EXTENSIONS_DIR
+mkdir -p "$TORCH_EXTENSIONS_DIR"
+if [ -n "${GITHUB_ENV:-}" ]; then
+    echo "TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR}" >> "$GITHUB_ENV"
+fi
+
 # torchada has an unpinned Torch dependency. Installing it from the public
 # index before the MUSA wheel bundle can pull CUDA Torch and CUDA Triton.
-"${PIP_INSTALL[@]}" --upgrade pip "$MUSA_SETUPTOOLS_SPEC" --user
+"${PIP_INSTALL[@]}" --upgrade pip "$MUSA_PACKAGING_SPEC" "$MUSA_SETUPTOOLS_SPEC" --user
 
-echo "Checking stale torchada extension locks..."
-active_torchada_builds="$(
-    pgrep -af '(^|[[:space:]/])(mcc|ninja)([[:space:]]|$)|torchada_cpp_ops' 2>/dev/null \
-        | awk -v self="$$" '$1 != self'
-)" || true
-if [ -n "$active_torchada_builds" ]; then
-    echo "$active_torchada_builds"
-    echo "::error::Active torchada extension build detected; refusing to remove lock files"
-    exit 1
-fi
-torch_extensions_dir="${HOME}/.cache/torch_extensions"
-if [ -d "$torch_extensions_dir" ]; then
-    find "$torch_extensions_dir" \
-        -path '*/torchada_cpp_ops/lock' \
-        -type f \
-        -print \
-        -delete
-fi
+echo "Removing stale locks from job-local torch extension cache: ${TORCH_EXTENSIONS_DIR}"
+find "$TORCH_EXTENSIONS_DIR" \
+    -path '*/torchada_cpp_ops/lock' \
+    -type f \
+    -print \
+    -delete
 
 WHL_DIR="${WHL_DIR:-/sglang-checkout/whl}"
 MUSA_TRITON_WHEEL=""
@@ -86,21 +88,27 @@ wheel_sha256() {
     sha256sum "$1" | awk '{print $1}'
 }
 
-find_bundled_musa_triton() {
-    local candidate
+find_compatible_bundled_wheel() {
+    local package="$1"
+    local version="$2"
     local -a candidates
     if [ ! -d "$WHL_DIR" ]; then
-        return
+        return 1
     fi
     mapfile -t candidates < <(
-        compgen -G "${WHL_DIR}/triton-${MUSA_TRITON_VERSION}-*.whl" || true
+        compgen -G "${WHL_DIR}/${package}-${version}-*.whl" || true
     )
-    for candidate in "${candidates[@]}"; do
-        if [ "$(wheel_sha256 "$candidate")" = "$MUSA_TRITON_SHA256" ]; then
-            MUSA_TRITON_WHEEL="$candidate"
-            return
-        fi
-    done
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        return 1
+    fi
+    python3 "$STACK_HELPER" select-compatible-wheel "${candidates[@]}"
+}
+
+find_bundled_musa_triton() {
+    local selected
+    if selected="$(find_compatible_bundled_wheel triton "$MUSA_TRITON_VERSION")"; then
+        MUSA_TRITON_WHEEL="$selected"
+    fi
 }
 
 download_musa_triton() {
@@ -122,20 +130,10 @@ download_musa_triton() {
 }
 
 find_bundled_torchada() {
-    local candidate
-    local -a candidates
-    if [ ! -d "$WHL_DIR" ]; then
-        return
+    local selected
+    if selected="$(find_compatible_bundled_wheel torchada "$MUSA_TORCHADA_VERSION")"; then
+        MUSA_TORCHADA_WHEEL="$selected"
     fi
-    mapfile -t candidates < <(
-        compgen -G "${WHL_DIR}/torchada-${MUSA_TORCHADA_VERSION}-*.whl" || true
-    )
-    for candidate in "${candidates[@]}"; do
-        if [ "$(wheel_sha256 "$candidate")" = "$MUSA_TORCHADA_SHA256" ]; then
-            MUSA_TORCHADA_WHEEL="$candidate"
-            return
-        fi
-    done
 }
 
 download_torchada() {

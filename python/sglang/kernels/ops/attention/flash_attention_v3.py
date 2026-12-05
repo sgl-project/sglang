@@ -70,10 +70,16 @@ def _load_fa3_kernels():
 
 
 def _load_fa3_kernel_from_sgl_fa3():
-    from sgl_fa3 import (
-        flash_attn_varlen_func,
-        flash_attn_with_kvcache,
-    )
+    if is_musa():
+        from sglang.srt.hardware_backend.musa.flash_attention import (
+            flash_attn_varlen_func,
+            flash_attn_with_kvcache,
+        )
+    else:
+        from sgl_fa3 import (
+            flash_attn_varlen_func,
+            flash_attn_with_kvcache,
+        )
 
     return {
         "flash_attn_with_kvcache": flash_attn_with_kvcache,
@@ -252,32 +258,66 @@ def flash_attn_varlen_func(
                 return_attn_probs=return_softmax_lse,
             )
 
+    if is_musa() and q.dtype == torch.float32:
+        from sglang.srt.hardware_backend.musa.flash_attention import (
+            flash_attn_varlen_func_musa_fp32,
+        )
+
+        return flash_attn_varlen_func_musa_fp32(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            qv=qv,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            pack_gqa=pack_gqa,
+            only_qv=only_qv,
+            return_softmax_lse=return_softmax_lse,
+            sinks=sinks,
+            out=out,
+        )
+
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "cu_seqlens_q": cu_seqlens_q,
+        "cu_seqlens_k": cu_seqlens_k,
+        "max_seqlen_q": max_seqlen_q,
+        "max_seqlen_k": max_seqlen_k,
+        "seqused_q": seqused_q,
+        "seqused_k": seqused_k,
+        "page_table": page_table,
+        "softmax_scale": softmax_scale,
+        "causal": causal,
+        "qv": qv,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "window_size": window_size,
+        "attention_chunk": attention_chunk,
+        "softcap": softcap,
+        "num_splits": num_splits,
+        "pack_gqa": pack_gqa,
+        "sm_margin": sm_margin,
+        "return_softmax_lse": return_softmax_lse,
+        "sinks": sinks,
+        "out": out,
+    }
+    kwargs["only_qv"] = only_qv
+
     return _call_fa3_kernel(
         _load_fa3_kernels()["flash_attn_varlen_func"],
-        q=q,
-        k=k,
-        v=v,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        seqused_q=seqused_q,
-        seqused_k=seqused_k,
-        page_table=page_table,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        qv=qv,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        window_size=window_size,
-        attention_chunk=attention_chunk,
-        softcap=softcap,
-        num_splits=num_splits,
-        pack_gqa=pack_gqa,
-        only_qv=only_qv,
-        sm_margin=sm_margin,
-        return_softmax_lse=return_softmax_lse,
-        sinks=sinks,
-        out=out,
+        **kwargs,
     )

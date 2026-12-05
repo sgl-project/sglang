@@ -124,7 +124,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -159,7 +159,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -192,13 +192,14 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
       - name: Run multimodal gen layer unit test
         timeout-minutes: 30
         run: |
+          pytest python/sglang/multimodal_gen/test/unit/test_registry.py
           pytest python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_rmsnorm.py
           pytest python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_silu_and_mul.py
 
@@ -219,7 +220,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -229,6 +230,7 @@ jobs:
           pytest test/registered/kernels/ops/speculative/test_eagle_utils.py
           pytest test/registered/kernels/ops/speculative/test_ngram_utils.py
           pytest test/registered/kernels/ops/speculative/test_speculative_sampling.py
+          pytest test/registered/kernels/ops/attention/test_flash_attention_v3_musa.py
           pytest python/sglang/kernels/aot/tests/test_torch_defaults_reset.py
 
 
