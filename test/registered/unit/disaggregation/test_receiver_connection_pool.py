@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     KVArgsRegisterInfo as MooncakeKVArgsRegisterInfo,
 )
@@ -35,6 +36,7 @@ from sglang.srt.disaggregation.nixl.conn import (
 from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -148,8 +150,12 @@ class TestReceiverControlMessages(CustomTestCase):
         if stub is not None:
             stub.start()
             cls.addClassCleanup(stub.stop)
-        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+        from sglang.srt.disaggregation.mori.conn import (
+            KVArgsRegisterInfo,
+            MoriKVManager,
+        )
 
+        cls.mori_registration_type = KVArgsRegisterInfo
         cls.backends = {
             "mooncake": MooncakeKVManager,
             "nixl": NixlKVManager,
@@ -213,6 +219,76 @@ class TestReceiverControlMessages(CustomTestCase):
 
         receiver._connect_to_bootstrap_server = connect
         return receiver, sent
+
+    def _parse_mori_registration(self, frames):
+        mori_conn = "sglang.srt.disaggregation.mori.conn"
+        with (
+            patch(f"{mori_conn}.EngineDesc.unpack", create=True),
+            patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
+        ):
+            return self.mori_registration_type.from_zmq(frames[1:])
+
+    def test_mori_validates_aux_layout_once_per_peer(self):
+        sender, _ = self._make_receiver("mori")
+        prefill = sender.kv_mgr
+        prefill.disaggregation_mode = DisaggregationMode.PREFILL
+        prefill.decode_kv_args_table = {}
+        prefill._peers = {}
+        prefill.transport.import_registration = Mock()
+        prefill.transfer_lock = threading.Lock()
+        prefill.request_status[17] = KVPoll.WaitingForInput
+        prefill.send_kvcache = Mock(return_value=[])
+        prefill.validate_aux_buffers = Mock(wraps=prefill.validate_aux_buffers)
+        indices = np.array([0], dtype=np.int32)
+
+        def register_peer(width):
+            receiver, _ = self._make_receiver("mori")
+            decode = receiver.kv_mgr
+            decode.kv_args.aux_item_lens = [width]
+            info = self._parse_mori_registration(
+                decode.build_receiver_registration_message()
+            )
+            prefill._add_remote_peer(info)
+            return SimpleNamespace(
+                engine_key=info.engine_key, is_dummy=False, dst_kv_indices=indices
+            )
+
+        with get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        ):
+            good = register_peer(64)
+            bad = register_peer(32)
+            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+            prefill.transfer_infos = {17: {good.engine_key: good}}
+            for _ in range(2):
+                prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
+            self.assertEqual(prefill.send_kvcache.call_count, 2)
+
+            prefill.transfer_infos[17][bad.engine_key] = bad
+            prefill.send_kvcache.reset_mock()
+            with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
+                prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
+            prefill.send_kvcache.assert_not_called()
+            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+
+    def test_mori_rdma_uses_registered_decode_stride(self):
+        receiver, _ = self._make_receiver("mori")
+        decode = receiver.kv_mgr
+        decode.kv_args.aux_item_lens = [128]
+        info = self._parse_mori_registration(
+            decode.build_receiver_registration_message()
+        )
+
+        sender, _ = self._make_receiver("mori")
+        prefill = sender.kv_mgr
+        prefill._peers = {
+            info.engine_key: SimpleNamespace(keys=decode._local_keys, remote=object())
+        }
+        prefill._submission_local = SimpleNamespace(statuses=None)
+        prefill.transport.write_all = Mock(return_value=[])
+        prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=1, room=17)
+        (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]
+        self.assertEqual(copy.ranges.tolist(), [[128, 128, 64]])
 
     def test_registration_wire_is_preserved_for_all_peers(self):
         """Registration refactors must preserve each backend's legacy frame layout."""
@@ -308,19 +384,25 @@ class TestReceiverControlMessages(CustomTestCase):
                 receiver.kv_mgr.customized_info_enabled = enabled
                 receiver.kv_mgr.exchange_aux_item_lens = exchange
                 expected_frames = list(expected[backend])
-                if backend != "mori":
-                    # aux_item_lens follows aux_ptrs; empty when disabled.
+                if backend == "mori":
+                    expected_frames.append(struct.pack("<Q", 64))
+                else:
+                    aux_item_lens = struct.pack("Q", 64) if exchange else b""
                     expected_frames.insert(
-                        expected_frames.index(aux) + 1,
-                        struct.pack("Q", 64) if exchange else b"",
+                        expected_frames.index(aux) + 1, aux_item_lens
                     )
                 self.assertTrue(receiver._register_kv_args())
                 self.assertEqual(
                     sent, [(port, expected_frames) for port in (6000, 6001, 6002)]
                 )
-                if backend == "mori":
-                    continue
                 frames = sent[0][1]
+                if backend == "mori":
+                    info = self._parse_mori_registration(frames)
+                    legacy = self._parse_mori_registration(frames[:-1])
+                    self.assertEqual(info.dst_aux_item_lens, [64])
+                    self.assertIsNone(legacy.dst_aux_item_lens)
+                    self.assertEqual(info.dst_kv_layer_ids, [7])
+                    continue
                 if backend == "nixl":
                     frames = frames[1:]
                     registration_type = NixlKVArgsRegisterInfo

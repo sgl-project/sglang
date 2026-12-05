@@ -280,6 +280,11 @@ class BaseKVReceiver(ABC):
         """Whether this receiver's peer and layout support host KV destinations."""
         return False
 
+    def dropped_aux_row(self) -> bool:
+        """Whether the backend dropped a metadata row it could not hold for this
+        room after the transfer may already have reported Success."""
+        return False
+
     def is_abort_release_safe(self) -> bool:
         """Whether all writes to an aborted host destination have drained.
 
