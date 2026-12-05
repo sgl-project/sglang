@@ -106,6 +106,17 @@ class SchedulerMlxOverlapMixin:
         self.last_batch = pending.schedule_batch
         self.process_batch_result(pending.batch_copy, result)
 
+        # Prefill can finish a request without reaching a decode batch. Release
+        # its private MLX state after result processing has preserved any radix
+        # cache entries. A chained decode may still need the state to finalize.
+        finished_rids = {req.rid for req in pending.reqs if req.finished()}
+        if finished_rids:
+            for job in self.result_queue:
+                if job is not pending:
+                    finished_rids.difference_update(req.rid for req in job.reqs)
+            for rid in finished_rids:
+                self.tp_worker.remove_request_state(rid)
+
     def _drain_mlx_pending_jobs(self: Scheduler):
         """Finalize and process every launched job, oldest first."""
         while self.result_queue:
