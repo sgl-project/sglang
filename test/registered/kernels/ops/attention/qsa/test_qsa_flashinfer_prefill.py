@@ -32,173 +32,89 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b
 class TestQSAFlashInferPrefillGating(CustomTestCase):
     """Capability gating, input validation, and safe fallback."""
 
-    def test_rejects_when_prims_ts_unavailable(self):
-        with (
-            patch.object(fi_prefill, "is_npu", return_value=False),
-            patch.object(fi_prefill, "is_hip", return_value=False),
-            patch.object(fi_prefill, "is_sm100_supported", return_value=True),
-            patch.object(
-                fi_prefill, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            patch.object(fi_prefill, "_is_cuda_stream_capturing", return_value=False),
-            patch.object(fi_prefill, "_get_flashinfer_prims_ts", return_value=None),
+    _VALID_GEOM = dict(
+        kv_dtype=torch.bfloat16,
+        block_size=4,
+        block_topk=512,
+        head_dim=256,
+        num_q_heads=16,
+        num_kv_heads=2,
+        page_size=64,
+    )
+
+    def _patch_env(
+        self,
+        *,
+        prims_ts=(object(), object(), object()),
+        batch_invariant=False,
+        capturing=False,
+        cc=(10, 3),
+    ):
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        for target, val in (
+            ("is_npu", False),
+            ("is_hip", False),
+            ("is_sm100_supported", True),
+            ("is_batch_invariant_mode_enabled", batch_invariant),
+            ("_is_cuda_stream_capturing", capturing),
+            ("_get_flashinfer_prims_ts", prims_ts),
         ):
+            stack.enter_context(patch.object(fi_prefill, target, return_value=val))
+        stack.enter_context(patch.object(torch.cuda, "is_available", return_value=True))
+        stack.enter_context(
+            patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=capturing
+            )
+        )
+        stack.enter_context(
+            patch.object(torch.cuda, "get_device_capability", return_value=cc)
+        )
+        return stack
+
+    def test_rejects_when_prims_ts_unavailable(self):
+        with self._patch_env(prims_ts=None):
             self.assertFalse(
                 fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.float8_e4m3fn,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
+                    **{**self._VALID_GEOM, "kv_dtype": torch.float8_e4m3fn}
                 )
             )
 
     def test_accepts_qwen38_blackwell_geometry_and_rejects_invalid(self):
-        sentinel = (object(), object(), object())
-        with (
-            patch.object(fi_prefill, "is_npu", return_value=False),
-            patch.object(fi_prefill, "is_hip", return_value=False),
-            patch.object(fi_prefill, "is_sm100_supported", return_value=True),
-            patch.object(
-                fi_prefill, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            patch.object(fi_prefill, "_is_cuda_stream_capturing", return_value=False),
-            patch.object(fi_prefill, "_get_flashinfer_prims_ts", return_value=sentinel),
-        ):
-            for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        with self._patch_env():
+            for overrides in (
+                {"kv_dtype": torch.bfloat16, "q_dtype": torch.bfloat16},
+                {"kv_dtype": torch.float8_e4m3fn, "q_dtype": torch.bfloat16},
+                {"kv_dtype": torch.float8_e4m3fn, "q_dtype": torch.float8_e4m3fn},
+            ):
                 self.assertTrue(
                     fi_prefill.is_flashinfer_qsa_prefill_supported(
-                        kv_dtype=kv_dtype,
-                        block_size=4,
-                        block_topk=512,
-                        head_dim=256,
-                        num_q_heads=16,
-                        num_kv_heads=2,
-                        page_size=64,
-                        q_dtype=torch.bfloat16,
+                        **{**self._VALID_GEOM, **overrides}
                     )
                 )
-            self.assertTrue(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.float8_e4m3fn,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
-                    q_dtype=torch.float8_e4m3fn,
-                )
-            )
-            # Unsupported q_dtype (fp16) or fp8 q with bf16 kv
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
-                    q_dtype=torch.float16,
-                )
-            )
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
-                    q_dtype=torch.float8_e4m3fn,
-                )
-            )
-            # Unsupported page_size not divisible by block_size
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=62,
-                )
-            )
-            # Unsupported group tile > 128 (8 * 32 = 256)
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=64,
-                    num_kv_heads=2,
-                    page_size=64,
-                )
-            )
-            # Unsupported block_topk > 512
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=1024,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
-                )
-            )
-
-        # Deterministic mode must stay on Triton.
-        with (
-            patch.object(fi_prefill, "is_npu", return_value=False),
-            patch.object(fi_prefill, "is_hip", return_value=False),
-            patch.object(fi_prefill, "is_sm100_supported", return_value=True),
-            patch.object(
-                fi_prefill, "is_batch_invariant_mode_enabled", return_value=True
-            ),
-            patch.object(fi_prefill, "_is_cuda_stream_capturing", return_value=False),
-            patch.object(fi_prefill, "_get_flashinfer_prims_ts", return_value=sentinel),
+            for name, overrides in (
+                ("fp16_q", {"q_dtype": torch.float16}),
+                ("fp8_q_bf16_kv", {"q_dtype": torch.float8_e4m3fn}),
+                ("bad_page_size", {"page_size": 62}),
+                ("group_tile_gt_128", {"num_q_heads": 64}),
+                ("topk_gt_512", {"block_topk": 1024}),
+            ):
+                with self.subTest(case=name):
+                    self.assertFalse(
+                        fi_prefill.is_flashinfer_qsa_prefill_supported(
+                            **{**self._VALID_GEOM, **overrides}
+                        )
+                    )
+        for name, env_kw in (
+            ("batch_invariant", {"batch_invariant": True}),
+            ("cuda_graph_capture", {"capturing": True}),
+            ("unsupported_sm109", {"cc": (10, 9)}),
         ):
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
+            with self.subTest(case=name), self._patch_env(**env_kw):
+                self.assertFalse(
+                    fi_prefill.is_flashinfer_qsa_prefill_supported(**self._VALID_GEOM)
                 )
-            )
-
-        # CUDA graph capture must reject FlashInfer prefill planning.
-        with (
-            patch.object(fi_prefill, "is_npu", return_value=False),
-            patch.object(fi_prefill, "is_hip", return_value=False),
-            patch.object(fi_prefill, "is_sm100_supported", return_value=True),
-            patch.object(
-                fi_prefill, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            patch.object(fi_prefill, "_is_cuda_stream_capturing", return_value=True),
-            patch.object(fi_prefill, "_get_flashinfer_prims_ts", return_value=sentinel),
-        ):
-            self.assertFalse(
-                fi_prefill.is_flashinfer_qsa_prefill_supported(
-                    kv_dtype=torch.bfloat16,
-                    block_size=4,
-                    block_topk=512,
-                    head_dim=256,
-                    num_q_heads=16,
-                    num_kv_heads=2,
-                    page_size=64,
-                )
-            )
 
     def test_input_validation_and_contiguous_bf16_output_allocation(self):
         seen_out: list[torch.Tensor] = []
@@ -356,17 +272,9 @@ class TestQSAFlashInferPrefillGating(CustomTestCase):
         ext_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND, attn_cp_metadata=None
         )
-        sentinel = (object(), object(), object())
         with (
             patch.object(qsa_backend_mod, "_is_npu", False),
-            patch.object(fi_prefill, "is_npu", return_value=False),
-            patch.object(fi_prefill, "is_hip", return_value=False),
-            patch.object(fi_prefill, "is_sm100_supported", return_value=True),
-            patch.object(
-                fi_prefill, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            patch.object(fi_prefill, "_is_cuda_stream_capturing", return_value=False),
-            patch.object(fi_prefill, "_get_flashinfer_prims_ts", return_value=sentinel),
+            self._patch_env(),
         ):
             self.assertTrue(backend._can_defer_extend_block_expansion(ext_batch))
             storage.use_hnd = True
@@ -728,7 +636,6 @@ class TestQSAFlashInferPrefillCuda(CustomTestCase):
             max_pages_per_req=max_pages_per_req,
         )
 
-        ws_holder: dict[str, torch.Tensor] = {}
         out_fi = fi_prefill.qsa_sparse_paged_prefill_flashinfer(
             q,
             k_pool,
@@ -742,7 +649,6 @@ class TestQSAFlashInferPrefillCuda(CustomTestCase):
             page_size=page_size,
             block_size=block_size,
             scale=scale,
-            workspace_holder=ws_holder,
         )
         self.assertTrue(torch.isfinite(out_fi).all().item())
 

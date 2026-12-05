@@ -2061,7 +2061,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             seq_lens_gpu = torch.tensor(sequence_lens, dtype=torch.int32, device=device)
         prefix_lens_gpu = (seq_lens_gpu - extend_lens_gpu).clamp_min(0)
-        cu_seqlens_q = F.pad(extend_lens_gpu.cumsum(0), (1, 0)).contiguous()
+        cu_seqlens_q = F.pad(
+            extend_lens_gpu.cumsum(0, dtype=torch.int32), (1, 0)
+        ).contiguous()
 
         req_indices = forward_batch.req_pool_indices[:num_reqs].long()
         max_seq = max(sequence_lens, default=1)
