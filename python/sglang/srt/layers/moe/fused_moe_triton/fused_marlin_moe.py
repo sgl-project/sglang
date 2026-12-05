@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -58,6 +58,235 @@ def _situ_and_mul_kernel(
         out_ptr + pid_m * stride_om + offs,
         out.to(out_ptr.dtype.element_ty),
         mask=mask,
+    )
+
+
+_DEVICE_SM_COUNT_CACHE: Dict[int, int] = {}
+_DEVICE_MAJOR_CACHE: Dict[int, int] = {}
+
+
+def _get_device_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sms = _DEVICE_SM_COUNT_CACHE.get(idx)
+    if sms is None:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _DEVICE_SM_COUNT_CACHE[idx] = sms
+    return sms
+
+
+def _get_device_major(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    major = _DEVICE_MAJOR_CACHE.get(idx)
+    if major is None:
+        major = torch.cuda.get_device_capability(device)[0]
+        _DEVICE_MAJOR_CACHE[idx] = major
+    return major
+
+
+def _select_marlin_block_size_m(
+    num_tokens: int,
+    topk: int,
+    local_num_experts: int,
+    global_num_experts: int = -1,
+) -> int:
+    """Select Marlin M-tile size from average tokens per global expert."""
+    effective_num_experts = (
+        global_num_experts if global_num_experts > 0 else local_num_experts
+    )
+    for block_size_m in (8, 16, 32, 48, 64):
+        if num_tokens * topk / effective_num_experts / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
+def _should_skip_inactive_ep(
+    *,
+    is_cuda_device: bool,
+    expert_map: Optional[torch.Tensor],
+    no_combine: bool,
+    hidden_dtype: torch.dtype,
+    hidden_size: int,
+    topk_ids_dtype: torch.dtype,
+    local_num_experts: int,
+    has_act_order: bool,
+) -> bool:
+    """Whether EP Marlin can drop inactive (-1) routes end-to-end.
+
+    Under StandardDispatcher EP, topk_ids are already remapped to [-1, E-1]
+    before fused_marlin_moe. Skipping -1 routes during alignment avoids
+    bucket-0 atomic contention, emits sorted active-only expert_ids without
+    -1 blocks, removes the GEMM2 inactive-row zeroing pass, restricts SiTU to
+    active routes, and lets moe_topk_sum_masked skip inactive rows on reduce.
+    """
+    return (
+        is_cuda_device
+        and expert_map is not None
+        and not no_combine
+        and hidden_dtype == torch.bfloat16
+        and hidden_size % 8 == 0
+        and topk_ids_dtype in (torch.int32, torch.int64)
+        and local_num_experts <= 1023
+        and not has_act_order
+    )
+
+
+@triton.jit
+def _situ_and_mul_active_kernel(
+    x_ptr,  # [num_routes, 2N] gate;up halves (non-interleaved)
+    out_ptr,  # [num_routes, N]
+    sorted_token_ids_ptr,  # [max_padded]
+    num_tokens_post_pad_ptr,  # [1]
+    num_routes,
+    N,
+    situ_beta,
+    linear_beta,
+    stride_xm,
+    stride_om,
+    BLOCK_N: tl.constexpr,
+    HAS_LINEAR_BETA: tl.constexpr,
+):
+    num_padded = tl.load(num_tokens_post_pad_ptr)
+    pid_tile = tl.program_id(0)
+    num_tiles = tl.num_programs(0)
+    pid_n = tl.program_id(1)
+    offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs < N
+    for idx in range(pid_tile, num_padded, num_tiles):
+        route = tl.load(sorted_token_ids_ptr + idx)
+        if route < num_routes:
+            route_i64 = route.to(tl.int64)
+            base = x_ptr + route_i64 * stride_xm
+            gate = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(base + N + offs, mask=mask, other=0.0).to(tl.float32)
+            gate = situ_beta * _tl_tanh(gate / situ_beta) * tl.sigmoid(gate)
+            if HAS_LINEAR_BETA:
+                up = linear_beta * _tl_tanh(up / linear_beta)
+            out = gate * up
+            tl.store(
+                out_ptr + route_i64 * stride_om + offs,
+                out.to(out_ptr.dtype.element_ty),
+                mask=mask,
+            )
+
+
+def _should_use_mxfp4_gemv(
+    *,
+    is_cuda_device: bool,
+    device_major: int,
+    skip_inactive_ep: bool,
+    is_mxfp4_marlin: bool,
+    activation: str,
+    is_gated: bool,
+    has_bias: bool,
+    has_global_scale: bool,
+    num_tokens: int,
+    topk: int,
+    local_num_experts: int,
+    global_num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    w1_scale_shape: Tuple[int, ...],
+    w2_scale_shape: Tuple[int, ...],
+    w1_scale_contiguous: bool,
+    w2_scale_contiguous: bool,
+    topk_ids_contiguous: bool,
+    topk_weights_contiguous: bool,
+    topk_weights_dtype: torch.dtype,
+) -> bool:
+    """Whether to dispatch small-batch SM90 MXFP4 EP decode to the fused
+    direct-__ldg GEMV pipeline (route -> fused gate+up+SiTU -> down -> topk_sum)."""
+    effective_num_experts = (
+        global_num_experts if global_num_experts > 0 else local_num_experts
+    )
+    return (
+        is_cuda_device
+        and device_major == 9
+        and skip_inactive_ep
+        and is_mxfp4_marlin
+        and activation == "situ"
+        and is_gated
+        and not has_bias
+        and not has_global_scale
+        and 0 < num_tokens <= 128
+        and num_tokens * topk <= effective_num_experts * 4
+        and 0 < local_num_experts <= 128
+        and hidden_size % 64 == 0
+        and intermediate_size % 64 == 0
+        and w1_scale_shape
+        == (local_num_experts, hidden_size // 32, 2 * intermediate_size)
+        and w2_scale_shape == (local_num_experts, intermediate_size // 32, hidden_size)
+        and w1_scale_contiguous
+        and w2_scale_contiguous
+        and topk_ids_contiguous
+        and topk_weights_contiguous
+        and topk_weights_dtype == torch.float32
+    )
+
+
+def situ_and_mul_active(
+    output: torch.Tensor,
+    x: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    situ_beta: float,
+    linear_beta: Optional[float],
+) -> None:
+    """Active-only SiTU gated activation over aligned EP routes.
+
+    Dispatches to the PDL CUDA-JIT kernel when eligible (BF16 contiguous,
+    N % 16 == 0, int32 align tables), with the Triton kernel preserved as fallback.
+    """
+    num_routes, N2 = x.shape
+    N = N2 // 2
+    assert output.shape == (num_routes, N)
+    if num_routes == 0 or sorted_token_ids.numel() == 0:
+        return
+    if (
+        _is_cuda
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and output.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and output.is_contiguous()
+        and N % 16 == 0
+        and sorted_token_ids.dtype == torch.int32
+        and num_tokens_post_padded.dtype == torch.int32
+        and sorted_token_ids.is_contiguous()
+        and num_tokens_post_padded.is_contiguous()
+        and num_tokens_post_padded.numel() == 1
+    ):
+        from sglang.kernels.ops.activation.kimi_k3_situ_and_mul import (
+            situ_and_mul_active as _jit_situ_and_mul_active,
+        )
+
+        _jit_situ_and_mul_active(
+            x,
+            output,
+            sorted_token_ids,
+            num_tokens_post_padded,
+            beta=float(situ_beta),
+            linear_beta=linear_beta,
+        )
+        return
+    BLOCK_N = 1024
+    num_n_blocks = triton.cdiv(N, BLOCK_N)
+    sms = _get_device_sm_count(x.device)
+    max_tiles = max(1, (sms * 4) // num_n_blocks)
+    num_tiles = min(sorted_token_ids.shape[0], max_tiles)
+    grid = (num_tiles, num_n_blocks)
+    _situ_and_mul_active_kernel[grid](
+        x,
+        output,
+        sorted_token_ids,
+        num_tokens_post_padded,
+        num_routes,
+        N,
+        float(situ_beta),
+        float(linear_beta) if linear_beta is not None else 0.0,
+        x.stride(0),
+        output.stride(0),
+        BLOCK_N=BLOCK_N,
+        HAS_LINEAR_BETA=linear_beta is not None,
     )
 
 
@@ -275,15 +504,80 @@ def fused_marlin_moe(
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
 
-    # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
+    # M block size selection logic: use global_num_experts under EP so tile
+    # sizing reflects true tokens per expert rather than over-counting by EP.
+    block_size_m = _select_marlin_block_size_m(M, topk, E, global_num_experts)
 
     if global_num_experts == -1:
         global_num_experts = E
-    if (
+
+    has_act_order = g_idx1 is not None or g_idx2 is not None
+    skip_inactive_ep = _should_skip_inactive_ep(
+        is_cuda_device=_is_cuda and hidden_states.is_cuda,
+        expert_map=expert_map,
+        no_combine=no_combine,
+        hidden_dtype=hidden_states.dtype,
+        hidden_size=K,
+        topk_ids_dtype=topk_ids.dtype,
+        local_num_experts=E,
+        has_act_order=has_act_order,
+    )
+
+    device_major = (
+        _get_device_major(hidden_states.device)
+        if _is_cuda and hidden_states.is_cuda
+        else 0
+    )
+    if not apply_router_weight_on_input and _should_use_mxfp4_gemv(
+        is_cuda_device=_is_cuda and hidden_states.is_cuda,
+        device_major=device_major,
+        skip_inactive_ep=skip_inactive_ep,
+        is_mxfp4_marlin=is_mxfp4_marlin,
+        activation=activation,
+        is_gated=is_gated,
+        has_bias=(w1_bias is not None or w2_bias is not None),
+        has_global_scale=(w1_global_scale is not None or w2_global_scale is not None),
+        num_tokens=M,
+        topk=topk,
+        local_num_experts=E,
+        global_num_experts=global_num_experts,
+        hidden_size=K,
+        intermediate_size=N,
+        w1_scale_shape=tuple(w1_scale.shape),
+        w2_scale_shape=tuple(w2_scale.shape),
+        w1_scale_contiguous=w1_scale.is_contiguous(),
+        w2_scale_contiguous=w2_scale.is_contiguous(),
+        topk_ids_contiguous=topk_ids.is_contiguous(),
+        topk_weights_contiguous=topk_weights.is_contiguous(),
+        topk_weights_dtype=topk_weights.dtype,
+    ):
+        from sglang.kernels.ops.moe.marlin_mxfp4_gemv import marlin_mxfp4_gemv_fused_moe
+
+        output = zero_copy_context.get_moe_output(hidden_states)
+        if output is None:
+            output = hidden_states if inplace else torch.empty_like(hidden_states)
+        return marlin_mxfp4_gemv_fused_moe(
+            hidden_states=hidden_states,
+            w1=w1,
+            w1_scale=w1_scale,
+            w2=w2,
+            w2_scale=w2_scale,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
+            linear_beta=clamp_limit,
+            output=output,
+            scale=1.0,
+        )
+
+    if skip_inactive_ep:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            E,
+            ignore_invalid_expert=True,
+        )
+    elif (
         M == 1
         and topk <= 32
         and expert_map is None
@@ -311,7 +605,7 @@ def fused_marlin_moe(
             sorted_token_ids.size(0) // block_size_m
         )
         device = hidden_states.device
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        sms = _get_device_sm_count(device)
         max_workspace_size = min(max_workspace_size, sms * 4)
         workspace = torch.zeros(
             max_workspace_size, dtype=torch.int, device=device, requires_grad=False
@@ -347,10 +641,14 @@ def fused_marlin_moe(
     intermediate_cache3 = intermediate_cache13[: M * topk * K]
     intermediate_cache3 = intermediate_cache3.view(-1, K)
 
-    use_atomic_add = (
-        hidden_states.dtype == torch.half
-        or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
-    ) and not (is_mxfp4_marlin or is_mxfp8_marlin)
+    use_atomic_add = (hidden_states.dtype == torch.half or device_major >= 9) and not (
+        is_mxfp4_marlin or is_mxfp8_marlin
+    )
+
+    marlin_is_ep = expert_map is not None and not skip_inactive_ep
+    marlin_expert_ids_sorted = skip_inactive_ep or expert_map is None
+    marlin_has_inactive_prefix_count = expert_map is None
+    marlin_zero_inactive_output = not skip_inactive_ep
 
     intermediate_cache1 = moe_wna16_marlin_gemm(
         hidden_states,
@@ -369,13 +667,10 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=topk,
-        # Weighting GEMM1's output rows equals weighting its input (up to
-        # rounding) since there is no w1 bias; with NVFP4 the kernel folds the
-        # global scale into the same factor.
         mul_topk_weights=apply_router_weight_on_input,
-        is_ep=expert_map is not None,
-        expert_ids_are_sorted=expert_map is None,
-        has_inactive_prefix_count=expert_map is None,
+        is_ep=marlin_is_ep,
+        expert_ids_are_sorted=marlin_expert_ids_sorted,
+        has_inactive_prefix_count=marlin_has_inactive_prefix_count,
         b_q_type=scalar_type1,
         size_m=M,
         size_n=gemm1_n,
@@ -405,12 +700,22 @@ def fused_marlin_moe(
     elif activation == "silu" and is_gated:
         silu_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
     elif activation == "situ" and is_gated:
-        situ_and_mul(
-            intermediate_cache2,
-            intermediate_cache1.view(-1, gemm1_n),
-            situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
-            linear_beta=clamp_limit,
-        )
+        if skip_inactive_ep:
+            situ_and_mul_active(
+                intermediate_cache2,
+                intermediate_cache1.view(-1, gemm1_n),
+                sorted_token_ids,
+                num_tokens_post_padded,
+                situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
+                linear_beta=clamp_limit,
+            )
+        else:
+            situ_and_mul(
+                intermediate_cache2,
+                intermediate_cache1.view(-1, gemm1_n),
+                situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
+                linear_beta=clamp_limit,
+            )
     elif activation == "gelu" and is_gated:
         gelu_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
     elif activation == "gelu_tanh" and is_gated:
@@ -422,7 +727,9 @@ def fused_marlin_moe(
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
-    # Gate-up is dead; the down GEMM defines inactive rows in the shared output.
+    # Gate-up is dead; when inactive routes are not skipped, the down GEMM zeros
+    # inactive rows in the shared output. Under skip_inactive_ep, inactive routes
+    # are skipped during alignment and masked out in moe_topk_sum_masked below.
     intermediate_cache3 = moe_wna16_marlin_gemm(
         intermediate_cache2,
         intermediate_cache3,
@@ -442,10 +749,10 @@ def fused_marlin_moe(
         top_k=1,
         mul_topk_weights=not apply_router_weight_on_input
         and (not no_combine or no_combine_keep_router_weight),
-        zero_inactive_output=True,
-        is_ep=expert_map is not None,
-        expert_ids_are_sorted=expert_map is None,
-        has_inactive_prefix_count=expert_map is None,
+        zero_inactive_output=marlin_zero_inactive_output,
+        is_ep=marlin_is_ep,
+        expert_ids_are_sorted=marlin_expert_ids_sorted,
+        has_inactive_prefix_count=marlin_has_inactive_prefix_count,
         b_q_type=scalar_type2,
         size_m=M * topk,
         size_n=K,
@@ -462,6 +769,17 @@ def fused_marlin_moe(
     output = zero_copy_context.get_moe_output(hidden_states)
     if output is None:
         output = hidden_states if inplace else torch.empty_like(hidden_states)
+
+    if skip_inactive_ep:
+        from sglang.kernels.ops.moe.moe_topk_sum import moe_topk_sum_masked
+
+        scale = (
+            1.0
+            if is_mxfp4_marlin or routed_scaling_factor is None
+            else float(routed_scaling_factor)
+        )
+        moe_topk_sum_masked(intermediate_cache3, topk_ids, output, scale=scale)
+        return output
 
     if is_mxfp4_marlin:
         # Top-k weights (incl. routed scaling) are already applied above via
