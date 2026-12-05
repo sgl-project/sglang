@@ -1026,3 +1026,48 @@ def test_merge_cache_key_uses_the_fingerprint_taken_at_load(tmp_path, monkeypatc
     stat = adapter.stat()
     pipeline.loaded_adapter_fingerprints["adapter"] = (stat.st_size, stat.st_mtime_ns)
     assert cache_root() != before
+
+
+def test_reads_short_adapter_metadata_only(tmp_path):
+    from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
+        _read_adapter_metadata,
+    )
+
+    path = str(tmp_path / "ic_lora.safetensors")
+    save_file(
+        {"a": torch.zeros(1)},
+        path,
+        metadata={"reference_downscale_factor": "2", "license": "x" * 4096},
+    )
+    assert _read_adapter_metadata(path) == {"reference_downscale_factor": "2"}
+    assert _read_adapter_metadata(str(tmp_path / "missing.safetensors")) == {}
+
+
+def test_active_adapter_metadata_follows_active_adapters():
+    pipeline = _make_pipeline(_make_layer())
+    assert pipeline.get_active_adapter_metadata() == []
+    assert LoRAPipeline.loaded_adapter_metadata == {}
+
+    pipeline.loaded_adapter_metadata = {"ic": {"reference_downscale_factor": "2"}}
+    pipeline.cur_adapter_config = {"transformer": (["ic", "other"], [1.0, 0.5])}
+    assert pipeline.get_active_adapter_metadata() == [
+        {"reference_downscale_factor": "2"},
+        {},
+    ]
+    assert pipeline.get_active_adapter_metadata("transformer_2") == []
+
+
+def test_active_adapter_metadata_returns_copies():
+    pipeline = _make_pipeline(_make_layer())
+    pipeline.loaded_adapter_metadata = {"ic": {"reference_downscale_factor": "2"}}
+    pipeline.cur_adapter_config = {"transformer": (["ic", "other"], [1.0, 0.5])}
+    for entry in pipeline.get_active_adapter_metadata():
+        entry.pop("reference_downscale_factor", None)
+        entry["changed"] = "1"
+    assert pipeline.loaded_adapter_metadata == {
+        "ic": {"reference_downscale_factor": "2"}
+    }
+    assert pipeline.get_active_adapter_metadata() == [
+        {"reference_downscale_factor": "2"},
+        {},
+    ]
